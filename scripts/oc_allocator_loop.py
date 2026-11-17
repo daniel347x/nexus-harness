@@ -2022,11 +2022,14 @@ def started_root(action):
 #   id=oc-allocator-loop@reconcile_actions,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Recovers uncertain program intentions and login edge anchors without resending; a definite not-sent steer never changes the saved allocation.,
+#   comment=Recovers program intentions login edges and the last consolidated Manager set without resending; a definite not-sent steer never changes the allocation.,
 # ]
 def reconcile_actions(state, actions):
-    """Recover journaled intentions, excluding a steer known not to have sent."""
+    """Recover intentions and Manager batches without repeating an attempted call."""
     for action in sorted(actions, key=lambda a: (a["at"], a["id"])):
+        if action["kind"] == "manager_notice":
+            remember_manager_notice(state, action)
+            continue
         if action["kind"] not in {"steer", "start"}:
             if (state["mode"] == "acting" and not state.get("frozen") and
                     action["kind"] == "login_switch" and action["at"] >
@@ -2076,7 +2079,7 @@ def record_action(record, path, action, *, execute):
     except Exception as exc:
         result = {"exit_code": None, "stdout": "", "stderr": "", "error": str(exc)}
     action["result"] = result
-    if action["kind"] in {"steer", "login_notice", "overhead_notice"}:
+    if action["kind"] in {"steer", "login_notice", "overhead_notice", "manager_notice"}:
         try:
             action["receipt"] = importlib.import_module("allocator_actuation")._steer_receipt(result, True)
         except (ImportError, KeyError):
@@ -2329,30 +2332,108 @@ def login_notice_problem(record, notice):
 
 
 def manager_notice(record, path, notice):
-    """One session-less Manager route and write-ahead receipt owner."""
-    notice["arguments"] = ["steer", "--manager", "--allocator", "--writes", "--file", "-", "--record"]
-    record_action(record, path, notice, execute=True)
-    login_notice_problem(record, notice)
+    """Collect a current recommendation; only flush_manager_notices may send it."""
+    pending = record.setdefault("manager_recommendations", {})
+    # A look clock is provenance, not a changed recommendation.
+    text = re.sub(r"; look \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC\.$", ".", notice["text"])
+    signature = notice.get("signature")
+    if signature is None and notice["kind"] == "login_notice":
+        signature = {key: notice.get(key) for key in
+                     ("pool", "selected", "target", "decision_kind", "mode")}
+        if notice["decision_kind"] == "switch":
+            signature["outcome"] = notice.get("outcome")
+    if signature is None:
+        signature = {"text": text}
+    notice = {**notice, "text": text, "signature": {"kind": notice["kind"], "value": signature},
+              "pool": notice.get("pool", "allocator"), "attempted": False}
+    pending[notice["key"]] = notice
+    record_action(record, path, notice, execute=False)
+
+
+def remember_manager_notice(state, action):
+    """Recover the complete attempted set from its write-ahead batch record."""
+    if action.get("notice_schema") != "allocator-manager-notice/1":
+        return
+    old = state.get("last_manager_notice")
+    old = old if isinstance(old, dict) and old.get("schema") == "allocator-manager-notice/1" else {}
+    order = lambda row: (row.get("at", -math.inf), row.get("sequence", 0), row.get("id", ""))
+    if order(action) >= order(old):
+        state["last_manager_notice"] = {
+            "schema": "allocator-manager-notice/1",
+            **{key: copy.deepcopy(action.get(key)) for key in
+               ("id", "at", "sequence", "recommendations", "receipt", "result")}}
+
+
+# @beacon[
+#   id=oc-allocator-loop@flush_manager_notices,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Sends at most one session-less Manager message for a changed recommendation set; lists only new changed or cleared items and recovers attempted sets without retrying.,
+# ]
+def flush_manager_notices(record, path, state, history=(), *, crash=None):
+    """Diff the complete current set, journal one batch, then remember its receipt."""
+    for action in history:
+        if action["kind"] == "manager_notice":
+            remember_manager_notice(state, action)
+    last = state.get("last_manager_notice")
+    last = last if isinstance(last, dict) and last.get("schema") == "allocator-manager-notice/1" else {}
+    previous = last.get("recommendations")
+    previous = previous if isinstance(previous, dict) else {}
+    current = record.get("manager_recommendations", {})
+    new = sorted(current.keys() - previous.keys())
+    changed = sorted(key for key in current.keys() & previous.keys()
+                     if current[key]["signature"] != previous[key].get("signature"))
+    cleared = sorted(previous.keys() - current.keys())
+    attempted = last
+    if new or changed or cleared:
+        lines = [f"Seat allocator · {record['allocation']['mode'].replace('_', ' ')} · recommendations changed"]
+        for heading, keys, entries in (("New", new, current), ("Changed", changed, current),
+                                       ("Cleared", cleared, previous)):
+            if keys:
+                lines.append(heading + ":")
+                lines.extend("- " + entries[key]["text"] for key in keys)
+        sequence = (last.get("sequence") or 0) + 1
+        text = "\n".join(lines)
+        action = {
+            "id": digest({"recommendations": {key: value["signature"] for key, value in current.items()},
+                          "previous": last.get("id"), "sequence": sequence}),
+            "kind": "manager_notice", "key": "manager:recommendations", "pool": "allocator",
+            "words": "Manager recommendations update", "at": record["look"], "sequence": sequence,
+            "notice_schema": "allocator-manager-notice/1", "recommendations": copy.deepcopy(current),
+            "changes": {"new": new, "changed": changed, "cleared": cleared},
+            "text": text, "summary": text,
+            "arguments": ["steer", "--manager", "--allocator", "--writes", "--file", "-", "--record"],
+            "attempted": True}
+        record_action(record, path, action, execute=True)
+        remember_manager_notice(state, action)
+        attempted = state["last_manager_notice"]
+        if crash:
+            crash("after_manager_notice")
+    # Per-item cockpit diagnostics and paragraphs keep the shared send's outcome.
+    for notice in current.values():
+        notice["receipt"] = copy.deepcopy(attempted.get("receipt") or {})
+        notice["result"] = copy.deepcopy(attempted.get("result") or {})
+        notice["sent_this_look"] = notice["key"] in new + changed
+        login_notice_problem(record, notice)
+    if not current and attempted.get("id"):
+        login_notice_problem(record, {**attempted, "pool": "allocator"})
 
 
 # @beacon[
 #   id=oc-allocator-loop@login_notice,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Journals one labelled Manager line per login decision and preserves its delivery receipt; crash recovery completes a missing notice but never resends a notice already attempted.,
+#   comment=Collects the current labelled login recommendation for the shared Manager batch; individual recommendation ids never cause a separate send.,
 # ]
 def login_notice(record, path, action, known_ids, history=()):
     ident = "notice:" + action["id"]
-    if ident in known_ids:
-        previous = next((a for a in history if a["id"] == ident), None)
-        if previous is not None:
-            login_notice_problem(record, previous)
-        return
     line = login_line(action)
     notice = {**{key: action[key] for key in
                  ("pool", "selected", "target", "decision_kind", "mode", "why")},
               "id": ident, "kind": "login_notice", "key": "manager:login:" + action["pool"],
               "decision_action_id": action["id"], "decision_sequence": action.get("decision_sequence", 0),
+              "outcome": (login_outcome(action["pool"], action.get("result", {}), target=action["target"])
+                          if action["decision_kind"] == "switch" else None),
               "words": "Manager login notice", "at": record["look"], "text": line, "summary": line,
               "arguments": ["steer", "--manager", "--allocator", "--writes", "--file", "-", "--record"],
               "attempted": True}
@@ -2364,14 +2445,10 @@ def login_notice(record, path, action, known_ids, history=()):
 #   id=oc-allocator-loop@perform_overhead_notices,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reports line-independent Conductor overruns without cutting lines; the session-less Manager route journals one recommendation per changed decision and never retries an attempted notice.,
+#   comment=Keeps Conductor overrun needs-you lines current and collects every recommendation for the one per-look Manager batch; no per-program sender remains.,
 # ]
 def perform_overhead_notices(record, path, problem, history, last):
-    """Explain fixed spend once per current decision, including a returning run."""
-    latest = {}
-    for action in sorted(history, key=lambda a: (a["at"], a.get("decision_sequence", 0), a["id"])):
-        if action["kind"] == "overhead_notice":
-            latest[action["key"]] = action
+    """Explain fixed spend every look; the shared batch owns delivery deduplication."""
     comparisons = record["overhead_comparisons"] = {}
     for p in problem["programs"]:
         causes = {}
@@ -2387,30 +2464,20 @@ def perform_overhead_notices(record, path, problem, history, last):
                     "the Manager can move that Conductor seat")
             if line not in record["allocation"]["needs_you"]:
                 record["allocation"]["needs_you"].append(line)
-            previous = latest.get(key)
-            same = previous is not None and previous.get("signature") == signature
-            if same and previous["at"] <= last.get("look", -math.inf):
-                same = last.get("overhead_comparisons", {}).get(key) == signature
-            if same:
-                login_notice_problem(record, previous)
-                continue
-            sequence = previous.get("decision_sequence", 0) + 1 if previous else 1
             text = ("Recommendation in " + record["allocation"]["mode"].replace("_", " ") + ": " + line + ".")
-            notice = {"id": digest({"key": key, "signature": signature, "sequence": sequence,
-                                    "previous": previous["id"] if previous else None}),
+            notice = {"id": digest({"key": key, "signature": signature}),
                       "kind": "overhead_notice", "key": key, "words": "Manager Conductor spend notice",
                       "pool": cause["account"], "at": record["look"], "signature": signature,
-                      "decision_sequence": sequence, "decision_kind": "recommendation",
+                      "decision_kind": "recommendation",
                       "text": text, "summary": text, "attempted": True}
             manager_notice(record, path, notice)
-            latest[key] = notice
 
 
 # @beacon[
 #   id=oc-allocator-loop@perform_login_switches,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Acts once per current global pool-room decision before program launches or recommends in dry run and frozen; recurring moves get new journal identities after another pool decision and reasons use the actual reset comparison.,
+#   comment=Acts once per current global pool-room decision and collects its Manager recommendation for the shared batch; recurring moves keep distinct command identities and true reset reasons.,
 # ]
 def perform_login_switches(record, path, problem, running, state, history, last, fresh_logins, hard, crash=None):
     """Program login choices are advice only; deduplication is the latest pool decision.
@@ -2423,6 +2490,8 @@ def perform_login_switches(record, path, problem, running, state, history, last,
     edge = chatgpt_period_edge(problem, state, last)
     record["chatgpt_edge_anchor"] = state.get("chatgpt_edge_anchor")
     known = {action["id"] for action in history}
+    known.update(item["id"] for action in history if action["kind"] == "manager_notice"
+                 for item in action.get("recommendations", {}).values())
     latest = {}
     for action in sorted(history, key=lambda a: (a["at"], a.get("decision_sequence", 0), a["id"])):
         if (action["kind"] == "login_switch" or
@@ -2431,7 +2500,7 @@ def perform_login_switches(record, path, problem, running, state, history, last,
     # A crash can leave a written switch without its Manager notice. Complete
     # only that notice, never the switch, even if the live selection has moved.
     for action in history:
-        if action["kind"] == "login_switch":
+        if action["kind"] == "login_switch" and "notice:" + action["id"] not in known:
             if ("notice:" + action["id"] not in known and
                     login_outcome(action["pool"], action.get("result", {}), target=action["target"])["status"]
                     not in {"switched", "already selected"}):
@@ -2523,13 +2592,14 @@ def perform_login_switches(record, path, problem, running, state, history, last,
 #   id=oc-allocator-loop@plain_paragraph,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains proposals login outcomes and Conductor spend recommendations; confirmed Manager notices are distinct from a dry run that sent nothing and frozen mode never claims a login switch.,
+#   comment=Explains proposals login outcomes and confirmed batched Manager recommendations; a cleared-only update is not described as nothing sent and frozen mode never claims a login switch.,
 # ]
 def plain_paragraph(allocation, actions, state):
     steers = [a for a in actions if a["kind"] == "steer"]
     starts = [a for a in actions if a["kind"] == "start" and not a.get("dry_run")]
     dry = state["mode"] == "dry_run" or state.get("frozen") or not state.get("acting_on")
     recommended = [a for a in actions if a["kind"] in {"login_notice", "overhead_notice"} and
+                   a.get("sent_this_look", a.get("attempted", False)) and
                    a.get("decision_kind") == "recommendation" and
                    a.get("receipt", {}).get("delivery_state") in
                    {"delivered", "acknowledged", "pending", "queued", "accepted"}]
@@ -2539,6 +2609,13 @@ def plain_paragraph(allocation, actions, state):
     if overhead:
         fixed = "one Conductor spend recommendation" if overhead == 1 else f"{overhead} Conductor spend recommendations"
         recommendations = recommendations + " and " + fixed if logins else fixed
+    cleared_update = any(a["kind"] == "manager_notice" and
+                         a.get("receipt", {}).get("delivery_state") in
+                         {"delivered", "acknowledged", "pending", "queued", "accepted"}
+                         for a in actions)
+    if not recommended and cleared_update:
+        recommendations = "one recommendations update"
+        recommended = True
     lead = (f"Only {recommendations} went to the Manager; "
             "no login was switched and no program was launched." if dry and recommended else
             "This is a dry run: nothing was sent or launched.") if dry else (
@@ -2749,7 +2826,7 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins total spend with line-scaling throttle credit and marks mixed-look previews before deciding; Conductor notices precede delivery while previews create no real capacity or start claims.,
+#   comment=Joins measured rules and mixed-look previews before deciding; login and Conductor recommendations flush as one changed-set Manager message before program delivery.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
     """Commit spend and Extras with actionable starts and local forced changes.
@@ -2843,6 +2920,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     perform_login_switches(record, path, problem, running, state, history, last, fresh_logins,
                           hard_accounts, crash=crash)
     perform_overhead_notices(record, path, problem, history, last)
+    flush_manager_notices(record, path, state, history, crash=crash)
     for row in allocation["programs"]:
         p = next(p for p in problem["programs"] if p["key"] == row["key"])
         saved = state["programs"][p["key"]]

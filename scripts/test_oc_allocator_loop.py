@@ -1711,7 +1711,7 @@ def test_modes_no_external_actions_outside_grant(fixture, tmp_path, monkeypatch,
     assert len({a["key"] for a in record["actions"]}) == len(record["actions"])
     assert read_json(tmp_path / "state.json")["mode"] == mode
     if mode == "dry_run" or frozen:
-        assert "login recommendation went to the Manager" in cockpit
+        assert "login recommendation went to the Manager" in record["paragraph"]
         assert all("--manager" in c[0] for c in calls)
     assert "why:" in cockpit
 
@@ -1805,6 +1805,7 @@ def run_pool_login_decision(pr, data, tmp_path, monkeypatch, *, mode="dry_run", 
     monkeypatch.setattr(loop, "_launch", invoke)
     loop.perform_login_switches(record, tmp_path / "look.json", pr, data["running"], state,
                                 [], {}, data["fresh_logins"], set())
+    loop.flush_manager_notices(record, tmp_path / "look.json", state)
     return record, calls
 
 
@@ -2082,6 +2083,8 @@ def test_ruling3_manager_notice_is_sessionless_once_per_changed_overrun(fixture,
                    "allocation": {"mode": mode, "needs_you": []}}
     loop.perform_overhead_notices(next_notice, tmp_path / "changed-notice.json", changed,
                                  loop.attempted_actions(tmp_path), loop.latest_record(tmp_path, state))
+    loop.flush_manager_notices(next_notice, tmp_path / "changed-notice.json", state,
+                               loop.attempted_actions(tmp_path))
     assert len(calls) == 2 and "claude-fable-5-2@max" in calls[-1][1]
 
 
@@ -2138,6 +2141,142 @@ def test_ruling3_overrun_names_the_current_conductor_not_historical_seats(fixtur
     record, _, _ = run_fixture(fixture, tmp_path, state=state)
     line = next(s for s in record["allocation"]["needs_you"] if "line-independent spend" in s)
     assert "claude-opus-5-5@max" in line and "old-conductor@max" not in line
+
+
+def notice17_fixture(fixture):
+    first, state, weekly = ruling3_fixture(fixture)
+    first["words"] = "seat allocator"
+    second = duplicate_program(fixture, "[ap:DAEMON]")
+    second["words"] = "Daemon fixes"
+    state["programs"][second["key"]] = copy.deepcopy(state["programs"][first["key"]])
+    fixture["prices"]["overhead_history"] += [
+        {**call, "id": call["id"] + "-daemon", "program": second["key"]}
+        for call in list(fixture["prices"]["overhead_history"])]
+    personal = {**weekly, "id": "claude:personal/weekly", "account": "claude:personal",
+                "resets_at": fixture["now"] + 90 * 3600}
+    fixture["windows"].append(personal)
+    for price in fixture["prices"]["programs"].values():
+        for cells in price["prices"].values():
+            cells[personal["id"]] = copy.deepcopy(cells[weekly["id"]])
+    fixture["running"]["claude_default_for_new_work"] = "third"
+    return state
+
+
+def notice17_calls(monkeypatch):
+    calls = []
+    def invoke(args, text=""):
+        if args[:2] == ["steer", "--manager"]:
+            calls.append(text)
+            return manager_result()
+        if args[0] == "claude_accounts":
+            return command_result({"action": "default_only", "changed": True, "restarted": False,
+                                   "account": {"label": args[2]}})
+        return manager_result()
+    monkeypatch.setattr(loop, "_launch", invoke)
+    return calls
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "acting"])
+@pytest.mark.parametrize("legacy_state", [False, True])
+def test_notice17_one_batch_for_three_recommendations_then_silence(fixture, tmp_path, monkeypatch,
+                                                                 mode, legacy_state):
+    state = notice17_fixture(fixture)
+    state.update(mode=mode, acting_on=["*"] if mode == "acting" else [])
+    if legacy_state:
+        state["last_manager_notice"] = {"id": "older individual notice", "at": fixture["now"] - 900}
+    calls = notice17_calls(monkeypatch)
+    first, state, _ = run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 1
+    assert "third → personal" in calls[0]
+    assert "seat allocator:" in calls[0] and "Daemon fixes:" in calls[0]
+    assert calls[0].count("line-independent spend") == 2
+    original_needs = [n for n in first["allocation"]["needs_you"] if "line-independent spend" in n]
+    assert len(original_needs) == 2
+    fixture["now"] += 900
+    second, _, _ = run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 1
+    assert [n for n in second["allocation"]["needs_you"] if "line-independent spend" in n] == original_needs
+
+
+def test_notice17_one_cleared_overrun_sends_only_that_diff(fixture, tmp_path, monkeypatch):
+    state = notice17_fixture(fixture)
+    calls = notice17_calls(monkeypatch)
+    _, state, _ = run_fixture(fixture, tmp_path, state=state)
+    calls.clear()
+    daemon = state["programs"]["[ap:DAEMON]"]
+    for field in ("credit_units", "credit_hours", "line_credit_units", "line_credit_hours"):
+        daemon[field] = {wid: 1 for wid in daemon[field]}
+    fixture["now"] += 900
+    record, state, _ = run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 1
+    assert "Cleared:" in calls[0] and "Daemon fixes:" in calls[0]
+    assert "third → personal" not in calls[0] and "seat allocator:" not in calls[0]
+    assert sum("line-independent spend" in n for n in record["allocation"]["needs_you"]) == 1
+    fixture["now"] += 900
+    run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "acting"])
+def test_notice17_later_kinds_share_order_independent_changed_and_cleared_sets(tmp_path, monkeypatch, mode):
+    state, calls = loop.initial_state(), []
+    monkeypatch.setattr(loop, "_launch", lambda args, text="": calls.append((args, text)) or manager_result())
+    def look(at, values):
+        record = {"look": at, "actions": [], "allocation": {"mode": mode, "needs_you": []}}
+        for key, text in values:
+            loop.manager_notice(record, tmp_path / f"{at}.json",
+                                {"id": key, "key": key, "kind": "future_notice", "text": text})
+        loop.flush_manager_notices(record, tmp_path / f"{at}.json", state)
+        return record
+    look(1, [("one", "First recommendation"), ("two", "Second recommendation")])
+    look(2, [("two", "Second recommendation"), ("one", "First recommendation")])
+    assert len(calls) == 1
+    look(3, [("two", "Second recommendation"), ("one", "First recommendation changed")])
+    assert len(calls) == 2 and "Changed:" in calls[-1][1]
+    assert "First recommendation changed" in calls[-1][1] and "Second recommendation" not in calls[-1][1]
+    look(4, [])
+    look(5, [])
+    assert len(calls) == 3 and "Cleared:" in calls[-1][1]
+    assert all(args == ["steer", "--manager", "--allocator", "--writes", "--file", "-", "--record"]
+               for args, _ in calls)
+
+
+def test_notice17_crash_after_batch_recovers_attempted_set_without_sending_again(fixture, tmp_path, monkeypatch):
+    state = notice17_fixture(fixture)
+    calls = notice17_calls(monkeypatch)
+    def crash(where):
+        if where == "after_manager_notice":
+            raise RuntimeError("fixture crash after batch")
+    with pytest.raises(RuntimeError, match="fixture crash"):
+        run_fixture(fixture, tmp_path, state=state, crash=crash)
+    assert len(calls) == 1
+    fixture["now"] += 60
+    record, saved, _ = run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 1
+    assert len(saved["last_manager_notice"]["recommendations"]) == 3
+    assert sum("line-independent spend" in n for n in record["allocation"]["needs_you"]) == 2
+
+
+def test_notice17_failed_cleared_update_stays_visible_without_retry(tmp_path, monkeypatch):
+    state, calls = loop.initial_state(), []
+    def invoke(args, text=""):
+        calls.append(text)
+        return (manager_result() if len(calls) == 1 else
+                command_result(stdout="REFUSED: no Manager is on duty; NOTHING SENT", code=1))
+    monkeypatch.setattr(loop, "_launch", invoke)
+    def look(at, active):
+        record = {"look": at, "actions": [], "allocation": {"mode": "dry_run", "needs_you": []}}
+        if active:
+            loop.manager_notice(record, tmp_path / f"{at}.json",
+                                {"id": "future", "key": "future", "kind": "future_notice",
+                                 "text": "Future recommendation"})
+        loop.flush_manager_notices(record, tmp_path / f"{at}.json", state)
+        return record
+    look(1, True)
+    look(2, False)
+    repeat = look(3, False)
+    assert len(calls) == 2
+    assert any("no Manager is on duty" in line for line in repeat["allocation"]["needs_you"])
 
 
 @pytest.mark.parametrize("kind,basis,reset,used", [
@@ -2292,6 +2431,7 @@ def test_login_moves_recur_over_two_weeks_and_an_inside_week_round_trip(fixture,
                 "mode": mode, "notes": [], "needs_you": [], "programs": []}}
             path = tmp_path / "looks" / f"{index}-{repeat}.json"
             loop.perform_login_switches(record, path, pr, running, state, history, {}, {}, set())
+            loop.flush_manager_notices(record, path, state, history)
             loop.atomic_json(path, record)
             history = loop.attempted_actions(tmp_path)
             state["last_look_at"] = pr["now"]
@@ -2333,9 +2473,11 @@ def test_login_move_can_return_after_a_no_switch_look(fixture, tmp_path, monkeyp
         loop.perform_login_switches(record, tmp_path / f"{index}.json", pr,
                                     {"claude_default_for_new_work": selected}, state,
                                     history, last, {}, set())
+        loop.flush_manager_notices(record, tmp_path / f"{index}.json", state, history)
         history += [a for a in record["actions"] if a.get("attempted")]
         last = record
-    assert sum(args[0] == "steer" for args in calls) == 2
+    # The middle look clears the old recommendation; its return is a new update.
+    assert sum(args[0] == "steer" for args in calls) == 3
     assert sum(args[0] == "claude_accounts" for args in calls) == (2 if mode == "acting" else 0)
 
 
@@ -2368,7 +2510,7 @@ def test_login_claude_outcomes_do_not_pause(fixture, tmp_path, monkeypatch, payl
     assert calls[1][0] == ["steer", "--manager", "--allocator", "--writes", "--file", "-", "--record"]
     assert record["actions"][0]["outcome"]["status"] == status
     assert status in calls[1][1] and "personal → third" in calls[1][1]
-    assert len(calls[1][1]) < 1500 and "\n" not in calls[1][1]
+    assert len(calls[1][1]) < 2000 and "\nNew:\n" in calls[1][1]
     assert "🎛️ ALLOCATOR" not in calls[1][1] and "[ap:" not in calls[1][1]
     assert "private@example.test" not in cockpit
     assert all(p["lines"] == 1 and p["state"] == "running" for p in saved["programs"].values())
@@ -2466,7 +2608,8 @@ def test_login_dry_and_frozen_send_only_manager_once(fixture, tmp_path, monkeypa
     monkeypatch.setattr(loop, "_launch", lambda args, text="": calls.append((args, text)) or manager_result())
     record, saved, cockpit = run_fixture(fixture, tmp_path, state=state)
     assert len(calls) == 1 and calls[0][0][0:2] == ["steer", "--manager"]
-    assert all(a["kind"] == "login_notice" for a in record["actions"])
+    assert all(a["kind"] in {"login_notice", "manager_notice"} for a in record["actions"])
+    assert sum(a["attempted"] for a in record["actions"]) == 1
     assert "Would switch" in record["paragraph"] and "Would switch" in cockpit
     assert ("frozen" if frozen else "dry run") in calls[0][1]
     assert "first acting look" in calls[0][1]
@@ -2544,7 +2687,10 @@ def test_login_crash_recovers_notice_without_repeating_switch(fixture, tmp_path,
     fixture["running"]["claude_default_for_new_work" if pool == "claude" else "chatgpt_active"] = target
     fixture["now"] += 60
     _, saved, _ = run_fixture(fixture, tmp_path, state=state)
-    assert [args[0] for args, _ in calls] == [f"{pool}_accounts", "steer"]
+    assert [args[0] for args, _ in calls] == [f"{pool}_accounts"] + (
+        ["steer", "steer"] if at == "before_state" else ["steer"])
+    if at == "before_state":
+        assert "Cleared:" in calls[-1][1]
     assert set(saved["programs"]) == {"[ap:EXAMPLE]"}
     assert saved["chatgpt_edge_anchor"] == fixture["now"] - 60
 
