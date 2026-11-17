@@ -38,7 +38,6 @@ test('all providers send chat history, draft before, selection and draft after a
     const f = fixture(provider), history = '[USER]\nOlder question.\n\n---\n\n[ASSISTANT]\nEarlier answer.';
     const prefix = 'Earlier draft about ContextOnlyTerm.\n\n', target = 'TargetTerm raw new words', suffix = '\n\nAlready refined later section. 😀';
     withHistory(f, history);
-    f.storage.set('refine_dictionary', JSON.stringify(['ContextOnlyTerm', 'TargetTerm']));
     select(f, prefix, target, suffix);
     const full = f.box.value;
     await f.api.refine();
@@ -48,11 +47,10 @@ test('all providers send chat history, draft before, selection and draft after a
     assert.equal(block(user, 'transcription'), target);
     assert.equal(block(user, 'draft-after'), suffix);
     const order = ['===== CHAT HISTORY (READ-ONLY)', '</chat-history>', '===== DRAFT BEFORE THE SELECTION (READ-ONLY)',
-      '</draft-before>', '===== PROTECTED TERMS', '===== TRANSCRIPTION TO CLEAN', '</transcription>',
+      '</draft-before>', '===== TRANSCRIPTION TO CLEAN', '</transcription>',
       '===== DRAFT AFTER THE SELECTION (READ-ONLY)', '</draft-after>', '===== FINAL INSTRUCTION'].map(s => user.indexOf(s));
     assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), JSON.stringify(order));
-    assert.match(user, /- TargetTerm\n/);
-    assert.doesNotMatch(user, /- ContextOnlyTerm\n/);
+    assert.doesNotMatch(user, /PROTECTED TERMS/, 'the deprecated protected-terms block is gone from every request');
     assert.equal(f.box.value, prefix + 'Cleaned selection.' + suffix);
     assert.equal(f.api.readOriginals()[0].text, full);
     assert.equal(f.storage.get('pane_draft'), f.box.value);

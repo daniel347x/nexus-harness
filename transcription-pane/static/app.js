@@ -5,7 +5,7 @@
  * extension reports the one CodeNomad has open (relayed by server.py), or Dan picks one by hand.
  *
  * Refine is the TypingMind widget's Refine, ported: the same four editable prompt parts (refine-defaults.js,
- * copied verbatim), the same dictionary protect-list, providers, thinking levels, retry and timeout rules, and
+ * copied verbatim), the same providers, thinking levels, retry and timeout rules, and
  * the SAME localStorage key names, so the widget's settings import 1:1. What changed: the context is no longer
  * hand-copied into slots; it is read from OpenCode, the newest messages first, up to the budget. Only Dan's
  * messages and the assistant's prose go in, never tool calls (Anthropic flags tool inputs sent back inside a
@@ -22,7 +22,6 @@ const refineResolved = () => opcRefineResolver.resolveRefineSettings(settingsSto
 const K = {
   provider: 'refine_provider',
   think: 'refine_think_level',
-  dict: 'refine_dictionary',
   totalCost: 'refine_total_cost',
   key: { anthropic: 'refine_anthropic_api_key', openrouter: 'refine_openrouter_api_key', deepinfra: 'refine_deepinfra_api_key' },
   model: { anthropic: 'refine_anthropic_model', openrouter: 'refine_openrouter_model', deepinfra: 'refine_deepinfra_model' },
@@ -1335,7 +1334,7 @@ function breakSelection(box) { return passageOf(box, true); }
 //   id=opc-pane@refineRequest,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The one PC Refine request assembly (chat history with its per-block boundaries, draft-before/after of a selection, prompt parts, dictionary) through opcRefineCore.buildRequest; refine() sends it and the Refine-context View's Full prompt shows it, so the two never drift.,
+//   comment=The one PC Refine request assembly (chat history with its per-block boundaries, draft-before/after of a selection, prompt parts) through opcRefineCore.buildRequest; refine() sends it and the Refine-context View's Full prompt shows it, so the two never drift.,
 // ]
 function refineRequest(full, a, b, usingSel, ctx) {
   const history = ctx && ctx.text.trim() ? ctx.text : '';
@@ -1345,7 +1344,7 @@ function refineRequest(full, a, b, usingSel, ctx) {
   // Boundaries describe the history blocks (UTF-16 ends in history); they are empty whenever no history is sent.
   const historyBoundaries = history && Array.isArray(ctx?.historyBoundaries) ? ctx.historyBoundaries : [];
   return opcRefineCore.buildRequest({ transcription: full.substring(a, b), parts: part, history, historyBoundaries,
-    draftBefore, draftAfter, dictionaryTerms: dictTerms() });
+    draftBefore, draftAfter });
 }
 function ensureKey(p) {
   let key = ls.get(K.key[p]);
@@ -1354,10 +1353,6 @@ function ensureKey(p) {
     if (key) ls.set(K.key[p], key);
   }
   return key || null;
-}
-function dictTerms() { try { const a = JSON.parse(ls.get(K.dict, '[]')); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
-function protectedBlock(text) {
-  return opcRefineCore.protectedBlock(text, dictTerms());
 }
 function estimateAnthropicCost(model, usage) {
   return opcRefineCore.estimateAnthropicCost(model, usage);
@@ -3203,29 +3198,6 @@ function renderPart() {
   const broken = opcRefineResolver.readPart(settingsStorage, part).invalid;
   if (broken) $('part-note').textContent += ' ⚠ invalid (a required placeholder is missing); the default is used until it is fixed';
 }
-function renderDict() {
-  const terms = dictTerms();
-  $('dict-count').textContent = terms.length ? '(' + terms.length + ' terms)' : '(none)';
-  $('dict-text').value = terms.length ? JSON.stringify(terms) : '';
-}
-function parseDict(v) {
-  let s = (v || '').trim();
-  if (!s) return [];
-  if (s.includes('```')) s = s.replace(/```[a-zA-Z]*/g, '').trim();
-  let parsed = null;
-  try { parsed = JSON.parse(s); } catch (e) {}
-  if (!Array.isArray(parsed)) { const i = s.indexOf('['), j = s.lastIndexOf(']'); if (i !== -1 && j > i) { try { parsed = JSON.parse(s.slice(i, j + 1)); } catch (e) {} } }
-  const seen = new Set(), out = [];
-  const add = (t) => { t = (t || '').trim(); if (t && !seen.has(t)) { seen.add(t); out.push(t); } };
-  if (Array.isArray(parsed)) parsed.forEach((x) => { if (typeof x === 'string') add(x); });
-  else s.split('\n').forEach((line) => {
-    let t = line.trim(); if (!t || t === '[' || t === ']') return;
-    if (t.endsWith(',')) t = t.slice(0, -1).trim();
-    if (t.length >= 2 && t[0] === '"' && t[t.length - 1] === '"') t = t.slice(1, -1);
-    add(t);
-  });
-  return out;
-}
 // DevTools' copy() returns undefined, which reads like a failure; the wrapper returns a confirmation instead
 // (the count and the key NAMES, never the values, so no API key is echoed into the console). The key set is the
 // one codec's (opcRefineResolver.isImportable), so the snippet can never drift from what Import accepts.
@@ -3282,12 +3254,6 @@ function wireSettings() {
   $('part-restore').onclick = () => { const part = PROMPT_PARTS.find((x) => x.id === $('part-select').value); ls.del(part.storage); renderPart(); status('default restored', 'ok'); };
   renderPart();
 
-  $('dict-file').onchange = async (e) => {
-    const f = e.target.files && e.target.files[0]; if (!f) return;
-    const terms = parseDict(await f.text()); ls.set(K.dict, JSON.stringify(terms)); renderDict(); status('dictionary: ' + terms.length + ' terms', 'ok');
-  };
-  $('dict-save').onclick = () => { const terms = parseDict($('dict-text').value); ls.set(K.dict, JSON.stringify(terms)); renderDict(); status('dictionary: ' + terms.length + ' terms', 'ok'); };
-  renderDict();
 
   $('export-snippet').textContent = EXPORT_SNIPPET;
   $('export-copy').onclick = () => navigator.clipboard.writeText(EXPORT_SNIPPET).then(() => status('snippet copied', 'ok'));

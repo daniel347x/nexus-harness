@@ -34,7 +34,7 @@ test('standalone defaults/core import publishes one frozen global with no page, 
   assert.deepEqual(f.addedGlobals, ['opcRefineCore']);
   assert.equal(Object.isFrozen(f.core), true);
   assert.deepEqual(Object.keys(f.core).sort(), ['buildRequest', 'noteContext', 'callOnce', 'callWithRetry', 'estimateAnthropicCost', 'passage',
-    'incompleteResponse', 'protectedBlock', 'readAnthropicStream', 'refineOutputPolicy', 'replyContext', 'responseText', 'THINK_LEVELS', 'thinkClampFor', 'thinkingReminder', 'cacheSummary'].sort());
+    'incompleteResponse', 'readAnthropicStream', 'refineOutputPolicy', 'replyContext', 'responseText', 'THINK_LEVELS', 'thinkClampFor', 'thinkingReminder', 'cacheSummary'].sort());
   assert.deepEqual(f.effects, []);
 });
 
@@ -51,18 +51,17 @@ test('the shared passage rule: a selection, else the whole text; After --- the t
   assert.equal(core.passage(text, 0, 5, true).transcription, 'above');  // a selection wins over After ---
 });
 
-test('standalone assembly preserves exact order, effective parts, whole transcription and dictionary boundaries', () => {
+test('standalone assembly preserves exact order, effective parts and the whole transcription; the deprecated protected-terms wrapper is gone', () => {
   const f = standalone(), transcription = 'TargetTerm and xNotPresentSuffix 😀';
   const parts = { ...f.parts, system: 'effective system', context: 'H[{{context}}]', transcription: 'T[{{transcription}}]', finalfence: 'FINAL' };
   const request = f.core.buildRequest({ transcription, parts, history: 'history prose',
-    draftBefore: 'before', draftAfter: 'after', dictionaryTerms: ['TargetTerm', 'NotPresent', 'HistoryOnly'] });
+    draftBefore: 'before', draftAfter: 'after' });
   const before = vm.runInContext('REFINE_DRAFT_BEFORE_PREAMBLE', f.ctx).replace('{{draft_before}}', 'before');
   const after = vm.runInContext('REFINE_DRAFT_AFTER_PREAMBLE', f.ctx).replace('{{draft_after}}', 'after');
   assert.equal(request.system, 'effective system');
   assert.equal(request.user, 'H[history prose]\n\n' + before + '\n\n'
-    + f.core.protectedBlock(transcription, ['TargetTerm']) + 'T[' + transcription + ']\n\n' + after + '\n\nFINAL');
-  assert.match(request.user, /- TargetTerm\n/);
-  assert.doesNotMatch(request.user, /- NotPresent|- HistoryOnly/);
+    + 'T[' + transcription + ']\n\n' + after + '\n\nFINAL');
+  assert.doesNotMatch(request.user, /PROTECTED TERMS|- TargetTerm/);
   assert.equal(request.transcription, transcription);
   assert.equal(request.draftBefore, 'before'); assert.equal(request.draftAfter, 'after');
   const whole = f.core.buildRequest({ transcription, parts, history: ' \n', draftBefore: '\t', draftAfter: '\n' });
@@ -132,7 +131,7 @@ test('a direct question to the cleanup step by name is a default request for the
 
 test('standalone fake-fetch calls complete all providers without deadlines or page dependencies', async () => {
   const f = standalone();
-  const request = f.core.buildRequest({ transcription: 'raw [ap:ABC123]', parts: f.parts, history: 'Manager prose', dictionaryTerms: ['[ap:ABC123]'] });
+  const request = f.core.buildRequest({ transcription: 'raw [ap:ABC123]', parts: f.parts, history: 'Manager prose' });
   for (const provider of ['anthropic', 'openrouter', 'deepinfra']) {
     const calls = [], model = provider === 'anthropic' ? 'claude-opus-5-5' : 'offline-model';
     const result = await f.core.callWithRetry(settings({ ...request, provider, model,
@@ -175,7 +174,6 @@ test('real production refine calls exported core assembly and provider path with
           callWithRetry(options) { seen.provider.push(options); return real.callWithRetry(options); },
         });
       } });
-    f.storage.set('refine_dictionary', JSON.stringify(['TargetTerm']));
     f.storage.set('refine_system_prompt', 'effective PC system');
     f.storage.set('refine_think_level', 'high'); f.storage.set('pane_refine_output_tokens', '12345');
     f.api.state.target = { id: 'ses_offline' };
@@ -312,12 +310,12 @@ test('a note request: history · noted item · chat after · NOTE MODE · note b
   const history = '[USER]\nolder question\n\n---\n\n[ASSISTANT]\nthe answer before';
   const note = core.noteContext({ item: 'A tool call: Bash · completed\n\nInput:\ngit status', after: '[ASSISTANT]\nnext words' });
   const r = core.buildRequest({ transcription: 'refine this Bash part', parts, history,
-    historyBoundaries: [{ id: 'a', end: 20 }, { id: 'b', end: history.length }], dictionaryTerms: ['Bash'],
+    historyBoundaries: [{ id: 'a', end: 20 }, { id: 'b', end: history.length }],
     draftBefore: 'my note so far', draftAfter: 'the end of my note', ...note });
   const at = marker => { const i = r.user.indexOf(marker); assert.ok(i >= 0, marker); return i; };
   const order = ['<chat-history>', 'the answer before', '===== THE NOTED ITEM (READ-ONLY) =====', '<noted-item>\nA tool call: Bash',
     '===== CHAT AFTER THE NOTED ITEM (READ-ONLY) =====', '<chat-after>\n[ASSISTANT]\nnext words', '===== NOTE MODE',
-    '===== NOTE BEFORE THE SELECTION (READ-ONLY) =====', '<draft-before>\nmy note so far', '===== PROTECTED TERMS',
+    '===== NOTE BEFORE THE SELECTION (READ-ONLY) =====', '<draft-before>\nmy note so far',
     '<transcription>\nrefine this Bash part', '===== NOTE AFTER THE SELECTION (READ-ONLY) =====', '<draft-after>\nthe end of my note',
     '===== FINAL INSTRUCTION'];
   const places = order.map(at);
@@ -370,12 +368,12 @@ test('a session note request: its conversation · NOTE MODE · note before · te
   const history = '[USER]\nwhat does noteContext do\n\n---\n\n[ASSISTANT]\nit assembles the wrappers';
   const historyBoundaries = [{ id: 'u', end: '[USER]\nwhat does noteContext do'.length }, { id: 'a', end: history.length }];
   const note = core.noteContext({ kind: 'session', shown: true, title: ' ⚡ QUICK ·  Session notes ' });
-  const r = core.buildRequest({ transcription: 'fix noteContext', parts, history, historyBoundaries, dictionaryTerms: ['noteContext'],
+  const r = core.buildRequest({ transcription: 'fix noteContext', parts, history, historyBoundaries,
     draftBefore: 'my note so far', draftAfter: 'the end of my note', ...note });
   const at = marker => { const i = r.user.indexOf(marker); assert.ok(i >= 0, marker); return i; };
   const order = ['===== CHAT HISTORY (READ-ONLY) =====', '<chat-history>\n[USER]\nwhat does noteContext do', 'it assembles the wrappers\n</chat-history>',
     '===== NOTE MODE', 'about one of his sessions “⚡ QUICK · Session notes”, whose whole conversation is the chat history above,',
-    '===== NOTE BEFORE THE SELECTION (READ-ONLY) =====', '<draft-before>\nmy note so far', '===== PROTECTED TERMS',
+    '===== NOTE BEFORE THE SELECTION (READ-ONLY) =====', '<draft-before>\nmy note so far',
     '<transcription>\nfix noteContext', '===== NOTE AFTER THE SELECTION (READ-ONLY) =====', '<draft-after>\nthe end of my note', '===== FINAL INSTRUCTION'];
   const places = order.map(at);
   assert.deepEqual(places, [...places].sort((a, b) => a - b));

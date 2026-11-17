@@ -3082,7 +3082,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function showSetup() {
     const p=provider(); $('provider').value=p; $('model').value=model(p); $('key').value=setting('refine_'+p+'_api_key','');
-    $('thinking').value=setting('refine_think_level','medium'); $('dictionary').value=setting('refine_dictionary','[]');
+    $('thinking').value=opcRefineResolver.thinkingFor(resolverStorage).thinking;
     $('no-context').checked=noContext();
   }
   function importSettings() {
@@ -5667,11 +5667,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('model').addEventListener('change',()=>saveSetting('refine_'+provider()+'_model',$('model').value.trim()));
     $('thinking').addEventListener('change',()=>saveSetting('refine_think_level',$('thinking').value));
     $('no-context').addEventListener('change',()=>{saveSetting(KEYS.noContext,$('no-context').checked ? 'true' : 'false');for (const job of jobs.values()) job.controller.abort();});
-    $('dictionary').addEventListener('change',()=>{
-      try { const terms=JSON.parse($('dictionary').value); if (!Array.isArray(terms) || terms.some(t=>typeof t !== 'string')) throw new Error('expected an array of spellings');
-        saveSetting('refine_dictionary',$('dictionary').value); notice('Dictionary saved.',false,'setup-status'); }
-      catch (e) { notice('Dictionary not saved: '+e.message,true,'setup-status'); }
-    });
     $('import').addEventListener('change',importSettings);
     // Scrolling near either end of what is loaded reads the next batch that way (phonePage), on Dan's own scrolling only;
     // the batch above is placed once the conversation is still (scrollMoved: any scroll, a moving finger, the wheel).

@@ -128,7 +128,7 @@
         'Return ONLY the spoken version of the <message> part, with no recap, part label or invented facts.',
         '<spoken-before>', '{{spoken_before}}', '</spoken-before>'].join('\n');
     }
-    return opcRefineCore.buildRequest({ transcription: text, history, historyBoundaries: history.trim() ? historyBoundaries : [], dictionaryTerms: [],
+    return opcRefineCore.buildRequest({ transcription: text, history, historyBoundaries: history.trim() ? historyBoundaries : [],
       draftBefore: spokenBefore, draftAfter: messageAfter,
       wrappers: { before: [before, '{{spoken_before}}'], after: [READ_ALOUD_MESSAGE_AFTER_PREAMBLE, '{{message_after}}'] },
       parts: { system: partSet.read_aloud_system, context: partSet.read_aloud_context, finalfence: partSet.read_aloud_finalfence,
