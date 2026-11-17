@@ -105,3 +105,54 @@ def test_inputs24_no_scoped_windows_keep_identical_answers(monkeypatch):
     monkeypatch.setattr(windows, "has_paced_line", prior)
     assert json.dumps(plan.solve(pr, time_limit=15), sort_keys=True) == json.dumps(actual_solver, sort_keys=True)
     assert json.dumps(loop.greedy_fill(pr), sort_keys=True) == json.dumps(actual_fill, sort_keys=True)
+
+
+@pytest.mark.parametrize("reading,expected", [
+    ({"available": False}, "gpt-6.1-sol-fast@xhigh"),
+    ({"available": True}, "gpt-6-astra@xhigh"),
+    ({}, "gpt-6-astra@xhigh"),
+])
+def test_inputs24_astra_availability_reaches_both_deciders(reading, expected):
+    import oc_allocator_plan as plan
+    from test_oc_allocator_plan import NOW, SOL, problem, program, seat, window
+    astra = "gpt-6-astra@xhigh"
+    p = program(choices=[seat(astra, "chatgpt"), seat(SOL, "chatgpt", tier="acceptable")])
+    p.update(state="running", max_lines=1, patience_hours=1)
+    p["rule"]["lines"] = 1
+    p["current"].update(lines=1, seats={"implementers": [{
+        "agent": astra, "seat": astra, "lines": 1}]}, since=NOW - 60)
+    meter = window("chatgpt:personal")
+    meter["models"] = {"gpt-6-astra": reading}
+    pr = problem([p], [meter], horizon=6)
+    solved = plan.solve(pr, time_limit=15)
+    assert solved.get("schema") == "seat-allocation/2", solved
+    for allocation in (solved, loop.greedy_fill(pr)):
+        row = allocation["programs"][0]
+        loop.keep_stable(row, pr["programs"][0], pr["language"]["defaults"], NOW,
+                         windows=pr["windows"])
+        assert row["lines"] == 1 and not row["wait"]
+        assert row["seats"]["implementers"][0]["seat"] == expected
+
+
+def test_inputs24_models_survive_windows_and_stale_stays_open():
+    from test_oc_allocator_plan import NOW, window
+    native = window("chatgpt:personal")
+    usage = {"accounts": [{"id": "chatgpt:personal", "provider": "chatgpt", "status": "ok",
+                           "observed_at": NOW, "models": {"gpt-6-astra": {"available": False}},
+                           "windows": [{**native, "id": "weekly", "resets_at": NOW + 3600}]}]}
+    built = windows.build_windows(usage, now=NOW)[0]
+    assert built.get("models") == usage["accounts"][0]["models"]
+    built["basis"] = "stale"
+    assert windows.model_available(built, "gpt-6-astra@xhigh", now=NOW)
+
+
+def test_inputs24_available_models_keep_identical_answers(monkeypatch):
+    import oc_allocator_plan as plan
+    from test_oc_allocator_plan import SOL, problem, program, seat
+    pr = problem([program(choices=[seat("gpt-6-astra@xhigh", "chatgpt"),
+                                    seat(SOL, "chatgpt", tier="acceptable")])], horizon=6)
+    pr["windows"][0]["models"] = {"gpt-6-astra": {"available": True}}
+    actual_solver, actual_fill = plan.solve(pr, time_limit=15), loop.greedy_fill(pr)
+    monkeypatch.setattr(windows, "model_available", lambda *args, **kwargs: True)
+    assert json.dumps(plan.solve(pr, time_limit=15), sort_keys=True) == json.dumps(actual_solver, sort_keys=True)
+    assert json.dumps(loop.greedy_fill(pr), sort_keys=True) == json.dumps(actual_fill, sort_keys=True)

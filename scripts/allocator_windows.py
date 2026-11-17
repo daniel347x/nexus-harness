@@ -32,7 +32,23 @@ def has_paced_line(window):
         kind == "cash" and window.get("period") == "daily")
     return (dated_kind and
             not window.get("opens_at_first_use") and not window.get("rolling") and
-            number(window.get("resets_at", window.get("reset"))) is not None)
+             number(window.get("resets_at", window.get("reset"))) is not None)
+
+
+# @beacon[
+#   id=allocator-windows@model_available,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reads explicit model unavailability from the existing account windows; missing unknown stale or expired readings keep the route open without inventing a gate.,
+# ]
+def model_available(window, seat, *, now=None):
+    """Only a current explicit false removes this model's route."""
+    from oc_allocator_price import window_stale
+    if (window.get("basis") == "stale" or window.get("stale") is True or
+            now is not None and window_stale(window, now)):
+        return True
+    model = str(seat or "").partition("@")[0].rsplit("/", 1)[-1]
+    return (window.get("models") or {}).get(model, {}).get("available") is not False
 
 
 def _reset(value):
@@ -177,7 +193,7 @@ def _finish(row, now):
 #   id=allocator-windows@build_windows,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Builds every independent window and visible off-wallet with the fleet Claude reserve on the current new-work login; preserves exact Go dollars and parent conversions without acting.,
+#   comment=Builds every independent window with account model availability and the fleet Claude reserve on the current new-work login; preserves native ledger units and parent conversions without acting.,
 # ]
 def build_windows(usage: dict, *, now: float | None = None, ledger_settings: dict | None = None,
                   provider_data: dict | None = None, reserve_weights: dict | None = None,
@@ -209,6 +225,8 @@ def build_windows(usage: dict, *, now: float | None = None, ledger_settings: dic
                 "reserve_per_day": 0, "reserve_basis": None, "aim": defaults["landing_aim"],
                 "subscription_ceiling": 100 if extra_on else None, "counts_as_room": True,
                 "enabled": True, "provider_enabled": None, "notes": []}
+        if account.get("models"):
+            base["models"] = copy.deepcopy(account["models"])
         reserve_window = next((w.get("id") for w in account.get("windows") or []
                                if w.get("kind") == "weekly" and w.get("scope", "account") == "account"), None)
         for raw in account.get("windows") or []:

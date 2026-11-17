@@ -1169,7 +1169,7 @@ def standing_allocation(p, current):
 #   id=oc-allocator-loop@FillRoom,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps departing capped seats booked and scoped dated pace pool-wide without a second bucket; new choices share one ChatGPT account and every native watch and p90 wall still binds.,
+#   comment=Keeps capped departures booked and scoped pace pool-wide; explicit model unavailability filters new routes while missing or stale facts stay open and native walls still bind.,
 # ]
 class FillRoom:
     """Keep captured native bookings separate from the one fresh ChatGPT account lock."""
@@ -1231,6 +1231,12 @@ class FillRoom:
         end = self.problem["periods"][0]["end"]
         caps = self.problem["seat_caps"]
         pool = seat.get("pool")
+        available = importlib.import_module("allocator_windows").model_available
+        unavailable = next((w for w in self.problem["windows"] if
+                            w["account"] == seat.get("account") and
+                            not available(w, seat["seat"], now=now)), None)
+        if unavailable:
+            return False, unavailable
         if pool == "chatgpt" and self.logins.get(pool) not in (None, seat.get("account")):
             return False, next((w for w in self.problem["windows"] if
                                 w["account"] == seat.get("account") and dated(w)), None)
@@ -1589,9 +1595,9 @@ def capped_assignments(p, allocation, windows):
 #   id=oc-allocator-loop@forced_accounts,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Finds active pool or canonical model limits; stability exceptions qualify only proposals that remove work from the actual watched or capped scope.,
+#   comment=Finds active native limits or explicit model unavailability; only a proposal relieving that scope lifts stability and stale availability never closes a route.,
 # ]
-def forced_accounts(p, windows=(), after=None):
+def forced_accounts(p, windows=(), after=None, *, now=None):
     """Share one account-local exception for fills, pins, dwell and seat stand.
 
     Candidate routes still obey every admitted watch and hard cap. Stability
@@ -1601,6 +1607,15 @@ def forced_accounts(p, windows=(), after=None):
     """
     rule = p.get("rule", {})
     forced = active_accounts(p, windows) & set(rule.get("watch", []) + rule.get("hard", []))
+    available = importlib.import_module("allocator_windows").model_available
+    def unavailable(row):
+        return {
+            w["account"] for ladder, chosen, block, roles in allocation_groups(p, row)
+            for seat in (chosen if isinstance(chosen, list) else [chosen])
+            for w in windows if choice_uses_window(p, row, ladder, seat, block, w, windows) and
+            work_factor(p, row, ladder, seat, roles) > 0 and not available(w, seat["seat"], now=now)}
+    unavailable_before = unavailable(p["current"])
+    forced |= unavailable_before
     scoped = [w for w in windows if
               w["id"] in rule.get("watch_windows", []) + rule.get("hard_windows", []) and
               uses_scoped_window(p, w, windows)]
@@ -1613,7 +1628,8 @@ def forced_accounts(p, windows=(), after=None):
     after_cost = cost_profile(p, after, windows)
     relieved.update(w["account"] for w in windows
                     if sum(mu for mu, _ in before_cost.get(w["id"], [])) >
-                    sum(mu for mu, _ in after_cost.get(w["id"], [])))
+                     sum(mu for mu, _ in after_cost.get(w["id"], [])))
+    relieved |= unavailable_before - unavailable(after)
     return (forced & relieved) | {w["account"] for w in scoped if
                                  not uses_scoped_window(p, w, windows, after) or
                                  sum(mu for mu, _ in before_cost.get(w["id"], [])) >
@@ -1829,7 +1845,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
     fleet_account = room.logins.get("chatgpt")
     global_move = bool(fleet_account and any(a.startswith("chatgpt:") and a != fleet_account for a in
                        active_accounts({**p, "running_accounts": []}, problem["windows"])))
-    current_forced = forced_accounts(p, problem["windows"])
+    current_forced = forced_accounts(p, problem["windows"], now=now)
     capped = capped_assignments(p, p["current"], problem["windows"])
     removed = forbidden_assignments(p, p["current"]) | capped
     if removed:
@@ -2428,7 +2444,7 @@ def keep_stable(row, p, cfg, now, *, windows=()):
         return row
     changed = (bool(seat_choices(row["seats"]) - seat_choices(current.get("seats"))) or
                bool(seat_choices(row.get("role_seats")) - seat_choices(current.get("role_seats"))))
-    forced = row["state"] == "paused" or bool(forced_accounts(p, windows, row))
+    forced = row["state"] == "paused" or bool(forced_accounts(p, windows, row, now=now))
     if changed and current.get("seats") and row["state"] == "running":
         since = current.get("since")
         stand = number(since) and now - since < cfg["seat_stand_hours"] * 3600

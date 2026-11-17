@@ -638,7 +638,8 @@ def _period_limit(problem, program, start, end, index):
 
 
 def _route_allowed(problem, program, route, seat, start, index, *, primary=False):
-    """Apply current pool or scoped facts; stale native readings never refuse."""
+    """Filter current native limits and explicit model availability; stale facts stay open."""
+    from allocator_windows import model_available
     from oc_allocator_price import window_stale
     if program.get("preview_only"):
         return False
@@ -650,6 +651,8 @@ def _route_allowed(problem, program, route, seat, start, index, *, primary=False
     for window in problem["windows"]:
         if window_stale(window, problem["now"]):
             continue
+        if window["account"] == route["account"] and not model_available(window, seat, now=problem["now"]):
+            return False
         if window["id"] not in route["prices"] and window["id"] not in route["unknown"]:
             continue
         if window["id"] in rule.get("hard_windows", []) + rule.get("watch_windows", []):
