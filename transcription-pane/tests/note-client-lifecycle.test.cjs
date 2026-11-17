@@ -273,7 +273,7 @@ function editorPage() {
     document, window, localStorage: window.localStorage, confirm: () => false, performance: {now: () => 0}};
   ctx.globalThis = ctx;
   vm.createContext(ctx);
-  vm.runInContext(read('note-editor.js'), ctx);
+  vm.runInContext(read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' + read('refine-settings.js') + '\n' + read('note-editor.js'), ctx);
   return {ctx, document, store, body, window, listeners};
 }
 

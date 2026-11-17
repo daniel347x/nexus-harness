@@ -11,6 +11,7 @@ const vm = require('node:vm');
 const staticDir = path.join(__dirname, '..', 'static');
 const defaults = fs.readFileSync(path.join(staticDir, 'refine-defaults.js'), 'utf8');
 const core = fs.readFileSync(path.join(staticDir, 'refine-core.js'), 'utf8');
+const settings = fs.readFileSync(path.join(staticDir, 'refine-settings.js'), 'utf8');
 const readAloud = fs.readFileSync(path.join(staticDir, 'read-aloud.js'), 'utf8');
 
 async function settle() {
@@ -113,7 +114,7 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
 
   const context = { btoa, localStorage: storage(), fetch, URL, URLSearchParams, setTimeout, clearTimeout };
   vm.createContext(context);
-  vm.runInContext(defaults + '\n' + core + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
   const player = context.opcReadAloud.createPlayer(view, item);
 
   const takeWaiter = (list, chunk) => {

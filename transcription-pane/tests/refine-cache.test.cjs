@@ -29,7 +29,7 @@ function anthropicHarness() {
   const send = async (count, extra = {}) => {
     const { request: requestExtra, response, transport, ...options } = extra;
     const request = f.core.buildRequest({ parts: f.parts, transcription: 'NewTerm um please check it',
-      dictionaryTerms: ['NewTerm'], ...historyFixture(count), ...requestExtra });
+      ...historyFixture(count), ...requestExtra });
     const result = await f.core.callOnce(settings({ ...request, cacheKey: 'claude:logical-target', now: () => 1000, ...options,
       fetch: async (_url, opts) => {
         const body = JSON.parse(opts.body); bodies.push(body);
@@ -68,12 +68,12 @@ test('Anthropic assembly preserves text and Unicode with real boundaries, overri
     const second = '[ASSISTANT]\nSecond 🦊', history = first + '\n\n---\n\n' + second;
     const request = f.core.buildRequest({ transcription: 'TargetTerm {{context}}', parts, history,
       historyBoundaries: [{ id: 'one', end: first.length }, { id: 'two', end: history.length }],
-      draftBefore: 'before', draftAfter: 'after', dictionaryTerms: ['TargetTerm'] });
+      draftBefore: 'before', draftAfter: 'after' });
     assert.equal(contentText(request.anthropicUser), request.user);
     const marked = request.anthropicUser.filter(block => block.cache_control);
     assert.equal(marked.length, context.trim() ? 1 : 0);
     assert.equal(request.anthropicUser.at(-1).cache_control, undefined);
-    assert.match(request.anthropicUser.at(-1).text, /<draft-before>[\s\S]*- TargetTerm[\s\S]*<transcription>[\s\S]*<draft-after>[\s\S]*FINAL INSTRUCTION/);
+    assert.match(request.anthropicUser.at(-1).text, /<draft-before>[\s\S]*<transcription>[\s\S]*<draft-after>[\s\S]*FINAL INSTRUCTION/);
     if (context.includes('{{context}}')) assert.equal(request.anthropicUser.length, 3, 'real boundaries win over quoted labels');
   }
   for (const history of ['', ' \n']) {

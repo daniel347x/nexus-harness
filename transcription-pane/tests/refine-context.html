@@ -9,7 +9,7 @@
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   try {
     const base = new URL('../static/', location.href), read = async name => (await fetch(new URL(name, base))).text();
-    const [html, app, defaults, refineCore] = await Promise.all(['index.html', 'app.js', 'refine-defaults.js', 'refine-core.js'].map(read));
+    const [html, app, defaults, refineCore, refineSettings] = await Promise.all(['index.html', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js'].map(read));
     const mock = `
       window.fixture = {errors:[], requests:[], copies:[], deferProvider:false, pending:null};
       addEventListener('error', e => fixture.errors.push(e.message));
@@ -39,7 +39,7 @@
     const frame = document.getElementById('pane');
     frame.srcdoc = html.replace('<head>', `<head><base href="${base.href}">`)
       .replace(/  <script src="[^"]+"><\/script>/g, '')
-      .replace('</body>', () => `<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(app.replace(/main\(\);\s*$/, '') + '\nfixture.api={state,readOriginals,refine}; wire(); state.target={id:"ses_offline"};')}<\/script></body>`);
+      .replace('</body>', () => `<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(app.replace(/main\(\);\s*$/, '') + '\nfixture.api={state,readOriginals,refine}; wire(); state.target={id:"ses_offline"};')}<\/script></body>`);
     await new Promise(resolve => { frame.onload = resolve; });
     const w = frame.contentWindow, d = w.document, el = id => d.getElementById(id), box = el('transcript');
     check('actual app initializes with inert storage and transport', w.fixture.errors.length === 0 && !!w.fixture.api);

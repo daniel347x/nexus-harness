@@ -90,7 +90,7 @@ test('legacy Send keeps a passed chain witness and still returns focus for an or
   const appSend = owner('send');
   function harness(chainFocus) {
     const box = {value: 'hello\n\nworld', focuses: 0, focus() { this.focuses++; }};
-    const witness = {id: 'ras-button'}, newer = {id: 'dict-text'};
+    const witness = {id: 'ras-button'}, newer = {id: 'part-text'};
     const ctx = {
       document: {activeElement: chainFocus === undefined ? box : newer},
       state: {draftRevision: 0, target: {id: 'ses_fixture', title: 'fixture', agent: 'manager'}, targetSource: 'manual', watcher: {revision: 3}, backend: 'opencode'},
@@ -143,7 +143,7 @@ test('RA&S passes Refine\'s captured focus into Send so a newer field is not rec
   };
   const done = f.ctx.refineAndSend('refine');
   while (!entered) await new Promise(resolve => setImmediate(resolve));
-  const newer = {id: 'dict-text', value: 'before after'};
+  const newer = {id: 'part-text', value: 'before after'};
   f.ctx.document.activeElement = newer;
   pending.release();
   await done;

@@ -14,7 +14,7 @@
   const ask=async(kind,payload)=>{const token=++serial;window[kind+'Request']={...payload,token};await until(()=>window[kind+'Applied']===token,kind);};
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,app,defaults,refineCore,refineView,ocJournal,draftsJS,historyHTML,historyJS,historyCSS,order,itemStars,marked,purify,markdown]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-view.js','opencode-manager.js','drafts.js','sessions.html','sessions.js','sessions.css','manager-order.js','item-stars.js','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js'].map(read));
+    const [html, app, defaults, refineCore, refineSettings, refineView, ocJournal, draftsJS, historyHTML, historyJS, historyCSS, order, itemStars, marked, purify, markdown]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','opencode-manager.js','drafts.js','sessions.html','sessions.js','sessions.css','manager-order.js','item-stars.js','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32),now=Date.now()/1000;
@@ -65,7 +65,7 @@
     const notify="postMessage?.({schemaVersion:1,...message}, globalThis.location?.origin || '*')";
     if(!app.includes(notify))throw new Error('notifySessions changed: update this fixture');
     const editorMarkup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>scripts([mock('editor','window.setInterval=()=>0;'),defaults,refineCore,refineView,ocJournal,draftsJS,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
+      .replace('</body>',()=>scripts([mock('editor','window.setInterval=()=>0;'),defaults,refineCore,refineSettings,refineView,ocJournal,draftsJS,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
         '\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState,adoptLaunchedManager};wire();initializeTargetState();'])+'</body>');
     const viewerMarkup=owner=>historyHTML.replace(/<link[^>]+>/g,'').replace('</head>','<style>'+historyCSS+'</style></head>').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</body>',()=>scripts([mock(owner),shared,preview,marked,purify,markdown,itemStars,order,historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');

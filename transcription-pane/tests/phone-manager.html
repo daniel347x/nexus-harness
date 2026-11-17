@@ -8,8 +8,8 @@
   const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,marked,purify,markdown,defaults,core,app,manifest,reading,refineView,previews,records,desktop,seenLatest,highlighter,diffView,diffCss,statusToastCss,statusToast,readAloudCss,readAloud]=await Promise.all([
-      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest','tool-reading.js','refine-view.js',
+    const [html, css, marked, purify, markdown, defaults, core, refineSettings, app, manifest, reading, refineView, previews, records, desktop, seenLatest, highlighter, diffView, diffCss, statusToastCss, statusToast, readAloudCss, readAloud]=await Promise.all([
+      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','m.js','m.webmanifest','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','index.html','seen-latest.js',
       'vendor/highlight.min.js','diff-view.js','diff-view.css','status-toast.css','status-toast.js','read-aloud.css','read-aloud.js'].map(read));
     const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS,managerOrderJS,glareCSS]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js','manager-order.js','glare.css'].map(read));
@@ -242,7 +242,7 @@
     const frame=document.getElementById('phone');
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+readAloudCss+'</style><style>'+glareCSS+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,readAloud,refineView,coreProbe,seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,readAloud,refineView,coreProbe,seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
@@ -1165,20 +1165,20 @@
     targetChip.click();await until(()=>!api.state.pollBusy);
     check('a tap on the target chip goes to Chat, where it hides again',api.state.view==='chat'&&!el('chat-view').hidden&&targetChip.hidden);
 
-    // One pasted PC export, including dictionary and overrides; no PC keys/cost touched.
+    // One pasted PC export, carrying the deprecated dictionary and overrides; no PC draft touched.
     phoneFixture.store.set('pane_draft','PC draft');phoneFixture.store.set('refine_total_cost','PC cost');
     el('import').value=JSON.stringify({refine_provider:'openrouter',refine_openrouter_api_key:'offline-not-a-key',refine_openrouter_model:'fixture/model',refine_think_level:'medium',
       refine_dictionary:JSON.stringify(['buildContext','[ap:ABC123]']),refine_system_prompt:'Imported system',refine_context_preamble:'broken context override',
       refine_total_cost:'999',pane_draft:'WRONG'});el('import').dispatchEvent(new w.Event('change'));
-    check('one-paste import persists browser key/model/dictionary, ignores PC draft and costs',phoneFixture.store.get('refine_openrouter_api_key')==='offline-not-a-key'&&
-      phoneFixture.store.get('refine_openrouter_model')==='fixture/model'&&phoneFixture.store.get('refine_dictionary').includes('buildContext')&&phoneFixture.store.get('pane_draft')==='PC draft'&&phoneFixture.store.get('refine_total_cost')==='PC cost');
+    check('one-paste import persists browser key/model, quietly ignores the deprecated dictionary, leaves the PC draft',phoneFixture.store.get('refine_openrouter_api_key')==='offline-not-a-key'&&
+      phoneFixture.store.get('refine_openrouter_model')==='fixture/model'&&!phoneFixture.store.has('refine_dictionary')&&phoneFixture.store.get('pane_draft')==='PC draft');
     check('phone Refine thinking offers low through max, the API names',[...el('thinking').options].map(o=>o.value).join()==='low,medium,high,xhigh,max');
     edit('  alpha bravo charlie one two three buildContext  \n');
     await click('refine',()=>!api.state.refineAbort&&box.value.startsWith('Use [ap:ABC123]'));
     const provider=phoneFixture.providers.at(-1),built=phoneFixture.builder;
-    check('actual Refine delegates context/dictionary/whole text to shared core and provider',built.transcription==='  alpha bravo charlie one two three buildContext  \n'&&
-      built.history.includes('Newest Manager')&&built.dictionaryTerms.includes('buildContext')&&provider.messages[0].content==='Imported system'&&
-      provider.messages.at(-1).content.includes('<chat-history>')&&provider.messages.at(-1).content.includes('- buildContext')&&provider.model==='fixture/model'&&
+    check('actual Refine delegates context/whole text to shared core and provider; the deprecated protected-terms block is gone',built.transcription==='  alpha bravo charlie one two three buildContext  \n'&&
+      built.history.includes('Newest Manager')&&provider.messages[0].content==='Imported system'&&
+      provider.messages.at(-1).content.includes('<chat-history>')&&!provider.messages.at(-1).content.includes('- buildContext')&&!provider.messages.at(-1).content.includes('PROTECTED TERMS')&&provider.model==='fixture/model'&&
       !Object.hasOwn(phoneFixture.coreOptions,'deadline')&&!!phoneFixture.coreOptions.signal);
     check('the phone hands the core the history boundaries and an Anthropic block user message under a stable target key',
       Array.isArray(built.historyBoundaries)&&built.historyBoundaries.length===1&&built.historyBoundaries[0].end===built.history.length&&
@@ -1395,7 +1395,10 @@
     check('Refine from View reads the selected Manager\'s context with its exact targetRef and refines the box there',api.state.view==='glimpse'&&!!viewCtx&&
       new URLSearchParams(viewCtx.split('?')[1]).get('targetRef')===api.state.target.targetRef&&box.value!=='Refine from View.');
     el('view-chat').click();await until(()=>!api.state.pollBusy);
-    check('phone never reads or writes PC draft/target/journal keys',!phoneFixture.storage.some(x=>x[1].startsWith('pane_')&&!x[1].startsWith('pane_m_v1')&&x[1]!=='pane_read_aloud_lead_ins_v1'));
+    check('phone never reads or writes PC draft/target/journal keys',!phoneFixture.storage.some(x=>x[1].startsWith('pane_')&&!x[1].startsWith('pane_m_v1')&&x[1]!=='pane_read_aloud_lead_ins_v1'
+      // U32's one resolver reads the shared Refine settings keys on every surface (same origin, same settings);
+      // everything else under pane_ stays the PC's own draft/target/journal namespace, untouched here.
+      &&x[1]!=='pane_refine_output_tokens'&&x[1]!=='pane_context_kb'));
     edit('  Before edit.\n\nUnicode 雪  ');phoneFixture.onSend=()=>edit('Written while Send awaited ACK.');await api.send();phoneFixture.onSend=null;
     check('real edit interleaved inside Send POST-to-ACK window survives exact ACK; boundaries alone trim',box.value==='Written while Send awaited ACK.'&&
       phoneFixture.posts.at(-1).body.original==='  Before edit.\n\nUnicode 雪  '&&phoneFixture.posts.at(-1).body.submitted==='Before edit.\n\nUnicode 雪');

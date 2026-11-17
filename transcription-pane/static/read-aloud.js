@@ -20,7 +20,7 @@
   const CUE_TEXT = 'Next unread in five seconds.';
   const CUE_KEY = { backend: 'claude', conversation: 'read-aloud-cue', message: 'next-unread-v1', part: 'text' };
   const RATES = [0.75, 1, 1.1, 1.2, 1.25, 1.35, 1.5, 1.75, 2];
-  const DEFAULT_MODELS = { anthropic: 'claude-opus-5-5', openrouter: 'anthropic/claude-opus-5.5', deepinfra: 'zai-org/GLM-5.2' };
+  const DEFAULT_MODELS = opcRefineResolver.DEFAULT_MODELS;
   const PROVIDER_LABEL = { anthropic: 'Anthropic', openrouter: 'OpenRouter', deepinfra: 'DeepInfra' };
   // A twentieth of a second of silence played inside the click itself, so iOS lets the same element play later
   // without a new tap (8 kHz, 8-bit mono PCM: 44-byte header, then 400 samples at the 128 midpoint).
@@ -43,7 +43,14 @@
 
   function store() { try { return globalThis.localStorage || null; } catch (_) { return null; } }
   function setting(key, fallback = null) { try { const v = store()?.getItem(key); return v === null || v === undefined ? fallback : v; } catch (_) { return fallback; } }
-  function part(p) { const saved = setting(p.storage); return saved === null || p.requires.some(r => !saved.includes(r)) ? p.def : saved; }
+  // The one resolver's storage adapter (refine-settings.js): unavailable storage resolves to
+  // the shared defaults, never a refusal.
+  const resolverStorage = {
+    getItem: (key) => setting(key, null),
+    setItem: (key, value) => { store()?.setItem(key, value); },
+    removeItem: (key) => { try { store()?.removeItem(key); } catch (_) {} },
+  };
+  function part(p) { return opcRefineResolver.readPart(resolverStorage, p).text; }
   function parts() { return Object.fromEntries(READ_ALOUD_PARTS.map(p => [p.id, part(p)])); }
   function substitute(text, map) { let out = text; for (const k in map) out = out.split(k).join(map[k]); return out; }
   function kb(bytes) { return (bytes / 1024).toFixed(1) + ' KB'; }
@@ -54,30 +61,27 @@
   }
   function plain(message, extra = {}) { return Object.assign(new Error(message), extra); }
 
-  // Refine's provider settings when the page passes none (the phone's rule: the saved model, else the first listed,
-  // else the default). The desktop conversation frame passes the editor's own (app.js opcRefineSettings).
+  // Refine's provider settings through the one resolver (refine-settings.js): a thin delegate
+  // that adapts the resolved shape to this player's. The desktop conversation frame passes the
+  // editor's own (app.js opcRefineSettings, itself a delegate); with none, this browser's saved
+  // ones resolve identically to the main box's. No fallback catalogue of its own remains.
   function ownSettings() {
-    const saved = setting('refine_provider', 'anthropic'), p = Object.hasOwn(DEFAULT_MODELS, saved) ? saved : 'anthropic';
-    let model = setting('refine_' + p + '_model');
-    if (!model || !model.trim()) {
-      try { const list = JSON.parse(setting('refine_' + p + '_models_list', '[]')); model = Array.isArray(list) && typeof list[0] === 'string' && list[0].trim() ? list[0] : DEFAULT_MODELS[p]; }
-      catch (_) { model = DEFAULT_MODELS[p]; }
-    }
-    const think = setting('refine_think_level', 'medium');
-    return { provider: p, model, apiKey: (setting('refine_' + p + '_api_key', '') || '').trim(),
-      thinking: opcRefineCore.THINK_LEVELS.includes(think) ? think : 'medium', outputTokens: null,
-      historyMode: setting('refine_history_mode', 'whole') === 'budgeted' ? 'budgeted' : 'whole', budgetKb: 50 };
+    const r = opcRefineResolver.resolveRefineSettings(resolverStorage, 'read-aloud');
+    return { provider: r.provider, model: r.model, apiKey: (setting('refine_' + r.provider + '_api_key', '') || '').trim(),
+      thinking: r.thinking, outputTokens: r.outputTokens, historyMode: r.historyMode, budgetKb: r.budget,
+      invalidFields: r.invalidFields, provenance: r.provenance };
   }
   function settingsFor(spec) {
     let s = null;
     try { s = typeof spec.settings === 'function' ? spec.settings() : null; } catch (_) { s = null; }
     return s && typeof s.provider === 'string' ? { ...ownSettings(), ...s } : ownSettings();
   }
-  // Refine's model list for one provider in this browser (the saved list, the saved model, the built-in default):
-  // what the 🔊 Read Aloud rewrite-model picker offers, and a provider-only override's model.
+  // Refine's model list for one provider in this browser: what the 🔊 Read Aloud rewrite-model
+  // picker offers, and a provider-only override's model. The saved list (or the built-in
+  // catalogue) comes from the one resolver; the saved model and the shared default join when
+  // the list lacks them, so an explicit override stays selectable.
   function refineModels(p) {
-    let list = [];
-    try { const a = JSON.parse(setting('refine_' + p + '_models_list', '[]')); if (Array.isArray(a)) list = a.filter(m => typeof m === 'string' && m.trim()); } catch (_) {}
+    const list = opcRefineResolver.catalogueFor(resolverStorage, p).catalogue.slice();
     for (const m of [setting('refine_' + p + '_model'), DEFAULT_MODELS[p]]) if (m && m.trim() && !list.includes(m)) list.push(m);
     return list;
   }
@@ -124,7 +128,7 @@
         'Return ONLY the spoken version of the <message> part, with no recap, part label or invented facts.',
         '<spoken-before>', '{{spoken_before}}', '</spoken-before>'].join('\n');
     }
-    return opcRefineCore.buildRequest({ transcription: text, history, historyBoundaries: history.trim() ? historyBoundaries : [], dictionaryTerms: [],
+    return opcRefineCore.buildRequest({ transcription: text, history, historyBoundaries: history.trim() ? historyBoundaries : [],
       draftBefore: spokenBefore, draftAfter: messageAfter,
       wrappers: { before: [before, '{{spoken_before}}'], after: [READ_ALOUD_MESSAGE_AFTER_PREAMBLE, '{{message_after}}'] },
       parts: { system: partSet.read_aloud_system, context: partSet.read_aloud_context, finalfence: partSet.read_aloud_finalfence,
@@ -401,7 +405,7 @@
         if (!noContext && spec.contextQuery) {
           progress('context', 'Reading the conversation before this message…');
           const q = new URLSearchParams({ ...spec.contextQuery, historyMode: s.historyMode });
-          if (s.historyMode === 'budgeted') q.set('budgetBytes', String(Math.max(5, Math.min(400, Number(s.budgetKb) || 50)) * 1024));
+          if (s.historyMode === 'budgeted') q.set('budgetBytes', String((Number(s.budgetKb) || 50) * 1024));  // resolver-resolved valid; no clamp here anymore
           try { ctx = await api('GET', '/api/read-aloud/context?' + q, null, job.controller.signal); }
           catch (e) {
             if (job.controller.signal.aborted) throw e;

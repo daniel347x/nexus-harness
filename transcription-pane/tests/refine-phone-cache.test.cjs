@@ -58,7 +58,7 @@ function phoneFixture({hold=false}={}) {
       return new Promise(resolve=>{ releaseProvider=()=>resolve(provider()); });
     }};
   vm.createContext(ctx);
-  vm.runInContext(read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
+  vm.runInContext(read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
   ctx.phone.state.target=target;ctx.phone.state.selected=target.executionId;
   const words = () => ({draft:el('m-draft').value, original:el('m-original').value, stored:store.get('pane_m_v1:original')});
   return {ctx,el,store,requests,bodies,urls,pin,target,words,
@@ -252,4 +252,15 @@ test('a Manager-list refresh rebinding the fresh row while the provider is held 
   f.release();
   assert.equal(await pending, 'applied', f.el('m-status').textContent);
   assert.equal(f.el('m-draft').value,'clean');
+});
+
+test('U32: the phone resolves its Refine model and parts through the one resolver', async()=>{
+  const f=phoneFixture(); await f.refine();
+  assert.equal(f.bodies[0].model,'claude-opus-5-5','a fresh origin takes the shared default, as before');
+  assert.match(f.bodies[0].system[0].text,/RAW VOICE-DICTATED/,'the four parts resolve as on the desktop');
+  f.store.set('refine_anthropic_model','claude-my-own-tuned'); await f.refine();
+  assert.equal(f.bodies[1].model,'claude-my-own-tuned','a saved model id is an explicit override, catalogue or not');
+  f.store.delete('refine_anthropic_model'); f.store.set('refine_anthropic_models_list','["claude-haiku-4-5"]');
+  await f.refine();
+  assert.equal(f.bodies[2].model,'claude-opus-5-5','no saved model: the shared default, no longer the list head');
 });

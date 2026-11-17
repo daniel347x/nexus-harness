@@ -31,7 +31,7 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const files=await Promise.all(['m.html','m.css','glare.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
-      'refine-defaults.js','refine-core.js','refine-view.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
+      'refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
       '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','tool-reading.js','marks.js','seen-latest.js','vendor/highlight.min.js','diff-view.js',
       'quota-halt.js','manager-order.js','status-toast.js','m.js','rounds-timing.js'].map(read));
     const [html,css,glareCss,toastCss,...scripts]=files,timing=scripts.pop(),app=scripts.pop();

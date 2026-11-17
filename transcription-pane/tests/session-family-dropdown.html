@@ -10,7 +10,7 @@
   const ask=async(kind,payload)=>{const token=++serial;window[kind+'Request']={...payload,token};await until(()=>window[kind+'Applied']===token,kind);};
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,app,defaults,refineCore,refineView,ocJournal,drafts,historyHTML,historyJS,css,order]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-view.js','opencode-manager.js','drafts.js','sessions.html','sessions.js','sessions.css','manager-order.js'].map(read));
+    const [html,app,defaults,refineCore,refineSettings,refineView,ocJournal,drafts,historyHTML,historyJS,css,order]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','opencode-manager.js','drafts.js','sessions.html','sessions.js','sessions.css','manager-order.js'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),scripts=parts=>parts.map(s=>'<script>'+safe(s)+'<\/script>').join('');
@@ -69,7 +69,7 @@
     if(!app.includes(notify)||!historyJS.includes('function openManagerRow(row) {'))throw Error('fixture instrumentation seam changed');
     const frame=document.getElementById('pane');
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>scripts([mock('editor',false),defaults,refineCore,refineView,ocJournal,drafts,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
+      .replace('</body>',()=>scripts([mock('editor',false),defaults,refineCore,refineSettings,refineView,ocJournal,drafts,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
         '\nfixture.api={state,setBackend,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
     await new Promise(r=>frame.onload=r);await frames();
     const w=frame.contentWindow,d=w.document,editor=w.fixture.api;editor.setBackend('claude');

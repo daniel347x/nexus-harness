@@ -250,12 +250,8 @@
     <!-- 🔊 Read Aloud settings beside its prompt parts (read-aloud.js settingsPanel; read only when opened). -->
     <div id="read-aloud-settings" data-read-aloud-settings></div>
 
-    <h4>📖 Dictionary <span id="dict-count" class="dim"></span></h4>
-    <div class="row small">
-      <input id="dict-file" type="file" accept=".json,.txt">
-      <button id="dict-save" class="mini">Save pasted list</button>
-    </div>
-    <textarea id="dict-text" class="code" rows="4" placeholder='["GLIMPSE", "AcmeCorp", "read_text_snippet"]'></textarea>
+    <!-- The deprecated 📖 Dictionary (protected-terms) section is gone: Dan's ruling, 2026-11-01.
+         An old saved refine_dictionary value stays inert; imports quietly ignore it. -->
 
     <h4>⇪ Import settings from the TypingMind widget</h4>
     <div class="small dim">In TypingMind, open DevTools (F12) → Console, paste this, press Enter. It copies your Refine settings (keys included) to the clipboard and answers "Copied N Refine settings: …". Then paste below straight away, before you copy anything else.</div>
@@ -297,6 +293,7 @@
 
   <script src="refine-defaults.js"></script>
   <script src="refine-core.js"></script>
+  <script src="refine-settings.js"></script>
   <script src="read-aloud.js"></script>
   <script src="refine-view.js"></script>
   <script src="opencode-manager.js"></script>
