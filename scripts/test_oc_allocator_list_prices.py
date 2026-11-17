@@ -122,6 +122,24 @@ def test_prime27_native_schedule_wins_over_an_alias_with_only_dollars():
     assert rate["label"] == "unmeasured"
 
 
+def test_prime27_documentation_maintainer_borrows_only_the_list_fallback_profile():
+    data = json.loads(FIXTURE.read_text())["bootstrap"]
+    context = {"rates": {"rows": [], "bootstrap": data}}
+    native = window("chatgpt:personal")
+    rate = evaluator._rate("gpt-fixture@max", "documentation maintainer", "prose_writers",
+                           native, {}, context)
+    assert rate["mean"] == pytest.approx(2)
+    assert rate["label"] == "unmeasured"
+    assert "profile borrowed from the prose worker block" in rate["fallback"]
+    # An observed own-role profile wins; the fallback never changes attribution.
+    data["tokens_per_hour"]["documentation maintainer"] = {"input_uncached": 100000}
+    own = evaluator._rate("gpt-fixture@max", "documentation maintainer", "prose_writers",
+                          native, {}, context)
+    assert own["mean"] == pytest.approx(.056)
+    assert "profile borrowed" not in own["fallback"]
+    assert "documentation maintainer" not in data["tokens_per_hour"]["block:implementers"]
+
+
 @pytest.mark.parametrize("token_class", ["cache_write", "cache_read"])
 def test_prime27_unpublished_cache_class_uses_input_price_visibly(token_class):
     w, c, r, s = inputs()

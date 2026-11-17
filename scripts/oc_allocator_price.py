@@ -250,15 +250,21 @@ def _multiplier(program, window, context):
 #   id=oc-allocator-price@list_rate,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prices missing cells from target-native schedules before dollar aliases; observed block tokens and visible unpublished cache substitutions keep published rates and account-local conversions authoritative.,
+#   comment=Prices missing cells from target-native schedules before dollar aliases; documentation maintainers may borrow the observed prose worker profile and every cache or profile substitution stays visible.,
 # ]
 def _list_rate(seat, role, ladder, window, context):
-    """Prefer the native schedule and name unpublished cache-class substitutions."""
+    """Prefer native schedules and name approved profile or cache substitutions."""
     rates = context.get("rates") or {}
     bootstrap = rates.get("bootstrap", {}) if isinstance(rates, dict) else {}
     listing = (context.get("list_prices") or {}).get(seat) or {}
     profiles = context.get("tokens_per_hour") or bootstrap.get("tokens_per_hour", {})
     tokens = profiles.get(role) or profiles.get(_role(role))
+    substitutions = []
+    if not tokens and _role(role) == "documentation maintainer":
+        tokens = profiles.get("prose worker") or profiles.get("block:implementers")
+        if tokens:
+            substitutions.append("profile borrowed from the prose worker block "
+                                 "(documentation maintainer has no profile of its own)")
     if not tokens and bootstrap:
         from allocator_telemetry import _block
         tokens = profiles.get("block:" + _block(_role(role)))
@@ -276,7 +282,6 @@ def _list_rate(seat, role, ladder, window, context):
         factor = bootstrap.get("usd_to_native", {}).get(window["account"], {}).get("factor")
         if factor:
             native = {key: value * factor for key, value in listing.get("usd", {}).items()}
-    substitutions = []
     if tokens and "input_uncached" in native:
         for key, noun in (("cache_write", "cache writes"), ("cache_read", "cache reads")):
             if tokens.get(key) and key not in native:
