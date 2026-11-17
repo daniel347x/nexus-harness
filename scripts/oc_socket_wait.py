@@ -31,6 +31,9 @@ import re
 import time
 from typing import Callable
 
+from workflowy_invocation import (ObservationBudget, ObservationBudgetExpired, check_observation_budget,
+                                  current_observation_budget, observer_recovery_budget)
+
 POLL_S = 90.0           # one socket read per this many seconds (Workflowy is gentle-only: heavy calls locked Dan out)
 LAP_S = 5.0             # the handed-over check between reads (a file read, oc_doorbell)
 START_GRACE_S = 600.0   # a socket this young may still be waiting for its subagent to start: never "needs attention"
@@ -106,11 +109,13 @@ def _gone(msg: str) -> bool:
 
 def read_socket(handle: str) -> str:
     """The socket's whole note text by ONE node.read (the Workflowy client). SocketGone when no node carries the
-    handle; any other failure raises."""
+    handle; any other failure raises. Initialization/read recovery inherits the observer's absolute deadline."""
     from oc_common import Workflowy
 
     async def _read() -> str:
+        check_observation_budget()
         async with Workflowy(lightweight=True) as wf:
+            check_observation_budget()
             return await wf.read_note_text(handle)
     text = asyncio.run(_read())
     msg = _error_message(text)
@@ -230,11 +235,14 @@ def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="
 
 def socket_created(handle: str) -> float | None:
     """When the socket node was created (epoch seconds), from one anchor.point.read size_only (a header, no note);
-    None when the header does not say. SocketGone when no node carries the handle. Once per wait call, never per poll."""
+    None when the header does not say. SocketGone when no node carries the handle. Once per wait call, never per poll;
+    setup recovery inherits the same observer deadline as the subsequent watch."""
     from oc_common import Workflowy
 
     async def _read() -> str:
+        check_observation_budget()
         async with Workflowy(lightweight=True) as wf:
+            check_observation_budget()
             return await wf.call("anchor", "point.read", {"node_handle": handle, "size_only": True})
     text = asyncio.run(_read())
     msg = _error_message(text)
@@ -323,7 +331,7 @@ def _first_prompt(sid: str) -> str:
 #   id=oc-socket-wait@watch,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Case 3 of `oc_seat wait --socket` (a Claude manager-quick child, no id): one socket read per 90 s → 0 when a Result/PARTIAL is the newest marker and the note is unchanged on the next read · 4 when no Result and no Manager can still hold the subagent on two reads (after a recheck for sessions) · 2 at --max · 5 at --max when the socket or the host could not be read · 9 handed over (checked every 5 s).,
+#   comment=Watch one socket on a single absolute observer budget inherited through read/reconnect and session handover; recovery expiry is UNKNOWN/rearm never done; unchanged two-read Result/PARTIAL and liveness rules.,
 # ]
 def watch(socket: str, max_s: float, *, read: Callable[[], str], holders: Callable[[], list[tuple[str, str]]],
           created: float | None = None, quota: Callable[[], str | None] | None = None,
@@ -334,20 +342,25 @@ def watch(socket: str, max_s: float, *, read: Callable[[], str], holders: Callab
     """Observe the socket note until done / needs attention, or until max_s; exit codes as above. `read` raises
     SocketGone (exit 1) or anything else (unknown); `holders` raises when the host cannot be read (unknown);
     `recheck(remaining)` runs once before a 4: sessions that appeared on the socket since take over (its exit code),
-    None = still nothing."""
+    None = still nothing. The same absolute budget bounds recovery inside callbacks, not in-flight execution."""
     label = canonical(socket)
     rearm = f"`{hint} wait --socket \"{label}\" --max {max_s:.0f}`"
     t0 = clock()
+    budget = current_observation_budget() or ObservationBudget(t0 + max_s, clock=clock)
+    read_attempted = False
     next_read, prev, quiet, said, unknown, seen_by = t0, None, 0, None, None, []
     while True:
         gone = superseded() if superseded else None
         if gone:
             out(gone)
             return 9
-        if clock() >= next_read:
+        if clock() >= next_read and (not read_attempted or budget.remaining() > 0):
+            read_attempted = True
             next_read = clock() + poll
             try:
-                note, note_err = read(), None
+                with observer_recovery_budget(budget):
+                    budget.check()
+                    note, note_err = read(), None
             except SocketGone as e:
                 raise SystemExit(f"❌ no such socket {label}: {e}") from None
             except Exception as e:  # noqa: BLE001
@@ -373,7 +386,13 @@ def watch(socket: str, max_s: float, *, read: Callable[[], str], holders: Callab
             young = created is not None and wall() - created < START_GRACE_S
             quiet = quiet + 1 if note is not None and not mark and live == [] and not young else 0
             if quiet >= 2:
-                code = recheck(max(0.0, max_s - (clock() - t0))) if recheck else None
+                try:
+                    with observer_recovery_budget(budget):
+                        budget.check()
+                        code = recheck(min(budget.remaining(), max(0.0, max_s - (clock() - t0)))) if recheck else None
+                except ObservationBudgetExpired as e:
+                    unknown = f"the socket/session recheck could not be read ({e})"
+                    break
                 if code is not None:
                     return code
                 out(f"⚠️  {label} NEEDS ATTENTION · no Result or PARTIAL on the socket, and no Manager conversation "
@@ -397,11 +416,14 @@ def watch(socket: str, max_s: float, *, read: Callable[[], str], holders: Callab
                 out(state)
                 said = state
             prev = note
-        if clock() - t0 >= max_s:
+        if clock() - t0 >= max_s or budget.remaining() <= 0:
             if unknown:
                 out(f"❓ {label} UNKNOWN after {max_s:.0f}s: {unknown}. Never treat it as done; read the socket for "
                     f"landed work, and call {rearm} again.")
                 return 5
             out(f"⏳ {label} still running after {max_s:.0f}s — call {rearm} again")
             return 2
-        sleep(max(0.0, min(lap, next_read - clock(), max_s - (clock() - t0))))
+        sleep(max(0.0, min(lap, next_read - clock(), max_s - (clock() - t0), budget.remaining())))
+    out(f"❓ {label} UNKNOWN after {max_s:.0f}s: {unknown}. Never treat it as done; read the socket for "
+        f"landed work, and call {rearm} again.")
+    return 5

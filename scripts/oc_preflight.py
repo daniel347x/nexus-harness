@@ -75,7 +75,8 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              first|check`, `Support planner: check`) covers it; a plain spine needs no planner line.
   prior   the newest registry row's session is idle (a busy prior conductor must not be superseded — [ap:O2QNOF] §6),
              on either backend (a Claude Code row is asked on the Claude host: busy, background waits, a scheduled
-             recovery or unknown ownership = not idle), and no OLDER row's session of either backend is still running
+             recovery or unknown ownership = not idle), and no OLDER row's session of either backend is still running;
+             a stopped Claude predecessor with only background tasks warns instead (its successor owns its workers)
   claude   when the Conductor (--model, else a Claude Code newest registry row) or any cast/seats row runs on Claude
              Code (anthropic/*): the Claude host answers with the seat interface, the Max quota guard would admit a
              launch now, busy seats vs the cap (a note); each Claude row names its level (❌ if not: fixed at launch)
@@ -1110,7 +1111,8 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
     """Registry rows OTHER than the newest live one whose session may still be running, on either backend → [(label,
     why)]: the one-active-Conductor rule ([ap:O2QNOF] §6) holds across OpenCode and the Claude host. A Claude-bound
     row is asked on the host (busy, background waits, a scheduled recovery or unknown ownership = running); a host
-    that does not answer leaves it unknown, which is not idle. Full host records use the shared page reader."""
+    that does not answer leaves it unknown, which is not idle. A stopped predecessor with only background tasks
+    prints one warning instead of a failure, using the same exception as launch. Full records use the shared page reader."""
     found: list[tuple[str, str]] = []
     others = [x for x in rows if row_binding(x) and x is not live_row and row_backend(x) in ("opencode", "claude")]
     records: dict | None = None
@@ -1136,6 +1138,11 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
             found.append((label + " (Claude Code)", f"the Claude host cannot say ({problem})"))
         elif sid in records and oc_backend.seat_busy(records[sid]):
             rec = records[sid]
+            from oc_launch import stopped_background_warning
+            warning = stopped_background_warning(x, rec, rows)
+            if warning:
+                print(f"⚠️ {warning}")
+                continue
             found.append((label + " (Claude Code)", "; ".join(oc_claude.busy_reasons(rec))
                           or ("a scheduled recovery" if rec.get("pending_recovery")
                               else f"state {rec.get('state')}, owner {rec.get('owner')}")))

@@ -40,6 +40,16 @@ def _words(value):
     return str(value).replace("_", " ")
 
 
+def _lines(value):
+    return f"{value} {'line' if value in (1, '1') else 'lines'}"
+
+
+def _local_times(text):
+    """Project dated UTC display text locally; do not rewrite the saved look."""
+    return re.sub(r"\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})? UTC\b",
+                  lambda m: _when(m[0].replace(" UTC", "+00:00")), text)
+
+
 def _number(value):
     return "?" if value is None else f"{value:,.2f}".rstrip("0").rstrip(".")
 
@@ -290,35 +300,122 @@ def _note_lines(notes):
     return result
 
 
-def _dry_paragraph(allocation):
+# @beacon[
+#   id=oc-allocator-cockpit@dry_paragraph,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Summarizes observed-to-proposed changes in short sentences without repeating why lines; legacy prose keeps its facts with local timestamps and complete reasons remain above.,
+# ]
+def _dry_paragraph(allocation, compiled_index=None):
+    """Summarize proposals briefly; full reasons and login recommendations stay above."""
+    proposals = []
+    observed_any = False
+    for row in allocation.get("programs") or []:
+        observed = _observation(row, (compiled_index or {}).get(_key(row), {}))
+        if not observed.get("state") and observed.get("lines") is None:
+            continue
+        observed_any = True
+        name = row.get("words") or _key(row)
+        if _would(row, observed):
+            if row.get("state") == "running":
+                proposals.append(f"I would run {name} at {_lines(row.get('lines', '?'))}" +
+                                 (f" instead of {_lines(observed['lines'])}." if observed.get("lines") is not None else "."))
+            elif row.get("state") == "waiting":
+                wait = row.get("wait") or {}
+                proposals.append(f"I would wait to resume {name}" +
+                                 (f" until {_when(wait['until'])}." if wait.get("until") else "."))
+            else:
+                proposals.append(f"I {_would(row, observed)} {name}.")
+        elif (row.get("changes") or
+              any(k in observed and row.get(k) is not None and row.get(k) != observed[k]
+                  for k in ("seats", "role_seats", "audit_level", "final_audit"))):
+            proposals.append(f"I would change {name}'s seats or audit settings; the details are above.")
+    if observed_any and allocation.get("mode", "dry_run") in ("dry_run", "frozen"):
+        return "This is a dry run: nothing was sent or launched. " + (
+            " ".join(proposals) if proposals else "The recorded allocation would stay as it is.")
     paragraph = allocation.get("dry_run_paragraph") or allocation.get("dry_run")
     if isinstance(paragraph, str):
-        return " ".join(paragraph.split())
+        return _local_times(" ".join(paragraph.split()))
     for note in allocation.get("notes") or []:
         if isinstance(note, str) and note.lower().startswith("dry run"):
-            return " ".join(note.split())
+            return _local_times(" ".join(note.split()))
     changes = []
     for row in allocation.get("programs") or []:
         for change in row.get("changes") or []:
-            changes.append(f"{row.get('words') or _key(row)}: {_text(change)} because "
-                           f"{row.get('why') or 'the look did not record a reason'}")
+            changes.append(f"{row.get('words') or _key(row)}: {_text(change)}")
     return ("In this dry run, nothing was sent. It would change " + "; ".join(changes) + "."
             if changes else "In this dry run, nothing was sent. The look records no changes to send.")
+
+
+def _observation(row, compiled):
+    """Only saved observations count as facts in a nonacting view."""
+    if row.get("observed") is not None:
+        return row["observed"]
+    current = compiled.get("current") or {}
+    return {**current, "state": current.get("state", compiled.get("state"))}
+
+
+def _would(row, observed):
+    state, lines = row.get("state"), row.get("lines")
+    if state == observed.get("state") and lines == observed.get("lines"):
+        return ""
+    if state == "running":
+        return f"would run {_lines(lines)}"
+    return {"paused": "would pause", "waiting": "would wait", "held": "would hold",
+            "queued": "would queue", "halted": "would halt"}.get(state, f"would be {_words(state)}")
+
+
+def _dry_headline(allocation, compiled_index):
+    rows = allocation.get("programs") or []
+    observed = [_observation(row, compiled_index.get(_key(row), {})) for row in rows]
+    known = [o for o in observed if o.get("state")]
+    running = sum(o["state"] == "running" for o in known)
+    facts = f"{running} running, {len(known) - running} waiting"
+    if len(known) != len(rows):
+        facts += f", {len(rows) - len(known)} observed states not recorded"
+    proposal = allocation.get("headline") or "the look did not record a headline"
+    return facts + " · dry run would leave " + proposal
+
+
+def _wait_text(wait):
+    """A saved wait is a sentence, not a clause pasted after an extra 'for'."""
+    target = wait.get("for") or _words(wait.get("reason", "reason not recorded"))
+    target = re.sub(r"(\S+)/(\w+) has room",
+                    lambda m: f"{m[1]}'s {_words(m[2])} room", target)
+    target = re.sub(r"(\S+)/(\w+)", lambda m: f"{m[1]}'s {_words(m[2])} window", target)
+    join = "because" if re.search(r"\bran\b|\bis lowest\b", target) else "for"
+    return (f"waits until {_when(wait.get('until'))} {join} {target.rstrip('.')}"
+            f" ({_words(wait.get('reason', 'reason not recorded'))}).")
+
+
+def _audit_comparison(program="PROGRAM"):
+    target = json.dumps(program) if program != "PROGRAM" else program
+    return f"Compare audits: oc.sh allocator price --program {target} --vary audit_level=light,standard,thorough"
 
 
 # @beacon[
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Renders recorded reasons actual seat differences and landing burn labels; one grouped Note block retains every role model program and label while live pool readings and states stay unchanged.,
+#   comment=Separates observed facts from dry-run proposals with singular lines sentence waits local display times and a short summary; retains every reason seat and grouped note fact plus one audit comparison pointer.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render §6.7.2 with lossless grouped notes and actual seat identities, without I/O."""
+    """Render observed facts and proposals in local human wording, with lossless notes and no I/O."""
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
     age = max(0, pools["as_of"] - look) if pools and look is not None else 0
-    headline = allocation.get("headline") or "the look did not record a headline"
+    compiled_index = {}
+    for key, compiled in _program_index(programs).items():
+        saved = state.get("programs", {}).get(key, {})
+        observed = compiled.get("current") or saved
+        if observed.get("observed_lines") is not None:
+            observed = {**observed, "lines": observed["observed_lines"]}
+        compiled_index[key] = {**compiled, "current": observed,
+                               "state": compiled.get("state") or saved.get("state")}
+    dry = _mode(allocation, state, index) in ("dry run", "frozen")
+    headline = (_dry_headline(allocation, compiled_index) if dry else
+                allocation.get("headline") or "the look did not record a headline")
     lines = [f"ALLOCATOR · {_when(look)} · {headline}" +
              (f" · last look {_number(age / 60)} min ago" if age > 1800 else "")]
     change = allocation.get("next_change") or {}
@@ -326,7 +423,6 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
                  f" · why: {change.get('why', 'not recorded')}")
     lines.extend(_pool_lines(pools) if pools is not None else _recorded_pools(allocation))
     lines.append("PROGRAMS · class · care · lines · seats different from cast · pace · finishes")
-    compiled_index = _program_index(programs)
     for row in allocation.get("programs") or []:
         key = _key(row)
         compiled = compiled_index.get(key, {})
@@ -338,9 +434,16 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         if row.get("final_audit"):
             audit_text += " and final"
         state_text = _words(row.get("state", "state not recorded"))
+        line_text = _lines(row.get("lines", "?"))
+        if dry:
+            observed = _observation(row, compiled)
+            state_text = _words(observed.get("state") or "observed state not recorded")
+            line_text = _lines(observed.get("lines", "?"))
+            if would := _would(row, observed):
+                line_text += f" · {would}"
         lines.append(f"{_name(key, index)} · {row.get('class', compiled.get('class', 'class not recorded'))}"
                      f" · {row.get('care', compiled.get('care', 'care not recorded'))}"
-                     f" · {row.get('lines', '?')} lines · {_seats(row, compiled)}{audit_text}"
+                     f" · {line_text} · {_seats(row, compiled)}{audit_text}"
                      f" · {pace_text} · finishes {_finish(row)} · {state_text}")
         choices = row.get("to_change_it") or []
         consequence = "; ".join(_text(c) for c in choices) or "options not recorded"
@@ -352,11 +455,12 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         lines.append(f"  why: {reason} · to change it: {consequence}")
     if not allocation.get("programs"):
         lines.append("Program choices not recorded in this look.")
+    if not any("oc.sh allocator price" in _text(note) and "--vary audit_level=" in _text(note)
+               for note in allocation.get("notes") or []):
+        lines.append(_audit_comparison())
     lines.append("WAITING" + ("" if allocation.get("waiting") else " · none"))
     for wait in allocation.get("waiting") or []:
-        lines.append(f"{_name(_key(wait), index)} waits until {_when(wait.get('until'))}"
-                     f" for {wait.get('for') or _words(wait.get('reason', 'reason not recorded'))}"
-                     f" · {_words(wait.get('reason', 'reason not recorded'))}")
+        lines.append(f"{_name(_key(wait), index)} {_wait_text(wait)}")
     lines.append("DUE NEXT" + ("" if allocation.get("due_next") else " · none"))
     for due in allocation.get("due_next") or []:
         delivery = due.get("delivery_state") or (due.get("receipt") or {}).get("delivery_state")
@@ -365,7 +469,7 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         if not due.get("sent"):
             pending = "not sent"
         lines.append(f"{_name(_key(due), index)} · {due.get('change', 'change not recorded')}"
-                     f" · {due.get('at', 'boundary not recorded')} · {pending}"
+                     f" · {_when(due.get('at', 'boundary not recorded'))} · {pending}"
                      + (f" at {_when(due['sent'])}" if due.get("sent") else ""))
     lines.append("NEEDS YOU" + ("" if allocation.get("needs_you") else " · nothing"))
     lines.extend(_text(item) for item in allocation.get("needs_you") or [])
@@ -382,11 +486,11 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
     for note in _note_lines(notes):
         if note.lower().startswith("dry run"):
             continue
-        lines.append(f"Note: {note}")
+        lines.append(f"Note: {_local_times(note)}")
     mode = _mode(allocation, state, index)
     lines.append(f"MODE · {mode}")
     if mode in ("dry run", "frozen"):
-        lines.append(_dry_paragraph(allocation))
+        lines.append(_dry_paragraph(allocation, compiled_index))
     return "\n".join(lines) + "\n"
 
 
@@ -469,6 +573,11 @@ def _statements_missing(receipt, verb):
 
 def _record_view(record, allocation):
     view = copy.deepcopy(allocation)
+    problem_index = _program_index(record.get("problem") or {})
+    for row in view.get("programs") or []:
+        program = problem_index.get(_key(row), {})
+        if program.get("current") is not None:
+            row["observed"] = _observation({}, program)
     if record.get("paragraph"):
         view.setdefault("dry_run_paragraph", record["paragraph"])
     if not view.get("last_changes"):
@@ -535,10 +644,10 @@ def _find_program(program, allocation):
 #   id=oc-allocator-cockpit@why,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains one recorded choice with actual seat identities and the shared once-only grouped notes plus its setting rule reading time and break-even; no file writes or commands.,
+#   comment=Explains a recorded choice with actual seat identities sentence waits local note times and one audit comparison pointer beside its corrections; keeps grouped notes and performs no writes or commands.,
 # ]
 def why(args):
-    """Explain the recorded decision with the cockpit's same lossless Note block."""
+    """Explain the recorded choice in local human wording with the same complete Note block."""
     state, record, allocation, _, gaps = _latest(_directory())
     row = _find_program(args.program, allocation)
     if not row:
@@ -548,12 +657,12 @@ def why(args):
     print(f"{row.get('words') or _key(row)} · look {_when(allocation.get('look'))}"
           f" · decided by {allocation.get('decider', 'not recorded')}")
     print(f"Your setting: class {row.get('class', 'not recorded')}"
-          f" · care {row.get('care', 'not recorded')} · {row.get('lines', '?')} lines")
+          f" · care {row.get('care', 'not recorded')} · {_lines(row.get('lines', '?'))}")
     print(f"Why: {row.get('why') or 'reason not recorded'}")
     wait = row.get("wait") or next((w for w in allocation.get("waiting") or [] if _key(w) == _key(row)), {})
     if wait:
         print(f"Rule: {_words(wait.get('reason', 'not recorded'))}"
-              f" · waits until {_when(wait.get('until'))} for {wait.get('for', 'reason not recorded')}")
+              f" · {_wait_text(wait)}")
     print(f"Break-even: {row.get('break_even') or 'not recorded in this look'}")
     compiled = _program_index(record.get("compiled_programs") or record.get("problem") or {}).get(_key(row), {})
     print("Seats different from cast: " + _seats(row, compiled))
@@ -583,8 +692,11 @@ def why(args):
         print(f"Undo holds its previous allocation until {_when(saved['pinned_until'])}")
     print("To change it: " + ("; ".join(_text(v) for v in row.get("to_change_it") or []) or
                               "options not recorded"))
+    if not any("oc.sh allocator price" in _text(note) and "--vary audit_level=" in _text(note)
+               for note in allocation.get("notes") or []):
+        print(_audit_comparison(_key(row)))
     for note in _note_lines([*(allocation.get("notes") or []), *gaps]):
-        print("Note: " + note)
+        print("Note: " + _local_times(note))
     return 0
 
 
@@ -606,11 +718,39 @@ def _problem(record, path):
     return copy.deepcopy(record.get("problem") or {})
 
 
-def _plan(row):
-    return {k: copy.deepcopy(row[k]) for k in (
+# @beacon[
+#   id=oc-allocator-cockpit@plan,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Completes saved plans from recorded cast roles then observed and selected ladder seats; null audits use the compiled level or standard without choosing preferred alternatives.,
+# ]
+def _plan(row, program=None):
+    """Complete a saved choice from its observed seats and cast, not preferred alternatives."""
+    program = program or {}
+    plan = {k: copy.deepcopy(row[k]) for k in (
         "lines", "audit_level", "final_audit", "seats", "role_seats", "wait_until", "logins", "accounts")
             if k in row} | {"program": _key(row),
-                           "wait_until": (row.get("wait") or {}).get("until")}
+                            "wait_until": (row.get("wait") or {}).get("until")}
+    if not plan.get("audit_level"):
+        plan["audit_level"] = program.get("audit_level_fixed") or program.get("audit_level") or "standard"
+    norm = lambda role: " ".join(str(role).replace("_", " ").replace("-", " ").casefold().split())
+    seats, role_seats = {}, {}
+    current = program.get("current") or {}
+    for name, block in (program.get("ladders") or {}).items():
+        cast = [copy.deepcopy(s) for s in program.get("cast") or []
+                if norm(s.get("role") or s.get("seat_role")) in {norm(r) for r in block.get("roles", [])}]
+        if cast:
+            seats[name] = cast if name == "implementers" else cast[0]
+            # A shared ladder can have different cast seats for its individual roles.
+            if name != "implementers" and name not in (current.get("seats") or {}) and name not in (row.get("seats") or {}):
+                for seat in cast[1:]:
+                    role_seats[seat.get("role") or seat["seat_role"]] = seat
+    seats.update(copy.deepcopy(current.get("seats") or {}))
+    seats.update(plan.get("seats") or {})
+    role_seats.update(copy.deepcopy(current.get("role_seats") or {}))
+    role_seats.update(plan.get("role_seats") or {})
+    plan.update(seats=seats, role_seats=role_seats)
+    return plan
 
 
 def _price_text(tag):
@@ -643,10 +783,10 @@ def _price_text(tag):
 #   id=oc-allocator-cockpit@what_if,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Recompiles only the changed program from recorded statements and re-solves the saved problem with its original decider then prices both plans on recorded evaluator inputs without any write or command.,
+#   comment=Re-solves the saved problem and prices complete recorded casts plus observed and selected seats; labels compiled or standard audit fallbacks and uses local times and singular lines without writes.,
 # ]
 def what_if(args):
-    """A counterfactual on a snapshot; never a second live-input pipeline."""
+    """Price complete saved choices and labelled audit defaults; never rebuild live inputs."""
     _, record, allocation, path, _ = _latest(_directory())
     before = _find_program(args.program, allocation)
     if not before:
@@ -735,14 +875,19 @@ def what_if(args):
     if after is None:
         print("what-if: the decider did not return this program")
         return 2
-    tags = [evaluator.price(_plan(row), {**context, "program": program}) if row.get("lines", 0) > 0 else None
-            for row, program in ((before, original_program), (after, changed))]
+    pairs = ((before, original_program), (after, changed))
+    plans = [_plan(row, program) for row, program in pairs]
+    tags = [evaluator.price(plan, {**context, "program": program}) if row.get("lines", 0) > 0 else None
+            for plan, (row, program) in zip(plans, pairs)]
     print(f"What if {before.get('words') or args.program} had {args.change}?"
           f" · same inputs as {_when(allocation.get('look'))} · nothing changed")
-    print(f"Decision: {after.get('lines', '?')} lines · {_seats(after, changed)}"
+    print(f"Decision: {_lines(after.get('lines', '?'))} · {_seats(after, changed)}"
           f" · why: {after.get('why', 'reason not recorded')}")
-    for title, tag in zip(("As recorded", "What if"), tags):
+    for title, tag, plan, (row, program) in zip(("As recorded", "What if"), tags, plans, pairs):
         print(f"{title}: {_price_text(tag) if tag is not None else '0 lines; no active plan to price'}")
+        if tag is not None and not row.get("audit_level"):
+            source = "compiled program" if program.get("audit_level_fixed") or program.get("audit_level") else "language default"
+            print(f"  Audit: {plan['audit_level']} ({source}; not recorded on the choice)")
     print("~ prior; ? unmeasured. All rates, windows, multipliers and time are the recorded look's inputs.")
     return 0
 
@@ -774,12 +919,15 @@ def correction(args):
 #   id=oc-allocator-cockpit@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Parses cockpit-only verbs for the allocator dispatcher with lazy gate imports and no Workflowy client in the fast path.,
+#   comment=Parses cockpit verbs with the same one-line description in their parent and per-verb help; lazy gate imports and the fast path still open no Workflowy client.,
 # ]
 def main(argv=None):
+    """Give each cockpit verb its own help description without importing its handler's dependencies."""
     parser = argparse.ArgumentParser(prog="oc.sh allocator", description=__doc__)
     verbs = parser.add_subparsers(dest="verb", required=True)
-    show = verbs.add_parser("status", help="the latest decision, every pool and what changes next")
+    def command(name, description):
+        return verbs.add_parser(name, help=description, description=description)
+    show = command("status", "the latest decision, every pool and what changes next")
     from oc_allocator import _read_options
     _read_options(show)
     show.add_argument("--now", type=float, help="snapshot epoch time for fixtures")
@@ -787,24 +935,24 @@ def main(argv=None):
     show.add_argument("--json", action="store_true", help="existing pools, allocation and state schemas")
     show.add_argument("--publish", action="store_true", help="publish through allocator_statements")
     show.set_defaults(handler=status)
-    explain = verbs.add_parser("why", help="the setting, rule, reading and break-even of a recorded choice")
+    explain = command("why", "the setting, rule, reading and break-even of a recorded choice")
     explain.add_argument("program")
     explain.set_defaults(handler=why)
-    counter = verbs.add_parser("what-if", help="re-solve the recorded problem; change nothing anywhere")
+    counter = command("what-if", "re-solve the recorded problem; change nothing anywhere")
     counter.add_argument("program")
     counter.add_argument("change", help="class=important, care=open or lines=3")
     counter.set_defaults(handler=what_if)
-    pin = verbs.add_parser("pin", help="keep one program ladder or role on its cast")
+    pin = command("pin", "keep one program ladder or role on its cast")
     pin.add_argument("program")
     pin.add_argument("ladder")
     pin.add_argument("off", nargs="?", choices=["off"])
-    never = verbs.add_parser("never", help="remove a seat from a ladder, group or role on the ladders page")
+    never = command("never", "remove a seat from a ladder, group or role on the ladders page")
     never.add_argument("seat")
     never.add_argument("target")
-    hold = verbs.add_parser("hold", help="fix one program's lines, or lift the hold with off")
+    hold = command("hold", "fix one program's lines, or lift the hold with off")
     hold.add_argument("program")
     hold.add_argument("lines")
-    setting = verbs.add_parser("set", help="change just one program's class or care")
+    setting = command("set", "change just one program's class or care")
     setting.add_argument("program")
     setting.add_argument("key", choices=["class", "care"])
     setting.add_argument("value")

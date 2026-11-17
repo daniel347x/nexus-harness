@@ -267,8 +267,15 @@ def _exceptions(policy, block, roles, groups):
     return result
 
 
+# @beacon[
+#   id=oc-allocator-compile@admit,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Admits cast or named seats through care and standing rules; reports when care empties a resolved only list without changing its permissions.,
+# ]
 def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
-           where, company, deciding, cash_routes, sensitive=False):
+           where, company, deciding, cash_routes, sensitive=False, *, notes=None, program_words=None):
+    """Keep admission order; diagnose care-empty only lists before standing filters."""
     care, importance = care_value(exception.get("care", importance), where)
     strict = importance == 10
     if sensitive:
@@ -296,8 +303,14 @@ def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
             for key, row in additions.items():
                 if "only" not in exception or key in seats:
                     seats.setdefault(key, row)
+        seats = {key: row for key, row in seats.items() if key not in never}
+        before_care = any(row["rating"] < 10 for row in seats.values())
         seats = {key: row for key, row in seats.items()
-                 if key not in never and row["rating"] < 10 and row["rating"] + importance <= 11}
+                 if row["rating"] < 10 and row["rating"] + importance <= 11}
+        if notes is not None and "only" in exception and before_care and not seats:
+            listed = json.dumps(exception["only"], ensure_ascii=False)
+            notes.append(f"{program_words} ({where}): care {care} (importance {importance}) "
+                         f"empties the named only list {listed}.")
         if sensitive:
             seats = {key: row for key, row in seats.items() if rating_tier(row["rating"]) == "preferred"}
     out, removed = [], []
@@ -327,7 +340,7 @@ def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
 #   id=oc-allocator-compile@compile_programs,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compiles ordinal ladders cast variants role overrides and standing filters with stable queue identities and JSON-safe extra YAML text; program care or a strict audits exception pins the audit level and unresolved names stay visible.,
+#   comment=Compiles ladders and role overrides with per-key root queue and default class and care inheritance; preserves audit pins and reports care-empty named lists without changing admission.,
 # ]
 def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     """Compile §6.5.2. No clock read: compiled_at is the statements' read_at.
@@ -341,6 +354,9 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     Rootless entries keep their identity when Dan changes their queue order.
     Extra YAML dates and sets remain printable JSON text or data, never a
     reason to reject an otherwise readable page.
+    Class and care inherit independently: root key, queue key, then default.
+    A correction's new fence never discards the queue's other label. Notes
+    name any block whose resolved only list is emptied by its effective care.
     """
     statements = _jsonable(statements)
     block = statements.get("ladders", {}).get("block") or {}
@@ -370,11 +386,12 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
         data = statements.get("programs", {}).get(root) or {}
         policy = data.get("policy")
         policy = (policy or {}) if data.get("policy_present", bool(policy)) else entry
-        class_name = policy.get("class", LANGUAGE["defaults"]["class"])
+        class_name = policy.get("class", entry.get("class", LANGUAGE["defaults"]["class"]))
         if class_name not in LANGUAGE["classes"]:
             raise ValueError(f"{key}.policy.class: use critical, important, ordinary, or background")
         class_row = LANGUAGE["classes"][class_name]
-        care, importance = care_value(policy.get("care", LANGUAGE["defaults"]["care"]), f"{key}.policy.care")
+        care, importance = care_value(
+            policy.get("care", entry.get("care", LANGUAGE["defaults"]["care"])), f"{key}.policy.care")
         if not roles:
             care, importance = care_value("strict")
         audit_exception = (policy.get("exceptions") or {}).get("audits") or {}
@@ -424,7 +441,7 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
                 exception = {**exception, "care": "strict"}
             args = (rows, mapped, catalog, unresolved, f"{key}.{name}",
                     company, name in deciding, cash_routes)
-            admitted = _admit(base, exception, importance, *args)
+            admitted = _admit(base, exception, importance, *args, notes=notes, program_words=program["words"])
             admitted["exposure"] = definition.get("exposure", 1.0)
             admitted["text"] = {k: copy.deepcopy(v) for k, v in definition.items()
                                 if k not in {*LANGUAGE["tiers"], "ratings", "company_facing", "exposure"}}
@@ -440,7 +457,8 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
                     role_args = (rows, [role], catalog, unresolved, f"{key}.{role}",
                                  company, name in deciding, cash_routes)
                     program["role_overrides"][role] = {
-                        **_admit(base, specific, importance, *role_args), "ladder": name,
+                        **_admit(base, specific, importance, *role_args,
+                                 notes=notes, program_words=program["words"]), "ladder": name,
                         "exposure": admitted["exposure"],
                     }
         for row in rows:

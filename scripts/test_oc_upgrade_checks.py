@@ -471,6 +471,124 @@ def test_workflowy_hook_bypass_reaches_upgrade_exit4(tmp_path):
     assert result.returncode == 4, result.stdout + result.stderr
     assert row_marks(result.stdout)["UP-14"] == "❌"
 
+
+CONNECT_ROUTE = '"/api/experimental/mcp/:server/connect", {\n        params: { server: Schema.String },'
+
+
+@pytest.mark.parametrize(("rel", "old", "new"), [
+    # Method and path are bound together: neither can drift alone.
+    ("protocol/src/groups/mcp.ts", 'HttpApiEndpoint.post("mcp.connect"', 'HttpApiEndpoint.put("mcp.connect"'),
+    ("protocol/src/groups/mcp.ts", '"/api/experimental/mcp/:server/connect"',
+     '"/api/experimental/mcp/:server/reconnect"'),
+    # The route belongs to the exported factory and the API chain the server actually registers.
+    ("protocol/src/groups/mcp.ts", 'HttpApiGroup.make("server.mcp")', 'HttpApiGroup.make("server.mcp2")'),
+    ("protocol/src/groups/mcp.ts", "export const makeMcpGroup", "export const detachedMcpGroup"),
+    ("protocol/src/api.ts", ".add(makeMcpGroup(locationMiddleware))", ".add(McpGroup)"),
+    ("protocol/src/groups/location.ts", 'style: "deepObject", explode: true', 'style: "form", explode: false'),
+    # The same location query the list GET carries.
+    ("protocol/src/groups/mcp.ts", CONNECT_ROUTE + "\n        query: LocationQuery,",
+     CONNECT_ROUTE),
+    # No required request payload.
+    ("protocol/src/groups/mcp.ts", CONNECT_ROUTE,
+     CONNECT_ROUTE + "\n        payload: Schema.Struct({ force: Schema.Boolean }),"),
+    # The NoContent reply the client treats as success.
+    ("protocol/src/groups/mcp.ts", CONNECT_ROUTE + "\n        query: LocationQuery,\n        success: HttpApiSchema.NoContent,",
+     CONNECT_ROUTE + "\n        query: LocationQuery,\n        success: Schema.String,"),
+    # The handler is linked to the route's operation and calls service.connect with the path parameter.
+    ("server/src/handlers/mcp.ts", 'HttpApiBuilder.group(Api, "server.mcp"', 'HttpApiBuilder.group(Api, "server.mcp2"'),
+    ("server/src/handlers/mcp.ts", '        "mcp.connect",', '        "mcp.reconnect",'),
+    ("server/src/handlers/mcp.ts", "yield* notFound(service.connect(ctx.params.server))",
+     "yield* service.connect(ctx.params.server)"),
+    ("server/src/handlers/mcp.ts",
+     "yield* notFound(service.connect(ctx.params.server))\n          return HttpApiSchema.NoContent.make()",
+     "yield* notFound(service.connect(ctx.params.server))\n          return undefined"),
+])
+def test_h4_connect_route_and_handler_mutations_fail_up14(tmp_path, rel, old, new):
+    output = run_checker(mutated_source(tmp_path, rel, old, new)).stdout
+    assert row_marks(output)["UP-14"] == "❌", output
+    assert rel in output
+
+
+def test_h4_route_witness_is_a_scoped_region_not_a_disconnected_occurrence(tmp_path):
+    """An identical string elsewhere in the file must not stand in for the endpoint's own declaration."""
+    packages = copy_fixture(tmp_path / "candidate")
+    path = packages / "protocol/src/groups/mcp.ts"
+    text = path.read_text().replace('HttpApiEndpoint.post("mcp.connect"', 'HttpApiEndpoint.put("mcp.connect"', 1)
+    text += ('\n// reviewed elsewhere: HttpApiEndpoint.post("mcp.connect", '
+             '"/api/experimental/mcp/:server/connect", { query: LocationQuery })\n')
+    path.write_text(text)
+    output = run_checker(packages).stdout
+    assert row_marks(output)["UP-14"] == "❌", output
+    assert "must add the POST mcp.connect route" in output
+
+
+@pytest.mark.parametrize("rel", [
+    "protocol/src/groups/mcp.ts", "protocol/src/groups/location.ts", "protocol/src/api.ts",
+    "server/src/handlers/mcp.ts",
+])
+def test_h4_missing_connect_sources_cannot_be_green(tmp_path, rel):
+    packages = copy_fixture(tmp_path / "candidate")
+    (packages / rel).unlink()
+    output = run_checker(packages).stdout
+    assert row_marks(output)["UP-02"] == "❌", output
+    assert rel in output
+
+
+@pytest.mark.parametrize("kind", ["route", "handler", "registration"])
+def test_h4_detached_declaration_cannot_replace_registered_operation(tmp_path, kind):
+    packages = copy_fixture(tmp_path / "candidate")
+    if kind == "route":
+        path = packages / "protocol/src/groups/mcp.ts"
+        text = path.read_text()
+        start = text.index('    .add(\n      HttpApiEndpoint.post("mcp.connect"')
+        end = text.index("    .add(", start + 1)
+        removed = text[start:end]
+        text = text[:start] + text[end:]
+        text += '\nexport const Detached = HttpApiGroup.make("other")\n' + removed
+    elif kind == "registration":
+        path = packages / "protocol/src/api.ts"
+        text = path.read_text()
+        text = text.replace("    .add(makeMcpGroup(locationMiddleware))\n", "")
+        text += '\nexport const Detached = makeMcpGroup\n'
+    else:
+        path = packages / "server/src/handlers/mcp.ts"
+        text = path.read_text()
+        start = text.index('      .handle(\n        "mcp.connect",')
+        end = text.index("      .handle(", start + 1)
+        removed = text[start:end]
+        text = text[:start] + text[end:]
+        text += '\nexport const Detached = handlers\n' + removed
+    path.write_text(text)
+    output = run_checker(packages).stdout
+    assert row_marks(output)["UP-14"] == "❌", output
+
+
+@pytest.mark.parametrize("kind", ["route", "handler", "registration"])
+def test_h4_commented_declaration_cannot_replace_registered_operation(tmp_path, kind):
+    """Commented route, registration and handler text is not an active source witness."""
+    packages = copy_fixture(tmp_path / "candidate")
+    if kind == "registration":
+        path = packages / "protocol/src/api.ts"
+        text = path.read_text().replace("    .add(makeMcpGroup(locationMiddleware))",
+                                        "    // .add(makeMcpGroup(locationMiddleware))")
+    else:
+        if kind == "route":
+            path = packages / "protocol/src/groups/mcp.ts"
+            start_marker = '    .add(\n      HttpApiEndpoint.post("mcp.connect"'
+            end_marker = "    .add("
+        else:
+            path = packages / "server/src/handlers/mcp.ts"
+            start_marker = '      .handle(\n        "mcp.connect",'
+            end_marker = "      .handle("
+        text = path.read_text()
+        start = text.index(start_marker)
+        end = text.index(end_marker, start + 1)
+        commented = "\n".join("// " + line for line in text[start:end].split("\n")) + "\n"
+        text = text[:start] + commented + text[end:]
+    path.write_text(text)
+    output = run_checker(packages).stdout
+    assert row_marks(output)["UP-14"] == "❌", output
+
 @pytest.mark.parametrize(("rel", "old", "new", "uid"), [
     ("core/src/session/projector.ts", "? lt(SessionMessageTable.seq, boundary.seq)",
      "? lte(SessionMessageTable.seq, boundary.seq)", "UP-05"),

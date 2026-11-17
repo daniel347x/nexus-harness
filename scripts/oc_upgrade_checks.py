@@ -32,7 +32,10 @@ from pathlib import Path
 REQUIRED_SOURCE_FILES = (
     "protocol/openapi.json",
     "protocol/src/groups/session.ts",
+    "protocol/src/groups/mcp.ts",
+    "protocol/src/groups/location.ts",
     "protocol/src/groups/debug.ts",
+    "protocol/src/api.ts",
     "core/src/session.ts",
     "core/src/session/projector.ts",
     "core/src/session/instruction-state.ts",
@@ -58,6 +61,7 @@ REQUIRED_SOURCE_FILES = (
     "core/src/model.ts",
     "core/src/integration.ts",
     "server/src/handlers/model.ts",
+    "server/src/handlers/mcp.ts",
     "server/src/handlers/debug.ts",
     "server/src/location.ts",
     "schema/src/location.ts",
@@ -1252,14 +1256,22 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
 #   id=oc-upgrade@check_up14,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Checks Workflowy invocation identity's mutable before-hook input through core execution and after-hook identity; guards the MCP fetch seam (FetchHttpClient.Fetch, timeout false), session-expiry recovery and unchanged MCP arguments used by session replay.,
+#   comment=Checks Workflowy hook input, FetchHttpClient.Fetch and session replay; H4 binds the registered makeMcpGroup factory, API registration, location query, bodyless POST/NoContent and matching service.connect handler, rejecting detached or commented declarations.,
 # ]
 def check_up14(rep: Report, src: SourceTree) -> None:
+    """Guard Workflowy key carriage and H4's actual registered connect route on current OpenCode.
+
+    The 2.2 protocol exports makeMcpGroup(locationMiddleware), registered in protocol/api.ts, rather than the old
+    McpGroup constant. The route needs its own POST/location/no-payload/NoContent options and the matching server
+    group must call service.connect. Scoped active-code regions, never a disconnected or commented occurrence.
+    """
     c = rep.check(
-        "UP-14", "SOURCE", "Workflowy invocation identity, hook input consumption and MCP fetch seam",
-        "mcp-fetch-timeout's Workflowy keys and same-key recovery",
-        "plugin/src/promise/tool.ts; core/src/tool.ts; core/src/mcp/{client,connection,index,oauth}.ts",
-        "Workflowy keys may be dropped, rebound or unavailable on reconnect; review the plugin before upgrading",
+        "UP-14", "SOURCE", "Workflowy invocation identity, hook input consumption and MCP fetch/connect seam",
+        "mcp-fetch-timeout's Workflowy keys and same-key recovery; H4's failed-first-connect repair route",
+        "plugin/src/promise/tool.ts; core/src/tool.ts; core/src/mcp/{client,connection,index,oauth}.ts; "
+        "protocol/src/{api.ts,groups/mcp.ts,groups/location.ts}; server/src/handlers/mcp.ts",
+        "Workflowy keys may be dropped, rebound or unavailable on reconnect, or a failed folder connection may lose its "
+        "repair route; review the plugin and the MCP connect contract before upgrading",
         "SOURCE is not candidate-runtime qualification: the isolated node and matching-binary fixtures prove key carriage/replay.",
     )
     before = src.need_window(c, "plugin/src/promise/tool.ts", 'readonly "execute.before": {',
@@ -1315,6 +1327,67 @@ def check_up14(rep: Report, src: SourceTree) -> None:
         "connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID })",
         "target.entry.connection.recovering(target.client, call)",
     ))
+
+    # H4: bind the exported factory's own active expression chain, then its concrete registration in the API chain.
+    factory, factory_locus = src.window("protocol/src/groups/mcp.ts", "export const makeMcpGroup")
+    c.need(factory is not None, "protocol/src/groups/mcp.ts: exported makeMcpGroup factory not found")
+    factory = factory or ""
+    c.need(re.search(r"(?m)^export const makeMcpGroup\b", factory) is not None,
+           f"{factory_locus or 'protocol/src/groups/mcp.ts'}: makeMcpGroup must be an active export")
+    group = re.search(r'(?m)^[ \t]+HttpApiGroup\.make\("server\.mcp"\)((?:\n[ \t]+[^\n]*)*)', factory)
+    chain = group.group(1) if group else ""
+    route = re.search(r'(?m)^[ \t]+\.add\(\s*\n?[ \t]*HttpApiEndpoint\.post\("mcp\.connect",\s*\n?'
+                      r'[ \t]*"/api/experimental/mcp/:server/connect",\s*\{', chain)
+    connect_route = SourceTree._scan_block(chain, route.end() - 1) if route else None
+    c.need(connect_route is not None,
+           f"{factory_locus or 'protocol/src/groups/mcp.ts'}: makeMcpGroup server.mcp must add the POST mcp.connect route with its own options")
+    if connect_route is not None:
+        for pattern in ("params: { server: Schema.String }", "query: LocationQuery",
+                        "success: HttpApiSchema.NoContent", "error: McpServerNotFoundError"):
+            c.need(pattern in connect_route, f"{factory_locus}: mcp.connect route options: missing `{pattern}`")
+        c.need("payload:" not in connect_route, f"{factory_locus}: mcp.connect must take no request payload")
+        tail = chain[route.end() - 1 + len(connect_route):]
+        c.need(re.match(r'\s*\)\s*\.annotateMerge\(locationQueryOpenApi\)', tail) is not None,
+               f"{factory_locus}: mcp.connect must retain its location-query annotation on that endpoint")
+
+    imported, import_locus = src.window("protocol/src/api.ts", 'import { makeMcpGroup } from "./groups/mcp.js"', "\n")
+    c.need(imported is not None and re.search(
+        r'(?m)^import \{ makeMcpGroup \} from "\./groups/mcp\.js"', imported or "") is not None,
+        f"{import_locus or 'protocol/src/api.ts'}: makeMcpGroup must be imported actively")
+    api, api_locus = src.window("protocol/src/api.ts", "const makeApiFromGroup =",
+                                ".add(makeMcpGroup(locationMiddleware))")
+    c.need(api is not None, "protocol/src/api.ts: makeApiFromGroup registration chain not found")
+    if api is not None:
+        registered = re.search(r'(?m)^[ \t]+\.add\(makeMcpGroup\(locationMiddleware\)\)', api)
+        maker = re.search(r'(?m)^const makeApiFromGroup =', api)
+        c.need(maker is not None and registered is not None and maker.start() < registered.start(),
+               f"{api_locus}: makeApiFromGroup must .add(makeMcpGroup(locationMiddleware))")
+
+    location, location_locus = src.window("protocol/src/groups/location.ts", "export const LocationQuery",
+                                          "export const makeLocationGroup")
+    c.need(location is not None, "protocol/src/groups/location.ts: LocationQuery/OpenApi region not found")
+    if location is not None:
+        for pattern in ("location: Schema.optional", "directory: Schema.optional", 'parameter?.name === "location"',
+                        'style: "deepObject", explode: true'):
+            c.need(pattern in location, f"{location_locus}: missing `{pattern}`")
+
+    declaration, declaration_locus = src.window("server/src/handlers/mcp.ts",
+                                                'export const McpHandler = HttpApiBuilder.group(Api, "server.mcp"',
+                                                "Effect.gen(function* () {")
+    c.need(declaration is not None and re.search(
+        r'(?m)^export const McpHandler = HttpApiBuilder\.group\(Api, "server\.mcp"', declaration or "") is not None,
+        f"{declaration_locus or 'server/src/handlers/mcp.ts'}: active McpHandler server.mcp declaration not found")
+    handlers = src.need_block(c, "server/src/handlers/mcp.ts",
+                              'export const McpHandler = HttpApiBuilder.group(Api, "server.mcp"', (),
+                              body_marker="Effect.gen(function* () {") or ""
+    operation = re.search(r'(?m)^[ \t]+\.handle\(\s*\n?[ \t]*"mcp\.connect",\s*\n?'
+                          r'[ \t]*Effect\.fn\(function\*\s*\(ctx\)\s*\{', handlers)
+    body = SourceTree._scan_block(handlers, operation.end() - 1) if operation else None
+    c.need(body is not None, "McpHandler server.mcp must handle mcp.connect inside its own group")
+    if body is not None:
+        for pattern in ("const service = yield* Mcp.Service", "yield* notFound(service.connect(ctx.params.server))",
+                        "return HttpApiSchema.NoContent.make()"):
+            c.need(pattern in body, f"mcp.connect handler: missing `{pattern}`")
 
 
 # @beacon[

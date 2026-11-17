@@ -2790,9 +2790,10 @@ def _read_options(parser: argparse.ArgumentParser) -> None:
 #   id=oc-allocator@main,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Routes the original version 1 verbs and the lazy version 2 gate handlers; Stage 1 hooks stay additive and status keeps its pools handler until the cockpit exists.,
+#   comment=Routes original verbs and lazy Stage 2 handlers with a useful description for each verb; top-level help imports no optional gate and status retains its legacy fallback when needed.,
 # ]
 def main(argv: list[str] | None = None) -> int:
+    """Describe each allocator verb without eagerly importing its optional owner."""
     import importlib
     import importlib.util
 
@@ -2807,6 +2808,25 @@ def main(argv: list[str] | None = None) -> int:
         **{verb: ("oc_allocator_cockpit", None, "G4") for verb in
            ("status", "why", "what-if", "pin", "never", "hold", "set")},
     }
+    descriptions = {
+        "programs": "read saved statements and show compiled programs",
+        "price": "price a program plan or compare alternatives",
+        "run": "take one look in the current allocator mode",
+        "setup": "set up the optional plan solver",
+        "replay": "reproduce allocator benchmarks from recorded history",
+        "act": "act on these queue roots or words, or all",
+        "freeze": "keep looking; only login recommendations may go to the Manager",
+        "go": "return to the mode before freeze",
+        "undo": "restore the previous allocation and pin it six hours",
+        "timer": "install, remove or inspect the fifteen-minute user timer",
+        "status": "the latest decision, every pool and what changes next",
+        "why": "the setting, rule, reading and break-even of a recorded choice",
+        "what-if": "re-solve the recorded problem; change nothing anywhere",
+        "pin": "keep one program ladder or role on its cast",
+        "never": "remove a seat from a ladder, group or role on the ladders page",
+        "hold": "fix one program's lines, or lift the hold with off",
+        "set": "change just one program's class or care",
+    }
 
     def handoff(verb, arguments, row=None):
         module_name, handler, gate = row or dispatch[verb]
@@ -2816,10 +2836,13 @@ def main(argv: list[str] | None = None) -> int:
             if exc.name != module_name:
                 raise
             if "--help" in arguments or "-h" in arguments:
-                print(f"usage: oc.sh allocator {verb} [options]\n\n{verb}: not built yet ({gate})")
+                print(f"usage: oc.sh allocator {verb} [options]\n\n"
+                      f"{descriptions.get(verb, verb)}\n\n{verb}: not built yet ({gate})")
                 return 0
             print(f"{verb}: not built yet ({gate})")
             return 2
+        if ("--help" in arguments or "-h" in arguments) and module_name != "oc_allocator_cockpit":
+            print(descriptions.get(verb, verb) + "\n")
         return getattr(module, handler or "main")(arguments if handler else [verb, *arguments])
 
     status_fallback = (importlib.util.find_spec("oc_allocator_cockpit") is None and
@@ -2846,9 +2869,9 @@ def main(argv: list[str] | None = None) -> int:
     verbs = parser.add_subparsers(dest="verb", required=True)
     import allocator_actuation
     allocator_actuation.add_verb(verbs, _read_options)
-    for verb, (_module, _handler, gate) in dispatch.items():
+    for verb in dispatch:
         if verb != "status" or not status_fallback:
-            verbs.add_parser(verb, add_help=False, help=f"the {gate} {verb} handler (loaded only when called)")
+            verbs.add_parser(verb, add_help=False, help=descriptions[verb])
     pools_parser = verbs.add_parser(
         "pools", help="write the pools and rates half of a problem from the meters, the rate table and the running "
                       "sessions")

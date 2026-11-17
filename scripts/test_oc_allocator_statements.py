@@ -270,6 +270,90 @@ def test_absent_policy_appends_only_the_minimal_block():
     assert wf.calls[0][1] == "append_note"
 
 
+CORRECTION_FIXTURE = json.loads(
+    (Path(__file__).parent / "fixtures/allocator/compile/key-corrections.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("case", CORRECTION_FIXTURE["cases"], ids=lambda case: case["name"])
+def test_correction_compile_seam_preserves_unnamed_labels(case, agents, monkeypatch, capsys):
+    import oc_allocator_compile as compile
+
+    for name, ref in CORRECTION_FIXTURE["agents"].items():
+        (agents / f"{name}.md").write_text(f"---\nmodel: {ref}\n---\n", encoding="utf-8")
+    wf = FakeWorkflowy({"p": case["note"]})
+
+    class Context:
+        async def __aenter__(self):
+            return wf
+
+        async def __aexit__(self, *args):
+            return None
+
+    monkeypatch.setattr(statements, "Workflowy", Context)
+    for step in case["steps"]:
+        assert statements.main(step["args"]) == 0
+        assert capsys.readouterr().out == " ".join(step["args"]) + ": changed.\n"
+        data = run(statements._program(wf, "p"))
+        assert data["policy"] == step["policy"]
+        p = compile.compile_programs({
+            "ladders": {"block": CORRECTION_FIXTURE["ladders"]},
+            "queue": {"entries": [{"program": "p", "words": case["words"], **case["queue"]}]},
+            "programs": {"p": data},
+        }, {}, str(agents))["programs"][0]
+        assert (p["class"], p["care"]) == (step["class"], step["care"])
+        assert p["hold_lines"] == step["policy"].get("hold_lines")
+        assert p["ladders"]["findings"]["strict"] == bool(
+            ((step["policy"].get("exceptions") or {}).get("findings") or {}).get("care") == "strict")
+    if "policy:" not in case["note"]:
+        assert wf.notes["p"].startswith(case["note"])
+        assert wf.calls[0][1] == "append_note"
+    else:
+        assert "class: critical # Dan's root choice" in wf.notes["p"]
+        assert wf.notes["p"].endswith("```\nAfter.\n")
+
+
+def test_astra_and_fable_only_list_reports_care_empty_deciding(agents):
+    import oc_allocator_compile as compile
+
+    for name, ref in CORRECTION_FIXTURE["agents"].items():
+        (agents / f"{name}.md").write_text(f"---\nmodel: {ref}\n---\n", encoding="utf-8")
+    wf = FakeWorkflowy({"p": "```yaml\npolicy:\n  care: flexible\n  exceptions:\n"
+                             "    findings: {only: [astra-max]}\n"
+                             "    deciding: {only: [fable52-max]}\n```\n"})
+    data = run(statements._program(wf, "p"))
+    p = compile.compile_programs({
+        "ladders": {"block": CORRECTION_FIXTURE["ladders"]},
+        "queue": {"entries": [{"program": "p", "words": "Astra and Fable fixture"}]},
+        "programs": {"p": data},
+    }, {}, str(agents))["programs"][0]
+    assert p["ladders"]["findings"]["seats"][0]["agent"] == "astra-max"
+    assert p["ladders"]["deciding"]["seats"] == []
+    assert p["notes"] == [
+        'Astra and Fable fixture (p.deciding): care flexible (importance 5) '
+        'empties the named only list ["fable52-max"].'
+    ]
+    assert not wf.calls
+
+
+def test_pin_off_receipt_distinguishes_changed_and_already_removed(monkeypatch, capsys):
+    wf = FakeWorkflowy({"p": "```yaml\npolicy: {exceptions: {findings: {care: strict}}}\n```\n"})
+
+    class Context:
+        async def __aenter__(self):
+            return wf
+
+        async def __aexit__(self, *args):
+            return None
+
+    monkeypatch.setattr(statements, "Workflowy", Context)
+    assert statements.main(["pin", "p", "findings", "off"]) == 0
+    assert capsys.readouterr().out == "pin p findings off: changed.\n"
+    assert statements.main(["pin", "p", "findings", "off"]) == 0
+    assert capsys.readouterr().out == "pin p findings off: already as requested.\n"
+    assert len(wf.calls) == 1
+
+
 @pytest.fixture
 def agents(tmp_path, monkeypatch):
     directory = tmp_path / "agents"

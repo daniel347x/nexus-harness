@@ -28,6 +28,59 @@ HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures" / "allocator"
 
 
+def test_stage_two_parent_help_describes_every_verb_without_optional_imports(monkeypatch, capsys):
+    import importlib
+    def forbidden(name):
+        pytest.fail(f"parent help imported an optional handler: {name}")
+    monkeypatch.setattr(importlib, "import_module", forbidden)
+    with pytest.raises(SystemExit) as result:
+        al.main(["--help"])
+    assert result.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    for description in (
+        "read saved statements and show compiled programs", "price a program plan or compare alternatives",
+        "take one look in the current allocator mode", "set up the optional plan solver",
+        "reproduce allocator benchmarks from recorded history", "act on these queue roots or words, or all",
+        "keep looking; only login recommendations may go to the Manager", "return to the mode before freeze",
+        "restore the previous allocation and pin it six hours", "install, remove or inspect the fifteen-minute user timer",
+        "the latest decision, every pool and what changes next",
+        "the setting, rule, reading and break-even of a recorded choice",
+        "re-solve the recorded problem; change nothing anywhere", "keep one program ladder or role on its cast",
+        "remove a seat from a ladder, group or role on the ladders page",
+        "fix one program's lines, or lift the hold with off", "change just one program's class or care",
+    ):
+        assert description in text
+    assert "loaded only when called" not in text
+
+
+@pytest.mark.parametrize("verb,description", [
+    ("programs", "read saved statements and show compiled programs"),
+    ("price", "price a program plan or compare alternatives"),
+    ("run", "take one look in the current allocator mode"),
+    ("setup", "set up the optional plan solver"),
+    ("replay", "reproduce allocator benchmarks from recorded history"),
+    ("act", "act on these queue roots or words, or all"),
+    ("freeze", "keep looking; only login recommendations may go to the Manager"),
+    ("go", "return to the mode before freeze"),
+    ("undo", "restore the previous allocation and pin it six hours"),
+    ("timer", "install, remove or inspect the fifteen-minute user timer")])
+def test_lazy_handler_help_gets_its_description_only_when_called(monkeypatch, capsys, verb, description):
+    import importlib
+    import types
+    calls = []
+    def help_only(arguments):
+        assert "--help" in arguments
+        print("usage: fixture handler --help")
+        return 0
+    def optional(name):
+        calls.append(name)
+        return types.SimpleNamespace(main=help_only, main_run=help_only, setup=help_only)
+    monkeypatch.setattr(importlib, "import_module", optional)
+    assert al.main([verb, "--help"]) == 0
+    assert len(calls) == 1
+    assert description in capsys.readouterr().out
+
+
 def load(name: str) -> dict:
     return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
 
