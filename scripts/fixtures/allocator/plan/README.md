@@ -13,8 +13,8 @@ has twenty-six decision periods, but every actual reset remains a native limit;
 spend and credit are split at the real reset, not at the merged plan boundary.
 The recorded problem and its digest are unchanged.
 
-The real-look R2 comparison records the correlated-p90 hedge difference at a
-labelled relative tolerance of 1e-3, under the Conductor's later ruling.
+The real-look R2 comparison records the global ChatGPT selector's LP relaxation
+difference at a labelled relative tolerance of 1e-3, under the Conductor's later ruling.
 Both answers must still pass the shared kernel and prove their continuous
 stages; the solver's own relative 1e-6 stage protection is unchanged.
 

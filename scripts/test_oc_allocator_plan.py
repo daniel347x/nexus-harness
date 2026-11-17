@@ -26,8 +26,8 @@ GLM = "glm-5.3@max"
 FIXTURES = Path(__file__).parent / "fixtures/allocator/plan"
 R2_REAL_LOOK_RELATIVE_TOLERANCE = 1e-3
 R2_REAL_LOOK_COMPARISON_LABEL = (
-    "R2 is exact except for the correlated-p90 hedge between two seats of one program; "
-    "measured 0.016% on the real look")
+    "Measured R2 gap on the real look: the LP relaxation of the global ChatGPT selector "
+    "(the unpruned LP splits one preferred implementer count between two models), 0.0164%")
 
 
 def window(account, *, reset=168, limit=100, used=0, kind="weekly", scope="account",
@@ -927,12 +927,12 @@ def test_real_shape_pruned_and_unpruned_required_optima_match(record_property):
                    if row["required"] and row["stage"] == "plan")
         extras_evidence = kernel_check(pr, answer)
         record_property("pruned" if enabled else "unpruned", plan._json({
-            "baseline": ("R2 enabled; correlated-p90 hedge difference is measured below" if enabled else
+            "baseline": ("R2 enabled; the measured LP-selector relaxation difference is reported below" if enabled else
                          "R2 disabled; pre-R2 exact-equivalent free choices retained"),
             "answer_sha256": loop.digest(answer), "shape": answer["solver"]["shape"],
             "criteria": answer["solver"]["criteria"], "stage_proofs": answer["solver"]["stage_proofs"],
             "timings": answer.timings, "extras_evidence": extras_evidence}))
-    # The Conductor's later ruling accepts this measured R2 hedge difference
+    # The Conductor's later ruling accepts this measured R2 selector difference
     # on the real fixture. This changes no 1e-6 stage floor or native check.
     # RACIUD permits whole-line incumbents, so compare the proved LP optima.
     values = [{row["name"]: row["optimum"] for row in answer["solver"]["criteria"]
