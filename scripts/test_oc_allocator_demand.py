@@ -5,6 +5,7 @@ not the usage ledger or live state. Demand constants below are fixture inputs;
 runtime demand numbers belong solely to the compiler's resolved block.
 """
 import copy
+import gzip
 import importlib
 import json
 from pathlib import Path
@@ -582,3 +583,189 @@ def test_read_live_passes_started_root_and_exposure_without_mutation(
     assert programs["programs"][0]["program"] is None
     assert prices["demand"][KEY] == report()
     assert loop.canonical(state) == original
+
+
+def real_example_inputs(*, reset_hours=12, in_flight=False, queued=False, full_time=False):
+    """F-9/F-10 inputs for A5; no solves, ledger reads or live commands.
+
+    Copy the latest completed look at A2's start. Keep every window, the
+    original period cuts and reserve owner, then vary only the named example.
+    Moving Claude resets adds those reset cuts without losing the saved cuts.
+    A3's resolved daily prior wins once its compiler lands; the hand-written
+    A0-format prior lets this constructor build before that parallel leg.
+    """
+    import oc_allocator
+    import oc_allocator_compile as compiler
+    import oc_allocator_price as evaluator
+    with gzip.open(DATA / "latest-real-look.json.gz", "rt") as source:
+        saved = json.load(source)
+    original, now = saved["problem"], saved["problem"]["now"]
+    statements = copy.deepcopy(saved["statements"])
+    key = "[ap:DANEXAMPLE]"
+    count = 5 if full_time else 1
+    section = {"shape": "full", "cadence": "flat_out" if full_time else "daily",
+               "lines": {"possible_now": count}}
+    statements["queue"]["entries"] = [{"program": key, "words": "Dan's example",
+                                        "class": "ordinary", "care": "flexible",
+                                        "start": ["launch", key, "--seeded", "--authority", "routine"]}]
+    statements["programs"] = {key: {"title": "Dan's example", "company_facing": False,
+                                   "cast": [], "policy_present": True,
+                                   "policy": {"care": "flexible", "max_lines": 5 if full_time else 3,
+                                              **({"hold_lines": 5} if full_time else {}),
+                                              "demand": section}}}
+    statements["ladders"]["block"]["seat_ladders"]["implementers"] = {
+        "preferred": ["opus55-max"], "acceptable": [], "last_resort": []}
+    programs = compiler.compile_programs(statements, {}, str(oc_allocator.AGENTS_DIR))
+    programs["seat_caps"] = copy.deepcopy(original["seat_cap_limits"])
+    programs["horizon_hours"] = original["horizon_hours"]
+    programs["seed"] = original["seed"]
+    programs["language"]["defaults"]["period_grid_hours"] = [
+        (period["end"] - now) / 3600 for period in original["periods"]
+        if period["end"] < now + original["horizon_hours"] * 3600]
+    p = programs["programs"][0]
+    if "demand" not in p:
+        p["demand"] = block()
+        p["demand"].update(source="policy", cadence=section["cadence"], lines_possible=count)
+        p["demand"]["prior"]["conductor"] = 1
+        if full_time:
+            p["demand"]["prior"].update(d=1, d90=1)
+    windows = copy.deepcopy(original["windows"])
+    for w in windows:
+        if loop.dated(w) and w.get("scope", "account") == "account":
+            w["used"] = .9 * w["limit"]
+        if w["pool"] == "claude" and loop.dated(w) and w.get("scope", "account") == "account":
+            w["resets_at"] = now + reset_hours * 3600
+        w.pop("paced_room", None)  # The join recomputes it for the moved resets.
+    context = copy.deepcopy(saved["context"])
+    context.update(now=now, windows=windows)
+    ratios = evaluator.option_ratios(p, context)
+    reserve_account = next(w["account"] for w in windows if w.get("reserve_per_day", 0) > 0)
+    login = reserve_account.split(":", 1)[1]
+    running = {"sessions": [], "claude_default_for_new_work": login,
+               "chatgpt_selected": "personal", "asOf": now * 1000}
+    if in_flight:
+        running["sessions"] = [{"sid": "Dan's example leg in flight", "program": key,
+                                 "seat_role": "implementer", "agent": "opus55-max",
+                                 "pool": reserve_account,
+                                 "model": {"id": "claude-opus-5-5", "variant": "max"}}]
+    state = loop.initial_state()
+    seats = {name: loop.clean_seat(ladder["seats"][0])
+             for name, ladder in p["ladders"].items() if ladder.get("seats")}
+    seats["implementers"] = [{**seats["implementers"], "lines": count}]
+    state["programs"][key] = {
+        "state": "queued" if queued else "running", "lines": 0 if queued else count,
+        "observed_lines": 0 if queued else count, "seats": {} if queued else seats,
+        "role_seats": {}, "logins": {"claude": login, "chatgpt": "personal"},
+        "audit_level": p["audit_levels"][0]["level"], "since": now - 86400}
+    known_stand = original.get("login_stability", {}).get("claude", {})
+    if known_stand.get("since") is not None:
+        state["login_stands"] = {"claude": {"selected": login, "since": known_stand["since"]}}
+    state["pools"] = {w["account"]: {"unfilled_looks": 0} for w in windows}
+    f = {"now": now, "windows": windows, "programs": programs, "running": running,
+         "prices": {"programs": {key: {**ratios, "backlog_line_hours": None}},
+                    "rates": context.get("rates", {}), "context": context, "running": running,
+                    "remaining_hours": oc_allocator.DEFAULT_REMAINING_HOURS},
+         "source": saved["meta"]}
+    return f, state
+
+
+def real_example_problem(**settings):
+    """Build A0 §8.4 through the rules and stand; A5 owns decide and its solves."""
+    f, state = real_example_inputs(**settings)
+    first = build(f, state)
+    loop.update_credits(first, state, {}, since=f["now"])
+    problem = build(f, state)
+    loop.apply_rules(problem, state)
+    loop.apply_login_stands(problem, state, f["running"])
+    return problem, state, f
+
+
+@pytest.mark.parametrize("reset_hours", [12, 48, 120])
+@pytest.mark.parametrize("in_flight,queued", [(False, False), (True, False),
+                                            (False, True), (True, True)])
+@pytest.mark.parametrize("full_time", [False, True])
+def test_f9_f10_real_geometry_constructors_smoke(reset_hours, in_flight, queued, full_time):
+    problem, state, f = real_example_problem(
+        reset_hours=reset_hours, in_flight=in_flight, queued=queued, full_time=full_time)
+    with gzip.open(DATA / "latest-real-look.json.gz", "rt") as source:
+        saved = json.load(source)
+    assert len(problem["windows"]) == len(saved["problem"]["windows"])
+    assert problem["periods"][0] == saved["problem"]["periods"][0]
+    assert {period["end"] for period in saved["problem"]["periods"]} <= {
+        period["end"] for period in problem["periods"]}
+    assert {w["id"]: w.get("reserve_per_day") for w in problem["windows"]} == {
+        w["id"]: w.get("reserve_per_day") for w in saved["problem"]["windows"]}
+    assert all(w["used"] == .9 * w["limit"] for w in problem["windows"]
+               if loop.dated(w) and w.get("scope", "account") == "account")
+    p = problem["programs"][0]
+    assert p["words"] == "Dan's example" and p["care"] == "flexible"
+    assert p["ladders"]["implementers"]["seats"][0]["agent"] == "opus55-max"
+    assert p["ladders"]["implementers"]["seats"][0]["tier"] == "preferred"
+    assert p["demand"]["lines_possible"] == (5 if full_time else 1)
+    assert p["demand"]["cadence"] == ("flat_out" if full_time else "daily")
+    assert p["demand"]["duty"] == p["demand"]["prior"]["d"]
+    assert p["demand"]["effective_burst"] >= min(
+        1, p["demand"]["constants"]["burst_floor_hours"] / p["demand"]["first_period_hours"])
+    assert p["backlog_line_hours"] is None
+    assert any(w["in_flight_p90"] > 0 for w in problem["windows"]) is in_flight
+    model = plan._build_model(problem, relaxed=False)
+    assert model.rows and model.names  # Construction only; A5 runs the 600-second solves.
+
+
+def test_f4_fresh_live_compile_and_both_geometries_keep_base_bytes():
+    import oc_allocator
+    import oc_allocator_compile as compiler
+    with gzip.open(DATA / "latest-real-look.json.gz", "rt") as source:
+        saved = json.load(source)
+    with gzip.open(DATA / "unadapted-baseline.json.gz", "rt") as source:
+        baseline = json.load(source)
+    compiled = compiler.compile_programs(saved["statements"], {}, str(oc_allocator.AGENTS_DIR))
+    compiled.setdefault("seat_caps", copy.deepcopy(oc_allocator.STANDING_SEAT_CAPS))
+    assert all("demand" not in p for p in compiled["programs"])
+    for row in baseline["entries"].values():
+        f = row["input"]
+        assert loop.canonical(compiled) == loop.canonical(f["programs"])
+        f["programs"] = copy.deepcopy(compiled)
+        before = loop.canonical(f)
+        p = build(f, f["state"])
+        assert loop.canonical(p) == row["canonical"]
+        assert loop.digest(p) == row["inputs_sha256"]
+        assert loop.canonical(f) == before
+
+
+def test_f22_exposure_end_to_end_with_a1_reader(fixture, tmp_path, monkeypatch):
+    import allocator_telemetry as telemetry
+    from usage_db_store import connect
+    reader = getattr(telemetry, "program_demand", None)
+    if reader is None:
+        pytest.skip("A1 has not landed its program_demand reader yet")
+    f, state = quiet(fixture)
+    start = f["now"]
+    f["running"]["sessions"] = [{"sid": "live Conductor", "program": KEY, "role": "conductor"}]
+    proposed_look(monkeypatch, lines=1)
+    for _ in range(24):
+        _, state, _ = loop.perform_look(f["windows"], f["programs"], f["prices"], f["running"],
+                                       state, tmp_path / "looks", f["now"])
+        f["now"] += 900
+    timeline = state["programs"][KEY]["demand_exposure"]
+    assert timeline == [[start + i * 900, 1] for i in range(24)]
+    path = tmp_path / "usage.sqlite"
+    connect(path).close()  # The usage schema is created only in this isolated fixture.
+    p = block()
+    p["constants"].update(idle_split_hours=2, prior_weight_days=1)
+    programs = {KEY: {"root": KEY, "primary_roles": ["implementer", "quick worker"],
+                       "conductor_roles": ["conductor"], "prior": p["prior"],
+                       "constants": p["constants"]}}
+    with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        def exposure(entries):
+            result = reader(db, f["now"] - 14 * 86400, f["now"],
+                            programs=programs, exposure={KEY: entries})
+            return result[KEY]["evidence"]["exposure_line_hours"]
+        whole = exposure(timeline)
+        one_missing = exposure(timeline[:10] + timeline[11:])
+        two_missing = exposure(timeline[:10] + timeline[12:])
+    assert whole == pytest.approx(6, abs=.25)
+    assert one_missing == pytest.approx(whole, abs=1e-9)
+    assert whole - two_missing == pytest.approx(.25, abs=.01)
