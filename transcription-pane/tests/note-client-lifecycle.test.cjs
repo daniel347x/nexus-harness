@@ -712,3 +712,106 @@ test('both sides: Save posts text, base and operationId, and settles only the ca
   assert.equal(page.store.get(foreign.witness.key), foreign.witness.value, 'another tab\'s version survives this Save');
   assert.equal(noteRecords(page.store, key).some(record => record.text === 'mine' && record.text !== record.base), false);
 });
+
+// T4/T5/T6: a landed Save whose reply the discarded page never saw. Page 1's saver never resolves.
+async function lostReply(key) {
+  const store = new Map();
+  const page1Posts = [];
+  const page1 = editorPage(store);
+  page1.ctx.opcNoteEditor.open({
+    title: 'Note', text: 'base B', key,
+    save: (text, capture) => { page1Posts.push(JSON.parse(JSON.stringify(capture))); return new Promise(() => {}); },
+  });
+  const box = page1.document.querySelector('textarea');
+  box.value = 'submitted S'; box.fire('input');
+  page1.document.querySelector('.opc-note-save').click();
+  await flush();
+  assert.equal(page1Posts.length, 1);
+  assert.equal(page1Posts[0].text, 'submitted S');
+  assert.equal(page1Posts[0].base, 'base B');
+  return { store, key, page1Posts };
+}
+
+test('T4 lost reply then Save: the next open shows the saved note, and the leftover has ended', async () => {
+  const { store, key, page1Posts } = await lostReply('item:t4');
+  const page2 = editorPage(store);
+  const posts = [];
+  let afterSave = 0;
+  assert.equal(page2.ctx.opcNoteEditor.open({
+    title: 'Note', text: 'submitted S', key,
+    save: async (text, capture) => { posts.push(JSON.parse(JSON.stringify(capture))); return { outcome: 'applied', current: text }; },
+    afterSave: () => { afterSave++; },
+  }), true);
+  assert.equal(page2.document.querySelector('textarea').value, 'submitted S');
+  const again = page2.document.querySelector('textarea');
+  again.value = 'submitted S and more'; again.fire('input');
+  page2.document.querySelector('.opc-note-save').click();
+  await flush();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].text, 'submitted S and more');
+  assert.equal(posts[0].base, 'submitted S');
+  assert.equal(posts[0].retry, false);
+  assert.notEqual(posts[0].operationId, page1Posts[0].operationId);
+  assert.equal(afterSave, 1);
+  assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false,
+    'a stored record still holds the discarded page leftover');
+  async function nextOpen(page, label) {
+    const follow = [];
+    assert.equal(page.ctx.opcNoteEditor.open({
+      title: 'Note', text: 'submitted S and more', key,
+      save: async (text, capture) => { follow.push(JSON.parse(JSON.stringify(capture))); return { outcome: 'applied', current: text }; },
+    }), true, label);
+    assert.equal(page.document.querySelector('textarea').value, 'submitted S and more', label + ' did not show the saved note');
+    assert.equal(page.document.querySelector('.opc-note-restored'), null, label + ' offered Unsaved text');
+    page.document.querySelector('.opc-note-save').click();
+    await flush();
+    assert.equal(follow.length, 1, label);
+    assert.equal(follow[0].text, 'submitted S and more', label);
+    assert.equal(follow[0].base, 'submitted S and more', label);
+  }
+  await nextOpen(page2, 'page 2');
+  await nextOpen(editorPage(store), 'page 3');
+});
+
+test('T5 lost reply then Cancel: no false notice, the leftover ends, and a later note is not covered', async () => {
+  const { store, key } = await lostReply('item:t5');
+  const page2 = editorPage(store);
+  assert.equal(page2.ctx.opcNoteEditor.open({
+    title: 'Note', text: 'submitted S', key,
+    save: async () => ({ outcome: 'applied' }),
+  }), true);
+  assert.equal(page2.document.querySelector('textarea').value, 'submitted S');
+  page2.document.querySelector('.opc-note-cancel').click();
+  const toasts = page2.document.querySelectorAll('.opc-note-toast-text').map(node => node.textContent);
+  assert.equal(toasts.some(text => text.includes('not kept locally')), false, 'Cancel showed a false notice: ' + toasts.join(' | '));
+  assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false,
+    'Cancel left the discarded page leftover');
+  const later = editorPage(store);
+  assert.equal(later.ctx.opcNoteEditor.open({
+    title: 'Note', text: 'other', key,
+    save: async () => ({ ok: true }),
+  }), true);
+  assert.equal(later.document.querySelector('textarea').value, 'other');
+  assert.equal(later.document.querySelector('.opc-note-restored'), null, 'a later note was covered by the leftover');
+});
+
+test('T6 lost reply, type, Escape and reopen: the Save posts the base that window began from', async () => {
+  const { store, key } = await lostReply('item:t6');
+  const page2 = editorPage(store);
+  const posts = [];
+  const save = async (text, capture) => { posts.push(JSON.parse(JSON.stringify(capture))); return { outcome: 'applied', current: text }; };
+  assert.equal(page2.ctx.opcNoteEditor.open({ title: 'Note', text: 'submitted S', key, save }), true);
+  const box = page2.document.querySelector('textarea');
+  assert.equal(box.value, 'submitted S');
+  box.value = 'submitted S typed'; box.fire('input');
+  page2.listeners.find(entry => entry.type === 'keydown').fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(page2.ctx.opcNoteEditor.isOpen(), false);
+  assert.equal(page2.ctx.opcNoteEditor.open({ title: 'Note', text: 'submitted S', key, save }), true);
+  assert.equal(page2.document.querySelector('textarea').value, 'submitted S typed');
+  page2.document.querySelector('.opc-note-save').click();
+  await flush();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].text, 'submitted S typed');
+  assert.equal(posts[0].base, 'submitted S', 'Escape and reopen posted the pre-save base');
+  assert.notEqual(posts[0].base, 'base B');
+});

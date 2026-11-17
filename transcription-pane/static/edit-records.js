@@ -104,7 +104,7 @@
   //   id=opc-pane@createEditRecords,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. A legacy draft's editId becomes the record id when that id is free, so a restored save keeps the same identity. A copy, restore or switch stores that edit's take-over set on its own tuple as identities only: each version's id, owner, revision and a digest of its exact stored bytes, plus the sets those versions already carried. It does not store another record's bytes. A deliberate finish ends exactly that set after the adopter's durable tuple with the recovered base is verified, writing text-equals-base evidence under the settling tab before any removal, never another tab's next physical key. A version whose stored bytes no longer match the digest is not removed. Records without the field settle as before. A newer or untaken version keeps its own key. Failed persistence keeps the complete memory record and the source. A never-durable original or parked string is retained until a verified recovery owner holds those exact words. Clear never treats an unavailable read as verified removal and never deletes an arbitrary foreign version. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals, parked results and other owners remain protected.,
+  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. A legacy draft's editId becomes the record id when that id is free, so a restored save keeps the same identity. A copy, restore or switch stores that edit's take-over set on its own tuple as identities only: each version's id, owner, revision and a digest of its exact stored bytes, plus the sets those versions already carried. It does not store another record's bytes. A deliberate finish ends exactly that set after the adopter's durable tuple with the recovered base is verified, or, when the captured source's exact text is the base this copy now stands on, after a durable tuple standing on that note or a resolved copy with no protected words. It writes text-equals-base evidence under the settling tab before any removal, never another tab's next physical key. A version whose stored bytes no longer match the digest is not removed. A base moved to any other note, or unsaved words that storage did not keep, does not finish the source. Records without the field settle as before. A newer or untaken version keeps its own key. Failed persistence keeps the complete memory record and the source. A never-durable original or parked string is retained until a verified recovery owner holds those exact words. Clear never treats an unavailable read as verified removal and never deletes an arbitrary foreign version. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals, parked results and other owners remain protected.,
   // ]
   function create({ prefix = 'opc_note_draft_v1:', storage = () => root.localStorage, now = () => Date.now(), tabId = uuid(), random = uuid,
     referenced = () => false } = {}) {
@@ -543,9 +543,22 @@
       if (!state || !loaded) return null;
       const set = loaded.versions;
       const immediate = set[0];
-      const durableBase = (record, witness) => !!witness && get(witness.key) === witness.value && record && baseMark(record.base ?? null) === loaded.mark;
-      const adopterKept = durableBase(state.record, state.kept ? state.witness : null) || stored().some(entry =>
-        entry.record.id === state.record.id && entry.record.owner === owner && durableBase(entry.record, entry.witness));
+      // The recovered base is the usual adopter. An equal-text open moves the copy onto the fetched note, which is the
+      // captured source's exact text. That note is enough: a durable tuple standing on it, or a resolved copy with no
+      // protected words. Any other base, and unsaved words storage did not keep, still refuse.
+      const onMark = (record, witness, mark) => !!witness && get(witness.key) === witness.value && record && baseMark(record.base ?? null) === mark;
+      const heldOn = mark => onMark(state.record, state.kept ? state.witness : null, mark) || stored().some(entry =>
+        entry.record.id === state.record.id && entry.record.owner === owner && onMark(entry.record, entry.witness, mark));
+      let recoveredText = null;
+      if (immediate.matched && immediate.witness && typeof immediate.witness.value === 'string') {
+        try {
+          const parsed = JSON.parse(immediate.witness.value);
+          if (valid(parsed)) recoveredText = parsed.text;
+        } catch (_) { recoveredText = null; }
+      }
+      const standsOnRecovered = recoveredText !== null && recoveredText === state.record.base;
+      const resolvedUnprotected = state.record.text === state.record.base && set.every(version => version.original == null && version.parked == null);
+      const adopterKept = heldOn(loaded.mark) || (standsOnRecovered && (heldOn(baseMark(state.record.base ?? null)) || resolvedUnprotected));
       if (!adopterKept || (state.witness && set.some(item => item.witness && item.witness.key === state.witness.key))) {
         return { outcome: 'memoryOnly', record: copy(state.record), witness: copy(state.witness), sourceKept: true };
       }

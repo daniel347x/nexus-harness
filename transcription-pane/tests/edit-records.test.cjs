@@ -382,6 +382,49 @@ test('U06 unreadable storage after a durable edit keeps its complete memory reco
   assert.equal(recovered[0].outcome, 'memoryOnly');
 });
 
+test('U06 equal-text adoption finishes the captured set when the recovered words are the note the copy stands on', () => {
+  const f = fixture(), A = f.owner('A'), B = f.owner('B');
+  const source = A.begin(fields('submitted S', { base: 'base B', key: 'session:equal-text' }));
+  const copied = B.restore(source, { consume: false });
+  assert.equal(f.storage.getItem(source.witness.key), source.witness.value, 'opening consumed the source');
+  const stood = B.transition(copied.record.id, { base: 'submitted S' });
+  assert.equal(stood.record.text, 'submitted S');
+  assert.equal(stood.record.base, 'submitted S');
+  const finished = B.restore(stood.record.id, { settleCopied: true });
+  assert.notEqual(finished.outcome, 'memoryOnly', 'a resolved equal-text adoption was reported as not kept');
+  assert.equal(finished.sourceKept, undefined);
+  assert.equal(f.storage.getItem(source.witness.key), null, 'the captured leftover remained');
+  assert.equal(B.restore(stood.record.id, { settleCopied: true }), null, 'a second finish rediscovered a source');
+
+  const moved = A.begin(fields('kept words', { base: 'old base', key: 'session:other-base' }));
+  const movedCopy = B.restore(moved, { consume: false });
+  B.transition(movedCopy.record.id, { base: 'unrelated base', text: 'kept words and more' });
+  const refused = B.restore(movedCopy.record.id, { settleCopied: true });
+  assert.equal(refused.sourceKept, true, 'a base moved off the recovered words finished the set');
+  assert.equal(f.storage.getItem(moved.witness.key), moved.witness.value);
+
+  const protectedSource = A.begin(fields('submitted S', { base: 'base B', key: 'session:protected-equal', original: 'sole original' }));
+  const protectedCopy = B.restore(protectedSource, { consume: false });
+  const protectedStood = B.transition(protectedCopy.record.id, { base: 'submitted S' });
+  assert.equal(protectedStood.outcome, 'kept', 'the original did not make the stood copy durable');
+  const protectedFinished = B.restore(protectedStood.record.id, { settleCopied: true });
+  assert.notEqual(protectedFinished && protectedFinished.sourceKept, true, 'a verified original blocked the finish');
+  assert.equal(f.storage.getItem(protectedSource.witness.key), null, 'the protected leftover remained after a verified owner held it');
+  assert.ok(records(f.storage).some(entry => [entry.record.text, entry.record.original, entry.record.parked].includes('sole original')),
+    'the original was dropped before a verified owner held it');
+
+  const failed = fixture(), sourceOwner = failed.owner('A');
+  const failedSource = sourceOwner.begin(fields('submitted S', { base: 'base B', key: 'session:failed-equal' }));
+  failed.storage.fail();
+  const adopter = failed.owner('B');
+  const memory = adopter.restore(failedSource, { consume: false });
+  assert.equal(memory.outcome, 'memoryOnly');
+  adopter.transition(memory.record.id, { base: 'submitted S', text: 'submitted S and unsaved' });
+  const keptSource = adopter.restore(memory.record.id, { settleCopied: true });
+  assert.equal(keptSource.sourceKept, true, 'unsaved memory-only words finished the source');
+  assert.equal(failed.storage.getItem(failedSource.witness.key), failedSource.witness.value, 'a failed store removed the only durable source');
+});
+
 test('U06 explicit settlement of a non-consuming copy removes only the captured source witness', () => {
   const f = fixture(), A = f.owner('A'), B = f.owner('B');
   const source = A.begin(fields('Words dictated before the page went away\n'));
