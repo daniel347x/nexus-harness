@@ -1831,7 +1831,8 @@ current behavior only.
   Alt+R Refine, Ctrl+Alt+Shift+R RA&S's Refine, then Send, the main box's Send keys Send. It is one
   more ordinary Refine host (`app.js` `refineAdded` / `refineAddedAndSend`, `m.js` `phoneRefineAdded` /
   `phoneRefineAddedAndSend`): the shared passage rule, the selected Manager's conversation as context
-  (or the explicit no-context choice) and the same request and provider settings as the main box;
+  (or the explicit no-context choice; the phone box re-checks that read's frozen pin at both
+  checkpoints, the same rule as the main phone box) and the same request and provider settings as the main box;
   the first message itself never goes to Refine, and the main draft, its chips and Send are untouched.
   A result applies only to an unchanged box (the words before it stay as Undo Refine and, on the
   desktop, in ↩ Originals); an edit meanwhile keeps the edit and parks the result in ⋯. Send's first
@@ -4987,7 +4988,10 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   A host Refine re-checks that read's frozen pin (`leafRef`, `fileEpoch`, `contextIdentity` on
   `GET /api/claude/events`, never `leafUuid`) before the provider and again before apply. A replaced
   generation or target, a rewritten earlier message, or a pin read that cannot finish keeps the text
-  and, for RA&S, sends nothing. A live turn moving on still applies.
+  and, for RA&S, sends nothing. A live turn moving on still applies. The session-start boxes do the
+  same re-check (`phoneRefineAdded`: ↳'s reason and ＋'s paragraphs), and their RA&S starts a session
+  only when that Refine applied. An edited draft whose second pin read cannot finish still parks the
+  finished result; an unedited one does not.
   The same button turns amber **Cancel** while running; no phone inference deadline or message-length cap.
   Completed at xhigh or max, it adds the red thinking reminder under its status line (see *Thinking levels*).
   Incomplete/failed/cancelled output does not replace text, nor does output arriving after an edit.
