@@ -576,10 +576,10 @@ def fits_now(plan, context, profiles=None):
 #   id=oc-allocator-price@_window_refusal,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Owns native refusals and exact near-term p90 walls; multiple ChatGPT accounts use shared reset-local fleet funding but each physical 95% line hard cap and short window still binds.,
+#   comment=Owns native refusals and exact near-term p90 walls before fleet funding; multiple ChatGPT accounts share reset-local funding while each physical 95% line hard cap and short window still binds.,
 # ]
 def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
-    """Share native limits, unpaced watches and period-local Extras with fixed-prefix reuse."""
+    """Keep native walls first, with reset-local fleet funding and fixed-prefix reuse."""
     if not proposed or all(r.get("p90") == 0 and r.get("mean") == 0 for r in proposed):
         return None
     if not (_cache is not None and _cache.get("prices_known")) and not _readable_window(window, now):
@@ -589,8 +589,6 @@ def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
     fleet_window = fleet is not None and fleet.applies(window)
     if fleet_window:
         funding = fleet.check({**program.get("_chatgpt_profiles", {}), window["id"]: proposed}, program)
-        if not funding["fits"]:
-            return _refusal(window, "bucket", funding["short_by"], funding["until"])
     reset, width = window.get("resets_at"), window.get("seconds")
     if not has_paced_line(window) and LANGUAGE["defaults"]["window_watch"] * limit <= used < limit:
         return _refusal(window, "window_watch", used - LANGUAGE["defaults"]["window_watch"] * limit,
@@ -647,6 +645,8 @@ def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
                 amount = float(cap[:-1]) / 100 * limit if isinstance(cap, str) and cap.endswith("%") else float(cap)
                 if mean > amount + 1e-9:
                     return _refusal(window, "bucket", mean - amount, until)
+            if not funding["fits"]:
+                return _refusal(window, "bucket", funding["short_by"], funding["until"])
         elif check["paced"] and "share" in program:
             if "allowed" not in check:
                 room = max(0, LANGUAGE["defaults"]["aim"] * limit - base - reserve)

@@ -227,6 +227,17 @@ def test_fleet_kernel_moves_other_standing_calls_without_counting_its_own_twice(
     assert price.fits_now({**p["current"], "logins": {"chatgpt": "work"}}, context, requested)["fits"]
 
 
+def test_fleet_kernel_keeps_hard_cap_priority_when_funding_is_also_empty():
+    pr = fleet_problem()
+    for w in pr["windows"][:2]:
+        w.update(used=100, paced_room=[])
+    p = pr["programs"][0]
+    profile = {"chatgpt:personal/weekly": [
+        {"start": NOW, "end": NOW + 6 * 3600, "mean": 1, "p90": 1}]}
+    check = price.fits_now(p["current"], {"now": NOW, "windows": pr["windows"], "program": p}, profile)
+    assert not check["fits"] and check["rule"] == "hard_cap"
+
+
 def test_fleet_f5_non_chatgpt_kernel_is_byte_identical():
     pr = fleet_problem()
     other = pr["windows"][-1]
