@@ -240,6 +240,20 @@ def test_fleet_f5_non_chatgpt_kernel_is_byte_identical():
         before, sort_keys=True)
 
 
+def test_fleet_throttle_why_names_the_combined_credit():
+    pr = fleet_problem()
+    p = pr["programs"][0]
+    p["max_lines"] = p["current"]["lines"] = 3
+    state = rule_state(pr)
+    saved = state["programs"][p["key"]]
+    saved["credit_hours"] = {"chatgpt:personal/weekly": -24, "chatgpt:work/weekly": 0}
+    saved["credit_rates"] = {w["id"]: max(0, loop.line_rate(w, NOW, .95) or 0) * p["share"]
+                             for w in pr["windows"]}
+    loop.apply_rules(pr, state)
+    assert p["rule"]["lines"] == 2
+    assert "ChatGPT fleet line-scaling credit" in p["rule"]["why"]
+
+
 def test_fleet_f5_single_account_keeps_original_solver_rows():
     pr = fleet_problem(second=False)
     model = plan._build_model(pr, relaxed=True)

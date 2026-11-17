@@ -1079,9 +1079,16 @@ def apply_rules(problem, state, *, hard_accounts=None):
                 rule["binding_windows"] = [w["id"] for w in causes]
                 from oc_allocator_cockpit import _landing_text, _number
                 facts = []
+                fleet_credit_shown = False
                 for w in causes:
-                    balance = credit.get(w["id"], 0)
-                    scaling = line_credit.get(w["id"], balance)
+                    fleet_credit = fleet.enabled and fleet.applies(w)
+                    if fleet_credit and fleet_credit_shown:
+                        continue
+                    fleet_credit_shown |= fleet_credit
+                    balance = (fleet.credit_hours({"credit_hours": credit}) if fleet_credit else
+                               credit.get(w["id"], 0))
+                    scaling = (fleet.credit_hours({"credit_hours": line_credit}) if fleet_credit else
+                               line_credit.get(w["id"], balance))
                     position = ("on its share" if scaling == 0 else
                                 f"{_number(abs(scaling))} h "
                                 f"{'over its share' if scaling < 0 else 'in hand'}")
@@ -1093,9 +1100,12 @@ def apply_rules(problem, state, *, hard_accounts=None):
                         total = f"; total credit is {total_position}"
                     projected = landing(w, now)
                     state_word = pool_state(w, now, cfg)
-                    facts.append(f"its {w['account']} line-scaling credit is {position}{total}"
-                                 f" ({'lands ' if projected is not None else ''}"
-                                 f"{_landing_text(w, now)}; {state_word})")
+                    if fleet_credit:
+                        facts.append(f"its ChatGPT fleet line-scaling credit is {position}{total}")
+                    else:
+                        facts.append(f"its {w['account']} line-scaling credit is {position}{total}"
+                                     f" ({'lands ' if projected is not None else ''}"
+                                     f"{_landing_text(w, now)}; {state_word})")
                 proposed = min(rule["lines"], p["max_lines"])
                 action = ("loses a line" if proposed == lines - 1 else
                           "gains a line" if proposed == lines + 1 else
