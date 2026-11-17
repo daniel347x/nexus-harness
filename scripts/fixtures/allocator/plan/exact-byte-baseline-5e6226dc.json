@@ -21,6 +21,22 @@
     }
   },
   "columns": ["factory", "args", "kwargs", "answer_sha256"],
+  "chatgpt_fleet_update": {
+    "authorization": ["[ap:P1EWMH]", "[ap:219JZX]"],
+    "source_commit": "b541b5b39019affa5240b490f8f87b590c17b63c",
+    "record": "[ap:54Y5R4]",
+    "original_hashes": {
+      "network_real_problem[null]": "7f776777b5d548efcbeba0b6390822814c9a01b8b2c99249a5786a042643dccb",
+      "network_real_problem[subset]": "1d70a216f28b829f62b7ba01eb20f5d591d8ed027c6be020b4533f20288d3b73",
+      "network_real_problem[all]": "3281ba0af22848d4a7f8afc2270bd34ee74f44fdd32a8fe6523c1d60af54d71c"
+    },
+    "field_diffs": {
+      "path": "oc-scratch/opencode-companion/seat-allocator-MDQ6N8/leg26/exact-bytes/out/diff.json",
+      "sha256": "ef11a2ad4da9f83dbdec76c952c36163ebce2fc4dba737e4f61bc9048aca5a20",
+      "scope": "Every differing JSON path with its before and after values, for all three authorized rows."
+    },
+    "proof": "Only the three two-account ChatGPT rows change. GPT routing and funding move; other differences are solver re-planning around that room, model statistics and numerical ties. The zero-primary-work audit-level tie and the accepted best_found expiry phase are approved in the cited ruling. No objective, tolerance, independent checker or proof-label policy changed."
+  },
   "rows": [
     ["problem", [], {}, "fa7b5444ac58f10d49da9c4f5ff6a1382e08a533b88e66cc472ef731ac923cb1"],
     ["dans_example", ["ordinary", 12, 18], {}, "f46054a932dc187bbf8cc53cc3d1bd8acdc7e5b1c0e8e1300e312001eeb8522b"],
@@ -43,9 +59,9 @@
     ["network_product_problem", [], {"exposure": 0.6, "lesser": "override"}, "6964f813781eb03491f306b663086daeda3d5d06a670d3e5f661256c6afc2806"],
     ["network_product_problem", [], {"exposure": 0, "lesser": "support"}, "a9c140d3abfbb9167fbe43ffab5c990e9f1acd60b97a1c7713f37968ec3d0974"],
     ["network_product_problem", [], {"exposure": 0, "lesser": "override"}, "225d7a7928fba0c506dd64ceffb4c4ec815ae42e6d2c0e28f26566bc56bf38ac"],
-    ["network_real_problem", [null], {}, "7f776777b5d548efcbeba0b6390822814c9a01b8b2c99249a5786a042643dccb"],
-    ["network_real_problem", ["subset"], {}, "1d70a216f28b829f62b7ba01eb20f5d591d8ed027c6be020b4533f20288d3b73"],
-    ["network_real_problem", ["all"], {}, "3281ba0af22848d4a7f8afc2270bd34ee74f44fdd32a8fe6523c1d60af54d71c"],
+    ["network_real_problem", [null], {}, "97a328547054dfbf2246acbba1eb234bf554056a966d60e578e30cf5fe91aa8c"],
+    ["network_real_problem", ["subset"], {}, "b7f8efd0379ebc88ba360df249522319879b9a4f9470516941a60809fe8c8b90"],
+    ["network_real_problem", ["all"], {}, "51e1612bd1feee12a25ebd00a464f05477d0fd5af9f979dd6eb8019132d3ccb9"],
     ["benchmark_problem", [1, 0], {}, "b1b52cc7e8811722c066578e8f18d25096dd8b29c593c10317756ecf4a5ebf0d"],
     ["benchmark_problem", [3, 0], {}, "d8c0dff542089d043ba946b23dc82593c318e5bef9813766a2501ebc54951916"]
   ]

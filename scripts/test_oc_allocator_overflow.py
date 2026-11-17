@@ -167,9 +167,9 @@ def plan_login_record(fixture, pool, choices):
     state, _ = login_fixture(fixture, pool)
     pr, _ = problem(fixture, state)
     p = pr["programs"][0]
-    pr["windows"].append({**pr["windows"][0], "id": f"{pool}:work/weekly",
-                          "account": f"{pool}:work", "used": 0,
-                          "resets_at": pr["now"] + 72 * 3600})
+    other = {**pr["windows"][0], "id": f"{pool}:work/weekly",
+             "account": f"{pool}:work", "used": 0, "resets_at": pr["now"] + 72 * 3600}
+    pr["windows"] = [w for w in pr["windows"] if w["id"] != other["id"]] + [other]
     rows, fresh, forecasts = [], {}, {}
     for index, (label, hours) in enumerate(choices):
         key = f"planned program {index}"
@@ -314,7 +314,7 @@ def test_overflow_no_same_model_source_stays_null_not_measured_zero(fixture):
     assert "no same-model rate" in " ".join(pr["programs"][0]["notes"])
 
 
-def test_overflow_two_standing_gpt_programs_do_not_pin_new_work(fixture):
+def test_overflow_two_standing_gpt_programs_move_with_the_fleet(fixture):
     state = overflow_fixture(fixture, reason="hard_cap")
     second = duplicate_program(fixture)
     state["programs"][second["key"]] = copy.deepcopy(state["programs"]["[ap:EXAMPLE]"])

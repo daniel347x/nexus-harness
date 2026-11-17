@@ -94,6 +94,18 @@ def test_fleet_f2_preview_standing_calls_follow_the_same_selector():
     assert sum(r["mean"] for r in profiles["chatgpt:work/weekly"]) == pytest.approx(1.44)
 
 
+def test_fleet_preview_residue_adds_to_standing_in_the_physical_row():
+    pr = fleet_problem()
+    pr["programs"][1]["preview_only"] = True
+    pr["windows"][0]["committed_p90"] = 3.08
+    pr["chatgpt_fleet"] = {"account": "chatgpt:work"}
+    model = plan._build_model(pr, relaxed=True)
+    selector = model.names.index("ChatGPT selector|chatgpt:work")
+    row = next(r for r in model.rows if r.name.startswith(
+        "ChatGPT physical p90|chatgpt:work/weekly|") and r.name.endswith("mean relaxation"))
+    assert row.terms[selector] == pytest.approx(1.64)
+
+
 def test_fleet_selector_holds_a_roomy_observed_account_even_after_six_hours(monkeypatch):
     pr = fleet_problem()
     state = rule_state(pr)
@@ -135,13 +147,40 @@ def test_fleet_f3_solver_fill_and_kernel_share_the_combined_bucket():
     envelope = price._capacity(p["current"], p,
         {"now": NOW, "windows": pr["windows"], "horizon_hours": 12, "periods": pr["periods"]},
         rates, 1, 6)
-    assert envelope[3] == pytest.approx(NOW + 6 * 3600)
+    assert envelope[3] == pytest.approx(NOW + 6 * 3600, rel=0, abs=1e-4)
     assert envelope[4][personal["id"]][0]["mean"] == pytest.approx(1.44)
     answer = plan.solve(pr, time_limit=20)
     assert answer.get("schema") == "seat-allocation/2", answer
     first = answer["solver"]["forecasts"][p["key"]][0]
     assert first["primary_hours"] == pytest.approx(6)
     assert answer["programs"][0]["logins"]["chatgpt"] == "personal"
+
+
+@pytest.mark.parametrize("engine", ["solver", "fill", "kernel", "price"])
+def test_fleet_f3_each_engine_rejects_the_old_account_bucket(engine):
+    pr = fleet_problem()
+    p, personal = pr["programs"][0], pr["windows"][0]
+    context = {"now": NOW, "windows": pr["windows"], "periods": pr["periods"],
+               "horizon_hours": 12, "program": p}
+    profile = {personal["id"]: [{"start": NOW, "end": NOW + 6 * 3600, "mean": 1.44, "p90": 1.44}]}
+    if engine == "kernel":
+        assert price.fits_now(p["current"], context, profile)["fits"]
+    elif engine == "price":
+        rates = {w["id"]: {"mean": .24 if w["id"] == personal["id"] else 0,
+                          "p90": .24 if w["id"] == personal["id"] else 0} for w in pr["windows"]}
+        result = price._capacity(p["current"], p, context, rates, 1, 6)
+        assert result[3] == pytest.approx(NOW + 6 * 3600, rel=0, abs=1e-4)
+        assert result[4][personal["id"]][0]["mean"] == pytest.approx(1.44)
+    elif engine == "fill":
+        room = loop.FillRoom(pr)
+        room.release(p)
+        route = next(r for r in loop.routes_for(p, "implementers", pr["windows"])
+                     if r["account"] == personal["account"])
+        assert room.take(p, "implementers", route, 6)[0]
+    else:
+        result = plan.solve(pr, time_limit=20)
+        assert result.get("schema") == "seat-allocation/2", result
+        assert result["solver"]["forecasts"][p["key"]][0]["primary_hours"] == pytest.approx(6)
 
 
 def test_fleet_f4_reset_local_components_expire_without_refund():
@@ -167,6 +206,25 @@ def test_fleet_f4_reset_local_components_expire_without_refund():
     # Spending before the reset does not create a second copy after it.
     assert not owner.check({work["id"]: before[work["id"]] + after[work["id"]]}, p)["fits"]
     assert p["credit_hours"][personal["id"]] == 24
+
+
+def test_fleet_kernel_moves_other_standing_calls_without_counting_its_own_twice():
+    pr = fleet_problem()
+    personal, work = pr["windows"][:2]
+    personal.update(used=0, resets_at=NOW + 6 * 3600, paced_room=[])
+    work.update(used=0, resets_at=NOW + 24 * 3600, paced_room=[])
+    p = pr["programs"][0]
+    p.update(share=1, credit_hours={personal["id"]: 24, work["id"]: 24})
+    context = {**pr, "program": p}
+    requested = {work["id"]: [{"start": NOW, "end": NOW + 6 * 3600, "mean": 94, "p90": 94}]}
+    before = copy.deepcopy(context)
+    check = price.fits_now({**p["current"], "logins": {"chatgpt": "work"}}, context, requested)
+    assert not check["fits"] and check["refused_by"] == work["id"]
+    assert check["short_by"]["amount"] == pytest.approx(.44)
+    assert context == before
+    # Its own old calls are replaced, not added to its new 94-point plan.
+    context = {**context, "programs": [p]}
+    assert price.fits_now({**p["current"], "logins": {"chatgpt": "work"}}, context, requested)["fits"]
 
 
 def test_fleet_f5_non_chatgpt_kernel_is_byte_identical():

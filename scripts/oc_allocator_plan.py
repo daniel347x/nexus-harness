@@ -1613,6 +1613,9 @@ def _window_limits(model, first_room):
     """§6.11 at actual resets; stale meters warn without binding."""
     from oc_allocator_price import _rolling_existing, NEAR_TERM_SECONDS, window_stale
     problem, periods = model.problem, model.periods
+    if not hasattr(model, "fleet"):
+        from oc_allocator_loop import ChatGPTFleet
+        model.fleet = ChatGPTFleet(problem)
     now, cfg = problem["now"], problem["language"]["defaults"]
     for window in problem["windows"]:
         if window_stale(window, now):
@@ -1713,7 +1716,8 @@ def _window_limits(model, first_room):
                         residue = booked.external_committed.get(window["id"], 0)
                         if residue:
                             mean = dict(mean)
-                            mean[model.chatgpt_selectors[window["account"]]] = residue
+                            selector = model.chatgpt_selectors[window["account"]]
+                            mean[selector] = mean.get(selector, 0) + residue
                     if model.fleet.applies(window):
                         physical = max(0.0, cfg["aim"] * limit - base - reserve - flying)
                         if at <= periods[0]["end"]:

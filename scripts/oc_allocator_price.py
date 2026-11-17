@@ -624,12 +624,17 @@ def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
                 return _refusal(window, "five_hour", excess, until)
             continue
         first_use = check["first_use"]
+        fleet_external, fleet_other = (fleet.standing_for(window, program, period_cuts[1])
+                                       if fleet_window and risk and not first_use else (0, []))
         if risk and not first_use:
             commitment = aggregate_p90([{"mean": mean, "p90": commitment},
-                                        *(window.get("other_commitments") or [])], rho=0.25)
+                                        *(fleet_other if fleet_window else
+                                          window.get("other_commitments") or [])], rho=0.25)
         initial, base, reserve = check["initial"], check["base"], check["reserve"]
         flying = window.get("in_flight_p90", 0) if initial and (risk or first_use) else 0
         external = window.get("committed_p90", 0) if risk and not first_use else 0
+        if fleet_window and risk and not first_use:
+            external = fleet_external
         excess = base + reserve + flying + external + commitment - limit
         if excess > 1e-9:
             return _refusal(window, "hard_cap", excess, until)

@@ -1243,6 +1243,7 @@ class ChatGPTFleet:
         self.windows = [w for w in problem.get("windows", []) if w.get("pool") == "chatgpt"]
         self.accounts = sorted({w["account"] for w in self.windows})
         self.enabled = len(self.accounts) > 1
+        self._standing = {}
         self.funding = [w for w in self.windows if dated(w) and not scoped_window(w) and
                         not window_stale(w, self.now) and number(w.get("used")) and
                         number(w.get("limit"))]
@@ -1267,7 +1268,8 @@ class ChatGPTFleet:
                     "unit": w["unit"], "kind": w["kind"], "start": start, "reset": reset,
                     "initial": initial, "pace": pace, "room": available,
                     "share": (program or {}).get("share", 1), "credit": credit * pace *
-                    (program or {}).get("share", 1)})
+                    (program or {}).get("share", 1) +
+                    ((program or {}).get("extras", {}).get(w["id"], 0) if initial else 0)})
                 width = w.get("seconds")
                 if not number(width) or width <= 0:
                     break
@@ -1363,6 +1365,32 @@ class ChatGPTFleet:
                 if any(route["pool"] == "chatgpt" for route in routes_for(
                         program, ladder, self.problem["windows"], block) if route["seat"] == assigned.get("seat")):
                     assigned["account"] = account
+        return result
+
+    def standing_for(self, window, program, end):
+        """Kernel commitments exclude its own replacement and move later calls only."""
+        key = window["id"], program.get("key", program.get("program")), end
+        if key in self._standing:
+            return self._standing[key]
+        programs = self.problem.get("programs") or []
+        complete = isinstance(programs, list) and programs and all(
+            {"key", "state", "current", "ladders", "prices"} <= p.keys() for p in programs)
+        if complete:
+            source = {**self.problem, "language": {"defaults": self.cfg},
+                      "periods": [{"start": self.now, "end": end}],
+                      "seat_caps": self.problem.get("seat_caps", {})}
+            room = FillRoom(source, chatgpt_account=window["account"])
+            groups = [{"mean": sum(mu for mu, _ in parts), "p90": combined_p90(parts, .5)}
+                      for (owner, wid), parts in room.own.items()
+                      if owner != key[1] and wid == window["id"]]
+            result = room.external_committed.get(window["id"], 0), groups
+        else:
+            matches = [w for w in self.windows if (w["kind"], w.get("scope", "account"), w["unit"],
+                       w.get("model")) == (window["kind"], window.get("scope", "account"),
+                                           window["unit"], window.get("model"))]
+            result = (sum(w.get("committed_p90", 0) for w in matches),
+                      [part for w in matches for part in w.get("other_commitments", [])])
+        self._standing[key] = result
         return result
 
 
@@ -3895,6 +3923,12 @@ def _fleet_plan_room(problem, allocation, account):
     return room
 
 
+# @beacon[
+#   id=oc-allocator-loop@_fleet_decision,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reprices the actual unheld GPT plan and real standing previews on the observed login; holds it while physical room fits otherwise takes the earliest reset with room and re-decides within the same look budget.,
+# ]
 def _fleet_decision(problem, allocation, fresh, last, deadline):
     """Select ChatGPT from the actual unheld work, before any recommendation."""
     fleet = ChatGPTFleet(problem)
