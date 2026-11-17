@@ -48,7 +48,7 @@ def lean_event(row):
 #   id=opc-pane@lean_page,
 #   slice_labels=opc-pane,opc-rounds,
 #   kind=ast,
-#   comment=The lean outline of one events page (lean=1 on the Claude and OpenCode events routes), applied after the reader returns: identity and paging fields kept, every row projected to what the rounds code reads (lean_event: position, kind, times, receipt, run id, text cut to 2000 with its last 600 characters as textEnd when cut, calls by name, thinking presence) with row and call star copied unchanged, host extras left out; marked lean: true.,
+#   comment=The lean outline of one events page (lean=1 on the Claude and OpenCode events routes), applied after the reader returns: identity and paging fields kept, every row projected to what the rounds code reads (lean_event: position, kind, times, receipt, run id, byte count and turnEnd, text cut to 2000 with its last 600 characters as textEnd when cut, calls by name, thinking presence) with row and call star copied unchanged, host extras left out; marked lean: true.,
 # ]
 def lean_page(page):
     """An events page as its lean outline: the identity and paging fields, every row projected (``lean_event``)."""
