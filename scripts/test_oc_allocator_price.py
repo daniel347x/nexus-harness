@@ -1,5 +1,6 @@
 """Price tags, common draws, native limits and the timing acceptance."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import time
@@ -39,6 +40,9 @@ def test_figures_labelled_weakest_wins_and_bytes_repeat(plan, context):
             assert value["label"] in price.LABEL_ORDER
     assert figures["defects_left"]["label"] == "prior"
     assert figures["accepted_line_hours_per_day"]["label"] == "prior"
+    expected = json.loads((Path(__file__).parent / "fixtures/allocator/price/byte-baseline.json").read_text())
+    legacy = {key: value for key, value in first.items() if key != "work_limits"}
+    assert hashlib.sha256(price._canonical(legacy).encode()).hexdigest() == expected["price_sha256"]
     assert all(row["spend"]["label"] == "prior" for row in first["windows"])
     assert price.weakest("measured", "prior", "unmeasured") == "unmeasured"
     # Duration and defect priors cannot become measured merely because prices are.
@@ -86,7 +90,27 @@ def kernel(window, profiles, program=None):
 def window(**extra):
     return {"id": "pool:main/weekly", "account": "pool:main", "pool": "pool", "unit": "points",
             "scope": "account", "kind": "weekly", "limit": 100, "used": 50, "resets_at": 3600, "seconds": 3600,
-            **extra}
+             **extra}
+
+
+def test_integration4_extras_grant_does_not_repeat_after_its_allowance_reset():
+    w = window(used=0, resets_at=3600, seconds=3600)
+    p = {"share": .1, "credit_hours": {w["id"]: -8}, "extras": {w["id"]: 100}}
+    profile = [{"start": 3600, "end": 7200, "mean": 20, "p90": 20}]
+    refused = kernel(w, profile, p)
+    assert not refused["fits"] and refused["rule"] == "bucket"
+    # A context grant is bookkeeping, not extra native capacity at the wall.
+    assert not kernel(w, [{"start": 0, "end": 3600, "mean": 101, "p90": 101}], p)["fits"]
+
+
+def test_integration4_selected_grant_reaches_a_recompiled_variant_without_mutation():
+    plan = {"program": "[ap:P]", "class": "important", "extras": {"pool:main/weekly": 3}}
+    variant = {"key": "[ap:P]", "class": "important", "care": "flexible", "share": .5}
+    context = {"program": {"key": "[ap:P]", "class": "ordinary", "care": "flexible"},
+               "program_variants": {price._canonical(["important", "flexible"]): variant}}
+    before = copy.deepcopy(context)
+    assert price._program(plan, context) == {**variant, "extras": plan["extras"]}
+    assert context == before
 
 
 def test_hard_cap_reserve_inflight_and_native_shortfall():
@@ -529,6 +553,32 @@ def test_p90_correlation():
     assert kernel(window(limit=88), profile)["fits"]
 
 
+def test_cached_prefix_spend_is_exact_at_every_bound_and_candidate(monkeypatch):
+    history = [{"start": start, "end": start + 11, "mean": mean, "p90": mean * 1.9}
+               for start, mean in [(0, 1.3), (11, 0), (22, 7.1), (33, .000003)]]
+    for risk in (False, True):
+        for start, end in [(-10, 0), (0, 11), (3, 45), (33, 40), (40, 55), (0, 100)]:
+            cache = {}
+            for work in (7.2, 0, 1e-12, 9.7, 1.3):
+                profile = history + [{"start": 44, "end": 55, "mean": work, "p90": work * 2.1}]
+                assert price._profile_spend(profile, start, end, risk, cache) == \
+                    price._profile_spend(profile, start, end, risk)
+    calls = []
+    original = price._components
+
+    def observed(profile, start, end):
+        calls.append(len(profile))
+        return original(profile, start, end)
+
+    monkeypatch.setattr(price, "_components", observed)
+    cache = {}
+    for work in range(40):
+        profile = history + [{"start": 44, "end": 55, "mean": work, "p90": work * 2}]
+        price._profile_spend(profile, 0, 55, True, cache)
+    assert calls.count(len(history)) == 1
+    assert calls == [len(history)]
+
+
 def test_sweep_efficiency_and_hundred_rows_within_five_seconds(plan, context):
     # A realistic grid, not 100 copies of one plan: 5 line counts × 3 levels ×
     # 2 final choices × 4 waits. Every row gets all 200 replications.
@@ -546,6 +596,94 @@ def test_sweep_efficiency_and_hundred_rows_within_five_seconds(plan, context):
     assert any(not row["efficient"] for row in result["rows"])
     assert result["rows"][0]["efficient"]
     assert all(row["runs"] == 200 for row in result["rows"])
+    expected = json.loads((Path(__file__).parent / "fixtures/allocator/price/byte-baseline.json").read_text())
+    legacy = {**result, "rows": [{key: value for key, value in row.items() if key != "work_limits"}
+                                for row in result["rows"]]}
+    assert hashlib.sha256(price._canonical(legacy).encode()).hexdigest() == expected["sweep_sha256"]
+
+
+def test_sweep_reuses_only_applicable_native_cells_within_one_call(plan, context, monkeypatch):
+    calls = []
+    original = price._rate
+
+    def observed(seat, role, ladder, native, program, current):
+        calls.append((seat, role, ladder, native["id"]))
+        return original(seat, role, ladder, native, program, current)
+
+    monkeypatch.setattr(price, "_rate", observed)
+    plans = [{**copy.deepcopy(plan), "lines": lines} for lines in (1, 2, 3)]
+    before = copy.deepcopy((plans, context))
+    first = price.sweep(plans, context)
+    assert len(first["rows"]) == 3
+    assert len(calls) == len(set(calls))
+    assert all(("gpt" in seat) == identifier.startswith("chatgpt:")
+               for seat, _, _, identifier in calls)
+    assert (plans, context) == before
+    calls.clear()
+    context["rates"]["rows"][0]["pool_units"]["pooled_mean"]["value"] *= 2
+    second = price.sweep(plans, context)
+    assert calls
+    assert first != second
+    # The optimized digest remains the exact canonical plan/context digest.
+    for row in second["rows"]:
+        expected = hashlib.sha256(price._canonical({"plan": row["plan"], "context": context}).encode()).hexdigest()
+        assert row["inputs_sha256"] == expected
+
+
+@pytest.fixture
+def lines_and_native_room():
+    return json.loads((Path(__file__).parent / "fixtures/allocator/price/lines-and-native-room.json").read_text())
+
+
+def test_more_lines_name_the_true_native_work_limit(lines_and_native_room):
+    context = lines_and_native_room
+    program = context["program"]
+    plans = [{"program": program["key"], "lines": lines, "audit_level": "light",
+              "seats": {"implementers": seat, "support": program["ladders"]["support"]["seats"][0]}}
+             for seat in program["ladders"]["implementers"]["seats"] for lines in (1, 2, 3)]
+    result = price.sweep(plans, context)
+    for agent, identifier in [("GLM", "zai:main/weekly"), ("Kimi", "kimi:main/monthly")]:
+        rows = sorted((row for row in result["rows"] if row["plan"]["seats"]["implementers"]["agent"] == agent),
+                      key=lambda row: row["plan"]["lines"])
+        assert len({row["figures"]["accepted_line_hours_per_day"]["value"] for row in rows}) == 1
+        for row in rows:
+            assert row.get("work_limits") == [{"window": identifier, "rule": "bucket", "label": "prior"}]
+            assert f"work limited by ~{identifier} (paced share)" in price._text(row)
+    sol = sorted((row for row in result["rows"] if row["plan"]["seats"]["implementers"]["agent"] == "Sol"),
+                 key=lambda row: row["plan"]["lines"])
+    work = [row["figures"]["accepted_line_hours_per_day"]["value"] for row in sol]
+    assert work[0] < work[1] < work[2]
+    assert all(row["work_limits"] == [] for row in sol)
+    # The envelope's actual limiter is not borrowed from fits_now's first
+    # refusal of the much larger, unconstrained requested profile.
+    glm = next(row for row in result["rows"] if row["plan"]["seats"]["implementers"]["agent"] == "GLM")
+    context["windows"][0]["used"] = context["windows"][0]["limit"]
+    context["windows"][0]["resets_at"] = 3600
+    tag = price.price(glm["plan"], context)
+    assert tag["fits_now"]["refused_by"] == "claude:main/weekly"
+    assert any(row["window"] == "zai:main/weekly" for row in tag["work_limits"])
+
+
+def test_native_room_not_a_hidden_line_or_session_cap(lines_and_native_room):
+    context = lines_and_native_room
+    for native in context["windows"]:
+        native["limit"] = 1000000
+    for seat in context["program"]["ladders"]["implementers"]["seats"][1:]:
+        tags = [price.price({"lines": lines, "audit_level": "light", "seats": {"implementers": seat}}, context)
+                for lines in (1, 2, 3)]
+        work = [row["figures"]["accepted_line_hours_per_day"]["value"] for row in tags]
+        assert work[0] < work[1] < work[2]
+        assert all(row["work_limits"] == [] for row in tags)
+    native = window(used=0, limit=100000)
+    context = {"now": 0, "horizon_hours": 1, "windows": [native]}
+    limits = set()
+    price._capacity({}, {"cap": {"pool": .5}}, context,
+                    {native["id"]: {"mean": 1, "p90": 1}}, 1, 1, limits)
+    assert limits == {(native["id"], "cap")}
+    limits.clear()
+    price._capacity({"wait_until": 3600}, {}, context,
+                    {native["id"]: {"mean": 1, "p90": 1}}, 1, 1, limits)
+    assert not limits  # Waiting is not blamed on native room.
 
 
 def test_main_and_text_mark_priors_and_unknowns(plan, context, tmp_path, capsys):
@@ -557,10 +695,103 @@ def test_main_and_text_mark_priors_and_unknowns(plan, context, tmp_path, capsys)
     tag = price.price(plan, context)
     text = price._text(tag)
     assert "~" in text and "defects left (estimate)" in text
-    assert "UTC" in text and "% of room" in text
+    from oc_allocator_cockpit import _when
+    assert _when(tag["figures"]["finish"]["median"]) in text and "% of room" in text
     assert "gpt-test@max" in text and "'routes':" not in text
     del context["program"]["backlog_line_hours"]
     assert "?unmeasured" in price._text(price.price(plan, context))
+
+
+def test_display18_price_times_are_local_and_tag_is_unchanged(plan, context, monkeypatch):
+    tag = price.price(plan, context)
+    stamp = 1794883540
+    tag["figures"]["finish"].update(median=stamp, p90=stamp + 3600)
+    tag["fits_now"].update(fits=False, until=stamp, rule="bucket")
+    before = copy.deepcopy(tag)
+    try:
+        with monkeypatch.context() as local:
+            local.setenv("TZ", "America/New_York")
+            time.tzset()
+            text = price._text(tag)
+            assert "Mon 16 Nov 21:45 EST" in text
+            assert "Mon 16 Nov 22:45 EST" in text
+            assert "UTC" not in text
+            assert tag == before
+    finally:
+        time.tzset()
+
+
+def test_display18_price_rows_round_and_name_zero_windows_without_losing_unknowns(plan, context):
+    tag = price.price(plan, context)
+    native = tag["windows"][0]
+    touched = {**copy.deepcopy(native), "window": "pool:main/touched",
+               "share_of_room": .5334999999999999, "share_of_room_label": "prior",
+               "spend": {"mean": 1, "p90": 2, "label": "prior"}}
+    zero = {**copy.deepcopy(native), "window": "pool:main/zero",
+            "share_of_room": 0, "share_of_room_label": "unmeasured",
+            "spend": {"mean": 0, "p90": 0, "label": "unmeasured"}, "periods": []}
+    unknown = {**copy.deepcopy(native), "window": "pool:main/unknown",
+               "share_of_room": None, "share_of_room_label": "unmeasured",
+               "spend": {"mean": None, "p90": None, "label": "unmeasured"}}
+    tag["windows"] = [touched, zero, unknown]
+    before = copy.deepcopy(tag)
+    text = price._text(tag)
+    row = next(line for line in text.splitlines() if " | " in line and "pool:main/touched" in line)
+    assert "~53.3% of room" in row and "999999" not in row
+    assert "pool:main/unknown: ?unmeasured% of room" in row
+    assert "pool:main/zero" not in row
+    compact = next(line for line in text.splitlines() if "Zero projected spend" in line)
+    assert "pool:main/zero" in compact and "0.0% of room" in compact and "unmeasured" in compact
+    assert "--json" in text and "--all-windows" in text
+    expanded = price._text(tag, all_windows=True)
+    assert "pool:main/zero: ?0.0% of room" in expanded
+    assert tag == before
+
+
+@pytest.mark.parametrize("source", ["inline", "sidecar"])
+def test_display18_price_uses_the_shared_recorded_plan_not_first_seats(context, tmp_path, monkeypatch, capsys, source):
+    import oc_allocator_cockpit as cockpit
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    recorded = copy.deepcopy(context["program"])
+    actual = selected("glm-5.3@max", "zai", lines=2)
+    recorded["ladders"]["implementers"]["seats"].append(actual)
+    recorded.update(audit_level_fixed="standard", current={"seats": {"implementers": [actual]}})
+    row = {"key": "[ap:P]", "lines": 2, "audit_level": None, "seats": {
+        "prompts": copy.deepcopy(recorded["ladders"]["prompts"]["seats"][0])}}
+    look = {"allocation": {"look": context["now"], "mode": "dry_run", "programs": [row]},
+            "problem": {"programs": [recorded]}, "evaluator_context": context}
+    if source == "sidecar":
+        (tmp_path / "look.problem.json").write_text(json.dumps(look.pop("problem")))
+    (tmp_path / "look.json").write_text(json.dumps(look))
+    (tmp_path / "state.json").write_text(json.dumps({"last_allocation": "look.json"}))
+    before = copy.deepcopy(look)
+    expected = cockpit._plan(row, recorded)
+    calls = []
+    shared = cockpit._plan
+    def projection(*args, **kwargs):
+        calls.append(copy.deepcopy(args))
+        return shared(*args, **kwargs)
+    monkeypatch.setattr(cockpit, "_plan", projection)
+    assert price.main(["--program", "[ap:P]", "--json"]) == 0
+    tag = json.loads(capsys.readouterr().out)
+    assert tag["plan"] == expected
+    assert calls and tag["plan"]["seats"]["implementers"][0]["seat"] == "glm-5.3@max"
+    assert tag["plan"]["audit_level"] == "standard"
+    monkeypatch.setattr(price, "price", lambda *args: tag)
+    assert price.main(["--program", "[ap:P]"]) == 0
+    text = capsys.readouterr().out
+    assert "plan: as running at " + cockpit._when(context["now"]) in text
+    assert "dry-run proposal" in text
+    assert json.loads((tmp_path / "look.json").read_text()) == before
+
+
+def test_display18_price_labels_the_default_without_recorded_seats(context, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    (tmp_path / "context.json").write_text(json.dumps(context))
+    assert price.main(["--program", "[ap:P]", "--context", str(tmp_path / "context.json")]) == 0
+    text = capsys.readouterr().out
+    assert "default plan: each ladder's first seat" in text
+    assert "gpt-test@max" in text
 
 
 def test_price_main_answers_help():

@@ -230,7 +230,7 @@ def test_why_reads_only_record_and_state(home, monkeypatch, look, capsys):
     saved_record(home, look)
     forbid_commands(monkeypatch)
     before = snapshot(home)
-    assert module().main(["why", "[ap:VIEW]"]) == 0
+    assert module().main(["why", "[ap:VIEW]", "--all"]) == 0
     assert snapshot(home) == before
     text = capsys.readouterr().out
     assert "care flexible" in text and "6 more points" in text
@@ -239,13 +239,54 @@ def test_why_reads_only_record_and_state(home, monkeypatch, look, capsys):
     assert "measured" not in "\n".join(line for line in text.splitlines() if line.startswith("Reading at"))
 
 
+def test_display18_why_shows_binding_readings_and_all_is_complete(home, monkeypatch, look, capsys):
+    record = saved_record(home, look)
+    windows = [
+        {"id": f"pool:main/{name}", "used": i, "limit": 100, "unit": "points",
+         "basis": "measured", "observed_at": look["look"], "resets_at": look["look"] + 3600}
+        for i, name in enumerate(("weekly", "monthly", "five_hour"))]
+    row = record["allocation"]["programs"][0]
+    row["binding_windows"] = [w["id"] for w in windows[:2]]
+    record["context"]["windows"] = windows
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["why", row["key"]]) == 0
+    text = capsys.readouterr().out
+    readings = [line for line in text.splitlines() if line.startswith("Reading at")]
+    assert len(readings) == 2
+    assert all(any(w["id"] in line for line in readings) for w in windows[:2])
+    assert "1 other reading" in text and "--all" in text
+    assert module().main(["why", row["key"], "--all"]) == 0
+    assert len([line for line in capsys.readouterr().out.splitlines() if line.startswith("Reading at")]) == 3
+    assert snapshot(home) == before
+
+
+def test_display18_why_labels_missing_binding_in_legacy_look(home, monkeypatch, look, capsys):
+    record = saved_record(home, look)
+    for row in record["allocation"]["programs"]:
+        row.pop("binding", None)
+        row.pop("binding_windows", None)
+        if row.get("wait"):
+            row["wait"].pop("window", None)
+    record["allocation"]["waiting"] = []
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    forbid_commands(monkeypatch)
+    assert module().main(["why", "[ap:VIEW]"]) == 0
+    text = capsys.readouterr().out
+    assert "binding reading was not recorded" in text
+    assert "--all" in text
+    assert not any(line.startswith("Reading at") for line in text.splitlines())
+
+
 def gates(monkeypatch, look, seen):
     def compile_programs(statements, cast, agents_dir):
         seen["statements"] = copy.deepcopy(statements)
         return {"programs": [{"program": "[ap:VIEW]", "key": "[ap:VIEW]", "words": "Conversation view",
                               **statements["programs"]["[ap:VIEW]"]["policy"],
                               "ladders": {"implementers": {"seats": [{"agent": "glm53sub-max"}]}}}]}
-    compiler = types.SimpleNamespace(LANGUAGE={"classes": {"important": {}}, "care": {"open": {}}},
+    compiler = types.SimpleNamespace(LANGUAGE={"classes": {"important": {}}, "care": {"open": {}},
+                                              "defaults": {"solve_seconds": 300}},
                                      compile_programs=compile_programs, care_value=lambda v: (v, 2))
     def option_ratios(program, context):
         return {"prices": {"recorded": {"value": 999}, "new seat": {"value": 2, "label": "unmeasured"}},
@@ -259,8 +300,9 @@ def gates(monkeypatch, look, seen):
                 "p90": 1795300000, "label": "prior"}, "work": {"deferred_line_hours":
                 {"value": 2, "label": "prior"}, "lost_line_hours": {"value": 0, "label": "measured"}}},
                 "fits_now": {"fits": True}}
-    def decide(problem):
+    def decide(problem, **kwargs):
         seen["problem"] = copy.deepcopy(problem)
+        seen["solve_arguments"] = kwargs
         result = copy.deepcopy(look)
         result["programs"][0]["lines"] = problem["programs"][0]["rule"]["lines"]
         return result
@@ -320,6 +362,37 @@ def test_what_if_reads_sibling_problem_not_rebuilt_inputs(home, monkeypatch, loo
     forbid_commands(monkeypatch)
     assert module().main(["what-if", "[ap:VIEW]", "lines=3"]) == 0
     assert seen["problem"]["windows"][0]["used"] == 17
+
+
+def test_integration4_what_if_uses_current_five_minute_budget(home, monkeypatch, look):
+    look["decider"] = "solver"
+    record = saved_record(home, look)
+    record["problem"]["language"] = {"defaults": {"solve_seconds": 10}}
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=3"]) == 0
+    assert seen["solve_arguments"] == {"time_limit": 300}
+    assert seen["problem"]["language"]["defaults"]["solve_seconds"] == 10
+    assert snapshot(home) == before
+
+
+def test_integration4_greedy_preview_is_labelled_beside_solver_rows(home, look, capsys):
+    look["decider"] = "solver"
+    preview = look["programs"][0]
+    preview.update(preview_only=True, preview_decider="greedy")
+    saved_record(home, look)
+    before = copy.deepcopy(look)
+    text = module().render(look, {"mode": "dry_run"}, {})
+    program_line = next(line for line in text.splitlines() if line.startswith(preview["words"] + " ·"))
+    assert "preview (rule fill)" in program_line
+    assert module().main(["why", preview["key"]]) == 0
+    explanation = capsys.readouterr().out
+    assert "decided by preview (rule fill)" in explanation
+    assert "decided by solver" not in explanation
+    assert look == before
 
 
 @pytest.mark.parametrize("field", ["care", "class"])

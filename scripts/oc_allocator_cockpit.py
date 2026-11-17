@@ -397,10 +397,10 @@ def _audit_comparison(program="PROGRAM"):
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Separates observed facts from dry-run proposals with singular lines sentence waits local display times and a short summary; retains every reason seat and grouped note fact plus one audit comparison pointer.,
+#   comment=Separates observations from dry-run proposals and labels rule-fill previews beside solver rows; retains local times sentence waits every reason and grouped note facts.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render observed facts and proposals in local human wording, with lossless notes and no I/O."""
+    """Render observations, proposals and preview sources with lossless local human wording."""
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
@@ -441,6 +441,8 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
             line_text = _lines(observed.get("lines", "?"))
             if would := _would(row, observed):
                 line_text += f" · {would}"
+        if row.get("preview_only") and row.get("preview_decider") == "greedy":
+            state_text += " · preview (rule fill)"
         lines.append(f"{_name(key, index)} · {row.get('class', compiled.get('class', 'class not recorded'))}"
                      f" · {row.get('care', compiled.get('care', 'care not recorded'))}"
                      f" · {line_text} · {_seats(row, compiled)}{audit_text}"
@@ -644,18 +646,20 @@ def _find_program(program, allocation):
 #   id=oc-allocator-cockpit@why,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains a recorded choice with actual seat identities sentence waits local note times and one audit comparison pointer beside its corrections; keeps grouped notes and performs no writes or commands.,
+#   comment=Explains a saved choice with its actual decider including rule-fill previews and causal readings; --all retains every reading without commands or writes.,
 # ]
 def why(args):
-    """Explain the recorded choice in local human wording with the same complete Note block."""
+    """Name the row's actual decider and causal readings; --all reaches every reading."""
     state, record, allocation, _, gaps = _latest(_directory())
     row = _find_program(args.program, allocation)
     if not row:
         print("why: no recorded choice for " + args.program +
               ("; no look has run yet" if not allocation else " in the latest look"))
         return 2
+    decider = ("preview (rule fill)" if row.get("preview_only") and row.get("preview_decider") == "greedy" else
+               allocation.get("decider", "not recorded"))
     print(f"{row.get('words') or _key(row)} · look {_when(allocation.get('look'))}"
-          f" · decided by {allocation.get('decider', 'not recorded')}")
+          f" · decided by {decider}")
     print(f"Your setting: class {row.get('class', 'not recorded')}"
           f" · care {row.get('care', 'not recorded')} · {_lines(row.get('lines', '?'))}")
     print(f"Why: {row.get('why') or 'reason not recorded'}")
@@ -677,16 +681,30 @@ def why(args):
     windows = (record.get("context") or record.get("evaluator_context") or {}).get("windows", [])
     if not windows:
         windows = record.get("problem", {}).get("windows", [])
-    binding = (row.get("wait") or {}).get("window") or row.get("binding")
+    binding = set(row.get("binding_windows") or [])
+    legacy = row.get("binding")
+    binding.update(legacy if isinstance(legacy, list) else [legacy] if legacy else [])
+    if wait.get("window"):
+        binding.add(wait["window"])
+    show_all = getattr(args, "all", False)
+    shown = 0
     for window in windows:
-        if binding and window.get("id") != binding:
+        if not show_all and window.get("id") not in binding:
             continue
+        shown += 1
         print(f"Reading at {_when(window.get('observed_at', allocation.get('look')))}: {window['id']}"
               f" · {_number(window.get('used'))}/{_number(window.get('limit', window.get('size')))}"
               f" {window.get('unit', 'unit not recorded')} · {window.get('basis', 'basis not recorded')}"
               f" · resets {_when(window.get('resets_at', window.get('reset')))}")
     if not windows:
         print("Reading: the look did not retain its meter readings; no observation is inferred.")
+    elif not show_all:
+        if not shown:
+            print("Reading: the binding reading was not recorded; no observation is inferred.")
+        omitted = len(windows) - shown
+        if omitted:
+            print(f"{omitted} other {'reading is' if omitted == 1 else 'readings are'} saved; "
+                  f"use why {args.program} --all to see every reading.")
     saved = state.get("programs", {}).get(_key(row), {})
     if saved.get("pinned_until"):
         print(f"Undo holds its previous allocation until {_when(saved['pinned_until'])}")
@@ -722,13 +740,13 @@ def _problem(record, path):
 #   id=oc-allocator-cockpit@plan,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Completes saved plans from recorded cast roles then observed and selected ladder seats; null audits use the compiled level or standard without choosing preferred alternatives.,
+#   comment=Completes saved plans from cast and selected seats and carries the row's native Extras grant; null audits use the compiled level or standard without choosing alternatives.,
 # ]
 def _plan(row, program=None):
-    """Complete a saved choice from its observed seats and cast, not preferred alternatives."""
+    """Complete saved seats and their Extras grant, never choose preferred alternatives."""
     program = program or {}
     plan = {k: copy.deepcopy(row[k]) for k in (
-        "lines", "audit_level", "final_audit", "seats", "role_seats", "wait_until", "logins", "accounts")
+        "lines", "audit_level", "final_audit", "seats", "role_seats", "wait_until", "logins", "accounts", "extras")
             if k in row} | {"program": _key(row),
                             "wait_until": (row.get("wait") or {}).get("until")}
     if not plan.get("audit_level"):
@@ -783,10 +801,10 @@ def _price_text(tag):
 #   id=oc-allocator-cockpit@what_if,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Re-solves the saved problem and prices complete recorded casts plus observed and selected seats; labels compiled or standard audit fallbacks and uses local times and singular lines without writes.,
+#   comment=Re-solves saved inputs with the current language solve budget and prices complete recorded casts; labels audit defaults and uses local human times without writes.,
 # ]
 def what_if(args):
-    """Price complete saved choices and labelled audit defaults; never rebuild live inputs."""
+    """Re-solve saved choices with today's solve budget, without rebuilding live inputs."""
     _, record, allocation, path, _ = _latest(_directory())
     before = _find_program(args.program, allocation)
     if not before:
@@ -867,7 +885,11 @@ def what_if(args):
     solver = _gate(solver_name, "what-if", "G3" if solver_name.endswith("_plan") else "G1")
     if solver is None:
         return 2
-    result = solver.solve(problem) if allocation.get("decider") == "solver" else solver.greedy_fill(problem)
+    if allocation.get("decider") == "solver":
+        from oc_allocator_compile import LANGUAGE
+        result = solver.solve(problem, time_limit=LANGUAGE["defaults"]["solve_seconds"])
+    else:
+        result = solver.greedy_fill(problem)
     if result.get("schema") != "seat-allocation/2":
         print(f"what-if: {result.get('status', 'no allocation')} · {result.get('detail', 'reason not recorded')}")
         return 2
@@ -919,7 +941,7 @@ def correction(args):
 #   id=oc-allocator-cockpit@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Parses cockpit verbs with the same one-line description in their parent and per-verb help; lazy gate imports and the fast path still open no Workflowy client.,
+#   comment=Parses cockpit verbs with useful parent and per-verb help plus why --all for every saved reading; lazy gates still open no Workflowy client.,
 # ]
 def main(argv=None):
     """Give each cockpit verb its own help description without importing its handler's dependencies."""
@@ -937,6 +959,7 @@ def main(argv=None):
     show.set_defaults(handler=status)
     explain = command("why", "the setting, rule, reading and break-even of a recorded choice")
     explain.add_argument("program")
+    explain.add_argument("--all", action="store_true", help="show every saved reading, not just binding windows")
     explain.set_defaults(handler=why)
     counter = command("what-if", "re-solve the recorded problem; change nothing anywhere")
     counter.add_argument("program")

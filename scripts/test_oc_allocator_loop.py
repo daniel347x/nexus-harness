@@ -157,6 +157,185 @@ def test_cash_day_landing_reuses_daily_burn_reader(fixture):
     assert pool["state"] == "free"
 
 
+@pytest.mark.parametrize("used,projections,expected", [
+    (10, {"h1": 140, "h6": 110, "h24": 100}, "tight"),
+    (10, {"h1": 110, "h6": 60, "h24": 50}, "on line"),
+    (91, {"h1": 50, "h6": 50, "h24": 50}, "tight"),
+    (10, {"h1": 50, "h6": 50, "h24": 50}, "free")])
+def test_display18_pool_words_match_pools_without_changing_gates(fixture, used, projections, expected):
+    free_preferred(fixture)
+    w = fixture["windows"][0]
+    w.update(used=used, pace={"projected_percent_at_reset": projections})
+    state = seeded(fixture, running=True)
+    state["pools"][w["account"]]["ahead_hours_last"] = 1000
+    state["programs"]["[ap:EXAMPLE]"].update(
+        lines=2, running_accounts=[w["account"]], credit_hours={w["id"]: -5},
+        credit_rates={w["id"]: 1}, credit_at_last_change={w["id"]: 0})
+    pr, _ = problem(fixture, state)
+    rule = pr["programs"][0]["rule"]
+    assert f"; {expected})" in rule["why"]
+    allocation = loop.greedy_fill(pr)
+    assert next(p for p in allocation["pools"] if p["binding"] == w["id"])["state"] == expected
+    # Display uses the 95% aim; the existing rule still uses the 6 h 90% gate.
+    assert loop.unfilled(pr["windows"][0], pr["now"], .9) is (projections["h6"] < 90)
+
+
+def test_display18_records_only_the_windows_behind_a_line_cut(fixture):
+    free_preferred(fixture)
+    w = fixture["windows"][0]
+    state = seeded(fixture, running=True)
+    state["programs"]["[ap:EXAMPLE]"].update(
+        lines=2, running_accounts=[w["account"]], credit_hours={w["id"]: -5},
+        credit_rates={w["id"]: 1}, credit_at_last_change={w["id"]: 0})
+    pr, _ = problem(fixture, state)
+    row = loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))
+    assert row["lines"] == 1
+    assert row.get("binding_windows") == [w["id"]]
+
+
+def test_display18_records_the_window_that_sets_patience(fixture):
+    pr, _ = problem(fixture)
+    row = loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))
+    assert row["wait"]["reason"] == "patience"
+    assert row["wait"].get("window") == fixture["windows"][0]["id"]
+    assert row.get("binding_windows") == [fixture["windows"][0]["id"]]
+
+
+def test_display18_next_change_ignores_unused_resets_and_names_the_wait(fixture):
+    free_preferred(fixture)
+    unused = copy.deepcopy(fixture["windows"][1])
+    unused.update(id="kimi:main/five_hour", account="kimi:main", pool="kimi",
+                  kind="five_hour", used=0, resets_at=fixture["now"] + 60, seconds=18000)
+    fixture["windows"].append(unused)
+    pr, _ = problem(fixture, seeded(fixture, running=True))
+    p = pr["programs"][0]
+    until = fixture["now"] + 7200
+    p["rule"].update(pause="turn", until=until, account="zai:main",
+                     binding_windows=["zai:main/weekly"], why="zai:main is ahead of its line")
+    event = loop.greedy_fill(pr)["next_change"]
+    assert event["at"] == until
+    assert p["words"] in event["what"] and "wait ends" in event["what"]
+    assert "kimi" not in event["what"] + event["why"]
+
+
+def test_display18_next_change_names_a_binding_reset_not_every_pool(fixture):
+    free_preferred(fixture)
+    state = seeded(fixture, running=True)
+    wid = fixture["windows"][0]["id"]
+    fixture["windows"][1]["resets_at"] = fixture["now"] + 60
+    state["programs"]["[ap:EXAMPLE]"].update(
+        lines=2, running_accounts=["chatgpt:personal"], credit_hours={wid: -5},
+        credit_rates={wid: 1}, credit_at_last_change={wid: 0})
+    pr, _ = problem(fixture, state)
+    event = loop.greedy_fill(pr)["next_change"]
+    assert event["at"] == fixture["windows"][0]["resets_at"]
+    assert "chatgpt:personal" in event["what"] and "line limit" in event["what"]
+    assert pr["programs"][0]["words"] in event["what"]
+
+
+def test_display18_no_next_change_when_only_unused_room_resets(fixture):
+    fixture["programs"]["programs"][0]["hold"] = True
+    pr, _ = problem(fixture)
+    assert loop.greedy_fill(pr)["next_change"] is None
+
+
+def test_display18_withdrawn_seat_names_the_seat_and_not_patience(fixture):
+    free_preferred(fixture)
+    p = fixture["programs"]["programs"][0]
+    old = p["ladders"]["implementers"]["seats"].pop(0)
+    state = seeded(fixture, running=True)
+    wid = fixture["windows"][1]["id"]
+    state["programs"]["[ap:EXAMPLE]"].update(
+        seats={"implementers": [{**old, "lines": 1}]},
+        credit_hours={wid: -1}, running_accounts=["chatgpt:personal"])
+    pr, _ = problem(fixture, state)
+    row = loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))
+    assert row["state"] == "waiting" and row["lines"] == 0 and not row["seats"]
+    assert row["wait"]["reason"] == "seat_not_admitted"
+    assert "sol61-xhigh is not admitted on the implementers ladder at flexible" in row["why"]
+    assert row["wait"]["for"] == "zai:main's weekly room to reset"
+    assert "/weekly" not in row["why"] and "has room" not in row["why"]
+
+
+def test_display18_patience_and_pause_targets_are_sentence_ready(fixture):
+    import oc_allocator_cockpit as cockpit
+    pr, _ = problem(fixture)
+    row = loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))
+    assert row["wait"]["reason"] == "patience"
+    assert "room to reset" in row["wait"]["for"]
+    assert "for chatgpt:personal's weekly room to reset" in cockpit._wait_text(row["wait"])
+    pr["programs"][0]["rule"].update(pause="halt", until=None, why="Dan halted this program")
+    row = loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))
+    assert row["wait"]["for"] == "Dan to resume it"
+
+
+@pytest.mark.parametrize("patience,hours", [(12, "3.9"), (36, "11.6"), (72, "23.2")])
+@pytest.mark.parametrize("fits", [True, False])
+def test_display18_patience_has_one_rounded_phrasing(fixture, patience, hours, fits):
+    if fits:
+        free_preferred(fixture)
+    fixture["programs"]["programs"][0].update(patience_hours=patience, hard=True)
+    pr, _ = problem(fixture)
+    row = loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))
+    assert row["break_even"] == (f"waits up to about {hours} h for a preferred seat "
+                                  "before taking an acceptable one")
+
+
+def test_display18_loop_times_are_local_without_changing_notice_identity(tmp_path, monkeypatch):
+    import time
+    from oc_allocator_cockpit import _when
+    stamp = 1794883540
+    try:
+        with monkeypatch.context() as local:
+            local.setenv("TZ", "America/New_York")
+            time.tzset()
+            assert loop.login_reset(stamp) == _when(stamp)
+            action = {"pool": "claude", "selected": "third", "target": "personal",
+                      "decision_kind": "recommendation", "mode": "dry_run", "at": stamp,
+                      "why": "personal resets at " + loop.login_reset(stamp)}
+            line = loop.login_line(action)
+            assert "Tue 17 Nov" not in line  # Monday evening locally.
+            assert "Mon 16 Nov 21:45 EST" in line and "UTC" not in line
+            allocation = {"notes": ["Would switch new Claude work; reset 2026-11-17 02:45:40 UTC"]}
+            text = loop.plain_paragraph(allocation, [], loop.initial_state())
+            assert "Mon 16 Nov 21:45 EST" in text and "UTC" not in text
+            monkeypatch.setattr(loop, "record_action", lambda *a, **k: None)
+            record = {}
+            notice = {"kind": "other", "key": "one", "text": "Advice; look " + _when(stamp) + "."}
+            loop.manager_notice(record, tmp_path / "look.json", notice)
+            signature = record["manager_recommendations"]["one"]["signature"]
+            notice["text"] = "Advice; look " + _when(stamp + 900) + "."
+            loop.manager_notice(record, tmp_path / "look.json", notice)
+            assert record["manager_recommendations"]["one"]["signature"] == signature
+            assert record["manager_recommendations"]["one"]["text"] == "Advice."
+    finally:
+        time.tzset()
+
+
+def test_display18_manager_clear_times_are_local_without_rewriting_the_saved_item(tmp_path, monkeypatch):
+    import time
+    old = {"text": "The login resets at 2026-11-17 02:45:40 UTC.", "signature": {"kind": "old"}}
+    record = {"look": 1794883540, "allocation": {"mode": "dry_run", "needs_you": []}, "actions": []}
+    state = loop.initial_state()
+    state["last_manager_notice"] = {"schema": "allocator-manager-notice/1", "recommendations": {"old": old}}
+    def record_action(record, path, action, **kwargs):
+        action["receipt"] = {"delivery_state": "delivered"}
+        record["actions"].append(copy.deepcopy(action))
+    monkeypatch.setattr(loop, "record_action", record_action)
+    try:
+        with monkeypatch.context() as local:
+            local.setenv("TZ", "America/New_York")
+            time.tzset()
+            loop.flush_manager_notices(record, tmp_path / "look.json", state)
+            action = record["actions"][0]
+            assert "Mon 16 Nov 21:45 EST" in action["text"] and "UTC" not in action["text"]
+            assert action["changes"] == {"new": [], "changed": [], "cleared": ["old"]}
+            assert action["at"] == 1794883540
+            assert old["text"] == "The login resets at 2026-11-17 02:45:40 UTC."
+    finally:
+        time.tzset()
+
+
 def test_selected_entry_without_start_yields_pool_to_next(real_pace_fixture, tmp_path, monkeypatch):
     f = real_pace_fixture
     duplicate_program(f)
@@ -1387,7 +1566,7 @@ def test_recorded_0115_why_names_causal_accounts_without_changing_choices(record
     assert not daemon.get("extras_restored") and not allocator.get("extras_restored")
     assert "claude:third bucket is 4.21 h behind its share" in daemon["why"]
     assert "zai:main bucket is 48.61 h behind its share" in daemon["why"]
-    assert "112.2–289.8% if recent burn continues (24 h – 6 h burn); on line" in daemon["why"]
+    assert "112.2–289.8% if recent burn continues (24 h – 6 h burn); tight" in daemon["why"]
     assert "15.8–16% if recent burn continues (24 h – 1 h / 6 h burn); free" in daemon["why"]
     assert "Extras cannot keep that line (claude:third: it has no unfilled room)" in daemon["why"]
     assert "unused zai:main room would cover only its own overrun, not claude:third" in daemon["why"]
@@ -1615,7 +1794,8 @@ def test_restored_cast_is_reserved_before_any_new_extras_line(fixture):
     assert rows["[ap:SECOND]"]["lines"] == 1  # Four total lines would cost 24, not 18.
 
 
-def test_restored_extras_credit_belongs_only_to_the_granted_account(fixture, tmp_path):
+@pytest.mark.parametrize("solver_wording", [False, True])
+def test_restored_extras_credit_belongs_only_to_the_granted_account(fixture, tmp_path, monkeypatch, solver_wording):
     free_preferred(fixture)
     p = fixture["programs"]["programs"][0]
     p["ladders"]["conductor"] = {
@@ -1638,6 +1818,15 @@ def test_restored_extras_credit_belongs_only_to_the_granted_account(fixture, tmp
         logins={"chatgpt": "personal", "zai": "main"})
     state["programs"][p["key"]]["credit_rates"] = {
         w["id"]: p["share"] * loop.line_rate(w, fixture["now"], .95) for w in fixture["windows"]}
+    if solver_wording:
+        original = loop.decide
+        def decide(*args, **kwargs):
+            answer = original(*args, **kwargs)
+            answer["decider"] = "solver"
+            for row in answer["programs"]:
+                row["why"] = "The solver chose its plan; " + row["why"]
+            return answer
+        monkeypatch.setattr(loop, "decide", decide)
     record, after, _ = run_fixture(fixture, tmp_path, state=state)
     row = record["allocation"]["programs"][0]
     assert row["lines"] == 2 and row["extras_accounts"] == ["chatgpt:personal"]
@@ -1645,6 +1834,22 @@ def test_restored_extras_credit_belongs_only_to_the_granted_account(fixture, tmp
     assert rates[used] > 0
     assert other not in rates  # Its support bucket was not granted Extras.
     assert record["actions"] == []  # Keeping the cast sends no steer.
+
+
+@pytest.mark.parametrize("row_state", ["running", "starting"])
+def test_integration4_preview_solver_row_never_advises_a_login(fixture, monkeypatch, row_state):
+    pr, _ = problem(fixture)
+    actual = {**loop.row_template(pr["programs"][0]), "state": row_state, "lines": 1,
+              "logins": {"chatgpt": "personal"}}
+    preview = {**copy.deepcopy(actual), "key": "[ap:PREVIEW]", "preview_only": True,
+               "logins": {"chatgpt": "work", "claude": "third"}}
+    answer = {"schema": "seat-allocation/2", "decider": "solver", "programs": [preview, actual]}
+    original = importlib.import_module
+    monkeypatch.setattr(importlib, "import_module", lambda name: types.SimpleNamespace(
+        solve=lambda *a, **kw: answer) if name == "oc_allocator_plan" else original(name))
+    fresh = {}
+    assert loop.decide(pr, None, fresh_logins=fresh) is answer
+    assert fresh == {actual["key"]: {"chatgpt": "personal"}}
 
 
 @pytest.mark.parametrize("change", [
@@ -1711,7 +1916,7 @@ def test_modes_no_external_actions_outside_grant(fixture, tmp_path, monkeypatch,
     assert len({a["key"] for a in record["actions"]}) == len(record["actions"])
     assert read_json(tmp_path / "state.json")["mode"] == mode
     if mode == "dry_run" or frozen:
-        assert "login recommendation went to the Manager" in cockpit
+        assert "login recommendation went to the Manager" in record["paragraph"]
         assert all("--manager" in c[0] for c in calls)
     assert "why:" in cockpit
 
@@ -1805,6 +2010,7 @@ def run_pool_login_decision(pr, data, tmp_path, monkeypatch, *, mode="dry_run", 
     monkeypatch.setattr(loop, "_launch", invoke)
     loop.perform_login_switches(record, tmp_path / "look.json", pr, data["running"], state,
                                 [], {}, data["fresh_logins"], set())
+    loop.flush_manager_notices(record, tmp_path / "look.json", state)
     return record, calls
 
 
@@ -1824,9 +2030,9 @@ def test_pool_selector_keeps_third_despite_program_debt(fixture, tmp_path, monke
     assert calls == []
     notes = "\n".join(record["allocation"]["notes"])
     assert "New Claude work stays on third" in notes
-    assert "2026-11-22 07:00:00 UTC" in notes
+    assert loop.login_reset(loop.epoch("2026-11-22T07:00:00Z")) in notes
     assert "ChatGPT stays on personal" in notes
-    assert "2026-11-22 06:32:18 UTC" in notes
+    assert loop.login_reset(loop.epoch("2026-11-22T06:32:18Z")) in notes
     assert "personal's room resets first" not in notes
 
 
@@ -1856,7 +2062,8 @@ def test_pool_selector_switches_for_pool_facts_with_true_why(fixture, tmp_path, 
     assert notice["pool"] == pool and notice["target"] == target
     assert f"{selected} → {target}" in notice["text"]
     assert "pool room" in notice["why"]
-    assert "resets at 2026-" in notice["why"]
+    assert "resets at " + loop.login_reset(next(
+        w["resets_at"] for w in pr["windows"] if w["account"] == f"{pool}:{target}" and loop.dated(w))) in notice["why"]
     assert ("hard cap" if case == "selected is empty" else "before") in notice["why"]
     assert notice["why"] in notice["text"]
 
@@ -2082,6 +2289,8 @@ def test_ruling3_manager_notice_is_sessionless_once_per_changed_overrun(fixture,
                    "allocation": {"mode": mode, "needs_you": []}}
     loop.perform_overhead_notices(next_notice, tmp_path / "changed-notice.json", changed,
                                  loop.attempted_actions(tmp_path), loop.latest_record(tmp_path, state))
+    loop.flush_manager_notices(next_notice, tmp_path / "changed-notice.json", state,
+                               loop.attempted_actions(tmp_path))
     assert len(calls) == 2 and "claude-fable-5-2@max" in calls[-1][1]
 
 
@@ -2138,6 +2347,142 @@ def test_ruling3_overrun_names_the_current_conductor_not_historical_seats(fixtur
     record, _, _ = run_fixture(fixture, tmp_path, state=state)
     line = next(s for s in record["allocation"]["needs_you"] if "line-independent spend" in s)
     assert "claude-opus-5-5@max" in line and "old-conductor@max" not in line
+
+
+def notice17_fixture(fixture):
+    first, state, weekly = ruling3_fixture(fixture)
+    first["words"] = "seat allocator"
+    second = duplicate_program(fixture, "[ap:DAEMON]")
+    second["words"] = "Daemon fixes"
+    state["programs"][second["key"]] = copy.deepcopy(state["programs"][first["key"]])
+    fixture["prices"]["overhead_history"] += [
+        {**call, "id": call["id"] + "-daemon", "program": second["key"]}
+        for call in list(fixture["prices"]["overhead_history"])]
+    personal = {**weekly, "id": "claude:personal/weekly", "account": "claude:personal",
+                "resets_at": fixture["now"] + 90 * 3600}
+    fixture["windows"].append(personal)
+    for price in fixture["prices"]["programs"].values():
+        for cells in price["prices"].values():
+            cells[personal["id"]] = copy.deepcopy(cells[weekly["id"]])
+    fixture["running"]["claude_default_for_new_work"] = "third"
+    return state
+
+
+def notice17_calls(monkeypatch):
+    calls = []
+    def invoke(args, text=""):
+        if args[:2] == ["steer", "--manager"]:
+            calls.append(text)
+            return manager_result()
+        if args[0] == "claude_accounts":
+            return command_result({"action": "default_only", "changed": True, "restarted": False,
+                                   "account": {"label": args[2]}})
+        return manager_result()
+    monkeypatch.setattr(loop, "_launch", invoke)
+    return calls
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "acting"])
+@pytest.mark.parametrize("legacy_state", [False, True])
+def test_notice17_one_batch_for_three_recommendations_then_silence(fixture, tmp_path, monkeypatch,
+                                                                 mode, legacy_state):
+    state = notice17_fixture(fixture)
+    state.update(mode=mode, acting_on=["*"] if mode == "acting" else [])
+    if legacy_state:
+        state["last_manager_notice"] = {"id": "older individual notice", "at": fixture["now"] - 900}
+    calls = notice17_calls(monkeypatch)
+    first, state, _ = run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 1
+    assert "third → personal" in calls[0]
+    assert "seat allocator:" in calls[0] and "Daemon fixes:" in calls[0]
+    assert calls[0].count("line-independent spend") == 2
+    original_needs = [n for n in first["allocation"]["needs_you"] if "line-independent spend" in n]
+    assert len(original_needs) == 2
+    fixture["now"] += 900
+    second, _, _ = run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 1
+    assert [n for n in second["allocation"]["needs_you"] if "line-independent spend" in n] == original_needs
+
+
+def test_notice17_one_cleared_overrun_sends_only_that_diff(fixture, tmp_path, monkeypatch):
+    state = notice17_fixture(fixture)
+    calls = notice17_calls(monkeypatch)
+    _, state, _ = run_fixture(fixture, tmp_path, state=state)
+    calls.clear()
+    daemon = state["programs"]["[ap:DAEMON]"]
+    for field in ("credit_units", "credit_hours", "line_credit_units", "line_credit_hours"):
+        daemon[field] = {wid: 1 for wid in daemon[field]}
+    fixture["now"] += 900
+    record, state, _ = run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 1
+    assert "Cleared:" in calls[0] and "Daemon fixes:" in calls[0]
+    assert "third → personal" not in calls[0] and "seat allocator:" not in calls[0]
+    assert sum("line-independent spend" in n for n in record["allocation"]["needs_you"]) == 1
+    fixture["now"] += 900
+    run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "acting"])
+def test_notice17_later_kinds_share_order_independent_changed_and_cleared_sets(tmp_path, monkeypatch, mode):
+    state, calls = loop.initial_state(), []
+    monkeypatch.setattr(loop, "_launch", lambda args, text="": calls.append((args, text)) or manager_result())
+    def look(at, values):
+        record = {"look": at, "actions": [], "allocation": {"mode": mode, "needs_you": []}}
+        for key, text in values:
+            loop.manager_notice(record, tmp_path / f"{at}.json",
+                                {"id": key, "key": key, "kind": "future_notice", "text": text})
+        loop.flush_manager_notices(record, tmp_path / f"{at}.json", state)
+        return record
+    look(1, [("one", "First recommendation"), ("two", "Second recommendation")])
+    look(2, [("two", "Second recommendation"), ("one", "First recommendation")])
+    assert len(calls) == 1
+    look(3, [("two", "Second recommendation"), ("one", "First recommendation changed")])
+    assert len(calls) == 2 and "Changed:" in calls[-1][1]
+    assert "First recommendation changed" in calls[-1][1] and "Second recommendation" not in calls[-1][1]
+    look(4, [])
+    look(5, [])
+    assert len(calls) == 3 and "Cleared:" in calls[-1][1]
+    assert all(args == ["steer", "--manager", "--allocator", "--writes", "--file", "-", "--record"]
+               for args, _ in calls)
+
+
+def test_notice17_crash_after_batch_recovers_attempted_set_without_sending_again(fixture, tmp_path, monkeypatch):
+    state = notice17_fixture(fixture)
+    calls = notice17_calls(monkeypatch)
+    def crash(where):
+        if where == "after_manager_notice":
+            raise RuntimeError("fixture crash after batch")
+    with pytest.raises(RuntimeError, match="fixture crash"):
+        run_fixture(fixture, tmp_path, state=state, crash=crash)
+    assert len(calls) == 1
+    fixture["now"] += 60
+    record, saved, _ = run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 1
+    assert len(saved["last_manager_notice"]["recommendations"]) == 3
+    assert sum("line-independent spend" in n for n in record["allocation"]["needs_you"]) == 2
+
+
+def test_notice17_failed_cleared_update_stays_visible_without_retry(tmp_path, monkeypatch):
+    state, calls = loop.initial_state(), []
+    def invoke(args, text=""):
+        calls.append(text)
+        return (manager_result() if len(calls) == 1 else
+                command_result(stdout="REFUSED: no Manager is on duty; NOTHING SENT", code=1))
+    monkeypatch.setattr(loop, "_launch", invoke)
+    def look(at, active):
+        record = {"look": at, "actions": [], "allocation": {"mode": "dry_run", "needs_you": []}}
+        if active:
+            loop.manager_notice(record, tmp_path / f"{at}.json",
+                                {"id": "future", "key": "future", "kind": "future_notice",
+                                 "text": "Future recommendation"})
+        loop.flush_manager_notices(record, tmp_path / f"{at}.json", state)
+        return record
+    look(1, True)
+    look(2, False)
+    repeat = look(3, False)
+    assert len(calls) == 2
+    assert any("no Manager is on duty" in line for line in repeat["allocation"]["needs_you"])
 
 
 @pytest.mark.parametrize("kind,basis,reset,used", [
@@ -2292,6 +2637,7 @@ def test_login_moves_recur_over_two_weeks_and_an_inside_week_round_trip(fixture,
                 "mode": mode, "notes": [], "needs_you": [], "programs": []}}
             path = tmp_path / "looks" / f"{index}-{repeat}.json"
             loop.perform_login_switches(record, path, pr, running, state, history, {}, {}, set())
+            loop.flush_manager_notices(record, path, state, history)
             loop.atomic_json(path, record)
             history = loop.attempted_actions(tmp_path)
             state["last_look_at"] = pr["now"]
@@ -2333,9 +2679,11 @@ def test_login_move_can_return_after_a_no_switch_look(fixture, tmp_path, monkeyp
         loop.perform_login_switches(record, tmp_path / f"{index}.json", pr,
                                     {"claude_default_for_new_work": selected}, state,
                                     history, last, {}, set())
+        loop.flush_manager_notices(record, tmp_path / f"{index}.json", state, history)
         history += [a for a in record["actions"] if a.get("attempted")]
         last = record
-    assert sum(args[0] == "steer" for args in calls) == 2
+    # The middle look clears the old recommendation; its return is a new update.
+    assert sum(args[0] == "steer" for args in calls) == 3
     assert sum(args[0] == "claude_accounts" for args in calls) == (2 if mode == "acting" else 0)
 
 
@@ -2368,7 +2716,7 @@ def test_login_claude_outcomes_do_not_pause(fixture, tmp_path, monkeypatch, payl
     assert calls[1][0] == ["steer", "--manager", "--allocator", "--writes", "--file", "-", "--record"]
     assert record["actions"][0]["outcome"]["status"] == status
     assert status in calls[1][1] and "personal → third" in calls[1][1]
-    assert len(calls[1][1]) < 1500 and "\n" not in calls[1][1]
+    assert len(calls[1][1]) < 2000 and "\nNew:\n" in calls[1][1]
     assert "🎛️ ALLOCATOR" not in calls[1][1] and "[ap:" not in calls[1][1]
     assert "private@example.test" not in cockpit
     assert all(p["lines"] == 1 and p["state"] == "running" for p in saved["programs"].values())
@@ -2466,7 +2814,8 @@ def test_login_dry_and_frozen_send_only_manager_once(fixture, tmp_path, monkeypa
     monkeypatch.setattr(loop, "_launch", lambda args, text="": calls.append((args, text)) or manager_result())
     record, saved, cockpit = run_fixture(fixture, tmp_path, state=state)
     assert len(calls) == 1 and calls[0][0][0:2] == ["steer", "--manager"]
-    assert all(a["kind"] == "login_notice" for a in record["actions"])
+    assert all(a["kind"] in {"login_notice", "manager_notice"} for a in record["actions"])
+    assert sum(a["attempted"] for a in record["actions"]) == 1
     assert "Would switch" in record["paragraph"] and "Would switch" in cockpit
     assert ("frozen" if frozen else "dry run") in calls[0][1]
     assert "first acting look" in calls[0][1]
@@ -2544,7 +2893,10 @@ def test_login_crash_recovers_notice_without_repeating_switch(fixture, tmp_path,
     fixture["running"]["claude_default_for_new_work" if pool == "claude" else "chatgpt_active"] = target
     fixture["now"] += 60
     _, saved, _ = run_fixture(fixture, tmp_path, state=state)
-    assert [args[0] for args, _ in calls] == [f"{pool}_accounts", "steer"]
+    assert [args[0] for args, _ in calls] == [f"{pool}_accounts"] + (
+        ["steer", "steer"] if at == "before_state" else ["steer"])
+    if at == "before_state":
+        assert "Cleared:" in calls[-1][1]
     assert set(saved["programs"]) == {"[ap:EXAMPLE]"}
     assert saved["chatgpt_edge_anchor"] == fixture["now"] - 60
 
@@ -3868,7 +4220,7 @@ def test_never_current_seat_with_no_admitted_room_waits_without_readmission(fixt
     assert row["state"] == "waiting" and row["lines"] == 0
     assert row["seats"] == {} and row["wait"]["reason"] == "hard_cap"
     assert len(calls) == 1 and loop.parse_steer(calls[0][1])["verb"] == "pause"
-    assert "forbid" in row["why"]
+    assert "sol61-xhigh is not admitted on the implementers ladder at flexible" in row["why"]
     assert saved["programs"]["[ap:EXAMPLE]"]["state"] == "paused"
 
 
