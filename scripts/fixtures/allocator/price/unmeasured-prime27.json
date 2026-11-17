@@ -1,0 +1,26 @@
+{
+  "seat": "z-ai/glm-5.3-prime@default",
+  "source": "Frozen local OpenCode catalog; published USD per million tokens: input 2.8, cache read 0.56, output 8.8.",
+  "bootstrap": {
+    "as_of": 1794787200,
+    "label": "unmeasured",
+    "providers": {"openrouter": ["openrouter"], "chatgpt": ["openai"]},
+    "list_prices": {
+      "openrouter": {
+        "z-ai/glm-5.3-prime": {
+          "usd": {"input_uncached": 0.0000028, "cache_read": 0.00000056, "output": 0.0000088, "reasoning": 0.0000088}
+        }
+      },
+      "openai": {
+        "gpt-fixture": {
+          "usd": {"input_uncached": 0.0000028, "cache_read": 0.00000056, "output": 0.0000088, "reasoning": 0.0000088}
+        }
+      }
+    },
+    "tokens_per_hour": {
+      "implementer": {"input_uncached": 1000000, "cache_read": 5000000, "cache_write": 0, "output": 500000, "reasoning": 0},
+      "block:implementers": {"input_uncached": 1000000, "cache_read": 5000000, "cache_write": 0, "output": 500000, "reasoning": 0}
+    },
+    "usd_to_native": {"chatgpt:personal": {"factor": 0.2, "window": "weekly"}}
+  }
+}

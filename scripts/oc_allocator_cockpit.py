@@ -329,19 +329,26 @@ def _text(item):
 #   id=oc-allocator-cockpit@note_lines,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Groups pricing provenance by kind and model with every role and unmapped strict roles by program; deduplicates exact text across sources while retaining all other notes verbatim.,
+#   comment=Groups pricing provenance including explicit cache-rate substitutions and counts unpriced selected seats once across the fleet; the single in-flight fleet note loses its storage program prefix and other facts remain verbatim.,
 # ]
-def _note_lines(notes):
-    """Project old and new looks alike, retaining every distinct note fact."""
+def _note_lines(notes, allocation=None, programs=None):
+    """Project notes with one actual selected-seat price-gap count, never a gate."""
     groups, order, seen = {}, [], set()
+    unpriced = set()
     for note in notes:
         text = _text(note)
+        gap = re.search(r"Unpriced seat: (\S+) \| (.+) \| (\S+)$", text)
+        if gap:
+            unpriced.add(gap.groups())
+            continue
+        if ": Fleet: " in text:
+            text = "Fleet: " + text.split(": Fleet: ", 1)[1]
         if text in seen:
             continue
         seen.add(text)
         pricing = re.fullmatch(
             r"(\S+@\S+) in (.+): "
-            r"(priced from the same model in another role|list price times block tokens per hour; unmeasured)",
+            r"(priced from the same model in another role|list price times block tokens per hour; unmeasured(?:; .+)?)",
             text)
         unmapped = re.fullmatch(r"(.+): Unmapped role (.+): keeps its cast as written \(strict\)\.", text)
         if pricing:
@@ -369,6 +376,22 @@ def _note_lines(notes):
             roles = groups[item]
             result.append(f"{item[1]}: Unmapped {'role' if len(roles) == 1 else 'roles'} "
                           f"{', '.join(roles)}: keeps its cast as written (strict).")
+    count = 0
+    for row in (allocation or {}).get("programs", []):
+        if row.get("state") not in {"running", "starting"} or not row.get("lines"):
+            continue
+        key = _key(row)
+        compiled = (programs or {}).get(key, {})
+        overrides = compiled.get("role_overrides", {})
+        for kind in ("seats", "role_seats"):
+            for block, choices in (row.get(kind) or {}).items():
+                ladder = (overrides.get(block, {}).get("ladder", block) if kind == "role_seats" else block)
+                choices = choices if isinstance(choices, list) else [choices]
+                for choice in choices:
+                    if (key, ladder, choice.get("seat")) in unpriced:
+                        count += choice.get("lines", 1) if ladder == "implementers" else 1
+    if count:
+        result.append(f"{count} selected seats have no price at all and are charged nothing")
     return result
 
 
@@ -483,10 +506,10 @@ def _audit_comparison(program="PROGRAM"):
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Separates captured facts from proposals and keeps unused room out of attention; one would-help line appears only within a day of reset while every program keeps its why line.,
+#   comment=Separates captured facts from proposals with one fleet price-gap note and full why lines; unused room stays outside attention and the one would-help line remains within a day of reset.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render captured facts, full reasons and one-day unused-room help in Dan's words."""
+    """Render captured facts, full reasons and fleet notes without changing choices."""
     allocation, room_help = _attention(allocation, pools)
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
@@ -582,7 +605,7 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
                          f" · {_text(item)} · undo: oc.sh allocator undo {_key(item)}")
     notes = [*(allocation.get("notes") or []), *((pools or {}).get("notes") or []),
              *(programs.get("unresolved", []) if isinstance(programs, dict) else [])]
-    for note in _note_lines(notes):
+    for note in _note_lines(notes, allocation, _program_index(programs)):
         if note.lower().startswith("dry run"):
             continue
         lines.append(f"Note: {_local_times(note)}")

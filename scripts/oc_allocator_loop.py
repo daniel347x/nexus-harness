@@ -334,7 +334,7 @@ def chatgpt_same_plan_priors(prices, windows, programs=None):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins native prices and labelled ChatGPT priors with capped-pool standing bookings; observed sessions are matched once and departing seats stay booked until a later look confirms freedom.,
+#   comment=Joins native list-price fallbacks without changing finite cells; records unpriced candidates for one selected-fleet note and emits the unmeasured in-flight count once while capped standing bookings remain intact.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -352,6 +352,10 @@ def build_problem(windows, programs, prices, state, now):
     Calls with no program remain pool use, never a root-less entry's debit.
     Observed workers are saved separately from the serving line cap.
     Work-account prices may use labelled same-plan priors from personal.
+    A known list price fills a missing native cell with the existing prior
+    spread, visibly unmeasured. Missing prices never remove an admitted seat.
+    Candidate price gaps carry identities for the cockpit's selected-fleet
+    count; an unknown in-flight count is one fleet fact, not a per-program fact.
     """
     prices = chatgpt_same_plan_priors(prices, windows, programs)
     cfg = defaults(programs)
@@ -457,8 +461,42 @@ def build_problem(windows, programs, prices, state, now):
                     if converted and not direct:
                         mean *= conversion["ratio"]
                     mean *= multipliers.get(w["account"], 1)
-                    target[w["id"]] = {"mean": mean, "p90": mean, "label": "prior",
+                    labels = ["prior", *(r["pool_units"]["pooled_mean"].get("label", "unmeasured")
+                                         for r in donors)]
+                    label = min(labels, key={"unmeasured": 0, "prior": 1, "measured": 2}.get)
+                    target[w["id"]] = {"mean": mean, "p90": mean, "label": label,
                                        "basis": "Stage 1 native mean; no measured rate variance"}
+        evaluator = importlib.import_module("oc_allocator_price")
+        context = {**prices.get("context", {}), "rates": prices.get("rates", {}),
+                   "multipliers": {f"{p.get('key')}|{account}": value for account, value in multipliers.items()}}
+        # Existing finite cells, including priors and explicit zeros, are exact
+        # edit boundaries. Only missing applicable native cells are bootstrapped.
+        blocks = [(name, block) for name, block in p["ladders"].items()]
+        blocks.extend((block["ladder"], {**block, "roles": [role]})
+                      for role, block in p.get("role_overrides", {}).items())
+        for ladder, block in blocks:
+            for seat in block.get("seats", []):
+                target = native_prices.setdefault(f"{seat['seat']}|{ladder}", {})
+                routes = {r.get("pool") for r in seat.get("routes", [])}
+                for w in adapted:
+                    if (routes and not routes & {w["pool"], w["account"]} or
+                            not window_scope_matches(w, seat["seat"]) or
+                            number(target.get(w["id"], {}).get("mean"))):
+                        continue
+                    role = next(iter(block.get("roles", [])), ladder)
+                    cell = evaluator._rate(seat["seat"], role, ladder, w, p, context)
+                    if number(cell["mean"]):
+                        target[w["id"]] = {
+                            "mean": cell["mean"],
+                            "p90": cell["p90"] if number(cell["p90"]) else evaluator._prior_p90(cell["mean"]),
+                            "label": evaluator.weakest(cell["label"], "prior"),
+                            "basis": cell["fallback"] or "Stage 1 native rate"}
+                applicable = [w for w in adapted if (not routes or routes & {w["pool"], w["account"]})
+                              and window_scope_matches(w, seat["seat"])]
+                if applicable and not any(number(target.get(w["id"], {}).get("mean")) for w in applicable):
+                    note = f"Unpriced seat: {p['key']} | {ladder} | {seat['seat']}"
+                    if note not in p.setdefault("notes", []):
+                        p["notes"].append(note)
         p.update(state=saved.get("state", "queued"),
                  current={k: copy.deepcopy(saved.get(k)) for k in
                           ("lines", "observed_lines", "seats", "role_seats", "audit_level", "logins",
@@ -590,9 +628,9 @@ def build_problem(windows, programs, prices, state, now):
         if "committed_p90" not in prices:
             p["committed_p90"] = {wid: combined_p90(parts, 0.5)
                                    for wid, parts in current_costs.get(p["key"], {}).items()}
-        if unknown_flights:
-            p.setdefault("notes", []).append(
-                f"{len(unknown_flights)} running seats have an unmeasured in-flight commitment; nothing pauses for that")
+    if unknown_flights and rows:
+        rows[0].setdefault("notes", []).append(
+            f"Fleet: {len(unknown_flights)} running seats have an unmeasured in-flight commitment; nothing pauses for that")
     problem = {"schema": "seat-allocation-problem/2", "now": now, "seed": programs.get("seed", 1),
             "horizon_hours": programs.get("horizon_hours", 168), "periods": periods,
             "windows": adapted, "programs": rows,
