@@ -1131,13 +1131,14 @@ def _charge(model, i, t, block, seat, route, hours):
 #   id=oc-allocator-plan@_extras_pairs,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Uses the rule loop's Extras owner after real bucket offers; previews never claim room and only positive actionable queued use closes an account before causal throttle restoration.,
+#   comment=Uses private rule-loop booking trials and the single Extras owner after real bucket offers; previews never claim room and only positive actionable queued use closes an account before causal throttle restoration.,
 # ]
 def _extras_pairs(problem):
     """Ask G1's single Extras owner after its ordinary bucket offers.
 
-    The small bucket pass supplies the room and starting rows that extras_pools
-    needs. It does not allocate surplus or replace either solver objective.
+    The small bucket pass uses private booking trials to supply the room and
+    starting rows that extras_pools needs. It does not allocate surplus or
+    replace either solver objective.
     In particular, merely admitting an account or booking a zero-cost support
     choice is not a queued claim on that account.
     """
@@ -1146,7 +1147,7 @@ def _extras_pairs(problem):
         {**p, "can_act": False} if p.get("preview_only") else p for p in problem["programs"]]}
     room, rows, started = FillRoom(problem), [], set()
     for program in sorted(problem["programs"], key=lambda p: (p["queue_place"], p["key"])):
-        before = copy.deepcopy(room)
+        before = room.clone_for_trial()
         row = fill_program(problem, program, room)
         if row["state"] == "starting":
             used = cost_accounts(program, room) if program.get("can_act", True) else set()

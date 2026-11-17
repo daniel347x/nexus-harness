@@ -1415,10 +1415,10 @@ class ChatGPTFleet:
 #   id=oc-allocator-loop@FillRoom,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Books standing ChatGPT calls on the selected fleet route and checks shared reset-local funding; capped departures scoped limits and every native hard wall retain their own bookings.,
+#   comment=Books standing ChatGPT calls on the selected fleet route with shared reset-local funding; trial clones isolate bookings and fleet caches while read-only problem data and every native protection stay unchanged.,
 # ]
 class FillRoom:
-    """Keep native bookings, with all later GPT calls on one physical fleet route."""
+    """Keep native bookings and private trials, with later GPT calls on one fleet route."""
 
     def __init__(self, problem, *, chatgpt_account=None):
         self.problem = problem
@@ -1490,6 +1490,29 @@ class FillRoom:
                                 if candidate == pool) for pool in {pair[1] for pair in self.slots}}
         self.cap_counts()
         self.logins = {pool: account for (_program, pool), account in sorted(self.account_choices.items())}
+
+    _TRIAL_SHARED = ("problem",)
+    _TRIAL_COPIED = (
+        "used", "own", "counts", "logins", "slots", "account_choices", "cap_taken",
+        "standing_unknowns", "fleet", "fleet_account", "standing_rows",
+        "external_committed", "original_external")
+
+    def clone_for_trial(self):
+        """Copy bookings and fleet caches without walking read-only problem data.
+
+        One memo preserves aliases and dictionary order across copied members.
+        Problem data, fleet defaults and window dictionaries are read-only during
+        a trial; the fleet object, its lists and cached standing values are private.
+        """
+        trial = object.__new__(type(self))
+        memo = {id(self): trial, id(self.problem): self.problem,
+                id(self.fleet.cfg): self.fleet.cfg}
+        memo.update((id(window), window) for window in self.fleet.windows)
+        for name in self._TRIAL_SHARED:
+            setattr(trial, name, getattr(self, name))
+        for name in self._TRIAL_COPIED:
+            setattr(trial, name, copy.deepcopy(getattr(self, name), memo))
+        return trial
 
     def adopt(self, trial):
         for name in ("used", "own", "counts", "logins", "slots", "account_choices", "standing_unknowns",
@@ -2160,10 +2183,10 @@ def allocation_wait(p, windows, now, first_failure=None, *, patience_wait=None):
 #   id=oc-allocator-loop@fill_program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Tries admitted overflow and smaller positive line counts before a ranked wait; retained casts cannot restore a closed login or split the fresh ChatGPT fleet account.,
+#   comment=Tries admitted overflow and smaller positive line counts in private booking trials before a ranked wait; retained casts cannot restore a closed login or split the fresh ChatGPT fleet account.,
 # ]
 def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
-    """Try permitted overflow work before waiting; never restore work on a closed login."""
+    """Try permitted overflow in private booking trials; never restore a closed login."""
     room.release(p)
     row, now = row_template(p), problem["now"]
     rule = p.get("rule", {})
@@ -2213,7 +2236,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
     levels = sorted(levels, key=lambda a: -a["q"])
     first_failure, patience_wait = None, None
     for level in levels:
-        trial = copy.deepcopy(room)
+        trial = room.clone_for_trial()
         selected, logins, login_order, families = {}, {}, {}, set()
         hours = (problem["periods"][0]["end"] - now) / 3600
         if number(p.get("backlog_line_hours")):
@@ -2249,7 +2272,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                     overhead = p.get("overhead_seat_hours_per_hour", {}).get(ladder, 0)
                     role_share = len(block["roles"]) / max(1, len(p["ladders"][ladder].get("roles", [])))
                     need = hours * (factor * (row["lines"] if ladder != "implementers" else 1) + overhead) * role_share
-                    candidate = copy.deepcopy(trial)
+                    candidate = trial.clone_for_trial()
                     fits, refused = candidate.take(p, ladder, seat, need, extra=extra,
                                                    cap_key=f"role:{override_role}" if override_role else ladder)
                     if fits and p["state"] == "queued" and ladder == "implementers" and (
@@ -2341,7 +2364,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
             for lines in range(row["lines"] - 1, 0, -1):
                 less = copy.deepcopy(p)
                 less["rule"]["lines"] = lines
-                trial = copy.deepcopy(room)
+                trial = room.clone_for_trial()
                 smaller = fill_program(problem, less, trial, extra=extra, _permission_retry=True,
                                        fresh_logins=fresh_logins)
                 if smaller["state"] == "running" and smaller["lines"]:
@@ -2360,7 +2383,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
             for lines in range(row["lines"] - 1, 0, -1):
                 less = copy.deepcopy(p)
                 less["rule"]["lines"] = lines
-                trial = copy.deepcopy(room)
+                trial = room.clone_for_trial()
                 smaller = fill_program(problem, less, trial, extra=extra, _permission_retry=True,
                                        fresh_logins=fresh_logins)
                 if smaller["state"] == "running" and smaller["lines"]:
@@ -2398,10 +2421,10 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
 #   id=oc-allocator-loop@extras_pools,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Finds six-hour spare room unused by actionable starts; ChatGPT offers one combined fleet bucket while other providers keep account-local Extras and every scoped limit.,
+#   comment=Uses private queued trials to find six-hour spare room unused by actionable starts; ChatGPT offers one combined fleet bucket while other providers keep account-local Extras and every scoped limit.,
 # ]
 def extras_pools(problem, room, rows):
-    """Use six-hour spare room, closed only by actionable account-local work."""
+    """Probe private bookings for six-hour spare room and actionable account-local work."""
     available = {}
     fleet = ChatGPTFleet(problem)
     for account in sorted({w["account"] for w in problem["windows"]}):
@@ -2429,7 +2452,7 @@ def extras_pools(problem, room, rows):
                 continue
             probe = copy.deepcopy(queued)
             probe["rule"]["start_pools"] = fleet.accounts if fleet_account else [account]
-            trial = copy.deepcopy(room)
+            trial = room.clone_for_trial()
             preview = fill_program(problem, probe, trial)
             if (preview["state"] == "starting" and (bool(set(fleet.accounts) & cost_accounts(probe, trial))
                     if fleet_account else account in cost_accounts(probe, trial))):
@@ -2444,16 +2467,16 @@ def extras_pools(problem, room, rows):
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Offers buckets and Extras with complete retained standing accounting and native grant evidence; next change names binding events and mixed-look previews make no real claims.,
+#   comment=Offers buckets and Extras with private booking trials and complete retained standing accounting and native grant evidence; next change names binding events and mixed-look previews make no real claims.,
 # ]
 def greedy_fill(problem, *, fresh_logins=None):
-    """Fill unchanged claims and publish grant evidence, causal readings and relevant events."""
+    """Fill unchanged claims with private trials and publish native grant and event evidence."""
     room = FillRoom(problem)
     fresh = {}
     rows, needs, started = [], [], set()
     ordered = sorted(problem["programs"], key=lambda p: (p["queue_place"], p["key"]))
     for p in ordered:
-        before = copy.deepcopy(room)
+        before = room.clone_for_trial()
         row = fill_program(problem, p, room, fresh_logins=fresh)
         if row["state"] == "starting":
             used = cost_accounts(p, room) if p.get("can_act", True) else set()
