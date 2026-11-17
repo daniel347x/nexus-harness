@@ -1037,7 +1037,7 @@ def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, pro
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One question sent once with the true sender, never into a turn in progress: a busy target is refused before anything is sent (exit 4, with the same command plus --when-idle 300 and a --max of at least 540 ready to run, its Conductor's relay and its history), or waited for with --when-idle; the context guard first; Claude through the only-if-idle Send on a host advertising it (else the client-side gate), OpenCode with delivery queue and its own msg_ id. The window rule: every assistant text from the question to the end of the turn it opened or the next prompt (a notification is a step), labelled by combined; --check-answer's sealed checker may take the answer sooner. Live-copy refusal before send, a native-id History re-wait after trimming. The moment it is sent: one flushed `📨 sent` line (receipt and exact --wait-on re-attach), the ledger entry (opened_turn, whenIdle, check), then the 💬 Q&A written as waiting; whoever collects the answer fills it in. Exit 0/2/4/5, never restore or resend.,
+#   comment=One question sent once with the true sender after the existing busy and role-aware context checks; Claude keeps only-if-idle Send and OpenCode its delivery queue. Preserve the full answer window and optional checker; publish the sent receipt ledger and waiting Q&A once and re-wait through History after trimming. Never restore or resend.,
 # ]
 def ask(a: argparse.Namespace) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")
