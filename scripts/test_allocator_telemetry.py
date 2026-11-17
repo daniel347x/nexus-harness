@@ -131,6 +131,32 @@ def test_pooled_mean_beside_session_median_counts_waiting_hours(db, monkeypatch)
     assert row["label"] == "measured"
 
 
+def test_prime27_bootstrap_prices_unused_catalog_seat_and_preserves_rate_rows(db, tmp_path, monkeypatch):
+    """No calls or seeded rows for Prime are needed; the ledger is read-only."""
+    t = telemetry()
+    mock_fits(monkeypatch, t)
+    session(db, "profile")
+    call(db, "profile", NOW - 7200, provider="openrouter", account="main", api=1, cost=1)
+    catalog = tmp_path / "models.json"
+    catalog.write_text(json.dumps({"openrouter": {"models": {
+        "z-ai/glm-5.3-prime": {"cost": {"input": 2.8, "cache_read": .56, "output": 8.8}}}}}))
+    original = t.pricing_bootstrap
+    monkeypatch.setattr(t, "pricing_bootstrap",
+                        lambda db, runs, fits, until: original(db, runs, fits, until, catalog=catalog))
+    rows = t._priced(t._rows(db, NOW - DAY, NOW), {})
+    baseline, _ = t._rates(db, rows, NOW - DAY, NOW, {})
+    changes = db.total_changes
+    db.execute("PRAGMA query_only=ON")
+    report = t.seat_rates(db, NOW - DAY, NOW)
+    assert json.dumps(report["rows"], sort_keys=True) == json.dumps(baseline, sort_keys=True)
+    bootstrap = report["bootstrap"]
+    assert bootstrap["list_prices"]["openrouter"]["z-ai/glm-5.3-prime"]["usd"]["output"] == 8.8e-6
+    assert bootstrap["tokens_per_hour"]["implementer"]["input_uncached"] > 0
+    assert bootstrap["tokens_per_hour"]["block:implementers"] == bootstrap["tokens_per_hour"]["implementer"]
+    assert not any(r["model"] == "z-ai/glm-5.3-prime" for r in report["rows"])
+    assert db.total_changes == changes
+
+
 def test_recency_half_life_weights_cost_and_exact_hour_exposure(db, monkeypatch):
     t = telemetry()
     mock_fits(monkeypatch, t)
