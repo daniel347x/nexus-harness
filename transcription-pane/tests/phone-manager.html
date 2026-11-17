@@ -1287,7 +1287,7 @@
     check('Full prompt: the system prompt and the user message, opened at the end; the View sends nothing',rv('.rv-context').hidden&&!promptScroller.hidden&&
       shownPrompt.length===2&&shownPrompt[0]==='Imported system'&&shownPrompt[1].includes('<chat-history>')&&shownPrompt[1].includes('<draft-before>')&&
       promptScroller.scrollHeight>promptScroller.clientHeight&&promptScroller.scrollHeight-promptScroller.scrollTop-promptScroller.clientHeight<=2&&
-      rv('.rv-prompt .rv-whole').textContent==='OpenRouter · fixture/model · thinking medium'&&phoneFixture.providers.length===sentBeforeView);
+      rv('.rv-prompt .rv-whole').textContent==='OpenRouter · fixture/model · thinking medium · invalid saved settings ignored: saved context override lost {{context}}; using the default (Restore default adopts the current wording)'&&phoneFixture.providers.length===sentBeforeView);
     el('rv-close').click();
     check('Close returns to the same draft and selection',sheet.hidden&&!d.body.classList.contains('m-sheet-open')&&box.value==='Draft before.\n\nSELECTED passage\n\nDraft after.'&&
       box.selectionStart===15&&box.selectionEnd===31);
