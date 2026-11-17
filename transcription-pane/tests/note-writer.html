@@ -351,6 +351,7 @@
   await runOwnedNoteRecovery(record,true);
   try { await runCrossPagePickup(record); } catch (error) { record('U06 cross-page exception: ' + (error.stack || error.message), false); }
   try { await runProtectedSourceSettlement(record); } catch (error) { record('U06 protected-history exception: ' + (error.stack || error.message), false); }
+  try { await runTakeOverSettlement(record); } catch (error) { record('U06 take-over exception: ' + (error.stack || error.message), false); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();

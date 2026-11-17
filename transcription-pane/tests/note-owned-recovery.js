@@ -443,4 +443,222 @@
     });
   }
   root.runProtectedSourceSettlement = runProtectedSourceSettlement;
+
+  async function runTakeOverSettlement(record) {
+    const H = root.ConversationHarness, frames = new Set();
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const until = async (fn, label) => { for (let i = 0; i < 80; i++) { if (fn()) return; await sleep(5); } throw Error(label + ' did not settle'); };
+    const assert = (condition, message) => { if (!condition) throw Error(message); };
+    const scenario = async (name, run) => { try { await run(); record('U06 ' + name, true); } catch (error) { record('U06 ' + name + ': ' + error.message, false); } finally { for (const actor of [...frames]) actor.remove(); } };
+    let actorId = 0;
+    async function mount(storage) {
+      const frame = document.createElement('iframe'); frame.style.cssText = 'position:fixed;left:-2000px;width:1000px;height:800px'; document.body.append(frame);
+      const loaded = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }));
+      frame.srcdoc = '<!doctype html><body></body>'; await loaded;
+      const w = frame.contentWindow, d = w.document, calls = [], saves = [];
+      const connection = storage.connect('U06 takeover ' + (++actorId), change => { const event = new w.Event('storage'); Object.defineProperty(event, 'key', { value: change.key }); w.dispatchEvent(event); });
+      Object.defineProperty(w, 'localStorage', { configurable: true, value: connection });
+      w.confirm = () => true;
+      w.fetch = () => Promise.reject(Error('No live transport is permitted in this isolated fixture.'));
+      for (const asset of ['refine-defaults.js', 'refine-core.js', 'edit-records.js', 'note-editor.js']) {
+        await new Promise((resolve, reject) => { const script = d.createElement('script'); script.src = new URL('../static/' + asset, location.href); script.onload = resolve; script.onerror = reject; d.body.append(script); });
+      }
+      const core = w.opcRefineCore;
+      w.opcRefineCore = { ...core, callWithRetry: options => new Promise((resolve, reject) => { calls.push({ options, resolve }); options.signal?.addEventListener('abort', () => reject(Object.assign(Error('cancelled'), { userCanceled: true })), { once: true }); }) };
+      w.opcRefineSettings = () => ({ provider: 'anthropic', model: 'fixture', apiKey: 'inert fixture key', thinking: 'medium' });
+      const E = w.opcNoteEditor;
+      const actor = { w, d, E, calls, saves,
+        node: selector => d.querySelector(selector), box: () => d.querySelector('.opc-note-text'),
+        open(key, text) { return E.open({ title: 'Invented take-over note', key, text, save: value => { saves.push(value); return true; } }); },
+        type(text) { const box = actor.box(); box.value = text; box.dispatchEvent(new w.Event('input', { bubbles: true })); },
+        tap(selector) { actor.node(selector).click(); },
+        escape() { actor.box().dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); },
+        remove() { connection.disconnect(); frame.remove(); frames.delete(actor); } };
+      frames.add(actor); return actor;
+    }
+    async function refine(actor, text) {
+      const before = actor.calls.length;
+      actor.tap('.opc-note-refine');
+      await until(() => actor.calls.length === before + 1, 'Refine request');
+      actor.calls[before].resolve({ text });
+      await until(() => actor.box().value === text, 'Refine result');
+    }
+    function buttonFor(actor, label, word) {
+      return [...actor.d.querySelectorAll('.opc-note-recovery button')].find(button => {
+        if (button.textContent !== label) return false;
+        if (word == null) return true;
+        return button.parentElement?.querySelector('pre')?.textContent === word;
+      });
+    }
+    async function clickRecovery(actor, label, word) {
+      actor.node('.opc-note-recovery').open = true;
+      await until(() => buttonFor(actor, label, word), 'recovery ' + label + (word == null ? '' : ' ' + JSON.stringify(word)));
+      const button = buttonFor(actor, label, word);
+      const details = button.closest('details'); if (details) details.open = true;
+      button.click();
+      await sleep(5);
+    }
+    function automaticTexts(actor, storage, key) {
+      const found = entries(storage, key).map(entry => ({ record: entry.record }));
+      return actor.w.opcEditRecords.automaticCandidates(found).filter(entry => entry.record.text !== entry.record.base).map(entry => entry.record.text);
+    }
+    async function expectSaved(actor, storage, key, saved, stale, kept) {
+      actor.open(key, saved);
+      assert(actor.box().value === saved, 'box showed ' + JSON.stringify(actor.box().value) + ' instead of ' + JSON.stringify(saved));
+      assert(!actor.node('.opc-note-restored'), 'restored banner offered stale words');
+      const texts = automaticTexts(actor, storage, key);
+      for (const bad of stale) assert(!texts.includes(bad), 'storage still offers ' + JSON.stringify(bad));
+      for (const word of kept) assert(entries(storage, key).some(entry => [entry.record.text, entry.record.original, entry.record.parked].includes(word)), 'protected word lost: ' + JSON.stringify(word));
+      actor.tap('.opc-note-save');
+      await until(() => !actor.E.isOpen(), 'quick Save');
+      assert(actor.saves.at(-1) === saved, 'quick Save submitted ' + JSON.stringify(actor.saves.at(-1)));
+    }
+    const S = 'Saved note', T = 'First page unsent text', T2 = 'Middle page replacement', U = 'Live page unsent text', C = 'Corrected saved text';
+    const O = 'Exact dictated original', R1 = 'First refine result', TT = 'Second refine result', PARKED = 'Parked refine result';
+    async function twoHop(storage, key) {
+      const d1 = await mount(storage); d1.open(key, S); d1.type(T); d1.escape(); d1.remove();
+      const d2 = await mount(storage); d2.open(key, S);
+      assert(d2.box().value === T && !!d2.node('.opc-note-restored'), 'middle page was not offered T');
+      d2.escape(); d2.remove();
+    }
+    for (const action of ['Save', 'Cancel']) {
+      await scenario('W1(a) two-hop pickup ends on ' + action, async () => {
+        const storage = H.makeStorage(), key = 'session:w1a-' + action;
+        await twoHop(storage, key);
+        const d3 = await mount(storage); d3.open(key, S);
+        assert(d3.box().value === T && !!d3.node('.opc-note-restored'), 'D3 was not offered T');
+        if (action === 'Save') { d3.type(C); d3.tap('.opc-note-save'); } else d3.tap('.opc-note-cancel');
+        await until(() => !d3.E.isOpen(), action);
+        await expectSaved(d3, storage, key, action === 'Save' ? C : S, [T], []);
+      });
+      await scenario('W1(b) typed middle page ends on ' + action, async () => {
+        const storage = H.makeStorage(), key = 'session:w1b-' + action;
+        const d1 = await mount(storage); d1.open(key, S); d1.type(T); d1.escape(); d1.remove();
+        const d2 = await mount(storage); d2.open(key, S); d2.type(T2); d2.escape(); d2.remove();
+        const d3 = await mount(storage); d3.open(key, S);
+        assert(d3.box().value === T2 && !!d3.node('.opc-note-restored'), 'D3 was not offered T2');
+        if (action === 'Save') { d3.type(C); d3.tap('.opc-note-save'); } else d3.tap('.opc-note-cancel');
+        await until(() => !d3.E.isOpen(), action);
+        await expectSaved(d3, storage, key, action === 'Save' ? C : S, [T, T2], []);
+      });
+      await scenario('W2(a) Use original ends on ' + action, async () => {
+        const storage = H.makeStorage(), key = 'session:w2a-' + action, a = await mount(storage);
+        a.open(key, S); a.type(O); await refine(a, R1); await refine(a, TT);
+        await clickRecovery(a, 'Use original', O);
+        assert(a.box().value === O, 'Use original did not show O');
+        if (action === 'Save') a.tap('.opc-note-save'); else a.tap('.opc-note-cancel');
+        await until(() => !a.E.isOpen(), action);
+        await expectSaved(a, storage, key, action === 'Save' ? O : S, [TT, R1], [O]);
+      });
+      await scenario('W2(c) Restore this edit ends on ' + action, async () => {
+        const storage = H.makeStorage(), key = 'session:w2c-' + action, b = await mount(storage);
+        b.open(key, S);
+        const a = await mount(storage); a.open(key, S); a.type(O); await refine(a, R1); await refine(a, TT); a.escape(); a.remove();
+        await clickRecovery(b, 'Restore this edit', TT);
+        assert(b.box().value === TT, 'Restore this edit did not show T');
+        if (action === 'Save') { b.type(C); b.tap('.opc-note-save'); } else b.tap('.opc-note-cancel');
+        await until(() => !b.E.isOpen(), action);
+        await expectSaved(b, storage, key, action === 'Save' ? C : S, [TT, R1], [O]);
+      });
+      await scenario('M2 Use original survives Escape and reload on ' + action, async () => {
+        const storage = H.makeStorage(), key = 'session:m2-' + action, a = await mount(storage);
+        a.open(key, S); a.type(O); await refine(a, R1); await refine(a, TT);
+        await clickRecovery(a, 'Use original', O);
+        a.escape(); a.remove();
+        const again = await mount(storage); again.open(key, S);
+        assert(again.box().value === O && !!again.node('.opc-note-restored'), 'reload did not offer the adopted original');
+        if (action === 'Save') again.tap('.opc-note-save'); else again.tap('.opc-note-cancel');
+        await until(() => !again.E.isOpen(), action);
+        await expectSaved(again, storage, key, action === 'Save' ? O : S, [TT, R1], [O]);
+      });
+    }
+    await scenario('W1(c) two live pages Save ends the draft in both', async () => {
+      const storage = H.makeStorage(), key = 'session:w1c', a = await mount(storage), b = await mount(storage);
+      a.open(key, S); a.type(U); a.escape(); await sleep(40);
+      b.open(key, S); assert(b.box().value === U && !!b.node('.opc-note-restored'), 'B was not offered U'); b.escape(); await sleep(40);
+      a.open(key, S); assert(a.box().value === U, 'A reopen was not offered U'); a.type(C); a.tap('.opc-note-save');
+      await until(() => !a.E.isOpen(), 'Save');
+      await expectSaved(a, storage, key, C, [U], []);
+      b.open(key, C); assert(b.box().value === C && !b.node('.opc-note-restored'), 'live B still offered U');
+    });
+    await scenario('W2(b) later page Use original then Save', async () => {
+      const storage = H.makeStorage(), key = 'session:w2b', a = await mount(storage);
+      a.open(key, S); a.type(O); await refine(a, R1); await refine(a, TT); a.escape(); a.remove();
+      const b = await mount(storage); b.open(key, S);
+      assert(b.box().value === TT && !!b.node('.opc-note-restored'), 'B was not offered T');
+      await clickRecovery(b, 'Use original', O);
+      b.tap('.opc-note-save'); await until(() => !b.E.isOpen(), 'Save');
+      await expectSaved(b, storage, key, O, [TT, R1], [O]);
+    });
+    await scenario('M1 Delete note after a two-hop pickup', async () => {
+      const storage = H.makeStorage(), key = 'session:m1-delete';
+      await twoHop(storage, key);
+      const d3 = await mount(storage); d3.open(key, S);
+      d3.tap('.opc-note-delete'); await until(() => !d3.E.isOpen(), 'Delete');
+      assert(d3.saves.at(-1) === '', 'Delete did not save an empty note');
+      await expectSaved(d3, storage, key, '', [T], []);
+    });
+    await scenario('M1 RA&S after a two-hop pickup', async () => {
+      const storage = H.makeStorage(), key = 'session:m1-ras';
+      await twoHop(storage, key);
+      const d3 = await mount(storage); d3.open(key, S);
+      d3.tap('.opc-note-ras'); d3.tap('.opc-note-ras-refine');
+      await until(() => d3.calls.length, 'RA&S Refine');
+      d3.calls[0].resolve({ text: C });
+      await until(() => d3.saves.at(-1) === C, 'RA&S Save');
+      await expectSaved(d3, storage, key, C, [T], []);
+    });
+    await scenario('M1 Send shortcut after a two-hop pickup', async () => {
+      const storage = H.makeStorage(), key = 'session:m1-send';
+      await twoHop(storage, key);
+      const d3 = await mount(storage); d3.open(key, S); d3.type(C);
+      d3.box().dispatchEvent(new d3.w.KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+      await until(() => !d3.E.isOpen(), 'Send shortcut');
+      assert(d3.saves.at(-1) === C, 'Send shortcut did not save C');
+      await expectSaved(d3, storage, key, C, [T], []);
+    });
+    await scenario('M3 stale own-current Use original then Save', async () => {
+      const storage = H.makeStorage(), key = 'session:m3', a = await mount(storage);
+      a.open(key, S); a.type(O); await refine(a, R1);
+      a.node('.opc-note-recovery').open = true;
+      await until(() => [...a.d.querySelectorAll('button')].some(node => node.textContent === 'Use original'), 'Use original control');
+      const button = [...a.d.querySelectorAll('button')].find(node => node.textContent === 'Use original');
+      a.type(R1 + ' plus a few words');
+      button.click(); await sleep(5);
+      assert(a.box().value === O, 'stale Use original did not show O');
+      a.tap('.opc-note-save'); await until(() => !a.E.isOpen(), 'Save');
+      await expectSaved(a, storage, key, O, [R1, R1 + ' plus a few words'], [O]);
+    });
+    await scenario('M4 Use parked result in an automatic copy then Cancel', async () => {
+      const storage = H.makeStorage(), key = 'session:m4-parked', a = await mount(storage);
+      a.open(key, S); a.type(O);
+      const before = a.calls.length; a.tap('.opc-note-refine'); await until(() => a.calls.length === before + 1, 'parked Refine');
+      a.type('words typed while Refine runs');
+      a.calls[before].resolve({ text: PARKED }); await sleep(5);
+      await refine(a, TT); a.escape(); a.remove();
+      const b = await mount(storage); b.open(key, S);
+      assert(b.box().value === TT && !!b.node('.opc-note-restored'), 'the window was not an automatic copy of T');
+      b.node('.opc-note-recovery').open = true;
+      await until(() => [...b.d.querySelectorAll('button')].some(node => node.textContent === 'Use parked result'), 'Use parked result control');
+      [...b.d.querySelectorAll('button')].find(node => node.textContent === 'Use parked result').click();
+      await sleep(5);
+      assert(b.box().value === PARKED, 'Use parked result did not show the parked words');
+      b.tap('.opc-note-cancel'); await until(() => !b.E.isOpen(), 'Cancel');
+      await expectSaved(b, storage, key, S, [TT, 'words typed while Refine runs'], [PARKED, O]);
+    });
+    await scenario('M4 Restore this edit in an automatic copy then Save', async () => {
+      const storage = H.makeStorage(), key = 'session:m4-restore', a = await mount(storage);
+      a.open(key, S); a.type(O); await refine(a, R1); await refine(a, TT); a.escape(); a.remove();
+      const b = await mount(storage); b.open(key, S);
+      assert(b.box().value === TT && !!b.node('.opc-note-restored'), 'the window was not an automatic copy');
+      b.node('.opc-note-recovery').open = true;
+      await until(() => [...b.d.querySelectorAll('button')].some(node => node.textContent === 'Restore this edit'), 'Restore this edit control');
+      const button = [...b.d.querySelectorAll('button')].find(node => node.textContent === 'Restore this edit');
+      b.type('copy typing');
+      button.click(); await sleep(5);
+      b.type(C); b.tap('.opc-note-save'); await until(() => !b.E.isOpen(), 'Save');
+      await expectSaved(b, storage, key, C, [TT, 'copy typing', R1], [O]);
+    });
+  }
+  root.runTakeOverSettlement = runTakeOverSettlement;
 })(globalThis);
