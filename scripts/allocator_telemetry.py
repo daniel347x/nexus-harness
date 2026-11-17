@@ -504,7 +504,7 @@ def _rates(db, rows, since, until, fits, cells=(), *, runs=None):
 #   id=allocator-telemetry@prepare_snapshot,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prepares one ordered caller snapshot for all look reports; shares fourteen-day fits rates and both run partitions while raw speed rows and the seven-day reserve own independent pricing.,
+#   comment=Prepares one ordered caller snapshot with the existing overlap-window validation; shares long-window fits rates and both partitions while raw speed rows and reserve pricing remain independent.,
 # ]
 def prepare_snapshot(db, since, until, *, cells_since, reserve_since):
     """Prepare only this look, on the caller's existing read-only transaction.
@@ -512,7 +512,11 @@ def prepare_snapshot(db, since, until, *, cells_since, reserve_since):
     Read the widest required window once. Filtering retains SQL order and exact
     tap resolution per call. Pricing owns copies: raw speed members never gain
     cost fields, and the reserve retains its own interval and quota fit.
+    The overlap retains _rows' existing invalid-window error even when the
+    shared wider window itself is valid.
     """
+    if cells_since >= until:
+        raise ValueError("The start of the window must precede its end")
     raw = _rows(db, min(since, cells_since, reserve_since), until)
     fits = _pool_fits(quota_fits(db, since, until))
     long_raw = [r for r in raw if since <= r["timestamp"] < until]

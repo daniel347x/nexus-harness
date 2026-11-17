@@ -100,3 +100,14 @@ def test_p2_wide_read_keeps_call_local_tap_resolution(db, monkeypatch):
     assert [r["level"] for r in prepared["long"]["raw"]] == ["low"]
     assert [r["level"] for r in prepared["priced_cells"]] == ["high", "low"]
     assert canonical(prepared["long"]["raw"]) == canonical(telemetry._rows(db, start, now))
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_p2_overlap_window_keeps_existing_invalid_bound_error(db, monkeypatch, offset):
+    now = telemetry.PRELOAD_REWRITE_AT + DAY
+    monkeypatch.setattr(telemetry, "quota_fits", lambda *_: [])
+    with pytest.raises(ValueError, match="The start of the window must precede its end"):
+        telemetry._rows(db, now + offset, now)
+    with pytest.raises(ValueError, match="The start of the window must precede its end"):
+        telemetry.prepare_snapshot(db, now - 14 * DAY, now, cells_since=now + offset,
+                                   reserve_since=now - 7 * DAY)
