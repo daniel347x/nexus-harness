@@ -3,9 +3,10 @@
 The recorded problem is the only source of language, permissions, role mapping,
 prices and periods. A continuous plan across resets allocates period-zero room;
 a whole-line, single-support-seat look fits inside that room. Both stages must
-prove limits, buckets before extras, V0 and expiry before returning an allocation.
-Secondary ties may be best-found, explicitly labelled with native termination.
-An unfinished required criterion returns a status, not an incumbent as a plan.
+prove limits, buckets before extras, V0 and expiry in the continuous plan.
+The whole line step may use a one percent MIP gap or a feasible deadline
+incumbent, explicitly labelled best_found with its bound and actual gap.
+An unfinished required continuous-plan criterion always returns a status.
 
 Fully proved answers use one thread and canonical column order. Best-found
 ties are labelled; byte repetition for them requires a receipt. Wall times live in the
@@ -39,6 +40,7 @@ VALUE_TOL = 1e-9
 DEFAULT_METHOD = "two-stage"
 DEFAULT_EXTRAS_ORDER = "value"
 TIE_SECONDS = 10.0
+WHOLE_LINE_MIP_GAP = .01
 
 
 class PlanAnswer(dict):
@@ -346,6 +348,7 @@ class _Model:
     problem: dict
     periods: list
     relaxed: bool
+    whole_line_step: bool = False
     lower: list = field(default_factory=list)
     upper: list = field(default_factory=list)
     integer: list = field(default_factory=list)
@@ -429,7 +432,8 @@ class _Highs:
         self.h = highspy._core._Highs()
         for key, value in (("output_flag", False), ("threads", 1),
                            ("random_seed", int(model.problem.get("seed", 1))),
-                           ("mip_rel_gap", 1e-7), ("mip_abs_gap", VALUE_TOL),
+                           ("mip_rel_gap", WHOLE_LINE_MIP_GAP if model.whole_line_step else 1e-7),
+                           ("mip_abs_gap", VALUE_TOL),
                            ("primal_feasibility_tolerance", 1e-7),
                            ("dual_feasibility_tolerance", 1e-7),
                            ("mip_feasibility_tolerance", 1e-7)):
@@ -1273,6 +1277,7 @@ class _Run:
         self.values = None
         self.complete = True
         self.required_proved = True
+        self.required_accepted = True
         self.phases = []
         self.seconds = {}
         self.cuts = 0
@@ -1280,7 +1285,7 @@ class _Run:
         self.canonicalizations = []
 
     def phase(self, name, objective, *, protect=True):
-        if not self.required_proved:
+        if not self.required_accepted:
             return False
         started = time.perf_counter()
         previous = self.values if _feasible(self.model, self.values) else None
@@ -1312,25 +1317,37 @@ class _Run:
                                f"p90 supporting cut|{risk.name}|{self.cuts}", risk.bucket)
                 self.cuts += 1
             if not optimal or time.perf_counter() >= self.deadline:
+                if time.perf_counter() >= self.deadline:
+                    termination = "Time limit during p90 refinement"
                 break
         if self.values is None or not _feasible(self.model, self.values):
             self.values = previous
         self.termination = termination
         value = _dot(objective, self.values) if self.values is not None else None
+        gap = (max(0.0, bound - value) / max(1.0, abs(value))
+               if _number(bound) and value is not None else None)
+        proved = bool(proved and gap is not None and gap <= 1e-6)
         required = name in ("buckets", "primary value", "expiry") or name.startswith("extras · ")
         margin = 1e-6 * max(1.0, abs(value)) if value is not None else 0.0
         self.complete = self.complete and proved
         if required and not proved:
             self.required_proved = False
-        self.phases.append({"name": name, "optimum": _clean(value) if value is not None else None,
+            accepted_incumbent = (self.model.whole_line_step and self.values is not None and
+                                  ((optimal and gap is not None and gap <= WHOLE_LINE_MIP_GAP) or
+                                   "Time limit" in termination))
+            if not accepted_incumbent:
+                self.required_accepted = False
+        self.phases.append({"name": name, "optimum": _clean(value) if proved and value is not None else None,
+                            "incumbent": _clean(value) if value is not None else None,
                             "bound": _clean(bound) if _number(bound) else None,
+                            "gap": _clean(gap) if gap is not None else None,
                             "proved": proved, "status": "proved" if proved else "best_found",
                             "required": required, "termination": termination,
                             "protection_tolerance": margin})
         self.seconds[name] = time.perf_counter() - started
         if self.values is not None and protect and objective:
             self.model.row(value - margin, INF, dict(objective), f"criterion floor|{name}")
-        return self.required_proved
+        return self.required_accepted
 
 
 def _canonicalize(run):
@@ -1376,6 +1393,7 @@ def _canonicalize(run):
                                   probe_result="the activation is required by the protected floors")
             continue
         run.required_proved = False
+        run.required_accepted = False
         run.termination = "The numerical activation cannot be replaced by a wait under the same proved floors"
         return False
     return True
@@ -1405,7 +1423,9 @@ def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
     else:
         value = _dot(primary, run.values)
         model.row(value - 1e-6 * max(1.0, abs(value)), INF, primary, "protected primary value")
-        run.phases.append({**run.phases[0], "name": "primary value", "termination": "Reused proved bucket optimum"})
+        run.phases.append({**run.phases[0], "name": "primary value",
+                           "termination": ("Reused proved bucket optimum" if run.phases[0]["proved"] else
+                                           "Reused feasible bucket incumbent")})
     run.primary_lines = {i: run.values[col] for i, col in model.lines.items()}
     run.primary_work = {i: sum(run.values[flow["column"]] for flow in model.flow_groups.get((i, 0), []))
                         for i in model.lines}
@@ -1484,6 +1504,7 @@ def _stage(problem, deadline, *, relaxed, first_room=None, joined=False, canonic
     model = _build_model(problem, relaxed=relaxed, periods=periods, first_room=first_room,
                          prune_seats=prune_seats, deadline=deadline)
     model.canonical_origins = canonical_origins
+    model.whole_line_step = not relaxed and not joined
     built = time.perf_counter()
     run = _ordered_solve(model, deadline, extras_order=extras_order)
     timings = {"build_seconds": built - started, "phases": run.seconds,
@@ -1505,6 +1526,7 @@ def _shape(model, run):
 
 def _stage_proof(model, run):
     return {"required_proved": run.required_proved, "fully_proved": run.complete,
+            "required_accepted": run.required_accepted,
             "criteria": run.phases, "shape": _shape(model, run)}
 
 
@@ -1584,7 +1606,7 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
                 chosen.sort(key=lambda s: rank[s["seat"]])
             row["why"] = (rule.get("why") + "; " if rule.get("why") else "") + (
                 f"{program['class']} uses share {program['share']:.6g} and {program['patience_hours']:g} h patience; "
-                f"{program['care']} keeps the admitted tiers; proved value precedes expiring room and speed")
+                f"{program['care']} keeps the admitted tiers; plan value precedes expiry and tie preferences")
             if program.get("care") == "strict":
                 row["why"] = "strict keeps the cast as written; " + row["why"]
             if period0["primary_hours"] == 0 and program.get("state") == "running":
@@ -1667,14 +1689,19 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
         "notes": sorted(plan.notes | look.notes | {
             f"{p['words']}: {note}" for p in problem["programs"] for note in p.get("notes", [])}),
         "solver": {"method": method, "proved": plan_run.complete and look_run.complete,
+                   "status": "proved" if plan_run.complete and look_run.complete else "best_found",
                    "extras_order": extras_order,
                    "required_criteria_proved": plan_run.required_proved and look_run.required_proved,
+                   "required_criteria_accepted": plan_run.required_proved and look_run.required_accepted,
+                   "whole_line_mip_gap": WHOLE_LINE_MIP_GAP,
+                   "whole_line_best_found": not look_run.complete,
                    "proof_scope": ("continuous joined model" if method == "joined" else
                                    "separate continuous plan and whole-line one-look stages, not the joined optimum"),
                    "criteria": phases, "shape": {"plan": _shape(plan, plan_run), "one_look": _shape(look, look_run)},
                    "V": _clean(reconstructed), "plan_V": _clean(plan_value), "one_look_V": _clean(look_value),
                    "first_period_work_value_loss": _clean(plan_first_work - look_first_work),
-                   "stage_proofs": {stage: {"required_proved": run.required_proved, "fully_proved": run.complete}
+                   "stage_proofs": {stage: {"required_proved": run.required_proved, "fully_proved": run.complete,
+                                            "required_accepted": run.required_accepted}
                                     for stage, run in stages},
                    "canonicalizations": {stage: run.canonicalizations for stage, run in stages},
                    "forecasts": forecasts,
@@ -1689,13 +1716,15 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
 #   id=oc-allocator-plan@solve,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Proves limits buckets value and expiry in a reset plan and whole-line look; secondary ties are labelled and incomplete required criteria return a fallback status.,
+#   comment=Proves the continuous reset plan then validates whole line choices with explicit MIP bounds and gaps; only the whole line step may return a feasible deadline incumbent.,
 # ]
 def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=None, prune_seats=True) -> dict:
     """Never raise at G1's seam or publish unproved required criteria.
 
-    ``solver.required_criteria_proved`` covers both stages through expiry.
-    ``solver.proved`` additionally requires every secondary tie to close.
+    The continuous plan always proves its required stages. Whole line choices
+    may instead be best_found at a one percent gap or a feasible deadline.
+    ``required_criteria_accepted`` exposes that amended policy separately from
+    ``required_criteria_proved`` and the all-stages ``proved`` flag.
     Native terminations and any canonical wait probes remain in the answer.
     ``prune_seats=False`` disables R2 dominance but retains the pre-R2
     coalescing of exact-equivalent free choices, with every incumbent kept.
@@ -1743,7 +1772,7 @@ def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=
             look, look_run, timings["one_look"] = _stage(
                 problem, deadline, relaxed=False, first_room=room, canonical_origins=origins,
                 extras_order=extras_order, prune_seats=prune_seats)
-            if not look_run.required_proved:
+            if not look_run.required_accepted:
                 status = "infeasible" if look_run.termination == "Infeasible" or (
                     look_run.canonicalizations and not look_run.canonicalizations[-1]["zeroed"]) else "timeout"
                 timings["total_seconds"] = time.perf_counter() - started

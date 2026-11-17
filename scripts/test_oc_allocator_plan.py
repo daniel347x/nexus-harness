@@ -111,8 +111,9 @@ def solved(p, *, seconds=10, **options):
     answer = plan.solve(p, time_limit=seconds, **options)
     assert answer.get("schema") == "seat-allocation/2", answer
     assert answer["decider"] == "solver"
-    assert answer["solver"]["required_criteria_proved"]
-    assert all(phase["proved"] for phase in answer["solver"]["criteria"] if phase["required"])
+    assert answer["solver"]["required_criteria_accepted"]
+    assert all(phase["proved"] for phase in answer["solver"]["criteria"]
+               if phase["required"] and phase["stage"] != "one look")
     assert answer["inputs_sha256"] == loop.digest(p)
     kernel_check(p, answer)
     return answer
@@ -993,3 +994,22 @@ def test_period_zero_native_dust_is_normalized_for_the_strict_kernel():
     assert plan._risk_value(risk, normalized)[0] <= risk.upper + 1e-9
     run.values = normalized
     kernel_check(pr, plan._allocation(pr, model, run, model, run, method="joined"))
+
+
+@solver
+def test_only_the_whole_line_step_may_return_a_deadline_incumbent(monkeypatch):
+    original = plan._Highs.run
+    def interrupt(self, objective, deadline):
+        values, optimal, termination, bound = original(self, objective, deadline)
+        if self.model.whole_line_step and not getattr(self, "_interrupted", False):
+            self._interrupted = True
+            return values, False, "Time limit (test fixture)", bound
+        return values, optimal, termination, bound
+    monkeypatch.setattr(plan._Highs, "run", interrupt)
+    answer = solved(expiry_problem())
+    assert answer["solver"]["required_criteria_accepted"]
+    assert not answer["solver"]["required_criteria_proved"]
+    assert answer["solver"]["stage_proofs"]["plan"]["required_proved"]
+    phase = next(r for r in answer["solver"]["criteria"] if r["stage"] == "one look" and r["name"] == "buckets")
+    assert phase["status"] == "best_found" and phase["bound"] is not None
+    assert phase["gap"] is not None and "Time limit" in phase["termination"]
