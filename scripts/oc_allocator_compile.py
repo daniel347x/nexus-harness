@@ -126,7 +126,7 @@ def resolve_demand(data, entry, words):
                           if key not in {"shape", "cadence", "lines", "work_left"})
         error = f"unknown demand key {extra}"
     elif "shape" not in section:
-        error = "shape is required (quick, full, relay_series)"
+        error = f"shape is required ({', '.join(DEMAND_LANGUAGE['shapes'])})"
     elif not isinstance(section["shape"], str) or section["shape"] not in DEMAND_LANGUAGE["shapes"]:
         error = f"shape {section['shape']!r} is not a demand shape ({', '.join(DEMAND_LANGUAGE['shapes'])})"
     elif "cadence" in section and (
