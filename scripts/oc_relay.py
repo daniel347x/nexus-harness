@@ -663,6 +663,8 @@ def row_c7(ctx: Landing) -> Check:
     if not ran or bad_receipt:
         detail = "No test ran after the last edit" if not ran else "A cited receipt's tree differs from the head"
         return Check("C7", "flag", "check_failed: not_run", detail) if hand_up(ctx) else back("C7", detail)
+    if ctx.receipts.status == "available" and ctx.git.status != "available":
+        return unavailable("C7", ctx.git)
     if ctx.receipts.status == "unknown":
         return unavailable("C7", ctx.receipts)
     return Check("C7", "pass", data={"ran_after_edit": True, "receipts": evidence_record(ctx.receipts),
@@ -714,6 +716,9 @@ def row_c9(ctx: Landing) -> Check:
             unknown.append(test["id"])
         elif test["exit_code"] != 0:
             command, _ = command_input(test)
+            if not command:
+                unknown.append(test["id"])
+                continue
             # A literal command, tool id or a named done-when test id is an explicit citation.
             names = [test["id"], command] + re.findall(r"[\w./-]+(?:::[\w.\[\]-]+)+", command)
             names += [name.split("::")[-1] for name in names if "::" in name]
@@ -736,7 +741,7 @@ def row_c11(ctx: Landing) -> Check:
     if ctx.addendum["step_up"] != "none":
         played.add(ctx.addendum["step_up"])
     size = sum(p["size"]["calls"] for p in ctx.plan["pieces"] if p["id"] in played)
-    failed = {}
+    failed, unreadable = {}, []
     for tool in ctx.ledger.value["tools"]:
         if isinstance(tool.get("exit_code"), int) and tool["exit_code"] != 0:
             command, _ = command_input(tool)
@@ -745,9 +750,13 @@ def row_c11(ctx: Landing) -> Check:
                 value = json.loads(raw) if isinstance(raw, str) else raw
                 key = json.dumps(value, sort_keys=True)
                 failed[key] = (command, failed.get(key, (command, 0))[1] + 1)
+            else:
+                unreadable.append(tool["id"])
     over = len(ctx.ledger.value["calls"]) > 2 * size
     repeated = [command for command, count in failed.values() if count >= 5]
     if not over and not repeated:
+        if unreadable:
+            return Check("C11", "unknown", detail="Failing command inputs are unavailable: " + ", ".join(unreadable))
         return Check("C11", "pass")
     opened = open_piece(ctx.addendum["piece_open"], ctx.plan["pieces"])
     target = next((p for p in ctx.plan["pieces"] if p["id"] == opened), None)
@@ -1503,11 +1512,12 @@ class Runtime:
         except Exception as exc:
             return 5, output.getvalue() + f"Scoped BACK observation failed: {exc}"
 
-    def ledger(self, sid: str, started: str, worktree: str, scratch: str, *, _attempt=0) -> Evidence:
+    def ledger(self, sid: str, started: str, worktree: str, scratch: str, *, roots=None, _attempt=0) -> Evidence:
         """The approved shared build, then only this leg's transitive session rows."""
         from usage_db_store import DEFAULT_DB
         from urllib.parse import quote
         path = Path(os.environ.get("OC_USAGE_DB", str(DEFAULT_DB))).expanduser().resolve()
+        roots = list(dict.fromkeys(roots or [sid]))
         requested_at = time.time()
         command = ["bash", str(Path(__file__).with_name("oc.sh")), "usage_db", "build", "--since", started]
         try:
@@ -1527,13 +1537,16 @@ class Runtime:
                     raise OSError("The completed ledger refresh receipt is unavailable")
                 receipt = json.loads(build["receipt"])
                 turns = receipt.get("turns") or {}
-                if turns.get("failure") or (turns.get("warnings") or {}).get("session_failures"):
+                warnings = turns.get("warnings") or {}
+                if turns.get("failure") or warnings.get("session_failures") or warnings.get("unreadable_sources"):
                     raise OSError(f"The ledger refresh recorded a turns failure: {turns}")
                 if receipt.get("since", float("inf")) > datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp():
                     raise OSError("The ledger refresh does not cover the leg's first start")
+                seed = " UNION ".join("SELECT ?" for _ in roots)
                 sessions = [dict(row) for row in db.execute(
-                    "WITH RECURSIVE family(id) AS (SELECT ? UNION SELECT s.id FROM sessions s "
-                    "JOIN family f ON s.parent_session=f.id) SELECT * FROM sessions WHERE id IN family", (sid,))]
+                    f"WITH RECURSIVE roots(id) AS ({seed}), family(id) AS (SELECT id FROM roots UNION "
+                    "SELECT s.id FROM sessions s JOIN family f ON s.parent_session=f.id) "
+                    "SELECT * FROM sessions WHERE id IN family", roots)]
                 if not any(row["id"] == sid for row in sessions):
                     raise OSError("The leg's session is missing from the refreshed ledger")
                 ids = [row["id"] for row in sessions]
@@ -1556,7 +1569,7 @@ class Runtime:
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
             if _attempt == 0 and locals().get("attempt", 0) == 0 and (
                     "database is locked" in str(exc).lower() or "database table is locked" in str(exc).lower()):
-                return self.ledger(sid, started, worktree, scratch, _attempt=1)
+                return self.ledger(sid, started, worktree, scratch, roots=roots, _attempt=1)
             return Evidence("unknown", detail=f"Ledger refresh or read failed: {exc}")
 
     def process_owners(self, tools, worktree) -> dict:
@@ -1596,11 +1609,23 @@ class Runtime:
         began = time.time()
         try:
             result = subprocess.run(["bash", "-c", item["run"]], cwd=worktree, capture_output=True, text=True)
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             return Evidence("unknown", detail=f"The claim command could not be read: {exc}")
         return known({"run": item["run"], "exit": result.returncode, "stdout": result.stdout,
                       "stderr": result.stderr, "started_at": began, "ended_at": time.time()})
 
+    def first_turn_error(self, sid: str) -> Evidence:
+        """Use native terminal error fields, never the wording of a tool error."""
+        import oc_seat
+        import oc_client
+        try:
+            if sid.startswith("cc-"):
+                import oc_claude_view
+                state = oc_seat.oc_claude.status(sid)
+                return claude_first_error(state.get("last_result"), oc_claude_view.messages(sid))
+            return opencode_first_error(oc_seat.oc_messages(sid))
+        except Exception as exc:
+            return Evidence("unknown", detail=f"First-turn provider evidence could not be read: {exc}")
     def stall(self, sid, minutes) -> Evidence:
         import oc_seat
         try:
@@ -1631,6 +1656,44 @@ class Runtime:
             return known(result)
         except Exception as exc:
             return Evidence("unknown", detail=f"Stall observation failed: {exc}")
+
+
+def opencode_first_error(messages: list[dict]) -> Evidence:
+    import oc_client
+    import oc_seat
+    if any(oc_client.msg_tools(message) for message in messages):
+        return known(False)
+    idles = [message for message in messages if oc_client.msg_type(message) == "idle"]
+    if len(idles) != 1 or oc_seat.outcome_of(messages) != "failed":
+        return known(False)
+    assistants = [message for message in messages if oc_client.msg_type(message) == "assistant"]
+    latest = assistants[-1] if assistants else idles[-1]
+    error = latest.get("error") or idles[-1].get("error")
+    if isinstance(error, dict) and str(error.get("type", "")).startswith("provider.") and (
+            not assistants or latest.get("finish") == "error"):
+        return Evidence("available", True, f"{error['type']}: {error.get('message', '')}")
+    return known(False)
+
+
+def claude_first_error(result: dict | None, messages: list[dict]) -> Evidence:
+    import oc_client
+    if not result or not (result.get("is_error") and result.get("terminal_error")):
+        return known(False)
+    # These are the host's provider-specific categories; context, budget,
+    # configuration, unknown and authorized interrupts are not inferred to be one.
+    if result.get("category") not in ("capacity_quota", "native_api", "auth", "financial_entitlement"):
+        return known(False)
+    if any(oc_client.msg_tools(message) for message in messages):
+        return known(False)
+    users = [message for message in messages if oc_client.msg_type(message) == "user"]
+    if not users or not users[0].get("id"):
+        return Evidence("unknown", detail="The first Claude input id is unavailable")
+    answered = result.get("user_message_uuids") or [result.get("user_message_uuid")]
+    if users[0]["id"] not in answered:
+        return known(False)
+    if any(message.get("finish") == "stop" for message in messages if oc_client.msg_type(message) == "assistant"):
+        return known(False)
+    return Evidence("available", True, f"{result['category']}: {result.get('terminal_reason') or result.get('subtype')}")
 
 
 def agent_list(value: str) -> list[str]:
@@ -1759,7 +1822,7 @@ def token_total(calls: list[dict]) -> int | None:
 def build_facts(ctx: Landing, leg: dict) -> dict:
     facts = {"leg": leg["leg"], "ledger": evidence_record(ctx.ledger), "git": evidence_record(ctx.git),
              "receipts": evidence_record(ctx.receipts), "sessions": None, "totals": None, "tests": None,
-             "last_errors": None, "claims": []}
+             "last_errors": None, "claims": [], "attempts": leg.get("attempts", [])}
     if ctx.ledger.status != "available":
         return facts
     data = ctx.ledger.value
@@ -1844,12 +1907,13 @@ def report_payload(state: dict, outcome: dict) -> dict:
         tally = ({"passed": sum(code == 0 for code in coded), "failed": sum(isinstance(code, int) and code != 0 for code in coded)}
                  if tests is not None and all(isinstance(code, int) for code in coded) else {"passed": "n/a", "failed": "n/a"})
         legs.append({"leg": leg["leg"], "socket": leg["socket"], "session": leg["session"],
-                     "helpers": [s["id"] for s in sessions if s["id"] != leg["session"]] if sessions is not None else None,
+                     "helpers": [s["id"] for s in sessions if s["id"] not in leg.get("own_sessions", [leg["session"]])]
+                                if sessions is not None else None,
                      "agent": leg["agent"], "role": leg["header"]["role"], "start": leg["start"], "end": leg["end"],
                      "calls": totals.get("calls"), "tokens": totals.get("tokens"), "landing": leg.get("landing", value.get("landing")),
                      "pieces_done": value.get("pieces_done"), "confidence": value.get("confidence"),
                      "flag": value.get("flag"), "head": facts.get("head"), "tests": tally,
-                     "checks": leg["checks"]})
+                     "checks": leg["checks"], "attempts": leg.get("attempts", []), "switches": leg.get("switches", [])})
     pieces = []
     for piece in state["plan"]["pieces"]:
         relevant = [leg.get("addendum") or {} for leg in state["legs"]
@@ -1987,6 +2051,67 @@ def observe_back(store: SeriesStore, runtime: Runtime, leg: dict, options: dict)
     return result, None
 
 
+# @beacon[
+#   id=oc-relay@start_with_fallback,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Starts through the existing seat owner and walks only the armed agent list after native refusal or a proved first-turn provider error.,
+# ]
+def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int | None:
+    import oc_backend
+    while True:
+        state = store.read()
+        role = leg["header"]["role"]
+        agents = (state["cast"]["step_down"] if role == "step-down implementer" else
+                  [state["cast"]["implementer"]] if role == "implementer" else
+                  [state["cast"]["step_up"]] if state["cast"]["step_up"] else [])
+        if leg.get("agent_list") != agents:
+            leg["agent_list"], leg["agent_index"] = agents, 0
+        index = leg.get("agent_index", 0)
+        if index >= len(agents):
+            save_leg(store, leg)
+            return finish(store, runtime, "start_refused", leg.get("start_error", "The armed agent list is exhausted"))
+        def claim(current):
+            if current["cancel_requested"]:
+                return
+            armed = (current["cast"]["step_down"] if role == "step-down implementer" else
+                     [current["cast"]["implementer"]] if role == "implementer" else
+                     [current["cast"]["step_up"]] if current["cast"]["step_up"] else [])
+            if armed != agents:
+                return
+            leg.update(phase="starting", agent=agents[index], start=leg["start"] or utc_now())
+            attempts = leg.setdefault("attempts", [])
+            if attempts:
+                previous = attempts[-1]
+                leg.setdefault("switches", []).append({"from": previous["agent"], "to": agents[index],
+                    "reason": previous.get("status"), "detail": previous.get("detail", "")})
+            attempts.append({"agent": agents[index], "session": None, "start": utc_now(), "status": "starting"})
+            current["legs"][-1] = copy.deepcopy(leg)
+        current = store.update(claim)
+        if current["cancel_requested"]:
+            return finish(store, runtime, "cancelled", "No further leg was started")
+        armed = (current["cast"]["step_down"] if role == "step-down implementer" else
+                 [current["cast"]["implementer"]] if role == "implementer" else
+                 [current["cast"]["step_up"]] if current["cast"]["step_up"] else [])
+        if armed != agents:
+            continue
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                leg["session"] = runtime.start_leg(leg["agent"], leg["socket"], state["program"], role)
+        except (SystemExit, oc_backend.SeatError) as exc:
+            leg["start_error"] = output.getvalue() + str(exc)
+            leg["attempts"][-1].update(status="start_refused", detail=leg["start_error"],
+                                      exit_code=getattr(exc, "exit_code", getattr(exc, "code", None)), end=utc_now())
+            leg["agent_index"] = index + 1
+            save_leg(store, leg)
+            continue
+        leg["attempts"][-1].update(session=leg["session"], status="running")
+        leg.setdefault("own_sessions", []).append(leg["session"])
+        save_leg(store, leg)
+        return None
+
+
 def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
     state = store.read()
     if state["cancel_requested"]:
@@ -2030,7 +2155,7 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
 #   id=oc-relay@owner,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Owns one leg at a time through oc_seat including one guarded BACK per failed check and scoped recovery before another start.,
+#   comment=Owns one leg at a time through oc_seat with native fallback fresh machine facts one BACK per failed check and scoped recovery.,
 # ]
 def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
     runtime = runtime or Runtime()
@@ -2067,29 +2192,12 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                         continue
                     leg["session"] = found.value
                 if not leg["session"]:
-                    # R2 replaces first-agent-only starts with the ordered fallback.
-                    role = leg["header"]["role"]
-                    def claim(current):
-                        nonlocal leg
-                        if current["cancel_requested"]:
-                            return
-                        agent = (current["cast"]["implementer"] if role == "implementer"
-                                 else current["cast"]["step_down"][0])
-                        leg.update(phase="starting", agent=agent, start=leg["start"] or utc_now())
-                        current["legs"][-1] = copy.deepcopy(leg)
-                    current = store.update(claim)
-                    if current["cancel_requested"]:
-                        return finish(store, runtime, "cancelled", "No further leg was started")
-                    agent = leg["agent"]
-                    output = io.StringIO()
-                    try:
-                        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                            leg["session"] = runtime.start_leg(agent, leg["socket"], state["program"], role)
-                    except (SystemExit, oc_backend.SeatError) as exc:
-                        leg["start_error"] = output.getvalue() + str(exc)
-                        save_leg(store, leg)
-                        return finish(store, runtime, "start_refused", leg["start_error"])
+                    if (terminal := start_with_fallback(store, runtime, leg)) is not None:
+                        return terminal
                 leg["phase"] = "running"
+                own = leg.setdefault("own_sessions", [])
+                if leg["session"] not in own:
+                    own.append(leg["session"])
                 save_leg(store, leg)
             if leg["phase"] != "landed":
                 if leg["phase"] == "back":
@@ -2099,6 +2207,18 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                     code, text = observed["code"], observed["text"]
                 else:
                     code, text = runtime.wait_leg(leg["session"])
+                if code in (0, 4) and leg["phase"] == "running" and not leg.get("evaluations"):
+                    first = runtime.first_turn_error(leg["session"])
+                    if first.status == "unknown":
+                        leg.setdefault("observation_flags", []).append(unavailable("start", first).record())
+                    elif first.value:
+                        attempts = leg.setdefault("attempts", [{"agent": leg["agent"], "session": leg["session"],
+                                                                "start": leg["start"]}])
+                        attempts[-1].update(status="provider_error", detail=first.detail, end=utc_now())
+                        leg.update(session=None, phase="prepared", agent_index=leg.get("agent_index", 0) + 1,
+                                   start_error=first.detail)
+                        save_leg(store, leg)
+                        continue
                 mapped = wait_mapping(code, text=text, unknown_since=leg.get("unknown_since"), now=time.time(),
                                       unknown_minutes=state["options"]["unknown_minutes"])
                 if code == 5 and mapped.data:
@@ -2151,7 +2271,8 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 leg["evaluation_pending"] = pending_eval
                 save_leg(store, leg)
             def gather(context):
-                context.ledger = runtime.ledger(leg["session"], leg["start"], state["options"]["worktree"], state["options"]["scratch"])
+                context.ledger = runtime.ledger(leg["session"], leg["start"], state["options"]["worktree"], state["options"]["scratch"],
+                                               roots=leg.get("own_sessions", [leg["session"]]))
                 context.git = git_facts(state["options"]["worktree"], previous_head,
                     acceptance_files=state["plan"]["series"]["acceptance_files"], test_paths=state["plan"]["series"]["tests"]["paths"])
                 context.receipts = receipt_evidence(note, state["plan"]["series"]["tests"]["run"])
@@ -2335,6 +2456,8 @@ def resume(args, *, runtime: Runtime | None = None) -> int:
         last = state["legs"][-1]
         if old_outcome and (last.get("evaluation_pending") or {}).get("written"):
             last.pop("evaluation_pending", None)
+        if old_outcome.get("reason") == "start_refused":
+            last["agent_index"] = 0
         # Re-arming after a ruled-on escalation advances an already evaluated
         # landing. A running/unevaluated leg still goes through wait and the table.
         if last["phase"] == "landed" and last.get("addendum") and old_outcome.get("reason") in {

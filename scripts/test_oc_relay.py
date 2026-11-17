@@ -534,7 +534,7 @@ class FakeRuntime:
         self.appends.append((handle, text))
         self.notes[handle] += "\n\n" + text
 
-    def ledger(self, sid, started, worktree, scratch):
+    def ledger(self, sid, started, worktree, scratch, **kw):
         return R.known({"sessions": [{"id": sid, "backend": "opencode", "agent": "fixture",
                                      "first_call": 1, "last_call": 2}],
             "calls": [{"session_id": sid, "input_uncached": 1, "cache_read": 0, "cache_write": 0, "output": 2,
@@ -545,6 +545,9 @@ class FakeRuntime:
 
     def run_claim(self, item, git, worktree):
         return R.known({"run": item["run"], "exit": 0, "stdout": "", "stderr": ""})
+
+    def first_turn_error(self, sid):
+        return R.known(False)
 
     def validate_agent(self, agent):
         if agent == "unknown-agent":
@@ -1249,6 +1252,9 @@ def test_r2_c7_bad_receipt_and_no_test_back_but_missing_clock_flags():
     assert R.row_c7(ctx).status == "back"
     ctx.ledger.value["tools"] = [tool("test", kind="tests", start=None, end=None)]
     assert R.row_c7(ctx).status == "unknown"
+    ctx.ledger.value["tools"] = [tool("test", kind="tests", start=1, end=2)]
+    ctx.receipts, ctx.git = R.known(["tree"]), R.Evidence("unknown", detail="Git read failed")
+    assert R.row_c7(ctx).status == "unknown"
 
 
 def test_r2_c8_runs_only_claimed_test_and_check_items_and_compares_all_expectations():
@@ -1317,7 +1323,7 @@ def ledger_db(tmp_path, monkeypatch):
     return path
 
 
-@pytest.mark.parametrize("failure", ["none", "collision", "twice", "receipt", "receipt_collision"])
+@pytest.mark.parametrize("failure", ["none", "collision", "twice", "receipt", "receipt_collision", "unreadable"])
 def test_r2_shared_refresh_is_fresh_read_only_and_has_only_one_collision_retry(ledger_db, monkeypatch, failure):
     import sqlite3
     import subprocess
@@ -1331,13 +1337,15 @@ def test_r2_shared_refresh_is_fresh_read_only_and_has_only_one_collision_retry(l
         bad = failure == "receipt" or failure == "receipt_collision" and len(commands) == 1
         receipt = {"since": 0, "until": time.time(), "turns": {
             "failure": "database is locked" if failure == "receipt_collision" else "Unreadable transcript"} if bad else {}}
+        if failure == "unreadable":
+            receipt["turns"] = {"warnings": {"unreadable_sources": 1}}
         with sqlite3.connect(ledger_db) as db:
             db.execute("INSERT INTO builds(started_at,completed_at,since,until,receipt) VALUES (?,?,?,?,?)",
                        (time.time(), time.time(), 0, time.time(), json.dumps(receipt)))
         return subprocess.CompletedProcess(command, 0, "", "")
     monkeypatch.setattr(R.subprocess, "run", build)
     result = R.Runtime().ledger("ses_main", "1970-01-01T00:00:00+00:00", "/work/tree", "/scratch/program")
-    assert result.status == ("unknown" if failure in ("twice", "receipt") else "available")
+    assert result.status == ("unknown" if failure in ("twice", "receipt", "unreadable") else "available")
     assert len(commands) == (2 if failure in ("collision", "twice", "receipt_collision") else 1)
     if result.status == "available":
         assert {s["id"] for s in result.value["sessions"]} == {"ses_main", "ses_helper", "ses_grandchild"}
@@ -1353,11 +1361,11 @@ def test_r2_facts_are_gathered_after_landing_and_written_once_even_on_a_later_st
     runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
     original = runtime.ledger
     clock = {"landed": 10, "refresh": 0}
-    def refresh(*args):
+    def refresh(*args, **kw):
         state = R.SeriesStore("[ap:SERIES]").read()
         assert state["legs"][0]["phase"] == "landed"
         clock["refresh"] = clock["landed"] + 1
-        value = original(*args)
+        value = original(*args, **kw)
         value.value["refreshed_at"] = clock["refresh"]
         return value
     runtime.ledger = refresh
@@ -1391,7 +1399,7 @@ def test_r2_fact_append_recovery_never_duplicates_a_completed_evaluation(process
 
 def test_r2_unknown_ledger_flags_and_internal_error_still_leave_a_fact_block(process_fixture, monkeypatch):
     runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
-    runtime.ledger = lambda *a: R.Evidence("unknown", detail="A recorded refresh failure")
+    runtime.ledger = lambda *a, **kw: R.Evidence("unknown", detail="A recorded refresh failure")
     assert R.start(start_args(), runtime=runtime) == 3
     blocks = fact_blocks(runtime.notes["[ap:FIRSTL]"])
     assert blocks[0]["ledger"]["status"] == "unknown"
@@ -1405,3 +1413,132 @@ def test_r2_unknown_ledger_flags_and_internal_error_still_leave_a_fact_block(pro
     monkeypatch.setattr(R, "CHECK_ROWS", tuple((row, broken if row == "C3" else run) for row, run in R.CHECK_ROWS))
     assert R.start(start_args(), runtime=runtime) == 1
     assert len(fact_blocks(runtime.notes["[ap:FIRSTL]"])) == 1
+
+
+# Trimmed real OpenCode first-turn refusal from [ap:MLBPAR]'s Result.
+OC_FIRST_ERROR = [
+    {"type": "user", "id": "msg_1e8699277001c3jXQoPzRmo1IE", "time": {"created": 1794900595335}},
+    {"type": "assistant", "id": "msg_1e869928c001QAwnzaFB0uNcrg", "content": [], "finish": "error",
+     "error": {"type": "provider.quota", "status": 429, "message": "Usage limit reached for 5 hour"}},
+    {"type": "idle", "id": "msg_1e8699701001nt7tuBic79XazV", "outcome": "failed",
+     "error": {"type": "provider.quota", "status": 429, "message": "Usage limit reached for 5 hour"}},
+]
+
+
+def test_r2_opencode_fallback_requires_a_first_terminal_provider_error_and_no_tool_call():
+    assert R.opencode_first_error(OC_FIRST_ERROR).value is True
+    tool_error = copy.deepcopy(OC_FIRST_ERROR)
+    tool_error[1]["content"] = [{"type": "tool", "name": "shell", "state": {"status": "error", "error": "Tool failed"}}]
+    assert R.opencode_first_error(tool_error).value is False
+    later = [{"type": "idle", "outcome": "succeeded"}, *OC_FIRST_ERROR]
+    assert R.opencode_first_error(later).value is False
+    interrupted = copy.deepcopy(OC_FIRST_ERROR)
+    interrupted[1]["error"]["type"] = interrupted[2]["error"]["type"] = "aborted"
+    assert R.opencode_first_error(interrupted).value is False
+
+
+def test_r2_claude_fallback_uses_native_categories_and_the_first_input_receipt():
+    # No live Claude provider-error specimen existed; these fields use the host's classify_result schema.
+    result = {"is_error": True, "terminal_error": True, "category": "native_api",
+              "user_message_uuid": "first-input", "terminal_reason": "provider_error"}
+    messages = [{"id": "first-input", "type": "user"}]
+    assert R.claude_first_error(result, messages).value is True
+    for category in ("interrupted", "context", "turn_limit", "budget", "invalid_config", "unknown"):
+        assert R.claude_first_error({**result, "category": category}, messages).value is False
+    assert R.claude_first_error({**result, "user_message_uuid": "later-input"}, messages).value is False
+    with_tool = messages + [{"type": "assistant", "content": [{"type": "tool", "name": "Read",
+                            "state": {"status": "completed"}}]}]
+    assert R.claude_first_error(result, with_tool).value is False
+
+
+class FallbackRuntime(FakeRuntime):
+    def __init__(self, mode):
+        super().__init__(landings=[addendum(pieces_done=["P1", "P2", "P3"])] * 3)
+        self.mode, self.starts_seen, self.refresh_roots = mode, [], []
+
+    def start_leg(self, agent, socket, program, role):
+        self.starts_seen.append((agent, socket, role))
+        if self.mode == "refused" and agent == "cheap-one":
+            raise SystemExit(6)
+        return super().start_leg(agent, socket, program, role)
+
+    def first_turn_error(self, sid):
+        if self.mode == "provider" and sid == self.started[0]["session"] or self.mode == "exhausted":
+            return R.Evidence("available", True, "provider.quota: A recorded window refusal")
+        if self.mode == "unknown":
+            return R.Evidence("unknown", detail="First-turn evidence read failed")
+        return R.known(False)
+
+    def ledger(self, sid, started, worktree, scratch, **kw):
+        self.refresh_roots.append(kw.get("roots"))
+        value = super().ledger(sid, started, worktree, scratch, **kw)
+        for root in kw.get("roots") or []:
+            if root != sid:
+                value.value["sessions"].append({"id": root, "backend": "opencode", "agent": "failed fixture"})
+        return value
+
+
+@pytest.mark.parametrize("mode", ["refused", "provider"])
+def test_r2_fallback_uses_the_same_socket_and_leg_and_records_the_switch(process_fixture, mode):
+    runtime = FallbackRuntime(mode)
+    assert R.start(start_args(), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert [row[0] for row in runtime.starts_seen] == ["cheap-one", "cheap-two"]
+    assert len({row[1] for row in runtime.starts_seen}) == 1 and len(state["legs"]) == 1
+    assert state["legs"][0]["switches"][0]["to"] == "cheap-two"
+    assert state["legs"][0]["attempts"][0]["status"] == ("start_refused" if mode == "refused" else "provider_error")
+    if mode == "provider":
+        assert len(runtime.refresh_roots[0]) == 2
+        report = yaml.safe_load(R.yaml_fences(runtime.captures[-1][2])[0].body)["series_report"]
+        assert report["legs"][0]["helpers"] == [] and len(report["legs"][0]["attempts"]) == 2
+
+
+def test_r2_fallback_exhaustion_and_unknown_evidence_do_not_create_extra_retries(process_fixture):
+    runtime = FallbackRuntime("exhausted")
+    assert R.start(start_args(), runtime=runtime) == 3
+    store = R.SeriesStore("[ap:SERIES]")
+    assert store.read()["outcome"]["reason"] == "start_refused" and len(runtime.started) == 2
+    for path in (store.path, store.lock_path):
+        path.unlink()
+    runtime = FallbackRuntime("unknown")
+    assert R.start(start_args(), runtime=runtime) == 3
+    assert len(runtime.started) == 1
+    assert any(flag["id"] == "start" and flag["status"] == "unknown" for flag in store.read()["flags"])
+
+
+def test_r2_frontier_refusal_never_falls_back_to_the_stepdown_list(process_fixture):
+    runtime = FakeRuntime(pieces=[piece("P0")])
+    runtime.refusal = SystemExit(6)
+    assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert [attempt["agent"] for attempt in state["legs"][0]["attempts"]] == ["frontier"]
+    assert state["outcome"]["reason"] == "start_refused"
+
+
+def test_r2_missing_failing_command_input_is_unknown_not_an_unnamed_red_or_effort_pass():
+    ctx = ledger_context()
+    ctx.ledger.value["tools"] = [tool("", kind="tests", code=1)]
+    assert R.row_c9(ctx).status == "unknown"
+    assert R.row_c11(ctx).status == "unknown"
+
+
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_r2_real_runtime_stall_adapter_remains_reachable_on_both_backends(tmp_path, monkeypatch, backend):
+    import oc_seat
+    import oc_claude_view
+    monkeypatch.setattr(R.time, "time", lambda: 1794940000)
+    if backend == "opencode":
+        sid = OC_LIVE["session"]["id"]
+        monkeypatch.setattr(oc_seat, "oc_get", lambda path, **kw: OC_LIVE["active"] if path.endswith("/active") else OC_LIVE["session"])
+        monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [OC_LIVE["done"]])
+        monkeypatch.setattr(oc_seat, "own_shells", lambda *a: [])
+        monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: {})
+    else:
+        sid = "cc-fixture"
+        transcript = tmp_path / "fixture.jsonl"
+        transcript.write_text("\n".join(json.dumps(row) for row in (CC_LIVE["call"], CC_LIVE["result"])))
+        monkeypatch.setattr(oc_seat.oc_claude, "status", lambda sid: {
+            "record": CC_LIVE["record"], "phase": "running", "reasons": ["Native turn running"]})
+        monkeypatch.setattr(oc_claude_view, "transcript_path", lambda *a: transcript)
+    result = R.Runtime().stall(sid, 20)
+    assert result.status == "available" and result.value["stalled"] is True
