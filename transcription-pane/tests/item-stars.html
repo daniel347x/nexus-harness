@@ -51,8 +51,14 @@
         return ok({schemaVersion:1,key:q.key,session,reader,seq:row?.seq??null,available:!!E,complete:!!E,fileEpoch:'located-epoch'});}
       const live=S.trimmed[session]?null:session.startsWith('opencode:')?{backend:'opencode',id:session.slice(9)}:
         {backend:'claude',executionId:'cc-'+uuid,uuid,agentId:null,verified:false};
-      return ok({schemaVersion:1,key:q.key,session,seq:(S.stars[q.key] || S.retained[q.key])?.seq ?? null,live,trimmed:!!S.trimmed[session],
-        history:a?{key:session,sessionRef:a.sessionRef,scopeRef:a.scopeRef,title:a.title}:null});}
+      // The discovery history envelope, as server.py _item_resolve answers it: recorded role facts and a known program, never a Send claim.
+      const recorded=name=>typeof a?.[name]==='string' && a[name] ? a[name] : null;
+      const core=v=>/^[A-Z0-9]{6}$/.test(v || '') ? v : null;
+      const history=a?{key:session,sessionRef:a.sessionRef,scopeRef:a.scopeRef,title:a.title,
+        program:core(a.program) || core(a.lineage?.program),role:recorded('role'),displayRole:recorded('displayRole'),
+        roleSource:recorded('roleSource'),kind:recorded('kind'),ocRole:recorded('ocRole'),
+        archivedBackend:session.startsWith('opencode:')?'opencode':'claude'}:null;
+      return ok({schemaVersion:1,key:q.key,session,seq:(S.stars[q.key] || S.retained[q.key])?.seq ?? null,live,trimmed:!!S.trimmed[session],history});}
     if(!init?.method || init.method==='GET'){
       if(q.key&&S.heldBodies?.has(q.key))return S.heldBodies.get(q.key).then(()=>answer(S,url,init));
       if(q.key){S.bodyReads.push(q.key);const e=S.stars[q.key] || S.retained[q.key];return e?ok({schemaVersion:1,key:q.key,starred:!!S.stars[q.key],entry:e,body:S.bodies[q.key]}):err(404,'missing');}
@@ -633,10 +639,10 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
-    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars,noteEditor,noteCSS,glareCSS]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars,noteEditor,noteCSS,glareCSS,marks]=await Promise.all([
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js','item-stars.js','note-editor.js','note-editor.css','glare.css'].map(read));
+      'vendor/highlight.min.js','diff-view.js','item-stars.js','note-editor.js','note-editor.css','glare.css','marks.js'].map(read));
     // ---------------------------------------------------------------- the phone (/m): Managers A (selected) and B
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',ub='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const manager=(uuid,title,created)=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
@@ -656,7 +662,7 @@
     pin(PS,ghostKey,{title:'Manager B',role:'Manager'});
     window.itemStarsPhone=(url,init)=>route(PS,url,init);
     window.historyPhone=url=>archivePage(PS,url);
-    window.phoneFixture={A,B,EA:CA.E,EB:CB.E,requests:[],errors:[],clip:''};
+    window.phoneFixture={A,B,EA:CA.E,EB:CB.E,requests:[],errors:[],clip:'',extraSessions:[],packs:{},ocEvents:{}};
     const mock=`
       const fixture=parent.phoneFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -672,16 +678,29 @@
         url=String(url);fixture.requests.push(url);
          if(url.startsWith('/api/item-stars')){const r=await parent.itemStarsPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
         if(url.startsWith('/api/history/events'))return new Response(JSON.stringify(parent.historyPhone(url)));
-        const q=Object.fromEntries(new URL(url,parent.location.href).searchParams),who=m=>({source:'host',role:'Manager',executionId:m.executionId,generation:1,targetRef:m.targetRef,uuid:m.uuid});
-        const m=q.sessionRef===fixture.B.sessionRef || q.executionId===fixture.B.executionId?fixture.B:fixture.A,E=m===fixture.B?fixture.EB:fixture.EA;
+        const q=Object.fromEntries(new URL(url,parent.location.href).searchParams),who=m=>({source:'host',role:m.role||'Manager',executionId:m.executionId,generation:1,targetRef:m.targetRef,uuid:m.uuid,sessionRef:m.sessionRef,scopeRef:m.scopes?.[0]?.scopeRef});
+        const pack=fixture.packs?.[q.sessionRef],m=pack?null:(q.sessionRef===fixture.B.sessionRef || q.executionId===fixture.B.executionId?fixture.B:fixture.A),E=pack?pack.events:(m===fixture.B?fixture.EB:fixture.EA);
         let data;
-        if(url.startsWith('/api/claude/sessions'))data=env({sessions:[fixture.A,fixture.B],hasMore:false,status:'complete'});
+        if(url.startsWith('/api/marks/')){
+          const ofKey=q.of||q.session||'',session=ofKey.startsWith('item:')?ofKey.slice(5,ofKey.lastIndexOf('@')):ofKey;
+          if(!session)return new Response(JSON.stringify({schemaVersion:1,status:'bad-request',error:'bad-request'}),{status:400,headers:{'Content-Type':'application/json'}});
+          const doc=(!init?.method||init.method==='GET')&&q.rev==='0'?{schemaVersion:1,kind:'round-reads',session,revision:'0',unchanged:true}
+            :{schemaVersion:1,kind:'round-reads',session:init?.method==='POST'?JSON.parse(init.body).session||session:session,since:1760500000,revision:init?.method==='POST'?'1':'0',reads:{}};
+          return new Response(JSON.stringify(doc),{status:200,headers:{'Content-Type':'application/json'}});
+        }
+        if(url.startsWith('/api/opencode/events')){
+          const id=q.id,events=fixture.ocEvents?.[id]||[];
+          return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',source:'opencode',sessionRef:id,scopeRef:'main',fileEpoch:'oc-epoch',events,eventUpdates:[],hasMore:false,status:'complete',deltaCursor:'oc-delta',busy:false}),{headers:{'Content-Type':'application/json'}});
+        }
+        if(url.startsWith('/api/opencode/activity'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'complete',observedAt:1,active:[],sessions:[]}),{headers:{'Content-Type':'application/json'}});
+        if(url.startsWith('/api/claude/sessions'))data=env({sessions:q.role==='Manager'?[fixture.A,fixture.B]:[fixture.A,fixture.B,...(fixture.extraSessions||[])],hasMore:false,status:'complete'});
         else if(url.startsWith('/api/claude/state'))data=env({...who(m),capabilities:m.capabilities,lifecycle:'live',liveState:{native_session_state:'idle',primary_turn_open:false}});
         else if(url.startsWith('/api/claude/tool-record'))data=env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:'make test',output:'all green',status:'stored',inputFinal:true,inputBytes:9,outputBytes:9});
         else if(url.startsWith('/api/claude/events')){
           const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100);
           const end=Math.min(E.length,at+100),more=end<E.length;
-          data=env({...who(m),sessionRef:m.sessionRef,scopeRef:m.scopes[0].scopeRef,fileEpoch:'epoch',events:E.slice(at,end).map(e=>JSON.parse(JSON.stringify(e))),eventUpdates:[],
+          const id=pack?pack.who:who(m);
+          data=env({...id,sessionRef:id.sessionRef,scopeRef:id.scopeRef,fileEpoch:'epoch',events:E.slice(at,end).map(e=>JSON.parse(JSON.stringify(e))),eventUpdates:[],
             status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end});
         }else throw new Error('No real transport permitted: '+url);
         return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
@@ -689,7 +708,7 @@
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+glareCSS+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,noteEditor,itemStars,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,noteEditor,marks,itemStars,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
     const chat=()=>api.shown?.() || (api.state.viewing?api.state.viewing.chat:api.state.chat),settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
@@ -1053,6 +1072,57 @@
     record('phone: an OpenCode History call jumps to its own bar by key, not a neighbouring message',toolJump&&chat()?.reader.backend==='history'&&
       api.state.viewing?.key===ocSession&&d.querySelector('.m-flash')?.matches('details.m-tool')&&d.querySelector('.m-flash summary')?.textContent.includes('Bash')&&
       PS.posts.length===beforeJumpPosts&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
+    // W1: a ★ Show into a live conversation the phone's Manager list does not hold keeps the recorded program
+    // (else the star's saved one) and, for Claude, the row's recorded role. These stay red until that open copies them.
+    const liveClaude=(spec)=>{
+      const uuid=spec.uuid,session='claude:cc-'+uuid,row={source:'host',role:spec.role,displayRole:spec.displayRole,roleSource:spec.roleSource,
+        uuid,executionId:'cc-'+uuid,generation:1,sessionRef:'session-'+uuid,scopes:[{label:'main',scopeRef:'main-'+uuid}],title:spec.title,
+        lineage:spec.lineage||null,lifecycle:'live',capabilities:{nativeInput:false,controls:false,reconnect:false}};
+      const C=conversation(PS,uuid,spec.tag);
+      phoneFixture.extraSessions.push(row);
+      phoneFixture.packs[row.sessionRef]={events:C.E,who:{source:'host',role:row.role,displayRole:row.displayRole,executionId:row.executionId,generation:1,uuid,sessionRef:row.sessionRef,scopeRef:row.scopes[0].scopeRef}};
+      PS.readers[readerKey('claude',[row.sessionRef,row.scopes[0].scopeRef])]=C.E;
+      return {row,session,C};
+    };
+    const shownDot=()=>[...d.querySelectorAll('.m-read')].find(n=>!n.hidden);
+    const worker=liveClaude({uuid:'dddddddd-dddd-4ddd-8ddd-dddddddddddd',role:'worker',displayRole:'worker',roleSource:'host',title:'Program worker',tag:'W',lineage:{program:'ABC123',kind:'worker'}});
+    const workerShow=worker.C.star(worker.C.add('user',{text:'Worker prompt'}),'w-show','Worker prompt');
+    const workerFresh=worker.C.star(worker.C.add('assistant',{text:'Worker answer kept.'}),'w-fresh','Worker answer kept.');
+    pin(PS,workerShow,{title:'Program worker',role:'worker',program:'ZZZZZZ'});
+    PS.rev++;
+    const workerOpened=await api.showItem(workerShow,PS.stars[workerShow]);await sleep(40);
+    const workerPosts=PS.posts.length;
+    if(rowOf('Worker answer kept.'))starOf('Worker answer kept.').click();
+    await until(()=>PS.posts.length>workerPosts,'worker fresh star').catch(()=>{});
+    const workerPost=PS.posts.slice(workerPosts).find(p=>p.key===workerFresh);
+    record('phone W1a: a live Claude program worker the Manager list does not hold keeps lineage program ABC123, and a fresh ☆ stores it (recorded, not the star\'s ZZZZZZ) '+
+      JSON.stringify({opened:workerOpened,program:api.state.viewing?.program,listed:api.state.managers.some(t=>t.uuid===worker.row.uuid),posted:workerPost?.label?.program,selected:api.state.selected}),
+      workerOpened&&!api.state.managers.some(t=>t.uuid===worker.row.uuid)&&api.state.viewing?.program==='ABC123'&&workerPost?.label?.program==='ABC123'&&
+      api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
+    const ocLive='ses_liveocprog1',ocLiveSession='opencode:'+ocLive,ocLiveKey='item:'+ocLiveSession+'@msg_live';
+    const ocLiveEvents=[{seq:0,uuid:'oc-live-u0',recordRef:'oc-live-r0',kind:'user',status:'stored',text:'OpenCode live prompt',calls:[],partial:false,time:1760000200,star:{key:ocLiveKey,ref:'oc.live.0'}}];
+    PS.items[ocLiveKey]={entry:{kind:'message',role:'user',time:1760000200,excerpt:'OpenCode live prompt',availability:'full',seq:0},body:{kind:'message',text:'OpenCode live prompt'}};
+    pin(PS,ocLiveKey,{title:'OpenCode worker',role:'worker',program:'ABC123'});
+    PS.readers[readerKey('opencode',[ocLive])]=ocLiveEvents;phoneFixture.ocEvents[ocLive]=ocLiveEvents;PS.rev++;
+    const ocOpened=await api.showItem(ocLiveKey,PS.stars[ocLiveKey]);await sleep(40);
+    record('phone W1b: a live OpenCode worker the list does not hold keeps the star\'s saved program ABC123 '+
+      JSON.stringify({opened:ocOpened,program:api.state.viewing?.program,backend:api.state.viewing?.backend,selected:api.state.selected}),
+      ocOpened&&api.state.viewing?.backend==='opencode'&&api.state.viewing?.program==='ABC123'&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
+    const unlisted=liveClaude({uuid:'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',role:'Manager',displayRole:'manager',roleSource:'host',title:'Unlisted Manager',tag:'UM'});
+    unlisted.C.add('user',{text:'Unlisted Manager ask'});
+    const umReply=unlisted.C.add('assistant',{text:'Unlisted Manager answer.'});
+    const umKey=unlisted.C.star(umReply,'um-reply','Unlisted Manager answer.');
+    unlisted.C.add('result',{text:'Unlisted Manager answer.',receipt:{subtype:'success',is_error:false}});
+    pin(PS,umKey,{title:'Unlisted Manager',role:'Session'});
+    PS.rev++;
+    const umBefore={selected:api.state.selected,target:savedTarget(),draft:el('draft').value};
+    const umOpened=await api.showItem(umKey,PS.stars[umKey]);
+    await until(()=>!!shownDot(),'unlisted Manager read dot').catch(()=>{});await sleep(40);
+    const umDot=shownDot();
+    record('phone W1c: a live Claude Manager the list does not hold is read-eligible after Show (dots shown); Send target and draft unchanged '+
+      JSON.stringify({opened:umOpened,role:api.state.viewing?.role,displayRole:api.state.viewing?.displayRole,manager:api.rules.managerChat(),dot:umDot?.textContent,listed:api.state.managers.some(t=>t.uuid===unlisted.row.uuid),selected:api.state.selected,draft:el('draft').value}),
+      umOpened&&!api.state.managers.some(t=>t.uuid===unlisted.row.uuid)&&api.rules.managerChat()&&(umDot?.textContent==='●'||umDot?.textContent==='○')&&
+      api.state.viewing?.role==='Manager'&&api.state.viewing?.displayRole==='manager'&&api.state.selected===umBefore.selected&&savedTarget()===umBefore.target&&el('draft').value===umBefore.draft);
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
     // The shared checks mount the list themselves; here it keeps the head's maximize, as the page's own mount does.
     const mountList=w.opcItemStars.openList;w.opcItemStars.openList=options=>mountList({corner:maxButton,...options});
