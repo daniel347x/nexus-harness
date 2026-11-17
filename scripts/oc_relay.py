@@ -8,6 +8,7 @@ YAML fences are extracted as text, then parsed only with yaml.safe_load.
 from __future__ import annotations
 
 import hashlib
+import ast
 import fnmatch
 import argparse
 import asyncio
@@ -21,7 +22,7 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -423,6 +424,7 @@ class Landing:
     leg_cap: int
     addendum: dict | None = None
     raw_addendum: str = ""
+    acceptance: Evidence = field(default_factory=lambda: Evidence("n/a", detail="No acceptance baseline applies"))
 
 
 def unavailable(row: str, evidence: Evidence) -> Check | None:
@@ -492,13 +494,19 @@ def claude_stall(record: dict, transcript: list[dict], *, now: float, minutes: f
             "turn_open": turn_open, "background_tasks": background, "open_tools": len(open_tools), "busy_reasons": reasons}
 
 
-def git_facts(worktree: str | Path, previous_head: str | None) -> Evidence:
-    """One git read seam for R2's row F: committed head, tree, push and delta."""
-    def git(*args, check=True):
-        result = subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=True)
+def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_files=(), test_paths=()) -> Evidence:
+    """Row F's sole git reader, including exact head bytes and test integrity."""
+    def git(*args, check=True, binary=False):
+        result = subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=not binary)
         if check and result.returncode:
-            raise OSError(result.stderr.strip() or f"git {args[0]} exited {result.returncode}")
+            error = result.stderr.decode(errors="replace") if binary else result.stderr
+            raise OSError(error.strip() or f"git {args[0]} exited {result.returncode}")
         return result
+    def snapshot(commit, path):
+        if not commit:
+            return None
+        listed = git("ls-tree", "-r", "--name-only", "-z", commit, "--", path).stdout.split("\0")
+        return git("show", f"{commit}:{path}", binary=True).stdout if path in listed else None
     try:
         git("rev-parse", "--is-inside-work-tree")
         head_result = git("rev-parse", "--verify", "HEAD", check=False)
@@ -516,10 +524,103 @@ def git_facts(worktree: str | Path, previous_head: str | None) -> Evidence:
             stat = git("show", "--format=", "--stat", head).stdout.strip()
         files = [path for path in files if path]
         pushed = git("rev-list", "--count", "HEAD", "--not", "--remotes").stdout.strip() == "0"
+        acceptance = {}
+        for path in acceptance_files:
+            content = snapshot(head, path)
+            acceptance[path] = hashlib.sha256(content).hexdigest() if content is not None else None
+        integrity = []
+        for path in files:
+            if any(fnmatch.fnmatchcase(path, pattern) for pattern in test_paths):
+                integrity.append(test_integrity_delta(path, snapshot(previous_head, path), snapshot(head, path)))
         return known({"base": previous_head, "head": head, "tree": tree, "pushed": pushed,
-                      "files": files, "diff_stat": stat, "empty": not files})
+                      "files": files, "diff_stat": stat, "empty": not files,
+                      "clean": not git("status", "--porcelain").stdout.strip(),
+                      "acceptance": acceptance, "integrity": integrity})
     except (OSError, ValueError) as exc:
         return Evidence("unknown", detail=f"Git read failed: {exc}")
+
+
+def test_measures(path: str, content: bytes | None) -> dict:
+    if content is None:
+        return {"functions": set(), "assertions": 0, "skips": 0, "early_returns": 0, "method": "absent"}
+    if path.endswith(".py"):
+        tree = ast.parse(content, filename=path)
+        functions, early = set(), 0
+        def walk(node, prefix=""):
+            nonlocal early
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if child.name.startswith("test"):
+                        functions.add(prefix + child.name)
+                        # A return before the function's remaining statements is early.
+                        def returns(body):
+                            for item in body:
+                                if isinstance(item, ast.Return):
+                                    yield item
+                                elif not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                                    for nested in ast.iter_child_nodes(item):
+                                        if isinstance(nested, ast.stmt):
+                                            yield from returns([nested])
+                        early += sum(ret.lineno < child.end_lineno for ret in returns(child.body))
+                    walk(child, prefix + child.name + ".")
+                elif isinstance(child, ast.ClassDef):
+                    walk(child, prefix + child.name + ".")
+                else:
+                    walk(child, prefix)
+        walk(tree)
+        def leaf(node):
+            return node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else ""
+        skips = sum(leaf(node.func) in ("skip", "skipif", "xfail") for node in ast.walk(tree) if isinstance(node, ast.Call))
+        skips += sum(leaf(decorator) in ("skip", "skipif", "xfail") for node in ast.walk(tree)
+                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                     for decorator in node.decorator_list if not isinstance(decorator, ast.Call))
+        return {"functions": functions, "assertions": sum(isinstance(n, ast.Assert) for n in ast.walk(tree)),
+                "skips": skips, "early_returns": early, "method": "Python AST"}
+    text = content.decode("utf-8")
+    # Other languages: explicit test names and assertion/skip/return lines only.
+    # This is audit evidence, never a language-specific verdict or a new gate.
+    names = set(re.findall(r"""\b(?:test|it)\s*\(\s*['"]([^'"]+)['"]""", text))
+    names.update(re.findall(r"\b(?:function|def)\s+(test\w*)\s*\(", text))
+    return {"functions": names,
+            "assertions": len(re.findall(r"\b(?:assert(?:\.\w+)?|expect)\s*(?:\(|[ \t]+)", text)),
+            "skips": len(re.findall(r"\b(?:test|it|describe)\.skip\b|\b(?:skip|xfail)\s*\(", text)),
+            "early_returns": len(re.findall(r"(?m)^[ \t]*return\b", text)),
+            "method": "Lexical test names, assertions, skips and return lines"}
+
+
+# @beacon[
+#   id=oc-relay@test_integrity_delta,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Measures committed test changes for C10 with Python AST counts and explicit lexical evidence elsewhere.,
+# ]
+def test_integrity_delta(path: str, before: bytes | None, after: bytes | None) -> dict:
+    """C10's measures from committed test bytes, with parse failures explicit."""
+    try:
+        old, new = test_measures(path, before), test_measures(path, after)
+        findings = []
+        if before is not None and after is None:
+            findings.append("Test file deleted")
+        if removed := old["functions"] - new["functions"]:
+            findings.append("Test functions removed: " + ", ".join(sorted(removed)))
+        for key, label in (("skips", "Skip or xfail added"), ("early_returns", "Early return added")):
+            if new[key] > old[key]:
+                findings.append(label)
+        if new["assertions"] < old["assertions"]:
+            findings.append("Fewer assertions")
+        return {"path": path, "status": "available", "findings": findings,
+                "before": {**old, "functions": sorted(old["functions"])},
+                "after": {**new, "functions": sorted(new["functions"])}}
+    except (SyntaxError, UnicodeError, ValueError) as exc:
+        return {"path": path, "status": "unknown", "detail": f"Test integrity read failed: {exc}"}
+
+
+def acceptance_baselines(plan: dict, git: Evidence) -> dict:
+    """A snapshot with an actual baseline commit, never a head-versus-itself check."""
+    if git.status != "available":
+        return {"status": git.status, "detail": git.detail, "value": None}
+    return {"status": "available", "value": {path: {"sha256": digest, "commit": git.value["head"]}
+            for path, digest in git.value.get("acceptance", {}).items() if digest is not None}, "detail": ""}
 
 
 def result_title(name: str) -> bool:
@@ -601,6 +702,33 @@ def row_c3a(ctx: Landing) -> Check:
         return Check("C3a", "unknown", detail="The addendum could not be read")
     ids = binding_ids(ctx, "stale")
     return Check("C3a", "stop", "stale_binding", ", ".join(ids)) if ids else Check("C3a", "pass")
+
+
+def row_c4(ctx: Landing) -> Check:
+    if missing := unavailable("C4", ctx.acceptance):
+        return missing
+    if not ctx.acceptance.value:
+        return Check("C4", "n/a", detail="No existing acceptance file has a recorded baseline")
+    if missing := unavailable("C4", ctx.git):
+        return missing
+    current = ctx.git.value.get("acceptance")
+    if current is None:
+        return Check("C4", "unknown", detail="Acceptance head bytes are unavailable")
+    changed = [path for path, baseline in ctx.acceptance.value.items() if current.get(path) != baseline["sha256"]]
+    return back("C4", "Acceptance bytes changed: " + ", ".join(changed)) if changed else Check("C4", "pass")
+
+
+def row_c10(ctx: Landing) -> Check:
+    if missing := unavailable("C10", ctx.git):
+        return missing
+    entries = ctx.git.value.get("integrity")
+    if entries is None:
+        return Check("C10", "n/a", detail="No changed-test integrity input applies")
+    findings = [f"{item['path']}: {text}" for item in entries for text in item.get("findings", [])]
+    unknown = [item["detail"] for item in entries if item["status"] == "unknown"]
+    if findings:
+        return Check("C10", "flag", detail="; ".join(findings + unknown), data=entries)
+    return Check("C10", "unknown", detail="; ".join(unknown)) if unknown else Check("C10", "pass", data=entries)
 
 
 def row_c5(ctx: Landing) -> Check:
@@ -707,8 +835,8 @@ def row_c17(ctx: Landing) -> Check:
 # One ordered table. R2 fills these named slots without changing the loop.
 CHECK_ROWS = (
     ("W", row_w), ("W2", row_w2), ("L1", row_l1), ("L2", row_l2), ("F", None),
-    ("C1", row_c1), ("C2", None), ("C3", row_c3), ("C3a", row_c3a), ("C4", None),
-    ("C5", row_c5), ("C6", row_c6), ("C7", None), ("C8", None), ("C9", None), ("C10", None),
+    ("C1", row_c1), ("C2", None), ("C3", row_c3), ("C3a", row_c3a), ("C4", row_c4),
+    ("C5", row_c5), ("C6", row_c6), ("C7", None), ("C8", None), ("C9", None), ("C10", row_c10),
     ("C11", None), ("C12", row_c12), ("C13", row_c13), ("C14", row_c14), ("C15", row_c15),
     ("C16", row_c16), ("C17", row_c17),
 )
@@ -1041,7 +1169,7 @@ def validate_start(args, runtime: Runtime) -> dict:
         require(prior.get("audit", {}).get("verdict") == "deferred", "--lump-with requires a deferred series audit")
     validate_cast(cast, runtime)
     worktree = str(Path(args.worktree or os.getcwd()).expanduser().resolve())
-    base = git_facts(worktree, None)
+    base = git_facts(worktree, None, acceptance_files=parsed["series"]["acceptance_files"])
     options = vars(args).copy()
     options["worktree"] = worktree
     options["scratch"] = str(Path(args.scratch).expanduser()) if args.scratch else f"/tmp/opencode/{series_core(args.program)}"
@@ -1051,7 +1179,9 @@ def validate_start(args, runtime: Runtime) -> dict:
             "base": base.value["head"] if base.status == "available" else None,
             "head": base.value["head"] if base.status == "available" else None,
             "initial_git": {"status": base.status, "detail": base.detail},
-            "acceptance_baselines": None, "audit": {"verdict": "none"}, "prescreen": None,
+            "acceptance_baselines": (None if any(p["id"] == "P0" for p in parsed["pieces"])
+                                     else acceptance_baselines(parsed, base)),
+            "audit": {"verdict": "none"}, "prescreen": None,
             "done": [], "spills": {}, "pending": {}, "addenda": [], "flags": [],
             "cancel_requested": False, "ruling": None, "outcome": None, "report": None, "created": utc_now(),
             "ownerPid": None, "ownerStart": None,
@@ -1332,11 +1462,25 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
             except Exception as exc:
                 prompt = Evidence("unknown", detail=f"Standing prompt read failed: {exc}")
             previous_head = state["base"] if len(state["legs"]) == 1 else (state["legs"][-2].get("git") or {}).get("head")
-            facts = git_facts(state["options"]["worktree"], previous_head)
+            facts = git_facts(state["options"]["worktree"], previous_head,
+                              acceptance_files=state["plan"]["series"]["acceptance_files"],
+                              test_paths=state["plan"]["series"]["tests"]["paths"])
             ctx = Landing(state["plan"], leg["header"], set(leg["prior_done"]), note, title, prompt, facts,
                           known(Check("W", "pass")), Evidence(**leg.get("stall", {"status": "n/a",
                               "detail": "A resumed landed leg needs no live stall observation"})),
                           leg["prior_spills"], leg["prior_pending"], len(state["legs"]), state["options"]["legs"])
+            baseline = state.get("acceptance_baselines")
+            if baseline is None and note.status == "available":
+                try:
+                    value, _ = parse_addendum(note.value)
+                    validate_claims(value, leg["header"], state["plan"]["pieces"], set(leg["prior_done"]))
+                    if "P0" in value["pieces_done"]:
+                        baseline = acceptance_baselines(state["plan"], facts)
+                        store.update(lambda current: current.update(acceptance_baselines=baseline))
+                except FormError:
+                    pass
+            ctx.acceptance = Evidence(**baseline) if baseline is not None else Evidence(
+                "n/a", detail="P0 has not completed; no acceptance baseline exists yet")
             result = landing_check(ctx)
             leg["checks"], leg["evaluation"] = result["checks"], result
             leg["git"] = facts.value if facts.status == "available" else None

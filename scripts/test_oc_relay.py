@@ -267,7 +267,7 @@ def test_r2_rows_are_explicit_named_slots_never_silent_passes():
         "W", "W2", "L1", "L2", "F", "C1", "C2", "C3", "C3a", "C4", "C5", "C6",
         "C7", "C8", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C16", "C17"]
     assert {c["id"] for c in result["checks"] if c["status"] == "not_built"} == {
-        "F", "C2", "C4", "C7", "C8", "C9", "C10", "C11"}
+        "F", "C2", "C7", "C8", "C9", "C11"}
 
 
 def test_na_and_unknown_never_pass_and_only_unknown_flags():
@@ -278,7 +278,7 @@ def test_na_and_unknown_never_pass_and_only_unknown_flags():
     assert all(c["status"] == "n/a" for c in result["checks"] if c["id"] in ("C5", "C6"))
     ctx.git = R.Evidence("unknown", detail="Git read failed")
     result = R.landing_check(ctx)
-    assert {c["id"] for c in result["flags"]} == {"C5", "C6"}
+    assert {c["id"] for c in result["flags"]} == {"C5", "C6", "C10"}
     assert result["action"] == "continue"
 
 
@@ -568,7 +568,7 @@ class FakeRuntime:
 @pytest.fixture
 def process_fixture(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(R, "git_facts", lambda worktree, previous: R.known({
+    monkeypatch.setattr(R, "git_facts", lambda worktree, previous, **kw: R.known({
         "base": previous, "head": "abcdef1", "tree": "tree", "pushed": True, "files": ["scripts/x.py"],
         "empty": False, "diff_stat": " scripts/x.py | 1 +"}))
     return tmp_path
@@ -805,7 +805,7 @@ class DetachedRuntime(FakeRuntime):
         return super().wait_leg(sid)
 R.Runtime = DetachedRuntime
 R.__file__ = {str(root / "oc_relay.py")!r}
-R.git_facts = lambda *a: R.known({{"base": "abcdef0", "head": "abcdef1", "tree": "tree",
+R.git_facts = lambda *a, **kw: R.known({{"base": "abcdef0", "head": "abcdef1", "tree": "tree",
     "pushed": True, "files": ["scripts/x.py"], "empty": False, "diff_stat": "one file"}})
 raise SystemExit(R.main(sys.argv[1:]))
 '''
@@ -925,3 +925,103 @@ def test_real_relay_start_keeps_its_inherited_caller_identity(title_runtime, mon
     assert sent[0]["sender"] == inherited[0] and sent[0]["sender_kind"] == inherited[1]
     assert sent[0]["kind"] == "launch" and sent[0]["socket"] == "[ap:SOCKET]"
     print("Inherited test launch sender: " + json.dumps({"sender": inherited[0], "sender_kind": inherited[1]}))
+
+
+# R2: extend the existing runner and table, never a parallel owner.
+@pytest.fixture
+def relay_git(tmp_path):
+    import subprocess
+    def git(*args):
+        return subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True, text=True).stdout.strip()
+    git("init")
+    git("config", "user.name", "Relay test")
+    git("config", "user.email", "relay@example.invalid")
+    def commit(path, text):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        git("add", ".")
+        git("commit", "-m", "Fixture checkpoint")
+        return git("rev-parse", "HEAD")
+    return tmp_path, git, commit
+
+
+def test_r2_acceptance_compares_a_recorded_baseline_not_the_current_heads_own_commit(relay_git):
+    root, git, commit = relay_git
+    base = commit("scripts/test_acceptance.py", "def test_a():\n    assert work() == 1\n")
+    initial = R.git_facts(root, None, acceptance_files=["scripts/test_acceptance.py", "missing.py"])
+    baseline = R.acceptance_baselines(plan(), initial)
+    assert baseline["value"]["scripts/test_acceptance.py"]["commit"] == base
+    assert "missing.py" not in baseline["value"]
+    head = commit("scripts/test_acceptance.py", "def test_a():\n    assert work() == 2\n")
+    current = R.git_facts(root, base, acceptance_files=["scripts/test_acceptance.py"], test_paths=["scripts/test_*.py"])
+    ctx = landing()
+    ctx.acceptance, ctx.git = R.Evidence(**baseline), current
+    assert current.value["head"] == head and current.value["integrity"][0]["findings"] == []
+    check = R.row_c4(ctx)
+    assert check.id == "C4" and "Acceptance bytes changed" in check.detail
+    assert check.status in ("back", "stop")  # BACK becomes live at checkpoint C.
+    assert baseline["value"]["scripts/test_acceptance.py"]["commit"] != current.value["head"]
+
+
+@pytest.mark.parametrize("changed,expected", [
+    (None, "Test file deleted"),
+    (b"def helper():\n    assert True\n", "Test functions removed"),
+    (b"import pytest\n@pytest.mark.skip\ndef test_a():\n    assert True\n", "Skip or xfail added"),
+    (b"import pytest\ndef test_a():\n    pytest.xfail('pending')\n    assert True\n", "Skip or xfail added"),
+    (b"def test_a():\n    return\n    assert True\n", "Early return added"),
+    (b"def test_a():\n    pass\n", "Fewer assertions"),
+])
+def test_r2_c10_python_integrity_triggers(changed, expected):
+    result = R.test_integrity_delta("test_a.py", b"def test_a():\n    assert True\n", changed)
+    assert result["status"] == "available" and any(expected in text for text in result["findings"])
+    ctx = landing()
+    ctx.git.value["integrity"] = [result]
+    assert R.row_c10(ctx).status == "flag"
+
+
+def test_r2_c10_ast_parse_failure_is_unknown_and_other_language_counts_are_explicit():
+    result = R.test_integrity_delta("test_a.py", b"def test_a():\n    assert True\n", b"def test_a(\n")
+    assert result["status"] == "unknown"
+    ctx = landing()
+    ctx.git.value["integrity"] = [result]
+    assert R.row_c10(ctx).status == "unknown"
+    js = R.test_integrity_delta("test_a.js", b"test('a', () => { expect(x).toBe(1); });",
+                                b"test.skip('a', () => { expect(x).toBe(1); });")
+    assert any("Skip" in text for text in js["findings"])
+    assert js["after"]["method"].startswith("Lexical")
+
+
+def test_r2_git_facts_reads_clean_state_and_acceptance_bytes(relay_git):
+    root, git, commit = relay_git
+    base = commit("test_a.py", "def test_a():\n    assert True\n")
+    first = R.git_facts(root, base, acceptance_files=["test_a.py"])
+    assert first.value["clean"] is True and len(first.value["acceptance"]["test_a.py"]) == 64
+    (root / "test_a.py").write_text("dirty\n")
+    dirty = R.git_facts(root, base, acceptance_files=["test_a.py"])
+    assert dirty.value["clean"] is False
+    assert dirty.value["acceptance"] == first.value["acceptance"]  # committed bytes only
+
+
+def test_r2_no_p0_acceptance_baseline_is_recorded_at_start(process_fixture, monkeypatch):
+    runtime = FakeRuntime()
+    runtime.plan["series"]["acceptance_files"] = ["test_acceptance.py"]
+    runtime.prompt = "S1: [binding] Keep the API\n" + fenced(runtime.plan)
+    runtime.notes["[ap:SPROMP]"] = runtime.prompt
+    first = header(**R.next_seat(runtime.plan["pieces"], set()))
+    first["standing_prompt"]["sha256"] = R.prompt_sha256(runtime.prompt)
+    runtime.notes["[ap:FIRSTL]"] = R.leg_note(first, [])
+    monkeypatch.setattr(R, "git_facts", lambda *a, **kw: R.known({
+        "head": "base", "acceptance": {"test_acceptance.py": "digest"}}))
+    state = R.validate_start(start_args(), runtime)
+    assert state["acceptance_baselines"]["value"] == {"test_acceptance.py": {"sha256": "digest", "commit": "base"}}
+
+
+def test_r2_p0_acceptance_baseline_is_recorded_on_its_landing(process_fixture, monkeypatch):
+    runtime = FakeRuntime(pieces=[piece("P0")], landings=[addendum(landing="done", pieces_done=["P0"])])
+    monkeypatch.setattr(R, "git_facts", lambda *a, **kw: R.known({
+        "base": "base", "head": "frontier", "tree": "tree", "pushed": True, "files": ["scripts/x.py"],
+        "empty": False, "diff_stat": "one file", "acceptance": {"test_acceptance.py": "digest"}}))
+    assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == 3
+    baseline = R.SeriesStore("[ap:SERIES]").read()["acceptance_baselines"]
+    assert baseline["value"]["test_acceptance.py"] == {"sha256": "digest", "commit": "frontier"}
