@@ -45,6 +45,7 @@ def measured_row(role='worker', model='claude-haiku-5-5', target=None):
 ])
 def test_current_clock_is_not_the_completed_call_timestamp(utc, local):
     record = measured_row()
+    record['last_completed_model_call']['measured_at'] = '2026-01-01T00:00:00Z'
     before = deepcopy(record)
     call = record['last_completed_model_call']
     now = datetime.fromisoformat(utc.replace('Z', '+00:00')).timestamp()
