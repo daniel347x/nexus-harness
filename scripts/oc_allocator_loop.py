@@ -233,7 +233,7 @@ def paced_room(window, end, now, aim):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins dated windows prices and all native debits; the existing overhead and eta classification separately identifies line-independent spend without removing it from credit or caps.,
+#   comment=Joins native debits and the existing overhead classification while retaining delivered sensitive-piece bindings beside current seats; no spend is removed from credit or caps.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -364,7 +364,9 @@ def build_problem(windows, programs, prices, state, now):
                       if any(str(role).casefold() == "conductor" for role in block.get("roles", []))})),
                  options=copy.deepcopy(measured.get("options", [])),
                  prices=native_prices,
-                 speed=copy.deepcopy(measured.get("speed", {})))
+                  speed=copy.deepcopy(measured.get("speed", {})))
+        if "sensitive" in saved:
+            p["current"]["sensitive"] = copy.deepcopy(saved["sensitive"])
         p["speed"] = {key: (value.get("value") if isinstance(value, dict) else value)
                       for key, value in p["speed"].items()}
         p["speed"] = {key: value if number(value) else 1.0 for key, value in p["speed"].items()}
@@ -1960,14 +1962,14 @@ def summary_headline(rows, needs):
 #   id=oc-allocator-loop@compose_steer,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Composes the locked uppercase ALLOCATOR grammar by role with optional boundary fields; it never sends a message.,
+#   comment=Composes the one locked ALLOCATOR grammar by role and carries sensitive-piece payloads losslessly as JSON; it never sends a message.,
 # ]
 def compose_steer(change):
     """Canonical §6.8 change dictionary; parse_steer is its exact inverse.
 
     Required keys: verb, words, program, why, look (UTC minute string).
     Optional keys: lines, held_by_dan, seats (role expression -> agent rows),
-    audit_level, conductor, until. An omitted field means unchanged.
+    audit_level, conductor, until, sensitive. An omitted field means unchanged.
     """
     fields = ["🎛️ ALLOCATOR", change["verb"], f"{change['words']} {change['program']}"]
     if "lines" in change:
@@ -1984,6 +1986,9 @@ def compose_steer(change):
         fields.append(f"conductor {change['conductor']} at the next handoff")
     if "until" in change:
         fields.append("until " + change["until"])
+    if "sensitive" in change:
+        fields.append("sensitive: " + json.dumps(change["sensitive"], ensure_ascii=True,
+                                                sort_keys=True, separators=(",", ":")))
     return " · ".join([*fields, "why: " + change["why"], "look " + change["look"] + " UTC"])
 
 
@@ -1991,7 +1996,7 @@ def compose_steer(change):
 #   id=oc-allocator-loop@parse_steer,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Parses every locked steer verb and optional field back to the canonical change dictionary without acting on it.,
+#   comment=Parses every locked field including lossless sensitive-piece JSON back to the canonical change dictionary without acting on it.,
 # ]
 def parse_steer(line):
     match = re.fullmatch(
@@ -2030,6 +2035,8 @@ def parse_steer(line):
             change["conductor"] = field[10:-20]
         elif field.startswith("until "):
             change["until"] = field[6:]
+        elif field.startswith("sensitive: "):
+            change["sensitive"] = json.loads(field[11:])
         else:
             raise ValueError(f"unknown allocator field: {field}")
     return change
@@ -2055,7 +2062,8 @@ def can_act(state, p):
 
 def allocation_fields(row):
     return {k: copy.deepcopy(row.get(k)) for k in
-            ("lines", "seats", "role_seats", "audit_level", "final_audit", "logins")}
+            ("lines", "seats", "role_seats", "audit_level", "final_audit", "logins")} | (
+                {"sensitive": copy.deepcopy(row["sensitive"])} if "sensitive" in row else {})
 
 
 def seat_value(row, p, hours):
@@ -2113,7 +2121,7 @@ def keep_stable(row, p, cfg, now, *, windows=()):
 
 
 def change_for(row, p, now):
-    """Expand current roles; withdrawing an exception restores its parent choice."""
+    """Expand roles and carry the compiled sensitive payload, including a payload-only change."""
     before = p["current"]
     change = {"verb": "run", "program": p.get("program") or p["key"], "words": p["words"],
               "why": row["why"], "look": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M")}
@@ -2126,6 +2134,8 @@ def change_for(row, p, now):
         wait = row["wait"]
         change["until"] = (datetime.fromtimestamp(wait["until"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                            if number(wait.get("until")) else wait["for"])
+        if "sensitive" in row:
+            change["sensitive"] = copy.deepcopy(row["sensitive"])
         return change
     if row["lines"] != before.get("lines") or p.get("wait"):
         change["lines"] = row["lines"]
@@ -2160,12 +2170,18 @@ def change_for(row, p, now):
             change.setdefault("seats", {})[role] = [{k: s[k] for k in ("agent", "lines") if k in s} for s in chosen]
     if row["audit_level"] != before.get("audit_level") and p["care"] != "strict" and not p.get("audit_strict"):
         change["audit_level"] = row["audit_level"]
+    if "sensitive" in row and (
+            row["sensitive"] != before.get("sensitive") or
+            set(change) - {"verb", "program", "words", "why", "look"}):
+        change["sensitive"] = copy.deepcopy(row["sensitive"])
     return change if set(change) - {"verb", "program", "words", "why", "look"} else None
 
 
 def delivered_fields(row, p):
-    """A pricing choice in a strict block is not a delivered seat change."""
+    """Keep strict choices and an omitted sensitive field unchanged at delivery."""
     after, current = allocation_fields(row), p["current"]
+    if "sensitive" not in row and "sensitive" in current:
+        after["sensitive"] = copy.deepcopy(current["sensitive"])
     for ladder, block in p["ladders"].items():
         if block.get("strict"):
             if ladder in current["seats"]:

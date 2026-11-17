@@ -50,22 +50,21 @@ def transcript(footer, backend="claude", body="the allocator's message"):
 
 
 @pytest.mark.parametrize("action,lines,expected", [
-    ("start", None, "start"),
-    ("throttle", 3, "throttle (lines allowed 3)"),
-    ("hold", 2, "hold (lines held at 2)"),
-    ("pause", None, "pause (no new legs; running legs land)"),
-    ("resume", None, "resume"),
-    ("stop", None, "stop (quiesce; never kill)"),
+    ("start", None, "run"), ("throttle", 3, "run"), ("hold", 2, "run"),
+    ("pause", None, "pause"), ("resume", None, "run"), ("stop", None, "stop"),
 ])
-def test_every_action_has_the_provisional_wording(action, lines, expected):
+def test_every_action_uses_the_locked_wording(action, lines, expected):
+    import oc_allocator_loop as loop
     a = module()
     d = {"action": action, "why": "Dan's queue gives this program its turn."}
     if lines is not None:
         d["lines"] = lines
     text = a.format_steer({"program": PROGRAM, "name": "seat allocator"}, d)
-    assert text.startswith(f"🎛️ Allocator · seat allocator {PROGRAM} · {expected} · ")
-    assert text.endswith("why: Dan's queue gives this program its turn.")
-    assert "applies at each seat's next launch" in text
+    assert text.startswith(f"🎛️ ALLOCATOR · {expected} · seat allocator {PROGRAM} · ")
+    parsed = loop.parse_steer(text)
+    assert parsed["why"] == "Dan's queue gives this program its turn."
+    assert parsed.get("lines") == lines
+    assert bool(parsed.get("held_by_dan")) == (action == "hold")
 
 
 def test_seat_fill_order_audit_and_detail_are_formatted_in_one_place():
@@ -75,22 +74,41 @@ def test_seat_fill_order_audit_and_detail_are_formatted_in_one_place():
         {"lines": 1, "seat": "kimi-k3.1@max"},
     ]}, audit_level="standard", detail="Stage 1 actuation check from [ap:TL8SF1]")
     text = a.format_steer(PROGRAM, d)
-    assert "implementers: 2 on gpt-6.1-sol-fast@xhigh, then 1 on kimi-k3.1@max" in text
+    assert "seats: implementers gpt-6.1-sol-fast@xhigh ×2 then kimi-k3.1@max ×1" in text
     assert "audit standard from the next wave" in text
     assert "Stage 1 actuation check from [ap:TL8SF1]" in text
-    assert "applies at each seat's next launch" in text
+    assert " · lines 2 · " in text
 
 
 def test_audit_only_change_applies_at_the_wave_boundary():
     a = module()
     text = a.format_steer(PROGRAM, {"action": "resume", "audit_level": "light", "why": "The wave is ready."})
-    assert "applies at the next wave boundary" in text
+    assert "audit light from the next wave" in text and " · lines " not in text
+
+
+def test_fix20_legacy_formatter_delegates_to_the_locked_format(monkeypatch):
+    import oc_allocator_loop as loop
+    a = module()
+    calls = []
+    compose = loop.compose_steer
+    def shared(change):
+        calls.append(change)
+        return compose(change)
+    monkeypatch.setattr(loop, "compose_steer", shared)
+    d = decision(action="hold", look="2026-11-17 06:00", audit_level="standard",
+                 sensitive={"pieces": ["U07"], "ladders": {}, "audit_level": "thorough"})
+    text = a.format_steer({"program": PROGRAM, "name": "seat allocator"}, d)
+    assert len(calls) == 1
+    parsed = loop.parse_steer(text)
+    assert parsed["verb"] == "run" and parsed["lines"] == 2 and parsed["held_by_dan"]
+    assert parsed["sensitive"] == d["sensitive"]
+    assert parsed["look"] == d["look"]
 
 
 def test_lines_and_audit_keep_their_own_boundaries():
     a = module()
     text = a.format_steer(PROGRAM, decision(audit_level="standard"))
-    assert "applies at each seat's next launch" in text
+    assert " · lines 2 · " in text
     assert "audit standard from the next wave" in text
 
 
@@ -422,4 +440,4 @@ def test_cli_accepts_a_decision_on_stdin(monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(decision())))
     monkeypatch.setattr(a, "send_steer", lambda program, d, **kw: {"exit_code": 0, "message": a.format_steer(program, d)})
     assert al.main(["actuate", "steer", PROGRAM, "--decision", "-"]) == 0
-    assert json.loads(capsys.readouterr().out)["message"].startswith("🎛️ Allocator")
+    assert json.loads(capsys.readouterr().out)["message"].startswith("🎛️ ALLOCATOR")

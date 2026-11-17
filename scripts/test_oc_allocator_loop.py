@@ -1958,6 +1958,46 @@ def test_steer_exact_inverse(change):
     assert "🎛️ ALLOCATOR · " in line
 
 
+def test_fix20_sensitive_payload_round_trips_without_rewriting_piece_names():
+    sensitive = {"pieces": ["U07", "piece · why: exact ✓"],
+                 "ladders": {"implementers": {"strict": True, "roles": ["implementer"],
+                             "seats": [{"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh"}]}},
+                 "audit_level": "thorough"}
+    change = {"verb": "run", "program": "[ap:EXAMPLE]", "words": "sensitive work",
+              "why": "The named piece keeps its compiled choices.", "look": "2026-11-17 06:00",
+              "sensitive": sensitive}
+    assert loop.parse_steer(loop.compose_steer(change)) == change
+
+
+def test_fix20_sensitive_only_change_reaches_the_steer(fixture):
+    pr, _ = problem(fixture, seeded(fixture, running=True))
+    p = pr["programs"][0]
+    row = {**loop.row_template(p), **copy.deepcopy(p["current"]), "state": "running",
+           "why": "A named piece is sensitive.",
+           "sensitive": {"pieces": ["U07"], "ladders": {}, "audit_level": "thorough"}}
+    change = loop.change_for(row, p, pr["now"])
+    assert change is not None and change["sensitive"] == row["sensitive"]
+    assert loop.parse_steer(loop.compose_steer(change))["sensitive"] == row["sensitive"]
+    p["current"].update(loop.delivered_fields(row, p))
+    assert loop.change_for(row, p, pr["now"] + 900) is None
+
+
+@pytest.mark.parametrize("deepseek_first", [False, True])
+def test_fix20_solver_preserves_shared_room_for_glm(fixture, deepseek_first):
+    pytest.importorskip("highspy")
+    import oc_allocator_compile as compiler
+    import oc_allocator_plan as planner
+    pr = shared_pool_fixture(fixture, deepseek_first)
+    pr["language"] = copy.deepcopy(compiler.LANGUAGE)
+    answer = planner.solve(pr, time_limit=30)
+    assert answer.get("schema") == "seat-allocation/2", answer
+    rows = {r["key"]: r for r in answer["programs"]}
+    assert rows["[ap:EXAMPLE]"]["lines"] == rows["[ap:SECOND]"]["lines"] == 3
+    assert rows["[ap:EXAMPLE]"]["logins"] == {"shared": "main"}
+    assert rows["[ap:SECOND]"]["logins"].get("deepseek_only") == "main"
+    assert "shared" not in rows["[ap:SECOND]"]["logins"]
+
+
 def test_dwell_and_payback(fixture):
     free_preferred(fixture)
     p, _ = problem(fixture, seeded(fixture, running=True))
@@ -3334,9 +3374,9 @@ def test_pool_fixture_shared_models_never_double_count(fixture, monkeypatch, dee
 
 @pytest.mark.parametrize("deepseek_first", [
     False, pytest.param(True, marks=pytest.mark.xfail(strict=True, reason=(
-        "G3 criterion 3a must preserve shared room for GLM: G1 fills the DeepSeek program first "
-        "on the earlier-expiring shared subscription and leaves the later GLM program short; "
-        "do not change expiry-first route ordering.")))])
+        "The greedy fallback takes expiring shared room for DeepSeek before GLM; "
+        "the solver regression proves the global answer preserves both programs. "
+        "Keep the fallback's existing expiry-first route ordering.")))])
 def test_pool_fixture_shared_models_leave_glm_room(fixture, deepseek_first):
     pr = shared_pool_fixture(fixture, deepseek_first)
     rows = {r["key"]: r for r in loop.greedy_fill(pr)["programs"]}

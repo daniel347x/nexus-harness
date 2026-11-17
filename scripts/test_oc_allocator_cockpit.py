@@ -352,6 +352,57 @@ def test_what_if_uses_recorded_inputs_without_writes(home, monkeypatch, look, ca
     assert "finishes ~" in text
 
 
+@pytest.mark.parametrize("have_statements", [True, False])
+def test_fix20_what_if_calls_efficient_set_with_authoritative_variants(
+        home, monkeypatch, look, capsys, have_statements):
+    language = copy.deepcopy(importlib.import_module("oc_allocator_compile").LANGUAGE)
+    look["decider"] = "solver"
+    record = saved_record(home, look)
+    record["problem"]["language"] = language
+    if not have_statements:
+        record["statements"] = {}
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    compiler = sys.modules["oc_allocator_compile"]
+    compiler.LANGUAGE = language
+    compiled = []
+    def compile_variant(statements, cast, agents_dir):
+        policy = statements["programs"]["[ap:VIEW]"]["policy"]
+        compiled.append(copy.deepcopy(policy))
+        return {"programs": [{"key": "[ap:VIEW]", "program": "[ap:VIEW]", "words": "Conversation view",
+                **copy.deepcopy(policy),
+                "ladders": {"implementers": {"roles": ["implementer"], "seats": [
+                    {"agent": "allowed-seat", "seat": "allowed-model@max"}]}},
+                "role_overrides": {"prompt author": {"ladder": "prompt_authors",
+                    "roles": ["prompt author"], "seats": [{"seat": "only-allowed@max"}]}}}]}
+    compiler.compile_programs = compile_variant
+    def efficient(problem, program, *, variants=None):
+        seen["efficient"] = copy.deepcopy((problem, program, variants))
+        if have_statements:
+            assert len(variants) == 4
+            for candidate in variants.values():
+                p = candidate["programs"][0]
+                assert p["ladders"]["implementers"]["seats"][0]["seat"] == "allowed-model@max"
+                assert p["role_overrides"]["prompt author"]["seats"] == [{"seat": "only-allowed@max"}]
+                assert p["prices"]["recorded"] == {"value": 1}
+            return [{"setting": "care=open", "status": "solved", "consequence": "One recorded alternative.",
+                     "command": 'oc.sh allocator set "[ap:VIEW]" care open'}]
+        assert variants == {}
+        return [{"setting": "care=open", "status": "unavailable", "reason": "needs a recompile through G2",
+                 "command": 'oc.sh allocator set "[ap:VIEW]" care open'}]
+    sys.modules["oc_allocator_plan"].efficient_set = efficient
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=3"]) == 0
+    text = capsys.readouterr().out
+    assert "efficient" in seen
+    assert len(compiled) == (4 if have_statements else 0)
+    assert "Other one-word choices" in text
+    assert ("One recorded alternative." if have_statements else "unavailable") in text
+    assert snapshot(home) == before
+
+
 def test_what_if_reads_sibling_problem_not_rebuilt_inputs(home, monkeypatch, look):
     record = saved_record(home, look)
     sibling = copy.deepcopy(record["problem"])
