@@ -1,5 +1,6 @@
 """Price tags, common draws, native limits and the timing acceptance."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import time
@@ -39,6 +40,8 @@ def test_figures_labelled_weakest_wins_and_bytes_repeat(plan, context):
             assert value["label"] in price.LABEL_ORDER
     assert figures["defects_left"]["label"] == "prior"
     assert figures["accepted_line_hours_per_day"]["label"] == "prior"
+    expected = json.loads((Path(__file__).parent / "fixtures/allocator/price/byte-baseline.json").read_text())
+    assert hashlib.sha256(price._canonical(first).encode()).hexdigest() == expected["price_sha256"]
     assert all(row["spend"]["label"] == "prior" for row in first["windows"])
     assert price.weakest("measured", "prior", "unmeasured") == "unmeasured"
     # Duration and defect priors cannot become measured merely because prices are.
@@ -529,6 +532,32 @@ def test_p90_correlation():
     assert kernel(window(limit=88), profile)["fits"]
 
 
+def test_cached_prefix_spend_is_exact_at_every_bound_and_candidate(monkeypatch):
+    history = [{"start": start, "end": start + 11, "mean": mean, "p90": mean * 1.9}
+               for start, mean in [(0, 1.3), (11, 0), (22, 7.1), (33, .000003)]]
+    for risk in (False, True):
+        for start, end in [(-10, 0), (0, 11), (3, 45), (33, 40), (40, 55), (0, 100)]:
+            cache = {}
+            for work in (7.2, 0, 1e-12, 9.7, 1.3):
+                profile = history + [{"start": 44, "end": 55, "mean": work, "p90": work * 2.1}]
+                assert price._profile_spend(profile, start, end, risk, cache) == \
+                    price._profile_spend(profile, start, end, risk)
+    calls = []
+    original = price._components
+
+    def observed(profile, start, end):
+        calls.append(len(profile))
+        return original(profile, start, end)
+
+    monkeypatch.setattr(price, "_components", observed)
+    cache = {}
+    for work in range(40):
+        profile = history + [{"start": 44, "end": 55, "mean": work, "p90": work * 2}]
+        price._profile_spend(profile, 0, 55, True, cache)
+    assert calls.count(len(history)) == 1
+    assert calls == [len(history)]
+
+
 def test_sweep_efficiency_and_hundred_rows_within_five_seconds(plan, context):
     # A realistic grid, not 100 copies of one plan: 5 line counts × 3 levels ×
     # 2 final choices × 4 waits. Every row gets all 200 replications.
@@ -546,6 +575,36 @@ def test_sweep_efficiency_and_hundred_rows_within_five_seconds(plan, context):
     assert any(not row["efficient"] for row in result["rows"])
     assert result["rows"][0]["efficient"]
     assert all(row["runs"] == 200 for row in result["rows"])
+    expected = json.loads((Path(__file__).parent / "fixtures/allocator/price/byte-baseline.json").read_text())
+    assert hashlib.sha256(price._canonical(result).encode()).hexdigest() == expected["sweep_sha256"]
+
+
+def test_sweep_reuses_only_applicable_native_cells_within_one_call(plan, context, monkeypatch):
+    calls = []
+    original = price._rate
+
+    def observed(seat, role, ladder, native, program, current):
+        calls.append((seat, role, ladder, native["id"]))
+        return original(seat, role, ladder, native, program, current)
+
+    monkeypatch.setattr(price, "_rate", observed)
+    plans = [{**copy.deepcopy(plan), "lines": lines} for lines in (1, 2, 3)]
+    before = copy.deepcopy((plans, context))
+    first = price.sweep(plans, context)
+    assert len(first["rows"]) == 3
+    assert len(calls) == len(set(calls))
+    assert all(("gpt" in seat) == identifier.startswith("chatgpt:")
+               for seat, _, _, identifier in calls)
+    assert (plans, context) == before
+    calls.clear()
+    context["rates"]["rows"][0]["pool_units"]["pooled_mean"]["value"] *= 2
+    second = price.sweep(plans, context)
+    assert calls
+    assert first != second
+    # The optimized digest remains the exact canonical plan/context digest.
+    for row in second["rows"]:
+        expected = hashlib.sha256(price._canonical({"plan": row["plan"], "context": context}).encode()).hexdigest()
+        assert row["inputs_sha256"] == expected
 
 
 def test_main_and_text_mark_priors_and_unknowns(plan, context, tmp_path, capsys):

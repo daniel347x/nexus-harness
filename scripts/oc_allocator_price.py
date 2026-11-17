@@ -333,6 +333,45 @@ def _components(profile, start, end):
     return components
 
 
+def _profile_spend(profile, start, end, risk, cache=None):
+    """Reuse a fixed history during bisection, preserving summation order.
+
+    Only the last candidate row varies. Cache its prefix's exact components,
+    not a rounded subtotal: Python's compensated sum must still see the same
+    sequence. Prefix components may advance with one window's append-only
+    envelope history; candidate checks remain local to one interval.
+    """
+    if cache is None:
+        parts = _components(profile, start, end)
+        mean = sum(row["mean"] for row in parts)
+        return mean, aggregate_p90(parts) if risk else mean, any(r["mean"] or r["p90"] for r in parts)
+    key = start, end
+    prefixes = cache.setdefault("prefix_components", {})
+    count, parts, means, active = prefixes.get(key, (0, [], [], False))
+    if key not in prefixes or count < len(profile) - 1:
+        added = _components(profile[count:-1], start, end)
+        parts = parts + added
+        means = means + [row["mean"] for row in added]
+        active = active or any(row["mean"] or row["p90"] for row in added)
+        prefixes[key] = len(profile) - 1, parts, means, active
+    bounds = cache.setdefault("candidate_bounds", {})
+    row = profile[-1]
+    if key not in bounds:
+        duration = row["end"] - row["start"]
+        overlap = max(0, min(end, row["end"]) - max(start, row["start"]))
+        bounds[key] = duration, overlap
+    duration, overlap = bounds[key]
+    if duration > 0 and overlap:
+        candidate = {"mean": row["mean"] * overlap / duration, "p90": row["p90"] * overlap / duration}
+        mean = sum(means + [candidate["mean"]])
+        active = active or bool(candidate["mean"] or candidate["p90"])
+        if risk:
+            parts = parts + [candidate]
+    else:
+        mean = sum(means)
+    return mean, aggregate_p90(parts) if risk else mean, active
+
+
 def _rolling_existing(window, now, at):
     width = window["seconds"]
     meter_at = window.get("meter_at")
@@ -482,27 +521,89 @@ def fits_now(plan, context, profiles=None):
 #   id=oc-allocator-price@_window_refusal,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Owns fitting and pricing refusals for current readings only; stale or expired meters are unmeasured while mean budgets and near-term p90 walls retain exact resets.,
+#   comment=Owns native refusals with exact mean budgets and near-term p90 walls; reuses prepared bounds and exact prefix components only within one envelope interval.,
 # ]
-def _window_refusal(window, proposed, program, now, period_cuts):
-    """Share the kernel and envelope; stale readings never supply a refusal."""
+def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
+    """Share the unchanged kernel; optionally reuse one fixed envelope prefix."""
     if not proposed or all(r.get("p90") == 0 and r.get("mean") == 0 for r in proposed):
         return None
-    if not _readable_window(window, now):
+    if not (_cache is not None and _cache.get("prices_known")) and not _readable_window(window, now):
         return None
     limit, used = window["limit"], window["used"]
-    end = max(r["end"] for r in proposed)
+    reset, width = window.get("resets_at"), window.get("seconds")
+    if LANGUAGE["defaults"]["window_watch"] * limit <= used < limit:
+        return _refusal(window, "window_watch", used - LANGUAGE["defaults"]["window_watch"] * limit,
+                        reset or now + (width or 0) or None)
+    profile = proposed if _cache is not None and _cache.get("prices_known") else \
+        [r for r in proposed if r.get("p90") is not None]
+    if not profile:
+        return None
+    if _cache is not None and "checks" in _cache:
+        checks = _cache["checks"]
+    else:
+        checks = list(_window_checks(window, profile, now, max(r["end"] for r in proposed), period_cuts))
+        if _cache is not None:
+            _cache["checks"] = checks
+    if _cache is not None and _cache.get("prefix_fits"):
+        if "moving_checks" not in _cache:
+            candidate = profile[-1]
+            _cache["moving_checks"] = [check for check in checks
+                                      if min(check["at"], candidate["end"]) >
+                                      max(check["start"], candidate["start"])]
+        checks = _cache["moving_checks"]
+    for check in checks:
+        start, at, risk = check["start"], check["at"], check["risk"]
+        mean, commitment, active = _profile_spend(profile, start, at, risk, _cache)
+        if not active:
+            continue
+        until = check["until"]
+        if check["rolling"]:
+            excess = commitment + check["base"] + window.get("in_flight_p90", 0) - limit
+            if excess > 1e-9:
+                return _refusal(window, "five_hour", excess, until)
+            continue
+        first_use = check["first_use"]
+        if risk and not first_use:
+            commitment = aggregate_p90([{"mean": mean, "p90": commitment},
+                                        *(window.get("other_commitments") or [])], rho=0.25)
+        initial, base, reserve = check["initial"], check["base"], check["reserve"]
+        flying = window.get("in_flight_p90", 0) if initial and (risk or first_use) else 0
+        external = window.get("committed_p90", 0) if risk and not first_use else 0
+        excess = base + reserve + flying + external + commitment - limit
+        if excess > 1e-9:
+            return _refusal(window, "hard_cap", excess, until)
+        if check["paced"] and "share" in program:
+            if "allowed" not in check:
+                room = max(0, LANGUAGE["defaults"]["aim"] * limit - base - reserve)
+                fraction = min(1, (at - start) / max(1, (until or at) - start))
+                credit_hours = (program.get("credit_hours") or {}).get(window["id"], 0) if initial else 0
+                credit = credit_hours * program["share"] * room / max(1 / 3600, ((until or at) - start) / 3600)
+                allowed = program["share"] * room * fraction + credit
+                allowed += (program.get("extras") or {}).get(window["id"], 0)
+                cap = (program.get("cap") or {}).get(window["pool"])
+                if cap is not None:
+                    amount = float(cap[:-1]) / 100 * limit if isinstance(cap, str) and cap.endswith("%") else float(cap)
+                    allowed = min(allowed, amount)
+                check["allowed"] = allowed
+            if mean - check["allowed"] > 1e-9:
+                return _refusal(window, "bucket", mean - check["allowed"], until)
+    return None
+
+
+# @beacon[
+#   id=oc-allocator-price@_window_checks,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Prepares the shared kernel's exact breakpoint bounds once per profile geometry; preserves resets reserve first-use openings and the twelve-hour risk switch.,
+# ]
+def _window_checks(window, profile, now, end, period_cuts):
+    """Separate invariant native bounds from the candidate's changing spend."""
+    used = window["used"]
     reset, width = window.get("resets_at"), window.get("seconds")
     first_use = bool(window.get("opens_at_first_use"))
     rolling = window.get("kind") == "rolling_5h" or first_use or (reset is None and width)
     paced = window.get("scope", "account") == "account" and not rolling \
         and window.get("kind") != "wallet" and reset is not None
-    if LANGUAGE["defaults"]["window_watch"] * limit <= used < limit:
-        return _refusal(window, "window_watch", used - LANGUAGE["defaults"]["window_watch"] * limit,
-                        reset or now + (width or 0) or None)
-    profile = [r for r in proposed if r.get("p90") is not None]
-    if not profile:
-        return None
     near = now + NEAR_TERM_SECONDS
     cuts = {now, end, *(t for t in period_cuts if now < t < end)}
     for row in profile:
@@ -512,14 +613,9 @@ def _window_refusal(window, proposed, program, now, period_cuts):
         for call in window.get("calls", []):
             breaks.update((call["at"], call["at"] + width))
         for at in sorted(t for t in breaks if now <= t <= end + width):
-            parts = _components(profile, at - width, at)
-            if not any(row["mean"] or row["p90"] for row in parts):
-                continue
-            planned = aggregate_p90(parts) if at <= near else sum(r["mean"] for r in parts)
-            excess = planned + _rolling_existing(window, now, at) + window.get("in_flight_p90", 0) - limit
-            if excess > 1e-9:
-                return _refusal(window, "five_hour", excess, at + width)
-        return None
+            yield {"start": at - width, "at": at, "risk": at <= near, "rolling": True,
+                   "base": _rolling_existing(window, now, at), "until": at + width}
+        return
     if first_use:
         # A first-use allowance never ages evenly. With no measured reset,
         # only an unused allowance can acquire a projected opening.
@@ -540,36 +636,9 @@ def _window_refusal(window, proposed, program, now, period_cuts):
         else:
             start, base, until = now, used, reset
         reserve = 0 if first_use else window.get("reserve_per_day", 0) * max(0, (until or end) - start) / 86400
-        parts = _components(profile, start, at)
-        if not any(row["mean"] or row["p90"] for row in parts):
-            continue
-        mean = sum(row["mean"] for row in parts)
         risk = at <= near if first_use else at <= period_cuts[1]
-        commitment = mean
-        if risk:
-            commitment = aggregate_p90(parts)
-            if not first_use:
-                commitment = aggregate_p90([{"mean": mean, "p90": commitment},
-                                            *(window.get("other_commitments") or [])], rho=0.25)
-        flying = window.get("in_flight_p90", 0) if initial and (risk or first_use) else 0
-        external = window.get("committed_p90", 0) if risk and not first_use else 0
-        excess = base + reserve + flying + external + commitment - limit
-        if excess > 1e-9:
-            return _refusal(window, "hard_cap", excess, until)
-        if paced and "share" in program:
-            room = max(0, LANGUAGE["defaults"]["aim"] * limit - base - reserve)
-            fraction = min(1, (at - start) / max(1, (until or at) - start))
-            credit_hours = (program.get("credit_hours") or {}).get(window["id"], 0) if initial else 0
-            credit = credit_hours * program["share"] * room / max(1 / 3600, ((until or at) - start) / 3600)
-            allowed = program["share"] * room * fraction + credit
-            allowed += (program.get("extras") or {}).get(window["id"], 0)
-            cap = (program.get("cap") or {}).get(window["pool"])
-            if cap is not None:
-                amount = float(cap[:-1]) / 100 * limit if isinstance(cap, str) and cap.endswith("%") else float(cap)
-                allowed = min(allowed, amount)
-            if mean - allowed > 1e-9:
-                return _refusal(window, "bucket", mean - allowed, until)
-    return None
+        yield {"start": start, "at": at, "risk": risk, "rolling": False, "first_use": first_use,
+               "initial": initial, "base": base, "reserve": reserve, "paced": paced, "until": until}
 
 
 class _Draws:
@@ -737,7 +806,7 @@ def _quantile(values, fraction):
 #   id=oc-allocator-price@_capacity,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Defers work on current mean budgets and shared near-term p90 walls; stale readings only warn and histories retain both mean and p90 spend.,
+#   comment=Defers work on unchanged native budgets and walls with append-only component caches and interval-local checks; retains every bisection step and both spend histories.,
 # ]
 def _capacity(plan, program, context, rate_by_window, throughput, target):
     """Price the work envelope across resets; do not solve for different seats.
@@ -746,7 +815,9 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
     This deterministic envelope moves refused work to later periods, reports
     what remains lost at the horizon, and keeps native limits separate. The
     shared kernel check clips each period, so the price cannot apply a second,
-    stricter p90 policy to a bucket or a later dated allowance.
+    stricter p90 policy to a bucket or a later dated allowance. Each window's
+    bisection reuses exact prefix components as its history grows, with native
+    bounds certified per interval and no cache retained for another call.
     """
     cuts = _cuts(context)
     kernel_cuts = cuts
@@ -754,6 +825,7 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
     wait = max(now, plan.get("wait_until") or now)
     cuts = sorted({*cuts, *(t for t in (wait, now + NEAR_TERM_SECONDS) if now < t < cuts[-1])})
     spent, histories = {}, {w["id"]: [] for w in context.get("windows", [])}
+    prefix_components = {w["id"]: {} for w in context.get("windows", [])}
     pending = done = deferred = arrived = 0.0
     finish, opens = None, []
     finite = program.get("backlog_line_hours", context.get("backlog_line_hours")) is not None
@@ -786,14 +858,20 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
             if price_row["p90"] is None or capacity <= 0:
                 continue
             profile = histories[window["id"]]
+            check_cache = {"prefix_components": prefix_components[window["id"]], "prices_known": True}
 
             def fits(work):
                 candidate = {"start": start, "end": end, "mean": work * per_work,
                              "p90": work * price_row["p90"]}
-                return _window_refusal(window, [*profile, candidate], program, now, kernel_cuts) is None
+                return _window_refusal(window, [*profile, candidate], program, now, kernel_cuts, check_cache) is None
 
+            # Certify the fixed prefix once. Every later candidate has zero
+            # overlap with its past checks, so only the moving checks need
+            # evaluation during the same forty bisection steps.
+            prefix_fits = fits(0)
+            check_cache["prefix_fits"] = prefix_fits
             if not fits(capacity):
-                if not fits(0):
+                if not prefix_fits:
                     capacity = 0.0
                 else:
                     low, high = 0.0, capacity
@@ -839,17 +917,26 @@ def _price(plan, context, shared):
     acceptance = accepted / primary if primary else 0
     native, fallbacks = {}, set()
     all_labels = ["prior"]  # Event durations, catch rates and repair rates are priors.
+    identities = sorted({key for simulation in simulations for key in simulation["roles"]}, key=str)
+    # Retain the definition as well as its identity: ad hoc care/class variants
+    # may be temporary dictionaries, whose ids must not be recycled in a sweep.
+    rate_cache = shared.setdefault("rates", {}).setdefault(id(program), (program, {}))[1]
     for window in context.get("windows", []):
         costs, labels = [], []
         rates = {}
-        identities = {key for simulation in simulations for key in simulation["roles"]}
-        for role, seat, ladder in sorted(identities, key=str):
-            rate = _rate(seat, role, ladder, window, program, context)
-            rates[(role, seat, ladder)] = rate
+        for role, seat, ladder in identities:
             # A seat billed to another pool does not need a price in this one.
             selected = _seat_record(plan, program, role, seat, ladder)
             if not _uses_window(selected, seat, window, plan, context):
-                rate.update(mean=0, p90=0, label="measured", fallback=None)
+                rate = {"mean": 0, "p90": 0, "label": "measured", "fallback": None}
+            else:
+                # The context and compiled definitions are fixed for this call.
+                # Route applicability is still checked for each supplied plan.
+                key = role, seat, ladder, window["id"]
+                if key not in rate_cache:
+                    rate_cache[key] = _rate(seat, role, ladder, window, program, context)
+                rate = rate_cache[key]
+            rates[(role, seat, ladder)] = rate
             labels.append(rate["label"])
             if rate["fallback"]:
                 fallbacks.add(rate["fallback"])
@@ -928,10 +1015,15 @@ def _price(plan, context, shared):
     p90_finish = int(round(begin + (median - begin) *
                            _quantile([r["hours"] for r in simulations], 0.9) / mean_hours)) if median is not None else None
     elapsed = min(context.get("horizon_hours", 168), (median - context["now"]) / 3600) if median is not None else context.get("horizon_hours", 168)
+    if "input_hash_prefix" not in shared:
+        shared["input_hash_prefix"] = hashlib.sha256(
+            ('{"context":' + _canonical(context) + ',"plan":').encode())
+    input_hash = shared["input_hash_prefix"].copy()
+    input_hash.update((_canonical(plan) + "}").encode())
     result = {
         "schema": "allocator-price-tag/1", "program": plan.get("program", program.get("program", program.get("key"))),
         "as_of": int(context["now"]), "seed": context.get("seed", 1), "runs": runs,
-        "inputs_sha256": hashlib.sha256(_canonical({"plan": plan, "context": context}).encode()).hexdigest(),
+        "inputs_sha256": input_hash.hexdigest(),
         "plan": copy.deepcopy(plan),
         "figures": {
             "finish": {"median": median, "p90": p90_finish, "label": finish_label},
@@ -965,9 +1057,10 @@ def price(plan: dict, context: dict) -> dict:
 #   id=oc-allocator-price@sweep,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prices every supplied plan with common random draws and marks the nondominated rows on finish p90 largest room share and defects; no sweep-size cap.,
+#   comment=Prices every supplied plan with common draws and call-local native rate and input caches; marks nondominated rows without a sweep-size cap or reduced evaluation.,
 # ]
 def sweep(plans: list, context: dict) -> dict:
+    """Evaluate every row and run; reuse only the call's unchanged inputs."""
     shared = {"draws": _Draws(context.get("seed", 1)), "simulations": {}}
     rows = [_price(plan, context, shared) for plan in plans]
 
