@@ -377,8 +377,11 @@ def _observation(row, compiled):
 
 
 def _would(row, observed):
+    """Suppress a no-op against a captured count or a labelled legacy cap."""
     state, lines = row.get("state"), row.get("lines")
-    if state == observed.get("state") and lines == observed.get("lines"):
+    if state == observed.get("state") and (
+            lines == observed.get("lines") or
+            observed.get("lines") is None and lines == observed.get("line_cap")):
         return ""
     if state == "running":
         return f"would run {_lines(lines)}"

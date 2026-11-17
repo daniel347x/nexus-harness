@@ -908,6 +908,8 @@ def test_fix21_legacy_caps_are_not_observations(display_0245):
     text = module().render(view, state, f["programs"])
     row = next(line for line in text.splitlines() if line.startswith("seat allocator · "))
     assert "cap 3 lines; observed count not recorded" in row
+    held = next(line for line in text.splitlines() if line.startswith("OpenCode stall · "))
+    assert "would hold" not in held
     assert "instead of 3 lines" not in text.splitlines()[-1]
     assert "instead of 9 lines" not in text.splitlines()[-1]
     assert record == before
