@@ -277,7 +277,7 @@ async def _edit(wf, handle, old, new):
     if before.count(old) != 1:
         raise RegistryError(f"Registry source at {handle} changed; read it before continuing")
     reply = note_json(await wf.call("node", "edit", {"node_handle": handle, "note_search": old,
-                                                   "note_replace": new}))
+                                                   "note_replace": new, "diff": "none"}))
     if not reply or reply.get("success") is False:
         raise RegistryError(f"Registry edit at {handle} was not acknowledged: {reply}")
     _, after = await wf.read_note(handle)

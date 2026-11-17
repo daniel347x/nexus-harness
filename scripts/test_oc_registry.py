@@ -143,6 +143,18 @@ def test_live_reader_presentation_blank_does_not_fail_a_new_archive_capture():
     assert [row["number"] for row in registry.live_registry(wf.notes[PROGRAM])[1]] == [2]
 
 
+def test_writer_requests_json_only_edit_receipts_instead_of_a_json_plus_diff_reply():
+    class DiffWorkflowy(FakeWorkflowy):
+        async def call(self, family, verb, params):
+            reply = await super().call(family, verb, params)
+            return reply + "\n\n--- note (before)\n+++ note (after)" if verb == "edit" and params.get("diff") != "none" else reply
+
+    wf = DiffWorkflowy(root([(1, "stopped"), (2, "running")]))
+    asyncio.run(registry.move_closed_rows(wf, PROGRAM))
+    assert all(params.get("diff") == "none" for _, verb, params in wf.writes if verb == "edit")
+    assert len(oc_common.registry_rows(wf.notes[PROGRAM])) == 2
+
+
 def test_seal_moves_every_remaining_row_but_full_history_keeps_each_binding():
     wf = FakeWorkflowy(root([(1, "stopped"), (2, "running"), (3, "registered")]))
     wf.notes[PROGRAM] = wf.notes[PROGRAM].replace("opencode_session_id: null", 'opencode_session_id: "ses_old"', 1)
