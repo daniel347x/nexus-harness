@@ -1,0 +1,8 @@
+{
+  "source": "Sweep copy of the 2026-11-17T01-30-40.258768Z problem; the sweep raises z.ai's five-hour window to 91 percent. The build is active on ChatGPT personal and Claude third, not z.ai.",
+  "now": 1794879040.258768,
+  "key": "[ap:MDQ6N8]",
+  "words": "seat allocator",
+  "running_accounts": ["chatgpt:personal", "claude:third"],
+  "window": {"id": "zai:main/5h", "account": "zai:main", "pool": "zai", "kind": "rolling_5h", "scope": "account", "unit": "credits", "limit": 28000, "used": 25480, "resets_at": 1794882504.241, "seconds": 18000, "basis": "measured"}
+}

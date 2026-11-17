@@ -730,6 +730,7 @@ def apply_rules(problem, state, *, hard_accounts=None):
     return problem
 
 
+
 def price_cell(p, seat, ladder):
     return p.get("prices", {}).get(f"{seat['seat']}|{ladder}", {})
 
@@ -970,6 +971,34 @@ def cost_accounts(p, room):
             if any(mu > 0 or high > 0 for mu, high in room.own.get((p["key"], w["id"]), []))}
 
 
+# @beacon[
+#   id=oc-allocator-loop@forced_accounts,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Intersects active accounts with watch and hard limits; an optional proposal qualifies only where it removes work from those accounts.,
+# ]
+def forced_accounts(p, windows=(), after=None):
+    """Share one account-local exception for fills, pins, dwell and seat stand.
+
+    Candidate routes still obey every admitted watch and hard cap. Stability
+    exceptions concern current work only, and a proposal must relieve it.
+    Native mean reductions include same-account cuts; route removal also
+    handles unmeasured prices without inventing a forecast.
+    """
+    rule = p.get("rule", {})
+    forced = active_accounts(p, windows) & set(rule.get("watch", []) + rule.get("hard", []))
+    if after is None or after.get("state") == "paused":
+        return forced
+    before_chosen = active_accounts({**p, "running_accounts": []}, windows)
+    after_chosen = active_accounts({**p, "current": after, "running_accounts": []}, windows)
+    relieved = before_chosen - after_chosen
+    before_cost = cost_profile(p, p["current"], windows)
+    after_cost = cost_profile(p, after, windows)
+    relieved.update(w["account"] for w in windows
+                    if sum(mu for mu, _ in before_cost.get(w["id"], [])) >
+                    sum(mu for mu, _ in after_cost.get(w["id"], [])))
+    return forced & relieved
+
 
 # @beacon[
 #   id=oc-allocator-loop@reserve_current,
@@ -1068,14 +1097,14 @@ def removal_only_choices(p, removed):
 #   id=oc-allocator-loop@fill_program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Replaces this program's seeded commitment with admitted seats and native room; watch constrains chosen accounts and forecast fallback preserves running work without a watched increase.,
+#   comment=Refits admitted work without releasing neighbors; only active forced accounts lift an undo pin and a proposal must relieve them; forecast fallback never increases work on a forced account.,
 # ]
 def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
-    """Replace this entry without releasing any surviving neighbor's work."""
+    """Refit this entry with account-local pin exceptions and standing work."""
     room.release(p)
     row, now = row_template(p), problem["now"]
     rule = p.get("rule", {})
-    current_watch = active_accounts(p, problem["windows"]) & set(rule.get("watch", []))
+    current_forced = forced_accounts(p, problem["windows"])
     removed = forbidden_assignments(p, p["current"])
     if removed:
         p = removal_only_choices(p, removed)
@@ -1093,14 +1122,19 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
     if p.get("hold") and p["state"] != "running":
         row.update(state="held", lines=0, why="Dan holds its place in the queue; it is not started or resumed")
         return row
-    if (p.get("pinned_until") and p["pinned_until"] > now and p.get("pinned_allocation") and
-            not current_watch and not rule.get("hard") and not removed):
+    pinned = (p.get("pinned_until") and p["pinned_until"] > now and
+              p.get("pinned_allocation") and not removed)
+    def keep_pin():
         row.update({k: copy.deepcopy(p["pinned_allocation"][k]) for k in
                     ("lines", "seats", "role_seats", "audit_level", "final_audit", "logins")
                     if k in p["pinned_allocation"]})
         row["why"] = "Dan's undo pins the previous allocation for six hours"
         reserve_current(room, p, row)
+        if fresh_logins is not None:
+            fresh_logins.pop(p["key"], None)
         return row
+    if pinned and not current_forced:
+        return keep_pin()
     if p["state"] == "queued" and not rule.get("start_pools"):
         row.update(state="waiting", lines=0, why="its queue turn waits for two unfilled looks on a pool it may use")
         return row
@@ -1213,7 +1247,9 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                        why=rule.get("why") or
                        (f"strict keeps the cast as written; {p['class']} sets its bucket and patience"
                         if p["care"] == "strict" else
-                        f"{p['class']} sets its bucket and patience; {p['care']} admits these tiers; expiring room goes first"))
+                         f"{p['class']} sets its bucket and patience; {p['care']} admits these tiers; expiring room goes first"))
+            if pinned and not forced_accounts(p, problem["windows"], row):
+                return keep_pin()
             q = problem["language"]["tiers"]["acceptable"]["q"]
             row["break_even"] = f"waits at most {p['patience_hours'] * math.log2(1 / q):.2f} h for preferred over acceptable"
             row["to_change_it"] = ["care careful → preferred seats only"] if p["care"] != "strict" else []
@@ -1266,9 +1302,9 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                    why="its running allocation stands; a forecast or missing price never pauses it")
         if p["rule"].get("why"):
             row["why"] = p["rule"]["why"] + "; its cast stands"
-        if current_watch and row["lines"] > max(1, p["current"]["lines"]):
+        if current_forced and row["lines"] > max(1, p["current"]["lines"]):
             row["lines"] = min(row["lines"], max(1, p["current"]["lines"]))
-            row["why"] += "; its chosen account is on window watch; no increase there"
+            row["why"] += "; its chosen account is on window watch or at its hard cap; no increase there"
         row["seats"] = fit_line_counts(row["seats"], row["lines"])
         reserve_current(room, p, row)
     else:
@@ -1278,6 +1314,8 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                    why=f"{p['class']} patience and {p['care']} care: waits until {until_words} for {wait['for']}")
     q = problem["language"]["tiers"]["acceptable"]["q"]
     row["break_even"] = f"preferred versus acceptable breaks even at {p['patience_hours'] * math.log2(1 / q):.2f} h"
+    if pinned and row["state"] == "running" and not forced_accounts(p, problem["windows"], row):
+        return keep_pin()
     return row
 
 
@@ -1319,7 +1357,6 @@ def extras_pools(problem, room, rows):
         if not usable_queue:
             available[account] = windows
     return available
-
 
 
 # @beacon[
@@ -1365,7 +1402,6 @@ def greedy_fill(problem, *, fresh_logins=None):
     for p in ordered:
         row = next(r for r in rows if r["key"] == p["key"])
         cut = set(p["rule"].get("throttle_accounts", []))
-        active = active_accounts(p, problem["windows"])
         refused = cut - available.keys()
         if (refused and p["state"] == row["state"] == "running" and
                 row["lines"] == p["current"]["lines"] - 1):
@@ -1388,7 +1424,7 @@ def greedy_fill(problem, *, fresh_logins=None):
         if (not cut or not cut <= available.keys() or p["state"] != "running" or
                 row["state"] != "running" or p.get("hard") or p.get("hold_lines") is not None or
                 row["lines"] != p["current"]["lines"] - 1 or p["current"]["lines"] > p["max_lines"] or
-                active & set(p["rule"].get("watch", []) + p["rule"].get("hard", [])) or
+                forced_accounts(p, problem["windows"]) or
                 forbidden_assignments(p, p["current"])):
             continue
         # This keeps work already running, not a new fit or a new commitment.
@@ -1471,7 +1507,6 @@ def greedy_fill(problem, *, fresh_logins=None):
                             if next_event else None),
             "pools": pools, "programs": rows, "waiting": waiting, "due_next": [],
             "needs_you": needs, "options": [], "actions": [], "notes": []}
-
 
 
 def summary_headline(rows, needs):
@@ -1612,23 +1647,21 @@ def seat_choices(value):
 #   id=oc-allocator-loop@keep_stable,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps seat stand and payback separate from line rules; only a chosen account's watch forces a change and a stale running zero never creates a pause.,
+#   comment=Keeps seat stand and payback unless a proposal relieves an active watched or hard-capped account; unrelated limits and changes keep normal stability.,
 # ]
-def keep_stable(row, p, cfg, now):
-    """Hold seat changes unless a chosen account is watched, not an unused one."""
+def keep_stable(row, p, cfg, now, *, windows=()):
+    """Lift stability only for pauses or work removed from forced accounts."""
     current = p["current"]
     if forbidden_assignments(p, current):
         return row
     changed = (bool(seat_choices(row["seats"]) - seat_choices(current.get("seats"))) or
                bool(seat_choices(row.get("role_seats")) - seat_choices(current.get("role_seats"))))
-    forced = (row["state"] == "paused" or p["rule"].get("hard") or
-              active_accounts(p, []) & set(p["rule"].get("watch", [])))
+    forced = row["state"] == "paused" or bool(forced_accounts(p, windows, row))
     if changed and current.get("seats") and row["state"] == "running":
         since = current.get("since")
         stand = number(since) and now - since < cfg["seat_stand_hours"] * 3600
-        gain = seat_value(row, p, cfg["seat_stand_hours"]) - (
-            0 if forced else seat_value(current, p, cfg["seat_stand_hours"]))
-        if (stand and not forced) or gain <= cfg["kappa_line_hours"]:
+        gain = seat_value(row, p, cfg["seat_stand_hours"]) - seat_value(current, p, cfg["seat_stand_hours"])
+        if not forced and (stand or gain <= cfg["kappa_line_hours"]):
             row["lines"] = min(row["lines"], max(1, current["lines"]) if
                                p["state"] == "running" else current["lines"])
             row.update(seats=copy.deepcopy(current["seats"]), audit_level=current["audit_level"])
@@ -2401,10 +2434,10 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Debits caps and period-local credit once and accrues Extras only on granted accounts; journals actions with not-sent allocations unchanged and saves state last.,
+#   comment=Marks actionable starts before deciding; uses account-relieving stability and pin exceptions while preserving once-only spend and journaled action delivery.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
-    """Commit spend ids, period-local credit and account-specific Extras grants.
+    """Commit spend and Extras with actionable starts and local forced changes.
 
     Login actions precede program launches and never mutate program state.
     Fresh positive-work choices are separate from historical fallback. Steers
@@ -2478,7 +2511,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
         previous_ids[a["key"]] = a["id"]
     for row in allocation["programs"]:
         p = next(p for p in problem["programs"] if p["key"] == row["key"])
-        keep_stable(row, p, cfg, now)
+        keep_stable(row, p, cfg, now, windows=problem["windows"])
     perform_login_switches(record, path, problem, running, state, history, last, fresh_logins,
                           hard_accounts, crash=crash)
     for row in allocation["programs"]:
@@ -2529,13 +2562,14 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
         if change is None:
             continue
         row["steer"] = compose_steer(change)
-        exceptional = (change["verb"] == "pause" or p["rule"].get("hard") or p["rule"].get("watch") or
-                       bool(forbidden_assignments(p, p["current"])))
+        after = delivered_fields(row, p)
+        forced = forced_accounts(p, problem["windows"], {**row, **after})
+        exceptional = (change["verb"] == "pause" or bool(forced) or
+                        bool(forbidden_assignments(p, p["current"])))
         last_at = saved.get("last_steer_at")
         if not exceptional and number(last_at) and now - last_at < cfg["dwell_minutes"] * 60:
             row["changes"].append({"what": "the dwell holds this line", "applies_at": "next launch"})
             continue
-        after = delivered_fields(row, p)
         args = ["steer", change["program"], "--allocator", "--writes", "--file", "-", "--record"]
         ident = semantic_action("steer", p["key"], {"allocation": after, "verb": change["verb"]}, args)
         if ident == previous_ids.get(p["key"]):
@@ -2556,8 +2590,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                     seat_choices(after.get("role_seats")) - seat_choices(saved.get("role_seats"))):
                 saved["since"] = now
             saved.update(after, last_steer_at=now, wait=copy.deepcopy(action["wait"]))
-            if saved.get("pinned_until") and saved["pinned_until"] > now and (
-                    p["rule"].get("hard") or p["rule"].get("watch")):
+            if saved.get("pinned_until") and saved["pinned_until"] > now and forced:
                 saved["pinned_allocation"] = copy.deepcopy(after)
             saved["state"] = "paused" if row["state"] in {"paused", "waiting"} else row["state"]
         if action["attempted"] and crash:

@@ -1,6 +1,7 @@
 """G1 contract checks. External commands are recorded, never really invoked."""
 import copy
 import importlib
+import inspect
 import json
 from pathlib import Path
 import subprocess
@@ -920,6 +921,7 @@ def test_turn_measured_threshold_and_rising(fixture, hours, old, pauses):
     assert not p["programs"][0]["rule"].get("pause")
 
 
+
 @pytest.mark.parametrize("basis", ["stale", "estimate"])
 def test_stale_and_forecast_never_pause(fixture, basis):
     free_preferred(fixture)
@@ -954,6 +956,7 @@ def test_hard_cap_at_one_hundred_not_ninety_five(fixture, commit, pauses):
     fixture["prices"]["committed_p90"][fixture["windows"][0]["id"]] = commit
     p, _ = problem(fixture, state)
     assert (p["programs"][0]["rule"].get("pause") == "hard_cap") == pauses
+
 
 
 def test_program_cap_and_halt(fixture):
@@ -1070,6 +1073,149 @@ def test_sweep_look_passes_start_actionability_to_the_shared_gate(fixture, tmp_p
     needs = "\n".join(record["allocation"]["needs_you"])
     assert ("chatgpt:work:" in needs) is not expected
     assert p.get("can_act", True) is expected
+
+
+def sweep_forced_fixture(f, constraint):
+    facts = json.loads(FIXTURE.with_name("sweep-forced-0130.json").read_text())
+    f["now"] = facts["now"]
+    free_preferred(f)
+    watch = facts["window"]
+    if constraint == "hard":
+        watch["used"] = watch["limit"]
+        watch["in_flight_p90"] = 1
+    f["windows"].append(watch)
+    p = f["programs"]["programs"][0]
+    old_key = p["key"]
+    p.update(key=facts["key"], program=facts["key"], words=facts["words"], hard=True, hold_lines=2)
+    f["prices"]["programs"][p["key"]] = f["prices"]["programs"].pop(old_key)
+    chosen = p["ladders"]["implementers"]["seats"][0]
+    state = loop.initial_state()
+    state["programs"][p["key"]] = {
+        "state": "running", "lines": 1, "seats": {"implementers": [{**chosen, "lines": 1}]},
+        "role_seats": {}, "audit_level": "standard", "logins": {"chatgpt": "personal"},
+        "since": f["now"] - 60, "running_accounts": facts["running_accounts"],
+        "last_steer_at": f["now"] - 60}
+    state["pools"] = {w["account"]: {"ahead_hours_last": 1000} for w in f["windows"]}
+    return p, state
+
+
+def sweep_keep_stable(row, p, problem):
+    """Exercise behavior on the base too, not a new optional-argument error."""
+    kwargs = {"windows": problem["windows"]} if "windows" in inspect.signature(loop.keep_stable).parameters else {}
+    return loop.keep_stable(row, p, problem["language"]["defaults"], problem["now"], **kwargs)
+
+
+@pytest.mark.parametrize("constraint", ["watch", "hard"])
+def test_sweep_unused_forced_account_keeps_dwell(fixture, tmp_path, monkeypatch, constraint):
+    _, state = sweep_forced_fixture(fixture, constraint)
+    state.update(mode="acting", acting_on=["*"])
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw:
+                        {"exit_code": 0, "stdout": "", "stderr": ""})
+    record, after, _ = run_fixture(fixture, tmp_path, state=state)
+    p, row = record["problem"]["programs"][0], record["allocation"]["programs"][0]
+    assert p["rule"][constraint] == ["zai:main"]
+    assert not p["rule"].get("pause")
+    assert after["programs"][p["key"]]["lines"] == 1
+    assert {"what": "the dwell holds this line", "applies_at": "next launch"} in row["changes"]
+    assert not any(a["kind"] == "steer" for a in record["actions"])
+
+
+@pytest.mark.parametrize("constraint", ["watch", "hard"])
+def test_sweep_unused_forced_account_keeps_undo_pin(fixture, constraint):
+    p, state = sweep_forced_fixture(fixture, constraint)
+    saved = state["programs"][p["key"]]
+    saved.update(pinned_until=fixture["now"] + 3600,
+                 pinned_allocation=loop.allocation_fields(saved))
+    pr, _ = problem(fixture, state)
+    row = loop.greedy_fill(pr)["programs"][0]
+    assert row["lines"] == 1 and "undo pins" in row["why"]
+
+
+@pytest.mark.parametrize("constraint", ["watch", "hard"])
+def test_sweep_unused_forced_account_keeps_seat_stand(fixture, constraint):
+    _, state = sweep_forced_fixture(fixture, constraint)
+    pr, _ = problem(fixture, state)
+    p = pr["programs"][0]
+    p["rule"].update(watch=[], hard=[])
+    cheap = p["ladders"]["implementers"]["seats"][1]
+    p["current"].update(seats={"implementers": [{**cheap, "lines": 1}]}, logins={"zai": "main"},
+                        running_accounts=[])
+    p["running_accounts"] = ["zai:main"]
+    p["rule"][constraint] = ["chatgpt:personal"]
+    row = loop.row_template(p)
+    row.update(seats={"implementers": [p["ladders"]["implementers"]["seats"][0]]},
+               logins={"chatgpt": "personal"})
+    sweep_keep_stable(row, p, pr)
+    assert row["seats"] == p["current"]["seats"]
+
+
+@pytest.mark.parametrize("constraint", ["watch", "hard"])
+@pytest.mark.parametrize("relieves", [False, True])
+def test_sweep_active_limit_lifts_stand_only_for_a_relieving_change(fixture, constraint, relieves):
+    _, state = sweep_forced_fixture(fixture, constraint)
+    pr, _ = problem(fixture, state)
+    p, windows = pr["programs"][0], pr["windows"]
+    p["rule"].update(watch=[], hard=[])
+    p["rule"][constraint] = ["chatgpt:personal"]
+    p["running_accounts"] = ["chatgpt:personal"]
+    alternative = copy.deepcopy(p["ladders"]["implementers"]["seats"][0])
+    alternative.update(agent="sol61-fast-xhigh", seat="gpt-6.1-sol-fast@xhigh")
+    p["ladders"]["implementers"]["seats"].append(alternative)
+    p["prices"][alternative["seat"] + "|implementers"] = {
+        windows[0]["id"]: {"mean": .05 if relieves else .2, "p90": .05 if relieves else .2,
+                           "label": "measured"}}
+    row = loop.row_template(p)
+    row.update(lines=1, seats={"implementers": [alternative]}, logins={"chatgpt": "personal"})
+    sweep_keep_stable(row, p, pr)
+    assert row["seats"]["implementers"][0]["seat"] == (
+        alternative["seat"] if relieves else p["current"]["seats"]["implementers"][0]["seat"])
+
+
+@pytest.mark.parametrize("constraint", ["watch", "hard"])
+def test_sweep_unrelated_limit_does_not_overwrite_a_pin(fixture, tmp_path, monkeypatch, constraint):
+    p, state = sweep_forced_fixture(fixture, constraint)
+    state.update(mode="acting", acting_on=["*"])
+    saved = state["programs"][p["key"]]
+    saved["last_steer_at"] = fixture["now"] - 3600
+    pin = loop.allocation_fields(saved)
+    saved.update(pinned_until=fixture["now"] + 3600, pinned_allocation=copy.deepcopy(pin))
+    # A solver proposal need not have passed the greedy pin path. Test the
+    # delivery owner's pin update independently, with unchanged seats.
+    real_decide = loop.decide
+    def proposal(problem, last, **kwargs):
+        result = real_decide(problem, last, **kwargs)
+        result["programs"][0]["lines"] = 2
+        return result
+    monkeypatch.setattr(loop, "decide", proposal)
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw:
+                        {"exit_code": 0, "stdout": "", "stderr": ""})
+    _, after, _ = run_fixture(fixture, tmp_path, state=state)
+    assert after["programs"][p["key"]]["lines"] == 2
+    assert after["programs"][p["key"]]["pinned_allocation"] == pin
+
+
+@pytest.mark.parametrize("constraint", ["watch", "hard"])
+def test_sweep_relieving_an_active_limit_updates_the_pin_at_once(fixture, tmp_path, monkeypatch, constraint):
+    p, state = sweep_forced_fixture(fixture, constraint)
+    p["patience_hours"] = 0
+    state.update(mode="acting", acting_on=["*"])
+    fault = fixture["windows"][-1]
+    fault.update(id="chatgpt:personal/5h", account="chatgpt:personal", pool="chatgpt")
+    saved = state["programs"][p["key"]]
+    saved.update(pinned_until=fixture["now"] + 3600,
+                 pinned_allocation=loop.allocation_fields(saved))
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw:
+                        {"exit_code": 0, "stdout": "", "stderr": ""})
+    record, after, _ = run_fixture(fixture, tmp_path, state=state)
+    row = record["allocation"]["programs"][0]
+    assert any(a["kind"] == "steer" for a in record["actions"])
+    assert after["programs"][p["key"]]["pinned_allocation"] == loop.delivered_fields(
+        row, record["problem"]["programs"][0])
+    assert row["state"] == ("paused" if constraint == "hard" else "running")
+    if constraint == "watch":
+        assert row["logins"].get("zai") == "main"
+
+
 
 
 @pytest.mark.parametrize("projected,expected", [(89.999, 2), (90, 0)])
@@ -2855,6 +3001,7 @@ def test_hard_cap_pauses_lowest_first_not_every_program(fixture):
     pr, _ = problem(fixture, state)
     assert pr["programs"][1]["rule"].get("pause") == "hard_cap"
     assert not pr["programs"][0]["rule"].get("pause")
+
 
 
 def test_strict_never_sends_seat_or_audit_fields(fixture):
