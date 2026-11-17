@@ -1231,9 +1231,10 @@ def _text(tag, *, all_windows=False):
 #   id=oc-allocator-price@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The price verb reads saved inputs and emits one tag or an uncapped sweep; compact local text keeps every zero window named and --all-windows or JSON exposes the full detail.,
+#   comment=Prices the latest recorded ladder and role seats through the cockpit's shared plan projection or labels the first-seat fallback; explicit plans and uncapped sweeps keep compact complete local text or JSON.,
 # ]
 def main(argv=None):
+    """Price recorded choices by default, preserving explicit plans and the evaluator itself."""
     parser = argparse.ArgumentParser(prog="oc.sh allocator price", description=__doc__)
     parser.add_argument("--program", required=True)
     group = parser.add_mutually_exclusive_group()
@@ -1247,6 +1248,7 @@ def main(argv=None):
     parser.add_argument("--out")
     args = parser.parse_args(argv)
     try:
+        look, path = None, None
         if args.context:
             context = json.loads(Path(args.context).read_text(encoding="utf-8"))
         else:
@@ -1264,14 +1266,34 @@ def main(argv=None):
             compiled = compile_programs(saved, {}, str(AGENTS_DIR))
             program = next(p for p in compiled["programs"] if p["key"] == args.program)
             context["program"] = program
-        plan = json.loads(Path(args.plan).read_text(encoding="utf-8")) if args.plan else {
-            "program": args.program, "lines": program.get("hold_lines") or 1,
-            "audit_level": program.get("audit_level_fixed") or
-                           (program.get("audit_levels") or [{"level": "thorough"}])[0]["level"],
-            "final_audit": program.get("final_audit", False),
-            "seats": {name: copy.deepcopy(ladder["seats"][0]) for name, ladder in program.get("ladders", {}).items() if ladder.get("seats")},
-            "role_seats": {role: copy.deepcopy(override["seats"][0]) for role, override in program.get("role_overrides", {}).items() if override.get("seats")},
-        }
+        plan, plan_label = None, None
+        if args.plan:
+            plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+        elif look:
+            from oc_allocator_cockpit import _find_program, _plan, _problem, _program_index, _when
+            allocation = look.get("allocation") or {}
+            row = _find_program(args.program, allocation)
+            if row:
+                saved = _program_index(_problem(look, path) or look.get("compiled_programs") or
+                                       look.get("programs") or {}).get(row.get("key") or row.get("program"), program)
+                candidate = _plan(row, saved)
+                if any(s.get("seat") or s.get("agent") for choices in
+                       [*(candidate.get("seats") or {}).values(), *(candidate.get("role_seats") or {}).values()]
+                       for s in _choices(choices)):
+                    plan = candidate
+                    plan_label = "plan: as running at " + _when(allocation.get("look", look.get("look")))
+                    if allocation.get("mode") == "dry_run":
+                        plan_label += " (recorded dry-run proposal; not an observed change)"
+        if plan is None:
+            plan = {
+                "program": args.program, "lines": program.get("hold_lines") or 1,
+                "audit_level": program.get("audit_level_fixed") or
+                               (program.get("audit_levels") or [{"level": "thorough"}])[0]["level"],
+                "final_audit": program.get("final_audit", False),
+                "seats": {name: copy.deepcopy(ladder["seats"][0]) for name, ladder in program.get("ladders", {}).items() if ladder.get("seats")},
+                "role_seats": {role: copy.deepcopy(override["seats"][0]) for role, override in program.get("role_overrides", {}).items() if override.get("seats")},
+            }
+            plan_label = "default plan: each ladder's first seat"
         plan.setdefault("program", args.program)
         if args.vary:
             axes = {}
@@ -1319,6 +1341,9 @@ def main(argv=None):
             result = price(plan, context)
         text = (json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) if args.json else
                 _text(result, all_windows=args.all_windows))
+        if plan_label and not args.json:
+            text = (("base " if args.vary else "") + plan_label +
+                    ("; the listed axes replace those fields" if args.vary else "") + "\n" + text)
         if args.out:
             Path(args.out).write_text(text + "\n", encoding="utf-8")
         else:

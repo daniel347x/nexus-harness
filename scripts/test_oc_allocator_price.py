@@ -728,6 +728,49 @@ def test_display18_price_rows_round_and_name_zero_windows_without_losing_unknown
     assert tag == before
 
 
+def test_display18_price_uses_the_shared_recorded_plan_not_first_seats(context, tmp_path, monkeypatch, capsys):
+    import oc_allocator_cockpit as cockpit
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    recorded = copy.deepcopy(context["program"])
+    actual = selected("glm-5.3@max", "zai", lines=2)
+    recorded["ladders"]["implementers"]["seats"].append(actual)
+    recorded.update(audit_level_fixed="standard", current={"seats": {"implementers": [actual]}})
+    row = {"key": "[ap:P]", "lines": 2, "audit_level": None, "seats": {
+        "prompts": copy.deepcopy(recorded["ladders"]["prompts"]["seats"][0])}}
+    look = {"allocation": {"look": context["now"], "mode": "dry_run", "programs": [row]},
+            "problem": {"programs": [recorded]}, "evaluator_context": context}
+    (tmp_path / "look.json").write_text(json.dumps(look))
+    (tmp_path / "state.json").write_text(json.dumps({"last_allocation": "look.json"}))
+    before = copy.deepcopy(look)
+    expected = cockpit._plan(row, recorded)
+    calls = []
+    shared = cockpit._plan
+    def projection(*args, **kwargs):
+        calls.append(copy.deepcopy(args))
+        return shared(*args, **kwargs)
+    monkeypatch.setattr(cockpit, "_plan", projection)
+    assert price.main(["--program", "[ap:P]", "--json"]) == 0
+    tag = json.loads(capsys.readouterr().out)
+    assert tag["plan"] == expected
+    assert calls and tag["plan"]["seats"]["implementers"][0]["seat"] == "glm-5.3@max"
+    assert tag["plan"]["audit_level"] == "standard"
+    monkeypatch.setattr(price, "price", lambda *args: tag)
+    assert price.main(["--program", "[ap:P]"]) == 0
+    text = capsys.readouterr().out
+    assert "plan: as running at " + cockpit._when(context["now"]) in text
+    assert "dry-run proposal" in text
+    assert json.loads((tmp_path / "look.json").read_text()) == before
+
+
+def test_display18_price_labels_the_default_without_recorded_seats(context, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    (tmp_path / "context.json").write_text(json.dumps(context))
+    assert price.main(["--program", "[ap:P]", "--context", str(tmp_path / "context.json")]) == 0
+    text = capsys.readouterr().out
+    assert "default plan: each ladder's first seat" in text
+    assert "gpt-test@max" in text
+
+
 def test_price_main_answers_help():
     with pytest.raises(SystemExit) as result:
         price.main(["--help"])
