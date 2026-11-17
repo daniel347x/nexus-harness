@@ -1637,10 +1637,10 @@ def extras_pools(problem, room, rows):
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Offers unchanged buckets and six-hour Extras in queue order with POOLS display words; mixed-look previews reserve no new work or start slot and never close acting programs' spare room.,
+#   comment=Offers unchanged buckets and Extras with POOLS words and causal readings; next change names only wait ends or binding resets and mixed-look previews make no real claims.,
 # ]
 def greedy_fill(problem, *, fresh_logins=None):
-    """Fill real claims with shared pool words; previews never book proposed work."""
+    """Fill unchanged claims and explain causal readings and the next relevant event."""
     room = FillRoom(problem)
     fresh = {}
     rows, needs, started = [], [], set()
@@ -1770,11 +1770,25 @@ def greedy_fill(problem, *, fresh_logins=None):
                          for w in current[:1])
             needs.append(f"{account}: {amount:.4g} {current[0]['unit']} of room would expire; nothing queued can use it")
     waiting = [{"key": r["key"], **r["wait"]} for r in rows if r["wait"]]
-    dated_changes = [(r["wait"]["until"], r["words"], r["wait"]["for"]) for r in rows
-                     if r["wait"] and number(r["wait"].get("until"))]
-    resets = [(w["resets_at"], w["account"], f"{w['account']} resets") for w in problem["windows"]
-              if number(w.get("resets_at")) and w["resets_at"] > problem["now"]]
-    next_event = min(dated_changes + resets, default=None)
+    events = [(r["wait"]["until"], f"{r['words']}'s {r['wait']['reason'].replace('_', ' ')} wait ends",
+               r["wait"]["for"]) for r in rows if r["wait"] and
+              number(r["wait"].get("until")) and r["wait"]["until"] > problem["now"]]
+    for row in rows:
+        for w in problem["windows"]:
+            if (w["id"] not in row.get("binding_windows", []) or
+                    not number(w.get("resets_at")) or w["resets_at"] <= problem["now"] or
+                    window_stale(w, problem["now"]) or
+                    (row.get("wait") or {}).get("until") == w["resets_at"]):
+                continue
+            change = ("its wait can be reconsidered" if row.get("wait") else
+                      "its line limit is reconsidered")
+            events.append((w["resets_at"], f"{w['account']}'s {w.get('period') or w['kind']} bucket resets"
+                           f" → {row['words']}: {change}", "this window bound its last choice"))
+    next_at = min((event[0] for event in events), default=None)
+    next_event = ({"at": next_at,
+                   "what": "; ".join(dict.fromkeys(e[1] for e in events if e[0] == next_at)),
+                   "why": "; ".join(dict.fromkeys(e[2] for e in events if e[0] == next_at))}
+                  if next_at is not None else None)
     pools = []
     from oc_allocator_cockpit import _landing_basis
     for w in problem["windows"]:
@@ -1791,8 +1805,7 @@ def greedy_fill(problem, *, fresh_logins=None):
     return {"schema": "seat-allocation/2", "look": problem["now"], "mode": "dry_run", "decider": "greedy",
             "inputs_sha256": digest(problem),
             "headline": summary_headline(rows, needs),
-            "next_change": ({"at": next_event[0], "what": next_event[1], "why": next_event[2]}
-                            if next_event else None),
+            "next_change": next_event,
             "pools": pools, "programs": rows, "waiting": waiting, "due_next": [],
             "needs_you": needs, "options": [], "actions": [], "notes": []}
 

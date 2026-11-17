@@ -201,6 +201,44 @@ def test_display18_records_the_window_that_sets_patience(fixture):
     assert row.get("binding_windows") == [fixture["windows"][0]["id"]]
 
 
+def test_display18_next_change_ignores_unused_resets_and_names_the_wait(fixture):
+    free_preferred(fixture)
+    unused = copy.deepcopy(fixture["windows"][1])
+    unused.update(id="kimi:main/five_hour", account="kimi:main", pool="kimi",
+                  kind="five_hour", used=0, resets_at=fixture["now"] + 60, seconds=18000)
+    fixture["windows"].append(unused)
+    pr, _ = problem(fixture, seeded(fixture, running=True))
+    p = pr["programs"][0]
+    until = fixture["now"] + 7200
+    p["rule"].update(pause="turn", until=until, account="zai:main",
+                     binding_windows=["zai:main/weekly"], why="zai:main is ahead of its line")
+    event = loop.greedy_fill(pr)["next_change"]
+    assert event["at"] == until
+    assert p["words"] in event["what"] and "wait ends" in event["what"]
+    assert "kimi" not in event["what"] + event["why"]
+
+
+def test_display18_next_change_names_a_binding_reset_not_every_pool(fixture):
+    free_preferred(fixture)
+    state = seeded(fixture, running=True)
+    wid = fixture["windows"][0]["id"]
+    fixture["windows"][1]["resets_at"] = fixture["now"] + 60
+    state["programs"]["[ap:EXAMPLE]"].update(
+        lines=2, running_accounts=["chatgpt:personal"], credit_hours={wid: -5},
+        credit_rates={wid: 1}, credit_at_last_change={wid: 0})
+    pr, _ = problem(fixture, state)
+    event = loop.greedy_fill(pr)["next_change"]
+    assert event["at"] == fixture["windows"][0]["resets_at"]
+    assert "chatgpt:personal" in event["what"] and "line limit" in event["what"]
+    assert pr["programs"][0]["words"] in event["what"]
+
+
+def test_display18_no_next_change_when_only_unused_room_resets(fixture):
+    fixture["programs"]["programs"][0]["hold"] = True
+    pr, _ = problem(fixture)
+    assert loop.greedy_fill(pr)["next_change"] is None
+
+
 def test_selected_entry_without_start_yields_pool_to_next(real_pace_fixture, tmp_path, monkeypatch):
     f = real_pace_fixture
     duplicate_program(f)
