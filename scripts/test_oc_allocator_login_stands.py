@@ -8,7 +8,7 @@ import pytest
 
 import oc_allocator_loop as loop
 import oc_allocator_plan as plan
-from test_oc_allocator_loop import fixture, isolated, login_fixture, problem
+from test_oc_allocator_loop import fixture, isolated, login_fixture, problem, command_result
 
 
 def stand_problem(f, *, debt=0, paused=False):
@@ -47,6 +47,7 @@ def install_solver(monkeypatch, solve):
 @pytest.mark.parametrize("held_lines", [0, 1, 2])
 def test_stand_compares_actual_lines_and_names_each_loss(fixture, monkeypatch, held_lines):
     pr, _ = stand_problem(fixture)
+    pr["programs"][0]["max_lines"] = pr["programs"][0]["rule"]["lines"] = 2
     calls = []
     def solve(candidate, **kwargs):
         held = "claude:third" in candidate["programs"][0]["rule"]["hard"]
@@ -196,3 +197,53 @@ def test_stand_native_partial_period_counterexample_does_not_force(fixture, monk
     assert answer["programs"][0]["logins"]["claude"] == "personal"
     assert fresh["[ap:EXAMPLE]"]["claude"] == "personal"
     assert stand["comparison"]["losses"] == []
+
+
+@pytest.mark.parametrize("cause", ["bucket", "hard cap", "paced line"])
+def test_stand_real_move_names_lost_lines_and_rearms(fixture, monkeypatch, tmp_path, cause):
+    pr, state = stand_problem(fixture, debt=-24 if cause == "bucket" else 0, paused=True)
+    if cause != "bucket":
+        # Rebuild native rules, just as a look does, with the captured limit.
+        personal = next(w for w in fixture["windows"] if w["account"] == "claude:personal")
+        if cause == "hard cap":
+            personal["used"] = 99
+            fixture["prices"]["committed_p90"][personal["id"]] = 2
+        else:
+            elapsed = (personal["seconds"] - personal["resets_at"] + fixture["now"]) / 3600
+            personal["used"] = .95 * personal["limit"] * (elapsed + 4) / (personal["seconds"] / 3600)
+        pr, _ = problem(fixture, state)
+        loop.apply_login_stands(pr, state, {"claude_default_for_new_work": "personal"})
+    fresh = {}
+    answer = loop.decide(pr, None, fresh_logins=fresh)
+    stand = pr["login_stability"]["claude"]
+    assert stand["forced"] and not stand["held"]
+    assert stand["comparison"]["losses"][0]["unheld_lines"] == 1
+    assert stand["comparison"]["losses"][0]["held_lines"] == 0
+    assert "would wait (0 instead of 1 lines)" in stand["why"]
+    assert pr["programs"][0]["words"] in stand["why"]
+    if cause == "hard cap":
+        assert "hard cap" in stand["why"]
+    elif cause == "paced line":
+        assert "paced line" in stand["why"]
+    calls = []
+    def switched(args, text=""):
+        calls.append(args)
+        assert args == ["claude_accounts", "use", "third", "--json"]
+        return command_result({"action": "default_only", "changed": True,
+                               "restarted": False, "account": {"label": "third"}})
+    monkeypatch.setattr(loop, "_launch", switched)
+    record = {"look": pr["now"], "actions": [], "allocation": answer}
+    answer["mode"] = "acting"
+    loop.perform_login_switches(record, tmp_path / "look.json", pr,
+                                {"claude_default_for_new_work": "personal"},
+                                state, [], {}, fresh, set())
+    assert len(calls) == 1
+    assert state["login_stands"]["claude"] == {"selected": "third", "since": pr["now"]}
+    assert stand["why"] in record["actions"][0]["why"]
+    # Reading the confirmed destination on the next look keeps that exact age.
+    later = copy.deepcopy(pr)
+    later["now"] += 900
+    later.pop("login_stability")
+    loop.apply_rules(later, state)
+    loop.apply_login_stands(later, state, {"claude_default_for_new_work": "third"})
+    assert later["login_stability"]["claude"]["until"] == pr["now"] + 6 * 3600
