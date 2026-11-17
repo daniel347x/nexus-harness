@@ -265,6 +265,36 @@ test('U32: the phone resolves its Refine model and parts through the one resolve
   assert.equal(f.bodies[2].model,'claude-opus-5-5','no saved model: the shared default, no longer the list head');
 });
 
+test('U32: stored valid phone settings reach the request, an invalid one runs the default and says so', async()=>{
+  const f=phoneFixture();
+  f.store.set('refine_think_level','high');
+  f.store.set('pane_refine_output_tokens','16384');
+  await f.refine('stored settings');
+  assert.equal(f.bodies[0].output_config.effort,'high');
+  assert.equal(f.bodies[0].max_tokens,16384);
+  const bad=phoneFixture();
+  bad.store.set('refine_think_level','nope');
+  await bad.refine('invalid thinking');
+  assert.equal(bad.bodies[0].output_config.effort,'medium');
+  assert.match(bad.el('m-status').textContent,/invalid saved settings/);
+});
+
+test('U32: a settings change while the phone job is held does not change that job\'s request', async()=>{
+  const f=phoneFixture({hold:true});
+  f.store.set('refine_think_level','high');
+  f.store.set('pane_refine_output_tokens','16384');
+  const pending=f.run('held words');
+  await f.untilProvider();
+  f.store.set('refine_think_level','max');
+  f.store.set('refine_anthropic_model','claude-sonnet-5');
+  f.store.set('pane_refine_output_tokens','4096');
+  f.release();
+  assert.equal(await pending,'applied');
+  assert.equal(f.bodies[0].model,'claude-opus-5-5');
+  assert.equal(f.bodies[0].output_config.effort,'high');
+  assert.equal(f.bodies[0].max_tokens,16384);
+});
+
 test('U32: a saved phone history budget is the resolver\'s, and a fresh one stays 51200', async()=>{
   const saved=phoneFixture();
   saved.store.set('refine_history_mode','budgeted');
