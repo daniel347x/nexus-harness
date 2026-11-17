@@ -4514,15 +4514,15 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
 #   id=oc-allocator-loop@read_telemetry,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads overlapped calls and Stage 1 reports on one read-only snapshot; adapted programs alone receive the fourteen-day demand report with their recorded exposure and attributed roles.,
+#   comment=Prepares ordered rows fits rates and both run partitions once on one read-only snapshot; every report including demand shares it while the reserve retains its own interval fit and prices.,
 # ]
 def read_telemetry(programs, since, now, *, exposure=None):
     """Only Stage 1 functions query and price the read-only ledger.
 
     [ap:MSRRLF] permits B's private priced-cell seam until it gains a public
     function: overlapped calls retain their ids and use the long-window quota fit.
-    Demand uses the same snapshot and each compiled block's own priors and
-    constants. Before its telemetry reader lands the adapter uses those priors.
+    Demand uses the same prepared snapshot and each compiled block's own priors
+    and constants. Raw speed members and reserve prices remain independent.
     """
     import sqlite3
     from contextlib import closing
@@ -4531,13 +4531,13 @@ def read_telemetry(programs, since, now, *, exposure=None):
             ).resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
-        fits = telemetry._pool_fits(telemetry.quota_fits(db, now - 14 * 86400, now))
-        cells = telemetry._priced(telemetry._rows(db, since, now), fits)
-        result = {"rates": telemetry.seat_rates(db, now - 14 * 86400, now),
-                "speed": telemetry.seat_speed(db, now - 14 * 86400, now),
-                "multipliers": telemetry.program_multipliers(db, now - 14 * 86400, now),
-                "priced_cells": cells,
-                "reserve": telemetry.daily_reserve(db, now - 7 * 86400, now)}
+        prepared = telemetry.prepare_snapshot(db, now - 14 * 86400, now,
+                                               cells_since=since, reserve_since=now - 7 * 86400)
+        result = {"rates": telemetry.seat_rates(db, now - 14 * 86400, now, prepared=prepared["long"]),
+                "speed": telemetry.seat_speed(db, now - 14 * 86400, now, prepared=prepared["long"]),
+                "multipliers": telemetry.program_multipliers(db, now - 14 * 86400, now, prepared=prepared["long"]),
+                "priced_cells": prepared["priced_cells"],
+                "reserve": telemetry.daily_reserve(db, now - 7 * 86400, now, prepared=prepared["reserve"])}
         demand_programs = {}
         norm = lambda value: str(value).replace("-", " ").replace("_", " ").casefold()
         for p in programs.get("programs", []):
@@ -4553,7 +4553,7 @@ def read_telemetry(programs, since, now, *, exposure=None):
         reader = getattr(telemetry, "program_demand", None)
         if demand_programs and reader is not None:
             result["demand"] = reader(db, now - 14 * 86400, now,
-                                      programs=demand_programs, exposure=exposure or {})
+                                      programs=demand_programs, exposure=exposure or {}, prepared=prepared["long"])
         return result
 
 
