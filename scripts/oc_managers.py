@@ -15,14 +15,14 @@ A conversation is found by the Manager-Session number in its title or labels (oc
 When several carry one number, the most recently active one is shown and the output says so.
 
 Steering between Managers (Dan's rules; `oc.sh steer --manager` enforces them with steer_rule, on this same state):
-  · a sub-session, open or closed, may steer any OPEN sub-session of any number, and the CURRENT primary
-  · the current primary may steer any open sub-session, and a CLOSED one, which the message tells to reopen
-  · the only lockout: one primary steering another (an older primary is still a primary)
+  · any Manager session may steer any other Manager session: current or older primary, open or closed sub-session
+  · an older primary target gets a status line naming the current Manager; a closed sub-session gets its page status
+  · only the current primary's message tells a closed sub-session to reopen first, then proceed
   · any known non-Manager session (a Conductor, a worker, lead seat or helper, a Manager's fork, a session known only
-    by its id) has a sub-session's rights and never rules; a conversation known not to be a Manager never acts as one
-    (its --session)
-  · refused: a closed sub-session or an older primary steered by anyone else (a sub-session is shown the command to
-    steer the current Manager instead); a folded page (it cannot be reopened); yourself; an unknown sender or target
+    by its id) may steer the current primary or open sub-sessions only and never rules; a conversation known not to
+    be a Manager never acts as one (its --session)
+  · refused: a folded page (it cannot be reopened); yourself; an unknown sender, target or current Manager; a target
+    whose conversation cannot be found. A non-Manager's closed or older target is pointed at the current Manager
 The Manager on duty (bare `oc.sh steer --manager`, current_target): the program inbox (an open sub-session of any primary
 whose page carries #mgr-inbox; several: the most recent by session number, with a warning; a closed page never), else
 the current primary, saying no inbox is open; neither reachable → refused, nothing sent. `--manager primary` is the
@@ -440,12 +440,13 @@ def classify(state: dict, sid: str) -> dict:
 #   id=oc-managers@steer_rule,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Dan's rules for one session steering a Manager, read off manager_state: a sub-session (open or closed) → any open sub-session and the current primary; the current primary → any open sub-session, and a closed one told to reopen; one primary → another primary is the only lockout. Any known non-Manager (`who`: a Conductor, a worker, lead seat or helper, a Manager's fork, a session known only by its id) has a sub-session's rights. Refused: closed or older targets of anyone else (a sub-session or Conductor is pointed at the current Manager), folded pages, yourself, an unknown sender or current Manager.,
+#   comment=Shared Manager steering policy: any Manager session may message any other current or older primary or open or closed sub-session. Older and closed targets get plain status lines; only the current primary tells a closed target to reopen. Known non-Managers retain current-primary and open-sub-session access only. Refused: yourself, unknown sender or current Manager, nonexistent primary targets and folded pages. Conversation lookup is checked by the delivery route.,
 # ]
 def steer_rule(state: dict, sender: str | None, target: str, who: dict | None = None) -> dict:
-    """→ {allowed, short, why, reopen, instead}: `reopen` = a closed sub-session the current primary tells to reopen;
-    `instead` = the current Manager's number when steering it instead is the advice. `who` = the caller's identity when
-    it is not a Manager (caller_identity): the sender is then that session, not a Manager-Session number."""
+    """Any Manager may message another Manager, including older primaries and closed sub-sessions.
+    → {allowed, short, why, reopen, instead}: `reopen` only tells a closed target of the current primary to reopen;
+    other older or closed targets get status notes from the delivery route. `instead` advises a non-Manager to use
+    the current Manager. `who` is a non-Manager caller's identity: its access stays current primary or open sub-sessions."""
     cur = state.get("current")
 
     def out(allowed, short, why, reopen=False, instead=None):
@@ -454,8 +455,9 @@ def steer_rule(state: dict, sender: str | None, target: str, who: dict | None = 
     if cur is None:
         return out(False, "UNKNOWN", "the current Manager is UNKNOWN (the Manager Sessions Dock could not be read), so "
                                      "the steering rules cannot be applied")
-    if kind_of(who) in NON_MANAGER:
-        s, t = {"id": None, "kind": "sub", "state": "open"}, classify(state, target)   # a sub-session's rights
+    non = kind_of(who) in NON_MANAGER
+    if non:
+        s, t = {"id": None, "kind": "sub", "state": "open"}, classify(state, target)
     elif not norm(sender):
         return out(False, "sender unknown", "who is sending is unknown: pass --session NNN (a sub-session: NNN-x)")
     else:
@@ -467,23 +469,22 @@ def steer_rule(state: dict, sender: str | None, target: str, who: dict | None = 
         if t["state"] == "newer":
             return out(False, "no such session", f"there is no Manager-Session-{them}: the newest Manager-Session Dock "
                                                   f"is {cur}")
-        if s["kind"] == "primary":
-            return out(False, "lockout", f"one primary Manager never steers another (Manager-Session-{me} → {them}); "
-                                         "that is the only lockout")
         if t["state"] == "current":
             return out(True, "current Manager", f"Manager-Session-{them} is the current Manager")
-        return out(False, "no longer current", f"could not steer Manager-Session-{them}: it is no longer the current "
-                                               f"Manager ({cur} is)", instead=cur)
+        if non:
+            return out(False, "no longer current", f"could not steer Manager-Session-{them}: it is no longer the current "
+                                                   f"Manager ({cur} is)", instead=cur)
+        return out(True, "older Manager", f"Manager-Session-{them} is no longer the current Manager "
+                                          f"(Manager-Session-{cur} is)")
     if t["state"] == "open":
         return out(True, "open", f"sub-session {them} is open (🟢)")
     if t["state"] == "closed":
+        if non:
+            return out(False, "closed", f"could not steer sub-session {them}: it is closed (🔚)", instead=cur)
         if s["kind"] == "primary" and s["state"] == "current":
             return out(True, "closed: told to reopen", f"sub-session {them} is closed (🔚): the message tells it to "
                                                          "reopen, then proceed", reopen=True)
-        if s["kind"] == "sub":
-            return out(False, "closed", f"could not steer sub-session {them}: it is closed (🔚)", instead=cur)
-        return out(False, "closed", f"sub-session {them} is closed (🔚), and only the current Manager ({cur}) tells a "
-                                    "closed sub-session to reopen")
+        return out(True, "closed", f"sub-session {them} is closed (🔚): the message includes its page status")
     return out(False, "folded", f"sub-session {them} has no open or closed page: it is folded, and a folded page cannot "
                                 "be reopened (or it never existed); `oc.sh session sub` starts a fresh one",
                instead=cur if s["kind"] == "sub" else None)
@@ -657,8 +658,8 @@ def you_line(state: dict) -> str:
         return f"You: Manager-Session-{c['id']}, {role_of(classify(state, c['id']))} (by {c['how']}){down}"
     if kind_of(c) in NON_MANAGER:
         unread = " (its own record could not be read, so it is known by its id)" if c.get("unread") else ""
-        return (f"You: {c.get('label') or c['conversation']} ({c['conversation']}, not a Manager{unread}): a "
-                "sub-session's rights toward Managers, never a ruling; bare --manager reaches the Manager on duty "
+        return (f"You: {c.get('label') or c['conversation']} ({c['conversation']}, not a Manager{unread}): "
+                "current primary or open sub-sessions only, never a ruling; bare --manager reaches the Manager on duty "
                 "(Programs ask, above)")
     if c.get("manager") and c.get("numbers"):
         why = f"{c['conversation']} carries several numbers ({', '.join(c['numbers'])})"

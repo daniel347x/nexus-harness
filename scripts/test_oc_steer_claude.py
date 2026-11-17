@@ -395,12 +395,12 @@ def test_a_claude_worker_waiting_on_its_helper_in_background_takes_the_steer(ste
 
 # ------------------------------------------------------------------------------------ steering a Manager conversation
 
-def managers(env, monkeypatch) -> dict[str, str]:
-    """Claude Manager conversations on the fake host for 260 (the current primary), 260-a (open), 258-b (closed) and
-    259 (an older primary), and oc_managers' state over them (pages and Docks faked) → {number: execution id}."""
+def managers(env, monkeypatch, *, current="260", older="259") -> dict[str, str]:
+    """Fake Manager conversations and directory: current and older primaries, another older primary, open and closed
+    sub-sessions → {number: execution id}. Defaults are current 260 and older 259."""
     import oc_managers
     ids, convs = {}, {}
-    for n, num in ((21, "260"), (22, "260-a"), (23, "258-b"), (24, "259")):
+    for n, num in ((21, current), (22, "260-a"), (23, "258-b"), (24, older), (25, "258"), (26, "259-a")):
         rec = live(n, role="Manager", primary_turn_open=False, last_input_uuid="m1", socket=None,
                    labels={"title": f"Manager-Session-{num}"})
         env.host.records[rec["execution_id"]] = rec
@@ -411,7 +411,8 @@ def managers(env, monkeypatch) -> dict[str, str]:
         {"name": "[ap:PG260A] 🟢 Sub-session 260-a · Residue + Board", "uuid": "u-260a"},
         {"name": "[ap:PG258B] 🔚 Sub-session 258-b · Residue + Board", "uuid": "u-258b"},
         {"name": "[ap:PG259A] 🔚 Sub-session 259-a · Residue + Board", "uuid": "u-259a"}])
-    state = oc_managers.assemble((260, {"uuid": "dock-260-0000"}), pages, convs, {"claude": True, "opencode": True},
+    state = oc_managers.assemble((int(current), {"uuid": f"dock-{current}-0000"}), pages, convs,
+                                 {"claude": True, "opencode": True},
                                  {"conversation": None, "backend": None, "manager": None, "numbers": []})
 
     async def fixed(**k):
@@ -451,28 +452,101 @@ def test_the_current_manager_tells_a_closed_sub_session_to_reopen(steer_env, mon
     assert steer_env.recorded[0][1]["parent"] == "5ab0d0c0-0000-4000-8000-000000000258"   # its sub-Dock
 
 
-@pytest.mark.parametrize("sender, target, words", [
-    ("258-b", "259-a", "could not steer sub-session 259-a: it is closed (🔚)"),
-    ("260-a", "259", "could not steer Manager-Session-259: it is no longer the current Manager (260 is)"),
+@pytest.mark.parametrize("sender, target", [
+    ("258-b", "259-a"), ("260-a", "258-b"), ("259", "258-b"),
 ])
-def test_a_refused_sub_session_is_shown_the_command_to_steer_the_current_manager(steer_env, monkeypatch, sender,
-                                                                                    target, words):
+def test_other_managers_reach_closed_sub_sessions_with_status_but_no_reopen_instruction(steer_env, monkeypatch,
+                                                                                       sender, target):
     managers(steer_env, monkeypatch)
-    code, out = steer(steer_env, program=None, manager=target, session=sender)
-    assert code == 1 and f"REFUSED: {words}. Nothing sent." in out
-    assert f"oc.sh steer --manager 260 --session {sender} --file {steer_env.steer_file} --rules" in out
+    code, out = steer(steer_env, program=None, manager=target, session=sender, rules=False, asks=True)
+    assert code == 0, out
+    message, = steer_env.host.sent
+    assert message.startswith(f"Manager-Session-{sender} writes: You are sub-session {target}, and your page ")
+    assert f"is 🔚 closed.\n\n{STEER_TEXT}" in message and "Reopen" not in message
+    assert "is closed (🔚): the message includes its page status" in out
+    assert message.endswith(f"(from Manager-Session-{sender}, not Dan; reply with oc.sh steer --manager {sender})")
+
+
+@pytest.mark.parametrize("sender, target", [
+    ("259", "260"), ("260", "259"), ("259", "258"), ("260-a", "259"), ("258-b", "259"),
+])
+def test_managers_reach_current_and_older_primaries_with_honest_labels(steer_env, monkeypatch, sender, target):
+    managers(steer_env, monkeypatch)
+    code, out = steer(steer_env, program=None, manager=target, session=sender, rules=False, asks=True)
+    assert code == 0 and "acknowledged" in out, out
+    message, = steer_env.host.sent
+    assert message.startswith(f"Manager-Session-{sender} writes: ")
+    assert message.endswith(f"(from Manager-Session-{sender}, not Dan; reply with oc.sh steer --manager {sender})")
+    if target != "260":
+        assert f"You are Manager-Session-{target}, no longer the current Manager; Manager-Session-260 is current." in message
+        assert f"rule: Manager-Session-{target} is no longer the current Manager (Manager-Session-260 is)" in out
+    else:
+        assert message == (f"Manager-Session-{sender} writes: {STEER_TEXT} "
+                           f"(from Manager-Session-{sender}, not Dan; reply with oc.sh steer --manager {sender})")
+
+
+def test_manager_300_can_message_301_while_301_is_current(steer_env, monkeypatch):
+    ids = managers(steer_env, monkeypatch, current="301", older="300")
+    state = asyncio.run(oc_managers.manager_state())
+    state["caller"] = {"conversation": ids["300"], "backend": "claude", "manager": True, "kind": "manager",
+                       "numbers": ["300"]}
+    code, out = steer(steer_env, program=None, manager="301", session="300", rules=False, asks=True)
+    assert code == 0 and "acknowledged" in out and "REFUSED" not in out, out
+    assert steer_env.host.sent == [f"Manager-Session-300 writes: {STEER_TEXT} (from Manager-Session-300, not Dan; "
+                                   "reply with oc.sh steer --manager 300)"]
+
+
+def test_an_older_primarys_record_lands_in_its_own_dock_not_the_current_one(steer_env, monkeypatch):
+    ids = managers(steer_env, monkeypatch)
+    reads = []
+
+    async def children(wf, handle):
+        reads.append(handle)
+        return {}, [{"name": "Manager-Session-260 #wfy-ns--local", "uuid": "dock-260-0000"},
+                    {"name": "Manager-Session-259 #wfy-ns--local", "uuid": "dock-259-0000"}]
+    monkeypatch.setattr(oc_steer, "cached_children", children)
+    code, out = steer(steer_env, program=None, manager="259", session="260", rules=False, asks=True, record=True)
+    assert code == 0, out
+    assert reads == [oc_managers.MANAGER_SESSIONS_DOCK]
+    (args, kwargs), = steer_env.recorded
+    assert args[3] == ids["259"] and kwargs["parent"] == "dock-259-0000"
+    assert "recorded under Manager-Session-259's Dock dock-259" in out
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_an_unavailable_older_dock_never_borrows_the_current_dock(steer_env, monkeypatch, unreadable):
+    managers(steer_env, monkeypatch)
+
+    async def children(wf, handle):
+        if unreadable:
+            raise RuntimeError("Workflowy unavailable")
+        return {}, [{"name": "Manager-Session-260 #wfy-ns--local", "uuid": "dock-260-0000"}]
+    monkeypatch.setattr(oc_steer, "cached_children", children)
+    state = asyncio.run(oc_managers.manager_state())
+    parent, where = asyncio.run(oc_steer.manager_record_home(state, oc_managers.classify(state, "259")))
+    assert parent is None and where == "Manager-Session-259's Dock ?"
+    code, out = steer(steer_env, program=None, manager="259", session="260", rules=False, asks=True)
+    assert code == 0 and len(steer_env.host.sent) == 1, out
+
+
+def test_manager_targets_still_need_a_conversation_and_refuse_folded_pages(steer_env, monkeypatch):
+    managers(steer_env, monkeypatch)
+    state = asyncio.run(oc_managers.manager_state())
+    state["conversations"] = {cid: c for cid, c in state["conversations"].items() if c["numbers"] != ["259-a"]}
+    code, out = steer(steer_env, program=None, manager="259-a", session="258-b")
+    assert code == 1 and "no conversation carries Manager-Session-259-a" in out
+    code, out = steer(steer_env, program=None, manager="257-z", session="260")
+    assert code == 1 and "a folded page cannot be reopened" in out
     assert steer_env.host.sent == [] and steer_env.host.steered == []
 
 
-def test_one_primary_never_steers_another_and_a_manager_sid_meets_the_same_rules(steer_env, monkeypatch):
+def test_a_manager_sid_meets_the_same_rules_and_still_refuses_yourself(steer_env, monkeypatch):
     ids = managers(steer_env, monkeypatch)
-    code, out = steer(steer_env, program=None, manager="260", session="259")
-    assert code == 1 and "that is the only lockout" in out and "instead" not in out
     code, out = steer(steer_env, sid=ids["260"], session="260")              # --sid on a Manager: the same rules
     assert code == 1 and "Manager-Session-260 is you" in out
     code, out = steer(steer_env, sid=ids["260"], session="258-b")
     assert code == 0 and steer_env.host.sent[0].endswith("(relayed by Manager-Session-258-b; reply with oc.sh steer "
-                                                         "--manager 258-b)")
+                                                          "--manager 258-b)")
 
 
 def test_a_manager_mid_turn_is_steered_at_its_next_tool_step_and_a_dry_run_sends_nothing(steer_env, monkeypatch):

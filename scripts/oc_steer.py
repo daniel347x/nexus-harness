@@ -78,15 +78,15 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
 
   MANAGER targets (--manager, or a --sid that is a Manager conversation; either backend): one session steering a
   Manager, under Dan's rules, enforced here by oc_managers.steer_rule on the state `oc.sh managers` prints:
-    · a sub-session, open or closed, may steer any OPEN sub-session of any number, and the CURRENT primary
-    · the current primary may steer any open sub-session, and a CLOSED one: the message tells it to reopen first
-    · the only lockout: one primary steering another (an older primary is still a primary)
+    · any Manager session may steer any other Manager session: current or older primary, open or closed sub-session
+    · older primary targets get a status line naming the current Manager; closed sub-sessions get their page status
+    · only the current primary's message tells a closed sub-session to reopen first, then proceed
     · any known non-Manager (a Conductor, a worker, lead seat or helper, a Manager's fork, a session known only by
-      its id) has a sub-session's rights and never rules (--asks only, at most MANAGER_CAP characters: put detail
-      in a node, pass its handle)
-    · refused, nothing sent: a closed sub-session or an older primary steered by anyone else (a sub-session or
-      Conductor is shown the exact command to steer the current Manager instead), a folded page, yourself, an unknown
-      sender or target, a --session from a conversation known not to be a Manager (a borrowed stamp)
+      its id) may steer the current primary or open sub-sessions only and never rules (--asks only, at most MANAGER_CAP
+      characters: put detail in a node, pass its handle)
+    · refused, nothing sent: a folded page, yourself, an unknown sender, target or current Manager, a missing target
+      conversation, a --session from a conversation known not to be a Manager (a borrowed stamp). A non-Manager's
+      closed or older target is shown the exact command to steer the current Manager instead
     Bare --manager (or --manager current) is the Manager on duty, oc_managers.current_target: the program inbox (an
     open sub-session tagged #mgr-inbox; several: the most recent, with a warning in the header), else the current
     primary (a Manager sender: the current primary); none → refused with the fallback, nothing sent. --manager primary
@@ -125,6 +125,7 @@ from oc_common import (
     row_session_id,
     load_config,
     newest_live_row,
+    newest_session_row,
     note_json,
     confirm_prompt,
     oc_prompt,
@@ -253,8 +254,9 @@ def compose(text: str, rules: bool, nnn: str | None, worker_reminder: bool = Fal
 def compose_manager(text: str, rules: bool, sender: str | None, reopen: str | None = None, *, label: str | None = None,
                     reply: str | None = None, under: str | None = None) -> str:
     """A steer to a Manager session, labelled as the sender's and never as Dan's; a Manager's --rules relays an actual
-    ruling of Dan's (--under: its own, under that delegation). A closed target's reopen instruction comes first; the
-    suffix says how to reply. `label`/`reply`: a non-Manager sender's (oc_managers.identity_of), which never rules."""
+    ruling of Dan's (--under: its own, under that delegation). `reopen` prepends a target status line or the current
+    primary's instruction to reopen a closed page; the suffix says how to reply. `label`/`reply`: a non-Manager
+    sender's (oc_managers.identity_of), which never rules."""
     body = f"{reopen}\n\n{text}" if reopen else text
     if label:
         return compose(body, False, None, sender=label, reply=reply)
@@ -1089,15 +1091,15 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Manager targets retain shared current/inbox/primary routing and delivery; --allocator uses non-Manager automation rights without borrowing a caller stamp while retaining the caller's record home and its fixed Seat allocator label.,
+#   comment=Deliver Manager-to-Manager messages across current and older primaries and open or closed sub-sessions, with plain target status notes and a reopen instruction only from the current primary. Shared current/inbox/primary routing and labels stay unchanged; --allocator retains non-Manager target rights and its fixed Seat allocator label.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None) -> int:
-    """One session steering a Manager: rules first (nothing sent on a refusal), then run_claude / run_opencode.
+    """One session steering a Manager: shared policy, target status note, then run_claude / run_opencode.
     `who`: the caller's identity when already read; `stamp`: a Manager sender's verified (number, source).
     --allocator is automation, not the calling Manager: use the existing
     non-Manager target rights without a Manager sender stamp. Keep the actual
-    caller for record placement; all other callers retain their old policy.
+    caller for record placement. Manager sessions may message older or closed targets; non-Manager rights stay unchanged.
     """
     state = await oc_managers.manager_state(who=who)
     who = state["caller"]
@@ -1160,9 +1162,15 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
               "--manager cc-… or ses_… (`oc.sh managers` lists them). Nothing sent.")
         return 1
     t = oc_managers.classify(state, tid)
-    reopen = (f"You are sub-session {tid}, and your page {t['page']['page']} is 🔚 closed. Reopen it first (its "
-              "leading 🔚 back to 🟢 with node.update_emoji, as SUB-SESSIONS [ap:M8T0EO] says), then proceed."
-              if rule["reopen"] else None)
+    target_note = None
+    if rule["reopen"]:
+        target_note = (f"You are sub-session {tid}, and your page {t['page']['page']} is 🔚 closed. Reopen it first (its "
+                       "leading 🔚 back to 🟢 with node.update_emoji, as SUB-SESSIONS [ap:M8T0EO] says), then proceed.")
+    elif t["kind"] == "sub" and t["state"] == "closed":
+        target_note = f"You are sub-session {tid}, and your page {t['page']['page']} is 🔚 closed."
+    elif t["kind"] == "primary" and t["state"] == "older":
+        target_note = (f"You are Manager-Session-{tid}, no longer the current Manager; "
+                       f"Manager-Session-{state['current']} is current.")
     origin = (f"{ALLOCATOR_SENDER} (automation, not Dan)" if allocator else
               f"{who['label']} ({who['kind']}, not a Manager)" if non
               else f"Manager-Session-{sender} ({oc_managers.role_of(oc_managers.classify(state, sender))})")
@@ -1184,7 +1192,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         header.append(f"record: in {record_where}" + (" (always, from a non-Manager sender)" if non else ""))
     if allocator:
         v = voice(who, False, None, allocator=True)
-        message = compose(f"{reopen}\n\n{text}" if reopen else text, False, None, sender=v["sender"])
+        message = compose(f"{target_note}\n\n{text}" if target_note else text, False, None, sender=v["sender"])
         kind = v["kind"]
         record_name = f"📨 Steer · for Manager-Session-{tid} · from {ALLOCATOR_SENDER} · {today()}"
     elif non:
@@ -1192,7 +1200,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         kind, record_name = (f"{who['label']} {WRITES} · its own, not Dan's",
                              f"📨 Steer · for the Manager (Manager-Session-{tid}) · from {who['label']} · {today()}")
     else:
-        message = compose_manager(text, args.rules, sender, reopen, under=under)
+        message = compose_manager(text, args.rules, sender, target_note, under=under)
         kind = (f"{'Dan rules, relayed' if args.rules and not under else 'rules, under ' + under if under else WRITES}"
                 f" · from Manager-Session-{sender}")
         record_name = f"📨 Steer · for Manager-Session-{tid} · from Manager-Session-{sender} · {today()}"
@@ -1214,10 +1222,19 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
 
 
 async def manager_record_home(state: dict, target: dict) -> tuple[str | None, str]:
-    """Where --record puts a Manager steer: the target session's Dock (the current primary's session Dock; a
-    sub-session's sub-Dock, named on its page). A page that names no sub-Dock takes the record itself."""
+    """Where --record puts a Manager steer: the target primary's own Dock, current or older, or a sub-session's
+    sub-Dock named on its page. A page that names no sub-Dock takes the record itself."""
     if target["kind"] == "primary":
-        dock = next((s["dock"] for s in state["sessions"] if s["kind"] == "primary"), None)
+        dock = next((s["dock"] for s in state["sessions"] if s["kind"] == "primary" and s["id"] == target["id"]), None)
+        if dock is None and target["state"] == "older":
+            try:
+                async with WorkflowyHTTP() as wf:
+                    _, rows = await cached_children(wf, oc_managers.MANAGER_SESSIONS_DOCK)
+                row = next((found[1] for r in rows if (found := newest_session_row([r]))
+                            and found[0] == int(target["id"])), None)
+                dock = row.get("uuid") if row else None
+            except Exception:  # noqa: BLE001 — a record lookup never blocks delivery or borrows another Manager's Dock
+                dock = None
         return dock, f"Manager-Session-{target['id']}'s Dock {(dock or '?')[:8]}"
     page = target["page"]
     try:

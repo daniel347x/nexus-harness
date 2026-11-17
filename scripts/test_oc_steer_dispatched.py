@@ -160,7 +160,9 @@ def test_an_opencode_manager_is_steered_under_the_rules(env, monkeypatch, alloca
     assert "taken at its next step boundary" in out and "🛎️" not in out and not env.resumed
     assert env.recorded[0][1]["parent"] == "dock-260" and "WORKER" not in out
     code, out = steer(env, sid=mgr["id"], session="259")                 # --sid on it: the same rules
-    assert code == 1 and "the only lockout" in out and len(env.sent) == 1
+    assert code == 0 and len(env.sent) == 2, out
+    assert env.sent[-1][0] == mgr["id"]
+    assert env.sent[-1][1] == f"Dan rules: {TEXT} (relayed by Manager-Session-259; reply with oc.sh steer --manager 259)"
 
 
 @pytest.mark.parametrize('state', ['pending', 'missing'])
