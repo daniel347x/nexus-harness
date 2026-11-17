@@ -185,12 +185,42 @@ def _window_ref(ref, identifier):
     return bool(identifier) and ref is not None and ref in (identifier, identifier.rsplit("/", 1)[-1])
 
 
-def _readable_window(window):
-    return _is_num(window.get("limit")) and _is_num(window.get("used"))
+# @beacon[
+#   id=oc-allocator-price@window_scope_matches,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Matches model allowances by canonical seat id including line A's Fable display alias; product windows keep their existing route coverage without new meter fields.,
+# ]
+def window_scope_matches(window, seat):
+    """Match the meter's model scope to a canonical seat id, not its display name.
+
+    Line A's existing Fable display alias names the allowance Dan identified as
+    claude-fable-5-2. Product windows without a model cover their product route;
+    route and account matching remain the caller's responsibility.
+    """
+    scope = str(window.get("scope", "account"))
+    model = scope.partition(":")[2] if scope.startswith("model:") else window.get("model")
+    if not model:
+        return True
+    model = str(model).casefold().replace(" ", "-").replace(".", "-")
+    model = {"fable": "claude-fable-5-2", "fable-5-2": "claude-fable-5-2"}.get(model, model)
+    return model == str(seat or "").partition("@")[0].rsplit("/", 1)[-1].casefold()
 
 
-def _profile_basis(window):
-    if not _readable_window(window):
+def window_stale(window, now):
+    """Use meter-owned staleness or an expired reset, never an invented age."""
+    reset = window.get("resets_at", window.get("reset"))
+    return (window.get("basis") == "stale" or window.get("stale") is True or
+            _is_num(reset) and reset <= now)
+
+
+def _readable_window(window, now=None):
+    return (_is_num(window.get("limit")) and _is_num(window.get("used")) and
+            (now is None or not window_stale(window, now)))
+
+
+def _profile_basis(window, now=None):
+    if not _readable_window(window, now):
         return "unmeasured"
     if window.get("kind") == "rolling_5h" and not window.get("opens_at_first_use") and window["used"] > 0:
         meter = window.get("meter_at")
@@ -396,8 +426,7 @@ def _uses_window(selected, seat, window, plan, context):
             chosen = min(accounts, key=lambda account: (accounts[account], account))
     if chosen is not None and chosen != window["account"]:
         return False
-    model = window.get("model")
-    if model and seat and model != seat.partition("@")[0]:
+    if not window_scope_matches(window, seat):
         return False
     return True
 
@@ -406,7 +435,7 @@ def _uses_window(selected, seat, window, plan, context):
 #   id=oc-allocator-price@fits_now,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Checks role choices and mean buckets through the shared native-window check; correlated p90 protects period zero and rolling or first-use breakpoints through twelve hours only.,
+#   comment=Checks role choices and mean buckets only on applicable model or product windows; correlated p90 protects period zero and near-term rolling or first-use breakpoints.,
 # ]
 def fits_now(plan, context, profiles=None):
     """Apply the contract's native-window kernel to a proposed spend profile.
@@ -419,11 +448,14 @@ def fits_now(plan, context, profiles=None):
     windows compare p90 through twelve hours, then mean, at every breakpoint.
     Family checks use the event's effective role seats, never their union
     with unused ladder defaults.
-    A window the plan does not debit cannot refuse this plan.
+    A window the plan does not debit cannot refuse this plan. Model allowances
+    use canonical ids, including line A's Fable display alias.
     Omitting role_seats does not waive a role's admission constraint.
     Unknown native prices still allow the measured window watch; an unreadable
     meter supplies no made-up used amount or cap refusal.
     Unknown prices are not a reason to refuse a plan or pause a program.
+    Meter-owned staleness or a past reset makes a reading unmeasured; it warns
+    without supplying a watch, a wall or a pacing refusal.
     """
     program = _program(plan, context)
     rule = _seat_rules(plan, program)
@@ -431,24 +463,32 @@ def fits_now(plan, context, profiles=None):
         return rule
     profiles = profiles if profiles is not None else context.get("profiles", {})
     cuts = _cuts(context)
+    warnings = [f"{w['id']}: stale or past-reset reading; unmeasured, no decision uses it"
+                for w in context.get("windows", []) if window_stale(w, context["now"])]
     for window in context.get("windows", []):
+        chosen = [r for value in [*plan.get("seats", {}).values(), *plan.get("role_seats", {}).values()]
+                  for r in _choices(value)]
+        if window.get("scope", "account") != "account" and chosen and not any(
+                _uses_window(r, r.get("seat"), window, plan, context) for r in chosen):
+            continue
         refusal = _window_refusal(window, profiles.get(window["id"], []), program, context["now"], cuts)
         if refusal:
-            return refusal
-    return {"fits": True, "refused_by": None, "rule": None, "until": None, "short_by": None}
+            return {**refusal, **({"warnings": warnings} if warnings else {})}
+    return {"fits": True, "refused_by": None, "rule": None, "until": None, "short_by": None,
+            **({"warnings": warnings} if warnings else {})}
 
 
 # @beacon[
 #   id=oc-allocator-price@_window_refusal,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Owns native-window refusals for both fitting and pricing; mean buckets and later dated limits share exact resets while rolling and first-use risk switches to mean after twelve hours.,
+#   comment=Owns fitting and pricing refusals for current readings only; stale or expired meters are unmeasured while mean budgets and near-term p90 walls retain exact resets.,
 # ]
 def _window_refusal(window, proposed, program, now, period_cuts):
-    """The one native-window check, shared by the kernel and work envelope."""
+    """Share the kernel and envelope; stale readings never supply a refusal."""
     if not proposed or all(r.get("p90") == 0 and r.get("mean") == 0 for r in proposed):
         return None
-    if not _readable_window(window):
+    if not _readable_window(window, now):
         return None
     limit, used = window["limit"], window["used"]
     end = max(r["end"] for r in proposed)
@@ -457,7 +497,7 @@ def _window_refusal(window, proposed, program, now, period_cuts):
     rolling = window.get("kind") == "rolling_5h" or first_use or (reset is None and width)
     paced = window.get("scope", "account") == "account" and not rolling \
         and window.get("kind") != "wallet" and reset is not None
-    if not paced and used >= LANGUAGE["defaults"]["window_watch"] * limit:
+    if LANGUAGE["defaults"]["window_watch"] * limit <= used < limit:
         return _refusal(window, "window_watch", used - LANGUAGE["defaults"]["window_watch"] * limit,
                         reset or now + (width or 0) or None)
     profile = [r for r in proposed if r.get("p90") is not None]
@@ -697,7 +737,7 @@ def _quantile(values, fraction):
 #   id=oc-allocator-price@_capacity,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Defers work across resets using mean native budgets and the kernel's shared period-zero and twelve-hour p90 walls; the histories retain both mean and p90 spend.,
+#   comment=Defers work on current mean budgets and shared near-term p90 walls; stale readings only warn and histories retain both mean and p90 spend.,
 # ]
 def _capacity(plan, program, context, rate_by_window, throughput, target):
     """Price the work envelope across resets; do not solve for different seats.
@@ -727,7 +767,7 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
         pending += fresh
         capacity = throughput * hours if start >= wait else 0.0
         for window in context.get("windows", []):
-            if not _readable_window(window):
+            if not _readable_window(window, now):
                 continue
             price_row = rate_by_window[window["id"]]
             per_work = price_row["mean"]
@@ -777,7 +817,7 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
             row = rate_by_window[window["id"]]
             reset, width = window.get("resets_at"), window.get("seconds")
             period = math.floor((start - reset) / (width or reset - now)) + 1 \
-                if _readable_window(window) and reset is not None and start >= reset else 0
+                if _readable_window(window, now) and reset is not None and start >= reset else 0
             if row["mean"] is not None:
                 spent[(window["id"], period)] = spent.get((window["id"], period), 0) + take * row["mean"]
             histories[window["id"]].append({"start": start, "end": end,
@@ -824,7 +864,10 @@ def _price(plan, context, shared):
             "label": label,
         }
         all_labels.append(label)
-        if not _readable_window(window) and (
+        if window_stale(window, context["now"]):
+            all_labels.append("unmeasured")
+            fallbacks.add(f"{window['id']}: stale or past-reset reading; room is unmeasured and no decision uses it")
+        elif not _readable_window(window, context["now"]) and (
             native[window["id"]]["mean"] is None or native[window["id"]]["p90"] is None
             or native[window["id"]]["mean"] > 0 or native[window["id"]]["p90"] > 0
         ):
@@ -860,7 +903,7 @@ def _price(plan, context, shared):
         unused = row["mean"] == 0 and row["p90"] == 0
         reserve = window.get("reserve_per_day", 0) * max(0, (window.get("resets_at") or cuts[-1]) - context["now"]) / 86400
         room = max(0, LANGUAGE["defaults"]["aim"] * window["limit"] - window["used"] - reserve) \
-            if _readable_window(window) else None
+            if _readable_window(window, context["now"]) else None
         mean = done * row["mean"] if row["mean"] is not None else None
         p90 = done * row["p90"] if row["p90"] is not None else None
         share_spend = _integral(histories[window["id"]], context["now"], window.get("resets_at") or cuts[-1]) \
@@ -870,11 +913,11 @@ def _price(plan, context, shared):
             "spend": {"mean": mean, "p90": p90, "label": weakest(row["label"], allocation_label)},
             "share_of_room": 0.0 if unused else (
                 (share_spend / room if share_spend is not None and room else
-                 0.0 if share_spend == 0 else None) if _readable_window(window) else None),
+                  0.0 if share_spend == 0 else None) if _readable_window(window, context["now"]) else None),
             "share_of_room_label": weakest(row["label"], allocation_label,
                                            ("measured" if window.get("basis") == "measured" else "prior")
-                                           if _readable_window(window) else "prior" if unused else "unmeasured"),
-            "profile_basis": _profile_basis(window),
+                                            if _readable_window(window, context["now"]) else "prior" if unused else "unmeasured"),
+            "profile_basis": _profile_basis(window, context["now"]),
             "periods": [{**r, "label": weakest(row["label"], allocation_label)} for r in histories[window["id"]]],
         })
     label = weakest(*all_labels, backlog_label) if backlog is not None else weakest(*all_labels)
@@ -955,9 +998,10 @@ def sweep(plans: list, context: dict) -> dict:
 #   id=oc-allocator-price@option_ratios,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Supplies per-audit-level accepted shares and support hours plus per-seat native-window mean p90 prices and matched speed; maps roles only through the compiled page data.,
+#   comment=Supplies audit shares and line-scaling support eta without Conductor overhead; canonical model scope matching charges each seat only its own native allowances.,
 # ]
 def option_ratios(program: dict, context: dict) -> dict:
+    """Price each option on its own routes and canonical model allowances."""
     options, prices, speed, fallbacks = [], {}, {}, set()
     shared = {"draws": _Draws(context.get("seed", 1)), "simulations": {}}
     for level in program.get("audit_levels", []):
@@ -969,7 +1013,11 @@ def option_ratios(program: dict, context: dict) -> dict:
         for simulation in simulations:
             for (role, seat, ladder), hours in simulation["roles"].items():
                 if role != "implementer" and ladder:
-                    eta[ladder] = eta.get(ladder, 0) + hours / len(simulations) / primary
+                    overhead = program.get("overhead_seat_hours_per_hour", {})
+                    fixed = overhead.get(role, overhead.get(ladder, 0)) * simulation["hours"]
+                    scaled = max(0, hours - fixed)
+                    if scaled > 1e-12:
+                        eta[ladder] = eta.get(ladder, 0) + scaled / len(simulations) / primary
         options.append({"audit_level": level["level"], "q": level["q"],
                         "accepted_per_line_hour": statistics.fmean(r["accepted"] for r in simulations) /
                         max(1e-12, statistics.fmean(r["hours"] for r in simulations)),
@@ -982,7 +1030,7 @@ def option_ratios(program: dict, context: dict) -> dict:
             for window in context.get("windows", []):
                 rate = _rate(seat["seat"], role, name, window, program, context)
                 pools = {r.get("pool") for r in seat.get("routes", [])}
-                if pools and window["pool"] not in pools or window.get("model") and window["model"] != seat["seat"].partition("@")[0]:
+                if pools and window["pool"] not in pools or not window_scope_matches(window, seat["seat"]):
                     rate.update(mean=0.0, p90=0.0, label="measured", fallback=None)
                 if rate["mean"] is not None and rate["p90"] is None:
                     # Telemetry without a dispersion has no measured p90.
