@@ -850,7 +850,9 @@ async def _purpose_probe(wf, run, previous, metadata):
     """Verify only orientation/assignment when metadata cannot settle a purpose exception.
 
     A growing quick socket's appended Result is not a changed assignment. These
-    reads are behind the immediate display, never an instant changed-AP dump.
+    reads are behind the immediate display, never an instant changed-AP dump. The
+    registry comes from the shared reader, so the newest Brief is still found when
+    every root row has closed into the archive; an unreadable archive stays unknown.
     """
     if previous.get("cardPurpose") is not None and previous["cardPurpose"] != _purpose(run["row"].get("card")):
         return True
@@ -858,11 +860,12 @@ async def _purpose_probe(wf, run, previous, metadata):
     if not sources:
         return metadata.get("purposeChanged")
     from oc_view_story import _hash, _read_reference, RESULT
-    from oc_common import cached_note, registry_from_note
+    from oc_common import cached_note
+    from oc_registry import read_registry
     from oc_view import _record_handle, _record_briefs, _record_number
     try:
         _name, root_note = await cached_note(wf, run["target"])
-        interface, registry = registry_from_note(root_note)
+        interface, registry = await read_registry(wf, root_note)
         newest = max(registry, key=_record_number, default={})
         current = set(_record_briefs(newest))
         seed = (interface or {}).get("seed") or {}

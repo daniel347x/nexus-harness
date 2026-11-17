@@ -112,6 +112,7 @@ from oc_pins import star_new_program
 from oc_card import validate_birth, write_birth, resume_card
 from program_cards import render_note
 from oc_seal_status import sealed_now
+from oc_registry import move_closed_rows, read_registry, sessions_block
 
 RULE = "=" * 96
 THIN = "-" * 96
@@ -127,36 +128,10 @@ def _sessions_block(root_note: str) -> tuple[str, str, str]:
     """Locate the `sessions:` list inside the program_interface YAML fence.
     → (text_to_replace, row_indent, existing_rows_text). `text_to_replace` is the exact substring of the note
     that spans from the `sessions:` line to the end of its list (or the bare `sessions: []` line)."""
-    fences = list(re.finditer(r"```(?:yaml|yml)?\s*\n(.*?)```", root_note, flags=re.S))
-    fence = next((f for f in fences if re.search(r"^\s*program_interface\s*:", f.group(1), flags=re.M)), None)
-    if not fence:
-        raise SystemExit("root note has no ```yaml fence containing `program_interface:` — not a seeded program root")
-    block = fence.group(1)
-    m = re.search(r"^([ \t]*)sessions\s*:[ \t]*(.*)$", block, flags=re.M)
-    if not m:
-        raise SystemExit("program_interface block has no `sessions:` key")
-    base_indent = m.group(1)
-    inline = m.group(2).split("#", 1)[0].strip()
-    lines = block[m.start():].splitlines(keepends=True)
-    head = lines[0]
-    body: list[str] = []
-    for ln in lines[1:]:
-        if ln.strip() == "":
-            body.append(ln)
-            continue
-        indent = len(ln) - len(ln.lstrip(" \t"))
-        if indent <= len(base_indent):
-            break
-        body.append(ln)
-    while body and body[-1].strip() == "":
-        body.pop()
-    existing = "".join(body)
-    if inline in ("[]", "null", "~") or not existing.strip():
-        row_indent = base_indent + "  "
-        return head.rstrip("\n"), row_indent, ""
-    first_row = next((ln for ln in body if ln.lstrip().startswith("- ")), None)
-    row_indent = (first_row[: len(first_row) - len(first_row.lstrip(" \t"))]) if first_row else base_indent + "  "
-    return (head + existing).rstrip("\n"), row_indent, existing
+    text, indent, records = sessions_block(root_note)
+    existing = "\n".join(raw for _, raw in records)
+    row_indent = re.match(r"[ \t]*", records[0][1]).group() if records else indent + "  "
+    return text, row_indent, existing + ("\n" if existing else "")
 
 
 # @beacon[
@@ -280,11 +255,12 @@ def model_from_binding(line: str) -> tuple[str, str | None] | None:
 #   id=oc-launch@claude_binding,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D4: the registry binding of a Claude Conductor — `execution: {backend: claude, id: "cc-…"}` written in place of the null sid line, with the dated comment naming model and level that --self-resume reads back.,
+#   comment=Binds a Claude Conductor with backend, id, model and variant on its live row; retains the dated model comment for legacy self-resumes and leaves no model lookup dependent on closed rows.,
 # ]
 def claude_binding(n: int, row_indent: str, eid: str, delivery: str, model_ref: str, variant: str) -> str:
-    """The bound sid line of a Claude Conductor's row (the replacement for `opencode_session_id: null …`)."""
-    return (f"- number: {n}\n{row_indent}  execution: {{backend: claude, id: {json.dumps(eid)}}}   "
+    """The Claude binding and its live model facts, replacing the null OpenCode sid line."""
+    return (f"- number: {n}\n{row_indent}  execution: {{backend: claude, id: {json.dumps(eid)}, "
+            f"model: {json.dumps(model_ref)}, variant: {json.dumps(variant)}}}   "
             f"# bound by oc_launch.py {today()} · Claude Code on Max · title label, model and level verified on the "
             f"host · ignition {delivery} · model {model_ref} variant {variant}")
 
@@ -401,7 +377,7 @@ def earlier_conductor(records: dict | None, *, program: str, n: int, model_id: s
 def row_bind_state(note: str, n: int, sid: str) -> tuple[str, object]:
     """Row n in a live root note: ("bound", None) to sid · ("other", why) bound elsewhere · ("reserved", (its exact
     null sid line, the row indent)) · ("missing", why) when the row or a unique null sid line is not there."""
-    _, rows = registry_from_note(note)
+    _, rows = registry_from_note(note, history=False)
     row = next((r for r in rows if int(r.get("number") or 0) == int(n)), None)
     if row is None:
         return "missing", f"row -{int(n):03d} is not in the registry"
@@ -600,15 +576,15 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend; Claude admission checks weekly quota and the existing cap. Before any birth write require/validate Purpose and Owed, then claim/star/write the first full seeded card best-effort with exact repair. Quick births belong to oc_quick; successful resume/self-resume binds stamp the local card; a resume/self-resume of a program sealed now (oc_seal_status.sealed_now, never the pointer's presence) refuses before any write, unknown warns; dry-run only prints. The reading session closes before the create-and-ignite wait; the bind runs on fresh sessions (bind_row) and a failed one prints the one way to finish; a reservation whose Claude Conductor an earlier attempt created and ignited is adopted (bound, never a second). Registry/title/ignition rules stay unchanged; a stopped Claude predecessor with only background tasks warns, while an open turn still refuses. LAUNCHED ends with the one wake line on the Conductor; a self-resume's is the handoff line (no doorbell on its successor).,
+#   comment=Seats either Conductor backend using full live-plus-archive history for numbering, reservations and liveness; archives old closed rows before ignition and moves the self-resume predecessor immediately after a verified bind. Bindings carry model and variant on the live row; existing admission, birth cards, recovery, sealed-state checks and wake lines stay unchanged.,
 # ]
 async def run(args: argparse.Namespace) -> int:
-    """Reserve/adopt, verify, ignite and bind; validate/card only the unclaimed first full seeded birth,
-    and stamp the local resume only after a successful resume/self-resume bind. A reservation whose Claude Conductor
-    an earlier attempt created and ignited is adopted: bound, nothing created or sent. Claude admission checks
-    weekly quota and the existing cap, including read-only dry-run reporting. A stopped predecessor's background-only
-    waits warn instead of refusing; the existing refusal for an older open turn stays in place."""
+    """Reserve/adopt, verify, ignite and bind, then move the handed-off row.
+    Full history preserves numbering and liveness. Old stopped rows leave before
+    the successor starts reading; the predecessor leaves only after a verified
+    bind. Birth, admission, recovery and background-only warnings are unchanged."""
     program = args.program
+    handoff_incomplete = False
     core = ap_core(program)
     if not core:
         raise SystemExit(f"program handle must carry an AP-ID like [ap:XXXXXX] (got '{program}')")
@@ -640,7 +616,7 @@ async def run(args: argparse.Namespace) -> int:
         # create-and-ignite wait; the bind opens its own (bind_row).
         wf = await reading.enter_async_context(Workflowy())
         root_name, root_note = await wf.read_note(program)
-        iface, rows = registry_from_note(root_note)
+        iface, rows = await read_registry(wf, root_note)
         if iface is None:
             raise SystemExit(f"{program}: root note has no program_interface block — not a seeded program root")
         # A QUICK PROGRAM root ([ap:XUWU84]) gets the quick ignition whenever this script launches it: first session,
@@ -711,7 +687,9 @@ async def run(args: argparse.Namespace) -> int:
                 mb = me.get("briefs")
                 briefs = [mb] if isinstance(mb, str) and mb else [b for b in (mb or []) if b]
             if not args.model:
-                found = model_from_binding(binding_line(root_note, int(me.get("number") or 0)))
+                execution = me.get("execution") or {}
+                found = ((execution["model"], execution.get("variant")) if execution.get("model") else
+                         model_from_binding(binding_line(root_note, int(me.get("number") or 0))))
                 if not found and me_record and me_record.get("requested_model"):
                     found = (f"anthropic/{me_record['requested_model']}", me_record.get("requested_effort"))
                 if not found:
@@ -979,7 +957,7 @@ async def run(args: argparse.Namespace) -> int:
                 star_claim_failed = True
                 # The card is still owed at this birth, even when the star claim failed.
         _, note_after = await wf.read_note(program)
-        _, rows_after = registry_from_note(note_after)
+        _, rows_after = registry_from_note(note_after, history=False)
         mine = next((r for r in rows_after if int(r.get("number") or 0) == n), None)
         if not mine:
             raise SystemExit(f"❌ row {n} not found on readback — inspect the root note before retrying; no session created")
@@ -992,7 +970,10 @@ async def run(args: argparse.Namespace) -> int:
             elif not star_claim_failed:
                 print(f"⚠️ program {program} was not starred: birth-star claim missing on registry readback")
             await write_birth(wf, f'[ap:{core.upper()}]', purpose=args.purpose, owed=getattr(args, 'owed', None),
-                              by=launched_by() or 'Manager launch', kind='full')
+                               by=launched_by() or 'Manager launch', kind='full')
+        compacted = await move_closed_rows(wf, program)
+        if compacted["moved"]:
+            print(f"✅ archived {len(compacted['moved'])} closed registry row(s) at {compacted['archive']}")
 
         # The reading session closes here: nothing below holds a Workflowy connection across the create-and-ignite
         # wait, and the bind opens a fresh one (bind_row).
@@ -1117,7 +1098,9 @@ async def run(args: argparse.Namespace) -> int:
             return (f"- number: {n}\n{row_indent}  opencode_session_id: {json.dumps(sid)}   "
                     f"# bound by oc_launch.py {today()} · title and model verified by GET · ignition {delivery}"
                     f" · model {provider}/{model_id}"
-                    f"{(' variant ' + args.variant) if args.variant else ''}")
+                    f"{(' variant ' + args.variant) if args.variant else ''}\n"
+                    f"{row_indent}  execution: {{backend: opencode, id: {json.dumps(sid)}, "
+                    f"model: {json.dumps(provider + '/' + model_id)}, variant: {json.dumps(args.variant)}}}")
         bound, note_final, why = await bind_row(program, n, sid, compose)
         bind_field = "execution {backend: claude}" if backend == "claude" else "opencode_session_id"
         if not bound:
@@ -1143,27 +1126,20 @@ async def run(args: argparse.Namespace) -> int:
         if args.resume:
             resume_card(f'[ap:{core.upper()}]')
 
-        # ---- 5. self-resume: mark the predecessor row handed off (the caller owns its own row — [ap:O2QNOF] §3)
+        # ---- 5. self-resume: close and move the predecessor, never leave a stopped row growing the root.
         if me is not None and bound:
             me_n = int(me.get("number") or 0)
-            row_re = re.compile(rf"(- number: {me_n}\n(?:[ \t]+[^\n]*\n?)*?)([ \t]+)state:[^\n]*")
-            mrow = row_re.search(note_final)
-            if mrow and f"- number: {me_n}\n" in mrow.group(0):
-                old = mrow.group(0)
-                new = mrow.group(1) + mrow.group(2) + f"state: stopped     # handed off to -{n:03d} by self-resume {today()} (context threshold)"
-                try:
-                    async with Workflowy() as wf_mark:   # fresh, like the bind's
-                        reply = await wf_mark.call("node", "edit", {"node_handle": program, "note_search": old,
-                                                                    "note_replace": new})
-                    j = note_json(reply)
-                except Exception as error:  # noqa: BLE001 — the successor is bound; this mark only warns
-                    j = {"success": False, "error": f"Workflowy transport error ({transport_problem(error)})"}
-                if j and j.get("success") is False:
-                    print(f"⚠️ could not mark predecessor row -{me_n:03d} stopped: {json.dumps(j.get('error'))[:200]} — note it in ConductorState")
-                else:
-                    print(f"✅ predecessor row -{me_n:03d} marked stopped · handed off to -{n:03d}")
-            else:
-                print(f"⚠️ predecessor row -{me_n:03d} state line not found — mark it stopped by hand")
+            try:
+                async with Workflowy() as wf_mark:
+                    moved = await move_closed_rows(
+                        wf_mark, program, close_numbers=[me_n],
+                        reason=f"handed off to -{n:03d} by self-resume {today()} (context threshold)")
+                print(f"✅ predecessor row -{me_n:03d} stopped · handed off to -{n:03d} · archived at {moved['archive']}")
+            except Exception as error:
+                handoff_incomplete = True
+                print(f"⚠️ successor {sid} is bound, but predecessor row -{me_n:03d} archival is incomplete: "
+                      f"{transport_problem(error)}; finish with oc.sh registry close {shlex.quote(program)} "
+                      f"--number {me_n}; do not launch another successor")
 
     print(RULE)
     print(f"LAUNCHED · {title}")
@@ -1177,7 +1153,7 @@ async def run(args: argparse.Namespace) -> int:
     from oc_doorbell import NO_NOTICE, handoff_line, seat_wake_line
     print(handoff_line(f"-{n:03d} ({sid})") if args.self_resume else seat_wake_line(sid, NO_NOTICE))
     print(RULE)
-    return 0
+    return 2 if handoff_incomplete else 0
 
 
 def main() -> None:
