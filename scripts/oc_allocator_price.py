@@ -21,6 +21,7 @@ import sys
 
 from oc_allocator import MIN_SEAT_HOURS, RULES, model_family, AGENTS_DIR, _is_num
 from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, state_dir, compile_programs
+from allocator_windows import has_paced_line
 
 
 PRIORS = {
@@ -524,17 +525,17 @@ def fits_now(plan, context, profiles=None):
 #   id=oc-allocator-price@_window_refusal,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Owns native refusals with exact mean budgets and near-term p90 walls; a published Extras grant applies only in its original allowance and never changes the pool wall.,
+#   comment=Owns native refusals with mean budgets and near-term p90 walls; watch applies only without a paced line and Extras remains local to its original allowance.,
 # ]
 def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
-    """Share native limits and period-local Extras; optionally reuse one fixed prefix."""
+    """Share native limits, unpaced watches and period-local Extras with fixed-prefix reuse."""
     if not proposed or all(r.get("p90") == 0 and r.get("mean") == 0 for r in proposed):
         return None
     if not (_cache is not None and _cache.get("prices_known")) and not _readable_window(window, now):
         return None
     limit, used = window["limit"], window["used"]
     reset, width = window.get("resets_at"), window.get("seconds")
-    if LANGUAGE["defaults"]["window_watch"] * limit <= used < limit:
+    if not has_paced_line(window) and LANGUAGE["defaults"]["window_watch"] * limit <= used < limit:
         return _refusal(window, "window_watch", used - LANGUAGE["defaults"]["window_watch"] * limit,
                         reset or now + (width or 0) or None)
     profile = proposed if _cache is not None and _cache.get("prices_known") else \

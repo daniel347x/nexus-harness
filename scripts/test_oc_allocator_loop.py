@@ -160,7 +160,7 @@ def test_cash_day_landing_reuses_daily_burn_reader(fixture):
 @pytest.mark.parametrize("used,projections,expected", [
     (10, {"h1": 140, "h6": 110, "h24": 100}, "tight"),
     (10, {"h1": 110, "h6": 60, "h24": 50}, "on line"),
-    (91, {"h1": 50, "h6": 50, "h24": 50}, "tight"),
+    (91, {"h1": 50, "h6": 50, "h24": 50}, "free"),
     (10, {"h1": 50, "h6": 50, "h24": 50}, "free")])
 def test_display18_pool_words_match_pools_without_changing_gates(fixture, used, projections, expected):
     free_preferred(fixture)
@@ -334,6 +334,44 @@ def test_display18_manager_clear_times_are_local_without_rewriting_the_saved_ite
             assert old["text"] == "The login resets at 2026-11-17 02:45:40 UTC."
     finally:
         time.tzset()
+
+
+def test_fix20_standing_work_completes_sparse_current_seats_from_cast(fixture):
+    free_preferred(fixture)
+    source = fixture["programs"]["programs"][0]
+    seat = source["ladders"]["implementers"]["seats"][0]
+    source["cast"] = [{**copy.deepcopy(seat), "role": "implementer"}]
+    state = seeded(fixture, running=True)
+    state["programs"][source["key"]].update(lines=3, seats={}, logins={"chatgpt": "personal"})
+    pr, _ = problem(fixture, state)
+    before = copy.deepcopy(pr)
+    room = loop.FillRoom(pr)
+    hours = (pr["periods"][0]["end"] - pr["now"]) / 3600
+    wid = fixture["windows"][0]["id"]
+    assert room.used.get(wid, 0) == pytest.approx(.1 * hours * 3)
+    assert room.counts["chatgpt"] == 3
+    assert pr == before
+    pr["programs"][0]["cast"] = []
+    unknown = loop.FillRoom(pr)
+    assert "implementers" in unknown.standing_unknowns[source["key"]]
+
+
+@pytest.mark.parametrize("pool,label", [("claude", "third"), ("chatgpt", "personal")])
+def test_fix20_login_uses_mean_room_to_ninety_five_not_period_pace(pool, label):
+    now = 1794883540
+    wid = f"{pool}:{label}/weekly"
+    window = {"id": wid, "account": f"{pool}:{label}", "pool": pool, "kind": "weekly",
+              "scope": "account", "limit": 100, "used": 92, "unit": "points",
+              "basis": "measured", "seconds": 604800, "resets_at": now + 86400,
+              "paced_room": [.1], "pace": {"projected_percent_at_reset": {"h1": 380, "h6": 250}}}
+    pr = {"now": now, "language": {"defaults": {"aim": .95, "hard_cap": 1, "window_watch": .9}},
+          "windows": [window], "programs": [], "periods": [{"end": now + 3600}], "seat_caps": {}}
+    room = loop.FillRoom(pr)
+    room.used[wid] = 2
+    assert loop.pool_login_room(pr, room, window["account"])["available"]
+    assert not loop.pool_login_room(pr, room, window["account"], new_work={wid: 1.1})["available"]
+    window["used"] = 100
+    assert not loop.pool_login_room(pr, room, window["account"])["available"]
 
 
 def test_selected_entry_without_start_yields_pool_to_next(real_pace_fixture, tmp_path, monkeypatch):
@@ -1184,7 +1222,7 @@ def test_window_watch_no_pause_no_increase(fixture, used, watch):
     assert not p["programs"][0]["rule"].get("pause")
     fixture["windows"][0]["used"] = 95
     p, _ = problem(fixture, state)
-    assert p["programs"][0]["rule"]["watch"] == ["chatgpt:personal"]
+    assert bool(p["programs"][0]["rule"]["watch"]) == watch
 
 
 @pytest.mark.parametrize("commit,pauses", [(0, False), (.001, True)])
@@ -2077,16 +2115,17 @@ def test_pool_selector_does_not_require_program_login_advice(fixture, tmp_path, 
     assert record["actions"][0]["target"] == "third"
 
 
-@pytest.mark.parametrize("constraint", ["paced room", "standing pace", "commitment", "in flight",
+@pytest.mark.parametrize("constraint", ["aim room", "standing mean", "commitment", "in flight",
                                        "reserve", "watch", "another dated window"])
 def test_pool_selector_respects_each_native_pool_constraint(fixture, tmp_path, monkeypatch, constraint):
     pr, data = pool_login_fixture(fixture)
     data["fresh_logins"] = {"wrong advice": {"claude": "third"}}
     w = next(w for w in pr["windows"] if w["id"] == "claude:third/weekly")
-    if constraint == "paced room":
-        w["paced_room"] = [0]
-    elif constraint == "standing pace":
-        w["paced_room"] = [loop.FillRoom(pr).used[w["id"]]]
+    if constraint == "aim room":
+        w["used"] = .95 * w["limit"] - loop.reserve(w, pr["now"])
+    elif constraint == "standing mean":
+        booked = loop.FillRoom(pr).used[w["id"]]
+        w["used"] = .95 * w["limit"] - loop.reserve(w, pr["now"]) - booked / 2
     elif constraint == "commitment":
         w["committed_p90"] = 100
     elif constraint == "in flight":
@@ -2098,13 +2137,13 @@ def test_pool_selector_respects_each_native_pool_constraint(fixture, tmp_path, m
                               "used": 90, "paced_room": [None], "seconds": 18000,
                               "reserve_per_day": 0, "in_flight_p90": 0, "committed_p90": 0})
     else:
-        pr["windows"].append({**w, "id": "claude:third/monthly", "kind": "monthly", "paced_room": [0]})
+        pr["windows"].append({**w, "id": "claude:third/monthly", "kind": "monthly", "used": 95})
     record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
     assert len(calls) == 1
     assert record["actions"][0]["target"] == "personal"
     reason = record["actions"][0]["why"]
     assert ("window watch" if constraint == "watch" else
-            "hard cap" if constraint in {"commitment", "in flight", "reserve"} else "paced pool room") in reason
+            "hard cap" if constraint in {"commitment", "in flight", "reserve"} else "pool room to its 95% line") in reason
 
 
 def ruling2_fixture(fixture, used=91, scope="model:Fable"):
@@ -2181,9 +2220,9 @@ def test_ruling2_capped_fable_uses_withdrawn_seat_path(fixture, replacement):
         assert row["wait"]["reason"] == "window_watch"
 
 
-def test_ruling2_pool_wide_weekly_watch_holds_every_model(fixture):
+def test_ruling2_pool_wide_unpaced_watch_holds_every_model(fixture):
     _, state, _ = ruling2_fixture(fixture, used=0)
-    fixture["windows"][0]["used"] = 91
+    fixture["windows"][0].update(used=91, kind="rolling_5h", resets_at=None, seconds=18000)
     pr, _ = problem(fixture, state)
     p = pr["programs"][0]
     assert p["rule"]["watch"] == ["claude:third"]
@@ -2596,10 +2635,13 @@ def test_pool_selector_no_room_changes_nothing(fixture, tmp_path, monkeypatch):
     pr, data = pool_login_fixture(fixture)
     for w in pr["windows"]:
         if loop.dated(w):
-            w["paced_room"] = [0]
+            w["used"] = .95 * w["limit"] - loop.reserve(w, pr["now"]) + .01
     record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
     assert calls == [] and record["actions"] == []
-    assert all("no login with pool room" in line for line in record["allocation"]["notes"])
+    login_notes = [line for line in record["allocation"]["notes"]
+                   if line.startswith(("New Claude work", "ChatGPT"))]
+    assert len(login_notes) == 2
+    assert all("no login with pool room" in line for line in login_notes)
 
 
 @pytest.mark.parametrize("mode", ["dry_run", "acting"])

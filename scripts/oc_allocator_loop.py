@@ -124,10 +124,7 @@ def epoch(value):
 
 
 def dated(window):
-    return (window.get("kind") in {"weekly", "monthly", "daily", "period", "cash_day"}
-            and window.get("scope", "account") == "account"
-            and not window.get("opens_at_first_use") and not window.get("rolling")
-            and number(window.get("resets_at")))
+    return importlib.import_module("allocator_windows").has_paced_line(window)
 
 
 def scoped_window(window):
@@ -722,7 +719,7 @@ def pool_state(w, now, cfg):
         **w, "enabled": w.get("enabled", True),
         "period": w.get("period", w.get("kind")), "remaining": w.get("remaining"),
         "percent_used": percent, "lands": landing(w, now), "aim": cfg["aim"],
-        "would_hold_new_launches": percent is not None and percent >= cfg["window_watch"] * 100,
+        "would_hold_new_launches": not dated(w) and percent is not None and percent >= cfg["window_watch"] * 100,
     }) or "unknown"
 
 
@@ -760,10 +757,10 @@ def overrun_seats(p, window, windows, saved):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies unchanged scope-local walls and six-hour gates while recording the windows behind pauses and line steps; human pool words share the POOLS display meaning.,
+#   comment=Applies scope-local walls and six-hour gates with watch only on unpaced windows; records causal readings and preserves the full p90 wall.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
-    """Keep rules seat-local and record their causal readings without changing gates."""
+    """Keep scoped walls and line rules, with the contract's unpaced-only watch."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     watch_windows, hard_windows = [], []
@@ -782,7 +779,7 @@ def apply_rules(problem, state, *, hard_accounts=None):
         if dated(w):
             cell["unfilled"].append(unfilled(w, now, cfg["unfilled"]))
         readable = number(w.get("used")) and number(w.get("limit")) and w["limit"] > 0
-        if readable and w["used"] >= cfg["window_watch"] * w["limit"]:
+        if readable and not dated(w) and w["used"] >= cfg["window_watch"] * w["limit"]:
             if scoped_window(w):
                 watch_windows.append(w)
             else:
@@ -1008,21 +1005,55 @@ def combined_p90(parts, rho):
 
 
 # @beacon[
+#   id=oc-allocator-loop@standing_allocation,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Completes standing seats through the existing saved-plan projection and observed line count; missing identities stay explicit rather than becoming invented seats or measured zero spend.,
+# ]
+def standing_allocation(p, current):
+    """Complete recorded standing work, not a new choice of admitted alternatives."""
+    from oc_allocator_cockpit import _plan
+    row = _plan({**current, "key": p["key"]}, p)
+    row["seats"] = fit_line_counts(row.get("seats") or {}, row.get("lines", 0))
+    unknown = []
+    for field in ("seats", "role_seats"):
+        for name, chosen in list((row.get(field) or {}).items()):
+            choices = chosen if isinstance(chosen, list) else [chosen]
+            known = [s for s in choices if s.get("seat") and
+                     s["seat"].partition("@")[0] not in ("None", "unknown")]
+            if len(known) < len(choices):
+                unknown.append(name)
+            if not known:
+                row[field].pop(name)
+            else:
+                row[field][name] = known if isinstance(chosen, list) else known[0]
+    option = next((o for o in p.get("options", []) if o["audit_level"] == row.get("audit_level")), {})
+    for name, block in p.get("ladders", {}).items():
+        factor = (row.get("lines", 0) if name == "implementers" else
+                  option.get("eta", {}).get(name, 0) * row.get("lines", 0) +
+                  p.get("overhead_seat_hours_per_hour", {}).get(name, 0))
+        if block.get("roles") and factor > 0 and not row["seats"].get(name):
+            unknown.append(name)
+    return row, sorted(set(unknown))
+
+
+# @beacon[
 #   id=oc-allocator-loop@FillRoom,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Seeds native commitments and working slots transactionally; each seat obeys only its canonical model or product limits while pool-wide walls still count every call.,
+#   comment=Seeds complete recorded standing work and explicit identity unknowns transactionally; unpaced watches stay scope-local and every applicable p90 wall still counts all work.,
 # ]
 class FillRoom:
-    """Reserve working seats and native costs, enforcing only applicable scopes."""
+    """Reserve complete standing facts and native costs, enforcing applicable scopes."""
 
     def __init__(self, problem):
         self.problem = problem
         self.used, self.own, self.counts, self.logins = {}, {}, {}, {}
         self.slots, self.account_choices = {}, {}
+        self.standing_unknowns = {}
         for p in problem["programs"]:
             if p["state"] == "running":
-                reserve_current(self, p, p["current"])
+                reserve_current(self, p, p["current"], complete=True)
         self.external_committed = {}
         for w in problem["windows"]:
             groups = [parts for (_program, wid), parts in self.own.items() if wid == w["id"]]
@@ -1033,6 +1064,7 @@ class FillRoom:
     def release(self, p):
         """Remove only this program before replacing its period-zero entry."""
         key = p["key"]
+        self.standing_unknowns.pop(key, None)
         self.own = {pair: parts for pair, parts in self.own.items() if pair[0] != key}
         self.slots = {pair: count for pair, count in self.slots.items() if pair[0] != key}
         self.account_choices = {pair: account for pair, account in self.account_choices.items() if pair[0] != key}
@@ -1044,7 +1076,7 @@ class FillRoom:
         self.logins = {pool: account for (_program, pool), account in sorted(self.account_choices.items())}
 
     def adopt(self, trial):
-        for name in ("used", "own", "counts", "logins", "slots", "account_choices"):
+        for name in ("used", "own", "counts", "logins", "slots", "account_choices", "standing_unknowns"):
             setattr(self, name, getattr(trial, name))
 
     def take(self, p, ladder, seat, hours, *, slots=1, extra=False):
@@ -1096,7 +1128,7 @@ class FillRoom:
                 if w["used"] + w.get("in_flight_p90", 0) + self.external_committed.get(
                         wid, 0) + total_high + reserve(w, now) > cfg["hard_cap"] * w["limit"]:
                     return False, w
-                if w["used"] >= cfg["window_watch"] * w["limit"]:
+                if not dated(w) and w["used"] >= cfg["window_watch"] * w["limit"]:
                     return False, w
                 if not dated(w):
                     if rolling_peak(w, total_mean, now, end) > w["limit"]:
@@ -1301,11 +1333,14 @@ def forced_accounts(p, windows=(), after=None):
 #   id=oc-allocator-loop@reserve_current,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Replaces standing native costs and working ladder or role slots and logins; dormant support choices take no slot and role overrides never disappear from the cap count.,
+#   comment=Replaces native costs and working slots with optional recorded-cast completion for standing work; dormant choices take no slot and missing identities remain explicit.,
 # ]
-def reserve_current(room, p, row):
-    """Replace native costs and actual working slots, including role overrides."""
+def reserve_current(room, p, row, *, complete=False):
+    """Replace work; complete only retained standing facts, never a new proposed cast."""
+    row, unknown = standing_allocation(p, row) if complete else (row, [])
     room.release(p)
+    if unknown:
+        room.standing_unknowns[p["key"]] = unknown
     hours = (room.problem["periods"][0]["end"] - room.problem["now"]) / 3600
     for wid, parts in cost_profile(p, row, room.problem["windows"], hours).items():
         room.own[(p["key"], wid)] = parts
@@ -1477,7 +1512,7 @@ def allocation_wait(p, windows, now, first_failure=None, *, patience_wait=None):
 #   id=oc-allocator-loop@fill_program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Refits admitted work unchanged with causal readings and shared allocation wait targets; names withdrawn seats and uses one rounded preferred-seat patience phrase.,
+#   comment=Refits admitted work with causal readings and shared wait targets; retained standing casts are completed for accounting while withdrawn seats and patience keep their existing meanings.,
 # ]
 def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
     """Refit work unchanged and share wait targets, admission reasons and rounded patience."""
@@ -1508,7 +1543,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                     if k in p["pinned_allocation"]})
         row["why"] = "Dan's undo pins the previous allocation for six hours"
         row["binding_windows"] = []
-        reserve_current(room, p, row)
+        reserve_current(room, p, row, complete=True)
         if fresh_logins is not None:
             fresh_logins.pop(p["key"], None)
         return row
@@ -1678,7 +1713,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
             row["lines"] = min(row["lines"], max(1, p["current"]["lines"]))
             row["why"] += "; its chosen account is on window watch or at its hard cap; no increase there"
         row["seats"] = fit_line_counts(row["seats"], row["lines"])
-        reserve_current(room, p, row)
+        reserve_current(room, p, row, complete=True)
     else:
         row.update(state="waiting", lines=0, wait=wait,
                    why=f"{p['class']} patience and {p['care']} care: {wait_words(wait)}")
@@ -1732,7 +1767,7 @@ def extras_pools(problem, room, rows):
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Offers unchanged buckets and Extras with native grant evidence and causal readings; next change names binding events and mixed-look previews make no real claims.,
+#   comment=Offers buckets and Extras with complete retained standing accounting and native grant evidence; next change names binding events and mixed-look previews make no real claims.,
 # ]
 def greedy_fill(problem, *, fresh_logins=None):
     """Fill unchanged claims and publish grant evidence, causal readings and relevant events."""
@@ -1815,7 +1850,7 @@ def greedy_fill(problem, *, fresh_logins=None):
                for wid, parts in full.items()):
             row["why"] += "; some seat rates are unmeasured, so their forecast cannot cut existing work"
         if not p.get("preview_only"):
-            reserve_current(room, p, row)
+            reserve_current(room, p, row, complete=True)
         fresh.pop(p["key"], None)  # Retained seats are not fresh login advice.
         raised.add(p["key"])
     for account, windows in available.items():
@@ -2245,15 +2280,15 @@ def record_action(record, path, action, *, execute):
 #   id=oc-allocator-loop@pool_login_room,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads marginal native pool room before buckets; model or product windows apply only when choosing work in that scope and never move unrelated new work.,
+#   comment=Reads room to the ninety-five-percent line after mean standing and new work for both providers; retains near-term p90 walls and unpaced scope-local watches without using forecasts or program buckets.,
 # ]
-def pool_login_room(problem, room, account, *, seat=None):
-    """Read pool room; an optional canonical seat includes its scoped windows."""
+def pool_login_room(problem, room, account, *, seat=None, new_work=None):
+    """Use the shared whole-pool aim test, never a forecast or one program's bucket."""
     now, cfg = problem["now"], problem["language"]["defaults"]
     windows = [w for w in problem["windows"] if w["account"] == account]
     label = account.split(":", 1)[1]
     reset = min((w["resets_at"] for w in windows if dated(w)), default=None)
-    blockers, positive = [], False
+    blockers, positive, readings = [], False, []
     for w in windows:
         if window_stale(w, now):
             positive = True              # Unmeasured room never refuses new work.
@@ -2270,34 +2305,40 @@ def pool_login_room(problem, room, account, *, seat=None):
                 w["used"] + w.get("in_flight_p90", 0) + high + reserve(w, now))
             if wall_room <= 0:
                 blockers.append((0, f"{label} reached its hard cap on {wid} after in-flight work, commitments and reserve"))
-            if w["used"] >= cfg["window_watch"] * w["limit"]:
+            if not dated(w) and w["used"] >= cfg["window_watch"] * w["limit"]:
                 blockers.append((1, f"{label} is on {cfg['window_watch']:.0%} window watch on {wid}"))
             if not dated(w):
                 end = problem["periods"][0]["end"]
                 if rolling_peak(w, room.used.get(wid, 0), now, end) >= w["limit"]:
                     blockers.append((0, f"{label} has no pool room in the rolling limit {wid}"))
-        paced = (w.get("paced_room") or [None])[0]
-        if dated(w) and number(paced):
-            if paced - room.used.get(wid, 0) <= 0:
-                blockers.append((2, f"{label} has no paced pool room left in {wid} this period"))
+        if dated(w) and number(w.get("used")) and number(w.get("limit")):
+            mean_new = (new_work or {}).get(wid, 0)
+            mean_new = mean_new if number(mean_new) else 0
+            available = cfg["aim"] * w["limit"] - w["used"] - reserve(w, now) - room.used.get(wid, 0) - mean_new
+            readings.append({"window": wid, "standing_mean": room.used.get(wid, 0),
+                             "new_work_mean": mean_new, "room_to_aim": available, "unit": w["unit"]})
+            if available <= 0:
+                blockers.append((2, f"{label} has no pool room to its {cfg['aim']:.0%} line in {wid}"
+                                 " after mean standing and new work"))
             else:
                 positive = True
     available = positive and not blockers
     expiry = login_expiry(windows, account)
     reason = (f"{label} has pool room" if available else
-              min(blockers, default=(3, f"{label} has no readable positive paced pool room"))[1])
+              min(blockers, default=(3, f"{label} has no readable positive pool room"))[1])
     return {"account": account, "label": label, "available": available,
-            "expiry": expiry, "reset": expiry if available and math.isfinite(expiry) else reset, "reason": reason}
+            "expiry": expiry, "reset": expiry if available and math.isfinite(expiry) else reset, "reason": reason,
+            "aim": cfg["aim"], "readings": readings, "unknown_standing": copy.deepcopy(room.standing_unknowns)}
 
 
 # @beacon[
 #   id=oc-allocator-loop@pool_login_targets,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Chooses the earliest login with pool room for new work; optional canonical seat scope cannot let Fable's allowance move the login's other models.,
+#   comment=Chooses the earliest login with mean room to its aim after complete standing work; optional canonical scope cannot let one model's allowance move unrelated work.,
 # ]
 def pool_login_targets(problem, *, seat=None):
-    """Select pool-wide new work, or one model's work when explicitly supplied."""
+    """Select new work by the common aim-room reading; ChatGPT edges remain outside."""
     room = FillRoom(problem)
     states = {account: pool_login_room(problem, room, account, seat=seat) for account in sorted({
         w["account"] for w in problem["windows"] if w["pool"] in {"claude", "chatgpt"}})}
@@ -2318,12 +2359,13 @@ def login_reset(reset):
 #   id=oc-allocator-loop@login_pool_reason,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains the unchanged login comparison with both reset times in the labelled local zone or the selected login's refusing window; never assumes a later login resets first.,
+#   comment=Explains the actual aim-room comparison and both labelled local reset times or the refusing window; never substitutes a projection or assumes a later login resets first.,
 # ]
 def login_pool_reason(pool, selected, target, states):
-    """Explain the existing comparison with local display times, never change selection."""
+    """Explain the common mean-room target with its actual local reset comparison."""
     chosen = states[f"{pool}:{target}"]
-    target_words = f"{target} has pool room and resets at {login_reset(chosen['reset'])}"
+    target_words = (f"{target} has pool room to its {chosen.get('aim', .95):.0%} line after mean standing work"
+                    f" and resets at {login_reset(chosen['reset'])}")
     current = states.get(f"{pool}:{selected}")
     if selected == target:
         others = [row for account, row in states.items() if account.startswith(pool + ":") and
@@ -2634,7 +2676,7 @@ def perform_overhead_notices(record, path, problem, history, last):
 #   id=oc-allocator-loop@perform_login_switches,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Acts once per unchanged pool-room decision and collects its shared Manager recommendation; recurring moves keep distinct command identities and human reset and prior-attempt times are local and labelled.,
+#   comment=Acts once per common aim-room decision with complete standing facts and explicit unknowns; keeps ChatGPT edges and journals the same shared Manager recommendation with local human times.,
 # ]
 def perform_login_switches(record, path, problem, running, state, history, last, fresh_logins, hard, crash=None):
     """Program login choices are advice only; deduplication is the latest pool decision.
@@ -2664,11 +2706,22 @@ def perform_login_switches(record, path, problem, running, state, history, last,
                 record["allocation"]["needs_you"].append(login_line(action))
             login_notice(record, path, action, known, history)
     choices, pool_states = pool_login_targets(problem)
+    unknown = {key: names for value in pool_states.values()
+               for key, names in value.get("unknown_standing", {}).items()}
+    for key, names in sorted(unknown.items()):
+        words = next((p["words"] for p in problem["programs"] if p["key"] == key), key)
+        note = f"{words}: standing seat identity is unmeasured for {', '.join(names)}; no consumption is invented"
+        if note not in allocation["notes"]:
+            allocation["notes"].append(note)
     for pool, field in (("claude", "claude_default_for_new_work"), ("chatgpt", "chatgpt_active")):
         previous = latest.get(pool)
         comparison = {"selected": running.get(field), "target": choices.get(pool),
-                      "decision": "switch" if acting else "recommendation",
-                      "latest_action": previous["id"] if previous else None}
+                       "decision": "switch" if acting else "recommendation",
+                       "latest_action": previous["id"] if previous else None,
+                       "accounts": {account: {**copy.deepcopy(value),
+                                              "expiry": value["expiry"] if number(value["expiry"]) else None}
+                                    for account, value in pool_states.items()
+                                    if account.startswith(pool + ":")}}
         record.setdefault("login_comparisons", {})[pool] = comparison
         if pool not in choices:
             reasons = "; ".join(row["reason"] for account, row in pool_states.items()
