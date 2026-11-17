@@ -252,11 +252,11 @@ test('W4 desktop inline versions door: Use and an in-limit join omit base and ke
   await flush();
 });
 
-function editorPage() {
+function editorPage(sharedStore) {
   const body = node('body');
   body.classList = {add() {}, remove() {}, contains: () => false};
   const active = {current: body};
-  const store = new Map();
+  const store = sharedStore || new Map();
   const document = {
     body, activeElement: body, createElement: tag => { const n = node(tag); n.owner = document; return n; },
     addEventListener() {}, removeEventListener() {},
@@ -545,13 +545,28 @@ test('F12 shared editor: an unchanged reopened submission still settles, and del
   h.escape();
   h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
   assert.equal(h.page.document.querySelector('textarea').value, 'submitted S');
+  const capturedKey = [...h.page.store.keys()].find(storageKey => {
+    try {
+      const record = JSON.parse(h.page.store.get(storageKey));
+      return record && record.key === key && record.text === 'submitted S' && record.text !== record.base;
+    } catch (_) { return false; }
+  });
+  assert.ok(capturedKey, 'the held Save captured a recoverable version');
   h.release();
   await flush();
   assert.equal(h.callbacks(), 1);
   // The acknowledgement settles the captured version. A reopened window may stay, holding a fresh record of the saved words.
   assert.equal(h.page.ctx.opcNoteEditor.isOpen(), true);
   assert.equal(h.page.document.querySelector('textarea').value, 'submitted S');
-  assert.ok(noteRecords(h.page.store, key).some(record => record.text === 'submitted S'));
+  assert.equal(h.page.store.has(capturedKey), false, 'the acknowledgement settles the captured version and its witness is gone');
+  h.type('submitted S plus');
+  h.clickSave();
+  await flush();
+  assert.equal(h.posts.at(-1).text, 'submitted S plus');
+  assert.equal(h.posts.at(-1).base, 'submitted S');
+  assert.notEqual(h.posts.at(-1).operationId, h.posts[0].operationId);
+  h.release();
+  await flush();
   h.page.ctx.confirm = () => true;
   h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'saved note', key: 'item:delete', save: h.saver, afterSave: h.afterSave});
   h.type('saved note plus');
@@ -610,6 +625,65 @@ test('writeAndSave keeps the device copy over the buffer base and edit id, not t
   assert.equal(draft.id, '7');
   assert.notEqual(draft.base, 'fetched note');
   assert.equal(page.ctx.opcNoteEditor.isOpen(), false);
+});
+
+test('T1 ruling path: after the older acknowledgement the next Save posts the acknowledged words as its base', async () => {
+  async function followUp(next, label) {
+    const h = heldEditor();
+    const key = 'item:' + label;
+    h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+    h.type('submitted S');
+    h.clickSave();
+    await flush();
+    const firstId = h.posts[0].operationId;
+    h.escape();
+    assert.equal(h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave}), true);
+    assert.equal(h.page.document.querySelector('textarea').value, 'submitted S');
+    h.release();
+    await flush();
+    assert.equal(h.callbacks(), 1, 'the older acknowledgement runs afterSave once');
+    assert.equal(h.page.ctx.opcNoteEditor.isOpen(), true);
+    assert.equal(h.page.document.querySelector('textarea').value, 'submitted S');
+    h.type(next);
+    h.clickSave();
+    await flush();
+    const post = h.posts.at(-1);
+    assert.equal(post.text, next);
+    assert.equal(post.base, 'submitted S', label + ' posts the acknowledged words, not the pre-save base');
+    assert.equal(post.retry, false);
+    assert.notEqual(post.operationId, firstId);
+    return h;
+  }
+  await followUp('submitted S and eggs', 'addition');
+  await followUp('base B', 'correction');
+});
+
+test('T2 later session: a reload that lost a landed save posts the fetched note as its base', async () => {
+  const store = new Map();
+  const page1 = editorPage(store);
+  page1.ctx.opcNoteEditor.open({
+    title: 'Note', text: 'base B', key: 'item:reload',
+    save: () => new Promise(() => {}),
+  });
+  const box = page1.document.querySelector('textarea');
+  box.value = 'submitted S'; box.fire('input');
+  page1.document.querySelector('.opc-note-save').click();
+  await flush();
+  const page2 = editorPage(store);
+  const posts = [];
+  assert.equal(page2.ctx.opcNoteEditor.open({
+    title: 'Note', text: 'submitted S', key: 'item:reload',
+    save: async (text, capture) => { posts.push(JSON.parse(JSON.stringify(capture))); return {outcome: 'applied', current: text}; },
+  }), true);
+  assert.equal(page2.document.querySelector('textarea').value, 'submitted S');
+  const again = page2.document.querySelector('textarea');
+  again.value = 'submitted S and more'; again.fire('input');
+  page2.document.querySelector('.opc-note-save').click();
+  await flush();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].text, 'submitted S and more');
+  assert.equal(posts[0].base, 'submitted S');
+  assert.notEqual(posts[0].base, 'base B');
 });
 
 test('both sides: Save posts text, base and operationId, and settles only the captured version', async () => {
