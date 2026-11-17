@@ -396,9 +396,14 @@ def test_login_room_counts_p90_standing_and_inflight_not_mean(fixture):
     assert reading["readings"][0]["in_flight_p90"] == 2
 
 
-def test_overflow_an_open_route_keeps_the_positive_standing_floor(fixture, monkeypatch):
+@pytest.mark.parametrize("current_state", ["running", "paused"])
+def test_overflow_an_open_route_keeps_the_positive_standing_floor(fixture, monkeypatch, current_state):
     state = overflow_fixture(fixture)
     state["programs"]["[ap:EXAMPLE]"]["seats"] = {}
+    if current_state == "paused":
+        state["programs"]["[ap:EXAMPLE]"].update(
+            state="paused", lines=0, wait={"reason": "turn", "account": "chatgpt:personal",
+                                         "until": fixture["now"] + 4 * 3600})
     p = fixture["programs"]["programs"][0]
     for name in ("findings", "support"):
         p["ladders"][name] = {**copy.deepcopy(p["ladders"]["implementers"]), "roles": [name], "exposure": 0}
@@ -415,3 +420,15 @@ def test_overflow_an_open_route_keeps_the_positive_standing_floor(fixture, monke
     row = answer["programs"][0]
     assert row["state"] == "running" and row["lines"] > 0
     assert row["logins"]["chatgpt"] == "work"
+
+
+def test_overflow_prior_join_does_not_repair_other_accounts(fixture):
+    state = overflow_fixture(fixture, alternative="model")
+    cell = {"mean": None, "p90": None, "label": "unmeasured"}
+    fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"]["glm-5.3@max|implementers"][
+        "zai:main/weekly"] = copy.deepcopy(cell)
+    fixture["prices"]["rates"] = {"rows": [{
+        "seat": "glm-5.3@max", "role": "implementer", "pool": "zai:main", "unit": "credits",
+        "weighted_seat_hours": 1, "pool_units": {"pooled_mean": {"value": .1, "label": "measured"}}}]}
+    pr, _ = problem(fixture, state)
+    assert pr["programs"][0]["prices"]["glm-5.3@max|implementers"]["zai:main/weekly"] == cell

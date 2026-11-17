@@ -432,7 +432,8 @@ def build_problem(windows, programs, prices, state, now):
                               r["seat"] == seat["seat"] and r["role"] in block.get("roles", []) and
                               r["pool"] == w["account"] and r["unit"] == w["unit"] and
                               r["pool_units"]["pooled_mean"]["value"] is not None]
-                    if not donors or number(target.get(w["id"], {}).get("mean")):
+                    if not donors or w["id"] in target and (
+                            w["account"] != "chatgpt:work" or number(target[w["id"]].get("mean"))):
                         continue
                     conversion = w.get("conversion") or {}
                     direct = [r for r in donors if r.get("window") in
