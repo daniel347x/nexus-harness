@@ -19,6 +19,8 @@ import binascii
 import json
 import re
 
+import conversation_rows
+
 _UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 SESSION = re.compile(r'(?:claude:cc-' + _UUID + r'(?:/agent-[A-Za-z0-9_-]{1,256})?|opencode:ses_[A-Za-z0-9]{8,64})\Z')
 _PART = r'[A-Za-z0-9_-]{1,256}'
@@ -69,20 +71,16 @@ def valid(key):
 
 
 def has_prose(event):
-    """A row Dan reads as a message: user/assistant text (or text too large to send), never a notice or meta row."""
-    if event.get('kind') not in ('user', 'assistant') or event.get('isMeta') is True:
-        return False
-    text = event.get('text')
-    if isinstance(text, str):
-        return bool(text.strip())
-    return text is None and type(event.get('textBytes')) is int and event['textBytes'] > 0
+    """Thin delegate: the genuine-prose rule has one owner, ``conversation_rows.has_genuine_prose``
+    (U12); this name stays for every existing caller of the ☆ stamper."""
+    return conversation_rows.has_genuine_prose(event)
 
 
 # @beacon[
 #   id=opc-pane@item_keys.stamp_row,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The one item-key builder every reader calls on its own rows: a settled prose row (user/assistant text, never partial, meta, thinking-only or a notice) gets star {key} for its message; each call whose input is final gets star {key} for message + native call id. No star = not starrable; stamp_refs adds the page's ref.,
+#   comment=The one item-key builder every reader calls on its own rows: a settled prose row (admitted by conversation_rows.has_genuine_prose, the shared predicate: user/assistant text or an unavailable body with bytes, never partial, meta, thinking-only or a notice) gets star {key} for its message; each call whose input is final gets star {key} for message + native call id. No star = not starrable; stamp_refs adds the page's ref.,
 # ]
 def stamp_row(event, session, message, call_ids=None, call_message=None):
     """Stamp `star: {key}` on one reader row and its calls, in place (no star = not starrable).
