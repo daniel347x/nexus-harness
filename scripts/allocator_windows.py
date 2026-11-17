@@ -193,7 +193,7 @@ def _finish(row, now):
 #   id=allocator-windows@build_windows,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Builds every independent window with account model availability and the fleet Claude reserve on the current new-work login; preserves native ledger units and parent conversions without acting.,
+#   comment=Builds every independent window with account availability and meter-owned first-use resets; dated ledger weeks retain their reported boundaries and the Claude reserve follows the new-work login.,
 # ]
 def build_windows(usage: dict, *, now: float | None = None, ledger_settings: dict | None = None,
                   provider_data: dict | None = None, reserve_weights: dict | None = None,
@@ -242,7 +242,8 @@ def build_windows(usage: dict, *, now: float | None = None, ledger_settings: dic
                    "meter_used": number(raw.get("used")), "percent_used": number(raw.get("percent_used")),
                    "remaining": number(raw.get("remaining")), "reset": _reset(raw.get("resets_at")),
                    "width": number(raw.get("seconds")), "period": source_kind,
-                   "opens_at_first_use": provider == "zai" and source_kind == "rolling_5h",
+                   "opens_at_first_use": (raw.get("reset_semantics") == "rolling_after_consumption" or
+                                          provider == "zai" and source_kind == "rolling_5h"),
                    "pace": copy.deepcopy(raw.get("pace")), "percent_resolution": raw.get("percent_resolution")}
             row["rolling"] = (not row["opens_at_first_use"]
                               and (source_kind == "rolling_5h" or (row["reset"] is None and bool(row["width"]))))

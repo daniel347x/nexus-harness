@@ -156,3 +156,48 @@ def test_inputs24_available_models_keep_identical_answers(monkeypatch):
     monkeypatch.setattr(windows, "model_available", lambda *args, **kwargs: True)
     assert json.dumps(plan.solve(pr, time_limit=15), sort_keys=True) == json.dumps(actual_solver, sort_keys=True)
     assert json.dumps(loop.greedy_fill(pr), sort_keys=True) == json.dumps(actual_fill, sort_keys=True)
+
+
+@pytest.mark.parametrize("used", [False, True])
+def test_inputs24_go_first_use_and_monday_week_reach_windows(tmp_path, used):
+    from datetime import datetime, timezone
+    import sqlite3
+    from oc_usage_ledger import parse_ledger
+    now = datetime(2026, 11, 17, 12, tzinfo=timezone.utc).timestamp()
+    monday = datetime(2026, 11, 16, tzinfo=timezone.utc).timestamp()
+    settings = {"providers": ["opencode-go"], "limits": {"deepseek-v4.1-flash": 200},
+                "windows": [
+                    {"id": "5h", "seconds": 18000, "share": .2, "reset": "first_use"},
+                    {"id": "weekly", "seconds": 604800, "share": .5, "reset": "weekly_utc"},
+                    {"id": "monthly", "share": 1, "anchor": "2026-11-10T00:00:00Z"}]}
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE calls (provider TEXT, model TEXT, timestamp REAL, usage_known INTEGER, api_proxy_usd REAL)")
+    db.execute("INSERT INTO calls VALUES ('opencode-go','deepseek-v4.1-flash',?,1,2)", (monday - 60,))
+    if used:
+        db.execute("INSERT INTO calls VALUES ('opencode-go','deepseek-v4.1-flash',?,1,1)", (now - 7200,))
+    parsed = parse_ledger(db, settings, now)
+    db.close()
+    account = {"id": "ledger:go", "provider": "ledger", "status": "ok", "observed_at": now, **parsed}
+    rows = {w["source_id"]: w for w in windows.build_windows(
+        {"accounts": [account]}, now=now, ledger_settings={"ledger:go": settings})}
+    short = rows["5h"]
+    assert short["opens_at_first_use"] and not short["rolling"]
+    assert short["reset"] == (now + 3 * 3600 if used else None)
+    assert short["paced_room"] is None
+    assert loop.rolling_peak({**short, "seconds": short["width"]}, 3, now, now + 4 * 3600) == (
+        short["used"] + 3)
+    assert rows["weekly"]["reset"] == monday + 604800
+    assert rows["weekly"]["used"] == (1 if used else 0)
+    assert not rows["weekly"]["rolling"] and windows.has_paced_line(rows["weekly"])
+    assert rows["monthly"]["used"] == (3 if used else 2)
+
+
+def test_inputs24_legacy_rolling_ledger_stays_rolling():
+    from test_oc_allocator_plan import NOW
+    usage = {"accounts": [{"id": "ledger:old", "provider": "ledger", "status": "ok",
+                           "observed_at": NOW, "windows": [{
+                               "id": "5h", "kind": "rolling_5h", "scope": "account",
+                               "unit": "percent", "limit": 100, "used": 0, "seconds": 18000,
+                               "resets_at": None, "reset_semantics": "unknown"}]}]}
+    row = windows.build_windows(usage, now=NOW)[0]
+    assert row["rolling"] and not row["opens_at_first_use"]
