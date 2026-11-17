@@ -967,8 +967,7 @@
       localStorage.setItem('refine_system_prompt','SAVED SYSTEM');
       localStorage.setItem('refine_context_preamble','SAVED HISTORY\n<chat-history>\n{{context}}\n</chat-history>');
       localStorage.setItem('refine_transcription_preamble','SAVED TRANSCRIPTION\n<transcription>\n{{transcription}}\n</transcription>');
-      localStorage.setItem('refine_final_fence','SAVED FINAL FENCE');localStorage.setItem('refine_dictionary','["NEXUS","not present"]');
-      const make=(key,who,pills)=>({schemaVersion:1,key,ref:'r.matrix',turn:{who,speaker:'Manager',time:1790000000,title:'M',session:'opencode:'+SID,excerpt:'Matrix turn'},instruction:{text:'',alt:null,refined:''},pills,active:pills[0].id,at:Date.now()});
+      localStorage.setItem('refine_final_fence','SAVED FINAL FENCE');localStorage.setItem('refine_dictionary','["NEXUS","not present"]');      const make=(key,who,pills)=>({schemaVersion:1,key,ref:'r.matrix',turn:{who,speaker:'Manager',time:1790000000,title:'M',session:'opencode:'+SID,excerpt:'Matrix turn'},instruction:{text:'',alt:null,refined:''},pills,active:pills[0].id,at:Date.now()});
       const pill=(id,text,summary)=>({id,text,summary,color:0,alt:null,refined:'',ticked:true});
       const show=(entry,sheet)=>{R.close();wipe();R.configure({sheet});localStorage.setItem('pane_replies_v1:'+entry.key,JSON.stringify(entry));R.configure({prefix:'pane_replies_v1:'});R.open({star:{key:entry.key,ref:'r.matrix'},who:entry.turn.who,text:'Matrix turn'});};
       let serial=0;
@@ -992,9 +991,9 @@
         const sentUser=models[n].body.messages.find(m=>m.role==='user').content,user=typeof sentUser==='string'?sentUser:sentUser.map(b=>b.text).join('');
         const sentSystem=models[n].body.messages[0].content,system=typeof sentSystem==='string'?sentSystem:sentSystem.map(b=>b.text).join('');
         check(name+': captured request equals the actual provider message, both representations',request.user===user&&request.system==='SAVED SYSTEM'&&system==='SAVED SYSTEM'&&request.anthropicUser.map(b=>b.text).join('')===user);
-        check(name+': every conversation piece, whole turn, REPLY MODE summary, prefix, suffix, target, saved parts and matching dictionary term present',request.history===history&&request.draftBefore===before&&request.draftAfter===afterDraft&&request.transcription===transcription&&
+        check(name+': every conversation piece, whole turn, REPLY MODE summary, prefix, suffix, target and saved parts present',request.history===history&&request.draftBefore===before&&request.draftAfter===afterDraft&&request.transcription===transcription&&
           user.includes('<chat-history>\n'+history+'\n</chat-history>')&&user.includes('<replied-turn>\n'+item+'\n</replied-turn>')&&user.includes('<chat-after>\n'+after+'\n</chat-after>')&&user.includes('<replying-to>\n'+summary+'\n</replying-to>')&&
-          (!before||user.includes('<draft-before>\n'+before+'\n</draft-before>'))&&(!afterDraft||user.includes('<draft-after>\n'+afterDraft+'\n</draft-after>'))&&user.includes('<transcription>\n'+transcription+'\n</transcription>')&&user.includes('SAVED HISTORY')&&user.includes('SAVED TRANSCRIPTION')&&user.endsWith('SAVED FINAL FENCE')&&user.includes('- NEXUS')&&!user.includes('- not present'));
+          (!before||user.includes('<draft-before>\n'+before+'\n</draft-before>'))&&(!afterDraft||user.includes('<draft-after>\n'+afterDraft+'\n</draft-after>'))&&user.includes('<transcription>\n'+transcription+'\n</transcription>')&&user.includes('SAVED HISTORY')&&user.includes('SAVED TRANSCRIPTION')&&user.endsWith('SAVED FINAL FENCE')&&!user.includes('PROTECTED TERMS')&&!user.includes('- NEXUS\n'));
         check(name+': pieces in reading order',user.indexOf(history)<user.indexOf(item)&&user.indexOf(item)<user.indexOf(after)&&user.indexOf(after)<user.indexOf('<replying-to>')&&user.indexOf('<replying-to>')<user.indexOf('<transcription>')&&(!afterDraft||user.indexOf('</transcription>')<user.indexOf('<draft-after>')));
         const query=reads.at(-1);check(name+': own turn key/ref and whole-subject/whole-history requested',query.searchParams.get('key')===K&&query.searchParams.get('ref')==='r.matrix'&&query.searchParams.get('subject')==='whole'&&query.searchParams.get('historyMode')==='whole');
         contextRequests.push({name,request,providerUser:user,contextQuery:query.search});

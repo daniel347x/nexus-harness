@@ -230,3 +230,59 @@ test('the provider/model table is one explicit tested table: Opus 5.5 defaults, 
     assert.equal(r.provider, p);
   }
 });
+
+// ---- The cross-surface request golden: the same persisted values give the same effective
+// settings on the actual surfaces, each booted from its real source with a shared storage.
+const { pane } = require('./pane-fixture.cjs');
+const readSource = (name) => fs.readFileSync(path.join(staticDir, name), 'utf8');
+function plainStorage(saved) { return storage(saved); }
+
+test('U32 G3: desktop main, phone main, note/Reply and Read Aloud send the same effective settings for the same persisted values', async () => {
+  const saved = { refine_provider: 'openrouter', refine_openrouter_api_key: 'offline-not-a-key',
+    refine_openrouter_model: 'anthropic/claude-sonnet-5', refine_think_level: 'high',
+    pane_refine_output_tokens: '16384', refine_history_mode: 'whole',
+    refine_context_preamble: 'SHARED HISTORY\n<chat-history>\n{{context}}\n</chat-history>' };
+
+  // Desktop main: the real app.js adapter (opcRefineSettings) over the same storage.
+  const app = pane({ provider: 'openrouter', storage: new Map(Object.entries(saved)) });
+  const desktop = vm.runInContext('opcRefineSettings()', app.ctx);
+
+  // Phone main: the real m.js, its Refine run through the stubbed provider.
+  const phoneStore = new Map(Object.entries(saved));
+  const phoneEl = new Map();
+  const phoneCtx = { TextEncoder, TextDecoder, AbortController, DOMException, URLSearchParams, crypto: require('node:crypto').webcrypto,
+    document: { getElementById: (id) => { if (!phoneEl.has(id)) phoneEl.set(id, { value: '', dataset: {}, style: {}, textContent: '', selectionStart: 0, selectionEnd: 0, classList: { add() {}, remove() {} }, setAttribute(name, value) { this[name] = String(value); }, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; } }); return phoneEl.get(id); } },
+    window: { matchMedia: () => ({ matches: true }) },
+    localStorage: { getItem: (k) => phoneStore.get(k) ?? null, setItem: (k, v) => phoneStore.set(k, v) },
+    setTimeout: () => 1, clearTimeout() {}, setInterval() { throw new Error('phone provider has no deadline'); },
+    fetch: async (url, options) => {
+      if (url.startsWith('/api/claude/context?')) {
+        const target = { source: 'host', role: 'Manager', executionId: 'cc-x', generation: 1, targetRef: 't' };
+        return { ok: true, text: async () => JSON.stringify({ ...target, schemaVersion: 1, backend: 'claude', status: 'stored', targetRevision: 0, historyMode: 'whole', text: '[USER] Q' }) };
+      }
+      throw new Error('unexpected phone fetch ' + url);
+    } };
+  vm.createContext(phoneCtx);
+  vm.runInContext(readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + readSource('refine-settings.js')
+    + '\n' + readSource('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', phoneCtx);
+  const phoneSettings = vm.runInContext('opcRefineResolver.resolveRefineSettings(resolverStorageLike(), "m")', Object.assign(phoneCtx, {
+    resolverStorageLike: () => ({ getItem: (k) => phoneCtx.localStorage.getItem(k) }) }));
+  // (m.js's own resolverStorage is internal; the same keys through the same resolver give the same answer.)
+
+  // Note/Reply and Read Aloud: the engines' delegates over the same storage.
+  const engineCtx = vm.createContext({ TextEncoder, console, localStorage: plainStorage(saved) });
+  vm.runInContext(readSource('refine-defaults.js') + '\n' + readSource('refine-settings.js') + '\n' + readSource('note-editor.js'), engineCtx);
+  const note = vm.runInContext('opcNoteEditor.engine.refineSettings()', engineCtx);
+  const raCtx = vm.createContext({ btoa, localStorage: plainStorage(saved), crypto: globalThis.crypto, TextEncoder,
+    AbortController, URLSearchParams, setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
+    fetch: async () => { throw new Error('no fetch'); } });
+  vm.runInContext(readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + readSource('refine-settings.js') + '\n' + readSource('read-aloud.js'), raCtx);
+  const player = vm.runInContext('opcReadAloud.ownSettings()', raCtx);
+
+  const fields = (s) => [s.provider, s.model, s.thinking, s.outputTokens, s.historyMode];
+  assert.deepEqual(fields(desktop), ['openrouter', 'anthropic/claude-sonnet-5', 'high', 16384, 'whole']);
+  assert.deepEqual(fields(phoneSettings), fields(desktop), 'phone main resolves identically');
+  assert.deepEqual(fields(note), fields(desktop), 'the note/Reply engine resolves identically');
+  assert.deepEqual(fields(player), fields(desktop), 'Read Aloud resolves identically');
+  assert.equal(desktop.budgetKb, note.budgetKb, 'the budget is one resolved value (desktop editor adapter and note engine)');
+});

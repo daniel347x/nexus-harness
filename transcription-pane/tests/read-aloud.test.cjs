@@ -352,6 +352,66 @@ test('a Read Aloud thinking level applies on its own or with its own model; an u
   assert.equal(f.api.withChoice({ ...f.api.ownSettings(), thinking: 'xhigh' }, { thinking: 'low' }).thinking, 'low');
 });
 
+test('U32 §7 player scope: local playback toggles never touch the shared rewrite settings; the shared choice applies over them; a running reading keeps its captured settings', async () => {
+  const p = pipeline();
+  let sharedChoice = null;
+  const settingsPosts = [];
+  const wrappedFetch = async (url, init = {}) => {
+    if (String(url) === '/api/read-aloud/settings') {
+      if (init.method === 'POST') settingsPosts.push(init.body ? JSON.parse(init.body) : null);
+      return { ok: true, status: 200, json: async () => plain({ rewrite: sharedChoice, key: { set: true, masked: '…key' },
+        voiceId: 'v', voiceName: 'Voice', modelId: 'eleven_multilingual_v2', defaultModelId: 'eleven_multilingual_v2', voices: [], models: [] }) };
+    }
+    return p.fetch(url, init);
+  };
+  const f = bootWith(wrappedFetch, null, {}, { refine_provider: 'openrouter', refine_openrouter_api_key: 'k-or',
+    refine_openrouter_model: 'anthropic/claude-opus-5.5', refine_think_level: 'low' });
+  const short = { backend: 'claude', conversation: 'scope', message: 'm1', text: 'One pass of words.', contextNote: 'none' };
+
+  // 1. The rewrite uses Refine's own settings through the one resolver.
+  await f.api.rewrite(short).promise; await settle();
+  assert.equal(p.requests.length, 1);
+  assert.equal(p.requests[0].model, 'anthropic/claude-opus-5.5');
+  assert.equal(p.requests[0].reasoning.effort, 'low');
+
+  // 2. Local playback choices (rate, default-off Auto-play, default-on spoken lead-ins) change
+  //    only this origin's playback: no shared-settings POST happens, and the next rewrite is unchanged.
+  f.store.setItem('pane_read_aloud_rate_v1', '2');
+  f.store.setItem('pane_read_aloud_autoplay_v1', 'on');
+  f.store.setItem('pane_read_aloud_lead_ins_v1', 'off');
+  await f.api.rewrite({ ...short, message: 'm2' }).promise; await settle();
+  assert.deepEqual(settingsPosts, [], 'a local toggle never routes through the shared settings');
+  assert.equal(p.requests.length, 2);
+  assert.equal(p.requests[1].model, 'anthropic/claude-opus-5.5');
+  assert.equal(p.requests[1].reasoning.effort, 'low');
+
+  // 3. The shared server rewrite choice applies over the page's settings, not shadowed by them.
+  sharedChoice = { provider: 'openrouter', model: 'x-ai/grok-5', thinking: 'max' };
+  await f.api.rewrite({ ...short, message: 'm3' }).promise; await settle();
+  assert.equal(p.requests.length, 3);
+  assert.equal(p.requests[2].model, 'x-ai/grok-5');
+  assert.equal(p.requests[2].reasoning.effort, 'max');
+
+  // 4. An activated reading keeps the settings it captured: edits while its provider call is
+  //    pending do not reach it; only the next reading takes them.
+  sharedChoice = null;
+  const release = p.hold(3);
+  const held = f.api.rewrite({ ...short, message: 'm4' });
+  await settle();
+  f.store.setItem('refine_think_level', 'xhigh');
+  f.store.setItem('refine_openrouter_model', 'another/model');
+  sharedChoice = { provider: 'openrouter', model: 'x-ai/grok-5', thinking: 'max' };
+  release();
+  await held.promise; await settle();
+  assert.equal(p.requests.length, 4);
+  assert.equal(p.requests[3].model, 'anthropic/claude-opus-5.5', 'the running reading keeps its captured model');
+  assert.equal(p.requests[3].reasoning.effort, 'low', 'and its captured thinking level');
+  await f.api.rewrite({ ...short, message: 'm5' }).promise; await settle();
+  assert.equal(p.requests.length, 5);
+  assert.equal(p.requests[4].model, 'x-ai/grok-5', 'the next reading takes the new shared choice');
+  assert.equal(p.requests[4].reasoning.effort, 'max');
+});
+
 test('the rewrite job sends the Read Aloud thinking level to the provider and saves it with the reading', async () => {
   const calls = [];
   const fetch = async (url, init = {}) => {
