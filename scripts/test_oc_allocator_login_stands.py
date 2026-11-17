@@ -8,7 +8,9 @@ import pytest
 
 import oc_allocator_loop as loop
 import oc_allocator_plan as plan
-from test_oc_allocator_loop import fixture, isolated, login_fixture, problem, command_result
+from test_oc_allocator_loop import (
+    fixture, isolated, login_fixture, problem, command_result,
+    notice17_fixture, notice17_calls, run_fixture)
 
 
 def stand_problem(f, *, debt=0, paused=False):
@@ -282,3 +284,26 @@ def test_stand_real_move_names_lost_lines_and_rearms(fixture, monkeypatch, tmp_p
     loop.apply_rules(later, state)
     loop.apply_login_stands(later, state, {"claude_default_for_new_work": "third"})
     assert later["login_stability"]["claude"]["until"] == pr["now"] + 6 * 3600
+
+
+def test_stand_no_new_loss_clears_the_previous_login_recommendation_once(fixture, monkeypatch, tmp_path):
+    state = notice17_fixture(fixture)
+    state.update(mode="acting", acting_on=["*"])
+    calls = notice17_calls(monkeypatch)
+    first, state, _ = run_fixture(fixture, tmp_path, state=state)
+    assert first["login_comparisons"]["claude"]["target"] == "personal"
+    assert len(calls) == 1
+    # The next observation is third again, but its held fill retains the
+    # personal sessions already running. No lines are lost and no fresh login
+    # work remains to recommend, so the old recommendation really clears.
+    fixture["now"] += 900
+    second, state, _ = run_fixture(fixture, tmp_path, state=state)
+    assert second["problem"]["login_stability"]["claude"]["held"]
+    assert not second["problem"]["login_stability"]["claude"]["forced"]
+    assert second["login_comparisons"]["claude"]["target"] is None
+    assert len(calls) == 2
+    notice = next(a for a in second["actions"] if a["kind"] == "manager_notice")
+    assert notice["changes"] == {"new": [], "changed": [], "cleared": ["manager:login:claude"]}
+    fixture["now"] += 900
+    run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 2

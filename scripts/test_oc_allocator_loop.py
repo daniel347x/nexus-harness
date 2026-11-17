@@ -2606,13 +2606,16 @@ def notice17_fixture(fixture):
     return state
 
 
-def notice17_calls(monkeypatch):
+def notice17_calls(monkeypatch, *, switch=True):
     calls = []
     def invoke(args, text=""):
         if args[:2] == ["steer", "--manager"]:
             calls.append(text)
             return manager_result()
         if args[0] == "claude_accounts":
+            if not switch:
+                return command_result({"action": "default_only", "error": "transition in progress"},
+                                      code=1)
             return command_result({"action": "default_only", "changed": True, "restarted": False,
                                    "account": {"label": args[2]}})
         return manager_result()
@@ -2628,7 +2631,10 @@ def test_notice17_one_batch_for_three_recommendations_then_silence(fixture, tmp_
     state.update(mode=mode, acting_on=["*"] if mode == "acting" else [])
     if legacy_state:
         state["last_manager_notice"] = {"id": "older individual notice", "at": fixture["now"] - 900}
-    calls = notice17_calls(monkeypatch)
+    # Keep the login recommendation unresolved and unchanged. A confirmed
+    # switch followed by an observed return now starts a real stand, whose
+    # no-loss placement can legitimately clear the old recommendation.
+    calls = notice17_calls(monkeypatch, switch=False)
     first, state, _ = run_fixture(fixture, tmp_path, state=state)
     assert len(calls) == 1
     assert "third → personal" in calls[0]
