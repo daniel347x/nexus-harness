@@ -574,3 +574,26 @@ test('F12 shared editor: leaving again after N keeps that draft when S acknowled
   assert.equal(h.posts.at(-1).text, 'unsent N');
   assert.equal(h.posts.at(-1).retry, false);
 });
+
+test('writeAndSave keeps the device copy over the buffer base and edit id, not the fetched note', async () => {
+  const page = editorPage();
+  const key = 'item:write-then-save';
+  page.ctx.AbortController = AbortController;
+  page.ctx.fetch = () => new Promise(() => {});
+  page.store.set('opc_note_draft_v1:' + key, JSON.stringify({text: 'buffer words', base: 'older base', editId: 7, at: 1}));
+  assert.equal(page.ctx.opcNoteEditor.open({
+    title: 'Note', text: 'fetched note', key, context: {item: key}, message: {text: 'the item'},
+    save: async () => ({ok: true}),
+  }), true);
+  const box = page.document.querySelector('textarea');
+  assert.equal(box.value, 'buffer words');
+  const writeThen = page.document.querySelector('.opc-note-ras-write-full');
+  assert.ok(writeThen, 'a note with a subject offers ✍️ Full, then Save');
+  writeThen.click();
+  const draft = JSON.parse(page.store.get('opc_note_draft_v1:' + key));
+  assert.equal(draft.text, 'buffer words');
+  assert.equal(draft.base, 'older base');
+  assert.equal(draft.editId, 7);
+  assert.notEqual(draft.base, 'fetched note');
+  assert.equal(page.ctx.opcNoteEditor.isOpen(), false);
+});

@@ -668,14 +668,14 @@
   //   id=opc-pane@noteEditorWriteAndSave,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=✍️ Full (or Short), then Save, in RA&S's menu wherever the note has a subject (an item, a session, a View note): the one-tap twin of ✍️, as RA&B → Send is the reply's. With the note's text safe on this device (keepText, as RA&S checks) it hands inBackground a job whose text is Claude's (job.produce: writtenNote, the same context, request and sealed call as ✍️, every block kept, --- between them), so the window closes at once and the blocks are saved as the note in the background, with RA&S's own row status, screen hold, failure note and Open. The text in the box goes as ✍️ reads it (hint, instruction, his own words) and blank means everything. No key, or a device that would not keep the text: ✍️ itself runs in the window. The plain ✍️ path is unchanged.,
+  //   comment=✍️ Full (or Short), then Save, in RA&S's menu wherever the note has a subject (an item, a session, a View note): the one-tap twin of ✍️, as RA&B → Send is the reply's. With the note's text safe on this device over that buffer's own base and edit id (keepText, as RA&S checks; a fetched note never stands in for the base) it hands inBackground a job whose text is Claude's (job.produce: writtenNote, the same context, request and sealed call as ✍️, every block kept, --- between them), so the window closes at once and the blocks are saved as the note in the background, with RA&S's own row status, screen hold, failure note and Open. The text in the box goes as ✍️ reads it (hint, instruction, his own words) and blank means everything. No key, or a device that would not keep the text: ✍️ itself runs in the window. The plain ✍️ path is unchanged.,
   // ]
   function writeAndSave(open, mode = 'full') {
     if (open.run || open.saving || open.writing || open.picker || !open.context) return Promise.resolve('refused');
     mode = mode === 'short' ? 'short' : 'full';
     const existing = open.box.value;
-    // The text is on this device (its unsaved copy, or the saved note itself) before the window goes: nothing can be lost.
-    if (open.key && keepText(open.key, existing, open.saved)) return inBackground(open, { produce: signal => writtenNote(open, mode, existing, signal), passage: { original: existing } });
+    // The text is on this device over the base this buffer began from, with its edit id, before the window goes.
+    if (open.key && keepText(open.key, existing, open.base, open.editId)) return inBackground(open, { produce: signal => writtenNote(open, mode, existing, signal), passage: { original: existing } });
     return writeNote(open, mode);
   }
 
