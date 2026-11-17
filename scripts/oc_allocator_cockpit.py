@@ -260,6 +260,37 @@ def _recorded_pools(allocation):
     return lines
 
 
+def _attention(allocation, pools=None):
+    """Move the loop's unused-room notices out of attention, in this view only."""
+    now = pools["as_of"] if pools is not None else allocation.get("look")
+    needs, room, seen = [], [], set()
+    for item in allocation.get("needs_you") or []:
+        match = re.fullmatch(r"(\S+): (.+ of room would expire; nothing queued can use it)", _text(item))
+        if not match:
+            needs.append(item)
+            continue
+        account = match[1]
+        if account in seen:
+            continue
+        seen.add(account)
+        # The loop's amount comes from the account's first dated window.
+        window = next((p for p in allocation.get("pools") or [] if p.get("account") == account), {})
+        reset = window.get("next_reset")
+        if now is not None and reset is not None and 0 < reset - now <= 86400:
+            room.append(f"{match[0]} (reset {_when(reset)})")
+    if pools is not None:
+        # Reuse the existing pool-render seam, forecast and one-day selection.
+        for line in _pool_lines(pools):
+            if line.endswith(": at current burn; permissions not read") and line.split(" · ", 1)[0] not in seen:
+                room.append(line)
+    view = {**allocation, "needs_you": needs}
+    if seen:
+        summary = f"{len(needs)} needs you" if needs else "nothing needs you"
+        view["headline"] = re.sub(r"(?:\d+ needs you|one thing needs you|nothing needs you)$",
+                                  summary, allocation.get("headline") or "")
+    return view, room
+
+
 def _text(item):
     if isinstance(item, str):
         return item
@@ -424,10 +455,11 @@ def _audit_comparison(program="PROGRAM"):
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Separates captured workers and legacy caps from proposals and counts unqueued work honestly; total credit names its window as over its share or in hand and unread casts stay explicit.,
+#   comment=Separates captured facts from proposals and keeps unused room out of attention; one would-help line appears only within a day of reset while every program keeps its why line.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render captured facts and source-labelled total credit in Dan's words."""
+    """Render captured facts, full reasons and one-day unused-room help in Dan's words."""
+    allocation, room_help = _attention(allocation, pools)
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
@@ -450,7 +482,10 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
     change = allocation.get("next_change") or {}
     lines.append(f"Next change expected: {_when(change.get('at'))}, {change.get('what', 'not recorded')}"
                  f" · why: {change.get('why', 'not recorded')}")
-    lines.extend(_pool_lines(pools) if pools is not None else _recorded_pools(allocation))
+    pool_lines = _pool_lines(pools) if pools is not None else _recorded_pools(allocation)
+    lines.extend(line for line in pool_lines if not line.endswith(": at current burn; permissions not read"))
+    if room_help:
+        lines.append("Would help: " + "; ".join(room_help))
     lines.append("PROGRAMS · class · care · lines · seats different from cast · pace · finishes")
     for row in allocation.get("programs") or []:
         key = _key(row)
@@ -634,7 +669,7 @@ def _record_view(record, allocation):
 #   id=oc-allocator-cockpit@status,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads fresh line A pools and the latest look with once-only grouped notes even before a look exists; writes the local cockpit atomically and delegates explicit publication to the statements launcher.,
+#   comment=Reads fresh line A pools and the latest look with one-day room help outside attention and grouped notes even before a look exists; writes locally and delegates explicit publication to the statements launcher.,
 # ]
 def status(args):
     """The latest decision with current pools, even before any look exists."""
@@ -651,8 +686,11 @@ def status(args):
         view["notes"] = list(view.get("notes") or []) + gaps
         text = render(view, state, programs, pools=pools)
     else:
+        _, room_help = _attention({}, pools)
         text = (f"ALLOCATOR · {_when(pools['as_of'])} · no recorded look\n" +
-                "\n".join(_pool_lines(pools)) + "\n" +
+                "\n".join(line for line in _pool_lines(pools)
+                          if not line.endswith(": at current burn; permissions not read")) + "\n" +
+                ("Would help: " + "; ".join(room_help) + "\n" if room_help else "") +
                  "\n".join(f"Note: {note}" for note in _note_lines([*pools.get("notes", []), *gaps])) +
                 "\nno look has run yet: oc.sh allocator run\n")
     output = Path(args.out).expanduser() if args.out else directory

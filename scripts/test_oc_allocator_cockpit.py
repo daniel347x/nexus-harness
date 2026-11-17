@@ -78,6 +78,77 @@ def test_render_is_pure_and_unbounded_at_twelve_programs(look):
     assert look == before and state == old_state and programs == old_programs
 
 
+@pytest.fixture
+def walkthrough23():
+    return json.loads((FIXTURES / "walkthrough23.json").read_text())
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "acting", "frozen"])
+@pytest.mark.parametrize("hours", [None, -1, 0, 1, 24, 24 + 1 / 3600])
+def test_walkthrough23_unused_room_is_one_would_help_line_not_attention(walkthrough23, mode, hours):
+    f = walkthrough23
+    allocation = {
+        "look": f["now"], "headline": "0 running, 0 waiting · 3 needs you",
+        "needs_you": [f["room_notice"], f["room_notice"], f["cap_notice"]],
+        "pools": [{"account": f["account"],
+                   "next_reset": None if hours is None else f["now"] + hours * 3600}],
+    }
+    before = copy.deepcopy(allocation)
+    state = {"mode": mode, "frozen": mode == "frozen", "acting_on": ["*"]}
+    text = module().render(allocation, state, {})
+    headline = text.splitlines()[0]
+    assert "1 needs you" in headline and "3 needs you" not in headline
+    needs = text.split("NEEDS YOU", 1)[1].split("LAST CHANGES", 1)[0]
+    assert f["cap_notice"] in needs and f["room_notice"] not in needs
+    help_lines = [line for line in text.splitlines() if line.startswith("Would help: ")]
+    assert len(help_lines) == int(hours is not None and 0 < hours <= 24)
+    if help_lines:
+        assert f["room_notice"] in help_lines[0]
+        assert module()._when(allocation["pools"][0]["next_reset"]) in help_lines[0]
+    assert allocation == before
+
+
+def test_walkthrough23_only_unused_room_leaves_nothing_needing_dan(walkthrough23):
+    f = walkthrough23
+    text = module().render({
+        "look": f["now"], "headline": "0 running, 0 waiting · 1 needs you",
+        "needs_you": [f["room_notice"]],
+        "pools": [{"account": f["account"], "next_reset": f["now"] + 3600}],
+    }, {"mode": "dry_run"}, {})
+    assert "nothing needs you" in text.splitlines()[0]
+    assert "NEEDS YOU · nothing" in text
+
+
+@pytest.mark.parametrize("recorded_notice", [False, True])
+def test_walkthrough23_fresh_pool_help_is_single_and_keeps_existing_forecast(
+        walkthrough23, usage, ledger, db_path, recorded_notice):
+    import allocator_status
+    f = walkthrough23
+    report = allocator_status.build_status(usage, {"sessions": []}, now=f["now"],
+                                           ledger_settings=ledger, ledger_path=db_path)
+    for w in report["windows"]:
+        w["reset"] = f["now"] + 48 * 3600
+    w = next(w for w in report["windows"] if w["enabled"] and w["kind"] == "weekly")
+    w.update(reset=f["now"] + 3600, lands=[20, 30])
+    notice = f["room_notice"].replace(f["account"], w["account"])
+    allocation = {
+        "look": f["now"], "headline": "0 running, 0 waiting · 1 needs you",
+        "needs_you": [notice] if recorded_notice else [],
+        "pools": [{"account": w["account"], "next_reset": w["reset"]}],
+    }
+    before = copy.deepcopy(report)
+    text = module().render(allocation, {"mode": "dry_run"}, {}, pools=report)
+    help_lines = [line for line in text.splitlines() if line.startswith("Would help: ")]
+    assert len(help_lines) == 1
+    assert help_lines[0].count(w["account"]) == 1
+    assert (notice in help_lines[0]) == recorded_notice
+    if not recorded_notice:
+        original = next(line for line in allocator_status.render_status(report).splitlines()
+                        if line.endswith(": at current burn; permissions not read"))
+        assert original in help_lines[0]
+    assert report == before
+
+
 @pytest.mark.parametrize(("state", "phrase"), [
     ({"frozen": True}, "frozen"), ({"mode": "acting", "acting_on": ["*"]}, "acting on all"),
     ({"mode": "dry_run"}, "dry run")])
@@ -674,7 +745,7 @@ def test_0230_shape_is_well_under_half_the_old_line_count(notes_0230):
     assert len(f["shared_notes"]) == 44 and len(f["single_notes"]) == 63
     assert len(f["allocation"]["notes"]) == f["original_note_count"] == 283
     text = module().render(f["allocation"], {}, f["programs"])
-    assert len(text.splitlines()) == 79  # one real audit-comparison pointer, not a fixture-only note
+    assert len(text.splitlines()) == 76  # three distant room notices are no longer attention
     assert len(text.splitlines()) < f["original_line_count"] / 2
     assert len(note_rows(text)) == 42
     assert text.splitlines()[-1] == module()._local_times(f["allocation"]["dry_run_paragraph"])
