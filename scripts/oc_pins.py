@@ -21,7 +21,7 @@ _PIN_KEY = re.compile(r'(?:program:[A-Z0-9]{6}|session:(?:opencode:ses_[A-Za-z0-
 #   id=opc-history@SessionPins,
 #   slice_labels=opc-history,opc-pane,
 #   kind=ast,
-#   comment=The one Library star store with its WSL lock: strict mutations verify preservation of malformed or non-object JSON before replacement and propagate copy failures; lineage and retained entries survive verified publication. Active pins alone reach readers; Clear/restar retains exact entries, Keep never invents a star, and Undo never overwrites an active entry. Showcase/Bookmarks opt out of retention; SessionNotes keeps whole entries on read.,
+#   comment=The one Library star store with its WSL lock: strict mutations verify preservation of malformed or non-object JSON before replacement and propagate copy failures; lineage and retained entries survive verified publication. Active pins alone reach readers; Clear/restar retains exact entries, Keep never invents a star, and Undo never overwrites an active entry. Showcase/Bookmarks opt out of retention; SessionNotes keeps whole entries on read. apply_batch is the marks layer's one promised batch: one lock/read, per-key changes in order, one publication, replying each key's prior and result entries with the committed document captured under the same locks; a failed publication answers uncertain, never a partial commit.,
 # ]
 class SessionPins:
     """Pins -> {pinned_at: epoch seconds[, mark: 'keep']}, shared across processes.
@@ -34,7 +34,8 @@ class SessionPins:
     on read and holds no program keys. ``get``/``all``
     and ``mark`` see ACTIVE pins only: retained metadata gives no inclusion or
     trim protection, and a Keep never invents a star. ``restore`` is atomic Undo:
-    a currently active key keeps its newer fields. Every mutation holds ``self.lock`` and then an
+    a currently active key keeps its newer fields. ``apply_batch`` is the marks
+    layer's one promised batch over the same locks. Every mutation holds ``self.lock`` and then an
     exclusive flock in WSL (never beside the Library file, which is atomically
     replaced and read back) and reads strictly inside it. I/O errors fail the
     mutation; malformed or non-object JSON is verified aside before starting empty.
@@ -127,6 +128,41 @@ class SessionPins:
                     self._write(pins)
                 return result
 
+    def _witness(self):
+        """The file's change witness (mtime_ns-size; '0' while it cannot be looked at)."""
+        try:
+            stat = self.path.stat()
+        except OSError:
+            return '0'
+        return f'{stat.st_mtime_ns}-{stat.st_size}'
+
+    def apply_batch(self, changes):
+        """One promised batch (the marks layer's set): both locks and one strict fresh read, each
+        per-key change applied in order to that same in-batch document, one publication when any
+        of them changed. Answers each key's entry as it was read (prior) and as the batch left it
+        (result), the document's active entries and its change witness, captured while the locks
+        still hold. A failed publication answers published=False with the prior values: the
+        document was never half-applied, and whether it was replaced whole stays honestly unknown."""
+        with self.lock:
+            with self._sidecar():
+                self._stamp = None
+                pins = dict(self._read(strict=True))
+                outcomes, changed = [], False
+                for key, change in changes:
+                    prior = dict(pins[key]) if key in pins else None
+                    _, key_changed = change(pins)
+                    changed = changed or key_changed
+                    outcomes.append((key, prior, dict(pins[key]) if key in pins else None))
+                if changed:
+                    try:
+                        self._write(pins)
+                    except OSError as error:
+                        return {'published': False, 'error': f'{type(error).__name__}: {error}',
+                                'outcomes': outcomes}
+                return {'published': True, 'outcomes': outcomes,
+                        'entries': {key: dict(value) for key, value in pins.items()},
+                        'revision': self._witness()}
+
     def get(self, key):
         with self.lock:
             value = self._read().get(key)
@@ -143,10 +179,8 @@ class SessionPins:
             pins = {key: dict(value) for key, value in self._read().items()}
             return {'state': self._state, 'pins': pins, 'path': str(self.path), 'detail': self._detail}
 
-    def set(self, key, pinned=True):
-        """Star/unstar; program off/on restores every field, session off still deletes."""
-        self._check_key(key)
-
+    def _set_change(self, key, pinned):
+        """The per-key mutation behind set(): applies to the in-batch pins, holding no lock itself."""
         def change(pins):
             if pinned:
                 if key in pins:  # Keep the entry's exact pinned_at, mark and any other field.
@@ -159,14 +193,15 @@ class SessionPins:
                 self._retained[key] = dict(entry)
             return False, entry is not None
 
-        return self._change(change)
+        return change
 
-    def mark(self, key, value):
-        """Set ('keep') or remove (None) one existing pin's mark; returns False for a missing pin."""
+    def set(self, key, pinned=True):
+        """Star/unstar; program off/on restores every field, session off still deletes."""
         self._check_key(key)
-        if value not in ('keep', None):
-            raise ValueError("a pin mark is 'keep' or None")
+        return self._change(self._set_change(key, pinned))
 
+    def _mark_change(self, key, value):
+        """The per-key mutation behind mark(): applies to the in-batch pins, holding no lock itself."""
         def change(pins):
             entry = pins.get(key)
             if entry is None:  # A Keep never invents a star.
@@ -184,7 +219,15 @@ class SessionPins:
             pins[key] = updated
             return True, True
 
-        return self._change(change)
+        return change
+
+    def mark(self, key, value):
+        """Set ('keep') or remove (None) one existing pin's mark; returns False for a missing pin."""
+        self._check_key(key)
+        if value not in ('keep', None):
+            raise ValueError("a pin mark is 'keep' or None")
+
+        return self._change(self._mark_change(key, value))
 
     def remove_many(self, keys):
         """Clear in ONE locked write, remembering program entries; return full removed entries."""
