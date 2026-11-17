@@ -264,3 +264,19 @@ test('U32: the phone resolves its Refine model and parts through the one resolve
   await f.refine();
   assert.equal(f.bodies[2].model,'claude-opus-5-5','no saved model: the shared default, no longer the list head');
 });
+
+test('U32: a stored dictionary value never blocks phone Refine, and no note says dictionary', async()=>{
+  const f=phoneFixture({hold:true});
+  f.store.set('refine_dictionary','not-json');
+  const lines=[];
+  const status=f.el('m-status');
+  let text='';
+  Object.defineProperty(status,'textContent',{get(){return text;},set(v){text=String(v);lines.push(text);}});
+  const pending=f.run('raw words');
+  await f.untilProvider();
+  f.release();
+  assert.equal(await pending,'applied');
+  assert.equal(f.el('m-draft').value,'clean');
+  assert.equal(lines.some(line=>/dictionary/i.test(line)),false,lines.join('\n'));
+  assert.equal(JSON.stringify(f.bodies[0]).includes('dictionaryTerms'),false);
+});
