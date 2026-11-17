@@ -205,5 +205,15 @@ class FacadeLimitTests(unittest.TestCase):
         self.assertLess(len(json.dumps(result, ensure_ascii=False).encode()), PAGE_LIMIT)
 
 
+class OnePredicateTests(unittest.TestCase):
+    def test_item_keys_has_prose_is_a_thin_delegate_of_the_owner(self):
+        import item_keys
+        row = answer_row()
+        self.assertEqual(item_keys.has_prose(row), conversation_rows.has_genuine_prose(row))
+        # Mechanically (§9.6(3)): the delegate forwards to the owner and computes nothing itself.
+        with unittest.mock.patch.object(conversation_rows, 'has_genuine_prose', return_value='FORWARDED'):
+            self.assertEqual(item_keys.has_prose(row), 'FORWARDED')
+
+
 if __name__ == '__main__':
     unittest.main()
