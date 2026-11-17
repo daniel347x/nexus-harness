@@ -606,11 +606,39 @@ def _problem(record, path):
     return copy.deepcopy(record.get("problem") or {})
 
 
-def _plan(row):
-    return {k: copy.deepcopy(row[k]) for k in (
+# @beacon[
+#   id=oc-allocator-cockpit@plan,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Completes saved plans from recorded cast roles then observed and selected ladder seats; null audits use the compiled level or standard without choosing preferred alternatives.,
+# ]
+def _plan(row, program=None):
+    """Complete a saved choice from its observed seats and cast, not preferred alternatives."""
+    program = program or {}
+    plan = {k: copy.deepcopy(row[k]) for k in (
         "lines", "audit_level", "final_audit", "seats", "role_seats", "wait_until", "logins", "accounts")
             if k in row} | {"program": _key(row),
-                           "wait_until": (row.get("wait") or {}).get("until")}
+                            "wait_until": (row.get("wait") or {}).get("until")}
+    if not plan.get("audit_level"):
+        plan["audit_level"] = program.get("audit_level_fixed") or program.get("audit_level") or "standard"
+    norm = lambda role: " ".join(str(role).replace("_", " ").replace("-", " ").casefold().split())
+    seats, role_seats = {}, {}
+    current = program.get("current") or {}
+    for name, block in (program.get("ladders") or {}).items():
+        cast = [copy.deepcopy(s) for s in program.get("cast") or []
+                if norm(s.get("role") or s.get("seat_role")) in {norm(r) for r in block.get("roles", [])}]
+        if cast:
+            seats[name] = cast if name == "implementers" else cast[0]
+            # A shared ladder can have different cast seats for its individual roles.
+            if name != "implementers" and name not in (current.get("seats") or {}) and name not in (row.get("seats") or {}):
+                for seat in cast[1:]:
+                    role_seats[seat.get("role") or seat["seat_role"]] = seat
+    seats.update(copy.deepcopy(current.get("seats") or {}))
+    seats.update(plan.get("seats") or {})
+    role_seats.update(copy.deepcopy(current.get("role_seats") or {}))
+    role_seats.update(plan.get("role_seats") or {})
+    plan.update(seats=seats, role_seats=role_seats)
+    return plan
 
 
 def _price_text(tag):
@@ -643,10 +671,10 @@ def _price_text(tag):
 #   id=oc-allocator-cockpit@what_if,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Recompiles only the changed program from recorded statements and re-solves the saved problem with its original decider then prices both plans on recorded evaluator inputs without any write or command.,
+#   comment=Re-solves the saved problem with its original decider and prices complete recorded casts plus observed and selected seats; fills missing audits from compiled settings or a labelled standard default without writes.,
 # ]
 def what_if(args):
-    """A counterfactual on a snapshot; never a second live-input pipeline."""
+    """Price complete saved choices and labelled audit defaults; never rebuild live inputs."""
     _, record, allocation, path, _ = _latest(_directory())
     before = _find_program(args.program, allocation)
     if not before:
@@ -735,14 +763,19 @@ def what_if(args):
     if after is None:
         print("what-if: the decider did not return this program")
         return 2
-    tags = [evaluator.price(_plan(row), {**context, "program": program}) if row.get("lines", 0) > 0 else None
-            for row, program in ((before, original_program), (after, changed))]
+    pairs = ((before, original_program), (after, changed))
+    plans = [_plan(row, program) for row, program in pairs]
+    tags = [evaluator.price(plan, {**context, "program": program}) if row.get("lines", 0) > 0 else None
+            for plan, (row, program) in zip(plans, pairs)]
     print(f"What if {before.get('words') or args.program} had {args.change}?"
           f" · same inputs as {_when(allocation.get('look'))} · nothing changed")
     print(f"Decision: {after.get('lines', '?')} lines · {_seats(after, changed)}"
           f" · why: {after.get('why', 'reason not recorded')}")
-    for title, tag in zip(("As recorded", "What if"), tags):
+    for title, tag, plan, (row, program) in zip(("As recorded", "What if"), tags, plans, pairs):
         print(f"{title}: {_price_text(tag) if tag is not None else '0 lines; no active plan to price'}")
+        if tag is not None and not row.get("audit_level"):
+            source = "compiled program" if program.get("audit_level_fixed") or program.get("audit_level") else "language default"
+            print(f"  Audit: {plan['audit_level']} ({source}; not recorded on the choice)")
     print("~ prior; ? unmeasured. All rates, windows, multipliers and time are the recorded look's inputs.")
     return 0
 

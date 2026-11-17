@@ -632,6 +632,71 @@ def test_conductor_alias_shows_actual_seat_only_when_cast_does_not_match(cast_se
     assert module()._seats(row, compiled) == expected
 
 
+@pytest.fixture
+def display_0245():
+    return json.loads((FIXTURES / "display-0245.json").read_text())
+
+
+@pytest.mark.parametrize("level,expected", [(None, "standard"), ("light", "light"), ("thorough", "thorough")])
+def test_null_audit_uses_compiled_level_then_standard_without_changing_inputs(display_0245, level, expected):
+    import oc_allocator_price
+    f = display_0245
+    row = f["allocation"]["programs"][1]
+    program = f["programs"]["programs"][1]
+    program["audit_level_fixed"] = level
+    before = copy.deepcopy(f)
+    plan = module()._plan(row, program)
+    assert plan["audit_level"] == expected
+    # Exercise the actual evaluator's validation, not just a permissive mock.
+    tag = oc_allocator_price.price(plan, {"program": program, "windows": [], "runs": 2, "seed": 1,
+                                        "now": f["allocation"]["look"]})
+    assert tag["schema"] == "allocator-price-tag/1"
+    assert f == before
+
+
+def test_partial_recorded_plan_prices_cast_per_ladder_not_first_permitted_seat(display_0245):
+    f = display_0245
+    before = copy.deepcopy(f)
+    row = f["allocation"]["programs"][0]
+    program = f["programs"]["programs"][0]
+    plan = module()._plan(row, program)
+    assert plan["seats"]["implementers"][0]["seat"] == "gpt-6.1-sol-fast@xhigh"
+    assert plan["seats"]["findings"]["seat"] == "gpt-6.1-sol-fast@max"
+    assert plan["seats"]["consolidators"]["seat"] == "claude-opus-5-5@xhigh"
+    assert plan["seats"]["conductor"] == row["seats"]["conductor"]
+    assert f == before
+
+
+def test_plan_selected_and_observed_seats_override_cast_without_losing_role_choices(display_0245):
+    row = display_0245["allocation"]["programs"][0]
+    program = display_0245["programs"]["programs"][0]
+    program["current"]["seats"]["implementers"] = [{"seat": "glm-5.3@max", "lines": 2}]
+    row["seats"]["findings"] = {"seat": "gpt-6-astra@max"}
+    row["role_seats"] = {"prompt author": {"seat": "claude-opus-5-5@max"}}
+    program["current"]["role_seats"] = {"helper": {"seat": "deepseek-v4.1-flash@max"}}
+    plan = module()._plan(row, program)
+    assert plan["seats"]["implementers"] == program["current"]["seats"]["implementers"]
+    assert plan["seats"]["findings"] == row["seats"]["findings"]
+    assert set(plan["role_seats"]) == {"prompt author", "helper"}
+
+
+@pytest.mark.parametrize("change", ["lines=2", "class=important"])
+@pytest.mark.parametrize("level,source", [(None, "language default"), ("light", "compiled program")])
+def test_what_if_null_audit_is_completed_and_labelled(home, monkeypatch, look, capsys, change, level, source):
+    look["programs"][0]["audit_level"] = None
+    record = saved_record(home, look)
+    record["problem"]["programs"][0]["audit_level_fixed"] = level
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", change]) == 0
+    assert all(plan["audit_level"] == (level or "standard") for plan in seen["plans"])
+    assert source in capsys.readouterr().out
+    assert snapshot(home) == before
+
+
 # Reuse line A's real fixtures rather than manufacturing a second windows builder.
 from test_allocator_status import db_path  # noqa: E402,F401
 from test_allocator_windows import usage, ledger  # noqa: E402,F401

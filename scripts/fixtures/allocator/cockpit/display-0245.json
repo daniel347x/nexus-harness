@@ -1,0 +1,66 @@
+{
+  "source": "Reduced from the read-only 2026-11-17T02-45-40.258758Z look; line counts, states, waits and partial seat shapes are retained.",
+  "allocation": {
+    "schema": "seat-allocation/2",
+    "look": 1794883540.258758,
+    "mode": "dry_run",
+    "headline": "2 running, 3 waiting · 4 needs you",
+    "programs": [
+      {"key": "[ap:MDQ6N8]", "words": "seat allocator", "class": "critical", "care": "flexible", "state": "running", "lines": 2, "audit_level": "standard", "seats": {"conductor": {"agent": "conductor", "seat": "claude-opus-5-5@xhigh"}}, "role_seats": {}, "why": "its bucket fell at least 4 h since the last lines change, so it loses a line", "changes": []},
+      {"key": "[ap:GRC9YD]", "words": "daemon fixes", "class": "important", "care": "flexible", "state": "running", "lines": 1, "audit_level": null, "seats": {"conductor": {"agent": "conductor", "seat": "claude-opus-5-5@xhigh"}, "implementers": [{"agent": "quick-glm53sub-max", "seat": "glm-5.3@max", "lines": 2}]}, "role_seats": {}, "why": "its cast stands; its bucket fell at least 4 h since the last lines change, so it loses a line", "changes": []},
+      {"key": "[ap:6MU3WV]", "words": "conversation view", "class": "important", "care": "flexible", "state": "paused", "lines": 0, "audit_level": null, "seats": {}, "why": "zai:main ran 9.22 h ahead of its line; this program is lowest in queue order there", "wait": {"for": "zai:main ran 9.22 h ahead of its line; this program is lowest in queue order there", "reason": "turn", "until": 1794916743.2997894}},
+      {"key": "[ap:ZN65YR]", "words": "unified archiving", "class": "ordinary", "care": "flexible", "state": "waiting", "lines": 0, "audit_level": null, "seats": {}, "why": "Dan's current lists forbid the previous seat; waits for claude:third/weekly has room", "wait": {"for": "claude:third/weekly has room", "reason": "patience", "until": 1795330800.082413}},
+      {"key": "[ap:0T4L06]", "words": "OpenCode stall", "class": "background", "care": "open", "state": "held", "lines": 0, "audit_level": null, "seats": {}, "why": "Dan holds its place in the queue; it is not started or resumed"}
+    ],
+    "waiting": [
+      {"key": "[ap:6MU3WV]", "for": "zai:main ran 9.22 h ahead of its line; this program is lowest in queue order there", "reason": "turn", "until": 1794916743.2997894},
+      {"key": "[ap:ZN65YR]", "for": "claude:third/weekly has room", "reason": "patience", "until": 1795330800.082413}
+    ],
+    "needs_you": ["claude:personal: room would expire", "claude:work: room would expire", "chatgpt:work: room would expire", "kimi:main: room would expire"],
+    "notes": [
+      "New Claude work stays on third: third has pool room and resets at 2026-11-22 07:00:00 UTC; personal resets at 2026-11-22 21:00:00 UTC.",
+      "ChatGPT stays on personal: personal has pool room and resets at 2026-11-22 06:32:18 UTC."
+    ],
+    "dry_run_paragraph": "This is a dry run: nothing was sent or launched. I would change seat allocator: its bucket fell at least 4 h since the last lines change, so it loses a line; daemon fixes: its cast stands; its bucket fell at least 4 h since the last lines change, so it loses a line; conversation view: zai:main ran 9.22 h ahead of its line; this program is lowest in queue order there; unified archiving: Dan's current lists forbid the previous seat; waits for claude:third/weekly has room."
+  },
+  "programs": {
+    "schema": "allocator-programs/1",
+    "programs": [
+      {
+        "key": "[ap:MDQ6N8]",
+        "program": "[ap:MDQ6N8]",
+        "state": "running",
+        "current": {"lines": 3, "audit_level": "standard", "seats": {"conductor": {"agent": "conductor", "seat": "claude-opus-5-5@xhigh"}}},
+        "cast": [
+          {"role": "implementer", "agent": "quick-sol61-fast-xhigh", "seat": "gpt-6.1-sol-fast@xhigh"},
+          {"role": "findings_auditor", "agent": "quick-sol61-fast-max", "seat": "gpt-6.1-sol-fast@max"},
+          {"role": "consolidator", "agent": "opus55-xhigh", "seat": "claude-opus-5-5@xhigh"}
+        ],
+        "ladders": {
+          "conductor": {"roles": ["Conductor"], "seats": [{"agent": "opus55-xhigh", "seat": "claude-opus-5-5@xhigh"}]},
+          "implementers": {"roles": ["implementer", "quick worker"], "seats": [{"agent": "sol61-max", "seat": "gpt-6.1-sol@max"}]},
+          "findings": {"roles": ["findings auditor"], "seats": [{"agent": "sol61-max", "seat": "gpt-6.1-sol@max"}]},
+          "consolidators": {"roles": ["consolidator"], "seats": [{"agent": "opus55-max", "seat": "claude-opus-5-5@max"}]}
+        }
+      },
+      {
+        "key": "[ap:GRC9YD]",
+        "program": "[ap:GRC9YD]",
+        "state": "running",
+        "audit_level_fixed": null,
+        "current": {"lines": 2, "audit_level": null, "seats": {"implementers": [{"agent": "quick-glm53sub-max", "seat": "glm-5.3@max", "lines": 2}]}},
+        "cast": [
+          {"role": "implementer", "agent": "quick-glm53sub-max", "seat": "glm-5.3@max"},
+          {"role": "findings_auditor", "agent": "quick-glm53sub-max", "seat": "glm-5.3@max"}
+        ],
+        "ladders": {
+          "implementers": {"roles": ["implementer"], "seats": [{"agent": "sol61-max", "seat": "gpt-6.1-sol@max"}]},
+          "findings": {"roles": ["findings auditor"], "seats": [{"agent": "sol61-max", "seat": "gpt-6.1-sol@max"}]}
+        }
+      },
+      {"key": "[ap:6MU3WV]", "state": "running", "current": {"lines": 3, "seats": {}}},
+      {"key": "[ap:ZN65YR]", "state": "running", "current": {"lines": 3, "seats": {}}},
+      {"key": "[ap:0T4L06]", "state": "held", "current": {"lines": 0, "seats": {}}}
+    ]
+  }
+}
