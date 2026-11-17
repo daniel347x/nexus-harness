@@ -539,6 +539,34 @@ class ReaderTests(unittest.TestCase):
             self.write([record(1, content="z" * 33)])
             self.assertIsNone(self.events()["events"][0]["text"])
 
+    def test_the_limit_row_keeps_every_available_identity_and_fact(self):
+        # One row over the page reserve (a huge call input) keeps uuid, scope, time, star, call
+        # identity, model/effort, isMeta, textBytes and its semantic facts; only bodies go.
+        content = [{"type": "text", "text": "the whole answer\n" + "z" * 30_000},
+                   {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "x" * 200}}]
+        self.write([record(1, kind="assistant", content=content,
+                           message={"role": "assistant", "id": "msg_01", "content": content})])
+        with patch.object(cr, "PAGE_LIMIT", 40_000):
+            self.reader = cr.ClaudeReader([{"id": "test", "root": str(self.root)}])
+            row = self.events()["events"][0]
+        self.assertEqual(row["status"], "response-limit")
+        self.assertIsNone(row["text"])
+        self.assertEqual((row["bodyBytes"], row["limitBytes"]), (row["bodyBytes"], 40_000))
+        session = "claude:cc-" + SESSION
+        self.assertEqual(row["star"]["key"], "item:%s@msg_01" % session)
+        self.assertEqual(len(row["calls"]), 1)
+        call = row["calls"][0]
+        self.assertEqual((call["block"], call["id"], call["name"]), (1, "toolu_1", "Bash"))
+        self.assertEqual(call["inputBytes"], 200 + len('{"command": ""}'))
+        self.assertEqual(call["star"]["key"], "item:%s@msg_01/toolu_1" % session)
+        self.assertNotIn("previewData", call)
+        for key in ("recordRef", "uuid", "kind", "scope", "time", "model", "effort", "isMeta",
+                    "textBytes", "originKind", "toolResults", "orphanResults", "replays",
+                    "rowId", "semanticKind", "prose"):
+            self.assertIn(key, row, key)
+        self.assertEqual(row["semanticKind"], "assistant")
+        self.assertEqual(row["prose"], {"availability": "unavailable", "hasProse": True})
+
     def test_committed_golden_fixtures(self):
         fixtures = Path(__file__).parent / "fixtures/claude"
         for name in ("windows-2.1.185.jsonl", "synthetic-v1.jsonl"):

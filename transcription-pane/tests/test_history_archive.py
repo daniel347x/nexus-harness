@@ -426,6 +426,8 @@ class Paging(Pane):
         self.assertEqual(first['events'][1], {
             'recordRef': f'h_{ident}_1', 'uuid': f'h_{ident}_1', 'seq': 1, 'kind': 'assistant', 'scope': 'main',
             'status': 'stored', 'text': 'a1', 'textBytes': 2, 'partial': False, 'time': (T0 + 1) / 1000, 'thinking': [],
+            'rowId': f'h_{ident}_1', 'semanticKind': 'assistant',
+            'prose': {'availability': 'stored', 'hasProse': True},
             'calls': [{'callRef': f'h_{ident}_1_0', 'block': 0, 'id': f'h_{ident}_1_0', 'name': 'Bash', 'status': 'error',
                        'previewData': archived_preview_data('{"command":"ls"}'), 'inputBytes': None, 'outputBytes': None,
                        'time': None, 'resultTime': None, 'messageId': None, 'partIndex': None, 'childSessionId': None,
@@ -660,6 +662,33 @@ class Version3(Pane):
         self.assertEqual(rows[1]['star']['key'], 'item:opencode:' + HELPER + '@msg_a')
         glance = self.ok('/api/history/glance?key=opencode:' + HELPER)['messages']
         self.assertEqual([m['role'] for m in glance], ['user', 'assistant', 'synthetic', 'assistant'])
+
+    def test_rows_carry_the_shared_semantic_record_and_native_id_aliases(self):
+        archive = Archive(self.path)
+        archive.add('opencode:' + HELPER, archive_version=3, source=opencode_info(HELPER, title='helper'), turns=[
+            {'seq': 0, 'role': 'user', 'ts': T0, 'text': 'go', 'id': 'msg_u'},
+            {'seq': 1, 'role': 'assistant', 'ts': T0 + 1, 'text': 'waiting', 'id': 'msg_a', 'end': 'succeeded'},
+            {'seq': 2, 'role': 'user', 'ts': T0 + 2, 'text': '<shell id="sh_1"/>', 'id': 'msg_n', 'origin': 'synthetic'},
+            {'seq': 3, 'role': 'assistant', 'ts': T0 + 3, 'text': '', 'id': 'msg_c'},
+            {'seq': 4, 'role': 'assistant', 'ts': T0 + 4, 'text': 'no native id recorded'},
+            {'seq': 5, 'role': 'curious-future-role', 'ts': T0 + 5, 'text': 'what am I', 'id': 'msg_x'}])
+        archive.close()
+        rows = self.ok('/api/history/events?key=opencode:' + HELPER)['events']
+        # rowId is the archive's own stable address; a stored native turn id rides as its alias,
+        # and a turn archived before ids has none (never an invented id).
+        self.assertEqual([(r['rowId'], r.get('aliases')) for r in rows],
+                         [(rows[j]['uuid'], [native] if native else None) for j, native in enumerate(
+                             ('msg_u', 'msg_a', 'msg_n', 'msg_c', None, 'msg_x'))])
+        self.assertEqual([r['semanticKind'] for r in rows],
+                         ['user', 'assistant', 'meta', 'assistant', 'assistant', 'unknown'])
+        self.assertEqual([r['prose'] for r in rows],
+                         [{'availability': 'stored', 'hasProse': True},
+                          {'availability': 'stored', 'hasProse': True},
+                          {'availability': 'stored', 'hasProse': False},
+                          {'availability': 'stored', 'hasProse': False},
+                          {'availability': 'stored', 'hasProse': True},
+                          {'availability': 'stored', 'hasProse': False}])
+        self.assertEqual(rows[1]['turnEnd'], 'succeeded')
 
 
 if __name__ == '__main__':
