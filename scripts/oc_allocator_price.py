@@ -320,7 +320,14 @@ def _refusal(window, rule, amount, until=None):
                          "label": "prior"}}
 
 
+# @beacon[
+#   id=oc-allocator-price@_seat_rules,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Checks each selected block or role against its compiled care and admitted seats; company-facing deciding and family rules remain binding.,
+# ]
 def _seat_rules(plan, program):
+    """Apply each definition's compiled care, falling back to program care."""
     deciding = program.get("rules", {}).get("deciding_ladders", [])
     chosen = {**plan.get("seats", {}), **plan.get("role_seats", {})}
     for role, override in program.get("role_overrides", {}).items():
@@ -332,6 +339,7 @@ def _seat_rules(plan, program):
             return _refusal(None, "care", 1)
     for name, selected in chosen.items():
         definition = program.get("role_overrides", {}).get(name) or program.get("ladders", {}).get(name) or {}
+        importance = definition.get("importance", program.get("importance", 0))
         admitted = {row["seat"] for row in definition.get("seats", [])}
         for row in _choices(selected):
             family = model_family(row.get("seat", "").partition("@")[0])
@@ -346,7 +354,7 @@ def _seat_rules(plan, program):
                 listed = definition.get("ladder", name) in deciding and family != "claude"
                 return _refusal(None, "rule:deciding" if listed else "care", 1)
             rating = next((r["rating"] for r in definition.get("seats", []) if r["seat"] == row.get("seat")), row.get("rating", 1))
-            if program.get("importance", 0) != 10 and rating + program.get("importance", 0) > 11:
+            if importance != 10 and rating + importance > 11:
                 return _refusal(None, "care", 1)
     makers = set()
     for event in ("implementation", "repair"):

@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+import oc_allocator_compile as compiler
 import oc_allocator_price as price
 
 
@@ -184,6 +185,122 @@ def test_company_deciding_and_family_refusals(plan, context):
     context["program"]["ladders"]["deciding"]["seats"].append(plan["seats"]["deciding"])
     plan["seats"]["implementers"] = selected("gpt-test@max", "chatgpt")
     assert price.price(plan, context)["fits_now"]["rule"] == "rule:families"
+
+
+@pytest.fixture
+def compiled_care_program(tmp_path, monkeypatch):
+    """Exercise the real compiler's block and role care definitions offline."""
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    for name, model in {"sol": "openai/gpt-test#max", "grok": "xai/grok-test#high"}.items():
+        (agents / f"{name}.md").write_text(f"---\nmodel: {model}\n---\n", encoding="utf-8")
+    monkeypatch.setattr(compiler, "_ledger_settings", lambda: {})
+
+    def compile_program(care="careful", exceptions=None):
+        statements = {
+            "read_at": 0,
+            "ladders": {"block": {
+                "seat_ladders": {"implementers": {"preferred": ["sol"], "last_resort": ["grok"]}},
+                "roles": {"implementer": "implementers", "repair leg": "implementers"},
+                "rules": {"deciding_ladders": []},
+            }},
+            "queue": {"entries": [{"program": "[ap:P]", "words": "care fixture"}]},
+            "programs": {"[ap:P]": {
+                "policy": {"care": care, "exceptions": exceptions or {}},
+                "cast": [{"role": "implementer", "agent": "grok"},
+                         {"role": "repair leg", "agent": "grok"}],
+            }},
+        }
+        result = compiler.compile_programs(statements, {}, str(agents))
+        assert result["unresolved"] == []
+        return result["programs"][0]
+
+    return compile_program
+
+
+@pytest.mark.parametrize("target", ["implementers", "implementer"])
+@pytest.mark.parametrize("care", ["open", 2])
+def test_kernel_uses_compiled_care_exception(compiled_care_program, target, care):
+    program = compiled_care_program(exceptions={target: {"care": care}})
+    assert program["importance"] == 8
+    definition = (program["ladders"]["implementers"] if target == "implementers" else
+                  program["role_overrides"]["implementer"])
+    assert definition["importance"] == 2 and not definition["strict"]
+    last_resort = next(row for row in definition["seats"] if row["rating"] == 7)
+    plan = {"lines": 1, "seats": {"implementers": program["ladders"]["implementers"]["seats"][0]}}
+    if target == "implementers":
+        plan["seats"]["implementers"] = last_resort
+    else:
+        plan["role_seats"] = {"implementer": last_resort}
+    context = {"now": 0, "windows": [], "program": program}
+    before = copy.deepcopy((plan, context))
+    assert price.fits_now(plan, context)["fits"]
+    assert (plan, context) == before
+    # The exception changes care, not any native-window wall.
+    context["windows"] = [window(used=0)]
+    profile = {window()["id"]: [{"start": 0, "end": 3600, "mean": 101, "p90": 101}]}
+    assert price.fits_now(plan, context, profile)["rule"] == "hard_cap"
+
+
+def test_kernel_still_refuses_rating_seven_without_exception(compiled_care_program):
+    program = compiled_care_program()
+    permitted = compiled_care_program(care="open")["ladders"]["implementers"]["seats"]
+    last_resort = next(row for row in permitted if row["rating"] == 7)
+    assert last_resort["seat"] not in {row["seat"] for row in program["ladders"]["implementers"]["seats"]}
+    plan = {"lines": 1, "seats": {"implementers": last_resort}}
+    result = price.fits_now(plan, {"now": 0, "windows": [], "program": program})
+    assert not result["fits"] and result["rule"] == "care"
+
+
+@pytest.mark.parametrize("target", ["implementers", "implementer"])
+def test_kernel_keeps_tighter_care_exception_binding(compiled_care_program, target):
+    program = compiled_care_program(care="open", exceptions={target: {"care": "careful"}})
+    definition = (program["ladders"]["implementers"] if target == "implementers" else
+                  program["role_overrides"]["implementer"])
+    assert program["importance"] == 2 and definition["importance"] == 8
+    last_resort = compiled_care_program(care="open")["ladders"]["implementers"]["seats"][-1]
+    plan = {"lines": 1, "seats": {"implementers": program["ladders"]["implementers"]["seats"][0]}}
+    if target == "implementers":
+        plan["seats"]["implementers"] = last_resort
+    else:
+        plan["role_seats"] = {"implementer": last_resort}
+    result = price.fits_now(plan, {"now": 0, "windows": [], "program": program})
+    assert not result["fits"] and result["rule"] == "care"
+
+
+@pytest.mark.parametrize("target", [None, "implementers", "implementer"])
+def test_kernel_strict_still_keeps_only_the_compiled_cast(compiled_care_program, target):
+    program = compiled_care_program(
+        care="strict" if target is None else "careful",
+        exceptions={target: {"care": "strict"}} if target else None,
+    )
+    definition = (program["role_overrides"]["implementer"] if target == "implementer" else
+                  program["ladders"]["implementers"])
+    assert definition["importance"] == 10 and definition["strict"]
+    cast = definition["seats"][0]
+    assert cast["seat"] == "grok-test@high" and cast["source"] == "cast"
+    plan = {"lines": 1, "seats": {"implementers": program["ladders"]["implementers"]["seats"][0]}}
+    if target == "implementer":
+        plan["role_seats"] = {"implementer": cast}
+    context = {"now": 0, "windows": [], "program": program}
+    assert price.fits_now(plan, context)["fits"]
+    replacement = selected("gpt-other@max", "chatgpt")
+    if target == "implementer":
+        plan["role_seats"]["implementer"] = replacement
+    else:
+        plan["seats"]["implementers"] = replacement
+    assert price.fits_now(plan, context)["rule"] == "care"
+
+
+@pytest.mark.parametrize(("importance", "expected"), [(8, False), (2, True), (10, True)])
+def test_kernel_legacy_definition_falls_back_to_program_care(importance, expected):
+    admitted = selected("grok-test@high", "xai", rating=7)
+    program = {"importance": importance, "ladders": {"implementers": {"seats": [admitted]}}}
+    # The admitted rating wins over a different rating supplied in the plan.
+    plan = {"seats": {"implementers": {**admitted, "rating": 1}}}
+    result = price.fits_now(plan, {"now": 0, "windows": [], "program": program})
+    assert result["fits"] is expected
+    assert result["rule"] == (None if expected else "care")
 
 
 def test_rate_rows_use_roles_not_provisional_block_registry(plan, context):
