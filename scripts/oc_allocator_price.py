@@ -250,15 +250,21 @@ def _multiplier(program, window, context):
 #   id=oc-allocator-price@list_rate,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prices missing native cells from captured list prices and block tokens; unpublished cache classes use the ordinary input rate with a visible reason while published rates and account-local conversions retain their authority.,
+#   comment=Prices missing cells from target-native schedules before dollar aliases; documentation maintainers may borrow the observed prose worker profile and every cache or profile substitution stays visible.,
 # ]
 def _list_rate(seat, role, ladder, window, context):
-    """Price block tokens natively; name unpublished cache-class substitutions."""
+    """Prefer native schedules and name approved profile or cache substitutions."""
     rates = context.get("rates") or {}
     bootstrap = rates.get("bootstrap", {}) if isinstance(rates, dict) else {}
     listing = (context.get("list_prices") or {}).get(seat) or {}
     profiles = context.get("tokens_per_hour") or bootstrap.get("tokens_per_hour", {})
     tokens = profiles.get(role) or profiles.get(_role(role))
+    substitutions = []
+    if not tokens and _role(role) == "documentation maintainer":
+        tokens = profiles.get("prose worker") or profiles.get("block:implementers")
+        if tokens:
+            substitutions.append("profile borrowed from the prose worker block "
+                                 "(documentation maintainer has no profile of its own)")
     if not tokens and bootstrap:
         from allocator_telemetry import _block
         tokens = profiles.get("block:" + _block(_role(role)))
@@ -266,14 +272,16 @@ def _list_rate(seat, role, ladder, window, context):
         providers = bootstrap.get("providers", {})
         candidates = providers.get(window["account"], providers.get(window["pool"], []))
         model = str(seat or "").rpartition("@")[0]
-        listing = next((bootstrap["list_prices"][provider][model] for provider in candidates
-                        if model in bootstrap.get("list_prices", {}).get(provider, {})), {})
+        listings = [bootstrap["list_prices"][provider][model] for provider in candidates
+                    if model in bootstrap.get("list_prices", {}).get(provider, {})]
+        listing = next((item for item in listings if item.get(window["unit"])), {})
+        if not listing and window["unit"] == "points":
+            listing = next((item for item in listings if item.get("usd")), {})
     native = dict(listing.get(window["unit"]) or {})
     if not native and window["unit"] == "points":
         factor = bootstrap.get("usd_to_native", {}).get(window["account"], {}).get("factor")
         if factor:
             native = {key: value * factor for key, value in listing.get("usd", {}).items()}
-    substitutions = []
     if tokens and "input_uncached" in native:
         for key, noun in (("cache_write", "cache writes"), ("cache_read", "cache reads")):
             if tokens.get(key) and key not in native:
