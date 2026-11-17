@@ -217,3 +217,82 @@ def test_overflow_reserve_line_names_current_login_and_next_look_move(fixture, t
     notes = "\n".join(record["allocation"]["notes"])
     assert "Your Claude reserve: 10 points a day on claude:personal" in notes
     assert "claude:work from the next look" in notes
+
+
+@pytest.mark.parametrize("source_label", ["measured", "prior", "unmeasured"])
+def test_overflow_work_has_nonzero_same_plan_prior_not_a_free_null(fixture, source_label):
+    state = overflow_fixture(fixture)
+    cells = fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"]["gpt-6.1-sol@xhigh|implementers"]
+    cells["chatgpt:personal/weekly"].update(mean=.3, p90=.6, label=source_label)
+    cells["chatgpt:work/weekly"] = {"mean": None, "p90": None, "label": "unmeasured"}
+    before = copy.deepcopy(fixture["prices"])
+    pr, _ = problem(fixture, state)
+    cell = pr["programs"][0]["prices"]["gpt-6.1-sol@xhigh|implementers"]["chatgpt:work/weekly"]
+    assert (cell["mean"], cell["p90"]) == (.3, .6)
+    assert cell["label"] == ("unmeasured" if source_label == "unmeasured" else "prior")
+    assert cell["prior_from"] == "chatgpt:personal/weekly"
+    assert "same-plan prior" in cell["basis"]
+    assert fixture["prices"] == before
+    room = loop.FillRoom(pr)
+    room.release(pr["programs"][0])
+    seat = next(s for s in loop.routes_for(pr["programs"][0], "implementers", pr["windows"])
+                if s["account"] == "chatgpt:work")
+    assert not room.take(pr["programs"][0], "implementers", seat, 1000)[0]
+    route = next(r for s in plan._routes(pr, pr["programs"][0], {
+        **pr["programs"][0]["ladders"]["implementers"], "ladder": "implementers"})
+        for r in s["routes"] if r["account"] == "chatgpt:work")
+    assert route["prices"]["chatgpt:work/weekly"] == (.3, .6)
+    assert route["unknown"] == []
+
+
+def test_overflow_own_work_measurement_wins_over_a_prior(fixture):
+    state = overflow_fixture(fixture)
+    cells = fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"]["gpt-6.1-sol@xhigh|implementers"]
+    cells["chatgpt:work/weekly"] = {"mean": .7, "p90": .9, "label": "measured"}
+    pr, _ = problem(fixture, state)
+    assert pr["programs"][0]["prices"]["gpt-6.1-sol@xhigh|implementers"][
+        "chatgpt:work/weekly"] == cells["chatgpt:work/weekly"]
+
+
+def test_overflow_rate_context_prior_keeps_the_source_account_honest(fixture):
+    state = overflow_fixture(fixture)
+    rates = {"rows": [{"seat": "gpt-6.1-sol@xhigh", "role": "implementer",
+                       "pool": "chatgpt:personal", "unit": "points",
+                       "seat_hours": 4, "weighted_seat_hours": 3, "calls": 20, "sessions": 2,
+                       "pool_units": {"pooled_mean": {"value": .4, "label": "measured"}}}]}
+    prices = {**fixture["prices"], "rates": rates}
+    changed = loop.chatgpt_same_plan_priors(prices, fixture["windows"])
+    own, prior = changed["rates"]["rows"]
+    assert own == rates["rows"][0]
+    assert prior["pool"] == "chatgpt:work" and prior["prior_from"] == "chatgpt:personal"
+    assert prior["pool_units"]["pooled_mean"] == {"value": .4, "label": "prior"}
+    assert prior["calls"] == prior["sessions"] == prior["seat_hours"] == 0
+    assert prices["rates"] == rates and len(rates["rows"]) == 1
+
+
+@pytest.mark.parametrize("available,expected", [
+    (["low", "medium", "xhigh", "max"], "xhigh"),
+    (["low", "medium"], "medium")])
+def test_overflow_missing_level_uses_nearest_above_then_below_unmeasured(fixture, available, expected):
+    state = overflow_fixture(fixture)
+    native = fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"]
+    native.pop("gpt-6.1-sol@xhigh|implementers")
+    native["gpt-6.1-sol@high|implementers"] = {
+        "chatgpt:work/weekly": {"mean": None, "p90": None, "label": "unmeasured"}}
+    for level in available:
+        native[f"gpt-6.1-sol@{level}|implementers"] = {
+            "chatgpt:personal/weekly": {"mean": .2, "p90": .4, "label": "measured"}}
+    pr, _ = problem(fixture, state)
+    cell = pr["programs"][0]["prices"]["gpt-6.1-sol@high|implementers"]["chatgpt:work/weekly"]
+    assert cell["mean"] == .2 and cell["label"] == "unmeasured"
+    assert cell["prior_source_seat"] == f"gpt-6.1-sol@{expected}"
+
+
+def test_overflow_no_same_model_source_stays_null_not_measured_zero(fixture):
+    state = overflow_fixture(fixture)
+    target = {"mean": None, "p90": None, "label": "unmeasured"}
+    fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"]["gpt-6-astra@xhigh|findings"] = {
+        "chatgpt:work/weekly": copy.deepcopy(target)}
+    pr, _ = problem(fixture, state)
+    assert pr["programs"][0]["prices"]["gpt-6-astra@xhigh|findings"]["chatgpt:work/weekly"] == target
+    assert "no same-model rate" in " ".join(pr["programs"][0]["notes"])

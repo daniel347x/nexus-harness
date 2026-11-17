@@ -230,10 +230,111 @@ def paced_room(window, end, now, aim):
 
 
 # @beacon[
+#   id=oc-allocator-loop@chatgpt_same_plan_priors,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Prices unused ChatGPT work cells from personal on the same plan and model; exact-seat transfers are priors and nearest-level fallbacks stay unmeasured with source identities while ledger history is untouched.,
+# ]
+def chatgpt_same_plan_priors(prices, windows, programs=None):
+    """Supply labelled work-account prices, never measured work-account history.
+
+    Prefer the identical seat. Missing thinking levels borrow the nearest level
+    at or above them, then the nearest below, and remain unmeasured. No source
+    anywhere stays null and explicit; this function does not invent a zero.
+    """
+    result = copy.deepcopy(prices)
+    work_windows = {w["id"]: w["id"].replace("chatgpt:work/", "chatgpt:personal/", 1)
+                    for w in windows if w.get("account") == "chatgpt:work"}
+    if not work_windows or not any(w.get("account") == "chatgpt:personal" for w in windows):
+        return result
+    levels = ("minimal", "low", "medium", "high", "xhigh", "max")
+    def nearest(requested, seats):
+        if requested in seats:
+            return requested
+        model, _, level = requested.partition("@")
+        if level not in levels:
+            return None
+        rank = levels.index(level)
+        candidates = [s for s in seats if s.partition("@")[0] == model and s.partition("@")[2] in levels]
+        return min(candidates, key=lambda s: (
+            levels.index(s.partition("@")[2]) < rank,
+            abs(levels.index(s.partition("@")[2]) - rank), s), default=None)
+    def prior_label(label, same_seat):
+        return "prior" if same_seat and label in {"measured", "prior"} else "unmeasured"
+    requested = {key.split("|", 1)[0] for p in result.get("programs", {}).values()
+                 for key in p.get("prices", {})}
+    for p in (programs or {}).get("programs", []):
+        requested.update(s["seat"] for b in list(p["ladders"].values()) +
+                         list(p.get("role_overrides", {}).values()) for s in b.get("seats", []))
+    rows = result.get("rates", {}).get("rows", [])
+    sources = [r for r in rows if r.get("pool") == "chatgpt:personal" and
+               number(r.get("pool_units", {}).get("pooled_mean", {}).get("value"))]
+    requested.update(r["seat"] for r in sources)
+    groups = {}
+    for row in sources:
+        groups.setdefault(tuple(row.get(k) for k in ("role", "band", "unit", "window")), []).append(row)
+    for seat in sorted(requested):
+        for identity, candidates in groups.items():
+            if any(r.get("pool") == "chatgpt:work" and r.get("seat") == seat and
+                   tuple(r.get(k) for k in ("role", "band", "unit", "window")) == identity and
+                   number(r.get("pool_units", {}).get("pooled_mean", {}).get("value")) for r in rows):
+                continue
+            source_seat = nearest(seat, {r["seat"] for r in candidates})
+            for source in candidates if source_seat else ():
+                if source["seat"] != source_seat:
+                    continue
+                row = copy.deepcopy(source)
+                row.update(pool="chatgpt:work", seat=seat, level=seat.partition("@")[2],
+                           prior_from="chatgpt:personal", prior_source_seat=source_seat,
+                           calls=0, sessions=0, seat_hours=0)
+                row["label"] = prior_label(source.get("label", "prior"), seat == source_seat)
+                for figure in row.get("pool_units", {}).values():
+                    if isinstance(figure, dict) and "label" in figure:
+                        figure["label"] = prior_label(figure["label"], seat == source_seat)
+                rows.append(row)
+    for key, p in result.get("programs", {}).items():
+        cells = p.get("prices", {})
+        multipliers = {r["pool"]: r["m"] for r in result.get("multipliers", {}).get("rows", [])
+                       if r.get("program") == key}
+        source_m, target_m = multipliers.get("chatgpt:personal", 1), multipliers.get("chatgpt:work", 1)
+        scale = target_m / source_m if source_m else 1
+        transfers, missing = [], []
+        for target_key, target in cells.items():
+            seat, _, ladder = target_key.partition("|")
+            for wid, source_wid in work_windows.items():
+                if number(target.get(wid, {}).get("mean")):
+                    continue
+                candidates = {name.partition("|")[0]: value[source_wid]
+                              for name, value in cells.items() if name.partition("|")[2] == ladder and
+                              number(value.get(source_wid, {}).get("mean"))}
+                source_seat = nearest(seat, candidates)
+                if not source_seat:
+                    if wid in target:
+                        missing.append(target_key)
+                    continue
+                source = candidates[source_seat]
+                target[wid] = {**copy.deepcopy(source), "mean": source["mean"] * scale,
+                               "p90": source["p90"] * scale if number(source.get("p90")) else source["mean"] * scale,
+                               "label": prior_label(source.get("label"), source_seat == seat),
+                               "prior_from": source_wid, "prior_source_seat": source_seat,
+                               "basis": f"same-plan prior from {source_wid}, {source_seat}; no own-account fit"}
+                transfers.append(f"{target_key} from {source_seat}")
+        notes = p.setdefault("notes", [])
+        for text in (
+                f"chatgpt:work uses personal's same-plan prior for {len(transfers)} native price cells; "
+                "source seat, thinking level and weakest label stay on each cell; no historical calls are relabelled"
+                if transfers else None,
+                "chatgpt:work remains unmeasured with no same-model rate: " + ", ".join(missing) if missing else None):
+            if text and text not in notes:
+                notes.append(text)
+    return result
+
+
+# @beacon[
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins unchanged native debits and overhead with current seats and captured observed line counts so saved looks retain their factual baseline; no credit or cap changes.,
+#   comment=Joins native debits overhead and captured observations with explicitly labelled ChatGPT same-plan priors; target-account measurements win and missing source prices stay visible.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -250,7 +351,9 @@ def build_problem(windows, programs, prices, state, now):
     attributed calls without changing the existing whole-program cap semantics.
     Calls with no program remain pool use, never a root-less entry's debit.
     Observed workers are saved separately from the serving line cap.
+    Work-account prices may use labelled same-plan priors from personal.
     """
+    prices = chatgpt_same_plan_priors(prices, windows, programs)
     cfg = defaults(programs)
     read_lands = importlib.import_module("allocator_status")._lands
     adapted = []
@@ -314,6 +417,8 @@ def build_problem(windows, programs, prices, state, now):
         p = copy.deepcopy(compiled)
         saved = state.get("programs", {}).get(p["key"], {})
         measured = prices.get("programs", {}).get(p["key"], {})
+        p.setdefault("notes", []).extend(note for note in measured.get("notes", [])
+                                         if note not in p.get("notes", []))
         native_prices = copy.deepcopy(measured.get("prices", {}))
         multipliers = {r["pool"]: r["m"] for r in prices.get("multipliers", {}).get("rows", [])
                        if r.get("program") == p.get("program")}
@@ -327,7 +432,7 @@ def build_problem(windows, programs, prices, state, now):
                               r["seat"] == seat["seat"] and r["role"] in block.get("roles", []) and
                               r["pool"] == w["account"] and r["unit"] == w["unit"] and
                               r["pool_units"]["pooled_mean"]["value"] is not None]
-                    if not donors or w["id"] in target:
+                    if not donors or number(target.get(w["id"], {}).get("mean")):
                         continue
                     conversion = w.get("conversion") or {}
                     direct = [r for r in donors if r.get("window") in
@@ -3504,10 +3609,10 @@ def read_statements(directory):
 #   id=oc-allocator-loop@read_live,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads live or labelled fixture inputs and collects shared pricing provenance once across programs; native spend keeps the overlapped ledger cursor and nonempty bootstrap interval.,
+#   comment=Reads live or fixture inputs and labels ChatGPT same-plan rate priors before evaluation; native spend retains its account attribution overlapped cursor and nonempty bootstrap interval.,
 # ]
 def read_live(args, state):
-    """Join inputs with unique pricing notes and the overlapped native ledger cursor."""
+    """Join inputs with labelled same-plan priors and the unchanged native ledger cursor."""
     now = args.now if args.now is not None else time.time()
     statements = read_json(args.statements) if args.statements else None
     if args.programs:
@@ -3586,6 +3691,7 @@ def read_live(args, state):
             roots.update({r["program"]: r["program"] for r in running.get("sessions", []) if r.get("program")})
             for key, root in sorted(roots.items()):
                 counts[key] = actuation.count_lines(root)
+    prices = chatgpt_same_plan_priors(prices, windows, programs)
     if not args.prices:
         try:
             evaluator = importlib.import_module("oc_allocator_price")
