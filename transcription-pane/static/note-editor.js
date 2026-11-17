@@ -782,14 +782,16 @@
   //   id=opc-pane@noteEditorWriteAndSave,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=✍️ Full (or Short), then Save, in RA&S's menu wherever the note has a subject (an item, a session, a View note): the one-tap twin of ✍️, as RA&B → Send is the reply's. With the note's text safe on this device over that buffer's own base and edit id (keepText, as RA&S checks; a fetched note never stands in for the base) it hands inBackground a job whose text is Claude's (job.produce: writtenNote, the same context, request and sealed call as ✍️, every block kept, --- between them), so the window closes at once and the blocks are saved as the note in the background, with RA&S's own row status, screen hold, failure note and Open. The text in the box goes as ✍️ reads it (hint, instruction, his own words) and blank means everything. No key, or a device that would not keep the text: ✍️ itself runs in the window. The plain ✍️ path is unchanged.,
+  //   comment=✍️ Full (or Short), then Save, in RA&S's menu wherever the note has a subject (an item, a session, a View note): the one-tap twin of ✍️, as RA&B → Send is the reply's. A verified edit tuple (keepText through the shared owner, that buffer's own base and record id, never a fetched note) captures the full pre-writer original, then hands inBackground a job whose text is Claude's (job.produce: writtenNote). The window closes at once and the blocks are saved as the note in the background, with RA&S's own row status, screen hold, failure note and Open. Only that operation's acknowledgement settles the captured version. No key, or a device that would not keep the text: ✍️ itself runs in the window. The plain ✍️ path is unchanged.,
   // ]
   function writeAndSave(open, mode = 'full') {
     if (open.run || open.saving || open.writing || open.picker || !open.context) return Promise.resolve('refused');
     mode = mode === 'short' ? 'short' : 'full';
     const existing = open.box.value;
-    // The text is on this device over the base this buffer began from, with its edit id, before the window goes.
-    if (open.key && keepText(open.key, existing, open.base, open.editId)) return inBackground(open, { produce: signal => writtenNote(open, mode, existing, signal), passage: { original: existing } });
+    if (!open.key) return writeNote(open, mode);
+    // The full pre-writer original is durable on this device, over the base this buffer began from, before the window goes.
+    const kept = keepText(open, { original: existing });
+    if (kept && kept.outcome !== 'memoryOnly' && kept.witness) return inBackground(open, { produce: signal => writtenNote(open, mode, existing, signal), passage: { original: existing } });
     return writeNote(open, mode);
   }
 
@@ -1037,20 +1039,23 @@
       }
     })();
   }
-  // This operation's acknowledgement only: its afterSave, and the draft and presentation that still hold the words it
-  // submitted. A reused edit id keeps an unchanged resend; it is not authority over later words in a reopened editor, or
-  // over a draft rewritten after this Save was issued. Delete still clears: that draft was not rewritten after the empty
-  // submission. A background run does not pass a presentation, and reopen of that key is already refused while it runs.
+  // This operation's acknowledgement only: its afterSave, and the exact version captured at issue. A reused edit id
+  // keeps an unchanged resend; it is not authority over later words in a reopened editor. Settlement removes that
+  // captured witness, never a note key: a newer revision, another owner, a protected original and a distinct unsent
+  // buffer survive. Delete still settles: that version was not rewritten after the empty submission. A background run
+  // does not pass a presentation, and reopen of that key is already refused while it runs.
   function finishOwned(owned, capture, result) {
     try { owned.afterSave?.(result); } catch (e) { console.error('note after-save', e); }
-    const newer = current && current.key === owned.key && current.editId !== owned.editId;
     const submitted = typeof capture?.text === 'string' ? capture.text : null;
     const reopened = !!(owned.presentation && current && current !== owned.presentation
       && current.key === owned.key && current.editId === owned.editId);
     const laterWords = reopened && submitted !== null && current.box.value !== submitted;
-    const draftNow = owned.draftAtIssue !== undefined ? (readDraft(owned.key)?.text ?? null) : undefined;
-    const draftRewritten = owned.draftAtIssue !== undefined && draftNow !== owned.draftAtIssue;
-    if (!newer && !laterWords && !draftRewritten && draftStillOwned(owned.key, owned.editId)) clearDraft(owned.key);
+    const sameLiveVersion = laterWords && current?.edit?.record?.id === owned.captured?.record?.id
+      && current.edit.record.rev === owned.captured.record.rev;
+    if (owned.captured?.record && !owned.versionChoice && !sameLiveVersion) {
+      const host = owned.presentation || { edit: owned.captured, local: null, noteText: submitted ?? '', key: owned.key };
+      settleEdit(host, owned.captured, submitted ?? '');
+    }
     if (current && current.editId === owned.editId && !laterWords) close();
     if (result?.keptVersionId || result?.outcome === 'keptBoth' || result?.outcome === 'merged') void loadVersions(owned.key);
   }

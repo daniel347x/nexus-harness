@@ -267,14 +267,29 @@ function editorPage() {
   body.owner = document;
   const listeners = [];
   const window = {document, innerHeight: 800, innerWidth: 1200,
-    localStorage: {getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k)},
+    localStorage: {
+      getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k),
+      key: i => [...store.keys()][i] ?? null, get length() { return store.size; },
+    },
     addEventListener(type, fn) { listeners.push({type, fn}); }, removeEventListener() {}};
   const ctx = {console, TextEncoder, URL, URLSearchParams, crypto, setTimeout: (fn, ms) => { if (!ms) fn(); return 1; }, clearTimeout() {},
     document, window, localStorage: window.localStorage, confirm: () => false, performance: {now: () => 0}};
   ctx.globalThis = ctx;
   vm.createContext(ctx);
-  vm.runInContext(read('note-editor.js'), ctx);
+  vm.runInContext(read('edit-records.js') + '\n' + read('note-editor.js'), ctx);
   return {ctx, document, store, body, window, listeners};
+}
+
+function noteRecords(store, key) {
+  const found = [];
+  for (const [storageKey, value] of store) {
+    if (!String(storageKey).startsWith('opc_note_draft_v1:') || value == null || value === 'null') continue;
+    try {
+      const record = JSON.parse(value);
+      if (record && record.key === key && typeof record.text === 'string') found.push(record);
+    } catch (_) { /* not a record */ }
+  }
+  return found.sort((a, b) => (b.rev - a.rev) || (b.at - a.at) || String(a.id).localeCompare(String(b.id)));
 }
 
 test('W4 standalone saved-note fallback: the versions door lists exact words and Use/join go through the saved setter', async () => {
@@ -330,7 +345,7 @@ test('W1 shared editor: Use this version and an in-limit join keep prior current
   assert.equal(page.document.querySelector('textarea'), box);
   assert.equal(box.value, 'unsent U');
   assert.equal(after, 0, 'the version acknowledgement is not a save of U');
-  const draft = JSON.parse(page.store.get('opc_note_draft_v1:item:life'));
+  const draft = noteRecords(page.store, 'item:life')[0];
   assert.equal(draft.text, 'unsent U');
   page.document.querySelector('.opc-note-versions-join').click();
   await flush();
@@ -400,7 +415,7 @@ test('W3 shared editor: Escape/reopen and a supplied Open keep the unsettled ope
   await flush();
   assert.equal(draftPosts[0].base, 'base B');
   assert.equal(draftPosts[0].text, 'draft U');
-  assert.equal(page.store.get('opc_note_draft_v1:item:draft') ?? null, null);
+  assert.equal(noteRecords(page.store, 'item:draft').some(record => record.text === 'draft U' && record.text !== record.base), false);
 });
 
 // F12: a held Save, Escape, and a same-key reopen. The real input/Save/Escape handlers drive it.
@@ -432,10 +447,7 @@ function heldEditor() {
       return box;
     },
     clickSave() { page.document.querySelector('.opc-note-save').click(); },
-    draft(key) {
-      const raw = page.store.get('opc_note_draft_v1:' + key);
-      return raw == null ? null : JSON.parse(raw);
-    },
+    draft(key) { return noteRecords(page.store, key)[0] || null; },
   };
 }
 
@@ -590,10 +602,37 @@ test('writeAndSave keeps the device copy over the buffer base and edit id, not t
   const writeThen = page.document.querySelector('.opc-note-ras-write-full');
   assert.ok(writeThen, 'a note with a subject offers ✍️ Full, then Save');
   writeThen.click();
-  const draft = JSON.parse(page.store.get('opc_note_draft_v1:' + key));
+  const draft = noteRecords(page.store, key).find(record => record.text === 'buffer words');
   assert.equal(draft.text, 'buffer words');
   assert.equal(draft.base, 'older base');
-  assert.equal(draft.editId, 7);
+  assert.equal(draft.id, '7');
   assert.notEqual(draft.base, 'fetched note');
   assert.equal(page.ctx.opcNoteEditor.isOpen(), false);
+});
+
+test('both sides: Save posts text, base and operationId, and settles only the captured version', async () => {
+  const page = editorPage();
+  const key = 'item:both';
+  const posts = [];
+  assert.equal(page.ctx.opcNoteEditor.open({
+    title: 'Note', text: 'saved', key,
+    save: async (text, capture) => { posts.push({text, capture}); return {ok: true}; },
+  }), true);
+  const box = page.document.querySelector('textarea');
+  box.value = 'mine'; box.fire('input');
+  const other = page.ctx.opcEditRecords.create({
+    storage: () => page.window.localStorage, tabId: 'other-tab', random: () => 'other-edit',
+  });
+  const foreign = other.begin({targetKind: 'note', key, base: 'saved', text: 'other tab words'});
+  assert.equal(foreign.outcome, 'kept');
+  page.document.querySelector('.opc-note-save').click();
+  await flush();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].text, 'mine');
+  assert.equal(posts[0].capture.text, 'mine');
+  assert.equal(posts[0].capture.base, 'saved');
+  assert.equal(typeof posts[0].capture.operationId, 'string');
+  assert.ok(posts[0].capture.operationId);
+  assert.equal(page.store.get(foreign.witness.key), foreign.witness.value, 'another tab\'s version survives this Save');
+  assert.equal(noteRecords(page.store, key).some(record => record.text === 'mine' && record.text !== record.base), false);
 });
