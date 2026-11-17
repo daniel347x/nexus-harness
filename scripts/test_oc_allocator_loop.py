@@ -2609,6 +2609,36 @@ def test_four_working_role_seats_refuse_fifth_kimi_start(occupancy_fixture):
     assert loop.greedy_fill(pr)["programs"][-1]["state"] == "waiting"
 
 
+@pytest.mark.parametrize("strict", [False, True])
+def test_withdrawn_role_exception_restores_parent_at_next_boundary(occupancy_fixture, tmp_path, strict):
+    f = occupancy_fixture
+    p = f["programs"]["programs"][0]
+    support = p["ladders"]["support"]
+    replacement = copy.deepcopy(p["ladders"]["implementers"]["seats"][0])
+    support.update(seats=[replacement], strict=strict)
+    prices = f["prices"]["programs"][p["key"]]
+    prices["options"][0]["eta"]["support"] = .2
+    prices["prices"][replacement["seat"] + "|support"] = copy.deepcopy(
+        prices["prices"][replacement["seat"] + "|implementers"])
+    state = seeded(f, running=True)
+    saved = state["programs"][p["key"]]
+    saved.update(since=f["now"] - 1, last_steer_at=f["now"] - 1,
+                 seats={"implementers": [{"agent": replacement["agent"], "seat": replacement["seat"], "lines": 1}],
+                        "support": {"agent": replacement["agent"], "seat": replacement["seat"]}},
+                 role_seats={"navigator": [{"agent": "kimi31-max", "seat": "kimi-k3.1-pro@max"}]})
+    pr, _ = problem(f, copy.deepcopy(state))
+    assert loop.forbidden_assignments(pr["programs"][0], pr["programs"][0]["current"]) == {("role", "navigator")}
+    record, _, _ = run_fixture(f, tmp_path, state=state)
+    row = record["allocation"]["programs"][0]
+    assert row["lines"] == 1 and row["state"] == "running"
+    assert not row["role_seats"]
+    steers = [a for a in record["actions"] if a["kind"] == "steer"]
+    assert len(steers) == 1  # Recent stand, zero gain and the dwell cannot retain a withdrawn seat.
+    change = loop.parse_steer(steers[0]["text"])
+    assert change["seats"] == {"navigator": [{"agent": replacement["agent"]}]}
+    assert steers[0]["after"]["role_seats"] == {}
+
+
 def test_family_rule_and_seat_caps(fixture):
     free_preferred(fixture)
     program = fixture["programs"]["programs"][0]

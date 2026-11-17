@@ -990,13 +990,16 @@ def fit_line_counts(seats, lines):
 
 
 def forbidden_assignments(p, allocation):
-    """Only allocator-controlled choices; strict blocks remain cast as written."""
+    """Find withdrawn choices, including role exceptions Dan has deleted."""
     removed = set()
     for kind, definitions, assignments in (
             ("ladder", p["ladders"], allocation.get("seats") or {}),
             ("role", p.get("role_overrides", {}), allocation.get("role_seats") or {})):
         for name, chosen in assignments.items():
             block = definitions.get(name, {})
+            if kind == "role" and name not in definitions:
+                removed.add((kind, name))
+                continue
             if name not in definitions or block.get("strict"):
                 continue
             allowed = {seat["seat"] for seat in block.get("seats", [])}
@@ -1589,7 +1592,7 @@ def keep_stable(row, p, cfg, now):
 
 
 def change_for(row, p, now):
-    """Expand ladders to their page-defined roles; strict fields are absent."""
+    """Expand current roles; withdrawing an exception restores its parent choice."""
     before = p["current"]
     change = {"verb": "run", "program": p.get("program") or p["key"], "words": p["words"],
               "why": row["why"], "look": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M")}
@@ -1610,9 +1613,12 @@ def change_for(row, p, now):
     seats = {}
     for ladder, chosen in row["seats"].items():
         block = p["ladders"].get(ladder, {})
-        if block.get("strict") or chosen == before.get("seats", {}).get(ladder):
-            continue
         roles = [role for role in block.get("roles", []) if role not in row.get("role_seats", {})]
+        if block.get("strict") or chosen == before.get("seats", {}).get(ladder):
+            # The parent choice may be unchanged, but its coverage is not.
+            # A strict parent restores only the withdrawn role to its cast.
+            roles = [role for role in roles if role in before.get("role_seats", {}) and
+                     role not in p.get("role_overrides", {})]
         if not roles:
             continue
         chosen = chosen if isinstance(chosen, list) else [chosen]
