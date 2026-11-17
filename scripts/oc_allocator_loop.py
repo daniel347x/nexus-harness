@@ -757,7 +757,7 @@ def overrun_seats(p, window, windows, saved):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies scope-local walls and six-hour gates with watch only on unpaced windows; records causal readings and preserves the full p90 wall.,
+#   comment=Applies scoped walls and unpaced watches while retaining causal readings and signed Conductor notice balances; line gates and the full p90 wall are unchanged.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
     """Keep scoped walls and line rules, with the contract's unpaced-only watch."""
@@ -886,7 +886,12 @@ def apply_rules(problem, state, *, hard_accounts=None):
                       for w in windows if dated(w) and not window_stale(w, now) and w["account"] in binding_accounts
                       and saved.get("credit_rates", {}).get(w["id"], 0) > 0}
             delta = {wid: line_credit.get(wid, credit.get(wid, 0)) -
-                     line_baseline.get(wid, baseline.get(wid, 0)) for wid in total_delta}
+                      line_baseline.get(wid, baseline.get(wid, 0)) for wid in total_delta}
+            rule["overhead_balances"] = [
+                {"window": w["id"], "account": w["account"],
+                 "balance_hours": total_delta[w["id"]], "bucket_hours": cfg["credit_hours"]}
+                for w in windows if w["id"] in total_delta and
+                saved.get("overhead_seats", {}).get(w["id"])]
             rule["overhead_overruns"] = [
                 {"window": w["id"], "account": w["account"], "pool": w["pool"],
                  "seats": overrun_seats(p, w, windows, saved)}
@@ -2566,10 +2571,10 @@ def remember_manager_notice(state, action):
 #   id=oc-allocator-loop@flush_manager_notices,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Sends one changed-set Manager message with local labelled times even for cleared legacy items; signatures and attempted-set recovery remain unchanged with no retry.,
+#   comment=Reports a changed recommendation after two consecutive looks or a five-percent credit-bucket margin for Conductor overruns; batches once and never resends an unchanged attempted set.,
 # ]
 def flush_manager_notices(record, path, state, history=(), *, crash=None):
-    """Diff the unchanged recommendation set and render its one message in local time."""
+    """Settle noisy observations before the existing once-only journal and sender."""
     from oc_allocator_cockpit import _local_times
     for action in history:
         if action["kind"] == "manager_notice":
@@ -2578,7 +2583,39 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
     last = last if isinstance(last, dict) and last.get("schema") == "allocator-manager-notice/1" else {}
     previous = last.get("recommendations")
     previous = previous if isinstance(previous, dict) else {}
-    current = record.get("manager_recommendations", {})
+    observed = record.get("manager_recommendations", {})
+    current = copy.deepcopy(previous)
+    prior = state.get("manager_notice_candidates") or {}
+    prior = prior if prior.get("schema") == "allocator-manager-candidates/1" else {}
+    pending = {}
+    now = record["look"]
+    for key in sorted(observed.keys() | previous.keys()):
+        target, old = observed.get(key), previous.get(key)
+        signature = target.get("signature") if target else None
+        if signature == (old.get("signature") if old else None):
+            continue
+        candidate = (prior.get("items") or {}).get(key) or {}
+        count = 1
+        if candidate and candidate.get("signature") == signature:
+            before = prior.get("look")
+            if before == now:
+                count = candidate["count"]
+            elif number(before) and now > before:
+                count = candidate["count"] + 1
+        kind = (target or old or {}).get("kind")
+        margin = (record.get("manager_notice_margins", {}).get(key) or {}).get(
+            "new" if target else "clear")
+        beyond_margin = kind == "overhead_notice" and number(margin) and margin >= .05
+        if count >= 2 or beyond_margin:
+            if target:
+                current[key] = copy.deepcopy(target)
+            else:
+                current.pop(key, None)
+        else:
+            pending[key] = {"signature": copy.deepcopy(signature), "count": count}
+    state["manager_notice_candidates"] = {
+        "schema": "allocator-manager-candidates/1", "look": now, "items": pending}
+    record["manager_notice_pending"] = copy.deepcopy(pending)
     new = sorted(current.keys() - previous.keys())
     changed = sorted(key for key in current.keys() & previous.keys()
                      if current[key]["signature"] != previous[key].get("signature"))
@@ -2609,12 +2646,18 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
         if crash:
             crash("after_manager_notice")
     # Per-item cockpit diagnostics and paragraphs keep the shared send's outcome.
-    for notice in current.values():
-        notice["receipt"] = copy.deepcopy(attempted.get("receipt") or {})
-        notice["result"] = copy.deepcopy(attempted.get("result") or {})
+    covered = False
+    for notice in observed.values():
+        reported = current.get(notice["key"])
+        matches = reported and reported["signature"] == notice["signature"]
+        notice["hysteresis_pending"] = not matches
+        notice["receipt"] = copy.deepcopy(attempted.get("receipt") or {}) if matches else {}
+        notice["result"] = copy.deepcopy(attempted.get("result") or {}) if matches else {}
         notice["sent_this_look"] = notice["key"] in new + changed
-        login_notice_problem(record, notice)
-    if not current and attempted.get("id"):
+        if matches:
+            covered = True
+            login_notice_problem(record, notice)
+    if not covered and attempted.get("id"):
         login_notice_problem(record, {**attempted, "pool": "allocator"})
 
 
@@ -2644,12 +2687,22 @@ def login_notice(record, path, action, known_ids, history=()):
 #   id=oc-allocator-loop@perform_overhead_notices,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps Conductor overrun needs-you lines current and collects every recommendation for the one per-look Manager batch; no per-program sender remains.,
+#   comment=Keeps Conductor overrun facts current and publishes signed margins against the existing one-day credit bucket for the shared hysteretic Manager batch.,
 # ]
 def perform_overhead_notices(record, path, problem, history, last):
     """Explain fixed spend every look; the shared batch owns delivery deduplication."""
     comparisons = record["overhead_comparisons"] = {}
     for p in problem["programs"]:
+        balances = {}
+        for balance in p["rule"].get("overhead_balances", []):
+            if number(balance.get("bucket_hours")) and balance["bucket_hours"] > 0:
+                balances.setdefault(balance["account"], []).append(
+                    balance["balance_hours"] / balance["bucket_hours"])
+        for account, fractions in balances.items():
+            key = "manager:overhead:" + p["key"] + ":" + account
+            record.setdefault("manager_notice_margins", {})[key] = {
+                "new": max(-value for value in fractions), "clear": min(fractions),
+                "basis": "fraction of the one-day credit bucket since the allocation baseline"}
         causes = {}
         for cause in p["rule"].get("overhead_overruns", []):
             combined = causes.setdefault(cause["account"], {**cause, "seats": []})

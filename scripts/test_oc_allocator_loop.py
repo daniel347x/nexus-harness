@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import types
+from unittest.mock import patch as mock_patch
 
 import pytest
 
@@ -50,9 +51,39 @@ def problem(f, state=None):
     return p, state
 
 
-def run_fixture(f, tmp_path, *, state=None, **kwargs):
-    return loop.perform_look(f["windows"], f["programs"], f["prices"], f["running"],
-                             state if state is not None else seeded(f), tmp_path, f["now"], **kwargs)
+def prime_notice_observation(record, state, history=()):
+    """Delivery fixtures start after an identical prior observation, not a prior send."""
+    for action in history:
+        if action["kind"] == "manager_notice":
+            loop.remember_manager_notice(state, action)
+    last = state.get("last_manager_notice") or {}
+    old = last.get("recommendations") or {} if isinstance(last, dict) else {}
+    current = record.get("manager_recommendations") or {}
+    state["manager_notice_candidates"] = {
+        "schema": "allocator-manager-candidates/1", "look": record["look"] - 900,
+        "items": {key: {"signature": copy.deepcopy((current.get(key) or {}).get("signature")), "count": 1}
+                  for key in current.keys() | old.keys()
+                  if (current.get(key) or {}).get("signature") != (old.get(key) or {}).get("signature")}}
+
+
+def flush_settled_notices(record, path, state, history=(), **kwargs):
+    prime_notice_observation(record, state, history)
+    return loop.flush_manager_notices(record, path, state, history, **kwargs)
+
+
+def run_fixture(f, tmp_path, *, state=None, notices_settled=True, **kwargs):
+    """Most tests isolate allocation or delivery after notice eligibility has settled."""
+    saved = state if state is not None else seeded(f)
+    if not notices_settled:
+        return loop.perform_look(f["windows"], f["programs"], f["prices"], f["running"],
+                                 saved, tmp_path, f["now"], **kwargs)
+    flush = loop.flush_manager_notices
+    def settled(record, path, current_state, history=(), **options):
+        prime_notice_observation(record, current_state, history)
+        return flush(record, path, current_state, history, **options)
+    with mock_patch.object(loop, "flush_manager_notices", settled):
+        return loop.perform_look(f["windows"], f["programs"], f["prices"], f["running"],
+                                 saved, tmp_path, f["now"], **kwargs)
 
 
 def free_preferred(f):
@@ -326,7 +357,7 @@ def test_display18_manager_clear_times_are_local_without_rewriting_the_saved_ite
         with monkeypatch.context() as local:
             local.setenv("TZ", "America/New_York")
             time.tzset()
-            loop.flush_manager_notices(record, tmp_path / "look.json", state)
+            flush_settled_notices(record, tmp_path / "look.json", state)
             action = record["actions"][0]
             assert "Mon 16 Nov 21:45 EST" in action["text"] and "UTC" not in action["text"]
             assert action["changes"] == {"new": [], "changed": [], "cleared": ["old"]}
@@ -372,6 +403,24 @@ def test_fix20_login_uses_mean_room_to_ninety_five_not_period_pace(pool, label):
     assert not loop.pool_login_room(pr, room, window["account"], new_work={wid: 1.1})["available"]
     window["used"] = 100
     assert not loop.pool_login_room(pr, room, window["account"])["available"]
+
+
+def test_fix20_full_looks_hold_a_login_notice_then_send_once(fixture, tmp_path, monkeypatch):
+    free_preferred(fixture)
+    fixture["running"]["chatgpt_active"] = "work"
+    state = seeded(fixture, running=True)
+    calls = []
+    monkeypatch.setattr(loop, "_launch", lambda args, text=None:
+                        calls.append((args, text)) or manager_result())
+    first, state, _ = run_fixture(fixture, tmp_path, state=state, notices_settled=False)
+    assert calls == [] and first.get("manager_notice_pending")
+    fixture["now"] += 900
+    second, state, _ = run_fixture(fixture, tmp_path, state=state, notices_settled=False)
+    assert len(calls) == 1 and "--manager" in calls[0][0]
+    assert any(a["kind"] == "manager_notice" for a in second["actions"])
+    fixture["now"] += 900
+    run_fixture(fixture, tmp_path, state=state, notices_settled=False)
+    assert len(calls) == 1
 
 
 def test_selected_entry_without_start_yields_pool_to_next(real_pace_fixture, tmp_path, monkeypatch):
@@ -2048,7 +2097,7 @@ def run_pool_login_decision(pr, data, tmp_path, monkeypatch, *, mode="dry_run", 
     monkeypatch.setattr(loop, "_launch", invoke)
     loop.perform_login_switches(record, tmp_path / "look.json", pr, data["running"], state,
                                 [], {}, data["fresh_logins"], set())
-    loop.flush_manager_notices(record, tmp_path / "look.json", state)
+    flush_settled_notices(record, tmp_path / "look.json", state)
     return record, calls
 
 
@@ -2303,6 +2352,9 @@ def test_ruling3_only_scaling_spend_cuts_a_line(fixture, tmp_path, monkeypatch, 
     needs = [s for s in record["allocation"]["needs_you"] if "line-independent spend" in s]
     assert len(needs) == (1 if lines == 2 else 0)
     if needs:
+        margin = record["manager_notice_margins"]["manager:overhead:" + compiled["key"] + ":" + w["account"]]
+        assert margin["new"] == pytest.approx(8 / fixture["programs"]["language"]["defaults"]["credit_hours"])
+    if needs:
         assert all(s in needs[0] for s in (compiled["words"], w["account"], "claude-opus-5-5@max"))
 
 
@@ -2328,7 +2380,7 @@ def test_ruling3_manager_notice_is_sessionless_once_per_changed_overrun(fixture,
                    "allocation": {"mode": mode, "needs_you": []}}
     loop.perform_overhead_notices(next_notice, tmp_path / "changed-notice.json", changed,
                                  loop.attempted_actions(tmp_path), loop.latest_record(tmp_path, state))
-    loop.flush_manager_notices(next_notice, tmp_path / "changed-notice.json", state,
+    flush_settled_notices(next_notice, tmp_path / "changed-notice.json", state,
                                loop.attempted_actions(tmp_path))
     assert len(calls) == 2 and "claude-fable-5-2@max" in calls[-1][1]
 
@@ -2471,7 +2523,7 @@ def test_notice17_later_kinds_share_order_independent_changed_and_cleared_sets(t
         for key, text in values:
             loop.manager_notice(record, tmp_path / f"{at}.json",
                                 {"id": key, "key": key, "kind": "future_notice", "text": text})
-        loop.flush_manager_notices(record, tmp_path / f"{at}.json", state)
+        flush_settled_notices(record, tmp_path / f"{at}.json", state)
         return record
     look(1, [("one", "First recommendation"), ("two", "Second recommendation")])
     look(2, [("two", "Second recommendation"), ("one", "First recommendation")])
@@ -2515,7 +2567,7 @@ def test_notice17_failed_cleared_update_stays_visible_without_retry(tmp_path, mo
             loop.manager_notice(record, tmp_path / f"{at}.json",
                                 {"id": "future", "key": "future", "kind": "future_notice",
                                  "text": "Future recommendation"})
-        loop.flush_manager_notices(record, tmp_path / f"{at}.json", state)
+        flush_settled_notices(record, tmp_path / f"{at}.json", state)
         return record
     look(1, True)
     look(2, False)
@@ -2679,7 +2731,7 @@ def test_login_moves_recur_over_two_weeks_and_an_inside_week_round_trip(fixture,
                 "mode": mode, "notes": [], "needs_you": [], "programs": []}}
             path = tmp_path / "looks" / f"{index}-{repeat}.json"
             loop.perform_login_switches(record, path, pr, running, state, history, {}, {}, set())
-            loop.flush_manager_notices(record, path, state, history)
+            flush_settled_notices(record, path, state, history)
             loop.atomic_json(path, record)
             history = loop.attempted_actions(tmp_path)
             state["last_look_at"] = pr["now"]
@@ -2721,7 +2773,7 @@ def test_login_move_can_return_after_a_no_switch_look(fixture, tmp_path, monkeyp
         loop.perform_login_switches(record, tmp_path / f"{index}.json", pr,
                                     {"claude_default_for_new_work": selected}, state,
                                     history, last, {}, set())
-        loop.flush_manager_notices(record, tmp_path / f"{index}.json", state, history)
+        flush_settled_notices(record, tmp_path / f"{index}.json", state, history)
         history += [a for a in record["actions"] if a.get("attempted")]
         last = record
     # The middle look clears the old recommendation; its return is a new update.
