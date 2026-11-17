@@ -422,7 +422,7 @@ def test_overflow_an_open_route_keeps_the_positive_standing_floor(fixture, monke
     assert row["logins"]["chatgpt"] == "work"
 
 
-def test_overflow_prior_join_does_not_repair_other_accounts(fixture):
+def test_overflow_prior_adapter_leaves_other_accounts_for_native_join(fixture):
     state = overflow_fixture(fixture, alternative="model")
     cell = {"mean": None, "p90": None, "label": "unmeasured"}
     fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"]["glm-5.3@max|implementers"][
@@ -430,5 +430,11 @@ def test_overflow_prior_join_does_not_repair_other_accounts(fixture):
     fixture["prices"]["rates"] = {"rows": [{
         "seat": "glm-5.3@max", "role": "implementer", "pool": "zai:main", "unit": "credits",
         "weighted_seat_hours": 1, "pool_units": {"pooled_mean": {"value": .1, "label": "measured"}}}]}
+    adapted = loop.chatgpt_same_plan_priors(fixture["prices"], fixture["windows"], fixture["programs"])
+    assert adapted["programs"]["[ap:EXAMPLE]"]["prices"]["glm-5.3@max|implementers"]["zai:main/weekly"] == cell
+    # Leg 27's general native join may fill this cell, but only from Z.ai's own
+    # measured credits, never from another pool's same-plan prior.
     pr, _ = problem(fixture, state)
-    assert pr["programs"][0]["prices"]["glm-5.3@max|implementers"]["zai:main/weekly"] == cell
+    native = pr["programs"][0]["prices"]["glm-5.3@max|implementers"]["zai:main/weekly"]
+    assert native["mean"] == .1 and native["p90"] > native["mean"]
+    assert native["label"] == "prior" and "prior_from" not in native
