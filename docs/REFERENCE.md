@@ -197,10 +197,14 @@ and sender kind `allocator`; calls without `--allocator` keep their existing lab
   It shares one daemon connection and one invocation-local read set (never a persistent cache), runs in file order,
   updates later selections after its own successful appends, and stops at the first unsuccessful command. Existing
   single-command forms and their output are unchanged.
-- **Tests (all in WSL):** `python3 -m pytest scripts -q --ignore=scripts/test_opencode_server.py --ignore=scripts/oc_mcp_silence_test.py`
-  (about 10 minutes, so run it in the background; `oc_mcp_silence_test.py` is a live check that pytest would collect
-  by its name) and `python3 -m pytest scripts/test_opencode_server.py -q`. The Windows side cannot collect the suite
-  (`os.getuid` and `fcntl` at import).
+- **Tests (all in WSL):** run targeted files in the background with `bash scripts/run_tests.sh scripts/test_example.py`.
+  The launcher selects `OC_PY`, the existing NEXUS WSL venv, then `python3`, using the first with pytest and the MCP
+  dependencies. It disables bytecode and pytest's cache, uses a short private ext4 temp root, and removes that root
+  on exit. Bare system Python may lack `mcp` / `fastmcp`; do not mistake those import failures for regressions or skip
+  the SDK tests. For a separate WSL venv, install `scripts/requirements-test.txt` and set `OC_PY` to its Python.
+  Only when assigned, the broad run is `bash scripts/run_tests.sh scripts --ignore=scripts/test_opencode_server.py
+  --ignore=scripts/oc_mcp_silence_test.py` (about 10 minutes), then `bash scripts/run_tests.sh scripts/test_opencode_server.py`.
+  `oc_mcp_silence_test.py` is a live check, not a suite test. Windows cannot collect the suite (`os.getuid` and `fcntl`).
 - **No version gates:** `scripts/test_no_version_gates.py` fails when non-test code anywhere in the repository
   compares against, or allowlists, an exact version of an external tool (Claude Code, OpenCode, CodeNomad): a tool
   update must never silently switch a feature off. Check the capability the code relies on instead, failing closed
