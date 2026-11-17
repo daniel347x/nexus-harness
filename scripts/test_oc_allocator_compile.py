@@ -467,4 +467,154 @@ def test_real_draft_fixture_and_each_author_ladder(statements):
                for ladder in compile.compile_programs(
                    {**statements, "programs": {"[ap:P]": {**statements["programs"]["[ap:P]"], "company_facing": True}}},
                    {}, str(compile.AGENTS_DIR))["programs"][0]["ladders"].values()
-               for row in ladder["seats"])
+                for row in ladder["seats"])
+
+
+def _demand_home(statements, source, section):
+    """Install a section in one contract home, without touching other fields."""
+    if source == "stage_configuration":
+        statements["programs"]["[ap:P]"]["demand"] = {"source": source, "section": section}
+    elif source == "policy":
+        statements["programs"]["[ap:P]"]["policy"]["demand"] = section
+    else:
+        statements["queue"]["entries"][0].pop("program", None)
+        statements["queue"]["entries"][0]["demand"] = section
+
+
+@pytest.mark.parametrize("source", ["stage_configuration", "policy", "queue_entry"])
+def test_demand_each_home_resolves_exact_block(statements, agents, source):
+    section = {"shape": "full", "cadence": "daily", "lines": {"possible_now": 2}, "work_left": {"pieces": 14}}
+    _demand_home(statements, source, section)
+    before = copy.deepcopy(statements)
+    p = run(statements, agents)["programs"][0]
+    word = compile.DEMAND_LANGUAGE["words"]["daily"]
+    assert p["demand"] == {
+        "schema": "program-demand/1", "source": source, "shape": "full", "cadence": "daily",
+        "lines_possible": 2, "work_left": {"pieces": 14},
+        "prior": {"d": word["d"], "d90": word["d90"], "conductor": 1.0, "label": word["label"]},
+        "constants": compile.DEMAND_LANGUAGE["constants"],
+    }
+    assert "demand_error" not in p
+    assert statements == before
+    p["demand"]["work_left"]["pieces"] = 99
+    p["demand"]["constants"]["duty_min"] = 99
+    assert statements == before
+    assert compile.DEMAND_LANGUAGE["constants"]["duty_min"] == 0.01
+
+
+@pytest.mark.parametrize("shape,lines,label", [
+    ("quick", 1, "prior"), ("full", None, "prior"),
+    ("relay_series", None, "prior (no relay population yet)"),
+])
+def test_demand_shape_defaults(statements, agents, shape, lines, label):
+    _demand_home(statements, "policy", {"shape": shape})
+    demand = run(statements, agents)["programs"][0]["demand"]
+    assert demand["shape"] == shape and demand["cadence"] is None
+    assert demand["lines_possible"] == lines and demand["work_left"] is None
+    assert demand["prior"] == {
+        "d": 1, "d90": 1, "conductor": compile.DEMAND_LANGUAGE["shapes"][shape]["conductor"], "label": label,
+    }
+
+
+@pytest.mark.parametrize("cadence", ["flat_out", "working", "daily", "occasional"])
+def test_demand_word_overrides_shape_prior_but_not_conductor(statements, agents, cadence):
+    _demand_home(statements, "policy", {"shape": "relay_series", "cadence": cadence})
+    demand = run(statements, agents)["programs"][0]["demand"]
+    word = compile.DEMAND_LANGUAGE["words"][cadence]
+    assert demand["prior"] == {"d": word["d"], "d90": word["d90"], "conductor": 1.0, "label": word["label"]}
+
+
+@pytest.mark.parametrize("source", ["stage_configuration", "policy", "queue_entry"])
+def test_demand_f20_unreadable_is_today_plus_one_named_note(statements, agents, source):
+    # Another valid program must still compile; unreadable demand is not a
+    # whole-statements failure and must not alter existing compile rules.
+    statements["queue"]["entries"].append({"program": "[ap:Q]", "words": "another program"})
+    statements["programs"]["[ap:Q]"] = copy.deepcopy(statements["programs"]["[ap:P]"])
+    if source == "queue_entry":
+        statements["queue"]["entries"][0].pop("program")
+    baseline = run(statements, agents)
+    _demand_home(statements, source, {"shape": "full", "cadence": "weekly"})
+    result = run(statements, agents)
+    p = result["programs"][0]
+    message = p.pop("demand_error")
+    assert p["notes"].pop() == message
+    assert p == baseline["programs"][0]
+    assert result == baseline
+    assert "fixture" in message and "cadence 'weekly'" in message and "planned as today" in message
+    assert {"stage_configuration": "StageConfiguration", "policy": "root policy",
+            "queue_entry": "queue entry"}[source] in message
+
+
+@pytest.mark.parametrize("first", ["stage_configuration", "policy"])
+def test_demand_first_present_home_governs_without_fallback(statements, agents, first):
+    statements["queue"]["entries"][0]["demand"] = {"shape": "quick"}
+    if first == "stage_configuration":
+        _demand_home(statements, "policy", {"shape": "quick"})
+    _demand_home(statements, first, None)
+    p = run(statements, agents)["programs"][0]
+    assert "demand" not in p and p["notes"] == [p["demand_error"]]
+    assert ("StageConfiguration" if first == "stage_configuration" else "root policy") in p["demand_error"]
+    _demand_home(statements, first, {"shape": "full"})
+    assert run(statements, agents)["programs"][0]["demand"]["source"] == first
+
+
+@pytest.mark.parametrize("policy_present", [False, True])
+@pytest.mark.parametrize("section", [None, {"shape": "quick"}, {"shape": "wrong"}])
+def test_demand_rooted_queue_entry_is_not_a_home(statements, agents, policy_present, section):
+    statements["programs"]["[ap:P]"].update(policy={}, policy_present=policy_present)
+    baseline = run(statements, agents)
+    statements["queue"]["entries"][0]["demand"] = section
+    assert run(statements, agents) == baseline
+
+
+BAD_DEMAND_SECTIONS = [
+    None, True, 2, 2.0, "full", [], {},
+    {"shape": None}, {"shape": True}, {"shape": []}, {"shape": "FULL"}, {"shape": "relay"},
+    {"shape": "full", "cadence": None}, {"shape": "full", "cadence": True},
+    {"shape": "full", "cadence": []}, {"shape": "full", "cadence": "Daily"},
+    {"shape": "full", "cadence": "weekly"}, {"shape": "full", "extra": 1},
+    *({"shape": "full", "lines": value} for value in [
+        None, True, 1, [], {}, {"possible_now": 0}, {"possible_now": -1},
+        {"possible_now": True}, {"possible_now": 2.0}, {"possible_now": "2"},
+        {"possible_now": None}, {"possible_now": 1, "extra": 1},
+    ]),
+    *({"shape": "full", "work_left": value} for value in [
+        None, True, 1, [], {}, {"pieces": -1}, {"pieces": True}, {"pieces": 2.0},
+        {"pieces": "2"}, {"pieces": None}, {"pieces": 1, "extra": 1},
+    ]),
+]
+
+
+@pytest.mark.parametrize("section", BAD_DEMAND_SECTIONS)
+def test_demand_exact_grammar_never_raises(statements, agents, section):
+    baseline = run(statements, agents)["programs"][0]
+    _demand_home(statements, "policy", section)
+    p = run(statements, agents)["programs"][0]
+    assert "demand" not in p
+    message = p.pop("demand_error")
+    assert p["notes"].pop() == message
+    assert p == baseline
+
+
+def test_demand_whole_numbers_allow_zero_pieces_and_no_forecast_ceiling(statements, agents):
+    _demand_home(statements, "policy", {"shape": "full", "lines": {"possible_now": 1000}, "work_left": {"pieces": 0}})
+    p = run(statements, agents)["programs"][0]
+    assert p["demand"]["lines_possible"] == 1000 and p["demand"]["work_left"] == {"pieces": 0}
+    assert p["max_lines"] == compile.LANGUAGE["defaults"]["max_lines"]
+
+
+def test_demand_f4_absent_has_no_keys_and_only_described_program_changes(statements, agents):
+    statements["queue"]["entries"].append({"program": "[ap:Q]", "words": "another program"})
+    statements["programs"]["[ap:Q]"] = copy.deepcopy(statements["programs"]["[ap:P]"])
+    baseline = run(statements, agents)
+    assert not any("demand" in p or "demand_error" in p for p in baseline["programs"])
+    language_before = copy.deepcopy(compile.LANGUAGE)
+    _demand_home(statements, "policy", {"shape": "full", "cadence": "daily"})
+    result = run(statements, agents)
+    demand = result["programs"][0].pop("demand", None)
+    # On the base compiler the second assertion is deliberately inert, while
+    # the absent-key assertions still catch accidental activation of everyone.
+    if demand is not None:
+        assert demand["source"] == "policy"
+    assert result == baseline
+    assert result["language"] == compile.LANGUAGE == language_before

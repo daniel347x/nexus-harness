@@ -460,3 +460,67 @@ def test_main_help_and_read_error_leave_state(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(statements, "_launch", lambda *args: {"sessions": []})
     assert statements.main(["read"]) == 2
     assert "unreachable" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("section", [{"shape": "full", "cadence": "daily"}, None, {"shape": "wrong"}])
+def test_demand_stage_section_carried_with_home_without_validation(tmp_path, monkeypatch, section):
+    import yaml
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    wf = fixture_read()
+    stage = extract_yaml_block(wf.notes["stage"], "stage_configuration")
+    stage["stage_configuration"]["demand"] = section
+    wf.notes["stage"] = "```yaml\n" + yaml.safe_dump(stage) + "```\n"
+    before = copy.deepcopy(wf.notes)
+    result = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234))
+    assert result["programs"]["[ap:P]"]["demand"] == {"source": "stage_configuration", "section": section}
+    assert json.loads((tmp_path / "statements.json").read_text()) == result
+    assert wf.notes == before and not wf.calls
+
+
+def test_demand_quick_policy_and_rootless_queue_reach_compile(tmp_path, monkeypatch, agents):
+    import oc_allocator_compile as compile
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    wf = fixture_read()
+    wf.notes["[ap:Q]"] = wf.notes["[ap:Q]"].replace(
+        "profile: quick", "profile: quick, demand: {shape: quick}")
+    wf.notes["queue"] = wf.notes["queue"].replace(
+        "```\n", "  - {words: rootless job, demand: {shape: full, cadence: daily}}\n```\n")
+    result = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234))
+    compiled = compile.compile_programs(result, {}, str(agents))["programs"]
+    assert result["programs"]["[ap:Q]"]["policy"]["demand"] == {"shape": "quick"}
+    assert compiled[1]["demand"]["source"] == "policy" and compiled[1]["demand"]["lines_possible"] == 1
+    assert compiled[2]["demand"]["source"] == "queue_entry" and compiled[2]["demand"]["cadence"] == "daily"
+    assert not wf.calls
+
+
+def test_demand_absent_statements_keep_exact_existing_keys_and_bytes(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    result = run(statements.read(fixture_read(), {"ladders": "ladders", "queue": "queue"}, now=1234))
+    expected = {
+        "[ap:P]": {"title": "Title [ap:P]", "policy": {"class": "important", "care": "flexible"},
+                   "policy_present": True, "cast": [{"role": "implementer", "agent": "sol"}],
+                   "conductor_model": None, "company_facing": False, "running_sessions": []},
+        "[ap:Q]": {"title": "Title [ap:Q]", "policy": {
+            "profile": "quick", "worker": "sol", "row": "Q1", "maps": ["map"],
+            "conductor_model": "anthropic/claude-test#max"},
+            "policy_present": True, "cast": [{"role": "quick worker", "agent": "sol"},
+                                           {"role": "Conductor", "model": "anthropic/claude-test#max"}],
+            "conductor_model": "anthropic/claude-test#max", "company_facing": False, "running_sessions": []},
+    }
+    assert result["programs"] == expected
+    result["programs"] = expected
+    assert (tmp_path / "statements.json").read_bytes() == (
+        json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
+
+
+def test_demand_program_interface_is_ignored_and_unparsed_stage_has_no_section(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    wf = fixture_read()
+    baseline = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234))
+    wf.notes["[ap:P]"] += "```yaml\nprogram_interface: {demand: {shape: quick}}\n```\n"
+    assert run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234)) == baseline
+    wf.notes["stage"] = "```yaml\nstage_configuration: [unclosed\n  demand: {shape: full}\n```\n"
+    result = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234))
+    assert "demand" not in result["programs"]["[ap:P]"]
+    assert result["programs"]["[ap:P]"]["cast"] == []
+    assert not wf.calls
