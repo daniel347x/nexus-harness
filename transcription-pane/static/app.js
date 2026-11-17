@@ -14,6 +14,11 @@
 'use strict';
 
 // ---------------------------------------------------------------- settings (widget-compatible key names)
+// Storage adapter for the one resolver (refine-settings.js): the page's own localStorage
+// through the injected Web Storage shape the resolver reads.
+const settingsStorage = { getItem: (k) => ls.get(k), setItem: (k, v) => ls.set(k, v), removeItem: (k) => ls.del(k) };
+// One resolver, one table: every setting below resolves through opcRefineResolver.
+const refineResolved = () => opcRefineResolver.resolveRefineSettings(settingsStorage, 'app');
 const K = {
   provider: 'refine_provider',
   think: 'refine_think_level',
@@ -54,12 +59,9 @@ const K = {
   roundsPane: 'pane_rounds_pane_v1', // Rounds' own toggle: hidden unless shown, like View and Starred
   usageOpen: 'pane_usage_open_v1', // the header's Usage: 'true' shows the account widgets
 };
-const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|read_aloud_(system_prompt|context_preamble|message_preamble|final_fence)|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
-const PROVIDERS = {
-  anthropic: { label: 'Anthropic (Claude)', models: ['claude-opus-4-8', 'claude-sonnet-5', 'claude-opus-4-7', 'claude-haiku-4-5', 'claude-opus-5-5'] },
-  openrouter: { label: 'OpenRouter', models: ['anthropic/claude-opus-4.8', 'anthropic/claude-sonnet-5', 'anthropic/claude-haiku-4.5'] },
-  deepinfra: { label: 'DeepInfra', models: ['zai-org/GLM-5.2'] },
-};
+// The one provider/model table lives in refine-settings.js (opcRefineResolver.PROVIDERS);
+// this page keeps only the reference, so no second default table exists here.
+const PROVIDERS = opcRefineResolver.PROVIDERS;
 const RECOVERY_LIMIT = 2 * 1024 * 1024; // serialized UTF-16 bytes; browser quota is shared with settings/draft
 const RECOVERY_COUNT = 10;
 // Selection Refine sends the rest of the edit box whole: each side (draft before / after the selection)
@@ -1122,8 +1124,8 @@ function messageText(m) {
 
 const CONTEXT_SEPARATOR = '\n\n---\n\n';
 // The shared setting: whole conversation unless Budgeted history was explicitly chosen. Any other stored value
-// (an old or invalid one) reads as the default rather than blocking Refine.
-function refineHistoryMode() { return ls.get(K.historyMode) === 'budgeted' ? 'budgeted' : 'whole'; }
+// (an old or invalid one) reads as the default rather than blocking Refine. One resolver, one rule.
+function refineHistoryMode() { return refineResolved().historyMode; }
 // Optional cache-placement metadata, not conversation authority. The core validates end offsets
 // and falls back to text-only partitioning if they are missing/malformed; the text still Refines.
 function readHistoryBoundaries(value) { return Array.isArray(value) ? value : []; }
@@ -1141,17 +1143,15 @@ function contextMessageId(m, ordinal) {
 async function buildContext(sid, signal) {
   const mode = refineHistoryMode(), whole = mode === 'whole';
   if (sid?.target?.backend === 'opencode') {
-    const saved=ls.get(K.ctxKb,'50');
-    if (!whole && (!/^\d+$/.test(saved) || Number(saved)<5 || Number(saved)>400)) throw new Error('Context budget must be 5–400 KiB');
-    const ctx=await openCodeManagerApi().context(sid.target,mode,Number(saved)*1024,signal);
+    const budget=refineResolved().budget;  // resolved 5–400 KiB; an invalid saved value runs with the shared default and is marked
+    const ctx=await openCodeManagerApi().context(sid.target,mode,budget*1024,signal);
     if (!sameRefineTarget(sid)) throw new Error('OpenCode context target changed; original retained');
     return ctx;
   }
   if (sid && typeof sid === 'object' && sid.backend === 'claude') {
     const frozen = sid, t = frozen.target;
     if (!t || t.scope !== 'main') throw new Error('Claude Refine requires a validated main history target; or explicitly choose no conversation context');
-    const saved = ls.get(K.ctxKb, '50'), budget = whole ? null : Number(saved) * 1024;
-    if (!whole && (!/^\d+$/.test(saved) || Number(saved) < 5 || Number(saved) > 400)) throw new Error('Claude context budget must be 5–400 KiB; saved value not changed');
+    const budget = whole ? null : refineResolved().budget * 1024;  // resolved valid; an invalid saved value never blocks here
     const ctrl = new AbortController(), timeout = setTimeout(()=>ctrl.abort(),12000);
     const cancel = () => ctrl.abort();
     signal?.addEventListener('abort', cancel, {once:true});
@@ -1184,8 +1184,7 @@ async function buildContext(sid, signal) {
       return {...ctx, historyMode:mode, historyBoundaries, at:new Date(ctx.readAt), lastTokens:[]};
     } finally { clearTimeout(timeout); signal?.removeEventListener('abort', cancel); }
   }
-  const saved = ls.get(K.ctxKb, '50');
-  const budget = whole ? null : Math.max(5, parseInt(saved, 10) || 50) * 1024;
+  const budget = whole ? null : refineResolved().budget * 1024;
   const entries = []; let used = 0, turns = 0, users = 0, lastTokens = [];
   const seenCursors = new Set();
   let path = '/api/session/' + encodeURIComponent(sid) + '/message?order=desc&limit=200';
@@ -1277,39 +1276,38 @@ async function refreshContext(announce = true) {
 }
 
 // ---------------------------------------------------------------- Refine (ported from the TypingMind widget)
-function getProvider() { const p = ls.get(K.provider, 'anthropic'); return PROVIDERS[p] ? p : 'anthropic'; }
-function getModels(p) {
-  try { const a = JSON.parse(ls.get(K.models[p], 'null')); if (Array.isArray(a) && a.length) return a; } catch (e) {}
-  return PROVIDERS[p].models.slice();
-}
-function getModel(p) { const m = ls.get(K.model[p]); const list = getModels(p); return m && list.includes(m) ? m : list[0]; }
-function getThink() { const v = ls.get(K.think, 'medium'); return opcRefineCore.THINK_LEVELS.includes(v) ? v : 'medium'; }
+// Thin delegates to the one resolver (refine-settings.js): no local default table, fallback
+// or validity rule remains in this page. An invalid saved value resolves to the shared
+// default and is marked in the resolver's invalidFields (shown where it is edited, in
+// What Refine sends, and in the outcome line) — never a throw or a refusal.
+function getProvider() { return refineResolved().provider; }
+function getModels(p) { return opcRefineResolver.catalogueFor(settingsStorage, p).catalogue; }
+function getModel(p) { return opcRefineResolver.modelFor(settingsStorage, p).model; }
+function getThink() { return opcRefineResolver.thinkingFor(settingsStorage).thinking; }
 // The higher levels think longer before the first word: give them a longer initial Refine deadline (+30s still adds).
 function refineDeadlineMs(level = getThink()) { return { xhigh: 240000, max: 360000 }[level] || 120000; }
 function refineOutputPolicy(p, model) {
   return opcRefineCore.refineOutputPolicy(p, model);
 }
+// The saved cap when it is valid for this provider/model; otherwise the model's own
+// default (marked invalid by the resolver, never a throw — the old refusal is gone).
 function getOutputTokens(p = getProvider(), model = getModel(p)) {
-  const policy = refineOutputPolicy(p, model);
-  const n = Number(ls.get(K.outputTokens, String(policy.defaultTokens)));
-  if (!Number.isInteger(n) || n < 1024 || n > policy.maxTokens) throw new Error('Refine output budget must be 1024–' + policy.maxTokens + ' tokens for this provider/model; reset to model default or edit the explicit override');
-  return n;
+  return opcRefineResolver.outputTokensFor(settingsStorage, p, model).outputTokens;
 }
 function renderOutputSettings() {
-  const p = getProvider(), policy = refineOutputPolicy(p, getModel(p));
+  const p = getProvider(), model = getModel(p), policy = refineOutputPolicy(p, model);
+  const resolved = opcRefineResolver.outputTokensFor(settingsStorage, p, model);
   $('output-tokens').max = String(policy.maxTokens);
   $('output-tokens').value = ls.get(K.outputTokens, String(policy.defaultTokens));
   $('output-note').textContent = (ls.get(K.outputTokens) === null ? 'Model default: ' : 'Explicit override (preserved): ')
-    + 'default ' + policy.defaultTokens + ', allowed up to ' + policy.maxTokens + ' tokens. Thinking may share this cap; fixed Claude thinking is added separately. Actual generated tokens cost money; incomplete output never replaces input.';
+    + 'default ' + policy.defaultTokens + ', allowed up to ' + policy.maxTokens + ' tokens. Thinking may share this cap; fixed Claude thinking is added separately. Actual generated tokens cost money; incomplete output never replaces input.'
+    + (resolved.invalid ? ' ⚠ ' + resolved.invalid : '');
 }
 function thinkClampFor(model, level) {
   return opcRefineCore.thinkClampFor(model, level);
 }
 function getPart(part) {
-  let text = ls.get(part.storage);
-  if (text === null) text = part.def;
-  for (const req of part.requires) if (!text.includes(req)) return part.def; // a broken override never drops content
-  return text;
+  return opcRefineResolver.readPart(settingsStorage, part).text;
 }
 function substitute(text, map) { let out = text; for (const k in map) out = out.split(k).join(map[k]); return out; }
 function refineSelectionContext(full, start, end) {
@@ -1402,14 +1400,13 @@ function refineCacheKey(frozen) {
 //   id=opc-pane@opcRefineSettings,
 //   slice_labels=opc-pane,
 //   kind=span,
-//   comment=This editor's Refine settings for Read Aloud in the conversation frame (sessions.js → read-aloud.js): the same provider, model, key, thinking, output cap and whole/budgeted history choice Refine itself uses here, read fresh at each click.,
+//   comment=This editor's Refine settings for Read Aloud in the conversation frame (sessions.js → read-aloud.js) and the note/reply engine: a thin delegate to the one resolver (opcRefineResolver.resolveRefineSettings) that adds only this page's API key, so the same persisted values give the same effective provider, model, thinking, output cap, history mode and budget on every surface; an invalid saved value arrives already resolved to the shared default, with invalidFields for the caller to state.,
 // ]
 globalThis.opcRefineSettings = () => {
-  const p = getProvider(), model = getModel(p);
-  let outputTokens = null;
-  try { outputTokens = getOutputTokens(p, model); } catch (_) { /* an invalid saved cap: the model default, as the core uses */ }
-  return { provider: p, model, apiKey: ls.get(K.key[p]) || '', thinking: getThink(), outputTokens,
-    historyMode: refineHistoryMode(), budgetKb: Number(ls.get(K.ctxKb, '50')) || 50 };
+  const r = refineResolved(), p = r.provider;
+  return { provider: p, model: r.model, apiKey: ls.get(K.key[p]) || '', thinking: r.thinking,
+    outputTokens: r.outputTokens, historyMode: r.historyMode, budgetKb: r.budget,
+    invalidFields: r.invalidFields, provenance: r.provenance };
 };
 // @beacon-close[
 //   id=opc-pane@opcRefineSettings,
@@ -1495,11 +1492,15 @@ async function refine(mode, passage) {
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     const request = refineRequest(full, a, b, usingSel, ctx);
     const { history, draftBefore, draftAfter } = request;
+    // The one invalid-value policy stated in the outcome: substitutions the resolver made
+    // (settings lines only, away from the focus/apply witnesses of this function).
+    const substitutions = opcRefineResolver.substitutionNote(refineResolved());
     status(who() + '✨ refining ' + (sinceBreak ? 'after the last ---' : usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
       + ' · output cap ' + getOutputTokens(p, model) + ' tokens (thinking may share it)'
       + (usingSel ? ' · chat history ' + kb(utf8len(history)) + ' · draft before ' + kb(utf8len(draftBefore)) + ' · after ' + kb(utf8len(draftAfter))
         + (frozen.noContext ? ' · conversation context omitted by explicit choice' : '') :
-        (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context')), 'info', null, true);
+        (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context'))
+      + (substitutions ? ' · ' + substitutions : ''), 'info', null, true);
     const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, refineCacheKey(frozen)), think = getThink();
     // With drafts, an edit to this draft while it ran (the target unchanged) is no failure: the edits stay and the
     // finished result is parked below; a changed target, page or backend still fails the revalidation.
@@ -1586,7 +1587,8 @@ async function showRefineView() {
     usingSelection: usingSel, draftBefore: request.draftBefore, draftAfter: request.draftAfter,
     // A required context that could not be read blocks Refine, so there is no prompt to show.
     request: state.backend === 'claude' && !ctx && !noContext ? null : request, promptNote: missing,
-    promptDetail: PROVIDERS[p].label + ' · ' + getModel(p) + ' · thinking ' + getThink() + (target.trim() ? '' : ' · nothing to refine yet'),
+    promptDetail: PROVIDERS[p].label + ' · ' + getModel(p) + ' · thinking ' + getThink() + (target.trim() ? '' : ' · nothing to refine yet')
+      + (() => { const note = opcRefineResolver.substitutionNote(refineResolved()); return note ? ' · ' + note : ''; })(),
   }, { historyId: 'ctx-pre', onMode: (mode) => { state.refineViewMode = mode; } });
 }
 
@@ -3187,8 +3189,10 @@ function renderModelSelect() {
   const p = getProvider();
   $('provider-select').value = p;
   const sel = $('model-select'); sel.innerHTML = '';
-  for (const m of getModels(p)) sel.add(new Option(m, m));
-  sel.value = getModel(p);
+  const models = getModels(p), current = getModel(p);
+  for (const m of models) sel.add(new Option(m, m));
+  if (current && !models.includes(current)) sel.add(new Option(current, current)); // an override outside the catalogue stays visible and selectable
+  sel.value = current;
   $('think-select').value = getThink();
   renderOutputSettings();
 }
@@ -3196,6 +3200,8 @@ function renderPart() {
   const part = PROMPT_PARTS.find((x) => x.id === $('part-select').value) || PROMPT_PARTS[0];
   $('part-text').value = getPart(part);
   $('part-note').textContent = ls.get(part.storage) === null ? 'default' : 'your override';
+  const broken = opcRefineResolver.readPart(settingsStorage, part).invalid;
+  if (broken) $('part-note').textContent += ' ⚠ invalid (a required placeholder is missing); the default is used until it is fixed';
 }
 function renderDict() {
   const terms = dictTerms();
@@ -3221,8 +3227,9 @@ function parseDict(v) {
   return out;
 }
 // DevTools' copy() returns undefined, which reads like a failure; the wrapper returns a confirmation instead
-// (the count and the key NAMES, never the values, so no API key is echoed into the console).
-const EXPORT_SNIPPET = "(()=>{const o=Object.fromEntries(Object.keys(localStorage).filter(k=>/^refine_(provider|think_level|history_mode|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|read_aloud_(system_prompt|context_preamble|message_preamble|final_fence)|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/.test(k)).map(k=>[k,localStorage.getItem(k)]));copy(JSON.stringify(o));return 'Copied '+Object.keys(o).length+' Refine settings: '+Object.keys(o).join(', ')+'. Now paste them into the pane: Refine settings > Import.'})()";
+// (the count and the key NAMES, never the values, so no API key is echoed into the console). The key set is the
+// one codec's (opcRefineResolver.isImportable), so the snippet can never drift from what Import accepts.
+const EXPORT_SNIPPET = "(()=>{const o=Object.fromEntries(Object.keys(localStorage).filter(k=>opcRefineResolver.isImportable(k)).map(k=>[k,localStorage.getItem(k)]));copy(JSON.stringify(o));return 'Copied '+Object.keys(o).length+' Refine settings: '+Object.keys(o).join(', ')+'. Now paste them into the pane: Refine settings > Import.'})()";
 
 function wireSettings() {
   $('provider-select').onchange = (e) => { ls.set(K.provider, e.target.value); renderModelSelect(); };
@@ -3248,7 +3255,9 @@ function wireSettings() {
   };
   $('ctx-kb').value = ls.get(K.ctxKb, '50');
   $('ctx-kb').onchange = (e) => {
-    ls.set(K.ctxKb, String(Math.max(5, parseInt(e.target.value, 10) || 50)));
+    ls.set(K.ctxKb, String(e.target.value).trim());  // saved as typed; resolution marks an invalid value and runs the default
+    const invalid = opcRefineResolver.budgetFor(settingsStorage).invalid;
+    if (invalid) status('⚠ ' + invalid, 'err');
     if (refineHistoryMode() === 'budgeted') refreshContext(); // the budget only shapes a budgeted read
   };
   renderOutputSettings();
@@ -3284,10 +3293,13 @@ function wireSettings() {
   $('export-copy').onclick = () => navigator.clipboard.writeText(EXPORT_SNIPPET).then(() => status('snippet copied', 'ok'));
   $('import-btn').onclick = () => {
     let obj; try { obj = JSON.parse($('import-text').value); } catch (e) { return ($('import-note').textContent = 'not valid JSON'); }
-    let n = 0; for (const [k, v] of Object.entries(obj || {})) if (IMPORTABLE.test(k) && typeof v === 'string') { ls.set(k, v); n++; }
-    $('import-note').textContent = 'imported ' + n + ' settings'; $('import-text').value = '';
+    const result = opcRefineResolver.importCompatible(settingsStorage, obj);  // one codec; the deprecated dictionary is quietly ignored
+    $('import-note').textContent = 'imported ' + result.imported + ' settings'
+      + (result.ignored.length ? ' (the deprecated protected-terms list is no longer used; it was ignored)' : '')
+      + (result.stored ? '' : '; browser storage failed: the imported settings are only on this page until it reloads');
+    $('import-text').value = '';
     if ($('history-mode')) $('history-mode').value = refineHistoryMode();
-    renderModelSelect(); renderPart(); renderDict();
+    renderModelSelect(); renderPart();
   };
   renderModelSelect();
 }

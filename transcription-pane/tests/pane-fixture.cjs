@@ -6,6 +6,7 @@ const {webcrypto} = require('node:crypto');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 const defaults = fs.readFileSync(path.join(__dirname, '../static/refine-defaults.js'), 'utf8');
 const core = fs.readFileSync(path.join(__dirname, '../static/refine-core.js'), 'utf8');
+const settings = fs.readFileSync(path.join(__dirname, '../static/refine-settings.js'), 'utf8');
 const ocManager = fs.readFileSync(path.join(__dirname, '../static/opencode-manager.js'), 'utf8');
 const contentText = content => typeof content === 'string' ? content : content.map(block => block.text).join('');
 const sseFrame = e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
@@ -84,7 +85,7 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
     },
   };
   vm.createContext(ctx);
-  vm.runInContext(defaults + '\n' + core, ctx);
+  vm.runInContext(defaults + '\n' + core + '\n' + settings, ctx);
   vm.runInContext(ocManager, ctx);
   if (coreHook) coreHook(ctx);
   vm.runInContext(app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, validatedClaudeTarget, setBackend, pollWatcher, renderClaudeLayout, sendClaude, pollClaudeManager, controlClaude, initializeClaudeJournal, saveClaudeJournal, renderClaudeManager, isClaudeManager, reconnectableManager, sleepingManagerText, endedManagerText, validateReconnect, awaitReconnectedManager, blockClaudeTarget, reselectCurrentManager, acceptClaudeTarget, initializeTargetState, hostSessionMatches, openNewManager, launchNewManager, adoptLaunchedManager, renderNewManager, restoreLaunch, handleTargetMessage, claudeBusy, claudeSteerBlock, claudeRecoveryNote, pendingConversationSend, stuckClaudeSend, releaseClaudeSend, exportClearClaudeJournal, replayExclusions, copyText, status, resolveStatus};', ctx);

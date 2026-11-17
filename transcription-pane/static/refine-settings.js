@@ -117,18 +117,65 @@
     catch (e) { return { ok: false, error: e?.message || String(e) }; }
   }
 
+  // The per-field resolvers the surface delegates need, composed by
+  // resolveRefineSettings. Each reads injected storage, applies the one policy and
+  // reports what it substituted; none of them ever throws.
+  function readSaved(storage, key, mark) {
+    try { return storage?.getItem?.(key) ?? null; } catch (_) { if (mark) mark.storage = true; return null; }
+  }
+  function catalogueFor(storage, provider) {
+    const invalid = null;
+    const savedList = readSaved(storage, KEYS.models(provider));
+    if (savedList === null) return { catalogue: PROVIDERS[provider].models.slice(), provenance: 'catalogue', invalid };
+    let parsed = null; try { parsed = JSON.parse(savedList); } catch (_) {}
+    const list = Array.isArray(parsed) ? parsed.filter((m) => typeof m === 'string' && m.trim()) : [];
+    if (list.length) return { catalogue: list, provenance: 'saved-list', invalid };
+    return { catalogue: PROVIDERS[provider].models.slice(), provenance: 'catalogue',
+      invalid: 'saved model list is empty or unreadable; using the built-in catalogue' };
+  }
+  function modelFor(storage, provider) {
+    const saved = readSaved(storage, KEYS.model(provider));
+    if (typeof saved === 'string' && saved.trim()) return { model: saved, provenance: 'override', invalid: null };
+    return { model: DEFAULT_MODELS[provider], provenance: 'default',
+      invalid: saved !== null ? 'saved model id is empty; using the default ' + DEFAULT_MODELS[provider] : null };
+  }
+  function thinkingFor(storage) {
+    const levels = globalThis.opcRefineCore?.THINK_LEVELS || ['low', 'medium', 'high', 'xhigh', 'max'];
+    const saved = readSaved(storage, KEYS.think);
+    if (levels.includes(saved)) return { thinking: saved, provenance: 'saved', invalid: null };
+    return { thinking: 'medium', provenance: 'default',
+      invalid: saved !== null ? 'unknown thinking level "' + saved + '"; using medium' : null };
+  }
+  function outputTokensFor(storage, provider, model) {
+    const policy = globalThis.opcRefineCore?.refineOutputPolicy?.(provider, model) || { defaultTokens: 8192, maxTokens: 65536 };
+    const saved = readSaved(storage, KEYS.outputTokens);
+    if (saved === null) return { outputTokens: policy.defaultTokens, provenance: 'model-default', invalid: null };
+    const n = Number(saved);
+    if (Number.isInteger(n) && n >= OUTPUT_MIN_TOKENS && n <= policy.maxTokens) return { outputTokens: n, provenance: 'override', invalid: null };
+    return { outputTokens: policy.defaultTokens, provenance: 'model-default',
+      invalid: 'saved output cap "' + saved + '" is outside 1024–' + policy.maxTokens
+        + ' tokens for this provider/model; using the model default ' + policy.defaultTokens };
+  }
+  function budgetFor(storage) {
+    const saved = readSaved(storage, KEYS.budgetKb);
+    if (saved === null) return { budget: BUDGET_DEFAULT_KB, provenance: 'default', invalid: null };
+    const n = Number(saved);
+    if (Number.isInteger(n) && n >= BUDGET_MIN_KB && n <= BUDGET_MAX_KB) return { budget: n, provenance: 'saved', invalid: null };
+    return { budget: BUDGET_DEFAULT_KB, provenance: 'default',
+      invalid: 'saved history budget "' + saved + '" is outside ' + BUDGET_MIN_KB + '–' + BUDGET_MAX_KB
+        + ' KiB; using ' + BUDGET_DEFAULT_KB + ' KiB' };
+  }
+
   // @beacon[
   //   id=opc-pane@resolveRefineSettings,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one Refine settings resolution every surface delegates to (desktop main, phone, note, Reply, Read Aloud's rewrite): provider/model/thinking/output cap/history mode/budget/no-context/four parts from injected storage, one catalogue with Opus 5.5 defaults, explicit saved overrides honored, every invalid supplied value marked and run with its shared default — never a refusal, throw or clamp.,
+  //   comment=The one Refine settings resolution every surface delegates to (desktop main, phone, note, Reply, Read Aloud's rewrite): provider/model/thinking/output cap/history mode/budget/no-context/four parts from injected storage, one catalogue with Opus 5.5 defaults, explicit saved overrides honored, every invalid supplied value marked and run with its shared default — never a refusal, throw or clamp. The per-field pieces (catalogueFor/modelFor/thinkingFor/outputTokensFor/budgetFor) serve a surface's exact-question delegates.,
   // ]
   function resolveRefineSettings(storage, surface = 'app') {
     const invalidFields = {}, provenance = {};
-    let storageFailed = false;
-    const read = (key) => {
-      try { return storage?.getItem?.(key) ?? null; } catch (_) { storageFailed = true; return null; }
-    };
+    const mark = { storage: false };
+    const read = (key) => readSaved(storage, key, mark);
 
     // Provider: an unknown stored provider reads as Anthropic (the shared default).
     const savedProvider = read(KEYS.provider);
@@ -137,65 +184,27 @@
     if (savedProvider !== null && provider !== savedProvider)
       invalidFields.provider = 'unknown provider "' + savedProvider + '"; using ' + PROVIDERS.anthropic.label;
 
-    // The model catalogue: a saved list (non-empty, of non-empty strings) replaces the
-    // built-in one; anything else reads as no list at all, never a failure.
-    const savedList = read(KEYS.models(provider));
-    let catalogue = PROVIDERS[provider].models.slice();
-    provenance.models = 'catalogue';
-    if (savedList !== null) {
-      let parsed = null; try { parsed = JSON.parse(savedList); } catch (_) {}
-      const list = Array.isArray(parsed) ? parsed.filter((m) => typeof m === 'string' && m.trim()) : [];
-      if (list.length) { catalogue = list; provenance.models = 'saved-list'; }
-      else invalidFields.models = 'saved model list is empty or unreadable; using the built-in catalogue';
-    }
+    // The model catalogue and the model (composed from the per-field resolvers).
+    const catalogue = catalogueFor(storage, provider);
+    if (catalogue.invalid) invalidFields.models = catalogue.invalid;
+    provenance.models = catalogue.provenance;
+    const model = modelFor(storage, provider);
+    if (model.invalid) invalidFields.model = model.invalid;
+    provenance.model = model.provenance;
 
-    // Model: an explicitly saved id is an override, honored everywhere even when the
-    // catalogue does not list it (the desktop's old silent list[0] substitution ends);
-    // a missing or empty saved id is the shared default, not the first list entry.
-    const savedModel = read(KEYS.model(provider));
-    const model = typeof savedModel === 'string' && savedModel.trim() ? savedModel : DEFAULT_MODELS[provider];
-    provenance.model = typeof savedModel === 'string' && savedModel.trim() ? 'override' : 'default';
-    if (savedModel !== null && provenance.model !== 'override')
-      invalidFields.model = 'saved model id is empty; using the default ' + model;
-
-    // Thinking: the API's own level names (opcRefineCore.THINK_LEVELS), medium by default.
-    const levels = globalThis.opcRefineCore?.THINK_LEVELS || ['low', 'medium', 'high', 'xhigh', 'max'];
-    const savedThink = read(KEYS.think);
-    const thinking = levels.includes(savedThink) ? savedThink : 'medium';
-    provenance.thinking = levels.includes(savedThink) && savedThink !== null ? 'saved' : 'default';
-    if (savedThink !== null && thinking !== savedThink)
-      invalidFields.thinking = 'unknown thinking level "' + savedThink + '"; using medium';
-
-    // Output cap: the saved override when it is an integer inside the provider/model's
-    // allowed range; otherwise the model's own default (opcRefineCore.refineOutputPolicy),
-    // marked invalid. The old desktop throw on this value is gone.
-    const policy = globalThis.opcRefineCore?.refineOutputPolicy?.(provider, model) || { defaultTokens: 8192, maxTokens: 65536 };
-    const savedOutput = read(KEYS.outputTokens);
-    let outputTokens = policy.defaultTokens;
-    provenance.outputTokens = 'model-default';
-    if (savedOutput !== null) {
-      const n = Number(savedOutput);
-      if (Number.isInteger(n) && n >= OUTPUT_MIN_TOKENS && n <= policy.maxTokens) { outputTokens = n; provenance.outputTokens = 'override'; }
-      else invalidFields.outputTokens = 'saved output cap "' + savedOutput + '" is outside 1024–' + policy.maxTokens
-        + ' tokens for this provider/model; using the model default ' + policy.defaultTokens;
-    }
-
-    // History: whole conversation unless Budgeted history was explicitly chosen.
+    // Thinking, output cap, history mode, budget: the one policy per field.
+    const think = thinkingFor(storage);
+    if (think.invalid) invalidFields.thinking = think.invalid;
+    provenance.thinking = think.provenance;
+    const output = outputTokensFor(storage, provider, model.model);
+    if (output.invalid) invalidFields.outputTokens = output.invalid;
+    provenance.outputTokens = output.provenance;
     const savedMode = read(KEYS.historyMode);
     const historyMode = savedMode === 'budgeted' ? 'budgeted' : 'whole';
     provenance.historyMode = savedMode === 'budgeted' ? 'saved' : 'default';
-
-    // Budget (KiB, used only in budgeted mode; whole history ignores it): the saved value
-    // when it is an integer 5–400, otherwise the shared 50 KiB default, marked invalid.
-    const savedBudget = read(KEYS.budgetKb);
-    let budget = BUDGET_DEFAULT_KB;
-    provenance.budget = 'default';
-    if (savedBudget !== null) {
-      const n = Number(savedBudget);
-      if (Number.isInteger(n) && n >= BUDGET_MIN_KB && n <= BUDGET_MAX_KB) { budget = n; provenance.budget = 'saved'; }
-      else invalidFields.budget = 'saved history budget "' + savedBudget + '" is outside '
-        + BUDGET_MIN_KB + '–' + BUDGET_MAX_KB + ' KiB; using ' + BUDGET_DEFAULT_KB + ' KiB';
-    }
+    const budget = budgetFor(storage);
+    if (budget.invalid) invalidFields.budget = budget.invalid;
+    provenance.budget = budget.provenance;
 
     // The explicit no-context choice keeps its two existing per-surface namespaces.
     const noContext = read(surface === 'm' ? KEYS.noContextPhone : KEYS.noContextApp) === 'true';
@@ -213,9 +222,10 @@
       }
     }
 
-    if (storageFailed) provenance.storage = 'unavailable';
-    return { provider, model, thinking, outputTokens, historyMode, budget, noContext, parts,
-      provenance, invalidFields, catalogue };
+    if (mark.storage) provenance.storage = 'unavailable';
+    return { provider, model: model.model, thinking: think.thinking, outputTokens: output.outputTokens,
+      historyMode, budget: budget.budget, noContext, parts, provenance, invalidFields,
+      catalogue: catalogue.catalogue };
   }
 
   // @beacon[
@@ -285,6 +295,7 @@
 
   globalThis.opcRefineResolver = Object.freeze({
     resolveRefineSettings, resolveWriterSettings, substitutionNote,
+    catalogueFor, modelFor, thinkingFor, outputTokensFor, budgetFor,
     readPart, savePart, restorePart, importCompatible, exportCompatible, isImportable,
     PROVIDERS, DEFAULT_MODELS, PARTS, KEYS,
     WRITER_MODEL_OPTIONS, WRITER_THINKING_OPTIONS, WRITER_KEYS, WRITER_DEFAULTS,
