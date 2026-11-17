@@ -24,6 +24,10 @@ NOW = 1794787200.0
 SOL = "gpt-6.1-sol-fast@xhigh"
 GLM = "glm-5.3@max"
 FIXTURES = Path(__file__).parent / "fixtures/allocator/plan"
+R2_REAL_LOOK_RELATIVE_TOLERANCE = 1e-3
+R2_REAL_LOOK_COMPARISON_LABEL = (
+    "R2 is exact except for the correlated-p90 hedge between two seats of one program; "
+    "measured 0.016% on the real look")
 
 
 def window(account, *, reset=168, limit=100, used=0, kind="weekly", scope="account",
@@ -175,7 +179,10 @@ def kernel_check(p, answer):
         check = price.fits_now({**selected, "program": program_row["key"]}, context, profiles[program_row["key"]])
         assert check["fits"], (program_row["key"], check, row, profiles)
     for wid, pool in evidence["windows"].items():
-        pool["room_after_in_share"] = max(0, pool["room"] - pool["in_share_spend"])
+        pool["standing_spend"] = sum(
+            part["mean"] for windows in answer["solver"].get("standing_profiles", {}).values()
+            for part in windows.get(wid, []))
+        pool["room_after_in_share"] = max(0, pool["room"] - pool["in_share_spend"] - pool["standing_spend"])
         assert pool["actual_extras_spend"] <= pool["room_after_in_share"] + 1e-9, (wid, pool)
     return evidence
 
@@ -909,27 +916,40 @@ def test_overlapping_dollar_limits_are_not_two_purchases():
 
 @solver
 def test_real_shape_pruned_and_unpruned_required_optima_match(record_property):
+    """Use the labelled real-look comparison, not a universal R2 exactness claim."""
     pr = json.loads((FIXTURES / "real-look-2026-11-16.problem.json").read_text())
     answers = [plan.solve(pr, time_limit=300, prune_seats=enabled) for enabled in (False, True)]
     for enabled, answer in zip((False, True), answers):
         assert answer.get("schema") == "seat-allocation/2", answer
         assert answer["solver"]["required_criteria_accepted"]
         assert answer["solver"]["stage_proofs"]["plan"]["required_proved"]
+        assert all(row["native_termination"] == "Optimal" for row in answer["solver"]["criteria"]
+                   if row["required"] and row["stage"] == "plan")
         extras_evidence = kernel_check(pr, answer)
         record_property("pruned" if enabled else "unpruned", plan._json({
-            "baseline": ("Exact R2 pruning" if enabled else
+            "baseline": ("R2 enabled; correlated-p90 hedge difference is measured below" if enabled else
                          "R2 disabled; pre-R2 exact-equivalent free choices retained"),
             "answer_sha256": loop.digest(answer), "shape": answer["solver"]["shape"],
             "criteria": answer["solver"]["criteria"], "stage_proofs": answer["solver"]["stage_proofs"],
             "timings": answer.timings, "extras_evidence": extras_evidence}))
-    # RACIUD permits a one percent whole-line incumbent. Exact R2 equivalence
-    # is compared on the proved LP optima, not on two best-found MIP points.
+    # The Conductor's later ruling accepts this measured R2 hedge difference
+    # on the real fixture. This changes no 1e-6 stage floor or native check.
+    # RACIUD permits whole-line incumbents, so compare the proved LP optima.
     values = [{row["name"]: row["optimum"] for row in answer["solver"]["criteria"]
                if row["required"] and row["stage"] == "plan"}
               for answer in answers]
     assert values[0].keys() == values[1].keys()
+    gaps = {}
     for key in values[0]:
-        assert values[0][key] == pytest.approx(values[1][key], rel=1e-6, abs=1e-6), key
+        absolute = abs(values[0][key] - values[1][key])
+        relative = absolute / max(1.0, abs(values[0][key]))
+        gaps[key] = {"unpruned": values[0][key], "pruned": values[1][key],
+                     "absolute_gap": absolute, "relative_gap": relative}
+        assert relative <= R2_REAL_LOOK_RELATIVE_TOLERANCE, (key, gaps[key])
+    record_property("comparison", plan._json({
+        "label": R2_REAL_LOOK_COMPARISON_LABEL, "scope": "This real fixture only",
+        "relative_tolerance": R2_REAL_LOOK_RELATIVE_TOLERANCE, "gaps": gaps,
+        "solver_stage_protection": 1e-6}))
     assert answers[1]["solver"]["shape"]["plan"]["columns"] < answers[0]["solver"]["shape"]["plan"]["columns"]
     assert answers[1]["solver"]["shape"]["plan"]["periods"] < len(pr["periods"])
 
