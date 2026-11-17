@@ -8,6 +8,8 @@ import copy
 import importlib
 import json
 from pathlib import Path
+import sqlite3
+import types
 
 import pytest
 
@@ -286,6 +288,7 @@ def test_f5_every_kimi_conductor_still_counts(monkeypatch):
     f, state = capped_look()
     for p in f["programs"]["programs"]:
         p["demand"] = block()
+        f["prices"]["programs"][p["key"]]["backlog_line_hours"] = None
         f["prices"]["demand"] = {p["key"]: report(conductor=.1)
                                   for p in f["programs"]["programs"]}
     pr = build(f, state)
@@ -333,3 +336,249 @@ def test_recorded_care_variant_new_audit_and_seat_equal_one_fresh_adapt(fixture,
     assert loop.canonical(variant) == loop.canonical(expected)
     assert variant["demand"]["ladder_duty"]["audit"] == (1 if tripped else .5)
     assert loop.canonical(recorded) == original
+
+
+@pytest.mark.parametrize("tripped", [False, True])
+def test_f12_payback_uses_busy_rate_and_trip_equals_today(fixture, tripped):
+    f = fixture
+    f["windows"][0].update(used=0, pace={})
+    f["programs"]["programs"][0]["demand"] = block()
+    f["prices"]["programs"][KEY]["backlog_line_hours"] = None
+    f["prices"]["demand"] = {KEY: report(tripped=tripped)}
+    state = seeded(f, running=True)
+    state["programs"][KEY].update(
+        seats={"implementers": [{"agent": "glm53sub-max", "seat": "glm-5.3@max", "lines": 1}]},
+        logins={"zai": "main"})
+    pr = build(f, state)
+    loop.apply_rules(pr, state)
+    p = pr["programs"][0]
+    row = loop.row_template(p)
+    row.update(state="running", lines=1, audit_level="standard",
+               seats={"implementers": [{"agent": "sol61-xhigh",
+                                         "seat": "gpt-6.1-sol@xhigh", "lines": 1}]})
+    assert loop.seat_value(row, p, 6) == pytest.approx(6)
+    if not tripped:
+        scaled_gain = (6 * .2 * p["options"][0]["accepted_per_line_hour"])
+        assert scaled_gain <= pr["language"]["defaults"]["kappa_line_hours"]
+    chosen = loop.keep_stable(row, p, pr["language"]["defaults"], f["now"], windows=pr["windows"])
+    assert chosen["seats"]["implementers"][0]["seat"] == "gpt-6.1-sol@xhigh"
+    p["options"] = []
+    assert loop.seat_value(row, p, 6) == 6  # The unfound-option default stays one.
+
+
+@pytest.mark.parametrize("kind", ["solver", "fallback", "preview"])
+@pytest.mark.parametrize("adapted,tripped", [(False, False), (True, False), (True, True)])
+def test_f19_primary_hours_only_in_all_three_branches(fixture, kind, adapted, tripped):
+    f, state = quiet(fixture)
+    if not adapted:
+        f["programs"]["programs"][0].pop("demand")
+    f["prices"]["demand"][KEY] = report(tripped=tripped)
+    pr = build(f, state)
+    p = pr["programs"][0]
+    d = 1 / 24 if adapted and not tripped else 1
+    row = {**copy.deepcopy(p["current"]), "key": KEY, "state": "running",
+           "preview_only": False}
+    allocation = {"programs": [row]}
+    fresh = {KEY: {"claude": "personal"}}
+    if kind == "solver":
+        p["role_overrides"] = {"quick worker": {"ladder": "implementers"},
+                                "auditor": {"ladder": "audit"}}
+        allocation["solver"] = {"forecasts": {KEY: [{"seat_hours": {
+            "implementers": {"seat|claude:personal": 3},
+            "role:quick worker": {"seat|claude:personal": 3},
+            "audit": {"seat|claude:personal": 3},
+            "role:auditor": {"seat|claude:personal": 2},
+            "conductor": {"seat|claude:personal": 4}}}]}}
+        expected = 6 * d + 9
+    else:
+        expected = 6 * d + 6 * p["options"][0]["eta"]["audit"] + \
+            6 * p["overhead_seat_hours_per_hour"]["conductor"]
+    pool = "claude"
+    if kind == "preview":
+        pool = "chatgpt"
+        p["preview_only"] = row["preview_only"] = True
+        pr["chatgpt_fleet"] = {"account": "chatgpt:personal"}
+        dated = pr["windows"][0]
+        for label in ("personal", "work"):
+            w = {**copy.deepcopy(dated), "id": f"chatgpt:{label}/weekly",
+                 "account": f"chatgpt:{label}", "pool": "chatgpt"}
+            pr["windows"].append(w)
+            for cells in p["prices"].values():
+                cells[w["id"]] = copy.deepcopy(cells[dated["id"]])
+        for ladder in p["ladders"].values():
+            for seat in ladder["seats"]:
+                for route in seat["routes"]:
+                    route["pool"] = "chatgpt"
+    work, choices = loop.planned_login_work(pr, allocation, fresh)
+    assert work[pool]["personal"] == pytest.approx(expected)
+    assert choices[pool] == "personal"
+    if not adapted:
+        # Exact old arithmetic, not an added informational field or a different type.
+        assert loop.canonical(work[pool]) == loop.canonical({"personal": expected})
+
+
+def proposed_look(monkeypatch, *, final_state="running", lines=2):
+    """Keep the real look/state path while controlling only its decider result."""
+    def decide(problem, last, **kwargs):
+        p = problem["programs"][0]
+        row = loop.row_template(p)
+        row.update(copy.deepcopy(p["current"]))
+        row.update(key=p["key"], state=final_state, lines=lines,
+                   why="The fixture keeps this program running on its preferred seat")
+        if final_state in {"paused", "waiting"}:
+            row["wait"] = {"reason": "patience", "until": problem["now"] + 900, "for": "room"}
+        return {"schema": "seat-allocation/2", "programs": [row], "notes": [],
+                "needs_you": [], "waiting": [], "pools": [], "decider": "greedy"}
+    monkeypatch.setattr(loop, "decide", decide)
+
+
+def test_f20_unreadable_section_adds_only_one_attention_line(fixture, tmp_path, monkeypatch):
+    f, state = quiet(fixture)
+    p = f["programs"]["programs"][0]
+    p.pop("demand")
+    p["demand_error"] = "stage_configuration: unknown cadence"
+    p["notes"] = ["Its demand section is unreadable; planned as today"]
+    proposed_look(monkeypatch)
+    record, saved, _ = loop.perform_look(f["windows"], f["programs"], f["prices"],
+                                        f["running"], state, tmp_path, f["now"])
+    assert "demand" not in record["problem"]["programs"][0]
+    assert record["allocation"]["programs"][0]["state"] == "running"
+    attention = [line for line in record["allocation"]["needs_you"] if "demand section" in line]
+    assert len(attention) == 1
+    assert "unknown cadence" in attention[0]
+    assert any("planned as today" in note for note in record["allocation"]["notes"])
+    assert "demand_exposure" not in saved["programs"][KEY]
+
+
+@pytest.mark.parametrize("state_name,live,expected", [
+    ("running", True, 2), ("starting", True, 2), ("running", False, 0),
+    ("waiting", True, 0), ("paused", True, 0), ("held", True, 0)])
+def test_f22_exposure_uses_final_state_and_any_observed_role(
+        fixture, tmp_path, monkeypatch, state_name, live, expected):
+    f, state = quiet(fixture)
+    # A Conductor alone is sufficient, even though observed implementer lines is zero.
+    f["running"]["sessions"] = ([{"sid": "live Conductor", "program": KEY, "role": "conductor"}]
+                                if live else [])
+    state["programs"][KEY]["demand_exposure"] = [[f["now"] - 14 * 86400 - 1, 2],
+                                                [f["now"] - 900, 2]]
+    proposed_look(monkeypatch, final_state=state_name)
+    before = loop.canonical(state)
+    _, saved, _ = loop.perform_look(f["windows"], f["programs"], f["prices"], f["running"],
+                                    state, tmp_path, f["now"])
+    assert saved["programs"][KEY]["demand_exposure"] == [[f["now"] - 900, 2], [f["now"], expected]]
+    assert loop.canonical(state) == before
+
+
+def test_f22_repeated_entries_zero_entries_and_declined_start(fixture, tmp_path, monkeypatch):
+    f, state = quiet(fixture)
+    f["running"]["sessions"] = [{"sid": "live Conductor", "program": KEY, "role": "conductor"}]
+    proposed_look(monkeypatch, lines=1)
+    times = []
+    for i in range(24):
+        times.append(f["now"])
+        _, state, _ = loop.perform_look(f["windows"], f["programs"], f["prices"], f["running"],
+                                       state, tmp_path, f["now"])
+        f["now"] += 900
+    assert state["programs"][KEY]["demand_exposure"] == [[at, 1] for at in times]
+    proposed_look(monkeypatch, final_state="starting")
+    f["programs"]["programs"][0]["start"] = ["launch", KEY]
+    def refused(record, path, action, **kwargs):
+        action["result"] = {"exit_code": 1, "stderr": "The fixture declines this start"}
+        record["actions"].append(action)
+    monkeypatch.setattr(loop, "record_action", refused)
+    _, state, _ = loop.perform_look(f["windows"], f["programs"], f["prices"], f["running"],
+                                   state, tmp_path, f["now"])
+    assert state["programs"][KEY]["demand_exposure"][-1] == [f["now"], 0]
+
+
+def test_queue_rekey_moves_demand_and_cockpit_gets_resolved_block(fixture, tmp_path, monkeypatch):
+    import oc_allocator_cockpit as cockpit
+    f, state = quiet(fixture)
+    p = f["programs"]["programs"][0]
+    p["program"] = None
+    new_key = "queue:" + loop.digest({"words": p["words"], "start": p.get("start")})
+    state["programs"][new_key] = state["programs"].pop(KEY)
+    state["programs"][new_key]["started_root"] = "[ap:STARTED]"
+    f["running"]["sessions"] = [{"sid": "live Conductor", "program": "[ap:STARTED]", "role": "conductor"}]
+    f["prices"]["demand"][KEY] = report(conductor=.4)
+    proposed_look(monkeypatch)
+    captured = []
+    monkeypatch.setattr(cockpit, "render", lambda allocation, state, programs:
+                         captured.append(copy.deepcopy(programs)) or "The fixture cockpit\n")
+    record, saved, _ = loop.perform_look(f["windows"], f["programs"], f["prices"], f["running"],
+                                        state, tmp_path, f["now"])
+    resolved = record["problem"]["programs"][0]["demand"]
+    assert resolved["conductor"] == .4
+    assert captured[0]["programs"][0]["demand"] == resolved
+    assert "duty" not in record["programs"]["programs"][0]["demand"]
+    assert saved["programs"][new_key]["demand_exposure"] == [[f["now"], 2]]
+
+
+def stub_telemetry(monkeypatch, tmp_path):
+    import allocator_telemetry as telemetry
+    path = tmp_path / "fixture-ledger.sqlite"
+    sqlite3.connect(path).close()
+    monkeypatch.setenv("OC_USAGE_DB", str(path))
+    seen = []
+    def empty(db, *args):
+        seen.append(db)
+        assert db.in_transaction
+        return {}
+    for name in ("quota_fits", "seat_rates", "seat_speed", "program_multipliers", "daily_reserve"):
+        monkeypatch.setattr(telemetry, name, empty)
+    monkeypatch.setattr(telemetry, "_pool_fits", lambda report: {})
+    monkeypatch.setattr(telemetry, "_rows", lambda db, *args: [])
+    monkeypatch.setattr(telemetry, "_priced", lambda *args: [])
+    return telemetry, seen
+
+
+def test_telemetry_demand_uses_existing_read_only_snapshot(fixture, tmp_path, monkeypatch):
+    f, state = quiet(fixture)
+    telemetry, seen = stub_telemetry(monkeypatch, tmp_path)
+    p = f["programs"]["programs"][0]
+    p["ladders"]["conductor"]["roles"] = ["Conductor", "verdict_author"]
+    exposure = {KEY: [[f["now"] - 900, 1]]}
+    def reader(db, since, until, *, programs, exposure):
+        assert db is seen[0]
+        assert since == until - 14 * 86400
+        assert programs == {KEY: {"root": KEY, "primary_roles": ["implementer", "quick worker"],
+                                  "conductor_roles": ["Conductor", "verdict_author"],
+                                  "prior": block()["prior"], "constants": block()["constants"]}}
+        assert exposure == {KEY: [[f["now"] - 900, 1]]}
+        return {KEY: report()}
+    monkeypatch.setattr(telemetry, "program_demand", reader, raising=False)
+    result = loop.read_telemetry(f["programs"], f["now"] - 900, f["now"], exposure=exposure)
+    assert result["demand"] == {KEY: report()}
+    assert all(db is seen[0] for db in seen)
+    p.pop("demand")
+    monkeypatch.setattr(telemetry, "program_demand", lambda *a, **k: pytest.fail("No adapted program"))
+    assert "demand" not in loop.read_telemetry(f["programs"], f["now"] - 900, f["now"])
+    p["demand"] = block()
+    monkeypatch.delattr(telemetry, "program_demand")
+    assert "demand" not in loop.read_telemetry(f["programs"], f["now"] - 900, f["now"])
+
+
+def test_read_live_passes_started_root_and_exposure_without_mutation(
+        fixture, tmp_path, monkeypatch):
+    import oc_allocator_price as evaluator
+    f, state = quiet(fixture)
+    p = f["programs"]["programs"][0]
+    p["program"] = None
+    state["programs"][KEY].update(started_root="[ap:STARTED]", demand_exposure=[[f["now"] - 900, 1]])
+    original = loop.canonical(state)
+    for name in ("programs", "windows", "running"):
+        (tmp_path / f"{name}.json").write_text(json.dumps(f[name]))
+    args = types.SimpleNamespace(now=f["now"], statements=None, prices=None, usage=None,
+                                 **{name: str(tmp_path / f"{name}.json") for name in
+                                    ("programs", "windows", "running")})
+    def telemetry(programs, since, now, *, exposure):
+        assert programs["programs"][0]["program"] == "[ap:STARTED]"
+        assert exposure == {KEY: [[f["now"] - 900, 1]]}
+        return copy.deepcopy(f["prices"])
+    monkeypatch.setattr(loop, "read_telemetry", telemetry)
+    monkeypatch.setattr(evaluator, "option_ratios", lambda *a: {
+        name: copy.deepcopy(f["prices"]["programs"][KEY][name]) for name in ("options", "prices", "speed")})
+    _, programs, prices, _, _, _ = loop.read_live(args, state)
+    assert programs["programs"][0]["program"] is None
+    assert prices["demand"][KEY] == report()
+    assert loop.canonical(state) == original

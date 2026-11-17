@@ -47,14 +47,21 @@ def adapt(p, report, *, now, first_period_hours, windows) -> None:
     notes = copy.deepcopy(report.get("notes") or [])
     if missing:
         notes.append("No demand report is in hand; this look uses its stated word or shape prior")
+    else:
+        for field in ("duty", "burst", "conductor"):
+            if _figure(report.get(field), None) is None:
+                notes.append(f"The demand {field} figure is unreadable; this look uses its prior for that figure")
     duty = _figure(report.get("duty"), prior["d"])
     burst = _figure(report.get("burst"), prior["d90"])
     conductor = min(1, max(constants["conductor_min"],
                            _figure(report.get("conductor"), prior["conductor"])))
     block.update(
-        duty=duty, duty_label=report.get("duty_label", prior["label"]),
-        burst=burst, burst_label=report.get("burst_label", prior["label"]),
-        conductor=conductor, conductor_label=report.get("conductor_label", prior["label"]),
+        duty=duty, duty_label=(report.get("duty_label", prior["label"])
+                              if _figure(report.get("duty"), None) is not None else prior["label"]),
+        burst=burst, burst_label=(report.get("burst_label", prior["label"])
+                                 if _figure(report.get("burst"), None) is not None else prior["label"]),
+        conductor=conductor, conductor_label=(report.get("conductor_label", prior["label"])
+                                              if _figure(report.get("conductor"), None) is not None else prior["label"]),
         guard=copy.deepcopy(report.get("guard") or {
             "tripped": False, "last_6h_line_hours": None, "threshold_line_hours": None}),
         evidence=copy.deepcopy(report.get("evidence") or {
