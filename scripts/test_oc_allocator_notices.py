@@ -1,9 +1,12 @@
 """Manager hysteresis observes looks, not delivery retries or allocation changes."""
 import copy
+import re
 
 import pytest
 
 import oc_allocator_loop as loop
+from oc_allocator_cockpit import _local_times
+from oc_steer import MANAGER_CAP
 
 
 @pytest.fixture
@@ -23,8 +26,8 @@ def notices(monkeypatch, tmp_path):
     monkeypatch.setattr(loop, "record_action", record_action)
     monkeypatch.setattr(loop, "_launch", forbidden)
 
-    def observe(state, number, present, *, kind="overhead_notice", margins=None):
-        record = {"look": 1000 + number * 900, "actions": [],
+    def observe(state, number, present, *, kind="overhead_notice", margins=None, at=None):
+        record = {"look": at if at is not None else 1000 + number * 900, "actions": [],
                   "allocation": {"mode": "dry_run", "needs_you": [], "notes": []},
                   "manager_notice_margins": margins or {}}
         for key in present:
@@ -58,18 +61,21 @@ def test_two_consecutive_looks_send_once_and_never_resend(notices):
     assert len(sent) == 1
 
 
-def test_overrun_and_clear_past_five_percent_send_immediately(notices):
+def test_overrun_past_five_percent_is_immediate_but_clear_holds_two_hours(notices):
     observe, sent = notices
     state = loop.initial_state()
     observe(state, 0, ["over"], margins={"over": {"new": .051}})
     assert len(sent) == 1
-    observe(state, 1, [], margins={"over": {"clear": .051}})
+    for number in range(1, 9):
+        observe(state, number, [], margins={"over": {"clear": 114.9}})
+        assert len(sent) == 1
+    observe(state, 9, [], margins={"over": {"clear": 114.9}})
     assert len(sent) == 2 and "Cleared:" in sent[-1]["text"]
-    observe(state, 2, [])
+    observe(state, 10, [])
     assert len(sent) == 2
 
 
-def test_a_small_clear_must_hold_two_looks_and_a_flap_cancels_it(notices):
+def test_a_clear_must_hold_two_hours_and_a_flap_cancels_it(notices):
     observe, sent = notices
     state = loop.initial_state()
     observe(state, 0, ["over"], margins={"over": {"new": .06}})
@@ -79,9 +85,12 @@ def test_a_small_clear_must_hold_two_looks_and_a_flap_cancels_it(notices):
     assert len(sent) == 1
     observe(state, 3, [])
     assert len(sent) == 1
-    observe(state, 4, [])
+    for number in range(4, 11):
+        observe(state, number, [])
+        assert len(sent) == 1
+    observe(state, 11, [])
     assert len(sent) == 2 and "Cleared:" in sent[-1]["text"]
-    observe(state, 5, [])
+    observe(state, 12, [])
     assert len(sent) == 2
 
 
@@ -107,3 +116,234 @@ def test_the_same_look_does_not_count_as_two_observations(notices):
     assert sent == []
     observe(state, 1, ["over"])
     assert len(sent) == 1
+
+
+def test_other_notice_pending_metadata_keeps_its_original_bytes(notices):
+    observe, _ = notices
+    state = loop.initial_state()
+    record = observe(state, 0, ["other"], kind="login_notice")
+    signature = record["manager_recommendations"]["other"]["signature"]
+    assert record["manager_notice_pending"] == {
+        "other": {"signature": signature, "count": 1}}
+    observe(state, 1, ["other"], kind="login_notice")
+    cleared = observe(state, 2, [], kind="login_notice")
+    assert cleared["manager_notice_pending"] == {
+        "other": {"signature": None, "count": 1}}
+
+
+def test_row46_lumpy_hover_sends_one_new_then_one_sustained_clear(notices):
+    """Large reload debits must not bypass recovery hysteresis."""
+    observe, sent = notices
+    state = loop.initial_state()
+    for number, (present, margin) in enumerate([
+            (True, .19), (True, 6.10), (False, 2.0), (False, 8.0),
+            (True, 114.9), (False, .20), (True, 6.10), (False, 15.0),
+            (True, .19), (False, 6.10), (False, 114.9), (True, .20)]):
+        observe(state, number, ["over"] if present else [],
+                margins={"over": {"new" if present else "clear": margin}})
+    assert len(sent) == 1 and sent[0]["changes"]["new"] == ["over"]
+    for number in range(12, 25):
+        observe(state, number, [], margins={"over": {"clear": 114.9}})
+    assert len(sent) == 2 and sent[-1]["changes"]["cleared"] == ["over"]
+
+
+# Saved MDQ6N8 / claude:third observations, 17 Nov 05:00Z through 12:45Z.
+# Missing margins are real: earlier looks predate Leg 20 and absent causes
+# often have no balance row. The live presence series is not a ±5% invention.
+ROW46_LIVE = [
+    (1794891640.2947268, False, None),
+    (1794892518.8858647, True, None),
+    (1794893440.2446244, True, None),
+    (1794894300.776414, False, None),
+    (1794895237.1746793, True, None),
+    (1794896140.2370508, True, None),
+    (1794897040.234205, False, None),
+    (1794897917.2322454, True, None),
+    (1794898840.239939, True, None),
+    (1794899740.2387788, False, None),
+    (1794900640.3279388, True, .9030429927562449),
+    (1794901540.2215595, False, None),
+    (1794902441.0641408, True, 1.1568125623802088),
+    (1794903340.2305305, True, 1.5158615853531803),
+    (1794904240.2429981, True, 1.9643821268778598),
+    (1794905112.9744072, False, None),
+    (1794906040.2504086, True, 3.3589807740458593),
+    (1794906940.249473, False, None),
+    (1794907840.222588, False, None),
+    (1794908729.9554977, False, None),
+    (1794909640.279361, True, 2.903276825927731),
+    (1794910540.257859, True, 3.892570208522713),
+    (1794911440.2143872, False, None),
+    (1794912339.9404197, False, None),
+    (1794913239.9226556, False, None),
+    (1794914129.9419322, False, None),
+    (1794915030.398041, False, None),
+    (1794915926.54371, False, None),
+    (1794916840.2085166, False, None),
+    (1794917740.1989653, False, None),
+    (1794918640.2323139, False, None),
+    (1794919540.2397897, False, None),
+]
+
+
+def test_row46_saved_live_hover_sends_at_most_one_new_and_one_clear(notices):
+    observe, sent = notices
+    state = loop.initial_state()
+    for number, (at, present, margin) in enumerate(ROW46_LIVE):
+        observe(state, number, ["over"] if present else [], at=at,
+                margins={"over": {"new": margin}} if margin is not None else {})
+    assert [action["changes"] for action in sent] == [
+        {"new": ["over"], "changed": [], "cleared": []},
+        {"new": [], "changed": [], "cleared": ["over"]}]
+
+
+ROW58_LOGINS = [
+    {
+        "pool": "chatgpt", "selected": "personal", "target": "work",
+        "why": (
+            "personal has no pool room to its 95% line in chatgpt:personal/weekly after p90 "
+            "standing, in-flight and new work; work has the earliest reset with room for the "
+            "coming period's fleet work and resets at Tue 24 Nov 13:17 EST, and a switch moves "
+            "every running GPT session; ChatGPT moves from personal to work: personal has no "
+            "pool room to its 95% line in chatgpt:personal/weekly after p90 standing, in-flight "
+            "and new work; work has the earliest reset with room for the fleet, and a switch "
+            "moves every running GPT session; the first acting look is a period edge"),
+    },
+    {
+        "pool": "claude", "selected": "personal", "target": "third",
+        "why": (
+            "the solver period-0 plan selects claude:third for 4.79383e-05 new seat-hours; it "
+            "carries the most new Claude work, ties by earliest reset; third resets at Sun 22 "
+            "Nov 02:00 EST; personal resets at Sun 22 Nov 16:00 EST; personal reached its hard "
+            "cap on claude:personal/weekly after in-flight work, commitments and reserve; "
+            "reference pool reading: third has pool room (the plan, not this reading, selects "
+            "the login); Holding claude:personal: conversation view would wait (0 instead of "
+            "2 lines); the login stand yields; personal reached its hard cap on "
+            "claude:personal/weekly after in-flight work, commitments and reserve"),
+    },
+]
+
+
+@pytest.fixture
+def row58(notices, tmp_path):
+    """Reconstruct the two login items in the saved 18:15:40Z, 1,730-character batch."""
+    _, sent = notices
+    record = {"look": 1794939340.2121403, "actions": [],
+              "allocation": {"mode": "dry_run", "needs_you": [], "notes": []}}
+    path = tmp_path / "2026-11-17T18-15-40.212140Z.json"
+    for number, fields in enumerate(ROW58_LOGINS):
+        loop.login_notice(record, path, {
+            **fields, "id": f"row58-{number}", "at": record["look"],
+            "decision_kind": "recommendation", "mode": "dry_run"}, set())
+    original = _local_times("Seat allocator · dry run · recommendations changed\nNew:\n" +
+                            "\n".join("- " + record["manager_recommendations"][key]["text"]
+                                      for key in sorted(record["manager_recommendations"])))
+    assert len(original) == 1730
+    state = loop.initial_state()
+    state["manager_notice_candidates"] = {
+        "schema": "allocator-manager-candidates/1", "look": record["look"] - 900,
+        "items": {key: {"signature": copy.deepcopy(item["signature"]), "count": 1}
+                  for key, item in record["manager_recommendations"].items()}}
+    return record, path, state, sent
+
+
+def test_row58_saved_1730_character_batch_keeps_both_decisions_and_record_pointer(row58):
+    record, path, state, sent = row58
+    before = copy.deepcopy(record["allocation"])
+    loop.flush_manager_notices(record, path, state)
+    assert len(sent) == 1 and len(sent[0]["text"]) <= MANAGER_CAP
+    text = sent[0]["text"]
+    assert "New:" in text and str(path) in text
+    assert "Would switch ChatGPT personal → work" in text
+    assert "Would switch new Claude work personal → third" in text
+    assert "bash scripts/oc.sh chatgpt_accounts use work --json --timeout 10 --probe-timeout 60" in text
+    assert "bash scripts/oc.sh claude_accounts use third --json" in text
+    assert record["allocation"] == before
+    assert sent[0]["recommendations"] == state["last_manager_notice"]["recommendations"]
+    record["look"] += 900
+    loop.flush_manager_notices(record, path, state)
+    assert len(sent) == 1
+
+
+def test_row58_more_decisions_than_budget_keeps_whole_prefix_and_exact_remainder(notices, tmp_path):
+    _, sent = notices
+    record = {"look": 1000, "actions": [],
+              "allocation": {"mode": "dry_run", "needs_you": [], "notes": []}}
+    path = tmp_path / "overflow.json"
+    texts = [f"Program {number:02}: move its Conductor to an acceptable seat; " +
+             "the complete decision remains on this one line." for number in range(30)]
+    for number, text in enumerate(texts):
+        loop.manager_notice(record, path, {
+            "id": str(number), "key": f"future:{number:02}", "kind": "future_notice", "text": text})
+    state = loop.initial_state()
+    loop.flush_manager_notices(record, path, state)
+    record["look"] += 900
+    loop.flush_manager_notices(record, path, state)
+    assert len(sent) == 1 and len(sent[0]["text"]) <= MANAGER_CAP
+    text = sent[0]["text"]
+    included = [line[2:] for line in text.splitlines() if line.startswith("- ")]
+    assert included and included == texts[:len(included)]
+    assert str(path) in text
+    assert re.search(rf"\b{len(texts) - len(included)} more decision lines\b", text)
+    assert len(sent[0]["recommendations"]) == len(texts)
+
+
+def test_a_batch_at_the_steer_cap_is_byte_identical_without_a_pointer(notices, tmp_path):
+    _, sent = notices
+    record = {"look": 1000, "actions": [],
+              "allocation": {"mode": "dry_run", "needs_you": [], "notes": []}}
+    prefix = "Seat allocator · dry run · recommendations changed\nNew:\n- "
+    text = "Explain " + "x" * (MANAGER_CAP - len(prefix) - len("Explain .")) + "."
+    loop.manager_notice(record, tmp_path / "fits.json", {
+        "id": "fits", "key": "fits", "kind": "future_notice", "text": text})
+    state = loop.initial_state()
+    loop.flush_manager_notices(record, tmp_path / "fits.json", state)
+    record["look"] += 900
+    loop.flush_manager_notices(record, tmp_path / "fits.json", state)
+    assert sent[0]["text"] == prefix + text
+    assert len(sent[0]["text"]) == MANAGER_CAP
+
+
+def test_compact_refusal_is_remembered_without_retry_and_keeps_the_full_journal(row58, monkeypatch):
+    record, path, state, _ = row58
+    attempted = []
+
+    def refuse(record, path, action, *, execute=False):
+        record["actions"].append(action)
+        if execute:
+            attempted.append(copy.deepcopy(action))
+            action["receipt"] = {"delivery_state": "not sent"}
+            action["result"] = {"stdout": "REFUSED: no Manager is on duty. Nothing sent."}
+
+    monkeypatch.setattr(loop, "record_action", refuse)
+    recommendations = copy.deepcopy(record["manager_recommendations"])
+    loop.flush_manager_notices(record, path, state)
+    ident = state["last_manager_notice"]["id"]
+    record["look"] += 900
+    loop.flush_manager_notices(record, path, state)
+    assert len(attempted) == 1 and len(attempted[0]["text"]) <= MANAGER_CAP
+    assert state["last_manager_notice"]["id"] == ident
+    assert state["last_manager_notice"]["recommendations"] == recommendations
+    assert state["last_manager_notice"]["receipt"]["delivery_state"] == "not sent"
+    assert any("never resent" in line for line in record["allocation"]["needs_you"])
+
+
+def test_long_login_explanations_cannot_displace_the_approved_commands(notices, tmp_path):
+    _, sent = notices
+    record = {"look": 1794939340.2121403, "actions": [],
+              "allocation": {"mode": "dry_run", "needs_you": [], "notes": []}}
+    path = tmp_path / "long-explanations.json"
+    for number, fields in enumerate(ROW58_LOGINS):
+        loop.login_notice(record, path, {
+            **fields, "id": f"long-{number}", "at": record["look"],
+            "why": "The complete explanation is retained in the look. " * 50,
+            "decision_kind": "recommendation", "mode": "dry_run"}, set())
+    assert all("approved" not in item["text"] for item in record["manager_recommendations"].values())
+    state = loop.initial_state()
+    loop.flush_manager_notices(record, path, state)
+    record["look"] += 900
+    loop.flush_manager_notices(record, path, state)
+    assert len(sent) == 1 and len(sent[0]["text"]) <= MANAGER_CAP
+    assert "bash scripts/oc.sh chatgpt_accounts use work --json --timeout 10 --probe-timeout 60" in sent[0]["text"]
+    assert "bash scripts/oc.sh claude_accounts use third --json" in sent[0]["text"]
+    assert str(path) in sent[0]["text"]

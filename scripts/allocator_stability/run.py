@@ -162,11 +162,13 @@ def summarize(manifest, results, output):
     def totals(rows):
         completed = [r for r in rows if r["status"] == "completed"]
         calls = [c for r in completed for c in r["native"]]
+        violations = [(r, v) for r in completed for v in r["oracle"].get("violations", [])]
         return {
             "executions": len(rows), "completed": len(completed),
             "errors": sum(r["status"] == "error" for r in rows),
             "whole_look_fallbacks": sum(r["whole_look_fallback"] for r in completed),
             "native_calls": len(calls),
+            "native_calls_by_reported_status": dict(Counter(str(c.get("status") or "unlabelled") for c in calls)),
             "accepted_native_calls": sum(bool(c.get("allocation")) for c in calls),
             "accepted_best_found_native_calls": sum(bool(c.get("allocation")) and
                                                      c.get("status") == "best_found" for c in calls),
@@ -189,6 +191,15 @@ def summarize(manifest, results, output):
             "room_rounding_rows": sum(len((r.get("plan_room_rounding") or {}).get("rows") or [])
                                       for r in completed),
             "oracle_violations": sum(len(r["oracle"].get("violations", [])) for r in completed),
+            "independent_check_rows": sum(len(r["oracle"].get("checks", [])) for r in completed),
+            "oracle_violations_by_check": dict(Counter(v["check"] for _, v in violations)),
+            "future_forecast_limit_violations": sum(
+                number(v.get("at")) and v["at"] > r["problem"]["periods"][0]["end"] + 1e-6
+                for r, v in violations),
+            "period_zero_limit_violations": sum(
+                number(v.get("at")) and v["at"] <= r["problem"]["periods"][0]["end"] + 1e-6
+                for r, v in violations),
+            "non_temporal_limit_violations": sum(not number(v.get("at")) for _, v in violations),
             "oracle_unchecked": sum(r["oracle"].get("status") != "checked" for r in completed),
             "oracle_allocations_with_coverage_gaps": sum(bool(r["oracle"].get("coverage_gaps")) for r in completed),
             "final_placement_unchecked": sum(r["final_oracle"]["status"] == "undecided" for r in completed),
@@ -206,6 +217,11 @@ def summarize(manifest, results, output):
         flip_rates[kind] = {
             "effective_pairs": len(pairs),
             "pairs_with_any_flip": sum(c["decision"]["any_flip"] for c in pairs),
+            "program_pairs_with_line_or_seat_flip": sum(len({
+                row["program"] for row in c["decision"]["rows"]
+                if row["kind"] in {"lines", "seats"} and row["changed"] and row["comparable"]
+            }) for c in pairs),
+            "program_pair_denominator": sum(c["decision"]["denominators"].get("lines", 0) for c in pairs),
             "fields": {field: {
                 "flips": sum(c["decision"]["counts"].get(field, 0) for c in pairs),
                 "comparisons": sum(c["decision"]["denominators"].get(field, 0) for c in pairs),

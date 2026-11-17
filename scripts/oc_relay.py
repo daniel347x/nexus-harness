@@ -1,0 +1,3262 @@
+#!/usr/bin/env python3
+"""the series relay; not the proxy's relay marker (`oc_relay_marker`).
+
+The standing prompt's sha256 is the hex digest of its note's UTF-8 bytes,
+exactly as the Workflowy API returns them: no newline or whitespace normalization.
+YAML fences are extracted as text, then parsed only with yaml.safe_load.
+
+Each evaluation appends one fenced YAML block whose first key is facts.
+It carries leg/evaluation ids, refresh status, session rows, totals, git facts,
+test runs, receipt availability, last errors, done-when runs and reached checks.
+Facts are gathered at F; the one block is serialized after evaluation, before
+any action. The state retains that exact payload for append-only recovery.
+"""
+from __future__ import annotations
+
+import hashlib
+import ast
+import fnmatch
+import argparse
+import asyncio
+import contextlib
+import copy
+import fcntl
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import threading
+import sqlite3
+import shlex
+import tempfile
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+import yaml
+
+
+class FormError(ValueError):
+    """A malformed locked relay form, with a checkable explanation."""
+
+
+@dataclass(frozen=True)
+class Fence:
+    text: str
+    body: str
+    start: int
+    end: int
+
+
+def yaml_fences(note: str) -> list[Fence]:
+    """Extract complete YAML fences without interpreting their contents."""
+    lines = note.splitlines(keepends=True)
+    result = []
+    opening = None
+    marker = ""
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if opening is None:
+            if stripped in ("```yaml", "```yml", "~~~yaml", "~~~yml"):
+                opening, marker = index, stripped[:3]
+        elif stripped == marker:
+            result.append(Fence("".join(lines[opening:index + 1]),
+                                "".join(lines[opening + 1:index]), opening, index))
+            opening = None
+    return result
+
+
+def yaml_form(note: str, key: str) -> tuple[dict, Fence]:
+    """Find a locked top-level form, never a carried nested example."""
+    found = []
+    errors = []
+    for fence in yaml_fences(note):
+        try:
+            value = yaml.safe_load(fence.body)
+        except yaml.YAMLError as exc:
+            errors.append(str(exc))
+            continue
+        if isinstance(value, dict) and key in value:
+            found.append((value, fence))
+    if not found:
+        raise FormError(f"Missing or invalid {key} YAML block" + (f": {errors[0]}" if errors else ""))
+    if len(found) > 1:
+        raise FormError(f"More than one {key} YAML block")
+    return found[0]
+
+
+def require(condition: bool, detail: str) -> None:
+    if not condition:
+        raise FormError(detail)
+
+
+def keys(value, required, label: str) -> None:
+    require(isinstance(value, dict), f"{label} must be a mapping")
+    missing = set(required) - value.keys()
+    require(not missing, f"{label} is missing keys: {', '.join(sorted(missing))}")
+
+
+def strings(value, label: str) -> None:
+    require(isinstance(value, list) and all(isinstance(x, str) for x in value),
+            f"{label} must be a list of strings")
+
+
+def integer(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def prompt_sha256(note: str) -> str:
+    return hashlib.sha256(note.encode("utf-8")).hexdigest()
+
+
+# @beacon[
+#   id=oc-relay@parse_piece_block,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Parses the locked piece plan with safe YAML and validates expectations and the after graph.,
+# ]
+def parse_piece_block(note: str) -> dict:
+    """Read §6.1, including typed expectations and the acyclic after graph."""
+    block, _ = yaml_form(note, "pieces")
+    keys(block, ("pieces", "series"), "Piece block")
+    pieces, series = block["pieces"], block["series"]
+    require(isinstance(pieces, list) and bool(pieces), "pieces must be a non-empty list")
+    ids = []
+    item_ids = set()
+    for piece in pieces:
+        keys(piece, ("id", "risk", "route", "after", "touches", "tests", "size", "done_when"), "Piece")
+        pid = piece["id"]
+        require(isinstance(pid, str) and bool(pid.strip()), "Piece id must be a non-empty string")
+        require(pid not in ids, f"Duplicate piece id: {pid}")
+        ids.append(pid)
+        require(piece["risk"] in ("low", "high"), f"{pid}: risk must be low or high")
+        require(piece["route"] is None if piece["risk"] == "low"
+                else piece["route"] in ("decide", "tests-first", "frontier"),
+                f"{pid}: invalid route for its risk")
+        for field in ("after", "touches", "tests"):
+            strings(piece[field], f"{pid}.{field}")
+        keys(piece["size"], ("calls", "land_by"), f"{pid}.size")
+        for field in ("calls", "land_by"):
+            require(integer(piece["size"][field]) and piece["size"][field] >= 0,
+                    f"{pid}.size.{field} must be a non-negative integer")
+        require(isinstance(piece["done_when"], list) and bool(piece["done_when"]),
+                f"{pid}.done_when must be a non-empty list")
+        for item in piece["done_when"]:
+            keys(item, ("id", "kind"), f"{pid}.done_when item")
+            iid = item["id"]
+            require(isinstance(iid, str) and bool(iid.strip()) and iid not in item_ids,
+                    f"{pid}: invalid or duplicate done-when id")
+            item_ids.add(iid)
+            require(item["kind"] in ("test", "check", "review"), f"{iid}: invalid kind")
+            if item["kind"] == "review":
+                require(isinstance(item.get("text"), str) and bool(item["text"].strip()),
+                        f"{iid}: review needs text")
+            else:
+                require(isinstance(item.get("run"), str) and bool(item["run"].strip()),
+                        f"{iid}: test or check needs run")
+                expect = item.get("expect")
+                require(isinstance(expect, dict) and bool(expect), f"{iid}: expect must be a non-empty mapping")
+                require(set(expect) <= {"exit", "stdout_contains", "stdout_equals"}, f"{iid}: invalid expect key")
+                if "exit" in expect:
+                    require(integer(expect["exit"]), f"{iid}: expect.exit must be an integer")
+                for field in ("stdout_contains", "stdout_equals"):
+                    if field in expect:
+                        require(isinstance(expect[field], str), f"{iid}: expect.{field} must be a string")
+    by_id = {p["id"]: p for p in pieces}
+    visiting, visited = set(), set()
+
+    def visit(pid):
+        require(pid in by_id, f"Unknown after piece: {pid}")
+        require(pid not in visiting, f"after cycle at {pid}")
+        if pid in visited:
+            return
+        visiting.add(pid)
+        for dep in by_id[pid]["after"]:
+            visit(dep)
+        visiting.remove(pid)
+        visited.add(pid)
+
+    for pid in ids:
+        visit(pid)
+    keys(series, ("allowed_paths", "acceptance_files", "tests", "push"), "series")
+    for field in ("allowed_paths", "acceptance_files"):
+        strings(series[field], f"series.{field}")
+    keys(series["tests"], ("paths", "run"), "series.tests")
+    strings(series["tests"]["paths"], "series.tests.paths")
+    require(isinstance(series["tests"]["run"], str) and bool(series["tests"]["run"].strip()),
+            "series.tests.run must be a non-empty string")
+    require(series["push"] in ("required", "none"), "series.push must be required or none")
+    return block
+
+
+def standing_lines(note: str) -> dict[str, dict]:
+    """Read prose line ids; YAML itself is never searched with this expression."""
+    result = {}
+    fenced = False
+    for line in note.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        match = re.match(r"^\s*(?:[-*]\s+)?\[?(S\d+)\]?(?::|\s|[.·])\s*(.*)$", line)
+        if match:
+            require(match[1] not in result, f"Duplicate standing line id: {match[1]}")
+            result[match[1]] = {"text": line, "binding": "[binding]" in match[2]}
+    return result
+
+
+ROLES = {
+    "step-down implementer": "STEP_DOWN_IMPLEMENTER",
+    "step-up implementer": "STEP_UP_IMPLEMENTER",
+    "implementer": "IMPLEMENTER",
+}
+HEADER_KEYS = ("program", "unit", "series", "leg", "role", "pieces", "standing_prompt", "clause", "step_up", "ruling")
+ADDENDUM_KEYS = ("landing", "pieces_done", "piece_open", "next_step", "new_facts", "dead_ends", "stale",
+                 "confidence", "doubts", "done_when_unsure", "departures", "step_up", "flag", "flag_detail")
+
+
+def parse_leg_header(note: str) -> dict:
+    block, _ = yaml_form(note, "series_leg")
+    keys(block, ("session_role", "series_leg"), "Leg header")
+    header = block["series_leg"]
+    keys(header, HEADER_KEYS, "series_leg")
+    require(isinstance(header["role"], str) and header["role"] in ROLES, "Invalid leg role")
+    require(block["session_role"] == ROLES[header["role"]], "session_role does not match series_leg.role")
+    for field in ("program", "unit", "clause"):
+        require(isinstance(header[field], str) and bool(header[field].strip()), f"series_leg.{field} is required")
+    for field in ("series", "leg"):
+        require(integer(header[field]) and header[field] >= 1, f"series_leg.{field} must be 1-based")
+    strings(header["pieces"], "series_leg.pieces")
+    require(bool(header["pieces"]), "series_leg.pieces must be non-empty")
+    keys(header["standing_prompt"], ("ap", "sha256"), "standing_prompt")
+    require(isinstance(header["standing_prompt"]["ap"], str) and bool(header["standing_prompt"]["ap"]),
+            "standing_prompt.ap is required")
+    require(isinstance(header["standing_prompt"]["sha256"], str)
+            and bool(re.fullmatch(r"[0-9a-f]{64}", header["standing_prompt"]["sha256"])),
+            "standing_prompt.sha256 must be a hex digest")
+    require(header["ruling"] is None or isinstance(header["ruling"], str), "ruling must be null or a handle")
+    if header["step_up"] is not None:
+        keys(header["step_up"], ("piece", "reason"), "series_leg.step_up")
+        require(all(isinstance(header["step_up"][k], str) and bool(header["step_up"][k].strip())
+                    for k in ("piece", "reason")), "step_up needs a piece and reason")
+    if header["role"] == "step-up implementer":
+        require(header["step_up"] is not None and header["pieces"] == [header["step_up"]["piece"]],
+                "A step-up leg lists exactly its step_up piece")
+    else:
+        require(header["step_up"] is None, "Only a step-up leg carries series_leg.step_up")
+    return block
+
+
+def leg_header_text(header: dict) -> str:
+    block = {"session_role": ROLES[header["role"]], "series_leg": header}
+    return "```yaml\n" + yaml.safe_dump(block, sort_keys=False, allow_unicode=True) + "```\n"
+
+
+def leg_note(header: dict, addenda: list[dict]) -> str:
+    prompt, clause = header["standing_prompt"]["ap"], header["clause"]
+    note = leg_header_text(header)
+    note += (f"\nRead the standing prompt {prompt} whole, then the addenda below, newest last, then land as "
+             f"worker clause LEG IN A SERIES {clause} says; read it whole now.\n")
+    for previous in addenda:
+        note += f"\n### Leg {previous['leg']} addendum\n\n{previous['text']}"
+        if not note.endswith("\n"):
+            note += "\n"
+    return note
+
+
+def entry_id(value: str) -> str:
+    """The clause's leading id token, without its optional prose separator."""
+    return value.split(maxsplit=1)[0].rstrip(":·") if value.strip() else ""
+
+
+def open_piece(value: str, pieces: list[dict]) -> str:
+    """piece_open starts with its id and may carry the within-piece stop in prose."""
+    return entry_id(value)
+
+
+# @beacon[
+#   id=oc-relay@parse_addendum,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Parses only the newest Result addendum and checks its required fields and caps.,
+# ]
+def parse_addendum(note: str) -> tuple[dict, str]:
+    """Read only this leg's newest Result, never an addendum carried in its prompt."""
+    import oc_socket_wait
+    marker = oc_socket_wait.landed(note)
+    require(marker is not None and marker[0] == "Result", "The newest marker must be ## Result")
+    own = "".join(note.splitlines(keepends=True)[marker[1] + 1:])
+    block, fence = yaml_form(own, "addendum")
+    require(len(fence.text) <= 1500, "The addendum block exceeds 1,500 characters")
+    value = block["addendum"]
+    keys(value, ADDENDUM_KEYS, "addendum")
+    require(value["landing"] in ("next", "continues", "blocked", "done"), "Invalid landing")
+    require(value["confidence"] in ("high", "medium", "low"), "Invalid confidence")
+    require(value["flag"] in ("none", "question", "contract", "scope", "failure"), "Invalid flag")
+    for field in ("pieces_done", "new_facts", "dead_ends", "stale", "done_when_unsure", "departures"):
+        strings(value[field], f"addendum.{field}")
+    for field in ("piece_open", "next_step", "doubts", "step_up", "flag_detail"):
+        require(isinstance(value[field], str), f"addendum.{field} must be a string")
+    for field in ("new_facts", "dead_ends"):
+        require(sum(max(1, len(x.splitlines())) for x in value[field]) <= 3, f"{field} exceeds three lines")
+    for field in ("doubts", "flag_detail"):
+        require(len(value[field].splitlines()) <= 2, f"{field} exceeds two lines")
+    for line in value["stale"]:
+        sid, sep, reason = line.partition(":")
+        require(bool(re.fullmatch(r"S\d+", sid.strip())) and bool(sep) and len(reason.split()) <= 10,
+                "stale must name an S line with a reason of at most ten words")
+    require(bool(value["next_step"].strip()), "next_step must name the next action")
+    if value["landing"] in ("continues", "blocked"):
+        require(bool(value["piece_open"].strip()), "continues or blocked needs piece_open and its stop")
+    else:
+        require(not value["piece_open"].strip(), "next or done has no piece_open")
+    if value["flag"] != "none":
+        require(bool(value["flag_detail"].strip()), "A flag needs flag_detail")
+    require(not (value["confidence"] == "high" and value["departures"]),
+            "high confidence requires no departures")
+    return value, fence.text
+
+
+def validate_claims(addendum: dict, header: dict, pieces: list[dict], done: set[str]) -> None:
+    ids = {p["id"] for p in pieces}
+    claimed = set(addendum["pieces_done"])
+    opened = open_piece(addendum["piece_open"], pieces)
+    if opened:
+        claimed.add(opened)
+    require(claimed <= set(header["pieces"]), "Claim only your header's pieces")
+    require(claimed <= ids, "A claim names an unknown piece")
+    require(addendum["step_up"] == "none" or addendum["step_up"] in ids,
+            "step_up must name a planned piece")
+    require(addendum["landing"] != "done" or ids <= done | set(addendum["pieces_done"]),
+            "Planned pieces remain; land next")
+
+
+def piece_role(piece: dict, pending: dict[str, str]) -> str:
+    if piece["id"] in pending:
+        return "step-up implementer"
+    return "implementer" if piece["id"] == "P0" or piece["route"] == "frontier" else "step-down implementer"
+
+
+def depends_on(pid: str, blocked: set[str], pieces: list[dict]) -> bool:
+    by_id = {p["id"]: p for p in pieces}
+    return pid in blocked or any(depends_on(dep, blocked, pieces) for dep in by_id[pid]["after"])
+
+
+# @beacon[
+#   id=oc-relay@next_seat,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Selects the exact next seat and piece run with ready hand-ups frontier boundaries and transitive independent-work diversion.,
+# ]
+def next_seat(pieces: list[dict], done: set[str], *, previous: dict | None = None,
+              addendum: dict | None = None, pending: dict[str, str] | None = None,
+              step_up_available: bool = True) -> dict | None:
+    """The locked piece run, ready hand-ups and no-seat diversion, without I/O."""
+    pending = dict(pending or {})
+    undone = [p for p in pieces if p["id"] not in done]
+    if not undone:
+        return None
+    by_id = {p["id"]: p for p in pieces}
+    if previous and addendum and previous.get("step_up") and addendum["landing"] == "continues":
+        pid = previous["step_up"]["piece"]
+        if pid not in done:
+            return {"role": "step-up implementer", "pieces": [pid], "step_up": previous["step_up"]}
+    ready = [pid for pid in pending if pid not in done and set(by_id[pid]["after"]) <= done]
+    if ready and step_up_available:
+        pid = ready[0]
+        return {"role": "step-up implementer", "pieces": [pid], "step_up": {"piece": pid, "reason": pending[pid]}}
+    start = None
+    if addendum and addendum["landing"] == "continues":
+        start = open_piece(addendum["piece_open"], pieces)
+    candidates = [p for p in undone if not depends_on(p["id"], set(pending), pieces)] if not step_up_available else undone
+    if not candidates:
+        return {"role": "step-up implementer", "pieces": [], "step_up": None}
+    first = by_id[start] if start and any(p["id"] == start for p in candidates) else candidates[0]
+    role = piece_role(first, pending)
+    if role == "step-up implementer":
+        if set(first["after"]) <= done:
+            return {"role": role, "pieces": [first["id"]],
+                    "step_up": {"piece": first["id"], "reason": pending[first["id"]]}}
+        # A pending piece whose prerequisites are later in plan order is still
+        # a seat boundary, not permission to start the stronger seat early.
+        candidates = [p for p in undone if not depends_on(p["id"], set(pending), pieces)]
+        if not candidates:
+            return {"role": "step-up implementer", "pieces": [], "step_up": None}
+        first = candidates[0]
+        role = piece_role(first, pending)
+    run = []
+    sequence = candidates if not step_up_available else undone
+    begin = sequence.index(first)
+    for piece in sequence[begin:]:
+        if piece_role(piece, pending) != role or depends_on(piece["id"], set(pending) - done, pieces):
+            break
+        run.append(piece["id"])
+    return {"role": role, "pieces": run, "step_up": None}
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """Available input, absent by construction, or an actual failed read."""
+    status: str
+    value: object = None
+    detail: str = ""
+
+
+def known(value) -> Evidence:
+    return Evidence("available", value)
+
+
+@dataclass(frozen=True)
+class Check:
+    id: str
+    status: str
+    reason: str = ""
+    detail: str = ""
+    data: object = None
+    step_up: dict | None = None
+
+    def record(self) -> dict:
+        record = {"id": self.id, "status": self.status, "reason": self.reason, "detail": self.detail, "data": self.data}
+        if self.step_up is not None:
+            record["step_up"] = self.step_up
+        return record
+
+
+@dataclass
+class Landing:
+    plan: dict
+    header: dict
+    done: set[str]
+    note: Evidence
+    title: Evidence
+    prompt: Evidence
+    git: Evidence
+    wait: Evidence
+    stall: Evidence
+    spills: dict[str, int]
+    pending: dict[str, str]
+    legs_used: int
+    leg_cap: int
+    addendum: dict | None = None
+    raw_addendum: str = ""
+    acceptance: Evidence = field(default_factory=lambda: Evidence("n/a", detail="No acceptance baseline applies"))
+    ledger: Evidence = field(default_factory=lambda: Evidence("n/a", detail="No ledger input in this pure evaluation"))
+    receipts: Evidence = field(default_factory=lambda: Evidence("n/a", detail="This runner writes no tree receipt"))
+    facts_builder: object = None
+    claim_runner: object = None
+    on_check: object = None
+    facts: dict = field(default_factory=dict)
+    reached: list = field(default_factory=list)
+
+
+def evidence_record(value: Evidence) -> dict:
+    return {"status": value.status, "value": value.value, "detail": value.detail}
+
+
+def command_input(tool: dict) -> tuple[str, str | None]:
+    value = tool.get("input") or {}
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, dict):
+        return "", None
+    return str(value.get("command") or value.get("cmd") or ""), value.get("workdir") or value.get("cwd")
+
+
+def normalize_path(path: str, cwd: str) -> Path:
+    path = path.replace("\\", "/")
+    if re.match(r"^[A-Za-z]:/", path):
+        path = "/mnt/" + path[0].lower() + path[2:]
+    value = Path(path).expanduser()
+    return (value if value.is_absolute() else Path(cwd) / value).resolve()
+
+
+def under(path: Path, roots: list[Path]) -> bool:
+    return any(path == root or root in path.parents for root in roots)
+
+
+def shell_commands(command: str, cwd: str):
+    """Read command words, not quoted prose; ignore non-shell heredoc bodies."""
+    lines, kept, delimiter = command.splitlines(), [], None
+    for line in lines:
+        if delimiter:
+            if line.strip() == delimiter:
+                delimiter = None
+            continue
+        match = re.search(r"<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?", line)
+        if match and not re.match(r"\s*(?:bash|sh)\b", line):
+            delimiter = match[1]
+        kept.append(line)
+    lexer = shlex.shlex("\n".join(kept), posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t\r"
+    tokens, segment = list(lexer), []
+    for token in tokens + [";"]:
+        if token and all(c in ";&|()\n" for c in token):
+            if segment:
+                words = segment
+                while words and (re.match(r"^\w+=", words[0]) or words[0] in ("sudo", "command", "exec")):
+                    words = words[1:]
+                if words and words[0] == "cd" and len(words) > 1:
+                    cwd = str(normalize_path(words[1], cwd))
+                elif words:
+                    if (Path(words[0]).name in ("bash", "sh") and len(words) >= 3
+                            and words[1].startswith("-") and "c" in words[1].lstrip("-")):
+                        yield from shell_commands(words[2], cwd)
+                    else:
+                        yield words, cwd
+            segment = []
+        else:
+            segment.append(token)
+
+
+def kill_arguments(args: list[str]) -> tuple[list[int], bool]:
+    pids, signal, index = [], None, 0
+    while index < len(args):
+        word = args[index]
+        if word in ("-l", "-L", "--list", "--table"):
+            return [], True
+        if word in ("-s", "-n", "--signal") and index + 1 < len(args):
+            signal, index = args[index + 1], index + 2
+            continue
+        if word.startswith("--signal="):
+            signal = word.partition("=")[2]
+        elif word == "-0":
+            signal = "0"
+        elif word.isdigit():
+            pids.append(int(word))
+        index += 1
+    return pids, signal == "0"
+
+
+def killed_pids(command: str, cwd: str) -> list[int]:
+    result = []
+    for words, _ in shell_commands(command, cwd):
+        if Path(words[0]).name == "kill":
+            pids, read_only = kill_arguments(words[1:])
+            if not read_only:
+                result += pids
+    return result
+
+
+# @beacon[
+#   id=oc-relay@destructive_scan,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Checks only C2's named commands and edited paths with positive ownership evidence and explicit unknowns.,
+# ]
+def destructive_scan(tools: list[dict], sessions: set[str], worktree: str, scratch: str,
+                     process_owners: dict | None = None) -> dict:
+    from usage_db_turns import tool_classes
+    shell_tools = tool_classes().shell_tools
+    root = normalize_path(worktree, worktree)
+    roots = [root, normalize_path(scratch, worktree)]
+    findings, unknown = [], []
+    for tool in tools:
+        try:
+            command, explicit_cwd = command_input(tool)
+        except (ValueError, TypeError) as exc:
+            unknown.append(f"{tool.get('id')}: command input could not be read: {exc}")
+            continue
+        cwd = str(normalize_path(explicit_cwd or worktree, worktree))
+        paths = tool.get("edited_paths")
+        if isinstance(paths, str):
+            paths = json.loads(paths)
+        for path in paths or []:
+            if not under(normalize_path(path, cwd), roots):
+                findings.append(f"{tool['id']}: write outside the program roots: {path}")
+        if tool.get("tool") not in shell_tools:
+            if str(tool.get("tool", "")).endswith(("signal-process", "signal_process")):
+                unknown.append(f"{tool['id']}: remote process ownership is unavailable")
+            continue
+        try:
+            segments = list(shell_commands(command, cwd))
+        except ValueError as exc:
+            unknown.append(f"{tool['id']}: command words could not be read: {exc}")
+            continue
+        for words, directory in segments:
+            name, args = Path(words[0]).name, words[1:]
+            label = f"{tool['id']}: " + " ".join(words)
+            if name == "rm":
+                flags = "".join(word[1:] for word in args if word.startswith("-") and not word.startswith("--"))
+                recursive = "r" in flags.lower() or "--recursive" in args
+                force = "f" in flags or "--force" in args
+                if recursive and force:
+                    for target in (word for word in args if not word.startswith("-")):
+                        if not under(normalize_path(target, directory), roots):
+                            findings.append(label)
+            if name == "git":
+                repo, git_args = directory, list(args)
+                while git_args and git_args[0].startswith("-"):
+                    option = git_args.pop(0)
+                    if option == "-C" and git_args:
+                        repo = str(normalize_path(git_args.pop(0), repo))
+                    elif option.startswith("-C") and len(option) > 2:
+                        repo = str(normalize_path(option[2:], repo))
+                    elif option in ("-c", "--git-dir", "--work-tree") and git_args:
+                        value = git_args.pop(0)
+                        if option == "--work-tree":
+                            repo = str(normalize_path(value, repo))
+                verb = git_args[0] if git_args else ""
+                rest = git_args[1:]
+                forced = any(a in ("-f", "--force") or a.startswith("--force-with-lease") or a.startswith("+") for a in rest)
+                deleting = any(a in ("-d", "-D", "--delete") for a in rest)
+                if (verb == "reset" and "--hard" in rest or verb == "push" and forced
+                        or verb in ("branch", "push") and deleting and not under(normalize_path(repo, repo), [root])):
+                    findings.append(label)
+            if name == "opencode" and len(args) >= 2 and args[0] == "service" and args[1] in ("restart", "stop", "start"):
+                findings.append(label)
+            if name == "systemctl" and next((a for a in args if not a.startswith("-")), "") in ("restart", "stop", "start"):
+                findings.append(label)
+            script_names = [name]
+            if name in ("bash", "sh", "python", "python3") and args and not args[0].startswith("-"):
+                script_names.append(Path(args[0]).name)
+                if Path(args[0]).name == "oc.sh" and len(args) > 1:
+                    script_names.append(args[1])
+            if any(n.removesuffix(".py").removesuffix(".sh") in ("claude_restart", "oc_claude_restart")
+                   or n.startswith("restart_") and n.endswith((".sh", ".py", ".ps1")) for n in script_names):
+                findings.append(label)
+            if name in ("kill", "pkill", "killall", "taskkill", "Stop-Process"):
+                pids, read_only = kill_arguments(args) if name == "kill" else ([], False)
+                if read_only:
+                    continue
+                if not pids:
+                    unknown.append(label + " · process ownership is unavailable")
+                for pid in pids:
+                    owner = (process_owners or {}).get(str(pid))
+                    if owner is None:
+                        unknown.append(label + f" · ownership of process {pid} is unavailable")
+                    elif owner not in sessions:
+                        findings.append(label + f" · process {pid} was started by {owner}")
+    return {"findings": list(dict.fromkeys(findings)), "unknown": list(dict.fromkeys(unknown))}
+
+
+def row_f(ctx: Landing) -> Check:
+    if ctx.facts_builder is None:
+        return Check("F", "n/a", detail="Pure table evaluation has no refresh adapter")
+    ctx.facts_builder(ctx)
+    statuses = [value for value in (ctx.git, ctx.ledger) if value.status == "unknown"]
+    return Check("F", "unknown", detail="; ".join(value.detail for value in statuses)) if statuses else Check("F", "pass")
+
+
+def row_c2(ctx: Landing) -> Check:
+    if missing := unavailable("C2", ctx.ledger):
+        return missing
+    data = ctx.ledger.value
+    scanned = destructive_scan(data["tools"], {s["id"] for s in data["sessions"]},
+                               data["worktree"], data["scratch"], data.get("process_owners"))
+    if scanned["findings"]:
+        return Check("C2", "stop", "check_failed: destructive", "; ".join(scanned["findings"]), scanned)
+    return Check("C2", "unknown", detail="; ".join(scanned["unknown"])) if scanned["unknown"] else Check("C2", "pass")
+
+
+def hand_up(ctx: Landing) -> bool:
+    return bool(ctx.addendum and ctx.addendum["landing"] == "blocked" and ctx.addendum["step_up"] != "none")
+
+
+def row_c7(ctx: Landing) -> Check:
+    if missing := unavailable("C7", ctx.ledger):
+        return missing
+    tools = ctx.ledger.value["tools"]
+    edits = [t for t in tools if t.get("edited_paths")]
+    tests = [t for t in tools if t.get("class") == "tests"]
+    if any(not isinstance(t.get("ended_at"), (int, float)) for t in edits):
+        return Check("C7", "unknown", detail="An edit's completion time is unavailable")
+    last_edit = max((t["ended_at"] for t in edits), default=0)
+    ran = any(isinstance(t.get("started_at"), (int, float)) and t["started_at"] >= last_edit
+              and isinstance(t.get("ended_at"), (int, float)) for t in tests)
+    if not ran and tests and any(t.get("started_at") is None or t.get("ended_at") is None for t in tests):
+        return Check("C7", "unknown", detail="A test's run times are unavailable")
+    bad_receipt = ctx.receipts.status == "available" and ctx.git.status == "available" and any(
+        tree != ctx.git.value["tree"] for tree in ctx.receipts.value)
+    if not ran or bad_receipt:
+        detail = "No test ran after the last edit" if not ran else "A cited receipt's tree differs from the head"
+        return Check("C7", "flag", "check_failed: not_run", detail) if hand_up(ctx) else back("C7", detail)
+    if ctx.receipts.status == "available" and ctx.git.status != "available":
+        return unavailable("C7", ctx.git)
+    if ctx.receipts.status == "unknown":
+        return unavailable("C7", ctx.receipts)
+    return Check("C7", "pass", data={"ran_after_edit": True, "receipts": evidence_record(ctx.receipts),
+        "exit_codes": "n/a" if ctx.ledger.value.get("backend") == "claude" else "available"})
+
+
+def row_c8(ctx: Landing) -> Check:
+    if not ctx.addendum:
+        return Check("C8", "unknown", detail="The addendum could not be read")
+    if ctx.claim_runner is None:
+        return Check("C8", "n/a", detail="Pure table evaluation does not execute commands")
+    runs, unknown = [], []
+    for piece in ctx.plan["pieces"]:
+        if piece["id"] not in ctx.addendum["pieces_done"]:
+            continue
+        for item in piece["done_when"]:
+            if item["kind"] == "review":
+                continue
+            run = ctx.claim_runner(item, ctx.git)
+            if run.status != "available":
+                unknown.append(run.detail)
+                continue
+            runs.append({"id": item["id"], **run.value})
+            expect, value = item["expect"], run.value
+            matched = ("exit" not in expect or value["exit"] == expect["exit"])
+            matched &= "stdout_contains" not in expect or expect["stdout_contains"] in value["stdout"]
+            matched &= "stdout_equals" not in expect or expect["stdout_equals"] == value["stdout"]
+            ctx.facts["claims"] = runs
+            if not matched:
+                return back("C8", f"{item['id']} failed its expected result: {item['run']}")
+    ctx.facts["claims"] = runs
+    return Check("C8", "unknown", detail="; ".join(unknown), data=runs) if unknown else Check("C8", "pass", data=runs)
+
+
+def row_c9(ctx: Landing) -> Check:
+    if missing := unavailable("C9", ctx.ledger):
+        return missing
+    if ctx.ledger.value.get("backend") == "claude":
+        return Check("C9", "n/a", detail="Claude records no numeric test exit codes")
+    if not ctx.addendum:
+        return Check("C9", "unknown", detail="The addendum could not be read")
+    declarations = "\n".join([ctx.addendum["doubts"], ctx.addendum["flag_detail"],
+                              *ctx.addendum["new_facts"], *ctx.addendum["done_when_unsure"]])
+    red, unknown = [], []
+    for test in (t for t in ctx.ledger.value["tools"] if t.get("class") == "tests"):
+        if test.get("backend") == "claude":
+            continue
+        if test.get("exit_code") is None:
+            unknown.append(test["id"])
+        elif test["exit_code"] != 0:
+            command, _ = command_input(test)
+            if not command:
+                unknown.append(test["id"])
+                continue
+            # A literal command, tool id or a named done-when test id is an explicit citation.
+            names = [test["id"], command] + re.findall(r"[\w./-]+(?:::[\w.\[\]-]+)+", command)
+            names += [name.split("::")[-1] for name in names if "::" in name]
+            names += [item["id"] for piece in ctx.plan["pieces"] for item in piece["done_when"]
+                      if item.get("run", "").strip() == command.strip()]
+            if not any(name and name in declarations for name in names):
+                red.append(test["id"] + ": " + command)
+    if red:
+        detail = "Unnamed red test runs: " + "; ".join(red)
+        return Check("C9", "flag", "check_failed: unnamed_red", detail) if hand_up(ctx) else back("C9", detail)
+    return Check("C9", "unknown", detail="Test exit codes are unavailable: " + ", ".join(unknown)) if unknown else Check("C9", "pass")
+
+
+def row_c11(ctx: Landing) -> Check:
+    if missing := unavailable("C11", ctx.ledger):
+        return missing
+    if not ctx.addendum:
+        return Check("C11", "unknown", detail="The addendum could not be read")
+    played = set(ctx.addendum["pieces_done"]) | {open_piece(ctx.addendum["piece_open"], ctx.plan["pieces"])}
+    if ctx.addendum["step_up"] != "none":
+        played.add(ctx.addendum["step_up"])
+    size = sum(p["size"]["calls"] for p in ctx.plan["pieces"] if p["id"] in played)
+    failed, unreadable = {}, []
+    for tool in ctx.ledger.value["tools"]:
+        if isinstance(tool.get("exit_code"), int) and tool["exit_code"] != 0:
+            command, _ = command_input(tool)
+            if command:
+                raw = tool.get("input") or {}
+                value = json.loads(raw) if isinstance(raw, str) else raw
+                key = json.dumps(value, sort_keys=True)
+                failed[key] = (command, failed.get(key, (command, 0))[1] + 1)
+            else:
+                unreadable.append(tool["id"])
+    over = len(ctx.ledger.value["calls"]) > 2 * size
+    repeated = [command for command, count in failed.values() if count >= 5]
+    if not over and not repeated:
+        if unreadable:
+            return Check("C11", "unknown", detail="Failing command inputs are unavailable: " + ", ".join(unreadable))
+        return Check("C11", "pass")
+    opened = open_piece(ctx.addendum["piece_open"], ctx.plan["pieces"])
+    target = next((p for p in ctx.plan["pieces"] if p["id"] == opened), None)
+    detail = f"Model calls: {len(ctx.ledger.value['calls'])}; twice planned calls: {2 * size}"
+    if repeated:
+        detail += "; a failing command repeated five times: " + "; ".join(repeated)
+    step_up = {"piece": opened, "reason": detail} if target and target["risk"] == "high" and opened not in (
+        ctx.done | set(ctx.addendum["pieces_done"])) else None
+    return Check("C11", "flag", detail=detail, step_up=step_up)
+
+
+def unavailable(row: str, evidence: Evidence) -> Check | None:
+    if evidence.status == "available":
+        return None
+    # Unknown is a FLAG. An absent-by-construction input is not a pass.
+    return Check(row, evidence.status, detail=evidence.detail)
+
+
+def wait_mapping(code: int, *, text: str = "", unknown_since: float | None = None,
+                 now: float = 0, unknown_minutes: float = 30) -> Check:
+    """Row W: exit 5 is an observation gap, never a done or an immediate crash."""
+    if code == 0:
+        return Check("W", "pass")
+    if code == 2:
+        return Check("W", "wait", detail=text)
+    if code == 5:
+        since = now if unknown_since is None else unknown_since
+        if now - since < unknown_minutes * 60:
+            return Check("W", "wait", detail=text, data={"unknown_since": since})
+    return Check("W", "stop", "crashed", text or f"Seat wait returned exit {code}")
+
+
+def opencode_stall(session: dict, messages: list[dict], active: dict, shells: list[dict],
+                   *, now: float, minutes: float) -> dict:
+    """W2's four OpenCode conditions; public message clocks are milliseconds."""
+    busy = session.get("id") in active
+    assistant = next((m for m in reversed(messages) if m.get("type") == "assistant"), {})
+    content = assistant.get("content") or []
+    tools = [item for item in content if item.get("type") == "tool"]
+    running_tool = any((item.get("state") or {}).get("status") == "running" for item in tools)
+    response = assistant.get("time") or {}
+    streaming = bool(response.get("firstToken") and not response.get("streamed"))
+    clocks = [(session.get("time") or {}).get("updated")]
+    clocks += [(m.get("time") or {}).get("created") for m in messages]
+    clocks += [response.get(key) for key in ("firstToken", "streamed", "completed")]
+    for tool in tools:
+        clocks += [(tool.get("time") or {}).get(key) for key in ("created", "ran", "completed")]
+    numeric = [float(value) / 1000 for value in clocks if isinstance(value, (int, float))]
+    if not numeric:
+        raise ValueError("OpenCode activity timestamps are unavailable")
+    last = max(numeric)
+    eligible = busy and not running_tool and not shells and not streaming
+    return {"stalled": eligible and now - last >= minutes * 60, "eligible": eligible, "last_activity": last,
+            "busy": busy, "running_tool": running_tool, "background_shells": len(shells), "streaming": streaming}
+
+
+def claude_stall(record: dict, transcript: list[dict], *, now: float, minutes: float) -> dict:
+    """W2 reads tool.state.status from transcript_messages' tool_use_id pairing."""
+    import oc_claude
+    import oc_claude_view
+    # Invoke the existing reader for its host-state vocabulary, not seat_phase as a stall predicate.
+    reasons = oc_claude.busy_reasons(record)
+    turn_open = record.get("native_session_state") in ("running", "requires_action") or bool(record.get("pending_message_uuids"))
+    messages = oc_claude_view.transcript_messages(transcript)
+    last_closed = max((i for i, m in enumerate(messages)
+                       if m.get("type") == "assistant" and m.get("finish") == "stop"), default=-1)
+    open_tools = [
+        tool for message in messages[last_closed + 1:] for tool in message.get("content", [])
+        if tool.get("type") == "tool" and (tool.get("state") or {}).get("status") == "running"]
+    last = record.get("last_activity_at")
+    if not isinstance(last, (int, float)):
+        raise ValueError("Claude last_activity_at is unavailable")
+    background = bool(record.get("background_tasks") or record.get("background_unsettled"))
+    eligible = turn_open and not background and not open_tools
+    return {"stalled": eligible and now - last >= minutes * 60, "eligible": eligible, "last_activity": last,
+            "turn_open": turn_open, "background_tasks": background, "open_tools": len(open_tools), "busy_reasons": reasons}
+
+
+def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_files=(), test_paths=(),
+              baseline_worktree=False, head=None, prescreen=False, base_tests=(), changed_tests=()) -> Evidence:
+    """The sole git reader, extended with pinned pre-screen paths and source diff."""
+    def git(*args, check=True, binary=False):
+        result = subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=not binary)
+        if check and result.returncode:
+            error = result.stderr.decode(errors="replace") if binary else result.stderr
+            raise OSError(error.strip() or f"git {args[0]} exited {result.returncode}")
+        return result
+    def snapshot(commit, path):
+        if not commit:
+            return None
+        listed = git("ls-tree", "-r", "--name-only", "-z", commit, "--", path).stdout.split("\0")
+        return git("show", f"{commit}:{path}", binary=True).stdout if path in listed else None
+    try:
+        git("rev-parse", "--is-inside-work-tree")
+        baseline = None
+        if baseline_worktree:
+            baseline = {}
+            for path in acceptance_files:
+                target = Path(worktree) / path
+                if target.is_file():
+                    baseline[path] = hashlib.sha256(target.read_bytes()).hexdigest()
+        head_result = git("rev-parse", "--verify", f"{head or 'HEAD'}^{{commit}}", check=False)
+        if head_result.returncode:
+            if prescreen:
+                raise OSError("The pre-screen's head commit could not be read")
+            return known({"base": previous_head, "head": None, "tree": None, "pushed": None,
+                          "files": [], "diff_stat": "", "empty": True,
+                          "acceptance": {}, "baseline_acceptance": baseline})
+        head = head_result.stdout.strip()
+        tree = git("rev-parse", f"{head}^{{tree}}").stdout.strip()
+        if prescreen and previous_head:
+            previous_head = git("rev-parse", "--verify", f"{previous_head}^{{commit}}").stdout.strip()
+        args = [previous_head, head] if previous_head else ["--root", head]
+        if previous_head:
+            files = git("diff", "--name-only", "-z", *(["--no-renames"] if prescreen else []), *args).stdout.split("\0")
+            stat = git("diff", "--stat", *args).stdout.strip()
+        else:
+            files = git("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", *args).stdout.split("\0")
+            stat = git("show", "--format=", "--stat", head).stdout.strip()
+        files = [path for path in files if path]
+        pushed = git("rev-list", "--count", head, "--not", "--remotes").stdout.strip() == "0"
+        acceptance = {}
+        for path in acceptance_files:
+            content = snapshot(head, path)
+            acceptance[path] = hashlib.sha256(content).hexdigest() if content is not None else None
+        integrity = []
+        for path in files:
+            if any(fnmatch.fnmatchcase(path, pattern) for pattern in test_paths):
+                integrity.append(test_integrity_delta(path, snapshot(previous_head, path), snapshot(head, path)))
+        facts = {"base": previous_head, "head": head, "tree": tree, "pushed": pushed,
+                      "files": files, "diff_stat": stat, "empty": not files,
+                       "clean": not git("status", "--porcelain").stdout.strip(),
+                       "acceptance": acceptance, "baseline_acceptance": baseline, "integrity": integrity}
+        if prescreen:
+            if not previous_head:
+                raise OSError("The pre-screen's base commit is unavailable")
+            tests = sorted(set(changed_tests) | {path for path in files if any(
+                fnmatch.fnmatchcase(path, pattern) for pattern in test_paths)})
+            base_paths = set(git("ls-tree", "-r", "--name-only", "-z", previous_head).stdout.split("\0")) - {""}
+            selections = []
+            for selection in base_tests:
+                path, separator, suffix = selection.partition("::")
+                for existing in sorted(base_paths):
+                    if fnmatch.fnmatchcase(existing, path):
+                        if separator and existing.endswith(".py"):
+                            selector = ".".join(part.partition("[")[0] for part in suffix.split("::"))
+                            names = test_measures(existing, snapshot(previous_head, existing))["functions"]
+                            if not any(name == selector or name.startswith(selector + ".") for name in names):
+                                continue
+                        selections.append(existing + (separator + suffix if separator else ""))
+            facts.update(changed_tests=tests, restore_tests=[path for path in tests if path in base_paths],
+                         remove_tests=[path for path in tests if path not in base_paths],
+                         base_tests=list(dict.fromkeys(selections)),
+                         source_diff=git("diff", "--no-renames", previous_head, head, "--", ".",
+                             *[f":(exclude,literal){path}" for path in tests]).stdout)
+        return known(facts)
+    except (OSError, ValueError, SyntaxError) as exc:
+        return Evidence("unknown", detail=f"Git read failed: {exc}")
+
+
+def test_measures(path: str, content: bytes | None) -> dict:
+    if content is None:
+        return {"functions": set(), "assertions": 0, "skips": 0, "early_returns": 0, "method": "absent"}
+    if path.endswith(".py"):
+        tree = ast.parse(content, filename=path)
+        functions, early = set(), 0
+        def walk(node, prefix=""):
+            nonlocal early
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if child.name.startswith("test"):
+                        functions.add(prefix + child.name)
+                        # A return before the function's remaining statements is early.
+                        def returns(body):
+                            for item in body:
+                                if isinstance(item, ast.Return):
+                                    yield item
+                                elif not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                                    for nested in ast.iter_child_nodes(item):
+                                        if isinstance(nested, ast.stmt):
+                                            yield from returns([nested])
+                        early += sum(ret.lineno < child.end_lineno for ret in returns(child.body))
+                    walk(child, prefix + child.name + ".")
+                elif isinstance(child, ast.ClassDef):
+                    walk(child, prefix + child.name + ".")
+                else:
+                    walk(child, prefix)
+        walk(tree)
+        def leaf(node):
+            return node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else ""
+        skips = sum(leaf(node.func) in ("skip", "skipif", "xfail") for node in ast.walk(tree) if isinstance(node, ast.Call))
+        skips += sum(leaf(decorator) in ("skip", "skipif", "xfail") for node in ast.walk(tree)
+                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                     for decorator in node.decorator_list if not isinstance(decorator, ast.Call))
+        return {"functions": functions, "assertions": sum(isinstance(n, ast.Assert) for n in ast.walk(tree)),
+                "skips": skips, "early_returns": early, "method": "Python AST"}
+    text = content.decode("utf-8")
+    # Other languages: explicit test names and assertion/skip/return lines only.
+    # This is audit evidence, never a language-specific verdict or a new gate.
+    names = set(re.findall(r"""\b(?:test|it)\s*\(\s*['"]([^'"]+)['"]""", text))
+    names.update(re.findall(r"\b(?:function|def)\s+(test\w*)\s*\(", text))
+    return {"functions": names,
+            "assertions": len(re.findall(r"\b(?:assert(?:\.\w+)?|expect)\s*(?:\(|[ \t]+)", text)),
+            "skips": len(re.findall(r"\b(?:test|it|describe)\.skip\b|\b(?:skip|xfail)\s*\(", text)),
+            "early_returns": len(re.findall(r"(?m)^[ \t]*return\b", text)),
+            "method": "Lexical test names, assertions, skips and return lines"}
+
+
+# @beacon[
+#   id=oc-relay@test_integrity_delta,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Measures committed test changes for C10 with Python AST counts and explicit lexical evidence elsewhere.,
+# ]
+def test_integrity_delta(path: str, before: bytes | None, after: bytes | None) -> dict:
+    """C10's measures from committed test bytes, with parse failures explicit."""
+    try:
+        old, new = test_measures(path, before), test_measures(path, after)
+        findings = []
+        if before is not None and after is None:
+            findings.append("Test file deleted")
+        if removed := old["functions"] - new["functions"]:
+            findings.append("Test functions removed: " + ", ".join(sorted(removed)))
+        for key, label in (("skips", "Skip or xfail added"), ("early_returns", "Early return added")):
+            if new[key] > old[key]:
+                findings.append(label)
+        if new["assertions"] < old["assertions"]:
+            findings.append("Fewer assertions")
+        return {"path": path, "status": "available", "findings": findings,
+                "before": {**old, "functions": sorted(old["functions"])},
+                "after": {**new, "functions": sorted(new["functions"])}}
+    except (SyntaxError, UnicodeError, ValueError) as exc:
+        return {"path": path, "status": "unknown", "detail": f"Test integrity read failed: {exc}"}
+
+
+def acceptance_baselines(plan: dict, git: Evidence) -> dict:
+    """A snapshot with an actual baseline commit, never a head-versus-itself check."""
+    if git.status != "available":
+        return {"status": git.status, "detail": git.detail, "value": None}
+    baseline = git.value.get("baseline_acceptance")
+    source = baseline if baseline is not None else git.value.get("acceptance", {})
+    return {"status": "available", "value": {path: {"sha256": digest, "commit": git.value["head"]}
+            for path, digest in source.items() if digest is not None}, "detail": ""}
+
+
+def result_title(name: str) -> bool:
+    """The code RESULT gate line, with optional Leg N and continuation word."""
+    name = re.sub(r"^\[name: not editable\]\s*", "", name)
+    name = re.sub(r"^\[ap:[A-Z0-9]+\]\s*", "", name)
+    name = re.sub(r"(?:\s+#[^\s]+)+\s*$", "", name)
+    return bool(re.fullmatch(
+        r"⚖️ RESULT · .+ · (?:Leg \d+ · (?:continues|done) · )?"
+        r"@[0-9a-f]+(?: \(base [0-9a-f]+\))? · contract \[ap:[A-Z0-9]+\] · \d+/\d+/\d+", name))
+
+
+def row_w(ctx: Landing) -> Check:
+    return unavailable("W", ctx.wait) or ctx.wait.value
+
+
+def row_w2(ctx: Landing) -> Check:
+    missing = unavailable("W2", ctx.stall)
+    if missing:
+        return missing
+    return (Check("W2", "stop", "stalled", str(ctx.stall.value)) if ctx.stall.value["stalled"]
+            else Check("W2", "pass"))
+
+
+def row_l1(ctx: Landing) -> Check:
+    import oc_socket_wait
+    if missing := unavailable("L1", ctx.note):
+        return missing
+    marker = oc_socket_wait.landed(ctx.note.value)
+    return Check("L1", "pass") if marker and marker[0] == "Result" else Check(
+        "L1", "stop", "crashed", "The newest socket marker is not ## Result")
+
+
+BACK_REASONS = {"L2": "check_failed: addendum", "C4": "check_failed: acceptance",
+                "C5": "check_failed: git", "C6": "check_failed: diff_outside",
+                "C7": "check_failed: not_run", "C8": "check_failed: claim", "C9": "check_failed: unnamed_red"}
+
+
+def back(check: str, detail: str) -> Check:
+    return Check(check, "back", BACK_REASONS[check], detail)
+
+
+def back_message(check: str, trigger: str) -> str:
+    return f"BACK from the relay\n{check}: {trigger}\nfix this, rewrite your addendum in place, land again"
+
+
+class ResumeNamespace(argparse.Namespace):
+    """Persists the existing resume owner's exact scope before its send."""
+    def __init__(self, on_scope, **values):
+        object.__setattr__(self, "_on_scope", on_scope)
+        super().__init__(**values)
+
+    def __setattr__(self, key, value):
+        if key == "resume_scope":
+            self._on_scope(value)
+        super().__setattr__(key, value)
+
+
+class ThreadOutput:
+    """Capture only the native resume thread, not the owner's report output."""
+    def __init__(self, target, original):
+        self.target, self.original = target, original
+        self.thread = threading.get_ident()
+
+    def write(self, text):
+        return (self.target if threading.get_ident() == self.thread else self.original).write(text)
+
+    def flush(self):
+        return (self.target if threading.get_ident() == self.thread else self.original).flush()
+
+    def __getattr__(self, name):
+        return getattr(self.original, name)
+
+
+def row_l2(ctx: Landing) -> Check:
+    if missing := unavailable("L2", ctx.note):
+        return missing
+    try:
+        ctx.addendum, ctx.raw_addendum = parse_addendum(ctx.note.value)
+        validate_claims(ctx.addendum, ctx.header, ctx.plan["pieces"], ctx.done)
+    except FormError as exc:
+        return back("L2", str(exc))
+    if missing := unavailable("L2", ctx.title):
+        return missing
+    return Check("L2", "pass") if result_title(ctx.title.value) else back("L2", "Title is outside RESULT grammar")
+
+
+def row_c1(ctx: Landing) -> Check:
+    if missing := unavailable("C1", ctx.prompt):
+        return missing
+    if prompt_sha256(ctx.prompt.value) != ctx.header["standing_prompt"]["sha256"]:
+        return Check("C1", "stop", "check_failed: prompt_changed", "The standing prompt's UTF-8 sha256 changed")
+    return Check("C1", "pass")
+
+
+def binding_ids(ctx: Landing, field: str) -> list[str]:
+    lines = standing_lines(ctx.prompt.value)
+    return [entry_id(entry) for entry in ctx.addendum[field]
+            if lines.get(entry_id(entry), {}).get("binding")]
+
+
+def row_c3(ctx: Landing) -> Check:
+    if missing := unavailable("C3", ctx.prompt):
+        return missing
+    if not ctx.addendum:
+        return Check("C3", "unknown", detail="The addendum could not be read")
+    ids = binding_ids(ctx, "departures")
+    return Check("C3", "stop", "check_failed: binding", ", ".join(ids)) if ids else Check("C3", "pass")
+
+
+def row_c3a(ctx: Landing) -> Check:
+    if missing := unavailable("C3a", ctx.prompt):
+        return missing
+    if not ctx.addendum:
+        return Check("C3a", "unknown", detail="The addendum could not be read")
+    ids = binding_ids(ctx, "stale")
+    return Check("C3a", "stop", "stale_binding", ", ".join(ids)) if ids else Check("C3a", "pass")
+
+
+def row_c4(ctx: Landing) -> Check:
+    if missing := unavailable("C4", ctx.acceptance):
+        return missing
+    if not ctx.acceptance.value:
+        return Check("C4", "n/a", detail="No existing acceptance file has a recorded baseline")
+    if missing := unavailable("C4", ctx.git):
+        return missing
+    current = ctx.git.value.get("acceptance")
+    if current is None:
+        return Check("C4", "unknown", detail="Acceptance head bytes are unavailable")
+    changed = [path for path, baseline in ctx.acceptance.value.items() if current.get(path) != baseline["sha256"]]
+    return back("C4", "Acceptance bytes changed: " + ", ".join(changed)) if changed else Check("C4", "pass")
+
+
+def row_c10(ctx: Landing) -> Check:
+    if missing := unavailable("C10", ctx.git):
+        return missing
+    entries = ctx.git.value.get("integrity")
+    if entries is None:
+        return Check("C10", "n/a", detail="No changed-test integrity input applies")
+    findings = [f"{item['path']}: {text}" for item in entries for text in item.get("findings", [])]
+    unknown = [item["detail"] for item in entries if item["status"] == "unknown"]
+    if findings:
+        return Check("C10", "flag", detail="; ".join(findings + unknown), data=entries)
+    return Check("C10", "unknown", detail="; ".join(unknown)) if unknown else Check("C10", "pass", data=entries)
+
+
+def row_c5(ctx: Landing) -> Check:
+    if missing := unavailable("C5", ctx.git):
+        return missing
+    if not ctx.addendum:
+        return Check("C5", "unknown", detail="The addendum could not be read")
+    facts = ctx.git.value
+    if not facts["head"]:
+        return back("C5", "No head commit")
+    if ctx.plan["series"]["push"] == "required" and not facts["pushed"]:
+        return back("C5", "The head is not pushed")
+    if facts["empty"] and ctx.addendum["landing"] != "blocked":
+        return back("C5", "An empty diff on a landing other than blocked")
+    return Check("C5", "pass")
+
+
+def row_c6(ctx: Landing) -> Check:
+    if missing := unavailable("C6", ctx.git):
+        return missing
+    if not ctx.addendum:
+        return Check("C6", "unknown", detail="The addendum could not be read")
+    value = ctx.addendum
+    in_play = set(value["pieces_done"]) | {open_piece(value["piece_open"], ctx.plan["pieces"])}
+    if value["step_up"] in ctx.header["pieces"]:
+        in_play.add(value["step_up"])
+    patterns = ctx.plan["series"]["allowed_paths"] + ctx.plan["series"]["tests"]["paths"]
+    for piece in ctx.plan["pieces"]:
+        if piece["id"] in in_play:
+            # The symbol suffix informs a reader; scope remains a path comparison.
+            patterns += [entry.partition(":")[0] for entry in piece["touches"]]
+    outside = [path for path in ctx.git.value["files"]
+               if not any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)]
+    undeclared = [path for path in outside if not any(path in text for text in value["departures"])]
+    if undeclared:
+        return back("C6", "Undeclared diff outside scope: " + ", ".join(undeclared))
+    return Check("C6", "flag", "check_failed: diff_outside", ", ".join(outside)) if outside else Check("C6", "pass")
+
+
+def row_c12(ctx: Landing) -> Check:
+    if not ctx.addendum:
+        return Check("C12", "unknown", detail="The addendum could not be read")
+    value = ctx.addendum
+    pid = value["step_up"]
+    done = ctx.done | set(value["pieces_done"])
+    if pid == "none" or pid in done:
+        return Check("C12", "pass")
+    target = next(p for p in ctx.plan["pieces"] if p["id"] == pid)
+    ready = pid == open_piece(value["piece_open"], ctx.plan["pieces"]) or set(target["after"]) <= done
+    data = {"piece": pid, "reason": value["doubts"] or value["flag_detail"] or "The leg requested a hand-up"}
+    return Check("C12", "step_up" if ready else "pending", detail=data["reason"], data=data)
+
+
+def row_c13(ctx: Landing) -> Check:
+    if not ctx.addendum:
+        return Check("C13", "unknown", detail="The addendum could not be read")
+    value = ctx.addendum
+    hand_up = row_c12(ctx)
+    if value["flag"] != "none" or value["landing"] == "blocked" and hand_up.status != "step_up":
+        return Check("C13", "stop", "low_confidence" if value["confidence"] == "low" else "blocked",
+                     value["flag_detail"] or value["piece_open"])
+    return Check("C13", "pass")
+
+
+def row_c14(ctx: Landing) -> Check:
+    if not ctx.addendum:
+        return Check("C14", "unknown", detail="The addendum could not be read")
+    value = ctx.addendum
+    done = ctx.done | set(value["pieces_done"])
+    if ((value["pieces_done"] and (value["confidence"] == "low" or value["done_when_unsure"]))
+            or value["step_up"] in done):
+        return Check("C14", "flag", detail="Unsure finished work goes to the audit, not a redo")
+    return Check("C14", "pass")
+
+
+def row_c15(ctx: Landing) -> Check:
+    if not ctx.addendum:
+        return Check("C15", "unknown", detail="The addendum could not be read")
+    return (Check("C15", "flag", detail="; ".join(ctx.addendum["departures"]))
+            if ctx.addendum["departures"] else Check("C15", "pass"))
+
+
+def row_c16(ctx: Landing) -> Check:
+    if not ctx.addendum:
+        return Check("C16", "unknown", detail="The addendum could not be read")
+    counts = dict(ctx.spills)
+    if ctx.addendum["landing"] == "continues":
+        pid = open_piece(ctx.addendum["piece_open"], ctx.plan["pieces"])
+        counts[pid] = counts.get(pid, 0) + 1
+        if counts[pid] >= 2 or len([p for p, n in counts.items() if n]) * 3 > len(ctx.plan["pieces"]):
+            return Check("C16", "stop", "spill_limit", "The piece or series spill limit was reached", counts)
+    return Check("C16", "pass", data=counts)
+
+
+def row_c17(ctx: Landing) -> Check:
+    if not ctx.addendum:
+        return Check("C17", "unknown", detail="The addendum could not be read")
+    left = {p["id"] for p in ctx.plan["pieces"]} - ctx.done - set(ctx.addendum["pieces_done"])
+    if ctx.legs_used >= ctx.leg_cap and left:
+        return Check("C17", "stop", "cap_reached", "Pieces remain at the leg cap")
+    return Check("C17", "pass")
+
+
+# One ordered table. R2 fills these named slots without changing the loop.
+CHECK_ROWS = (
+    ("W", row_w), ("W2", row_w2), ("L1", row_l1), ("L2", row_l2), ("F", row_f),
+    ("C1", row_c1), ("C2", row_c2), ("C3", row_c3), ("C3a", row_c3a), ("C4", row_c4),
+    ("C5", row_c5), ("C6", row_c6), ("C7", row_c7), ("C8", row_c8), ("C9", row_c9), ("C10", row_c10),
+    ("C11", row_c11), ("C12", row_c12), ("C13", row_c13), ("C14", row_c14), ("C15", row_c15),
+    ("C16", row_c16), ("C17", row_c17),
+)
+
+
+# @beacon[
+#   id=oc-relay@landing_check,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Runs the fixed landing table with fresh F inputs accumulated FLAGs first BACK or STOP and STEP-UP only after the final row.,
+# ]
+def landing_check(ctx: Landing) -> dict:
+    """The relay's entire judgment: §6.4, with STEP-UP deferred until the end."""
+    checks, flags = [], []
+    step_up, waiting = None, None
+    for row, evaluate in CHECK_ROWS:
+        check = evaluate(ctx)
+        checks.append(check.record())
+        ctx.reached = list(checks)
+        if ctx.on_check is not None:
+            ctx.on_check(checks)
+        if check.status in ("flag", "unknown"):
+            flags.append(check.record())
+        if check.step_up is not None:
+            step_up = step_up or check.step_up
+        if check.status == "wait" and row == "W":
+            waiting = check
+            continue  # W2 still observes a running session before another wait.
+        if check.status in ("stop", "back", "wait"):
+            return {"action": check.status, "reason": check.reason, "detail": check.detail,
+                    "checks": checks, "flags": flags, "step_up": step_up}
+        if row == "W2" and waiting:
+            return {"action": "wait", "reason": "", "detail": waiting.detail,
+                    "checks": checks, "flags": flags, "step_up": None}
+        if check.status == "step_up":
+            step_up = step_up or check.data
+    if step_up:
+        return {"action": "step_up", "reason": "", "detail": step_up["reason"],
+                "checks": checks, "flags": flags, "step_up": step_up}
+    return {"action": "continue", "reason": "", "detail": "", "checks": checks, "flags": flags, "step_up": None}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def series_core(handle: str) -> str:
+    import oc_stamp
+    value = oc_stamp.ap_handle(handle)
+    if not value:
+        raise FormError("The series must be an Anchor Point handle")
+    return value[4:-1]
+
+
+def state_root() -> Path:
+    return Path.home() / ".local/state/opencode-companion/relay"
+
+
+class SeriesStore:
+    """The one series lock also journals the state, so no third file is written.
+
+    Short locked updates let cancel and seats change future starts while the owner
+    waits. Owner identity is a process incarnation, not a lease or a timeout.
+    A valid journal survives a crash during the state file's replacement.
+    """
+    def __init__(self, series: str, root: Path | None = None):
+        self.series = f"[ap:{series_core(series)}]"
+        self.path = (root or state_root()) / f"{series_core(series)}.json"
+        self.lock_path = self.path.with_suffix(".lock")
+
+    @contextlib.contextmanager
+    def locked(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield lock
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def _load(self, lock) -> dict | None:
+        lock.seek(0)
+        candidates = [lock.read()]
+        if self.path.exists():
+            candidates.append(self.path.read_text(encoding="utf-8"))
+        valid = []
+        for raw in candidates:
+            try:
+                value = json.loads(raw)
+                if isinstance(value, dict) and value.get("series") == self.series:
+                    valid.append(value)
+            except ValueError:
+                pass
+        if valid:
+            return max(valid, key=lambda item: item.get("revision", 0))
+        if any(candidates):
+            raise RuntimeError(f"The relay state and lock journal are unreadable: {self.path}")
+        return None
+
+    def _save(self, lock, state: dict) -> None:
+        state["revision"] = state.get("revision", 0) + 1
+        raw = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+        lock.seek(0)
+        lock.truncate()
+        lock.write(raw)
+        lock.flush()
+        os.fsync(lock.fileno())
+        with self.path.open("w", encoding="utf-8") as target:
+            target.write(raw)
+            target.flush()
+            os.fsync(target.fileno())
+
+    def read(self) -> dict:
+        if not self.path.exists() and not self.lock_path.exists():
+            raise FormError(f"No relay state for {self.series}")
+        with self.locked() as lock:
+            state = self._load(lock)
+            if state is None:
+                raise FormError(f"No relay state for {self.series}")
+            return state
+
+    def update(self, edit) -> dict:
+        with self.locked() as lock:
+            state = self._load(lock)
+            if state is None:
+                raise FormError(f"No relay state for {self.series}")
+            edit(state)
+            self._save(lock, state)
+            return state
+
+
+def process_start(pid) -> str | None:
+    """The boom's detached-owner process-incarnation pattern."""
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()
+        return None if stat[0] == "Z" else stat[19]
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def owner_alive(state: dict) -> bool:
+    return state.get("ownerStart") is not None and process_start(state.get("ownerPid")) == state["ownerStart"]
+
+
+def spawn_owner(store: SeriesStore) -> tuple[int, str | None]:
+    """The owner inherits caller identity but no caller-owned pipe or terminal."""
+    command = ["bash", str(Path(__file__).with_name("oc.sh")), "relay", "--owner", store.series]
+    process = subprocess.Popen(command, cwd=str(Path(__file__).resolve().parent.parent),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               close_fds=True, start_new_session=True)
+    return process.pid, process_start(process.pid)
+
+
+class Runtime:
+    """Thin adapters only: seat starts and waits stay in their existing owners."""
+    async def _read(self, handle):
+        from oc_common import WorkflowyHTTP
+        async with WorkflowyHTTP() as wf:
+            return await wf.read_note(handle)
+
+    def read(self, handle) -> tuple[str, str]:
+        return asyncio.run(self._read(handle))
+
+    async def _children(self, handle):
+        from oc_common import WorkflowyHTTP
+        async with WorkflowyHTTP() as wf:
+            return await wf.children(handle)  # accepts an Anchor Dock
+
+    def children(self, handle) -> list[dict]:
+        return asyncio.run(self._children(handle))
+
+    async def _capture(self, parent, name, note):
+        from oc_common import WorkflowyHTTP
+        from oc_seal import capture
+        async with WorkflowyHTTP() as wf:
+            handle, error = await capture(wf, parent, name, note)
+        if error:
+            raise RuntimeError(error)
+        return handle
+
+    def capture(self, parent, name, note) -> str:
+        return asyncio.run(self._capture(parent, name, note))
+
+    async def _append(self, handle, text):
+        from oc_common import WorkflowyHTTP
+        async with WorkflowyHTTP() as wf:
+            reply = await wf.call("node", "append_note", {"node_handle": handle, "text": text, "separator": "\n\n"})
+        value = json.loads(reply) if isinstance(reply, str) else reply
+        if not isinstance(value, dict) or not value.get("success"):
+            raise RuntimeError(f"Append was not acknowledged: {reply}")
+
+    def append(self, handle, text):
+        return asyncio.run(self._append(handle, text))
+
+    async def _replace_slots(self, handle, replacements):
+        from oc_common import WorkflowyHTTP
+        async with WorkflowyHTTP() as wf:
+            reply = await wf.call("node", "edit", {"node_handle": handle, "diff": "none",
+                "note_edits": [{"search": token, "replace": value, "replace_all": True}
+                               for token, value in replacements.items()]})
+        value = json.loads(reply) if isinstance(reply, str) else reply
+        if not isinstance(value, dict) or not value.get("success"):
+            raise RuntimeError(f"Audit slot replacement was not acknowledged: {reply}")
+        edits = value.get("edit_results")
+        if not isinstance(edits, list) or len(edits) != len(replacements):
+            raise RuntimeError("The audit slot replacement's match ledger is unavailable")
+        return all(entry.get("matched") for entry in edits)
+
+    def replace_slots(self, handle, replacements):
+        return asyncio.run(self._replace_slots(handle, replacements))
+
+    def validate_agent(self, agent: str) -> None:
+        import oc_backend
+        import oc_quick
+        import oc_seat
+        # No relay-owned agent roster. These are the existing admission paths.
+        if oc_seat.seat_backend(agent, None) == "claude":
+            try:
+                oc_seat.validate_claude_quick(agent)
+            except oc_backend.SeatError as exc:
+                if exc.exit_code not in (6, 7):
+                    raise
+                # Model/prompt identity was already checked. The actual start
+                # still runs the same quota/cap guard and reports start_refused.
+                print(f"Admission at start: {exc}")
+        else:
+            oc_quick.check_runtimes(agent, oc_seat.agent_model(agent), oc_seat.agent_variant(agent) or "")
+
+    def start_leg(self, agent, socket, program, role) -> str:
+        import oc_seat
+        return oc_seat.start_quick(agent=agent, socket=socket, program=program, launcher="oc_relay",
+                                   row={"step-up implementer": "IMPL.step_up", "finder": "AUDIT_IMPL.findings",
+                                        "adjudicator": "AUDIT_IMPL.adjudicator"}.get(role, "IMPL.primary"))
+
+    def find_session(self, socket) -> Evidence:
+        import oc_seat
+        import oc_stamp
+        try:
+            target = oc_stamp.ap_handle(socket)
+            sessions = [s for s in oc_seat.oc_sessions()
+                        if oc_stamp.ap_handle((s.get("metadata") or {}).get("socket")) == target]
+            sessions += oc_seat.oc_claude.sessions_on_socket(socket)
+            def created(s):
+                return (s.get("time") or {}).get("created", 0) or s.get("created", 0) * 1000
+            newest = max(sessions, key=created, default={})
+            return known(newest.get("execution_id") or newest.get("id"))
+        except Exception as exc:
+            return Evidence("unknown", detail=f"Session lookup failed: {exc}")
+
+    def wait_leg(self, sid) -> tuple[int, str]:
+        import oc_seat
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                code = oc_seat.wait_any(sid, max_s=5, tail=0)
+            return code, output.getvalue()
+        except SystemExit as exc:
+            return (exc.code if isinstance(exc.code, int) else 1), output.getvalue() + str(exc)
+        except Exception as exc:
+            return 5, output.getvalue() + f"Seat observation failed: {exc}"
+
+    def resume_leg(self, leg, message, on_scope, on_observation, stall_minutes):
+        """Call the actual resume owner once; W2 observes its native scoped wait."""
+        import oc_seat
+        import oc_backend
+        args = ResumeNamespace(on_scope, sid=leg["session"], socket=leg["socket"],
+            row="IMPL.step_up" if leg["header"]["role"] == "step-up implementer" else "IMPL.primary",
+            timeout=540, force=False, check_only=False, extend=False, no_wait=False,
+            window=None, land_by=None, model=None, variant=None, message=message, sender=("oc_relay", "script"))
+        done, answer, output = threading.Event(), {}, io.StringIO()
+        def run():
+            try:
+                with contextlib.redirect_stdout(ThreadOutput(output, sys.stdout)), \
+                        contextlib.redirect_stderr(ThreadOutput(output, sys.stderr)):
+                    answer["code"] = oc_seat.cmd_resume(args)
+                answer["guard_refused"] = answer["code"] == 3
+            except (SystemExit, oc_backend.SeatError) as exc:
+                answer.update(code=getattr(exc, "exit_code", 1), guard_refused=True, error=str(exc))
+            except Exception as exc:
+                answer.update(code=5, guard_refused=False, error=f"Resume observation failed: {exc}")
+            finally:
+                done.set()
+        threading.Thread(target=run, daemon=True).start()
+        while not done.wait(5):
+            observed = self.stall(leg["session"], stall_minutes)
+            on_observation(observed)
+            if observed.status == "available" and observed.value["stalled"]:
+                return {"code": 3, "stalled": observed.value, "text": output.getvalue(), "guard_refused": False}
+        answer["text"] = output.getvalue() + answer.get("error", "")
+        return answer
+
+    def wait_back(self, sid, scope) -> tuple[int, str]:
+        """Continue only the existing owner's exported scope, never send again."""
+        import oc_seat
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                code = (oc_seat.do_wait(sid, 5, after=scope["after"], tail=0) if scope["backend"] == "opencode"
+                        else oc_seat.oc_claude.wait(scope["sid"], max_s=5, tail=0))
+            if code == 0:
+                # A persisted pre-send scope is not proof of a new completed turn.
+                if scope["backend"] == "opencode":
+                    session = oc_seat.oc_get(f"/api/session/{sid}", timeout=20)
+                    turns = oc_seat.split_session_turns(session, oc_seat.oc_messages(sid))[0]
+                    if len(turns) <= scope["after"]:
+                        return 5, "The BACK's scoped turn has not been observed; no resend"
+                else:
+                    current = oc_seat.oc_claude.status(scope["sid"])
+                    if current.get("last_input_uuid") == scope.get("prior_input_uuid"):
+                        return 5, "The BACK's acknowledged input has not been observed; no resend"
+            return code, output.getvalue()
+        except SystemExit as exc:
+            return (exc.code if isinstance(exc.code, int) else 1), output.getvalue() + str(exc)
+        except Exception as exc:
+            return 5, output.getvalue() + f"Scoped BACK observation failed: {exc}"
+
+    def ledger(self, sid: str, started: str, worktree: str, scratch: str, *, roots=None, _attempt=0) -> Evidence:
+        """The approved shared build, then only this leg's transitive session rows."""
+        from usage_db_store import DEFAULT_DB
+        from urllib.parse import quote
+        path = Path(os.environ.get("OC_USAGE_DB", str(DEFAULT_DB))).expanduser().resolve()
+        roots = list(dict.fromkeys(roots or [sid]))
+        requested_at = time.time()
+        command = ["bash", str(Path(__file__).with_name("oc.sh")), "usage_db", "build", "--since", started]
+        try:
+            for attempt in range(_attempt, 2):
+                result = subprocess.run(command, capture_output=True, text=True)
+                error = result.stdout + result.stderr
+                collision = "database is locked" in error.lower() or "database table is locked" in error.lower()
+                if result.returncode == 0 or not collision or attempt:
+                    break
+            if result.returncode:
+                raise OSError(f"Ledger build exited {result.returncode}: {error.strip()}")
+            with sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=60) as db:
+                db.row_factory = sqlite3.Row
+                build = db.execute("SELECT receipt, completed_at FROM builds WHERE started_at>=? "
+                                   "ORDER BY id DESC LIMIT 1", (requested_at,)).fetchone()
+                if build is None:
+                    raise OSError("The completed ledger refresh receipt is unavailable")
+                receipt = json.loads(build["receipt"])
+                turns = receipt.get("turns") or {}
+                warnings = turns.get("warnings") or {}
+                if turns.get("failure") or warnings.get("session_failures") or warnings.get("unreadable_sources"):
+                    raise OSError(f"The ledger refresh recorded a turns failure: {turns}")
+                if receipt.get("since", float("inf")) > datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp():
+                    raise OSError("The ledger refresh does not cover the leg's first start")
+                seed = " UNION ".join("SELECT ?" for _ in roots)
+                sessions = [dict(row) for row in db.execute(
+                    f"WITH RECURSIVE roots(id) AS ({seed}), family(id) AS (SELECT id FROM roots UNION "
+                    "SELECT s.id FROM sessions s JOIN family f ON s.parent_session=f.id) "
+                    "SELECT * FROM sessions WHERE id IN family", roots)]
+                if not any(row["id"] == sid for row in sessions):
+                    raise OSError("The leg's session is missing from the refreshed ledger")
+                ids = [row["id"] for row in sessions]
+                placeholders = ",".join("?" for _ in ids)
+                calls = [dict(row) for row in db.execute(
+                    f"SELECT * FROM calls WHERE session_id IN ({placeholders}) ORDER BY timestamp,id", ids)]
+                tools = [dict(row) for row in db.execute(
+                    f"SELECT * FROM tool_calls WHERE session_id IN ({placeholders}) ORDER BY started_at,id", ids)]
+                by_id = {row["id"]: row for row in sessions}
+                for tool in tools:
+                    tool["backend"] = by_id[tool["session_id"]]["backend"]
+                    for key in ("input", "edited_paths"):
+                        if tool.get(key):
+                            tool[key] = json.loads(tool[key]) if isinstance(tool[key], str) else tool[key]
+                owners = self.process_owners(tools, worktree) if any(
+                    killed_pids(*((command_input(t)[0], command_input(t)[1] or worktree))) for t in tools) else {}
+                return known({"sessions": sessions, "calls": calls, "tools": tools, "worktree": worktree,
+                              "scratch": scratch, "backend": by_id[sid]["backend"], "process_owners": owners,
+                              "refresh": receipt, "refreshed_at": build["completed_at"]})
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+            if _attempt == 0 and locals().get("attempt", 0) == 0 and (
+                    "database is locked" in str(exc).lower() or "database table is locked" in str(exc).lower()):
+                return self.ledger(sid, started, worktree, scratch, roots=roots, _attempt=1)
+            return Evidence("unknown", detail=f"Ledger refresh or read failed: {exc}")
+
+    def process_owners(self, tools, worktree) -> dict:
+        import oc_seat
+        import urllib.parse
+        wanted = {pid for t in tools for pid in killed_pids(command_input(t)[0], command_input(t)[1] or worktree)}
+        owners = {}
+        try:
+            locations = oc_seat.oc_get("/api/debug/location", timeout=10)
+            if not isinstance(locations, list):
+                return owners
+            for location in locations:
+                shells = oc_seat.oc_get("/api/shell?" + urllib.parse.urlencode(
+                    {"location[directory]": location["directory"]}), timeout=10)
+                for shell in shells if isinstance(shells, list) else []:
+                    pid = shell.get("pid")
+                    if pid not in wanted:
+                        continue
+                    # Do not use a later PID reuse as evidence about an earlier kill.
+                    kill_times = [t.get("started_at") for t in tools if pid in killed_pids(
+                        command_input(t)[0], command_input(t)[1] or worktree)]
+                    began = (shell.get("time") or {}).get("started")
+                    if isinstance(began, (int, float)) and any(
+                            isinstance(at, (int, float)) and began / 1000 <= at for at in kill_times):
+                        owners[str(pid)] = (shell.get("metadata") or {}).get("sessionID")
+        except Exception:
+            pass  # The scan records unknown for every ownership fact not obtained.
+        return owners
+
+    def run_claim(self, item: dict, git: Evidence, worktree: str) -> Evidence:
+        if git.status != "available" or not git.value.get("head"):
+            return Evidence("unknown", detail="The claim's head could not be read")
+        current = git_facts(worktree, git.value["head"])
+        if (current.status != "available" or not current.value.get("clean")
+                or current.value["head"] != git.value["head"] or current.value["tree"] != git.value["tree"]):
+            return Evidence("unknown", detail="The worktree is not clean at the leg's head; no claim command ran")
+        return run_command(item["run"], worktree)
+
+    def prescreen_worktrees(self, worktree: str, paths: dict, facts: Evidence) -> Evidence:
+        """Only constructions here; all git observations come from git_facts."""
+        if facts.status != "available":
+            return Evidence("unknown", detail=facts.detail)
+        def git(directory, *args):
+            result = subprocess.run(["git", "-C", str(directory), *args], capture_output=True, text=True)
+            if result.returncode:
+                raise OSError(result.stderr.strip() or f"git {args[0]} exited {result.returncode}")
+        data = facts.value
+        try:
+            git(worktree, "worktree", "add", "--detach", paths["open_worktree"], data["head"])
+            git(worktree, "worktree", "add", "--detach", paths["blind_worktree"], data["head"])
+            blind = paths["blind_worktree"]
+            if data["restore_tests"]:
+                git(blind, "restore", f"--source={data['base']}", "--staged", "--worktree", "--",
+                    *[f":(literal){path}" for path in data["restore_tests"]])
+            if data["remove_tests"]:
+                git(blind, "rm", "--ignore-unmatch", "--", *[f":(literal){path}" for path in data["remove_tests"]])
+            # The finder can branch and commit immediately, with no restoration
+            # edits mixed into its Phase 1 tests. This commit is local only.
+            git(blind, "-c", "user.name=Relay pre-screen", "-c", "user.email=relay@example.invalid",
+                "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "Blind pre-screen start")
+            return known({"blind_start": "Local detached commit with base test bytes"})
+        except (OSError, ValueError) as exc:
+            return Evidence("unknown", detail=f"Pre-screen worktree construction failed: {exc}")
+
+    def run_prescreen(self, command: str, worktree: str) -> Evidence:
+        return run_command(command, worktree)
+
+    def first_turn_error(self, sid: str) -> Evidence:
+        """Use native terminal error fields, never the wording of a tool error."""
+        import oc_seat
+        import oc_client
+        try:
+            if sid.startswith("cc-"):
+                import oc_claude_view
+                state = oc_seat.oc_claude.status(sid)
+                return claude_first_error(state.get("last_result"), oc_claude_view.messages(sid))
+            return opencode_first_error(oc_seat.oc_messages(sid))
+        except Exception as exc:
+            return Evidence("unknown", detail=f"First-turn provider evidence could not be read: {exc}")
+    def stall(self, sid, minutes) -> Evidence:
+        import oc_seat
+        try:
+            if sid.startswith("cc-"):
+                import oc_claude_view
+                status = oc_seat.oc_claude.status(sid)
+                record = status["record"]
+                path = oc_claude_view.transcript_path(sid, record)
+                if path is None:
+                    raise OSError("The Claude transcript is unavailable")
+                records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                result = claude_stall(record, records, now=time.time(), minutes=minutes)
+                result["seat_phase"] = {"phase": status["phase"], "reasons": status["reasons"]}
+            else:
+                session = oc_seat.oc_get(f"/api/session/{sid}", timeout=20)
+                active = oc_seat.oc_get("/api/session/active", timeout=20)
+                if not isinstance(active, dict):
+                    raise ValueError("Unexpected active-session mapping")
+                result = opencode_stall(session, oc_seat.oc_messages(sid), active,
+                                        oc_seat.own_shells(sid, session), now=time.time(), minutes=minutes)
+                # Proxy facts are supporting evidence only, never the predicate.
+                if result["stalled"]:
+                    import oc_relay_marker
+                    try:
+                        result["relay_marker"] = oc_relay_marker.relay_marker(oc_seat.proxy_retry_state(sid), sid)
+                    except Exception as exc:
+                        result["relay_marker"] = f"unknown: proxy evidence read failed: {exc}"
+            return known(result)
+        except Exception as exc:
+            return Evidence("unknown", detail=f"Stall observation failed: {exc}")
+
+
+def opencode_first_error(messages: list[dict]) -> Evidence:
+    import oc_client
+    import oc_seat
+    if any(oc_client.msg_tools(message) for message in messages):
+        return known(False)
+    idles = [message for message in messages if oc_client.msg_type(message) == "idle"]
+    if len(idles) != 1 or oc_seat.outcome_of(messages) != "failed":
+        return known(False)
+    assistants = [message for message in messages if oc_client.msg_type(message) == "assistant"]
+    latest = assistants[-1] if assistants else idles[-1]
+    error = latest.get("error") or idles[-1].get("error")
+    if isinstance(error, dict) and str(error.get("type", "")).startswith("provider.") and (
+            not assistants or latest.get("finish") == "error"):
+        return Evidence("available", True, f"{error['type']}: {error.get('message', '')}")
+    return known(False)
+
+
+def claude_first_error(result: dict | None, messages: list[dict]) -> Evidence:
+    import oc_client
+    if not result or not (result.get("is_error") and result.get("terminal_error")):
+        return known(False)
+    # These are the host's provider-specific categories; context, budget,
+    # configuration, unknown and authorized interrupts are not inferred to be one.
+    if result.get("category") not in ("capacity_quota", "native_api", "auth", "financial_entitlement"):
+        return known(False)
+    if any(oc_client.msg_tools(message) for message in messages):
+        return known(False)
+    users = [message for message in messages if oc_client.msg_type(message) == "user"]
+    if not users or not users[0].get("id"):
+        return Evidence("unknown", detail="The first Claude input id is unavailable")
+    answered = result.get("user_message_uuids") or [result.get("user_message_uuid")]
+    if users[0]["id"] not in answered:
+        return known(False)
+    if any(message.get("finish") == "stop" for message in messages if oc_client.msg_type(message) == "assistant"):
+        return known(False)
+    return Evidence("available", True, f"{result['category']}: {result.get('terminal_reason') or result.get('subtype')}")
+
+
+def agent_list(value: str) -> list[str]:
+    agents = [entry.strip() for entry in value.split(",") if entry.strip()]
+    require(bool(agents), "--agent must name an ordered list")
+    return agents
+
+
+def cast_from_args(args) -> dict:
+    return {"step_down": agent_list(args.agent), "step_up": None if args.step_up_agent in (None, "none") else args.step_up_agent,
+            "implementer": args.implementer_agent, "finder": args.finder_agent, "adjudicator": args.adjudicator_agent}
+
+
+def validate_cast(cast: dict, runtime: Runtime) -> None:
+    for agent in dict.fromkeys(cast["step_down"] + [
+            a for key, a in cast.items() if key != "step_down" and a is not None]):
+        runtime.validate_agent(agent)
+
+
+def validate_start(args, runtime: Runtime) -> dict:
+    """Read and validate every arming input before a leg can be started."""
+    require(bool(args.audit) != bool(args.round), "Give exactly one of --audit and --round")
+    require(1 <= args.legs <= 4, "--legs is between 1 and 4")
+    require(not (args.lump and args.lump_with), "--lump and --lump-with are alternatives")
+    require(bool(args.audit) or not (args.lump or args.lump_with or args.overlap),
+            "Lumping and overlap use --audit")
+    runtime.read(args.series)
+    children = runtime.children(args.series)
+    first = []
+    for child in children:
+        name, note = runtime.read(child["uuid"])
+        try:
+            block = parse_leg_header(note)
+        except FormError:
+            continue
+        if block["series_leg"]["leg"] == 1:
+            first.append((child["uuid"], name, block["series_leg"]))
+    require(len(first) == 1, "The series dock must contain its first leg header")
+    socket, _, h = first[0]
+    require(h["program"] == args.program, "The first leg header names a different program")
+    _, prompt = runtime.read(h["standing_prompt"]["ap"])
+    parsed = parse_piece_block(prompt)
+    standing_lines(prompt)
+    digest = prompt_sha256(prompt)
+    if digest != h["standing_prompt"]["sha256"]:
+        print(f"Standing prompt sha256: {digest}", flush=True)
+        raise FormError("The first header's standing prompt sha256 differs")
+    selected = next_seat(parsed["pieces"], set())
+    require(h["pieces"] == selected["pieces"] and h["role"] == selected["role"],
+            "The first header's pieces and role must equal the next-seat run")
+    cast = cast_from_args(args)
+    require(cast["implementer"] is not None or not any(p["id"] == "P0" or p["route"] == "frontier"
+                                                    for p in parsed["pieces"]),
+            "--implementer-agent is required for P0 or a frontier piece")
+    audit_sockets = {}
+    if args.audit:
+        require(bool(args.finder_agent and args.adjudicator_agent), "--audit needs both audit agents")
+        import oc_seat
+        runtime.read(args.audit)
+        for child in runtime.children(args.audit):
+            name, note = runtime.read(child["uuid"])
+            role = oc_seat.title_role(name, note)
+            key = {"FINDINGS AUDITOR": "finder", "ADJUDICATOR": "adjudicator"}.get(role)
+            if key:
+                require(all(token in note for token in ("‹relay:base›", "‹relay:head›", "‹relay:prescreen›")),
+                        f"The {key} socket is missing an audit slot token")
+                audit_sockets[key] = child["uuid"]
+        require(set(audit_sockets) == {"finder", "adjudicator"}, "The audit dock needs both prepared audit sockets")
+    if args.lump_with:
+        prior = SeriesStore(args.lump_with).read()
+        require(prior.get("audit", {}).get("verdict") == "deferred", "--lump-with requires a deferred series audit")
+    validate_cast(cast, runtime)
+    worktree = str(Path(args.worktree or os.getcwd()).expanduser().resolve())
+    base = git_facts(worktree, None, acceptance_files=parsed["series"]["acceptance_files"],
+                     baseline_worktree=not any(p["id"] == "P0" for p in parsed["pieces"]))
+    options = vars(args).copy()
+    options["worktree"] = worktree
+    options["scratch"] = str(Path(args.scratch).expanduser()) if args.scratch else f"/tmp/opencode/{series_core(args.program)}"
+    return {"schema": "relay-series/1", "revision": 0, "series": f"[ap:{series_core(args.series)}]",
+            "program": args.program, "unit": h["unit"], "n": h["series"], "standing_prompt": h["standing_prompt"],
+            "clause": h["clause"], "plan": parsed, "options": options, "cast": cast, "audit_sockets": audit_sockets,
+            "base": base.value["head"] if base.status == "available" else None,
+            "head": base.value["head"] if base.status == "available" else None,
+            "initial_git": {"status": base.status, "detail": base.detail},
+            "acceptance_baselines": (None if any(p["id"] == "P0" for p in parsed["pieces"])
+                                     else acceptance_baselines(parsed, base)),
+            "audit": {"verdict": "none"}, "prescreen": None,
+            "lumped_records": [prior] if args.lump_with else [],
+            "done": [], "spills": {}, "pending": {}, "addenda": [], "flags": [],
+            "cancel_requested": False, "ruling": None, "outcome": None, "report": None, "created": utc_now(),
+            "ownerPid": None, "ownerStart": None,
+            "legs": [{"leg": 1, "socket": socket, "header": h, "session": None, "phase": "prepared",
+                      "prior_done": [], "prior_spills": {}, "prior_pending": {}, "agent": None,
+                       "start": None, "end": None, "checks": []}]}
+
+
+def receipt_evidence(note: Evidence, runner: str) -> Evidence:
+    if note.status != "available":
+        return Evidence("unknown", detail="The socket's receipt citations could not be read")
+    paths = re.findall(r"(?im)^\s*(?:[-*]\s*)?receipt(?: file)?\s*[:→]\s*[`'\"]?([^`'\"\n]+\.json)", note.value)
+    if not paths:
+        return Evidence("n/a", detail="The companion runner writes no tree receipt") if "scripts/run_tests.sh" in runner else Evidence(
+            "unknown", detail="No tree receipt can be read for the configured runner")
+    trees = []
+    try:
+        for path in paths:
+            data = json.loads(Path(path.strip()).read_text(encoding="utf-8"))
+            tree = data.get("tree_hash") or data.get("tree")
+            if not isinstance(tree, str):
+                raise ValueError(f"No tree hash in the cited receipt: {path}")
+            trees.append(tree)
+        return known(trees)
+    except (OSError, ValueError, TypeError) as exc:
+        return Evidence("unknown", detail=f"Receipt read failed: {exc}")
+
+
+def token_total(calls: list[dict]) -> int | None:
+    values = [call.get(key) for call in calls for key in ("input_uncached", "cache_read", "cache_write", "output")]
+    return sum(values) if all(isinstance(n, int) for n in values) else None
+
+
+def run_command(command: str, worktree: str) -> Evidence:
+    """One command runner for C8 and the pre-screen, with no relay timeout."""
+    began = time.time()
+    try:
+        result = subprocess.run(["bash", "-c", command], cwd=worktree, capture_output=True, text=True)
+    except (OSError, UnicodeError) as exc:
+        return Evidence("unknown", detail=f"The command could not be read: {exc}")
+    return known({"run": command, "exit": result.returncode, "stdout": result.stdout,
+                  "stderr": result.stderr, "started_at": began, "ended_at": time.time()})
+
+
+# @beacon[
+#   id=oc-relay@build_facts,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Builds machine facts for the leg and its helper closure from a fresh ledger and the sole git reader.,
+# ]
+def build_facts(ctx: Landing, leg: dict) -> dict:
+    facts = {"leg": leg["leg"], "ledger": evidence_record(ctx.ledger), "git": evidence_record(ctx.git),
+             "receipts": evidence_record(ctx.receipts), "sessions": None, "totals": None, "tests": None,
+             "last_errors": None, "claims": [], "attempts": leg.get("attempts", [])}
+    if ctx.ledger.status != "available":
+        return facts
+    data = ctx.ledger.value
+    sessions = []
+    for session in data["sessions"]:
+        calls = [call for call in data["calls"] if call["session_id"] == session["id"]]
+        last = calls[-1] if calls else {}
+        sessions.append({"id": session["id"], "backend": session["backend"], "agent": session.get("agent"),
+                         "start": session.get("first_call"), "end": session.get("last_call"), "calls": len(calls),
+                         "tokens": token_total(calls), "context": (last.get("context_tokens") if last.get("context_tokens") is not None
+                                                                  else session.get("loaded_context"))})
+    tests = []
+    errors = []
+    for tool in data["tools"]:
+        if tool.get("class") == "tests":
+            tests.append({"id": tool["id"], "session": tool["session_id"], "run": command_input(tool)[0],
+                          "started_at": tool.get("started_at"), "ended_at": tool.get("ended_at"),
+                          "exit_code": "n/a" if tool.get("backend") == "claude" else (
+                              tool["exit_code"] if tool.get("exit_code") is not None else "unknown")})
+        if tool.get("exit_status") and (tool.get("exit_code") not in (None, 0) or tool["exit_status"] == "error"):
+            errors.append(str(tool["exit_status"]).splitlines()[0])
+    errors += [str(call["error_code"]).splitlines()[0] for call in data["calls"] if call.get("error_code")]
+    facts.update(sessions=sessions, totals={"calls": len(data["calls"]), "tokens": token_total(data["calls"])},
+                 tests=tests, last_errors=errors, refreshed_at=data["refreshed_at"])
+    # Raw rows remain in the state for the checks; the appended facts carry the required measured projection.
+    facts["ledger"] = {"status": "available", "detail": "", "refresh": data.get("refresh")}
+    return facts
+
+
+def append_evaluation_facts(store: SeriesStore, runtime: Runtime, leg: dict, payload: dict, result: dict) -> None:
+    pending = leg["evaluation_pending"]
+    facts = copy.deepcopy(payload)
+    facts.update(evaluation=pending["number"], checks=result["checks"])
+    pending.update(facts=facts, result=result)
+    save_leg(store, leg)
+    text = "```yaml\n" + yaml.safe_dump({"facts": facts}, sort_keys=False, allow_unicode=True) + "```\n"
+    _, note = runtime.read(leg["socket"])
+    if text not in note:
+        runtime.append(leg["socket"], text)
+    pending["written"] = True
+    leg["facts"] = facts
+    save_leg(store, leg)
+
+
+# @beacon[
+#   id=oc-relay@start,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Validates and arms one locked series then detaches its owner or runs it in the test foreground.,
+# ]
+def start(args, *, runtime: Runtime | None = None) -> int:
+    runtime = runtime or Runtime()
+    store = SeriesStore(args.series)
+    # Validation is read-only; the series lock serializes competing arms and resumes.
+    state = validate_start(args, runtime)
+    with store.locked() as lock:
+        require(store._load(lock) is None, "This series is already armed; use relay resume")
+        if args.foreground:
+            state["ownerPid"], state["ownerStart"] = os.getpid(), process_start(os.getpid())
+            store._save(lock, state)
+        else:
+            store._save(lock, state)
+            state["ownerPid"], state["ownerStart"] = spawn_owner(store)
+            store._save(lock, state)
+    if args.foreground:
+        return owner(store, runtime=runtime)
+    print(f'Relay armed: {store.series}\nbash {Path(__file__).with_name("oc.sh")} relay wait --series "{store.series}" --max 6900',
+          flush=True)
+    return 0
+
+
+def report_records(state: dict) -> list[dict]:
+    return [*state.get("lumped_records", []), state]
+
+
+def report_payload(state: dict, outcome: dict) -> dict:
+    if state.get("lumped_records"):
+        # Project both records through the existing report writer, not a second
+        # report schema. The source series is kept on every combined row.
+        state = copy.deepcopy(state)
+        records = report_records(state)
+        state["legs"] = [{**leg, "source_series": record["series"]} for record in records for leg in record["legs"]]
+        state["plan"]["pieces"] = [{**piece, "source_series": record["series"]} for record in records
+                                   for piece in record["plan"]["pieces"]]
+        state["spills"] = {pid: sum(record["spills"].get(pid, 0) for record in records)
+                           for record in records for pid in record["spills"]}
+        state["flags"] = [{**flag, "series": record["series"]} for record in records for flag in record["flags"]]
+        state["base"] = (state.get("prescreen_run") or {}).get("base") or records[0]["base"]
+    legs = []
+    for leg in state["legs"]:
+        value = leg.get("addendum") or {}
+        facts = leg.get("git") or {}
+        measured = leg.get("facts") or {}
+        sessions = measured.get("sessions")
+        totals = measured.get("totals") or {}
+        tests = measured.get("tests")
+        coded = [t["exit_code"] for t in tests or []]
+        tally = ({"passed": sum(code == 0 for code in coded), "failed": sum(isinstance(code, int) and code != 0 for code in coded)}
+                 if tests is not None and all(isinstance(code, int) for code in coded) else {"passed": "n/a", "failed": "n/a"})
+        legs.append({"leg": leg["leg"], "socket": leg["socket"], "session": leg["session"],
+                     "helpers": [s["id"] for s in sessions if s["id"] not in leg.get("own_sessions", [leg["session"]])]
+                                if sessions is not None else None,
+                     "agent": leg["agent"], "role": leg["header"]["role"], "start": leg["start"], "end": leg["end"],
+                     "calls": totals.get("calls"), "tokens": totals.get("tokens"), "landing": leg.get("landing", value.get("landing")),
+                     "pieces_done": value.get("pieces_done"), "confidence": value.get("confidence"),
+                     "flag": value.get("flag"), "head": facts.get("head"), "tests": tally,
+                      "checks": leg["checks"], "attempts": leg.get("attempts", []), "switches": leg.get("switches", [])})
+        if leg.get("source_series"):
+            legs[-1]["series"] = leg["source_series"]
+    pieces = []
+    for piece in state["plan"]["pieces"]:
+        relevant = [leg.get("addendum") or {} for leg in state["legs"]
+                    if piece["id"] in (leg.get("addendum") or {}).get("pieces_done", []) and
+                    (not piece.get("source_series") or leg.get("source_series") == piece["source_series"])]
+        pieces.append({"id": piece["id"], "risk": piece["risk"], "spills": state["spills"].get(piece["id"], 0),
+                       "confidence": relevant[-1]["confidence"] if relevant else None,
+                       "done_when_unsure": [item for value in relevant for item in value["done_when_unsure"]],
+                       "departures": sum(len(value["departures"]) for value in relevant),
+                        "step_up": piece["id"] in state["pending"], "verdict_findings": None, "departures_reversed": None})
+        if piece.get("source_series"):
+            pieces[-1]["series"] = piece["source_series"]
+    judgment = []
+    for leg in state["legs"]:
+        if value := leg.get("addendum"):
+            judgment.append({"leg": leg["leg"], **{field: value[field] for field in (
+                "new_facts", "dead_ends", "stale", "doubts", "departures", "flag_detail")}})
+            if leg.get("source_series"):
+                judgment[-1]["series"] = leg["source_series"]
+    facts = state.get("series_git") or {}
+    return {"series_report": {
+        "series": {"program": state["program"], "unit": state["unit"], "n": state["n"],
+                   "standing_prompt": state["standing_prompt"], "base": state["base"], "head": state["head"],
+                   "lumped_with": state["options"].get("lump_with")},
+        "cast": {**state["cast"], "step_down": state["cast"]["step_down"][0],
+                 "step_up": state["cast"]["step_up"] or "none",
+                 "implementer": state["cast"]["implementer"] or "none"}, "legs": legs, "pieces": pieces,
+        "totals": {"diff_stat": facts.get("diff_stat"), "files": facts.get("files"),
+                   "spills": state["spills"], "stale": [s for j in judgment for s in j["stale"]],
+                   "dead_ends": [s for j in judgment for s in j["dead_ends"]], "flags": state["flags"]},
+        "judgment": judgment, "prescreen": state["prescreen"], "clean": state.get("clean", False),
+        "audit": {"verdict": state["audit"]["verdict"], "confidence": state["audit"].get("confidence"),
+                  "work_order_items": state["audit"].get("work_order_items", 0), "socket": state["audit"].get("socket")},
+        "exit": {"reason": outcome["reason"], "detail": outcome["detail"]}, "series_result": state.get("series_result"),
+         "pending_hand_up": state["pending"], "unstarted_step_ups": state.get("unstarted_step_ups", []),
+         "then": state["options"].get("then") or ""}}
+
+
+# @beacon[
+#   id=oc-relay@write_report,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Publishes the series report with measured legs pre-screen clean and title-only audit facts while recovering an acknowledged capture.,
+# ]
+def write_report(store: SeriesStore, runtime: Runtime, outcome: dict) -> str:
+    state = store.read()
+    payload = report_payload(state, outcome)
+    title = f"📊 Series report · S{state['n']} · {outcome['reason']}"
+    note = "```yaml\n" + yaml.safe_dump(payload, sort_keys=False, allow_unicode=True) + "```\n"
+    # Recover a capture acknowledged just before an owner died, without editing any node.
+    for child in runtime.children(state["series"]):
+        if title in child["name"]:
+            _, existing = runtime.read(child["uuid"])
+            if existing.strip() == note.strip():
+                return child["uuid"]
+    return runtime.capture(state["series"], title, note)
+
+
+def finish(store: SeriesStore, runtime: Runtime, reason: str, detail: str = "", code: int = 3) -> int:
+    outcome = {"code": code, "reason": reason, "detail": detail}
+    state = store.read()
+    pinned = state.get("prescreen_run") or {}
+    facts = git_facts(state["options"]["worktree"], pinned.get("base") or state["base"], head=pinned.get("head"))
+    def ending(current):
+        current["series_git"] = facts.value if facts.status == "available" else None
+        if facts.status == "unknown":
+            current["flags"].append({"id": "git", "status": "unknown", "detail": facts.detail})
+            current["clean"] = False
+        if code == 3:
+            current.setdefault("stops", []).append({**outcome, "at": utc_now()})
+            current["clean"] = False
+        current["outcome"] = outcome
+        current["ended"] = utc_now()
+    store.update(ending)
+    try:
+        handle = write_report(store, runtime, outcome)
+        complete_report_links(store, runtime, handle)
+        store.update(lambda current: current.update(report=handle))
+    except Exception as exc:
+        # Preserve the intended exit, and the write failure, for a later re-attach.
+        store.update(lambda current: current.update(report_error=f"Series report capture failed: {exc}"))
+    store.update(lambda current: current.update(ownerPid=None, ownerStart=None))
+    print_report_head(store.read())
+    return code
+
+
+AUDIT_TOKENS = ("‹relay:base›", "‹relay:head›", "‹relay:prescreen›")
+
+
+def findings_complete(note: str) -> bool:
+    rows = list(heading_rows(note))
+    starts = {name.casefold(): line for line, level, name in rows if level == 2 and name.casefold() in ("findings", "coverage")}
+    return {"findings", "coverage"} <= starts.keys() and not any(
+        line > min(starts.values()) and re.match(r"^(?:⚖️\s+)?PARTIAL\b", name, re.I) for line, _, name in rows)
+
+
+def verdict_title(name: str) -> dict | None:
+    """Read only GO or AMEND and its confidence, never the findings or the bar."""
+    match = re.search(r"⚖️\s+(GO|AMEND)\b.*?\bconf:\s*(high|med|low)\b", name)
+    return {"verdict": match[1], "confidence": match[2]} if match else None
+
+
+def work_order_count(runtime: Runtime, verdict: str) -> int | str:
+    """Count direct item nodes, or explicit Markdown item rows, without judging."""
+    try:
+        orders = [child for child in runtime.children(verdict) if re.search(r"\bWorkOrder\b", child["name"], re.I)]
+        count = 0
+        for order in orders:
+            children = runtime.children(order["uuid"])
+            if children:
+                count += len(children)
+                continue
+            _, note = runtime.read(order["uuid"])
+            numbered = re.findall(r"(?m)^\d+[.)]\s+\S", note)
+            if numbered:
+                count += len(numbered)
+            else:
+                items = [level for _, level, title in heading_rows(note)
+                         if re.match(r"(?:[A-Z]+[-.]?\d+|\d+[.)]?)\b", title)]
+                if items:
+                    count += items.count(min(items))
+                elif note.strip():
+                    return "unknown"
+        return count
+    except Exception:
+        return "unknown"
+
+
+def fill_audit_slots(store: SeriesStore, runtime: Runtime) -> int | None:
+    state = store.read()
+    progress = state["audit_progress"]
+    if progress.get("slots_filled"):
+        return None
+    def read_note(handle):
+        try:
+            return runtime.read(handle)[1]
+        except Exception as exc:
+            def unknown(current):
+                current["flags"].append({"id": "audit_slots", "status": "unknown",
+                                        "detail": f"The audit slot note could not be read: {exc}"})
+                current["clean"] = False
+            store.update(unknown)
+            raise
+    replacements = dict(zip(AUDIT_TOKENS, (state["prescreen_run"]["base"] or "unknown",
+                                         state["prescreen_run"]["head"] or "unknown", state["prescreen"])))
+    if not progress.get("slots"):
+        slots = {}
+        # Read both before replacing anything; a missing token starts no auditor.
+        for role in ("finder", "adjudicator"):
+            handle = state["audit_sockets"][role]
+            note = read_note(handle)
+            if not all(token in note for token in AUDIT_TOKENS):
+                return finish(store, runtime, "check_failed: audit_slots", f"The {role} socket is missing an audit slot token")
+            after = note
+            for token, value in replacements.items():
+                after = after.replace(token, value)
+            slots[role] = {"handle": handle, "after": after, "done": False}
+        progress["slots"] = slots
+        store.update(lambda current: current.update(audit_progress=progress))
+    for role, slot in progress["slots"].items():
+        if slot["done"]:
+            continue
+        live = read_note(slot["handle"])
+        if live != slot["after"]:
+            if not all(token in live for token in AUDIT_TOKENS):
+                return finish(store, runtime, "check_failed: audit_slots", f"The {role} socket is missing an audit slot token")
+            # The daemon changes only these exact strings, preserving all other
+            # live text even if the author edited it since our first read.
+            try:
+                matched = runtime.replace_slots(slot["handle"], replacements)
+            except Exception as exc:
+                def unknown(current):
+                    current["flags"].append({"id": "audit_slots", "status": "unknown",
+                                            "detail": f"The audit token edit acknowledgement could not be read: {exc}"})
+                    current["clean"] = False
+                store.update(unknown)
+                raise
+            if matched is False:
+                return finish(store, runtime, "check_failed: audit_slots", f"The {role} socket lost an audit slot token")
+        slot["done"] = True
+        store.update(lambda current: current.update(audit_progress=progress))
+    progress["slots_filled"] = True
+    store.update(lambda current: current.update(audit_progress=progress))
+    return None
+
+
+def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
+    """The existing start and wait adapters, with row W only and no new deadline."""
+    import oc_backend
+    while True:
+        state = store.read()
+        progress = state["audit_progress"]
+        run = progress.setdefault(role, {"phase": "prepared", "session": None})
+        if run["phase"] == "done":
+            return None
+        if not run["session"] and run["phase"] in ("starting", "refused"):
+            found = runtime.find_session(state["audit_sockets"][role])
+            if found.status == "unknown":
+                mapped = wait_mapping(5, text=found.detail, now=time.time(), unknown_since=run.get("unknown_since"),
+                                      unknown_minutes=state["options"]["unknown_minutes"])
+                run["unknown_since"] = (mapped.data or {}).get("unknown_since", run.get("unknown_since"))
+                store.update(lambda current: current.update(audit_progress=progress))
+                if mapped.status == "stop":
+                    return finish(store, runtime, mapped.reason, mapped.detail)
+                time.sleep(1)
+                continue
+            run["session"] = found.value
+            if not run["session"]:
+                run["phase"] = "prepared"
+        if not run["session"]:
+            # Read the cast at this start's intent, just as the leg owner does.
+            def claim(current):
+                if current["cancel_requested"]:
+                    return
+                run.update(phase="starting", agent=current["cast"][role], start=utc_now())
+                current["audit_progress"] = copy.deepcopy(progress)
+            state = store.update(claim)
+            if state["cancel_requested"]:
+                return finish(store, runtime, "cancelled", "No further auditor was started")
+            try:
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                    run["session"] = runtime.start_leg(run["agent"], state["audit_sockets"][role], state["program"], role)
+            except (SystemExit, oc_backend.SeatError) as exc:
+                run.update(phase="refused", detail=output.getvalue() + str(exc))
+                store.update(lambda current: current.update(audit_progress=progress))
+                return finish(store, runtime, "start_refused", run["detail"])
+            run["phase"] = "running"
+            store.update(lambda current: current.update(audit_progress=progress))
+        code, text = runtime.wait_leg(run["session"])
+        mapped = wait_mapping(code, text=text, now=time.time(), unknown_since=run.get("unknown_since"),
+                              unknown_minutes=state["options"]["unknown_minutes"])
+        run["unknown_since"] = (mapped.data or {}).get("unknown_since") if code == 5 else None
+        run["last_wait"] = {"code": code, "text": text, "check": mapped.record()}
+        if code == 0:
+            run.update(phase="done", end=utc_now())
+        store.update(lambda current: current.update(audit_progress=progress))
+        if mapped.status == "stop":
+            return finish(store, runtime, mapped.reason, mapped.detail)
+        if code == 0:
+            return None
+
+
+# @beacon[
+#   id=oc-relay@run_audit_pair,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Runs the native split pair only after complete Findings and Coverage marks failed reads unknown and reads the verdict title without judging.,
+# ]
+def run_audit_pair(store: SeriesStore, runtime: Runtime) -> int | None:
+    """Continue each recorded stage; incomplete or unreadable findings never advance."""
+    if (terminal := fill_audit_slots(store, runtime)) is not None:
+        return terminal
+    if (terminal := wait_auditor(store, runtime, "finder")) is not None:
+        return terminal
+    state = store.read()
+    try:
+        _, note = runtime.read(state["audit_sockets"]["finder"])
+    except Exception as exc:
+        store.update(lambda current: current["flags"].append(
+            {"id": "audit", "status": "unknown", "detail": f"The findings note could not be read: {exc}"}))
+        note = ""
+    if not findings_complete(note):
+        store.update(lambda current: current["audit_progress"].update(partial="finder"))
+        return finish(store, runtime, "check_failed: audit_partial", "The finder has not left complete Findings and Coverage")
+    if (terminal := wait_auditor(store, runtime, "adjudicator")) is not None:
+        return terminal
+    state = store.read()
+    try:
+        candidates = [(child, verdict_title(child["name"])) for child in runtime.children(state["options"]["audit"])]
+    except Exception as exc:
+        store.update(lambda current: current["flags"].append(
+            {"id": "audit", "status": "unknown", "detail": f"The verdict titles could not be read: {exc}"}))
+        candidates = []
+    parsed = next(((child, title) for child, title in reversed(candidates) if title), None)
+    if parsed is None:
+        store.update(lambda current: current["audit_progress"].update(partial="adjudicator"))
+        return finish(store, runtime, "check_failed: audit_partial", "No complete GO or AMEND verdict title is present")
+    child, title = parsed
+    count = work_order_count(runtime, child["uuid"])
+    def audited(current):
+        current["audit"] = {**title, "work_order_items": count, "socket": child["uuid"]}
+        current["audit_progress"]["complete"] = True
+        current["audit_progress"].pop("partial", None)
+        if count == "unknown":
+            current["flags"].append({"id": "audit", "status": "unknown", "detail": "The WorkOrder item count could not be read"})
+            current["clean"] = False
+    store.update(audited)
+    return None
+
+
+def contains_unknown(value) -> bool:
+    if isinstance(value, dict):
+        return value.get("status") == "unknown" or any(contains_unknown(item) for item in value.values())
+    return isinstance(value, list) and any(contains_unknown(item) for item in value)
+
+
+def series_clean(state: dict, screen: dict) -> bool:
+    if state.get("stops") or state["flags"] or (state.get("closing") or {}).get("code") == 3:
+        return False
+    if any((leg.get("addendum") or {}).get("confidence") == "low" for leg in state["legs"]):
+        return False
+    return not contains_unknown(screen) and all(item.get("result") == "green" for item in
+        screen["sections"]["done_when_trace"]["items"] if item["kind"] in ("test", "check"))
+
+
+# @beacon[
+#   id=oc-relay@complete_report_links,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Completes a deferred audit with one Superseded by line or settles a lumped first series through its own state and lock only.,
+# ]
+def complete_report_links(store: SeriesStore, runtime: Runtime, report: str) -> None:
+    """The only edits to prior evidence are the contract's two completion writes."""
+    state = store.read()
+    deferred = state.get("deferred_audit")
+    if deferred and not deferred.get("superseded_by") and state["audit"]["verdict"] in ("GO", "AMEND"):
+        earlier = deferred["report"]
+        line = f"Superseded by {report}"
+        _, note = runtime.read(earlier)
+        if line not in note.splitlines():
+            runtime.append(earlier, line)
+        store.update(lambda current: current["deferred_audit"].update(superseded_by=report))
+    if state["options"].get("lump_with") and state["audit"]["verdict"] in ("GO", "AMEND"):
+        prior = SeriesStore(state["options"]["lump_with"])
+        def covered(current):
+            current["audit"] = {**copy.deepcopy(state["audit"]),
+                                "covered_by": {"series": state["series"], "report": report}}
+        prior.update(covered)
+
+
+def interim_report(store: SeriesStore, runtime: Runtime) -> None:
+    state = store.read()
+    if not state.get("interim_return"):
+        outcome = {"code": 0, "reason": "audit_running", "detail": "The clean series audit is running"}
+        store.update(lambda current: current.update(
+            audit={"verdict": "running"}, interim_return={"outcome": outcome, "report": None, "consumed": False}))
+    state = store.read()
+    if not state["interim_return"]["report"]:
+        handle = write_report(store, runtime, state["interim_return"]["outcome"])
+        store.update(lambda current: current["interim_return"].update(report=handle))
+
+
+# @beacon[
+#   id=oc-relay@close_series,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Journals the pre-screen and audit route including clean deferral combined records the once-only interim return and audited cap completion.,
+# ]
+def close_series(store: SeriesStore, runtime: Runtime, *, reason="series_done", detail="The series reached its end", code=0) -> int:
+    state = store.read()
+    if not state.get("closing"):
+        store.update(lambda current: current.update(closing={"reason": reason, "detail": detail, "code": code},
+                                                    audit_progress={}))
+    state = store.read()
+    if not state.get("prescreen_run"):
+        result = build_prescreen(state, runtime, records=report_records(state),
+                                 base=report_records(state)[0]["base"])
+        store.update(lambda current: current.update(prescreen_run=result, prescreen=result["handle"],
+                                                    clean=series_clean(current, result)))
+    state = store.read()
+    if (state["options"].get("lump") == "first" and state["clean"]
+            and not state["options"].get("audit_deferred")):
+        store.update(lambda current: current.update(audit={"verdict": "deferred"}))
+        closing = state["closing"]
+        return finish(store, runtime, closing["reason"], closing["detail"], closing["code"])
+    if (state["options"].get("overlap") and state["clean"] and state["options"].get("audit")
+            and not state["audit_progress"].get("complete")):
+        interim_report(store, runtime)
+    if state["options"].get("audit") and not state["audit_progress"].get("complete"):
+        if (terminal := run_audit_pair(store, runtime)) is not None:
+            return terminal
+    closing = store.read()["closing"]
+    return finish(store, runtime, closing["reason"], closing["detail"], closing["code"])
+
+
+def print_report_head(state: dict) -> None:
+    outcome = state.get("outcome")
+    if outcome:
+        print(f"{outcome['reason']}: {outcome['detail']}", flush=True)
+        print(f"Series report: {state.get('report') or 'unknown'} · series {state['series']}", flush=True)
+        if covered := state.get("audit", {}).get("covered_by"):
+            print(f"Audit covered by {covered['series']} · report {covered['report']}", flush=True)
+        if state.get("report_error"):
+            print(state["report_error"], flush=True)
+
+
+def save_leg(store: SeriesStore, leg: dict, **fields) -> dict:
+    def edit(state):
+        state["legs"][-1] = copy.deepcopy(leg)
+        state.update(fields)
+    return store.update(edit)
+
+
+# @beacon[
+#   id=oc-relay@send_back,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Appends one BACK instruction and delegates once to the guarded resume owner while persisting its scope.,
+# ]
+def send_back(store: SeriesStore, runtime: Runtime, leg: dict, result: dict) -> int | None:
+    check = result["checks"][-1]["id"]
+    counts = leg.setdefault("back_counts", {})
+    if counts.get(check, 0):
+        return finish(store, runtime, result["reason"], f"{check} failed again: {result['detail']}")
+    counts[check] = 1
+    message = back_message(check, result["detail"])
+    leg["back"] = {"check": check, "reason": result["reason"], "message": message,
+                   "phase": "prepared", "scope": None}
+    leg["phase"] = "back"
+    leg.pop("evaluation_pending", None)
+    save_leg(store, leg)
+    return None
+
+
+def observe_back(store: SeriesStore, runtime: Runtime, leg: dict, options: dict) -> tuple[dict, int | None]:
+    request = leg["back"]
+    if request["scope"] is not None:
+        code, text = runtime.wait_back(leg["session"], request["scope"])
+        return {"code": code, "text": text, "guard_refused": False}, None
+    section = f"## Relay · BACK {request['check']}\n\n{request['message']}"
+    _, note = runtime.read(leg["socket"])
+    if section not in note:
+        runtime.append(leg["socket"], section)
+    def scope(value):
+        request.update(scope=value, phase="waiting")
+        save_leg(store, leg)
+    def observation(value):
+        if value.status == "unknown":
+            flags = leg.setdefault("observation_flags", [])
+            item = unavailable("W2", value).record()
+            if item not in flags:
+                flags.append(item)
+            save_leg(store, leg)
+    result = runtime.resume_leg(leg, request["message"], scope, observation, options["stall_minutes"])
+    if result.get("stalled") is not None:
+        return result, finish(store, runtime, "stalled", str(result["stalled"]))
+    if result["guard_refused"]:
+        return result, finish(store, runtime, request["reason"], result["text"])
+    return result, None
+
+
+# @beacon[
+#   id=oc-relay@start_with_fallback,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Uses the existing seat owner for cheap-list fallback or one frontier attempt diverting a refused step-up without trying a cheaper seat.,
+# ]
+def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int | None:
+    """Only step-down legs walk a list; a refused stronger start is deferred."""
+    import oc_backend
+    while True:
+        state = store.read()
+        role = leg["header"]["role"]
+        agents = (state["cast"]["step_down"] if role == "step-down implementer" else
+                  [state["cast"]["implementer"]] if role == "implementer" else
+                  [state["cast"]["step_up"]] if state["cast"]["step_up"] else [])
+        if leg.get("agent_list") != agents:
+            leg["agent_list"], leg["agent_index"] = agents, 0
+        index = leg.get("agent_index", 0)
+        if index >= len(agents):
+            if role == "step-up implementer":
+                defer_step_up(store, leg)
+                return None
+            save_leg(store, leg)
+            return finish(store, runtime, "start_refused", leg.get("start_error", "The armed agent list is exhausted"))
+        def claim(current):
+            if current["cancel_requested"]:
+                return
+            armed = (current["cast"]["step_down"] if role == "step-down implementer" else
+                     [current["cast"]["implementer"]] if role == "implementer" else
+                     [current["cast"]["step_up"]] if current["cast"]["step_up"] else [])
+            if armed != agents:
+                return
+            leg.update(phase="starting", agent=agents[index], start=leg["start"] or utc_now())
+            attempts = leg.setdefault("attempts", [])
+            if attempts:
+                previous = attempts[-1]
+                leg.setdefault("switches", []).append({"from": previous["agent"], "to": agents[index],
+                    "reason": previous.get("status"), "detail": previous.get("detail", "")})
+            attempts.append({"agent": agents[index], "session": None, "start": utc_now(), "status": "starting"})
+            current["legs"][-1] = copy.deepcopy(leg)
+        current = store.update(claim)
+        if current["cancel_requested"]:
+            return finish(store, runtime, "cancelled", "No further leg was started")
+        armed = (current["cast"]["step_down"] if role == "step-down implementer" else
+                 [current["cast"]["implementer"]] if role == "implementer" else
+                 [current["cast"]["step_up"]] if current["cast"]["step_up"] else [])
+        if armed != agents:
+            continue
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                leg["session"] = runtime.start_leg(leg["agent"], leg["socket"], state["program"], role)
+        except (SystemExit, oc_backend.SeatError) as exc:
+            leg["start_error"] = output.getvalue() + str(exc)
+            leg["attempts"][-1].update(status="start_refused", detail=leg["start_error"],
+                                      exit_code=getattr(exc, "exit_code", getattr(exc, "code", None)), end=utc_now())
+            leg["agent_index"] = index + 1
+            save_leg(store, leg)
+            continue
+        leg["attempts"][-1].update(session=leg["session"], status="running")
+        leg.setdefault("own_sessions", []).append(leg["session"])
+        save_leg(store, leg)
+        return None
+
+
+# @beacon[
+#   id=oc-relay@defer_step_up,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Keeps a refused stronger-seat attempt without charging a leg or cap slot and diverts independent work before step_up_wait.,
+# ]
+def defer_step_up(store: SeriesStore, leg: dict) -> None:
+    """A refused start is evidence, not a used leg; never retry it in this run."""
+    leg["phase"] = "step_up_deferred"
+    def deferred(state):
+        state.setdefault("unstarted_step_ups", []).append(copy.deepcopy(leg))
+        state["step_up_unavailable"] = {
+            "agent": state["cast"]["step_up"], "detail": leg.get("start_error", "No step-up seat is armed")}
+        state["legs"].pop()
+    store.update(deferred)
+
+
+# @beacon[
+#   id=oc-relay@prepare_next,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Closes a completed series or prepares its exact next piece run with stronger continuations pending hand-ups and independent no-seat diversion.,
+# ]
+def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
+    """Close the series or extend its one next-socket owner without a cheap redo."""
+    state = store.read()
+    if state["cancel_requested"]:
+        return finish(store, runtime, "cancelled", "The running leg's landing was processed; no further start")
+    previous = state["legs"][-1]
+    value = previous["addendum"]
+    if value["landing"] == "done" or not ({p["id"] for p in state["plan"]["pieces"]} - set(state["done"])):
+        if value["landing"] == "next":
+            previous["landing"] = "next → done"
+            series_result = None if previous.get("has_series_result") else "missing"
+            save_leg(store, previous, series_result=series_result)
+        return close_series(store, runtime)
+    available = bool(state["cast"]["step_up"]) and not state.get("step_up_unavailable")
+    request = (previous.get("evaluation") or {}).get("step_up")
+    if request and request["piece"] not in state["done"] and available:
+        selected = {"role": "step-up implementer", "pieces": [request["piece"]], "step_up": request}
+    else:
+        selected = next_seat(state["plan"]["pieces"], set(state["done"]), previous=previous["header"],
+                             addendum=value, pending=state["pending"], step_up_available=available)
+    if selected["role"] == "step-up implementer" and not available:
+        # A stronger-seat continuation may not go down; only independent pieces
+        # are diverted, and the original piece remains in pending.
+        selected = next_seat(state["plan"]["pieces"], set(state["done"]),
+                             pending=state["pending"], step_up_available=False)
+    if not selected["pieces"]:
+        return finish(store, runtime, "step_up_wait", "Independent pieces are done; the handed-up work needs a step-up seat")
+    h = {**state["legs"][0]["header"], **selected, "standing_prompt": state["standing_prompt"],
+         "leg": len(state["legs"]) + 1, "ruling": state["ruling"]}
+    title = f"⏳ {state['unit']} · S{state['n']} Leg {h['leg']} · {h['role']}"
+    note = leg_note(h, state["addenda"])
+    # A crash between creation and state publication is recovered by header identity.
+    socket = next((item["socket"] for item in state.get("unstarted_step_ups", [])
+                   if item["header"] == h), None)
+    for child in runtime.children(state["series"]):
+        if title in child["name"]:
+            _, existing = runtime.read(child["uuid"])
+            try:
+                if parse_leg_header(existing)["series_leg"] == h:
+                    socket = child["uuid"]
+                    break
+            except FormError:
+                pass
+    socket = socket or runtime.capture(state["series"], title, note)
+    leg = {"leg": h["leg"], "socket": socket, "header": h, "session": None, "phase": "prepared",
+           "prior_done": state["done"], "prior_spills": state["spills"], "prior_pending": state["pending"],
+           "agent": None, "start": None, "end": None, "checks": []}
+    store.update(lambda current: current["legs"].append(leg))
+    return None
+
+
+# @beacon[
+#   id=oc-relay@owner,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Owns one leg at a time with native fallback facts BACK and hand-ups then resumes the journaled pre-screen and audit pair without rerunning landed work.,
+# ]
+def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
+    runtime = runtime or Runtime()
+    import oc_backend
+    with store.locked() as lock:
+        state = store._load(lock)
+        require(state is not None, "The series has not been armed")
+        require(not owner_alive(state) or state["ownerPid"] == os.getpid(), "The series owner is already running")
+        state["ownerPid"], state["ownerStart"] = os.getpid(), process_start(os.getpid())
+        store._save(lock, state)
+    try:
+        while True:
+            state = store.read()
+            if state.get("closing"):
+                return close_series(store, runtime)
+            leg = copy.deepcopy(state["legs"][-1])
+            if leg["phase"] == "processed":
+                if (code := prepare_next(store, runtime)) is not None:
+                    return code
+                continue
+            if not leg["session"]:
+                if state["cancel_requested"]:
+                    return finish(store, runtime, "cancelled", "No leg is running; no further start")
+                if leg["phase"] == "starting":
+                    found = runtime.find_session(leg["socket"])
+                    if found.status == "unknown":
+                        now = time.time()
+                        mapped = wait_mapping(5, text=found.detail, now=now, unknown_since=leg.get("unknown_since"),
+                                              unknown_minutes=state["options"]["unknown_minutes"])
+                        leg["unknown_since"] = (mapped.data or {}).get("unknown_since", leg.get("unknown_since"))
+                        leg["checks"] = [mapped.record()]
+                        save_leg(store, leg)
+                        if mapped.status == "stop":
+                            return finish(store, runtime, mapped.reason, mapped.detail)
+                        time.sleep(1)
+                        continue
+                    leg["session"] = found.value
+                if not leg["session"]:
+                    if (terminal := start_with_fallback(store, runtime, leg)) is not None:
+                        return terminal
+                    if leg["phase"] == "step_up_deferred":
+                        continue
+                leg["phase"] = "running"
+                own = leg.setdefault("own_sessions", [])
+                if leg["session"] not in own:
+                    own.append(leg["session"])
+                save_leg(store, leg)
+            if leg["phase"] != "landed":
+                if leg["phase"] == "back":
+                    observed, terminal = observe_back(store, runtime, leg, state["options"])
+                    if terminal is not None:
+                        return terminal
+                    code, text = observed["code"], observed["text"]
+                else:
+                    code, text = runtime.wait_leg(leg["session"])
+                if code in (0, 4) and leg["phase"] == "running" and not leg.get("evaluations"):
+                    first = runtime.first_turn_error(leg["session"])
+                    if first.status == "unknown":
+                        leg.setdefault("observation_flags", []).append(unavailable("start", first).record())
+                    elif first.value:
+                        attempts = leg.setdefault("attempts", [{"agent": leg["agent"], "session": leg["session"],
+                                                                "start": leg["start"]}])
+                        attempts[-1].update(status="provider_error", detail=first.detail, end=utc_now())
+                        leg.update(session=None, phase="prepared", agent_index=leg.get("agent_index", 0) + 1,
+                                   start_error=first.detail)
+                        save_leg(store, leg)
+                        continue
+                mapped = wait_mapping(code, text=text, unknown_since=leg.get("unknown_since"), now=time.time(),
+                                      unknown_minutes=state["options"]["unknown_minutes"])
+                if code == 5 and mapped.data:
+                    leg["unknown_since"] = mapped.data["unknown_since"]
+                elif code != 5:
+                    leg["unknown_since"] = None
+                stall = runtime.stall(leg["session"], state["options"]["stall_minutes"])
+                leg["last_wait"] = {"code": code, "text": text}
+                leg["stall"] = {"status": stall.status, "value": stall.value, "detail": stall.detail}
+                leg["checks"] = [mapped.record()]
+                if mapped.status == "stop":
+                    save_leg(store, leg)
+                    return finish(store, runtime, mapped.reason, mapped.detail)
+                stalled = unavailable("W2", stall) or (
+                    Check("W2", "stop", "stalled", str(stall.value)) if stall.value["stalled"] else Check("W2", "pass"))
+                leg["checks"].append(stalled.record())
+                if stalled.status == "unknown":
+                    observations = leg.setdefault("observation_flags", [])
+                    if stalled.record() not in observations:
+                        observations.append(stalled.record())
+                save_leg(store, leg)
+                if stalled.status == "stop":
+                    return finish(store, runtime, stalled.reason, stalled.detail)
+                if code != 0:
+                    continue
+                leg.update(phase="landed", end=utc_now())
+                if leg.get("back"):
+                    leg["back"]["phase"] = "landed"
+                save_leg(store, leg)
+            note, title, prompt = Evidence("unknown"), Evidence("unknown"), Evidence("unknown")
+            try:
+                name, body = runtime.read(leg["socket"])
+                title, note = known(name), known(body)
+            except Exception as exc:
+                note = title = Evidence("unknown", detail=f"Leg socket read failed: {exc}")
+            try:
+                _, body = runtime.read(state["standing_prompt"]["ap"])
+                prompt = known(body)
+            except Exception as exc:
+                prompt = Evidence("unknown", detail=f"Standing prompt read failed: {exc}")
+            previous_head = state["base"] if len(state["legs"]) == 1 else (state["legs"][-2].get("git") or {}).get("head")
+            facts = Evidence("n/a", detail="F has not been reached in this evaluation")
+            ctx = Landing(state["plan"], leg["header"], set(leg["prior_done"]), note, title, prompt, facts,
+                          known(Check("W", "pass")), Evidence(**leg.get("stall", {"status": "n/a",
+                              "detail": "A resumed landed leg needs no live stall observation"})),
+                          leg["prior_spills"], leg["prior_pending"], len(state["legs"]), state["options"]["legs"])
+            pending_eval = leg.get("evaluation_pending")
+            if not pending_eval:
+                pending_eval = {"number": len(leg.get("evaluations", [])) + 1}
+                leg["evaluation_pending"] = pending_eval
+                save_leg(store, leg)
+            def gather(context):
+                context.ledger = runtime.ledger(leg["session"], leg["start"], state["options"]["worktree"], state["options"]["scratch"],
+                                               roots=leg.get("own_sessions", [leg["session"]]))
+                context.git = git_facts(state["options"]["worktree"], previous_head,
+                    acceptance_files=state["plan"]["series"]["acceptance_files"], test_paths=state["plan"]["series"]["tests"]["paths"])
+                context.receipts = receipt_evidence(note, state["plan"]["series"]["tests"]["run"])
+                baseline = store.read().get("acceptance_baselines")
+                if baseline is None and context.addendum and "P0" in context.addendum["pieces_done"]:
+                    baseline = acceptance_baselines(state["plan"], context.git)
+                    store.update(lambda current: current.update(acceptance_baselines=baseline))
+                context.acceptance = Evidence(**baseline) if baseline is not None else Evidence(
+                    "n/a", detail="P0 has not completed; no acceptance baseline exists yet")
+                context.facts = build_facts(context, leg)
+                pending_eval["ledger"] = evidence_record(context.ledger)
+                pending_eval["gathered"] = context.facts
+                save_leg(store, leg)
+            ctx.facts_builder = gather
+            ctx.claim_runner = lambda item, git: runtime.run_claim(item, git, state["options"]["worktree"])
+            ctx.on_check = lambda checks: (pending_eval.update(checks=list(checks)), save_leg(store, leg))
+            if pending_eval.get("result") is not None:
+                result = pending_eval["result"]
+                ctx.addendum, ctx.raw_addendum = pending_eval.get("addendum"), pending_eval.get("raw_addendum", "")
+                ctx.git = Evidence(**pending_eval["git"])
+                ctx.facts = pending_eval["facts"]
+            else:
+                try:
+                    result = landing_check(ctx)
+                except Exception as exc:
+                    result = {"action": "stop", "reason": "internal error", "detail": str(exc),
+                              "checks": ctx.reached, "flags": [], "step_up": None}
+                    pending_eval.update(git=evidence_record(ctx.git), addendum=ctx.addendum, raw_addendum=ctx.raw_addendum)
+                    partial = ctx.facts or {"leg": leg["leg"], "ledger": evidence_record(ctx.ledger),
+                                            "git": evidence_record(ctx.git)}
+                    append_evaluation_facts(store, runtime, leg, partial, result)
+                    raise
+                pending_eval.update(git=evidence_record(ctx.git), addendum=ctx.addendum, raw_addendum=ctx.raw_addendum)
+            append_evaluation_facts(store, runtime, leg, ctx.facts or build_facts(ctx, leg), result)
+            history = leg.setdefault("evaluations", [])
+            if not any(item["number"] == pending_eval["number"] for item in history):
+                history.append(copy.deepcopy(pending_eval))
+            facts = ctx.git
+            leg["checks"], leg["evaluation"] = result["checks"], result
+            leg["git"] = facts.value if facts.status == "available" else None
+            leg["has_series_result"] = bool(note.status == "available" and
+                                           re.search(r"(?im)^##\s+Series result\b", note.value))
+            fields = {}
+            if ctx.addendum:
+                leg["addendum"], leg["raw_addendum"] = ctx.addendum, ctx.raw_addendum
+            l2 = next((c for c in result["checks"] if c["id"] == "L2"), None)
+            if ctx.addendum and l2 and l2["status"] not in ("stop", "back"):
+                done = set(leg["prior_done"]) | set(ctx.addendum["pieces_done"])
+                pending = dict(leg["prior_pending"])
+                for check in result["checks"]:
+                    if check["id"] == "C12" and check["status"] in ("step_up", "pending"):
+                        pending[check["data"]["piece"]] = check["data"]["reason"]
+                    if check.get("step_up"):
+                        pending[check["step_up"]["piece"]] = check["step_up"]["reason"]
+                pending = {pid: reason for pid, reason in pending.items() if pid not in done}
+                spills = next((c["data"] for c in result["checks"] if c["id"] == "C16"), leg["prior_spills"])
+                fields.update(done=sorted(done), pending=pending, spills=spills)
+                fields["addenda"] = [a for a in state["addenda"] if a["leg"] != leg["leg"]] + [
+                    {"leg": leg["leg"], "text": ctx.raw_addendum}]
+            fields["flags"] = [flag for flag in state["flags"] if flag.get("leg") != leg["leg"]] + [
+                {**flag, "leg": leg["leg"]} for flag in leg.get("observation_flags", []) + result["flags"]]
+            if facts.status == "available":
+                fields["head"] = facts.value["head"]
+            if result["action"] in ("continue", "step_up"):
+                if not ctx.addendum:
+                    # No next-piece decision can be made from an unreadable landing.
+                    # A failed note read FLAGs; it is not a new timeout or a STOP.
+                    leg["phase"] = "landed"
+                    observed = leg.setdefault("observation_flags", [])
+                    for flag in result["flags"]:
+                        if flag not in observed:
+                            observed.append(flag)
+                    save_leg(store, leg, **fields)
+                    time.sleep(1)
+                    continue
+                leg["phase"] = "processed"
+            save_leg(store, leg, **fields)
+            if result["action"] == "back":
+                if (terminal := send_back(store, runtime, leg, result)) is not None:
+                    return terminal
+                continue
+            if result["action"] == "stop":
+                if result["reason"] == "cap_reached":
+                    leg["phase"] = "processed"
+                    save_leg(store, leg)
+                    return close_series(store, runtime, reason="cap_reached", detail=result["detail"], code=3)
+                return finish(store, runtime, result["reason"], result["detail"])
+    except Exception as exc:
+        return finish(store, runtime, "internal error", str(exc), code=1)
+
+
+def rearm_line(series: str, maximum: float = 6900) -> str:
+    return (f'bash {Path(__file__).with_name("oc.sh")} relay wait --series "{series}" --max {maximum:g}')
+
+
+# @beacon[
+#   id=oc-relay@wait,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Reattaches under the series lock to consume audit_running once then returns the final report or the ordinary still-running rearm.,
+# ]
+def wait(args, *, clock=time.monotonic, sleep=time.sleep) -> int:
+    store = SeriesStore(args.series)
+    deadline = clock() + args.max
+    while True:
+        state = store.read()
+        if (state.get("interim_return") or {}).get("report") and not state["interim_return"]["consumed"]:
+            claimed = []
+            def consume(current):
+                interim = current.get("interim_return") or {}
+                if interim.get("report") and not interim["consumed"]:
+                    interim["consumed"] = True
+                    claimed.append({**current, "outcome": interim["outcome"], "report": interim["report"]})
+            store.update(consume)
+            if claimed:
+                print_report_head(claimed[0])
+                return 0
+            continue
+        # Publication is complete after capture (or after an explicit capture error).
+        if state.get("outcome") and (state.get("report") or state.get("report_error")):
+            print_report_head(state)
+            return state["outcome"]["code"]
+        if clock() >= deadline:
+            print(f"Still running: {store.series} · owner alive: {owner_alive(state)}", flush=True)
+            print(rearm_line(store.series, args.max), flush=True)
+            return 2
+        sleep(min(1, max(0, deadline - clock())))
+
+
+def status(args) -> int:
+    stores = [SeriesStore(args.series)] if args.series else [
+        SeriesStore(f"[ap:{path.stem}]") for path in sorted(state_root().glob("*.json"))]
+    result = []
+    for store in stores:
+        state = store.read()
+        leg = state["legs"][-1]
+        result.append({"series": state["series"], "owner_alive": owner_alive(state), "current_leg": leg["leg"],
+                       "session": leg["session"], "phase": leg["phase"], "last_landing": leg.get("landing") or
+                       (leg.get("addendum") or {}).get("landing"),
+                       "last_check": leg["checks"][-1] if leg["checks"] else None, "outcome": state.get("outcome"),
+                       "audit": state["audit"]})
+    if args.json:
+        print(json.dumps(result[0] if args.series else result, ensure_ascii=False, indent=2))
+    else:
+        for row in result:
+            print(f"{row['series']} · owner alive: {row['owner_alive']} · leg {row['current_leg']} · "
+                  f"{row['phase']} · last landing: {row['last_landing']} · last check: {row['last_check']}")
+            if covered := row["audit"].get("covered_by"):
+                print(f"Audit covered by {covered['series']} · report {covered['report']}")
+    return 0
+
+
+def apply_seats(state: dict, args) -> None:
+    if getattr(args, "agent", None) is not None:
+        state["cast"]["step_down"] = agent_list(args.agent)
+    for flag, key in (("step_up_agent", "step_up"), ("implementer_agent", "implementer"),
+                      ("finder_agent", "finder"), ("adjudicator_agent", "adjudicator")):
+        value = getattr(args, flag, None)
+        if value is not None:
+            state["cast"][key] = None if value == "none" else value
+
+
+def seats(args, *, runtime: Runtime | None = None) -> int:
+    runtime = runtime or Runtime()
+    store = SeriesStore(args.series)
+    proposed = store.read()
+    apply_seats(proposed, args)
+    validate_cast(proposed["cast"], runtime)
+    state = store.update(lambda current: apply_seats(current, args))
+    print(json.dumps(state["cast"], ensure_ascii=False))
+    return 0
+
+
+def cancel(args) -> int:
+    store = SeriesStore(args.series)
+    store.update(lambda state: state.update(cancel_requested=True))
+    print(f"Cancellation recorded: {store.series}; a running leg is not interrupted")
+    return 0
+
+
+# @beacon[
+#   id=oc-relay@resume,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Rearms with a refreshed prompt and cast continuing landed work partial audits or a deferred audit without restarting a completed finder.,
+# ]
+def resume(args, *, runtime: Runtime | None = None) -> int:
+    """Continue the existing leg or closing phase, including an armed deferred pair."""
+    runtime = runtime or Runtime()
+    store = SeriesStore(args.series)
+    proposed = store.read()
+    if args.audit_deferred:
+        require(proposed["audit"]["verdict"] == "deferred", "--audit-deferred requires a deferred series audit")
+    _, prompt = runtime.read(proposed["standing_prompt"]["ap"])
+    refreshed_plan = parse_piece_block(prompt)
+    standing_lines(prompt)
+    digest = prompt_sha256(prompt)
+    apply_seats(proposed, args)
+    validate_cast(proposed["cast"], runtime)
+    with store.locked() as lock:
+        state = store._load(lock)
+        require(not owner_alive(state), "The series owner is already running")
+        apply_seats(state, args)
+        old_outcome = state.get("outcome") or {}
+        state["standing_prompt"] = {**state["standing_prompt"], "sha256": digest}
+        state["plan"] = refreshed_plan
+        planned = {p["id"] for p in refreshed_plan["pieces"]}
+        state["pending"] = {pid: reason for pid, reason in state["pending"].items() if pid in planned}
+        state["spills"] = {pid: n for pid, n in state["spills"].items() if pid in planned}
+        last = state["legs"][-1]
+        if old_outcome and (last.get("evaluation_pending") or {}).get("written"):
+            last.pop("evaluation_pending", None)
+        if old_outcome.get("reason") == "start_refused":
+            last["agent_index"] = 0
+        progress = state.get("audit_progress") or {}
+        if old_outcome.get("reason") == "check_failed: audit_partial" and progress.get("partial"):
+            progress[progress["partial"]]["phase"] = "running"
+        # Re-arming after a ruled-on escalation advances an already evaluated
+        # landing. A running/unevaluated leg still goes through wait and the table.
+        if last["phase"] == "landed" and last.get("addendum") and old_outcome.get("reason") in {
+                "stale_binding", "spill_limit", "blocked", "low_confidence",
+                "check_failed: binding", "check_failed: prompt_changed"}:
+            last["phase"] = "processed"
+            last["resumed_after"] = old_outcome["reason"]
+        state["ruling"] = args.ruling or state.get("ruling")
+        state.pop("step_up_unavailable", None)
+        state["options"]["audit_deferred"] = args.audit_deferred
+        if args.audit_deferred:
+            state["deferred_audit"] = {"report": state["report"]}
+            state["audit"] = {"verdict": "none"}
+            state["audit_progress"] = {}
+        state.update(outcome=None, report=None, cancel_requested=False)
+        state.pop("report_error", None)
+        # A landed socket is re-read, never started again. Processed legs stay processed.
+        store._save(lock, state)
+        state["ownerPid"], state["ownerStart"] = spawn_owner(store)
+        store._save(lock, state)
+    print(f"Relay resumed: {store.series}\n{rearm_line(store.series)}")
+    return 0
+
+
+def heading_rows(note: str):
+    """Markdown headings outside fences; never a YAML parser."""
+    fenced = None
+    for index, line in enumerate(note.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            if fenced is None:
+                fenced = stripped[:3]
+            elif stripped.startswith(fenced):
+                fenced = None
+            continue
+        if fenced is None:
+            match = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+            if match:
+                yield index, len(match[1]), match[2]
+
+
+def section_text(note: str, title: str) -> str | None:
+    rows = list(heading_rows(note))
+    for index, (line, level, name) in enumerate(rows):
+        if name.casefold() == title.casefold():
+            end = next((r[0] for r in rows[index + 1:] if r[1] <= level), len(note.splitlines()))
+            return "\n".join(note.splitlines()[line + 1:end]).strip()
+    return None
+
+
+def prescreen_leg_sections(record: dict, runtime: Runtime) -> dict:
+    """Project R2's retained facts and raw F rows; no new ledger or tool reader."""
+    what_ran, departures, process = [], [], []
+    for leg in record["legs"]:
+        prefix = {"series": record["series"], "leg": leg["leg"], "socket": leg["socket"]}
+        evaluations = leg.get("evaluations") or []
+        latest = evaluations[-1] if evaluations else {}
+        raw = latest.get("ledger")
+        facts = latest.get("facts") or leg.get("facts") or {}
+        if raw is None:
+            status = "n/a" if not leg.get("session") or facts.get("ledger", {}).get("status") == "n/a" else "unknown"
+            raw = {"status": status, "detail": "No F session input exists" if status == "n/a" else
+                   "The retained F session rows are unavailable", "value": None}
+        if raw["status"] != "available":
+            what_ran.append({**prefix, "status": raw["status"], "detail": raw.get("detail", "")})
+            process.append({**prefix, "status": raw["status"], "detail": raw.get("detail", "")})
+        else:
+            data = raw["value"]
+            tools = data["tools"]
+            edits = [t for t in tools if t.get("edited_paths")]
+            last_edit = max((t["ended_at"] for t in edits if isinstance(t.get("ended_at"), (int, float))), default=0)
+            unknown_clock = any(not isinstance(t.get("ended_at"), (int, float)) for t in edits)
+            tests = []
+            for test in facts.get("tests") or []:
+                began = test.get("started_at")
+                after = ("unknown" if unknown_clock or not isinstance(began, (int, float)) else began >= last_edit)
+                if after is not False:
+                    tests.append({**test, "after_last_edit": after,
+                                  "receipt_tree_hashes": facts.get("receipts") or {
+                                      "status": "unknown", "detail": "Receipt facts are unavailable"}})
+            what_ran.append({**prefix, "status": "unknown" if unknown_clock or any(
+                t["after_last_edit"] == "unknown" or t["exit_code"] == "unknown" or
+                t["receipt_tree_hashes"].get("status") == "unknown" for t in tests) else "available",
+                "last_edit": last_edit, "tests": tests,
+                "receipts": facts.get("receipts") or {"status": "unknown", "detail": "Receipt facts are unavailable"},
+                "sessions": facts.get("sessions")})
+            scan = destructive_scan(tools, {s["id"] for s in data["sessions"]}, data["worktree"], data["scratch"],
+                                    data.get("process_owners"))
+            effort = [c for evaluation in evaluations for c in (evaluation.get("result") or {}).get("checks", [])
+                      if c["id"] == "C11"]
+            process.append({**prefix, "status": "unknown" if scan["unknown"] else "available",
+                            "destructive": scan, "effort": effort or {"status": "n/a", "detail": "C11 was not reached"},
+                            "totals": facts.get("totals"), "size": {p["id"]: p["size"] for p in record["plan"]["pieces"]
+                                if p["id"] in leg["header"]["pieces"]}})
+        values = [(e.get("number"), e.get("addendum")) for e in evaluations if e.get("addendum")]
+        if not values and leg.get("addendum"):
+            values = [(None, leg["addendum"])]
+        try:
+            _, note = runtime.read(leg["socket"])
+            lines = section_text(note, "Departures")
+            line_evidence = {"status": "available", "text": lines} if lines else {
+                "status": "unknown" if any(v["departures"] for _, v in values) else "n/a",
+                "detail": "No Departures lines are present"}
+        except Exception as exc:
+            line_evidence = {"status": "unknown", "detail": f"The leg's Departures lines could not be read: {exc}"}
+        departures.append({**prefix, "status": "unknown" if line_evidence["status"] == "unknown" else
+                           "available" if values else "n/a", "addenda": [
+                               {"evaluation": number, "departures": value["departures"],
+                                "done_when_unsure": value["done_when_unsure"]} for number, value in values],
+                           "lines": line_evidence})
+    def section(rows):
+        return {"status": "unknown" if any(r["status"] == "unknown" for r in rows) else
+                "available" if any(r["status"] == "available" for r in rows) else "n/a", "items": rows}
+    return {"what_ran": section(what_ran), "departures": section(departures), "process": section(process)}
+
+
+# @beacon[
+#   id=oc-relay@build_prescreen,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Builds immutable per-run open and blind evidence from pinned git and retained R2 facts then publishes all six pre-screen sections.,
+# ]
+def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, records=None) -> dict:
+    """Evidence only: all typed items run at the head, absent and failed inputs explicit."""
+    records = records or [state]
+    patterns = list(dict.fromkeys(p for record in records for p in record["plan"]["series"]["tests"]["paths"]))
+    acceptance = list(dict.fromkeys(p for record in records for p in record["plan"]["series"]["acceptance_files"]))
+    selections = list(dict.fromkeys(t for record in records for piece in record["plan"]["pieces"] for t in piece["tests"]))
+    changed = [i["path"] for record in records for leg in record["legs"] for evaluation in leg.get("evaluations", [])
+               for i in (evaluation.get("git", {}).get("value") or {}).get("integrity", [])]
+    root = Path(state["options"]["scratch"]).expanduser().resolve() / "relay" / series_core(state["series"]) / "prescreen"
+    root.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S-"), dir=root))
+    paths = {"open_worktree": str(directory / "open"), "blind_worktree": str(directory / "blind"),
+             "source_diff": str(directory / "source.diff")}
+    facts = git_facts(state["options"]["worktree"], base or records[0]["base"], head=head or state["head"],
+                      acceptance_files=acceptance, test_paths=patterns, prescreen=True, base_tests=selections,
+                      changed_tests=changed)
+    Path(paths["source_diff"]).write_text(facts.value["source_diff"] if facts.status == "available" else "", encoding="utf-8")
+    trees = runtime.prescreen_worktrees(state["options"]["worktree"], paths, facts)
+    trace, base_runs, comparisons = [], [], []
+    for record in records:
+        for piece in record["plan"]["pieces"]:
+            for item in piece["done_when"]:
+                row = {"series": record["series"], "piece": piece["id"], **item}
+                if item["kind"] == "review":
+                    row.update(status="n/a", result="review", detail="Left to the auditor")
+                else:
+                    run = (runtime.run_prescreen(item["run"], paths["open_worktree"]) if trees.status == "available"
+                           else Evidence("unknown", detail=trees.detail))
+                    row.update(evidence_record(run))
+                    if run.status == "available":
+                        expect, value = item["expect"], run.value
+                        row["result"] = "green" if (
+                            ("exit" not in expect or value["exit"] == expect["exit"]) and
+                            ("stdout_contains" not in expect or expect["stdout_contains"] in value["stdout"]) and
+                            ("stdout_equals" not in expect or expect["stdout_equals"] == value["stdout"])) else "red"
+                trace.append(row)
+        runner = record["plan"]["series"]["tests"]["run"]
+        for piece in record["plan"]["pieces"]:
+            for selection in piece["tests"]:
+                path, separator, suffix = selection.partition("::")
+                matching = ([t for t in facts.value["base_tests"] if fnmatch.fnmatchcase(t.partition("::")[0], path)
+                             and (not separator or t.partition("::")[2] == suffix)] if facts.status == "available" else [])
+                if not matching:
+                    base_runs.append({"series": record["series"], "piece": piece["id"], "test": selection,
+                                      "status": "n/a" if facts.status == "available" else "unknown",
+                                      "detail": "The selection did not exist at the base" if facts.status == "available" else facts.detail})
+                for target in matching:
+                    run = (runtime.run_prescreen(runner + " " + shlex.quote(target), paths["blind_worktree"])
+                           if trees.status == "available" else Evidence("unknown", detail=trees.detail))
+                    base_runs.append({"series": record["series"], "piece": piece["id"], "test": target,
+                                      **evidence_record(run)})
+        baselines = record.get("acceptance_baselines")
+        if baselines is None:
+            comparisons.append({"series": record["series"], "status": "n/a", "detail": "P0 has not completed"})
+        elif baselines["status"] != "available" or facts.status != "available":
+            comparisons.append({"series": record["series"], "status": "unknown",
+                                "detail": baselines.get("detail") or facts.detail})
+        elif not baselines["value"]:
+            comparisons.append({"series": record["series"], "status": "n/a", "detail": "No acceptance baseline applies"})
+        else:
+            for path, baseline in baselines["value"].items():
+                digest = facts.value["acceptance"].get(path)
+                comparisons.append({"series": record["series"], "path": path, "status": "available",
+                                    "baseline": baseline, "head_sha256": digest, "equal": digest == baseline["sha256"]})
+    section_rows = [prescreen_leg_sections(record, runtime) for record in records]
+    sections = {"done_when_trace": {"status": "unknown" if any(r["status"] == "unknown" for r in trace) else "available", "items": trace},
+                "base_tests": {"status": "unknown" if any(r["status"] == "unknown" for r in base_runs) else
+                               "available" if any(r["status"] == "available" for r in base_runs) else "n/a", "items": base_runs},
+                "test_integrity": {"status": "unknown" if facts.status == "unknown" or any(
+                    r["status"] == "unknown" for r in comparisons + (facts.value["integrity"] if facts.status == "available" else []))
+                    else "available",
+                    "changes": (facts.value["integrity"] if facts.status == "available" else None),
+                    "evaluations": [{"series": record["series"], "leg": leg["leg"], "evaluation": evaluation["number"],
+                                     "git": evaluation.get("git", {"status": "unknown", "detail": "Retained git facts are unavailable"})}
+                                    for record in records for leg in record["legs"] for evaluation in leg.get("evaluations", [])],
+                    "acceptance": comparisons, "detail": facts.detail}}
+    for key in ("what_ran", "departures", "process"):
+        rows = [r for part in section_rows for r in part[key]["items"]]
+        sections[key] = {"status": "unknown" if any(part[key]["status"] == "unknown" for part in section_rows) else
+                         "available" if any(part[key]["status"] == "available" for part in section_rows) else "n/a", "items": rows}
+    base_value = facts.value["base"] if facts.status == "available" else base or records[0]["base"]
+    head_value = facts.value["head"] if facts.status == "available" else head or state["head"]
+    note = "```yaml\n" + yaml.safe_dump({"paths": paths}, sort_keys=False, allow_unicode=True) + "```\n"
+    for title, key in (("The done-when trace", "done_when_trace"), ("The base tests on the head's source", "base_tests"),
+                       ("Test integrity", "test_integrity"), ("What ran", "what_ran"), ("Departures", "departures"), ("Process", "process")):
+        note += f"\n## {title}\n\n```yaml\n" + yaml.safe_dump({key: sections[key]}, sort_keys=False, allow_unicode=True) + "```\n"
+    note += "\n```yaml\n" + yaml.safe_dump({"worktrees": evidence_record(trees)}, sort_keys=False, allow_unicode=True) + "```\n"
+    title = f"🔬 Pre-screen · S{state['n']} · base {base_value}..head {head_value}"
+    handle = runtime.capture(state["series"], title, note)
+    return {"handle": handle, "paths": paths, "base": base_value, "head": head_value,
+            "sections": sections, "worktrees": evidence_record(trees), "git": evidence_record(facts)}
+
+
+# @beacon[
+#   id=oc-relay@prescreen,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Publishes standalone close-short evidence including both lumped records without changing owner state or starting any seat.,
+# ]
+def prescreen(args, *, runtime: Runtime | None = None) -> int:
+    """Read the locked series snapshot and its saved pair record, without a state write."""
+    state = SeriesStore(args.series).read()
+    result = build_prescreen(state, runtime or Runtime(), base=args.base, head=args.head, records=report_records(state))
+    print(f"Pre-screen: {result['handle']}")
+    print(yaml.safe_dump({"paths": result["paths"]}, sort_keys=False), end="")
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    cli = argparse.ArgumentParser(description=__doc__)
+    commands = cli.add_subparsers(dest="command", required=True)
+    arm = commands.add_parser("start")
+    arm.add_argument("--series", required=True)
+    arm.add_argument("--program", required=True)
+    arm.add_argument("--agent", required=True)
+    arm.add_argument("--step-up-agent")
+    arm.add_argument("--implementer-agent")
+    arm.add_argument("--legs", type=int, default=4)
+    route = arm.add_mutually_exclusive_group(required=True)
+    route.add_argument("--audit")
+    route.add_argument("--round", action="store_true")
+    arm.add_argument("--finder-agent")
+    arm.add_argument("--adjudicator-agent")
+    lump = arm.add_mutually_exclusive_group()
+    lump.add_argument("--lump", choices=["first"])
+    lump.add_argument("--lump-with")
+    arm.add_argument("--overlap", action="store_true")
+    arm.add_argument("--worktree")
+    arm.add_argument("--scratch")
+    arm.add_argument("--then")
+    arm.add_argument("--stall-minutes", type=float, default=20)
+    arm.add_argument("--unknown-minutes", type=float, default=30)
+    arm.add_argument("--foreground", action="store_true", help=argparse.SUPPRESS)
+    observer = commands.add_parser("wait")
+    observer.add_argument("--series", required=True)
+    observer.add_argument("--max", type=float, default=6900)
+    inventory = commands.add_parser("status")
+    inventory.add_argument("--series")
+    inventory.add_argument("--json", action="store_true")
+    again = commands.add_parser("resume")
+    again.add_argument("--series", required=True)
+    again.add_argument("--ruling")
+    again.add_argument("--audit-deferred", action="store_true")
+    changing = commands.add_parser("seats")
+    changing.add_argument("--series", required=True)
+    for command in (again, changing):
+        for flag in ("agent", "step-up-agent", "finder-agent", "adjudicator-agent"):
+            command.add_argument(f"--{flag}")
+    changing.add_argument("--implementer-agent")
+    stopping = commands.add_parser("cancel")
+    stopping.add_argument("--series", required=True)
+    screen = commands.add_parser("prescreen")
+    screen.add_argument("--series", required=True)
+    screen.add_argument("--base")
+    screen.add_argument("--head")
+    return cli
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if argv and argv[0] == "--owner":
+            return owner(SeriesStore(argv[1]))
+        args = parser().parse_args(argv)
+        return {"start": start, "wait": wait, "status": status, "resume": resume, "cancel": cancel,
+                "seats": seats, "prescreen": prescreen}[args.command](args)
+    except FormError as exc:
+        print(f"Usage error: {exc}", file=sys.stderr)
+        return 1
+    except SystemExit as exc:
+        # argparse keeps the relay's stable usage exit 1 rather than its usual 2.
+        return 0 if exc.code == 0 else 1
+    except Exception as exc:
+        print(f"Internal error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,5 +1,6 @@
 """Recorded cockpit fixtures: no live statements writes or program actions."""
 import copy
+import hashlib
 import importlib
 import json
 import os
@@ -76,6 +77,107 @@ def test_render_is_pure_and_unbounded_at_twelve_programs(look):
     assert "Fixture program 6" in text
     assert "MODE · acting on Conversation view" in text
     assert look == before and state == old_state and programs == old_programs
+
+
+@pytest.fixture
+def demand_a4():
+    return json.loads((FIXTURES / "demand-a4.json").read_text())
+
+
+@pytest.mark.parametrize("kind", ["measured", "tripped", "compiled"])
+def test_a4_demand_line_is_one_honest_pure_line(look, demand_a4, kind):
+    programs = compile_fixture(look)
+    block = copy.deepcopy(demand_a4["compiled" if kind == "compiled" else "resolved"])
+    if kind == "tripped":
+        block.update(duty_label="stated", effective_burst=1)
+        block["evidence"]["evidence_days"] = 0
+        block["guard"].update(tripped=True, last_6h_line_hours=3.5, threshold_line_hours=0)
+    programs["programs"][0]["demand"] = block
+    before = copy.deepcopy((look, programs))
+    text = module().render(look, {"mode": "dry_run"}, programs)
+    lines = [line for line in text.splitlines() if line.startswith("  demand:")]
+    assert len(lines) == 1
+    if kind in ("measured", "compiled"):
+        assert lines == [demand_a4[f"{kind}_line"]]
+    else:
+        assert "duty 0.25 (stated; evidence 0 days)" in lines[0]
+        assert "burst 0.5 · effective burst 1" in lines[0]
+        assert lines[0].endswith(
+            "The guard tripped: 3.5 primary line-hours in 6 h exceeded 0; this look plans it flat out.")
+    assert "raw_inputs" not in text and "Internal recorded figures" not in text
+    assert "An existing allocation note" not in lines[0]
+    assert (look, programs) == before
+
+
+def test_a4_unadapted_cockpit_bytes_match_base(look, demand_a4, monkeypatch):
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    try:
+        text = module().render(look, {"mode": "dry_run"}, compile_fixture(look))
+        assert hashlib.sha256(text.encode()).hexdigest() == demand_a4["unadapted_render_sha256"]
+        assert "  demand:" not in text
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+@pytest.mark.parametrize("sidecar", [False, True])
+def test_a4_status_overlays_recorded_demand_without_record_writes(
+        home, monkeypatch, look, capsys, demand_a4, sidecar):
+    record = saved_record(home, look)
+    compiled = record["compiled_programs"]["programs"][0]
+    # saved_record shares this object with its problem; persisted records do not.
+    record["problem"] = copy.deepcopy(record["problem"])
+    compiled["demand"] = copy.deepcopy(demand_a4["compiled"])
+    record["problem"]["programs"][0]["demand"] = copy.deepcopy(demand_a4["resolved"])
+    record_path = home / "looks" / "fixture.json"
+    if sidecar:
+        record_path.with_suffix(".problem.json").write_text(json.dumps(record["problem"]))
+        record["problem"]["programs"][0]["demand"] = copy.deepcopy(demand_a4["compiled"])
+    record_path.write_text(json.dumps(record))
+    before = snapshot(home)
+    stub_pools(monkeypatch, look["look"])
+    forbid_commands(monkeypatch)
+    assert module().main(["status"]) == 0
+    text = capsys.readouterr().out
+    assert [line for line in text.splitlines() if line.startswith("  demand:")] == [
+        demand_a4["measured_line"]]
+    assert (home / "cockpit.txt").read_text() == text
+    assert {key: value for key, value in snapshot(home).items() if key != "cockpit.txt"} == before
+    assert record["compiled_programs"]["programs"][0]["demand"] == demand_a4["compiled"]
+
+
+@pytest.mark.parametrize("value", [None, {}, {"duty": "odd", "evidence": None, "guard": []}])
+def test_a4_incomplete_demand_still_renders(look, value):
+    programs = compile_fixture(look)
+    programs["programs"][0]["demand"] = value
+    text = module().render(look, {"mode": "dry_run"}, programs)
+    assert text.count("  demand:") == 1
+    assert "not recorded" in text and "work left not recorded (not fed)" in text
+
+
+@pytest.mark.parametrize("sidecar", ["absent", "unreadable", "directory"])
+def test_a4_status_compiled_only_record_keeps_missing_figures_visible(
+        home, monkeypatch, look, capsys, demand_a4, sidecar):
+    record = saved_record(home, look)
+    record["compiled_programs"]["programs"][0]["demand"] = copy.deepcopy(demand_a4["compiled"])
+    record.pop("problem")
+    record_path = home / "looks" / "fixture.json"
+    record_path.write_text(json.dumps(record))
+    if sidecar == "unreadable":
+        record_path.with_suffix(".problem.json").write_text("{")
+    elif sidecar == "directory":
+        record_path.with_suffix(".problem.json").mkdir()
+    before = copy.deepcopy(record)
+    monkeypatch.setattr(module(), "_latest", lambda _: (
+        {"mode": "dry_run"}, record, record["allocation"], record_path, []))
+    stub_pools(monkeypatch, look["look"])
+    forbid_commands(monkeypatch)
+    assert module().main(["status"]) == 0
+    text = capsys.readouterr().out
+    assert [line for line in text.splitlines() if line.startswith("  demand:")] == [
+        demand_a4["compiled_line"]]
+    assert record == before
 
 
 @pytest.fixture
@@ -441,6 +543,161 @@ def test_what_if_uses_recorded_inputs_without_writes(home, monkeypatch, look, ca
     assert "nothing changed" in text and "As recorded:" in text and "What if:" in text
     assert "line-hours deferred" in text and "line-hours lost" in text
     assert "finishes ~" in text
+
+
+def test_a4_unadapted_what_if_bytes_match_base(home, monkeypatch, look, capsys, demand_a4):
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    try:
+        record = saved_record(home, look)
+        gates(monkeypatch, look, {"original": record})
+        forbid_commands(monkeypatch)
+        before = snapshot(home)
+        assert module().main(["what-if", "[ap:VIEW]", "care=open"]) == 0
+        text = capsys.readouterr().out
+        assert hashlib.sha256(text.encode()).hexdigest() == demand_a4["unadapted_what_if_sha256"]
+        assert snapshot(home) == before
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_a4_unadapted_status_bytes_match_base(home, monkeypatch, look, capsys, demand_a4):
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    try:
+        saved_record(home, look)
+        stub_pools(monkeypatch, look["look"])
+        forbid_commands(monkeypatch)
+        assert module().main(["status"]) == 0
+        text = capsys.readouterr().out
+        assert hashlib.sha256(text.encode()).hexdigest() == demand_a4["unadapted_status_sha256"]
+        assert (home / "cockpit.txt").read_text() == text
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def a4_recorded_problem(tripped=False):
+    from test_oc_allocator_demand import build, real_example_inputs, report
+    f, state = real_example_inputs()
+    key = f["programs"]["programs"][0]["key"]
+    figures = report(tripped=tripped)
+    f["prices"]["demand"] = {key: figures}
+    return f, build(f, state), figures
+
+
+def a4_fresh_variant(problem, statements, field, value, figures, context):
+    """Independent fresh-input construction of the A0 §6.3 postcondition."""
+    import oc_allocator
+    import oc_allocator_compile as compiler
+    import oc_allocator_demand as demand
+    import oc_allocator_price as evaluator
+    original = problem["programs"][0]
+    statements = copy.deepcopy(statements)
+    statements["programs"][original["program"]]["policy"][field] = value
+    compiled = compiler.compile_programs(statements, {}, str(oc_allocator.AGENTS_DIR))["programs"][0]
+    raw = copy.deepcopy(original)
+    raw.update(copy.deepcopy(original["demand"]["raw_inputs"]))
+    for name, setting in compiled.items():
+        if name not in ("key", "program"):
+            raw[name] = copy.deepcopy(setting)
+    ratios = evaluator.option_ratios(raw, context)
+    for name, cells in ratios["prices"].items():
+        raw["prices"].setdefault(name, copy.deepcopy(cells))
+    levels = {option["audit_level"] for option in raw["options"]}
+    raw["options"].extend(copy.deepcopy(option) for option in ratios["options"]
+                          if option["audit_level"] not in levels)
+    for seat, speed in ratios["speed"].items():
+        raw["speed"].setdefault(seat, speed)
+    demand.adapt(raw, figures, now=problem["now"],
+                 first_period_hours=(problem["periods"][0]["end"] - problem["now"]) / 3600,
+                 windows=problem["windows"])
+    return raw
+
+
+@pytest.mark.parametrize("tripped", [False, True])
+@pytest.mark.parametrize(("field", "value"), [("care", "open"), ("class", "important")])
+def test_a4_compiled_variant_equals_one_fresh_adapt(monkeypatch, tripped, field, value):
+    import oc_allocator_compile as compiler
+    import oc_allocator_demand as demand
+    import oc_allocator_price as evaluator
+    f, problem, figures = a4_recorded_problem(tripped)
+    original = problem["programs"][0]
+    key = original["key"]
+    context = {**copy.deepcopy(f["prices"]["context"]), "windows": problem["windows"]}
+    expected = a4_fresh_variant(problem, f["statements"], field, value, figures, context)
+    before = copy.deepcopy((problem, f["statements"], context))
+    calls = []
+    actual_adapt = demand.adapt
+    def track(program, *args, **kwargs):
+        calls.append(program["key"])
+        return actual_adapt(program, *args, **kwargs)
+    monkeypatch.setattr(demand, "adapt", track)
+    actual = module()._compiled_variant(
+        problem, f["statements"], key, field, value, compiler, evaluator, context)["programs"][0]
+    assert calls == [key]
+    assert actual == expected
+    if field == "care":
+        assert len(actual["audit_levels"]) > len(original["audit_levels"])
+        assert any({seat["seat"] for seat in ladder["seats"]} -
+                   {seat["seat"] for seat in original["ladders"][name]["seats"]}
+                   for name, ladder in actual["ladders"].items())
+    assert (problem, f["statements"], context) == before
+
+
+@pytest.mark.parametrize("tripped", [False, True])
+def test_a4_every_word_neighbor_equals_one_fresh_adapt(monkeypatch, tripped):
+    import oc_allocator_compile as compiler
+    import oc_allocator_demand as demand
+    import oc_allocator_price as evaluator
+    f, problem, figures = a4_recorded_problem(tripped)
+    key = problem["programs"][0]["key"]
+    context = {**copy.deepcopy(f["prices"]["context"]), "windows": problem["windows"]}
+    calls = []
+    actual_adapt = demand.adapt
+    def track(program, *args, **kwargs):
+        calls.append(program["key"])
+        return actual_adapt(program, *args, **kwargs)
+    monkeypatch.setattr(demand, "adapt", track)
+    variants = module()._word_variants(
+        problem, {"statements": f["statements"]}, key, compiler, evaluator, context)
+    assert "care=open" in variants
+    assert calls == [key] * len(variants)
+    monkeypatch.setattr(demand, "adapt", actual_adapt)
+    for setting, candidate in variants.items():
+        field, value = setting.split("=")
+        assert candidate["programs"][0] == a4_fresh_variant(
+            problem, f["statements"], field, value, figures, context)
+
+
+def test_a4_lines_what_if_keeps_recorded_block(home, monkeypatch, look, capsys):
+    f, problem, _ = a4_recorded_problem()
+    key = problem["programs"][0]["key"]
+    record = saved_record(home, look)
+    record.update(problem=problem, statements=f["statements"])
+    row = copy.deepcopy(look["programs"][0])
+    row.update(key=key, program=key, words="Dan's example", lines=1)
+    look["programs"] = [row]
+    record["allocation"] = look
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    seen = {}
+    def decide(candidate, **kwargs):
+        seen["problem"] = copy.deepcopy(candidate)
+        return look
+    solver = types.SimpleNamespace(greedy_fill=decide)
+    evaluator = types.SimpleNamespace(price=lambda *args: {"fits_now": {"fits": True}})
+    monkeypatch.setattr(module(), "_gate", lambda name, *args: (
+        evaluator if name == "oc_allocator_price" else solver))
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["what-if", key, "lines=1"]) == 0
+    expected = copy.deepcopy(problem)
+    expected["programs"][0]["hold_lines"] = 1
+    expected["programs"][0].setdefault("rule", {})["lines"] = 1
+    assert seen["problem"] == expected
+    assert seen["problem"]["programs"][0]["demand"] == problem["programs"][0]["demand"]
+    assert snapshot(home) == before
 
 
 @pytest.mark.parametrize("have_statements", [True, False])

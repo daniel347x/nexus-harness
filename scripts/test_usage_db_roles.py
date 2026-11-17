@@ -133,3 +133,22 @@ class Classification(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# Relay series additions: existing test bodies above remain unchanged.
+def test_relay_header_role_reaches_the_ledger_for_all_three_seats():
+    import oc_seat
+    import oc_stamp
+    roles = [
+        ("STEP_DOWN_IMPLEMENTER", "STEP DOWN IMPLEMENTER", "step down implementer", "IMPL.primary"),
+        ("STEP_UP_IMPLEMENTER", "STEP UP IMPLEMENTER", "step up implementer", "IMPL.step_up"),
+        ("IMPLEMENTER", "IMPLEMENTER", "implementer", "IMPL.primary"),
+    ]
+    actual = []
+    for header, slot, ledger_role, row in roles:
+        note = f"```yaml\nsession_role: {header}\nseries_leg:\n  pieces: [P1]\n```\n"
+        assert oc_seat.title_role("⏳ Unit · S1 Leg 1", note) == slot
+        title = f"[ap:PROG]-001 ▸ ⚡ quick worker · [ap:SOCKET] · {slot} · Unit"
+        actual.append(role({"title": title, "metadata": {"quick": True}})[0])
+        assert oc_stamp.role_row(slot) == row
+    assert actual == [r[2] for r in roles]

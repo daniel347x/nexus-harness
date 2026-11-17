@@ -50,6 +50,74 @@ def test_figures_labelled_weakest_wins_and_bytes_repeat(plan, context):
     assert price.price(plan, context)["figures"]["work"]["done_line_hours"]["label"] == "unmeasured"
 
 
+@pytest.fixture
+def demand_a4():
+    path = Path(__file__).parent / "fixtures/allocator/price/demand-a4.json"
+    return json.loads(path.read_text())
+
+
+@pytest.mark.parametrize("scenario", range(4))
+def test_a4_demand_label_is_true_in_json_and_both_text_views(plan, context, demand_a4, scenario):
+    from oc_allocator_cockpit import _price_text
+    f = demand_a4["scenarios"][scenario]
+    conductor = copy.deepcopy(context["program"]["ladders"]["prompts"])
+    conductor["roles"] = ["conductor"]
+    context["program"]["ladders"]["conductor"] = conductor
+    context["program"]["overhead_seat_hours_per_hour"] = {"conductor": f["conductor"]}
+    plan["seats"]["conductor"] = copy.deepcopy(conductor["seats"][0])
+    rate = copy.deepcopy(context["rates"]["rows"][2])
+    rate["role"] = "conductor"
+    context["rates"]["rows"].append(rate)
+    without_demand = price.price(plan, context)
+    context["program"]["demand"] = {
+        "duty": f["duty"], "conductor": f["conductor"], "guard": {"tripped": f["tripped"]}}
+    before = copy.deepcopy((plan, context))
+    tag = price.price(plan, context)
+    assert tag["demand_label"] == f["label"]
+    assert price._text(tag).count(f["label"]) == 1
+    assert _price_text(tag).count(f["label"]) == 1
+    # Adding the display metadata changes only the input hash and the new key.
+    assert {k: v for k, v in tag.items() if k not in ("demand_label", "inputs_sha256")} == {
+        k: v for k, v in without_demand.items() if k != "inputs_sha256"}
+    assert (plan, context) == before
+    # The simulation actually uses busy telemetry rates and this Conductor overhead.
+    draws = {"draws": price._Draws(context.get("seed", 1)), "simulations": {}}
+    with_label = price._simulation(plan, context["program"], context, draws)
+    for simulation in with_label:
+        hours = sum(hours for (role, _, _), hours in simulation["roles"].items()
+                    if role == "conductor")
+        assert hours == pytest.approx(simulation["hours"] * f["conductor"])
+    raw_program = copy.deepcopy(context["program"])
+    del raw_program["demand"]
+    assert with_label == price._simulation(plan, raw_program, {**context, "program": raw_program}, {
+        "draws": price._Draws(context.get("seed", 1)), "simulations": {}})
+
+
+def test_a4_unadapted_price_text_and_tag_bytes_match_base(plan, context, demand_a4, monkeypatch):
+    from oc_allocator_cockpit import _price_text
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    try:
+        tag = price.price(plan, context)
+        assert "demand_label" not in tag
+        baseline = json.loads((Path(__file__).parent / "fixtures/allocator/price/byte-baseline.json").read_text())
+        legacy = {key: value for key, value in tag.items() if key != "work_limits"}
+        assert hashlib.sha256(price._canonical(legacy).encode()).hexdigest() == baseline["price_sha256"]
+        assert hashlib.sha256(price._text(tag).encode()).hexdigest() == demand_a4["unadapted_price_text_sha256"]
+        assert hashlib.sha256(_price_text(tag).encode()).hexdigest() == demand_a4["unadapted_cockpit_price_text_sha256"]
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+@pytest.mark.parametrize("block", [None, {}, {"duty": None, "guard": None}])
+def test_a4_price_missing_demand_figures_are_not_recorded(plan, context, block):
+    context["program"]["demand"] = block
+    tag = price.price(plan, context)
+    assert tag["demand_label"] == (
+        "priced as continuous use; the plan uses duty d = not recorded; the Conductor figure not recorded")
+
+
 def test_missing_seat_is_unmeasured_not_refused(plan, context):
     context["rates"] = {"rows": []}
     tag = price.price(plan, context)

@@ -1067,6 +1067,8 @@ ROLE_RULES = (  # (role, pattern) on a session or socket title, first match wins
     ("PROMPT AUTHOR", re.compile(r"\bPROMPT AUTHOR\b")),
     ("CONSOLIDATOR", re.compile(r"\bCONSOLIDATOR\b")),
     ("RECON", re.compile(r"\bRECON\b")),
+    ("STEP DOWN IMPLEMENTER", re.compile(r"\bSTEP DOWN IMPLEMENTER\b")),
+    ("STEP UP IMPLEMENTER", re.compile(r"\bSTEP UP IMPLEMENTER\b")),
     ("IMPLEMENTER", re.compile(r"\bIMPLEMENTER\b")),
     ("SPEC AUTHOR", re.compile(r"\bSPEC AUTHOR\b")),
     ("STRICTNESS PASS", re.compile(r"\bSTRICTNESS\b|\bstrictness pass\b")),
@@ -1093,7 +1095,7 @@ ROLE_WORDS = (
     ("IMPLEMENTER", re.compile(r"\bimplementer\b", re.I)),
     ("STRICTNESS PASS", re.compile(r"\bstrictness(?: pass)?\b", re.I)),
 )
-SUPPORTED = {"IMPLEMENTER"}
+SUPPORTED = {"IMPLEMENTER", "STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER"}
 
 
 def role_of_title(title: str) -> str | None:

@@ -1,0 +1,34 @@
+{
+  "compiled": {
+    "schema": "program-demand/1",
+    "source": "stage_configuration",
+    "shape": "full",
+    "cadence": "working",
+    "lines_possible": null,
+    "work_left": {"pieces": 8}
+  },
+  "resolved": {
+    "schema": "program-demand/1",
+    "source": "stage_configuration",
+    "shape": "full",
+    "cadence": "working",
+    "lines_possible": null,
+    "work_left": {"pieces": 8},
+    "duty": 0.25,
+    "duty_label": "measured",
+    "burst": 0.5,
+    "burst_label": "measured",
+    "effective_burst": 0.5,
+    "conductor": 0.4,
+    "conductor_label": "measured",
+    "evidence": {"evidence_days": 2, "exposure_line_hours": 48, "windows": 12},
+    "guard": {"tripped": false, "last_6h_line_hours": 1, "threshold_line_hours": 3},
+    "notes": ["An existing allocation note"],
+    "raw_inputs": {"private": "Internal recorded figures"}
+  },
+  "measured_line": "  demand: full · working · duty 0.25 (measured; evidence 2 days) · burst 0.5 · effective burst 0.5 · the Conductor figure 0.4 · lines possible not recorded · work left 8 pieces (not fed)",
+  "compiled_line": "  demand: full · working · duty not recorded (not recorded; evidence not recorded days) · burst not recorded · effective burst not recorded · the Conductor figure not recorded · lines possible not recorded · work left 8 pieces (not fed)",
+  "unadapted_render_sha256": "60541b7bcc34a28123574e2b24647379f7c9066925eca756bb337613d92bd503",
+  "unadapted_what_if_sha256": "2a73786ee06922e16942df2f754d18ba1126232c834da41866129d133b16b1f8",
+  "unadapted_status_sha256": "a1333fd6c10d834c734414650eba38912554753f60cf2ba570e763f9c85d72a9"
+}

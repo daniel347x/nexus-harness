@@ -552,3 +552,18 @@ def test_a_quick_job_never_reads_a_manual(monkeypatch):
     monkeypatch.setattr(oc_seat, "program_title_source", lambda s: ("job", "Manual [ap:COQHBV]\n", ""))
     monkeypatch.setattr(oc_seat, "manual_role", lambda note: (_ for _ in ()).throw(AssertionError("read")))
     assert " · QUICK" in oc_seat.program_socket_title("[ap:S]", None, agent="a", quick=True)
+
+
+# Relay series additions: existing test bodies above remain unchanged.
+@pytest.mark.parametrize("path", ["quick", "quick-claude"])
+def test_relay_header_to_real_start_title_and_ledger_role(runtime, path):
+    from usage_db_sources import role
+    actual = []
+    runtime["name"] = "⏳ Unit · S1 Leg 1"
+    for identifier in ("STEP_DOWN_IMPLEMENTER", "STEP_UP_IMPLEMENTER", "IMPLEMENTER"):
+        runtime["note"] = f"```yaml\nsession_role: {identifier}\nseries_leg:\n  pieces: [P1]\n```\n"
+        start_path(runtime, path)
+        title = runtime["titles"][-1]
+        assert f"[ap:SOCKET] · {identifier.replace('_', ' ')} · " in title
+        actual.append(role({"title": title, "metadata": {"quick": True}})[0])
+    assert actual == ["step down implementer", "step up implementer", "implementer"]
