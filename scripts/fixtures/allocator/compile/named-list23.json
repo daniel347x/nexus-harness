@@ -1,0 +1,11 @@
+{
+  "now": 1794902400,
+  "program": "[ap:MDQ6N8]",
+  "conductor_exception": {"only": ["opus55-xhigh"]},
+  "care_empty_exception": {"only": ["grok"], "care": "careful"},
+  "conductor_ladder": {"preferred": ["kimi31-max"], "acceptable": ["opus55-xhigh"]},
+  "agents": {
+    "opus55-xhigh": "anthropic/claude-opus-5-5#xhigh",
+    "kimi31-max": "kimi-code-plan-global/k3.1-pro#max"
+  }
+}

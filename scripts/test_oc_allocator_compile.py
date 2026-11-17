@@ -241,44 +241,141 @@ def test_explicit_invalid_root_label_is_not_hidden_by_queue_fallback(statements,
         run(statements, agents)
 
 
-@pytest.mark.parametrize(("exception", "company", "expected_notes"), [
-    ({"only": ["grok"]}, False, 1),
-    ({"only": ["grok"], "care": 8}, False, 1),
-    ({"only": ["grok"], "care": "open"}, False, 0),
-    ({"only": ["sol", "grok"]}, False, 0),
-    ({"only": []}, False, 0),
-    ({"only": ["missing-seat"]}, False, 0),
-    ({"only": ["sol"], "never": ["sol"]}, False, 0),
-    ({"only": ["glm"]}, True, 0),
-    ({"only": ["grok"], "care": "strict"}, False, 0),
+@pytest.mark.parametrize(("exception", "company", "expected"), [
+    ({"only": ["grok"]}, False, ["grok-test@high"]),
+    ({"only": ["grok"], "care": 8}, False, ["grok-test@high"]),
+    ({"only": ["grok"], "care": "open"}, False, ["grok-test@high"]),
+    ({"only": ["sol", "grok"]}, False, ["gpt-test@max", "grok-test@high"]),
+    ({"only": []}, False, []),
+    ({"only": ["missing-seat"]}, False, []),
+    ({"only": ["sol"], "never": ["sol"]}, False, []),
+    ({"only": ["glm"]}, True, []),
+    ({"only": ["grok"], "care": "strict"}, False, ["grok-test@high"]),
 ])
-def test_care_empty_list_note_is_specific_to_its_cause(statements, agents, exception, company, expected_notes):
+def test_walkthrough23_named_list_binds_without_a_care_empty_note(statements, agents, exception, company, expected):
     data = statements["programs"]["[ap:P]"]
     data.update(company_facing=company)
     data["policy"]["exceptions"] = {"builders": exception}
     p = run(statements, agents)["programs"][0]
-    notes = [note for note in p["notes"] if "empties the named only list" in note]
-    assert len(notes) == expected_notes
-    if expected_notes:
-        assert notes == [
-            f"fixture ([ap:P].builders): care {p['ladders']['builders']['care']} "
-            f"(importance {p['ladders']['builders']['importance']}) empties the named only list [\"grok\"]."
-        ]
-        assert seats(p) == []
+    assert p["notes"] == []
+    assert seats(p) == expected
+    assert not p["ladders"]["builders"]["strict"]
 
 
-def test_care_empty_role_list_note_names_the_role_and_effective_care(statements, agents):
+def test_walkthrough23_named_role_list_binds_without_widening_its_ladder(statements, agents):
     statements["programs"]["[ap:P]"]["policy"].update(
         care="open", exceptions={"implementer": {"only": ["grok"], "care": "careful"}})
     p = run(statements, agents)["programs"][0]
-    assert p["notes"] == [
-        'fixture ([ap:P].implementer): care careful (importance 8) empties the named only list ["grok"].'
-    ]
-    assert p["role_overrides"]["implementer"]["seats"] == []
+    assert p["notes"] == []
+    assert [r["seat"] for r in p["role_overrides"]["implementer"]["seats"]] == ["grok-test@high"]
     assert len(seats(p)) == 3
 
 
-def test_care_empty_note_does_not_blame_care_for_a_never_rating(statements, agents):
+@pytest.mark.parametrize("care", ["strict", "careful", "flexible", "open", *range(1, 11)])
+def test_walkthrough23_named_list_overrides_every_care_word_and_number(statements, agents, care):
+    statements["programs"]["[ap:P]"]["policy"].update(
+        care=care, exceptions={"builders": {"only": ["grok"], "add": ["glm"]}})
+    before = copy.deepcopy(statements)
+    p = run(statements, agents)["programs"][0]
+    assert seats(p) == ["grok-test@high"]
+    assert not p["ladders"]["builders"]["strict"]
+    assert p["ladders"]["builders"]["seats"][0]["tier"] == "last_resort"
+    assert p["ladders"]["builders"]["seats"][0]["q"] == .5
+    assert statements == before
+
+
+@pytest.mark.parametrize("listed_on_page", [False, True])
+def test_walkthrough23_named_deciding_list_still_requires_page_permission(statements, agents, listed_on_page):
+    if listed_on_page:
+        statements["ladders"]["block"]["seat_ladders"]["judges"]["last_resort"] = ["sol"]
+    statements["programs"]["[ap:P]"]["policy"].update(
+        care="careful", exceptions={"judges": {"only": ["sol"]}})
+    p = run(statements, agents)["programs"][0]
+    assert seats(p, "judges") == (["gpt-test@max"] if listed_on_page else [])
+    assert p["ladders"]["judges"]["removed"] == (
+        [] if listed_on_page else [{"seat": "gpt-test@max", "rule": "rule:deciding"}])
+
+
+@pytest.mark.parametrize("care", ["careful", "flexible", "strict"])
+def test_walkthrough23_named_list_reaches_the_shared_fit_check(statements, agents, care):
+    import oc_allocator_price
+    statements["programs"]["[ap:P]"]["policy"].update(
+        care=care, exceptions={"builders": {"only": ["grok"]}})
+    p = run(statements, agents)["programs"][0]
+    chosen = p["ladders"]["builders"]["seats"][0]
+    plan = {"lines": 1, "audit_level": "standard", "seats": {"builders": chosen}}
+    assert oc_allocator_price._seat_rules(plan, p) is None
+    outside = copy.deepcopy(plan)
+    outside["seats"]["builders"] = {"seat": "gpt-test@max"}
+    assert oc_allocator_price._seat_rules(outside, p)["rule"] == "care"
+
+
+@pytest.mark.parametrize("care_empty", [False, True])
+def test_walkthrough23_named_lists_compile_price_and_fill_with_the_opus_conductor_exception(
+        statements, agents, monkeypatch, care_empty):
+    import oc_allocator_loop as loop
+    import oc_allocator_price as price
+    f = json.loads((Path(__file__).parent / "fixtures" / "allocator" / "compile" /
+                    "named-list23.json").read_text())
+    for name, model in f["agents"].items():
+        (agents / f"{name}.md").write_text(f"---\nmodel: {model}\n---\n")
+    block = statements["ladders"]["block"]
+    block["seat_ladders"]["implementers"] = block["seat_ladders"].pop("builders")
+    block["seat_ladders"]["conductor"] = f["conductor_ladder"]
+    block["roles"] = {role: "implementers" if ladder == "builders" else ladder
+                      for role, ladder in block["roles"].items()}
+    block["roles"]["Conductor"] = "conductor"
+    statements["read_at"] = f["now"]
+    statements["queue"]["entries"] = [
+        {"program": f["program"], "words": "seat allocator", "class": "critical", "care": "flexible"}]
+    data = statements["programs"].pop("[ap:P]")
+    data["policy"] = {"exceptions": {"conductor": f["conductor_exception"]},
+                      "audit_level": "standard", "hold_lines": 1}
+    if care_empty:
+        data["policy"]["exceptions"]["implementers"] = f["care_empty_exception"]
+    statements["programs"] = {f["program"]: data}
+    compiled = run(statements, agents)
+    p = compiled["programs"][0]
+    assert (p["class"], p["care"]) == ("critical", "flexible")
+    assert [s["seat"] for s in p["ladders"]["conductor"]["seats"]] == ["claude-opus-5-5@xhigh"]
+    if care_empty:
+        assert [s["seat"] for s in p["ladders"]["implementers"]["seats"]] == ["grok-test@high"]
+    windows = [
+        {"id": pool + ":main/weekly", "account": pool + ":main", "pool": pool,
+         "kind": "weekly", "scope": "account", "unit": "points", "limit": 10000,
+         "used": 0, "resets_at": f["now"] + 604800, "seconds": 604800, "basis": "measured",
+         "reserve_per_day": 0, "pace": {"projected_percent_at_reset": {"h6": 50}}}
+        for pool in ("chatgpt", "claude", "grok", "kimi")]
+    cells = {seat["seat"] + "|" + name: {
+        w["id"]: {"mean": .01, "p90": .01, "label": "measured"} for w in windows
+        if w["pool"] in {route["pool"] for route in seat["routes"]}}
+        for name, ladder in p["ladders"].items() for seat in ladder["seats"]}
+    prices = {"programs": {p["key"]: {
+        "prices": cells, "backlog_line_hours": 1,
+        "options": [{"audit_level": "standard", "q": 1, "accepted_per_line_hour": 1, "eta": {}}],
+    }}}
+    state = loop.initial_state()
+    state["programs"][p["key"]] = {
+        "state": "running", "lines": 1, "since": f["now"] - 86400,
+        "credit_hours": {w["id"]: 24 for w in windows}}
+    def forbidden(*args, **kwargs):
+        pytest.fail("the compiler, price and fill regression called an external command")
+    monkeypatch.setattr(loop, "_launch", forbidden)
+    problem = loop.build_problem(windows, compiled, prices, state, f["now"])
+    loop.apply_rules(problem, state)
+    selected = {name: ladder["seats"][0] for name, ladder in p["ladders"].items()}
+    tag = price.price({"lines": 1, "audit_level": "standard", "seats": selected},
+                      {"now": f["now"], "program": p, "windows": [], "runs": 1, "seed": 1})
+    assert tag["fits_now"]["fits"], tag["fits_now"]
+    allocation = loop.greedy_fill(problem)
+    row = allocation["programs"][0]
+    assert row["lines"] == 1
+    assert row["seats"]["conductor"]["seat"] == "claude-opus-5-5@xhigh"
+    expected = "grok-test@high" if care_empty else "gpt-test@max"
+    assert [s["seat"] for s in row["seats"]["implementers"]] == [expected]
+
+
+def test_walkthrough23_named_list_keeps_a_never_rating(statements, agents):
     statements["ladders"]["block"]["seat_ladders"]["builders"]["ratings"] = {"grok": 10}
     statements["programs"]["[ap:P]"]["policy"]["exceptions"] = {"builders": {"only": ["grok"]}}
     p = run(statements, agents)["programs"][0]
