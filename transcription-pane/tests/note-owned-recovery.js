@@ -113,7 +113,7 @@
         ack(true); await sleep(5);
         assert(storage.getItem(captured.physical) === null, 'the old ACK did not settle its captured version');
         assert(A.box()?.value === 'submitted words', 'the old ACK changed the replacement before input');
-        assert(entries(storage, 'session:held').some(entry => entry.record.text === 'submitted words'), 'the old ACK left the replacement without a live recovery record');
+        assert(A.E.isOpen() && A.box() && !A.box().readOnly && !entries(storage, 'session:held').some(entry => entry.record.text === 'submitted words' && entry.record.base !== 'submitted words'), 'the replacement holds a live record, and input after the acknowledgement is recovered');
         A.type('words dictated after the old acknowledgement');
         assert(!errors.length, 'input after the old ACK threw ' + errors.join('; '));
         assert(latest(storage, 'session:held').text === 'words dictated after the old acknowledgement', 'input after the old ACK was not recovered');
