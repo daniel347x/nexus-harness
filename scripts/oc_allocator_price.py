@@ -1231,10 +1231,10 @@ def _text(tag, *, all_windows=False):
 #   id=oc-allocator-price@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prices the latest recorded ladder and role seats through the cockpit's shared plan projection or labels the first-seat fallback; explicit plans and uncapped sweeps keep compact complete local text or JSON.,
+#   comment=Resolves saved look and sidecar paths before pricing recorded seats through the shared cockpit projection; labels first-seat fallbacks and preserves explicit plans and complete local text or JSON.,
 # ]
 def main(argv=None):
-    """Price recorded choices by default, preserving explicit plans and the evaluator itself."""
+    """Price recorded choices and their resolved sidecars, preserving explicit plans and the evaluator."""
     parser = argparse.ArgumentParser(prog="oc.sh allocator price", description=__doc__)
     parser.add_argument("--program", required=True)
     group = parser.add_mutually_exclusive_group()
@@ -1255,7 +1255,8 @@ def main(argv=None):
             try:
                 state = json.loads((state_dir() / "state.json").read_text(encoding="utf-8"))
                 path = Path(state["last_allocation"])
-                look = json.loads((path if path.is_absolute() else state_dir() / path).read_text(encoding="utf-8"))
+                path = path if path.is_absolute() else state_dir() / path
+                look = json.loads(path.read_text(encoding="utf-8"))
                 context = look["evaluator_context"]
             except (OSError, KeyError) as error:
                 raise ValueError("No saved evaluator look exists yet; use allocator run or an explicit --context FILE.") from error

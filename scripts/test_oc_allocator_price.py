@@ -728,7 +728,8 @@ def test_display18_price_rows_round_and_name_zero_windows_without_losing_unknown
     assert tag == before
 
 
-def test_display18_price_uses_the_shared_recorded_plan_not_first_seats(context, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("source", ["inline", "sidecar"])
+def test_display18_price_uses_the_shared_recorded_plan_not_first_seats(context, tmp_path, monkeypatch, capsys, source):
     import oc_allocator_cockpit as cockpit
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
     recorded = copy.deepcopy(context["program"])
@@ -739,6 +740,8 @@ def test_display18_price_uses_the_shared_recorded_plan_not_first_seats(context, 
         "prompts": copy.deepcopy(recorded["ladders"]["prompts"]["seats"][0])}}
     look = {"allocation": {"look": context["now"], "mode": "dry_run", "programs": [row]},
             "problem": {"programs": [recorded]}, "evaluator_context": context}
+    if source == "sidecar":
+        (tmp_path / "look.problem.json").write_text(json.dumps(look.pop("problem")))
     (tmp_path / "look.json").write_text(json.dumps(look))
     (tmp_path / "state.json").write_text(json.dumps({"last_allocation": "look.json"}))
     before = copy.deepcopy(look)
