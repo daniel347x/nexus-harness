@@ -1,0 +1,2254 @@
+"""The /2 allocator's two-stage HiGHS plan, separate from the legacy /1 solver.
+
+The recorded problem is the only source of language, permissions, role mapping,
+prices and periods. A continuous plan across resets allocates period-zero room;
+a whole-line, single-support-seat look fits inside that room. Both stages must
+prove limits, buckets before extras, V0 and expiry in the continuous plan.
+The whole line step may use a one percent MIP gap or a feasible deadline
+incumbent, explicitly labelled best_found with its bound and actual gap.
+An unfinished required continuous-plan criterion always returns a status.
+
+Fully proved answers use one thread and canonical column order. Best-found
+ties are labelled; byte repetition for them requires a receipt. Wall times live in the
+``PlanAnswer.timings`` attribute, outside its JSON, and the CLI prints them on
+stderr. Separate stage proofs do not claim a proof of the joined optimum.
+
+The sparse matrix, warm HiGHS adapter and correlated-p90 supporting cuts are
+ported from alloc/s1-spike at df4c0b7b. Its provisional /0 schema, language,
+maker table, example ladders and CP-SAT alternative are deliberately not carried.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import itertools
+import json
+import math
+import os
+import shlex
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+
+INF = float("inf")
+FEASIBILITY_TOL = 1e-7
+VALUE_TOL = 1e-9
+DEFAULT_METHOD = "two-stage"
+DEFAULT_EXTRAS_ORDER = "value"
+TIE_SECONDS = 10.0
+WHOLE_LINE_MIP_GAP = .01
+
+
+class PlanAnswer(dict):
+    """Canonical answer with explicitly noncanonical timing diagnostics."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.timings = {}
+
+
+class _SolveTimeout(Exception):
+    """The caller's deadline also bounds Python construction, not only HiGHS."""
+
+    def __init__(self, detail, shape=None):
+        super().__init__(detail)
+        self.shape = shape or {}
+
+
+def _check_time(deadline, where, model=None):
+    if time.perf_counter() >= deadline:
+        shape = ({"columns": len(model.lower), "rows": len(model.rows), "periods": len(model.periods)}
+                 if model is not None else {})
+        raise _SolveTimeout(f"Time limit while {where}", shape)
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _add(target, source, factor=1.0):
+    for key, value in source.items():
+        target[key] = target.get(key, 0.0) + factor * value
+
+
+def _dot(terms, values):
+    return math.fsum(coef * values[col] for col, coef in terms.items())
+
+
+def _row_scale(terms):
+    return max(1.0, max((abs(value) for value in terms.values()), default=0.0))
+
+
+def _json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _clean(value):
+    result = round(float(value), 10)
+    return 0.0 if abs(result) < 5e-11 else result
+
+
+def _family(seat):
+    from oc_allocator import model_family
+    return model_family(seat.partition("@")[0])
+
+
+def _dated(window):
+    return (window.get("resets_at") is not None and
+            window.get("kind") in ("weekly", "monthly", "daily", "period", "cash_day") and
+            not window.get("opens_at_first_use") and not window.get("rolling"))
+
+
+def _bucket(window):
+    return _dated(window) and window.get("scope", "account") == "account"
+
+
+def _pin_is_forced(problem, program):
+    """Only limits on the actual current or pinned work can lift Dan's pin."""
+    from oc_allocator_loop import forced_accounts
+    from oc_allocator_price import window_stale
+    windows = [w for w in problem["windows"] if not window_stale(w, problem["now"])]
+    return bool(forced_accounts(program, windows) or
+                program.get("pinned_allocation") and forced_accounts(
+                    {**program, "current": program["pinned_allocation"]}, windows))
+
+
+def _segment(window, at, now):
+    """The allowance containing at; a stale reading supplies no dated allowance."""
+    from oc_allocator_price import window_stale
+    if window_stale(window, now):
+        return now, None, True
+    reset = window.get("resets_at")
+    if not _number(reset) or reset <= now:
+        return now, None, True
+    if at < reset - 1e-6:
+        return now, reset, True
+    width = window.get("seconds")
+    if not _number(width) or width <= 0:
+        return reset, None, False
+    start = reset + math.floor((at - reset + 1e-6) / width) * width
+    return start, start + width, False
+
+
+def _reset_cuts(problem, window, start, end):
+    """Actual dated resets inside a profile, even when no plan cut remains."""
+    if not _dated(window):
+        return []
+    _, reset, _ = _segment(window, start, problem["now"])
+    width = window.get("seconds")
+    cuts = []
+    while reset is not None and start < reset < end:
+        cuts.append(reset)
+        if not _number(width) or width <= 0:
+            break
+        reset += width
+    return cuts
+
+
+# @beacon[
+#   id=oc-allocator-plan@coalesced_periods,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Merges nearby future plan cuts while preserving the first acted endpoint and every cash day; actual resets remain independent native allowance checkpoints.,
+# ]
+def _coalesced_periods(problem):
+    """Remove sub-quarter-hour future cuts, never move an acted or cash edge."""
+    periods = problem["periods"]
+    start, end = periods[0]["start"], periods[-1]["end"]
+    protected = {start, periods[0]["end"], end}
+    for window in problem["windows"]:
+        if window.get("kind") == "cash_day":
+            protected.update(_reset_cuts(problem, window, start, end))
+    cuts = sorted({start, end, *(p["end"] for p in periods), *protected})
+    kept = [start]
+    for cut in cuts[1:]:
+        if cut - kept[-1] >= 900 or kept[-1] in protected and cut in protected:
+            kept.append(cut)
+        elif cut in protected:
+            kept[-1] = cut
+    return [{"start": a, "end": b} for a, b in zip(kept, kept[1:])]
+
+
+def _paced_at(problem, window, at):
+    """Project the adapter's original cumulative array onto an actual endpoint."""
+    previous_at, previous_room = problem["now"], 0.0
+    for period, amount in zip(problem["periods"], window.get("paced_room", [])):
+        end = period["end"]
+        if at <= end:
+            if not _number(amount) or not _number(previous_room):
+                return None
+            fraction = (at - previous_at) / (end - previous_at)
+            return previous_room + fraction * (amount - previous_room)
+        previous_at, previous_room = end, amount
+    return None
+
+
+def _room(problem, window, start, end, period):
+    """Read pace at the actual endpoint, localized at each allowance reset."""
+    from oc_allocator_price import window_stale
+    now = problem["now"]
+    begin, reset, initial = _segment(window, start, now)
+    if (window_stale(window, now) or not _dated(window) or reset is None or
+            not _number(window.get("limit")) or not _number(window.get("used"))):
+        return None, 0.0, begin, initial
+    cfg = problem["language"]["defaults"]
+    used = window["used"] if initial else 0.0
+    reserve = float(window.get("reserve_per_day") or 0) * (reset - begin) / 86400
+    available = max(0.0, cfg["aim"] * window["limit"] - used - reserve)
+    pace = available / ((reset - begin) / 3600)
+    # G1's paced_room is cumulative across resets. Use it when present, without
+    # allowing a previous allowance's spend or credit into the fresh one.
+    end = min(end, reset)
+    supplied = _paced_at(problem, window, end) if initial else None
+    if supplied is not None:
+        amount = supplied
+    else:
+        amount = pace * (end - begin) / 3600
+    return amount, pace, begin, initial
+
+
+def _blocks(program):
+    """Use G2's narrowed ladders and role overrides, never a second registry."""
+    overrides = program.get("role_overrides") or {}
+    result = {}
+    for name, original in program["ladders"].items():
+        roles = [role for role in original.get("roles", []) if role not in overrides]
+        if roles:
+            result[name] = {**original, "ladder": name, "roles": roles,
+                            "fraction": len(roles) / max(1, len(original.get("roles", []))),
+                            "override": False}
+    for role, original in overrides.items():
+        name = original["ladder"]
+        result[f"role:{role}"] = {
+            **original, "ladder": name, "roles": [role], "override": True,
+            "fraction": 1 / max(1, len(program["ladders"].get(name, {}).get("roles", [])))}
+    return result
+
+
+def _routes(problem, program, block):
+    """Expand route accounts while keeping prices native to each real window."""
+    from oc_allocator import RULES
+    from oc_allocator_price import window_scope_matches
+    result = []
+    for order, seat in enumerate(block.get("seats", [])):
+        family = _family(seat["seat"])
+        if program.get("company_facing") and family in RULES["no_chinese"]:
+            continue
+        cells = program.get("prices", {}).get(f"{seat['seat']}|{block['ladder']}", {})
+        routes = []
+        for route in seat.get("routes") or [{"agent": seat.get("agent"), "pool": None}]:
+            windows = [w for w in problem["windows"] if
+                       (route.get("pool") in (w["pool"], w["account"]) if route.get("pool") else w["id"] in cells)]
+            accounts = sorted({w["account"] for w in windows}) or [route.get("pool")]
+            for account in accounts:
+                pool = next((w["pool"] for w in windows if w["account"] == account), route.get("pool"))
+                prices = {}
+                unknown = []
+                for w in windows:
+                    if w["account"] != account or not window_scope_matches(w, seat["seat"]):
+                        continue
+                    cell = cells.get(w["id"])
+                    if cell is None or not _number(cell.get("mean")):
+                        unknown.append(w["id"])
+                    else:
+                        mean = cell["mean"]
+                        p90 = cell.get("p90")
+                        prices[w["id"]] = (mean, p90 if _number(p90) else mean)
+                routes.append({"account": account, "pool": pool, "seat": seat["seat"],
+                               "agent": route.get("agent") or seat.get("agent"),
+                               "prices": prices, "unknown": unknown})
+        if routes:
+            result.append({**seat, "family": family, "order": order, "routes": routes})
+    return result
+
+
+def _options(program):
+    admitted = {a["level"]: a for a in program.get("audit_levels", [])}
+    fixed = program.get("audit_level_fixed")
+    if program.get("audit_strict") or program.get("care") == "strict":
+        fixed = fixed or program.get("current", {}).get("audit_level")
+    result = []
+    for option in program.get("options", []):
+        name = option["audit_level"]
+        if name in admitted and (not fixed or name == fixed):
+            result.append({**option, "q": admitted[name]["q"]})
+    return sorted(result, key=lambda o: (-o["q"], o["audit_level"]))
+
+
+def _expiry(problem, route, start):
+    """Prefer only current dated subscription room, never an old meter."""
+    from oc_allocator_price import window_stale
+    deadlines = []
+    for window in problem["windows"]:
+        if (window["account"] != route["account"] or not _dated(window) or
+                window.get("kind") == "cash_day" or window["id"] not in route["prices"] or
+                window_stale(window, problem["now"])):
+            continue
+        _, reset, _ = _segment(window, start, problem["now"])
+        if reset is not None and _number(window.get("limit")) and (
+                start > problem["now"] or not _number(window.get("used")) or window["used"] < window["limit"]):
+            deadlines.append((reset - problem["now"]) / 3600)
+    return min(deadlines, default=INF)
+
+
+def _expiry_weight(problem, route, start, end):
+    """Integrate the existing expiry weight on each side of every real reset."""
+    cuts = {start, end}
+    for window in problem["windows"]:
+        if window["id"] in route["prices"] and window.get("kind") != "cash_day":
+            cuts.update(_reset_cuts(problem, window, start, end))
+    result = 0.0
+    cuts = sorted(cuts)
+    for a, b in zip(cuts, cuts[1:]):
+        expiry = _expiry(problem, route, a)
+        if expiry < INF:
+            result += (b - a) / (end - start) / (1 + expiry / 24)
+    return result
+
+
+def _availability(problem, program, route, start, end, period, needed_hours):
+    """Solo room from current route-local readings; stale limits only warn."""
+    from oc_allocator_loop import rolling_peak
+    from oc_allocator_price import window_stale
+    rule = program.get("rule", {})
+    cfg = problem["language"]["defaults"]
+    releases = []
+    forced_hard = start <= problem["now"] and route["account"] in rule.get("hard", [])
+    forced_watch = start <= problem["now"] and route["account"] in rule.get("watch", [])
+    def blocked(window):
+        _, reset, _ = _segment(window, start, problem["now"])
+        if reset is None:
+            reset = window.get("resets_at")
+        if not _number(reset) or reset <= start:
+            width = window.get("seconds")
+            reset = start + width if _number(width) and width > 0 and not window.get("opens_at_first_use") else None
+        releases.append(reset)
+    for window in problem["windows"]:
+        if window["account"] != route["account"] or window_stale(window, problem["now"]):
+            continue
+        cell = route["prices"].get(window["id"])
+        relevant = cell is not None or window["id"] in route["unknown"]
+        if not relevant:
+            continue
+        if start <= problem["now"] and window["id"] in rule.get("hard_windows", []) + rule.get("watch_windows", []):
+            blocked(window)
+            continue
+        readable = _number(window.get("used")) and _number(window.get("limit"))
+        if readable and start <= problem["now"]:
+            if (forced_watch or relevant) and not _bucket(window) and window["used"] >= cfg["window_watch"] * window["limit"]:
+                blocked(window)
+                continue
+            if forced_hard and (window["used"] + float(window.get("in_flight_p90") or 0) +
+                                float(window.get("committed_p90") or 0) > cfg["hard_cap"] * window["limit"]):
+                blocked(window)
+                continue
+        if cell is None or cell[0] <= 0:
+            continue                 # Unknown native cost never invents a refusal.
+        mean, p90 = cell
+        required = mean * needed_hours
+        room, pace, _, initial = _room(problem, window, start, end, period)
+        if room is not None:
+            allowance = room
+            if _bucket(window):
+                credit = program.get("credit_hours", {}).get(window["id"], 0) if initial else 0
+                credit = min(cfg["credit_hours"], max(-cfg["credit_hours"], credit))
+                allowance = program["share"] * (room + credit * pace)
+            if required > max(0.0, allowance) + VALUE_TOL:
+                blocked(window)
+                continue
+        if start <= problem["now"] and _number(window.get("used")) and _number(window.get("limit")):
+            if not _dated(window) and window.get("seconds") and not window.get("opens_at_first_use"):
+                if rolling_peak(window, required, start, end) > window["limit"]:
+                    blocked(window)
+            elif (window["used"] + float(window.get("in_flight_p90") or 0) + p90 * needed_hours >
+                  cfg["hard_cap"] * window["limit"]):
+                blocked(window)
+    if not releases:
+        return (False, None) if forced_hard or forced_watch else (True, start)
+    return False, max(releases) if all(at is not None for at in releases) else None
+
+
+def _unknown_admitted(problem, program, choices, start, end, period, *, needed_hours=None):
+    """Null work keeps §6.9.4's wait-for-a-better-tier admission.
+
+    A lower tier cannot create extra value merely by inventing work that never
+    displaces preferred work. If a currently blocked higher tier returns within
+    the class's exact break-even, admit the wait instead. No finite backlog is
+    substituted for null.
+    """
+    if program.get("backlog_line_hours") is not None:
+        return choices
+    if ((program.get("pinned_until") or 0) > start and program.get("pinned_allocation") and
+            not _pin_is_forced(problem, program)):
+        return choices
+    tau = program["patience_hours"]
+    if needed_hours is None:
+        needed_hours = (end - start) / 3600 * program.get("rule", {}).get("lines", program["max_lines"])
+    result = []
+    for seat in choices:
+        wait = False
+        for higher in choices:
+            if higher["q"] <= seat["q"]:
+                continue
+            availability = [_availability(problem, program, route, start, end, period, needed_hours)
+                            for route in higher["routes"]]
+            if any(available for available, _ in availability):
+                continue
+            releases = [release for _, release in availability if release is not None]
+            if releases and (min(releases) - start) / 3600 <= tau * math.log2(higher["q"] / seat["q"]):
+                wait = True
+                break
+        if not wait:
+            result.append(seat)
+    return result
+
+
+@dataclass
+class _Row:
+    lower: float
+    upper: float
+    terms: dict
+    name: str
+    bucket: tuple | None = None
+    resource: bool = False
+
+
+@dataclass
+class _Risk:
+    """A native-unit correlated p90 bound with affine uncertainty atoms."""
+    mean: dict
+    atoms: dict
+    upper: float
+    name: str
+    bucket: tuple | None = None
+
+
+@dataclass
+class _Model:
+    problem: dict
+    periods: list
+    relaxed: bool
+    whole_line_step: bool = False
+    lower: list = field(default_factory=list)
+    upper: list = field(default_factory=list)
+    integer: list = field(default_factory=list)
+    names: list = field(default_factory=list)
+    rows: list = field(default_factory=list)
+    risks: list = field(default_factory=list)
+    flows: list = field(default_factory=list)
+    flow_groups: dict = field(default_factory=dict)
+    selections: dict = field(default_factory=dict)
+    lines: dict = field(default_factory=dict)
+    audits: dict = field(default_factory=dict)
+    primary: dict = field(default_factory=dict)
+    work: dict = field(default_factory=dict)
+    hours: dict = field(default_factory=dict)
+    spend: dict = field(default_factory=dict)
+    atoms: dict = field(default_factory=dict)
+    expiry: dict = field(default_factory=dict)
+    speed: dict = field(default_factory=dict)
+    price: dict = field(default_factory=dict)
+    order: dict = field(default_factory=dict)
+    blocks: dict = field(default_factory=dict)
+    casts: dict = field(default_factory=dict)
+    extras: set = field(default_factory=set)
+    notes: set = field(default_factory=set)
+    route_group: dict = field(default_factory=dict)
+    group_routes: dict = field(default_factory=dict)
+    deviations: dict = field(default_factory=dict)
+    canonical_origins: set | None = None
+    standing_slots: dict = field(default_factory=dict)
+    standing_logins: set = field(default_factory=set)
+
+    def var(self, upper, name, integral=False):
+        col = len(self.lower)
+        self.lower.append(0.0)
+        self.upper.append(float(upper))
+        self.integer.append(bool(integral and not self.relaxed))
+        self.names.append(name)
+        return col
+
+    def row(self, lower, upper, terms, name, bucket=None, *, resource=False):
+        terms = {col: value for col, value in terms.items() if abs(value) > 1e-14}
+        self.rows.append(_Row(lower, upper, terms, name, bucket, resource))
+
+    def risk(self, mean, atoms, upper, name, bucket=None):
+        self.row(-INF, upper, mean, name + " mean relaxation", bucket, resource=True)
+        if atoms:
+            self.risks.append(_Risk(mean, atoms, upper, name, bucket))
+
+
+def _risk_value(risk, values, *, gradient=False):
+    """The exact nested rho .5 within and .25 across programs, plus a cut."""
+    within, derivatives = {}, {}
+    for program, components in risk.atoms.items():
+        deviations = [(max(0.0, _dot(terms, values)), terms) for terms in components.values()]
+        total = math.fsum(sd for sd, _ in deviations)
+        norm = math.sqrt(.5 * math.fsum(sd * sd for sd, _ in deviations) + .5 * total * total)
+        within[program] = norm
+        derivative = {}
+        if gradient and norm:
+            for sd, terms in deviations:
+                _add(derivative, terms, (.5 * sd + .5 * total) / norm)
+        derivatives[program] = derivative
+    total = math.fsum(within.values())
+    fleet = math.sqrt(.75 * math.fsum(sd * sd for sd in within.values()) + .25 * total * total)
+    value = _dot(risk.mean, values) + 1.28 * fleet
+    terms = dict(risk.mean)
+    if gradient and fleet:
+        for program, sd in within.items():
+            _add(terms, derivatives[program], 1.28 * (.75 * sd + .25 * total) / fleet)
+    return value, terms
+
+
+class _Highs:
+    """One retained sparse matrix and simplex basis for all ordered phases."""
+
+    def __init__(self, model, deadline=INF):
+        import highspy
+        import numpy as np
+        self.highspy, self.np, self.model = highspy, np, model
+        self.deadline = deadline
+        _check_time(deadline, "initializing HiGHS", model)
+        highspy.Highs.resetGlobalScheduler(True)
+        self.h = highspy._core._Highs()
+        for key, value in (("output_flag", False), ("threads", 1),
+                           ("random_seed", int(model.problem.get("seed", 1))),
+                           ("mip_rel_gap", WHOLE_LINE_MIP_GAP if model.whole_line_step else 1e-7),
+                           ("mip_abs_gap", VALUE_TOL),
+                           ("primal_feasibility_tolerance", 1e-7),
+                           ("dual_feasibility_tolerance", 1e-7),
+                           ("mip_feasibility_tolerance", 1e-7)):
+            self.h.setOptionValue(key, value)
+        n = len(model.lower)
+        self.h.addVars(n, np.asarray(model.lower), np.asarray(model.upper))
+        integer = [col for col, yes in enumerate(model.integer) if yes]
+        if integer:
+            self.h.changeColsIntegrality(len(integer), np.asarray(integer, dtype=np.int32),
+                                         np.full(len(integer), highspy.HighsVarType.kInteger, dtype=np.uint8))
+        else:
+            self.h.setOptionValue("solver", "simplex")
+        self.h.changeObjectiveSense(highspy.ObjSense.kMaximize)
+        self.synced = 0
+        self.runs = 0
+        self.sync()
+
+    def sync(self):
+        rows = self.model.rows[self.synced:]
+        if not rows:
+            return
+        starts, indices, coefficients, lower, upper = [0], [], [], [], []
+        for row in rows:
+            _check_time(self.deadline, "building the native matrix", self.model)
+            scale = _row_scale(row.terms)
+            indices.extend(row.terms)
+            coefficients.extend(value / scale for value in row.terms.values())
+            lower.append(row.lower / scale)
+            upper.append(row.upper / scale)
+            starts.append(len(indices))
+        np = self.np
+        _check_time(self.deadline, "loading the native matrix", self.model)
+        self.h.addRows(len(rows), np.asarray(lower), np.asarray(upper), len(indices),
+                       np.asarray(starts, dtype=np.int32), np.asarray(indices, dtype=np.int32),
+                       np.asarray(coefficients))
+        self.synced = len(self.model.rows)
+
+    def release_buckets(self):
+        np = self.np
+        changed = []
+        for index, row in enumerate(self.model.rows):
+            if row.bucket in self.model.extras:
+                row.upper = INF
+                changed.append(index)
+        for risk in self.model.risks:
+            if risk.bucket in self.model.extras:
+                risk.upper = INF
+        if changed:
+            self.h.changeRowsBounds(len(changed), np.asarray(changed, dtype=np.int32),
+                                    np.full(len(changed), -INF), np.full(len(changed), INF))
+
+    def run(self, objective, deadline):
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            return None, False, "Time limit", None
+        overall = self.deadline
+        self.deadline = deadline
+        try:
+            self.sync()
+        except _SolveTimeout:
+            return None, False, "Time limit while updating the native matrix", None
+        finally:
+            self.deadline = overall
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            return None, False, "Time limit while updating the native matrix", None
+        np = self.np
+        n = len(self.model.lower)
+        costs = np.zeros(n)
+        for col, value in objective.items():
+            costs[col] = value
+        self.h.changeColsCost(n, np.arange(n, dtype=np.int32), costs)
+        # LP's time limit is cumulative; MIP's limit is per run in HiGHS 1.16.
+        self.h.setOptionValue("time_limit", remaining if any(self.model.integer) else self.h.getRunTime() + remaining)
+        if self.runs and not any(self.model.integer):
+            self.h.setOptionValue("presolve", "off")
+        self.h.run()
+        self.runs += 1
+        status = self.h.getModelStatus()
+        solution = self.h.getSolution()
+        values = list(solution.col_value) if solution.value_valid else None
+        optimal = status == self.highspy.HighsModelStatus.kOptimal
+        bound = self.h.getInfo().mip_dual_bound if any(self.model.integer) else (
+            _dot(objective, values) if optimal and values is not None else None)
+        return values, optimal, self.h.modelStatusToString(status), bound
+
+
+def _period_limit(problem, program, start, end, index):
+    if program.get("preview_only"):
+        return 0  # Its own illustration is greedy; no proposed work enters this model.
+    rule = program.get("rule", {})
+    reason = rule.get("pause")
+    if reason and (reason in ("halt", "cap") or rule.get("until") is None or start < rule["until"]):
+        return 0
+    if program.get("state") == "halted" or (program.get("hold") and program.get("state") != "running"):
+        return 0
+    if program.get("state") == "queued" and not program.get("start"):
+        return 0
+    if index == 0:
+        if program.get("state") == "queued" and not rule.get("start_pools"):
+            return 0
+        return min(program["max_lines"], rule.get("lines", program["max_lines"]))
+    if program.get("hold_lines") is not None:
+        return min(program["max_lines"], program["hold_lines"])
+    return program["max_lines"]
+
+
+def _route_allowed(problem, program, route, seat, start, index, *, primary=False):
+    """Apply current pool or scoped facts; stale native readings never refuse."""
+    from oc_allocator_price import window_stale
+    if program.get("preview_only"):
+        return False
+    if index:
+        return True
+    rule = program.get("rule", {})
+    if route["account"] in rule.get("hard", []):
+        return False
+    for window in problem["windows"]:
+        if window_stale(window, problem["now"]):
+            continue
+        if window["id"] not in route["prices"] and window["id"] not in route["unknown"]:
+            continue
+        if window["id"] in rule.get("hard_windows", []) + rule.get("watch_windows", []):
+            return False
+        if not _bucket(window):
+            if (_number(window.get("used")) and _number(window.get("limit")) and
+                    window["used"] >= problem["language"]["defaults"]["window_watch"] * window["limit"]):
+                return False
+    if route["account"] in rule.get("watch", []):
+        current = (program.get("current") or {}) if program.get("state") == "running" else {}
+        login = (current.get("logins") or {}).get(route["pool"])
+        if not login or route["account"] != f"{route['pool']}:{login}":
+            return False
+        assignments = list((current.get("seats") or {}).values()) + list((current.get("role_seats") or {}).values())
+        if not any(row.get("seat") == seat for chosen in assignments
+                   for row in (chosen if isinstance(chosen, list) else [chosen])):
+            return False
+    if primary and program.get("state") == "queued" and route["account"] not in rule.get("start_pools", []):
+        return False
+    return True
+
+
+def _incumbent_seats(program, block, name):
+    """Current and undo-pinned choices must survive any exact reduction."""
+    old = set()
+    for current in (program.get("current") or {}, program.get("pinned_allocation") or {}):
+        prior = ((current.get("role_seats") or {}).get(name.removeprefix("role:")) if block["override"] else
+                 (current.get("seats") or {}).get(block["ladder"]))
+        prior = prior if isinstance(prior, list) else [prior] if prior else []
+        old.update(row["seat"] for row in prior)
+    return old
+
+
+def _prune_seats(program, blocks, name, seats, *, free, primary, deciding):
+    """Exact R2 dominance: no cheaper later rung erases Dan's earlier choice."""
+    old = _incumbent_seats(program, blocks[name], name)
+    def family(seat):
+        return seat["family"] if primary or blocks[name]["ladder"] in deciding else "*"
+    def speed(seat):
+        value = program.get("speed", {}).get(seat["seat"], 1.0) if primary else 1.0
+        value = value.get("value", 1.0) if isinstance(value, dict) else value
+        return value if _number(value) and value > 0 else 1.0
+    if free:
+        best = {}
+        for seat in seats:
+            key = family(seat)
+            if key not in best or seat["q"] > best[key]["q"]:
+                best[key] = seat
+        return [seat for seat in seats if seat in best.values() or seat["seat"] in old]
+    def profile(seat):
+        return ({(route["account"], wid): value for route in seat["routes"] for wid, value in route["prices"].items()},
+                {route["account"] for route in seat["routes"]},
+                {wid for route in seat["routes"] for wid in route["unknown"]})
+    profiles = {id(seat): profile(seat) for seat in seats}
+    result = []
+    for b in seats:
+        if b["seat"] in old:
+            result.append(b)
+            continue
+        costs_b, accounts_b, unknown_b = profiles[id(b)]
+        dominated = False
+        for a in seats:
+            if a is b or family(a) != family(b):
+                continue
+            costs_a, accounts_a, unknown_a = profiles[id(a)]
+            if accounts_a != accounts_b or unknown_a != unknown_b or costs_a.keys() != costs_b.keys():
+                continue
+            if a["q"] < b["q"] or speed(a) < speed(b):
+                continue
+            if any(costs_a[key][0] > costs_b[key][0] or costs_a[key][1] > costs_b[key][1] for key in costs_b):
+                continue
+            if a["q"] > b["q"] or speed(a) > speed(b) or a["order"] < b["order"]:
+                dominated = True
+                break
+        if not dominated:
+            result.append(b)
+    return result
+
+
+def _casts(problem, program, blocks, choices, option, start, end, index, *, prune=True, deadline=INF, model=None,
+           first_limit=None):
+    """Exact complete-model casts; account routing is factored, not multiplied."""
+    primary = [name for name, block in blocks.items() if block["ladder"] == "implementers"]
+    if len(primary) != 1:
+        return []
+    primary = primary[0]
+    active = list(blocks)
+    deciding = program.get("rules", problem.get("rules", {})).get("deciding_ladders", [])
+    allowed = {}
+    for name in active:
+        block = blocks[name]
+        lines = first_limit if index == 0 and first_limit is not None else _period_limit(
+            problem, program, start, end, index)
+        need = (end - start) / 3600 * (
+            lines if name == primary else block["fraction"] * (
+                option.get("eta", {}).get(block["ladder"], 0) * lines +
+                program.get("overhead_seat_hours_per_hour", {}).get(block["ladder"], 0)))
+        permitted = _unknown_admitted(problem, program, choices[name], start, end, index, needed_hours=need)
+        permitted = [{**seat, "routes": [r for r in seat["routes"] if
+                      _route_allowed(problem, program, r, seat["seat"], start, index,
+                                     primary=name == primary)]} for seat in permitted]
+        allowed[name] = [seat for seat in permitted if seat["routes"]]
+        free = (name != primary and option.get("eta", {}).get(blocks[name]["ladder"], 0) == 0 and
+                program.get("overhead_seat_hours_per_hour", {}).get(blocks[name]["ladder"], 0) == 0)
+        if prune:
+            allowed[name] = _prune_seats(program, blocks, name, allowed[name], free=free,
+                                        primary=name == primary, deciding=deciding)
+        elif free:
+            # The pre-R2 model already coalesced exact-equivalent free choices.
+            # Disabling R2 retains that representation, not an artificial
+            # multiplication of identical Q/resource columns. Incumbents stay.
+            old = _incumbent_seats(program, blocks[name], name)
+            equivalent = {}
+            for seat in allowed[name]:
+                key = (seat["q"], seat["family"], seat["seat"] if seat["seat"] in old else False)
+                equivalent.setdefault(key, seat)
+            allowed[name] = list(equivalent.values())
+    casts = []
+    for members in itertools.product(*(allowed[name] for name in active)):
+        _check_time(deadline, "enumerating complete casts", model)
+        assignment = dict(zip(active, members))
+        maker = assignment[primary]["family"]
+        if any(blocks[name]["ladder"] in deciding and seat["family"] == maker
+               for name, seat in assignment.items() if name != primary):
+            continue
+        quality = option["q"] * assignment[primary]["q"]
+        for name, seat in assignment.items():
+            if name != primary:
+                exposure = blocks[name].get("exposure", 1.0)
+                # A role override receives its part of the parent ladder's
+                # exposure. Equal role seats recover the unsplit ladder factor.
+                quality *= (1 - exposure * (1 - seat["q"])) ** blocks[name]["fraction"]
+        speed = program.get("speed", {}).get(assignment[primary]["seat"], 1.0)
+        speed = speed.get("value", 1.0) if isinstance(speed, dict) else speed
+        speed = speed if _number(speed) and speed > 0 else 1.0
+        casts.append((assignment, quality, speed, primary))
+    return casts
+
+
+def _charge(model, i, t, block, seat, route, hours):
+    """One call can debit many windows, but their native units never mix."""
+    identity = (i, t, block, seat["seat"], route["account"])
+    _add(model.hours.setdefault(identity, {}), hours)
+    dollar_prices = []
+    for window in model.problem["windows"]:
+        if window["id"] not in route["prices"]:
+            continue
+        mean, p90 = route["prices"][window["id"]]
+        pair = (i, window["id"], t)
+        _add(model.spend.setdefault(pair, {}), hours, mean)
+        atom = (block, seat["seat"], route["account"])
+        if p90 > mean:
+            _add(model.atoms.setdefault(pair, {}).setdefault(atom, {}), hours, (p90 - mean) / 1.28)
+        if window.get("unit") == "usd":
+            dollar_prices.append((window.get("scope", "account") != "account", window["id"], mean))
+    if dollar_prices:
+        # A cash-day limit and its wallet may both debit the same dollars.
+        # They are two constraints, not two purchases. Never sum their prices.
+        _add(model.price, hours, -min(dollar_prices)[2])
+    for wid in route["unknown"]:
+        model.notes.add(f"{wid}: an unmeasured native price is not zero; its measured window watch still applies")
+
+
+# @beacon[
+#   id=oc-allocator-plan@_extras_pairs,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Uses the rule loop's Extras owner after real bucket offers; previews never claim room and only positive actionable queued use closes an account before causal throttle restoration.,
+# ]
+def _extras_pairs(problem):
+    """Ask G1's single Extras owner after its ordinary bucket offers.
+
+    The small bucket pass supplies the room and starting rows that extras_pools
+    needs. It does not allocate surplus or replace either solver objective.
+    In particular, merely admitting an account or booking a zero-cost support
+    choice is not a queued claim on that account.
+    """
+    from oc_allocator_loop import FillRoom, cost_accounts, extras_pools, fill_program, program_accounts
+    problem = {**problem, "programs": [
+        {**p, "can_act": False} if p.get("preview_only") else p for p in problem["programs"]]}
+    room, rows, started = FillRoom(problem), [], set()
+    for program in sorted(problem["programs"], key=lambda p: (p["queue_place"], p["key"])):
+        before = copy.deepcopy(room)
+        row = fill_program(problem, program, room)
+        if row["state"] == "starting":
+            used = cost_accounts(program, room) if program.get("can_act", True) else set()
+            if not program.get("start") or used & started:
+                row = {**row, "state": "waiting", "lines": 0}
+                room = before
+            else:
+                started.update(used)
+        rows.append(row)
+        if program.get("preview_only"):
+            room = before
+    available = extras_pools(problem, room, rows)
+    return {(i, window["id"]) for i, program in enumerate(problem["programs"])
+            if (program.get("state") == "running" and not program.get("preview_only") and not program.get("hard") and
+                program.get("hold_lines") is None and not program.get("rule", {}).get("pause") and
+                not ((program.get("pinned_until") or 0) > problem["now"]))
+            for account in available.keys() & program_accounts(program, problem["windows"])
+            for window in available[account] if _bucket(window)}
+
+
+def _extras_limit(problem, program, index, extras, limit):
+    """Release a rule cut only when every causal account earns G1's Extras."""
+    from oc_allocator_loop import forbidden_assignments, forced_accounts
+    if (program.get("state") != "running" or not limit or
+            program.get("hard") or program.get("hold_lines") is not None or
+            program.get("rule", {}).get("pause") or
+            (program.get("pinned_until") or 0) > problem["now"] or
+            forced_accounts(program, problem["windows"]) or
+            forbidden_assignments(program, program.get("current") or {})):
+        return limit
+    accounts = {w["account"] for w in problem["windows"] if (index, w["id"]) in extras}
+    current = program.get("current", {}).get("lines", 0)
+    cut = set(program.get("rule", {}).get("throttle_accounts", []))
+    if limit == current - 1:
+        return current if cut and cut <= accounts and current <= program["max_lines"] else limit
+    return min(program["max_lines"], limit + 1) if limit >= current and accounts else limit
+
+
+def _reserve_preview(model, i, program, standing):
+    """Keep real standing costs and slots, never a preview's proposed changes."""
+    if program.get("state") != "running":
+        return
+    fixed = model.var(1, f"standing preview|{i}")
+    model.lower[fixed] = 1
+    for window in model.problem["windows"]:
+        parts = standing.own.get((program["key"], window["id"]), [])
+        if not parts:
+            continue
+        pair = i, window["id"], 0
+        model.spend[pair] = {fixed: sum(mean for mean, _ in parts)}
+        model.atoms[pair] = {(component, "standing"): {fixed: (high - mean) / 1.28}
+                             for component, (mean, high) in enumerate(parts) if high > mean}
+    for (key, pool), slots in standing.slots.items():
+        if key == program["key"] and slots:
+            model.standing_slots.setdefault(pool, {})[fixed] = slots
+    for (key, pool), account in standing.account_choices.items():
+        if key == program["key"] and pool == "chatgpt":
+            model.standing_logins.add(account)
+
+
+def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats=True, deadline=INF):
+    """Optimize real proposals on coalesced periods with standing previews."""
+    from oc_allocator_loop import capped_assignments, FillRoom
+    periods = periods if periods is not None else _coalesced_periods(problem)
+    model = _Model(problem, periods, relaxed)
+    model.extras = _extras_pairs(problem)
+    cfg = problem["language"]["defaults"]
+    now = problem["now"]
+    chatgpt = {}
+    starts = {}
+    standing = FillRoom(problem) if any(p.get("preview_only") for p in problem["programs"]) else None
+    for i, program in enumerate(problem["programs"]):
+        _check_time(deadline, "building a program", model)
+        blocks = model.blocks[i] = _blocks(program)
+        choices = {name: _routes(problem, program, block) for name, block in blocks.items()}
+        options = _options(program)
+        model.primary[i], model.work[i] = {}, {}
+        if program.get("preview_only"):
+            model.lines[i] = model.var(0, f"preview has no proposed lines|{i}")
+            _reserve_preview(model, i, program, standing)
+            continue
+        backlog = program.get("backlog_line_hours")
+        current = (program.get("current") or {}) if program.get("state") == "running" else {}
+        duration0 = (periods[0]["end"] - periods[0]["start"]) / 3600
+        rule_limit = _period_limit(problem, program, periods[0]["start"], periods[0]["end"], 0)
+        limit0 = _extras_limit(problem, program, i, model.extras, rule_limit)
+        pinned = bool((program.get("pinned_until") or 0) > now and program.get("pinned_allocation") and
+                      not _pin_is_forced(problem, program))
+        if pinned:
+            current = program["pinned_allocation"]
+            limit0 = current.get("lines", 0)
+        active = model.var(1 if limit0 else 0, f"active|{i}", True)
+        lines = model.lines[i] = model.var(limit0, f"lines|{i}", True)
+        model.row(-INF, 0, {lines: 1, active: -limit0}, f"lines require activity|{i}")
+        model.row(-INF, 0, {active: 1, lines: -1}, f"activity requires a line|{i}")
+        held_lines = program.get("hold_lines")
+        if held_lines is not None or pinned:
+            fixed = current.get("lines", 0) if pinned else min(limit0, held_lines)
+            model.row(0, 0, {lines: 1, active: -fixed}, f"Dan fixes active lines|{i}")
+        # The rule remains the floor for standing work. G1's Extras may give
+        # back a withheld line, or offer one more, without fixing the old cut.
+        if program.get("state") == "running" and limit0:
+            minimum = 0 if capped_assignments(program, current, problem["windows"]) else min(rule_limit, limit0)
+            model.row(minimum, limit0, {lines: 1}, f"rule lines with Extras|{i}")
+        audit_terms = {}
+        for option in options:
+            level = option["audit_level"]
+            col = model.var(1, f"audit|{i}|{level}", True)
+            model.audits[i, level] = col
+            audit_terms[col] = 1
+        if relaxed or len(periods) > 1:
+            model.row(1 if options else 0, 1 if options else 0, audit_terms, f"one forecast audit|{i}")
+        else:
+            audit_terms[active] = -1
+            model.row(0, 0, audit_terms, f"one active audit|{i}")
+        primary_selections = {}
+        for name, block in blocks.items():
+            selected = {}
+            for seat in choices[name]:
+                for route in seat["routes"]:
+                    account = route["account"]
+                    if not _route_allowed(problem, program, route, seat["seat"], now, 0,
+                                          primary=block["ladder"] == "implementers"):
+                        continue
+                    upper = limit0 if block["ladder"] == "implementers" else 1
+                    col = model.var(upper, f"seat|{i}|{name}|{seat['seat']}|{route['account']}", True)
+                    model.selections[i, name, seat["seat"], route["account"]] = (col, seat, route)
+                    selected[col] = 1
+                    model.order[col] = -(seat["order"] + 1)
+                    if block["ladder"] == "implementers":
+                        primary_selections[col] = 1
+                    if route["pool"] == "chatgpt":
+                        account = route["account"]
+                        if account not in chatgpt:
+                            chatgpt[account] = model.var(1, f"ChatGPT selector|{account}", True)
+                        model.row(-INF, 0, {col: 1, chatgpt[account]: -max(1, upper)},
+                                  f"global ChatGPT selector|{i}|{name}|{account}")
+                    if program.get("state") == "queued" and not program.get("preview_only"):
+                        slot = starts.setdefault(route["account"], {})
+                        # The same program can use several ladders on one pool.
+                        if i not in slot:
+                            slot[i] = model.var(1, f"start|{i}|{route['account']}", True)
+                        model.row(-INF, 0, {col: 1, slot[i]: -max(1, upper)},
+                                  f"one start on account|{i}|{name}|{route['account']}")
+                    if pinned:
+                        chosen = ((current.get("role_seats") or {}).get(name.removeprefix("role:")) if block["override"] else
+                                  (current.get("seats") or {}).get(block["ladder"]))
+                        rows = chosen if isinstance(chosen, list) else [chosen] if chosen else []
+                        count = sum(row.get("lines", 1) for row in rows if row["seat"] == seat["seat"])
+                        login = (current.get("logins") or {}).get(route["pool"])
+                        matching_login = not login or account == login or str(account).split(":", 1)[-1] == login
+                        if not count or not matching_login:
+                            model.upper[col] = 0
+            target = lines if block["ladder"] == "implementers" else active
+            selected[target] = -1
+            model.row(0, 0, selected, f"one seat per active block|{i}|{name}")
+        for (pi, name, seat_key, account), (col, seat, route) in model.selections.items():
+            if pi != i or blocks[name]["ladder"] not in program.get("rules", problem.get("rules", {})).get("deciding_ladders", []):
+                continue
+            makers = {maker_col: 1 for (mi, b, sk, ac), (maker_col, maker, _) in model.selections.items()
+                      if mi == i and blocks[b]["ladder"] == "implementers" and maker["family"] == seat["family"]}
+            if makers:
+                makers[col] = limit0
+                model.row(-INF, limit0, makers, f"deciding off all maker families|{i}|{name}|{seat_key}|{account}")
+        # Kappa counts seat and line changes, not a same-seat login switch.
+        change = {}
+        old_lines = current.get("lines") or 0
+        d = model.var(max(limit0, old_lines), f"line changes|{i}")
+        model.deviations[d] = ({lines: 1}, old_lines)
+        model.row(-INF, old_lines, {lines: 1, d: -1}, f"line increase|{i}")
+        model.row(-INF, -old_lines, {lines: -1, d: -1}, f"line decrease|{i}")
+        change[d] = 1
+        for name, block in blocks.items():
+            old = ((current.get("role_seats") or {}).get(name.removeprefix("role:")) if block["override"] else
+                   (current.get("seats") or {}).get(block["ladder"]))
+            old = old if isinstance(old, list) else [old] if old else []
+            old_counts = {}
+            for row in old:
+                old_counts[row["seat"]] = old_counts.get(row["seat"], 0) + row.get("lines", 1)
+            by_seat = {}
+            for (pi, b, key, account), (col, _, _) in model.selections.items():
+                if pi == i and b == name:
+                    by_seat.setdefault(key, {})[col] = 1
+            for key in sorted(set(by_seat) | set(old_counts)):
+                prior = 1 if old_counts.get(key, 0) else 0
+                actual = by_seat.get(key, {})
+                if block["ladder"] == "implementers" and actual:
+                    # A new line on the same model is a line change, not also
+                    # a seat replacement. Presence is distinct from line count.
+                    presence = model.var(1, f"primary seat presence|{i}|{name}|{key}", True)
+                    gate = dict(actual)
+                    gate[presence] = -max(1, limit0)
+                    model.row(-INF, 0, gate, f"primary presence upper|{i}|{key}")
+                    gate = {col: -value for col, value in actual.items()}
+                    gate[presence] = 1
+                    model.row(-INF, 0, gate, f"primary presence lower|{i}|{key}")
+                    actual = {presence: 1}
+                maximum = max(1, limit0, prior)
+                d = model.var(maximum, f"seat changes|{i}|{name}|{key}")
+                model.deviations[d] = (dict(actual), prior)
+                terms = dict(actual)
+                terms[d] = -1
+                model.row(-INF, prior, terms, f"seat increase|{i}|{name}|{key}")
+                opposite = {col: -coef for col, coef in actual.items()}
+                opposite[d] = -1
+                model.row(-INF, -prior, opposite, f"seat decrease|{i}|{name}|{key}")
+                change[d] = 1
+        if program.get("state") == "running" or pinned:
+            _add(model.primary[i], change, -problem.get("kappa_line_hours", cfg["kappa_line_hours"]))
+        for t, period in enumerate(periods):
+            _check_time(deadline, "building a forecast period", model)
+            start, end = period["start"], period["end"]
+            duration = (end - start) / 3600
+            limit = limit0 if t == 0 else _period_limit(problem, program, start, end, t)
+            capacity = limit * duration
+            if not capacity:
+                continue
+            all_work, by_audit, by_primary, by_support = {}, {}, {}, {}
+            groups = {}
+            discount = 2 ** (-((start + end) / 2 - now) / 3600 / program["patience_hours"])
+            weight = program.get("queue_weight")
+            if not _number(weight):
+                weight = cfg["queue_decay"] ** (program.get("queue_place", i + 1) - 1)
+            for option in options:
+                level = option["audit_level"]
+                casts = _casts(problem, program, blocks, choices, option, start, end, t,
+                               prune=prune_seats, deadline=deadline, model=model, first_limit=limit0)
+                model.casts[i, t, level] = len(casts)
+                for ci, (assignment, quality, speed, primary_block) in enumerate(casts):
+                    _check_time(deadline, "building complete-cast flows", model)
+                    accepted = speed * option.get("accepted_per_line_hour", 1.0)
+                    if accepted <= 0:
+                        continue
+                    upper = min(capacity, backlog / accepted) if _number(backlog) else capacity
+                    x = model.var(upper, f"work|{i}|{t}|{level}|{ci}")
+                    all_work[x] = 1
+                    by_audit.setdefault(level, {})[x] = 1
+                    by_primary.setdefault(assignment[primary_block]["seat"], {})[x] = 1
+                    model.work[i][x] = accepted
+                    model.primary[i][x] = weight * quality * discount * accepted
+                    model.speed[x] = weight * speed * accepted
+                    flow = {"program": i, "period": t, "audit": level, "column": x,
+                            "accepted": accepted, "quality": quality, "assignment": assignment}
+                    model.flows.append(flow)
+                    model.flow_groups.setdefault((i, t), []).append(flow)
+                    for name, seat in assignment.items():
+                        block = blocks[name]
+                        primary = name == primary_block
+                        ratio = 1 if primary else option.get("eta", {}).get(block["ladder"], 0) * block["fraction"]
+                        if t:
+                            ratio += (0 if primary else
+                                      program.get("overhead_seat_hours_per_hour", {}).get(block["ladder"], 0) *
+                                      block["fraction"] / max(1, limit))
+                        if not t and not primary:
+                            by_support.setdefault((name, seat["seat"]), {})[x] = 1
+                        overhead = program.get("overhead_seat_hours_per_hour", {}).get(block["ladder"], 0)
+                        if ratio or overhead:
+                            key = (level, name, seat["seat"], accepted)
+                            group = groups.setdefault(key, {"seat": seat, "block": name, "ratio": ratio,
+                                                            "demand": {}, "accepted": accepted})
+                            group["demand"][x] = 1
+            model.row(-INF, capacity, all_work, f"work capacity|{i}|{t}")
+            if not t:
+                gate = dict(all_work)
+                gate[lines] = -duration
+                model.row(-INF, 0, gate, f"whole lines bound work|{i}")
+                for key, terms in by_primary.items():
+                    terms = dict(terms)
+                    for (pi, b, sk, ac), (col, _, _) in model.selections.items():
+                        if pi == i and blocks[b]["ladder"] == "implementers" and sk == key:
+                            terms[col] = -duration
+                    model.row(-INF, 0, terms, f"whole implementer seat counts|{i}|{key}")
+                for (name, key), terms in by_support.items():
+                    terms = dict(terms)
+                    for (pi, b, sk, ac), (col, _, _) in model.selections.items():
+                        if pi == i and b == name and sk == key:
+                            terms[col] = -capacity
+                    model.row(-INF, 0, terms, f"single support seat bounds all casts|{i}|{name}|{key}")
+            for level, terms in by_audit.items():
+                terms = dict(terms)
+                terms[model.audits[i, level]] = -capacity
+                model.row(-INF, 0, terms, f"one audit choice|{i}|{t}|{level}")
+            route_gates = {}
+            for gi, group in enumerate(groups.values()):
+                name, seat = group["block"], group["seat"]
+                routes = seat["routes"]
+                balance = dict(group["demand"])
+                for j, route in enumerate(routes):
+                    f = model.var(capacity, f"route|{i}|{t}|{gi}|{route['account']}")
+                    model.route_group[f] = (i, t)
+                    model.group_routes.setdefault((i, t), []).append(f)
+                    balance[f] = -1
+                    if not t:
+                        selection = model.selections.get((i, name, seat["seat"], route["account"]))
+                        if selection is None:
+                            model.upper[f] = 0
+                        else:
+                            col = selection[0]
+                            gate = route_gates.setdefault((col, name), {})
+                            gate[f] = 1
+                    _charge(model, i, t, name, seat, route, {f: group["ratio"]})
+                    expiry_weight = _expiry_weight(problem, route, start, end)
+                    if expiry_weight:
+                        model.expiry[f] = group["accepted"] * expiry_weight
+                model.row(0, 0, balance, f"route balance|{i}|{t}|{gi}")
+            for (col, name), terms in route_gates.items():
+                terms = dict(terms)
+                terms[col] = -(duration if blocks[name]["ladder"] == "implementers" else capacity)
+                model.row(-INF, 0, terms, f"selected route bounds all casts|{i}|{name}|{col}")
+            if not t:
+                for (pi, name, key, account), (col, seat, route) in model.selections.items():
+                    if pi != i or blocks[name]["ladder"] == "implementers":
+                        continue
+                    ratio = program.get("overhead_seat_hours_per_hour", {}).get(blocks[name]["ladder"], 0)
+                    if ratio:
+                        _charge(model, i, t, name, seat, route, {col: duration * ratio * blocks[name]["fraction"]})
+        if _number(backlog):
+            model.row(-INF, backlog, model.work[i], f"finite backlog|{i}")
+    for account in sorted(model.standing_logins):
+        if account not in chatgpt:
+            chatgpt[account] = model.var(1, f"ChatGPT selector|{account}", True)
+        model.lower[chatgpt[account]] = 1
+    if chatgpt:
+        model.row(-INF, 1, {col: 1 for col in chatgpt.values()}, "one global ChatGPT account in period zero")
+    for account, programs in starts.items():
+        model.row(-INF, 1, {col: 1 for col in programs.values()}, f"one queued start per account|{account}")
+    for pool, cap in problem.get("seat_caps", {}).items():
+        terms = dict(model.standing_slots.get(pool, {}))
+        for (i, name, key, account), (col, _, route) in model.selections.items():
+            if route["pool"] != pool:
+                continue
+            block = model.blocks[i][name]
+            if block["ladder"] == "implementers":
+                terms[col] = 1
+                continue
+            program = problem["programs"][i]
+            options = _options(program)
+            occupied_levels = [model.audits[i, option["audit_level"]] for option in options if
+                               option.get("eta", {}).get(block["ladder"], 0) > 0 or
+                               program.get("overhead_seat_hours_per_hour", {}).get(block["ladder"], 0) > 0]
+            if not occupied_levels:
+                continue
+            if len(occupied_levels) == len(options):
+                terms[col] = 1
+                continue
+            occupied = model.var(1, f"occupied support|{i}|{name}|{key}|{account}", True)
+            model.row(-INF, 0, {occupied: 1, col: -1}, f"occupied support needs its seat|{i}|{name}|{key}")
+            model.row(-INF, 0, {occupied: 1, **{audit: -1 for audit in occupied_levels}},
+                      f"occupied support needs an active audit|{i}|{name}|{key}")
+            gate = {occupied: -1, col: 1, **{audit: 1 for audit in occupied_levels}}
+            model.row(-INF, 1, gate, f"active support occupies a slot|{i}|{name}|{key}")
+            terms[occupied] = 1
+        model.row(-INF, cap, terms, f"remaining seat cap|{pool}|0")
+        for t, period in enumerate(periods[1:], 1):
+            duration = (period["end"] - period["start"]) / 3600
+            terms = {}
+            for (i, pt, name, key, account), hours in model.hours.items():
+                if pt == t and any(w["account"] == account and w["pool"] == pool for w in problem["windows"]):
+                    _add(terms, hours, 1 / duration)
+            model.row(-INF, cap, terms, f"remaining seat cap|{pool}|{t}", resource=True)
+    _window_limits(model, first_room)
+    _check_time(deadline, "finishing the model", model)
+    return model
+
+
+def _sum_spend(model, window, fractions, program=None):
+    means, atoms = {}, {}
+    programs = range(len(model.problem["programs"])) if program is None else (program,)
+    for i in programs:
+        for t, fraction in fractions.items():
+            if fraction <= 0:
+                continue
+            pair = i, window["id"], t
+            _add(means, model.spend.get(pair, {}), fraction)
+            for key, uncertainty in model.atoms.get(pair, {}).items():
+                _add(atoms.setdefault(i, {}).setdefault(key, {}), uncertainty, fraction)
+    return means, atoms
+
+
+def _external_commitments(problem, window):
+    from oc_allocator_loop import combined_p90, cost_profile
+    hours = (problem["periods"][0]["end"] - problem["now"]) / 3600
+    pairs = []
+    for program in problem["programs"]:
+        if program.get("state") != "running":
+            continue
+        parts = cost_profile(program, program.get("current") or {}, [window], hours, trusted=True).get(window["id"], [])
+        if parts:
+            pairs.append((sum(mean for mean, _ in parts), combined_p90(parts, .5)))
+    return max(0.0, float(window.get("committed_p90") or 0) - combined_p90(pairs, .25))
+
+
+def _overlap_fractions(periods, start, end):
+    return {t: max(0.0, min(end, period["end"]) - max(start, period["start"])) /
+            (period["end"] - period["start"]) for t, period in enumerate(periods)}
+
+
+# @beacon[
+#   id=oc-allocator-plan@window_limits,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Keeps every native reset and rolling breakpoint as a limit even inside merged plan periods; mean buckets and credit restart at the actual reset and p90 protects the acted stretch.,
+# ]
+def _window_limits(model, first_room):
+    """§6.11 at actual resets; stale meters warn without binding."""
+    from oc_allocator_price import _rolling_existing, NEAR_TERM_SECONDS, window_stale
+    problem, periods = model.problem, model.periods
+    now, cfg = problem["now"], problem["language"]["defaults"]
+    for window in problem["windows"]:
+        if window_stale(window, now):
+            model.notes.add(
+                f"{window['id']}: stale or past-reset reading; unmeasured for this look, no decision uses it")
+            continue
+        if not _number(window.get("limit")) or not _number(window.get("used")):
+            model.notes.add(f"{window['id']}: the unreadable meter supplies no invented refusal")
+            continue
+        limit = window["limit"]
+        width = window.get("seconds")
+        rolling = not _dated(window) and _number(width) and width > 0
+        if rolling and not window.get("opens_at_first_use"):
+            cuts = {now, periods[-1]["end"]}
+            cuts.add(now + NEAR_TERM_SECONDS)
+            for period in periods:
+                cuts.update((period["start"], period["end"], period["start"] + width, period["end"] + width))
+            for call in window.get("calls", []):
+                cuts.update((call["at"], call["at"] + width))
+            for at in sorted(at for at in cuts if now <= at <= periods[-1]["end"] + width):
+                fractions = {t: max(0, min(at, p["end"]) - max(at - width, p["start"])) /
+                             (p["end"] - p["start"]) for t, p in enumerate(periods)}
+                mean, atoms = _sum_spend(model, window, fractions)
+                if mean:
+                    remaining = limit - _rolling_existing(window, now, at) - float(window.get("in_flight_p90") or 0)
+                    if at <= now + NEAR_TERM_SECONDS:
+                        model.risk(mean, atoms, max(0.0, remaining), f"rolling p90|{window['id']}|{at}")
+                    else:
+                        model.row(-INF, max(0.0, remaining), mean,
+                                  f"rolling mean|{window['id']}|{at}", resource=True)
+            if not window.get("calls") and window["used"]:
+                model.notes.add(f"{window['id']}: aggregate rolling occupancy ages evenly over its width (estimate)")
+        elif rolling:
+            # A first-use allowance is fixed until its actual or projected
+            # opening expires. It is never aged as an ordinary rolling meter.
+            reset = window.get("resets_at")
+            if reset is not None and reset <= now:
+                reset = None
+            if reset is None and window["used"] == 0:
+                reset = now + width
+                model.notes.add(f"{window['id']}: first planned use opens its first-use allowance")
+            end = periods[-1]["end"]
+            cuts = {now, end, *(p["end"] for p in periods), *(p["start"] for p in periods)}
+            if now < now + NEAR_TERM_SECONDS < end:
+                cuts.add(now + NEAR_TERM_SECONDS)
+            if reset is not None:
+                at = reset
+                while at < end:
+                    if at > now:
+                        cuts.add(at)
+                    at += width
+            for at in sorted(cut for cut in cuts if now < cut <= end):
+                initial = reset is None or at <= reset
+                start = now if initial else reset + math.floor((at - reset - 1e-6) / width) * width
+                fractions = {t: max(0, min(at, p["end"]) - max(start, p["start"])) /
+                             (p["end"] - p["start"]) for t, p in enumerate(periods)}
+                mean, atoms = _sum_spend(model, window, fractions)
+                if mean:
+                    allowance = max(0.0, limit - (window["used"] + float(window.get("in_flight_p90") or 0)
+                                                  if initial else 0))
+                    if at <= now + NEAR_TERM_SECONDS:
+                        model.risk(mean, atoms, allowance, f"first-use p90|{window['id']}|{at}")
+                    else:
+                        model.row(-INF, allowance, mean, f"first-use mean|{window['id']}|{at}", resource=True)
+        else:
+            edges = [now, *_reset_cuts(problem, window, now, periods[-1]["end"]), periods[-1]["end"]]
+            for begin, finish in zip(edges, edges[1:]):
+                checkpoints = sorted({finish, *(p["end"] for p in periods if begin < p["end"] < finish)})
+                for at in checkpoints:
+                    fractions = _overlap_fractions(periods, begin, at)
+                    room, pace, segment, initial = _room(problem, window, begin, at, 0)
+                    mean, atoms = _sum_spend(model, window, fractions)
+                    if not mean:
+                        continue
+                    if room is not None:
+                        model.row(-INF, room, mean, f"paced mean|{window['id']}|{at}", resource=True)
+                        if _bucket(window):
+                            for i, program in enumerate(problem["programs"]):
+                                if program.get("preview_only"):
+                                    continue
+                                own, _ = _sum_spend(model, window, fractions, i)
+                                if not own:
+                                    continue
+                                credit_hours = min(cfg["credit_hours"], max(-cfg["credit_hours"],
+                                                   program.get("credit_hours", {}).get(window["id"], 0))) if initial else 0
+                                credit = credit_hours * program["share"] * pace
+                                allowed = max(0.0, program["share"] * room + credit)
+                                model.row(-INF, allowed, own, f"bucket mean|{i}|{window['id']}|{at}",
+                                          bucket=(i, window["id"]), resource=True)
+                    _, reset, _ = _segment(window, begin, now)
+                    reserve = float(window.get("reserve_per_day") or 0) * max(0, (reset or at) - segment) / 86400
+                    base = window["used"] if initial else 0
+                    flying = float(window.get("in_flight_p90") or 0) if initial else 0
+                    external = _external_commitments(problem, window) if initial else 0
+                    # The acted endpoint is never coalesced. An actual reset
+                    # still separates commitments if it falls inside a profile.
+                    if at <= periods[0]["end"]:
+                        model.risk(mean, atoms, max(0.0, cfg["hard_cap"] * limit - base - reserve - flying - external),
+                                   f"hard p90|{window['id']}|{begin}|0")
+                    elif room is None:
+                        model.row(-INF, max(0.0, cfg["hard_cap"] * limit - base - reserve), mean,
+                                  f"dated mean limit|{window['id']}|{at}", resource=True)
+        for i, program in enumerate(problem["programs"]):
+            if program.get("preview_only"):
+                continue
+            if first_room is not None:
+                mean = model.spend.get((i, window["id"], 0), {})
+                if mean:
+                    allowance = first_room.get((i, window["id"]), 0.0)
+                    slack = VALUE_TOL * max(1.0, window["limit"]) if allowance > 0 else 0.0
+                    model.row(-INF, allowance + slack,
+                              mean, f"plan gives one-look room|{i}|{window['id']}", resource=True)
+                    if allowance == 0:
+                        for col, coef in mean.items():
+                            if coef > 0:
+                                model.upper[col] = 0.0
+            cap = (program.get("cap") or {}).get(window["pool"])
+            if cap is not None:
+                value = float(str(cap).rstrip("%")) * (limit / 100 if str(cap).endswith("%") else 1)
+                value -= program.get("cap_debits", {}).get(window["id"], 0)
+                own, _ = _sum_spend(model, window, {t: 1 for t in range(len(periods))}, i)
+                if own:
+                    model.row(-INF, max(0.0, value), own, f"Dan's program cap|{i}|{window['id']}", resource=True)
+
+
+def _feasible(model, values, *, violations=None):
+    """Check the loaded row scale; optionally retain every rejecting witness."""
+    if values is None:
+        if violations is not None:
+            violations.append({"kind": "missing candidate"})
+        return False
+    valid = True
+    def reject(witness):
+        nonlocal valid
+        valid = False
+        if violations is not None:
+            violations.append(witness)
+    for row in model.rows:
+        value = _dot(row.terms, values)
+        scale = _row_scale(row.terms)
+        tolerance = FEASIBILITY_TOL * scale
+        if not math.isfinite(value) or value < row.lower - tolerance or value > row.upper + tolerance:
+            reject({"kind": "linear row", "name": row.name,
+                    "lower": row.lower if math.isfinite(row.lower) else None,
+                    "upper": row.upper if math.isfinite(row.upper) else None,
+                    "activity": value, "residual": max(row.lower - value, value - row.upper),
+                    "row_scale": scale, "tolerance": tolerance})
+            if violations is None:
+                return False
+    for col, value in enumerate(values):
+        if not math.isfinite(value) or value < model.lower[col] - FEASIBILITY_TOL or value > model.upper[col] + FEASIBILITY_TOL:
+            reject({"kind": "column bound", "name": model.names[col], "activity": value,
+                    "lower": model.lower[col], "upper": model.upper[col] if math.isfinite(model.upper[col]) else None,
+                    "tolerance": FEASIBILITY_TOL})
+            if violations is None:
+                return False
+        if model.integer[col] and abs(value - round(value)) > FEASIBILITY_TOL:
+            reject({"kind": "integrality", "name": model.names[col], "activity": value,
+                    "tolerance": FEASIBILITY_TOL})
+            if violations is None:
+                return False
+    for risk in model.risks:
+        if not math.isfinite(risk.upper):
+            continue
+        value = _risk_value(risk, values)[0]
+        tolerance = _risk_tolerance(risk, values)
+        if not math.isfinite(value) or value > risk.upper + tolerance:
+            reject({"kind": "p90 wall", "name": risk.name, "upper": risk.upper,
+                    "activity": value, "residual": value - risk.upper, "tolerance": tolerance})
+            if violations is None:
+                return False
+    return valid
+
+
+def _risk_tolerance(risk, values, gradient=None):
+    if gradient is None:
+        _, gradient = _risk_value(risk, values, gradient=True)
+    return FEASIBILITY_TOL * _row_scale(gradient)
+
+
+# @beacon[
+#   id=oc-allocator-plan@polish,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Preserves legal future feasibility dust and its balancing equalities while normalizing only acted work locally; rejected candidates retain raw and polished row witnesses.,
+# ]
+def _polish(model, values, *, diagnostics=None):
+    """Remove native feasibility dust without changing any input limit.
+
+    Future work and routing already inside the loaded native tolerance stay
+    untouched: clamping one legal bound residual can break an equality that it
+    was balancing. Acted choices are rounded, deviations recomputed, and only
+    period-zero work/routing can shrink. No tolerance or limit is changed.
+    A phase is proved only if every original check and objective lock holds.
+    """
+    future = {flow["column"] for flow in model.flows if flow["period"] > 0}
+    future.update(col for col, (_, t) in model.route_group.items() if t > 0)
+    result = [value if col in future else min(upper, max(lower, value))
+              for col, (lower, upper, value) in enumerate(zip(model.lower, model.upper, values))]
+    def reject(reason):
+        if diagnostics is not None:
+            raw, polished = [], []
+            _feasible(model, values, violations=raw)
+            _feasible(model, result, violations=polished)
+            changed = sorted((col for col in range(len(result)) if result[col] != values[col]),
+                             key=lambda col: -abs(result[col] - values[col]))
+            diagnostics.update(reason=reason, raw_violations=raw, polished_violations=polished,
+                               changed_column_count=len(changed),
+                               largest_changes=[{"name": model.names[col], "raw": values[col],
+                                                 "polished": result[col]} for col in changed[:32]])
+        return None
+    for col, integral in enumerate(model.integer):
+        if integral:
+            result[col] = float(round(result[col]))
+    for col, (terms, old) in model.deviations.items():
+        result[col] = abs(_dot(terms, result) - old)
+    def shrink(groups, factor):
+        for group in groups:
+            for flow in model.flow_groups.get(group, []):
+                result[flow["column"]] *= factor
+            for col in model.group_routes.get(group, []):
+                result[col] *= factor
+    for i, line in model.lines.items():
+        if result[line] == 0:
+            shrink({(i, 0)}, 0.0)    # An exact zero line decision implies zero work, not a size threshold.
+    for row in model.rows:
+        if not row.resource or not math.isfinite(row.upper):
+            continue
+        groups = {model.route_group[col] for col in row.terms if col in model.route_group}
+        committed = all(t == 0 for _, t in groups)
+        tolerance = 1e-9 if committed else FEASIBILITY_TOL * _row_scale(row.terms)
+        if _dot(row.terms, result) <= row.upper + tolerance:
+            continue
+        if not committed:
+            return reject(f"Future resource row outside solved precision: {row.name}")
+        fixed = math.fsum(coef * result[col] for col, coef in row.terms.items() if col not in model.route_group)
+        flow = math.fsum(coef * result[col] for col, coef in row.terms.items() if col in model.route_group)
+        if fixed + flow > row.upper and flow > 0:
+            if fixed > row.upper + 1e-9:
+                return reject(f"Fixed period zero cost exceeds the resource row: {row.name}")
+            shrink(groups, min(1.0, max(0.0, (row.upper - fixed) / flow)))
+    for risk in model.risks:
+        if not math.isfinite(risk.upper):
+            continue
+        columns = set(risk.mean)
+        columns.update(col for components in risk.atoms.values() for terms in components.values() for col in terms)
+        groups = {model.route_group[col] for col in columns if col in model.route_group}
+        committed = all(t == 0 for _, t in groups)
+        tolerance = 1e-9 if committed else _risk_tolerance(risk, result)
+        if _risk_value(risk, result)[0] <= risk.upper + tolerance:
+            continue
+        if not committed:
+            return reject(f"Future p90 wall outside solved precision: {risk.name}")
+        def at(factor):
+            def dot(terms):
+                return math.fsum(coef * result[col] *
+                                 (factor if model.route_group.get(col) in groups else 1.0)
+                                 for col, coef in terms.items())
+            within = []
+            for components in risk.atoms.values():
+                deviations = [max(0.0, dot(terms)) for terms in components.values()]
+                within.append(math.sqrt(.5 * sum(sd * sd for sd in deviations) + .5 * sum(deviations) ** 2))
+            return dot(risk.mean) + 1.28 * math.sqrt(.75 * sum(sd * sd for sd in within) + .25 * sum(within) ** 2)
+        if not groups or at(0) > risk.upper + 1e-9:
+            return reject(f"Fixed period zero cost exceeds the p90 wall: {risk.name}")
+        low, high = 0.0, 1.0
+        for _ in range(48):
+            middle = (low + high) / 2
+            if at(middle) <= risk.upper:
+                low = middle
+            else:
+                high = middle
+        shrink(groups, low)
+    return result if _feasible(model, result) else reject("The polished candidate failed the independent check")
+
+
+class _Run:
+    """Prove the required criteria, then label every secondary tie honestly."""
+
+    def __init__(self, model, deadline):
+        self.model, self.deadline = model, deadline
+        self.backend = _Highs(model, deadline)
+        self.values = None
+        self.complete = True
+        self.required_proved = True
+        self.required_accepted = True
+        self.phases = []
+        self.seconds = {}
+        self.cuts = 0
+        self.termination = None
+        self.canonicalizations = []
+
+    def phase(self, name, objective, *, protect=True):
+        if not self.required_accepted:
+            return False
+        started = time.perf_counter()
+        previous = self.values if _feasible(self.model, self.values) else None
+        bound = None
+        proved = False
+        while True:
+            values, optimal, termination, bound = self.backend.run(objective, self.deadline)
+            native_termination = termination
+            if values is None:
+                break
+            violated = []
+            for risk in self.model.risks:
+                if not math.isfinite(risk.upper):
+                    continue
+                value, gradient = _risk_value(risk, values, gradient=True)
+                if value > risk.upper + _risk_tolerance(risk, values, gradient):
+                    violated.append((risk, value, gradient))
+            if not violated:
+                check = {}
+                polished = _polish(self.model, values, diagnostics=check)
+                if polished is not None:
+                    self.values = polished
+                margin = 1e-6 * max(1.0, abs(_dot(objective, values)))
+                proved = bool(optimal and polished is not None and
+                              _dot(objective, polished) >= _dot(objective, values) - margin)
+                if optimal and not proved:
+                    termination = "Independent feasibility check failed"
+                break
+            for risk, value, gradient in violated:
+                self.model.row(-INF, risk.upper - value + _dot(gradient, values), gradient,
+                               f"p90 supporting cut|{risk.name}|{self.cuts}", risk.bucket)
+                self.cuts += 1
+            if not optimal or time.perf_counter() >= self.deadline:
+                if time.perf_counter() >= self.deadline:
+                    termination = "Time limit during p90 refinement"
+                break
+        if self.values is None or not _feasible(self.model, self.values):
+            self.values = previous
+        self.termination = termination
+        value = _dot(objective, self.values) if self.values is not None else None
+        gap = (max(0.0, bound - value) / max(1.0, abs(value))
+               if _number(bound) and value is not None else None)
+        proved = bool(proved and gap is not None and gap <= 1e-6)
+        required = name in ("buckets", "primary value", "expiry") or name.startswith("extras · ")
+        margin = 1e-6 * max(1.0, abs(value)) if value is not None else 0.0
+        self.complete = self.complete and proved
+        if required and not proved:
+            self.required_proved = False
+            accepted_incumbent = (self.model.whole_line_step and self.values is not None and
+                                  ((optimal and gap is not None and gap <= WHOLE_LINE_MIP_GAP) or
+                                   "Time limit" in termination))
+            if not accepted_incumbent:
+                self.required_accepted = False
+        self.phases.append({"name": name, "optimum": _clean(value) if proved and value is not None else None,
+                            "incumbent": _clean(value) if value is not None else None,
+                            "bound": _clean(bound) if _number(bound) else None,
+                            "gap": _clean(gap) if gap is not None else None,
+                            "proved": proved, "status": "proved" if proved else "best_found",
+                            "required": required, "termination": termination, "native_termination": native_termination,
+                            "protection_tolerance": margin})
+        if termination == "Independent feasibility check failed":
+            self.phases[-1]["feasibility_check"] = {
+                **check, "raw_objective": _dot(objective, values),
+                "polished_objective": _dot(objective, polished) if polished is not None else None}
+        self.seconds[name] = time.perf_counter() - started
+        if self.values is not None and protect and objective:
+            self.model.row(value - margin, INF, dict(objective), f"criterion floor|{name}")
+        return self.required_accepted
+
+
+def _canonicalize(run):
+    """Try the canonical wait on activations introduced only after V0.
+
+    The feasibility re-solve against the unchanged proved floors is the only
+    test of numerical-only activity. There is no work-size threshold.
+    """
+    model = run.model
+    origins = model.canonical_origins
+    if origins is None:
+        origins = {i for i, value in run.primary_work.items() if value == 0}
+    for i in sorted(model.lines):
+        program = model.problem["programs"][i]
+        line = model.lines[i]
+        if program.get("state") == "running" or run.values[line] <= 0:
+            continue
+        previous = list(run.values)
+        was_complete = run.complete
+        assignments = [{"block": name, "seat": seat, "account": account}
+                       for (pi, name, seat, account), (col, _, _) in model.selections.items()
+                       if pi == i and previous[col] > 0]
+        row_index = len(model.rows)
+        model.row(0, 0, {line: 1}, f"canonical wait|{program['key']}")
+        run.phase(f"canonical wait · {program['key']}", {}, protect=False)
+        success = run.phases[-1]["proved"] and run.values is not None and run.values[line] == 0
+        record = {"program": program["key"], "period": 0, "seats": assignments,
+                  "zeroed": bool(success), "floors_rechecked": True,
+                  "termination": run.phases[-1]["termination"]}
+        run.canonicalizations.append(record)
+        run.phases[-1]["canonicalization"] = record
+        if success:
+            continue
+        # No uncertain or infeasible probe may erase a known feasible point.
+        row = model.rows[row_index]
+        row.lower, row.upper = -INF, INF
+        run.backend.h.changeRowBounds(row_index, -INF, INF)
+        run.values = previous
+        if i not in origins:
+            impossible = record["termination"] == "Infeasible"
+            run.complete = was_complete and impossible
+            run.phases[-1].update(proved=impossible, status="proved" if impossible else "best_found",
+                                  probe_result="the activation is required by the protected floors")
+            continue
+        run.required_proved = False
+        run.required_accepted = False
+        run.termination = "The numerical activation cannot be replaced by a wait under the same proved floors"
+        return False
+    return True
+
+
+def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
+    run = _Run(model, deadline)
+    primary = {}
+    for terms in model.primary.values():
+        _add(primary, terms)
+    if not run.phase("buckets", primary, protect=False):
+        return run
+    for i, terms in model.primary.items():
+        if model.problem["programs"][i].get("preview_only"):
+            continue
+        value = _dot(terms, run.values)
+        model.row(value - 1e-6 * max(1.0, abs(value)), INF, terms, f"bucket result floor|{i}")
+    if model.extras:
+        run.backend.release_buckets()
+        if extras_order == "queue":
+            eligible = sorted({i for i, wid in model.extras},
+                              key=lambda i: (model.problem["programs"][i].get("queue_place", i + 1),
+                                             model.problem["programs"][i]["key"]))
+            for i in eligible:
+                if not run.phase(f"extras · {model.problem['programs'][i]['key']}", model.primary[i]):
+                    return run
+        if not run.phase("primary value", primary):
+            return run
+    else:
+        value = _dot(primary, run.values)
+        model.row(value - 1e-6 * max(1.0, abs(value)), INF, primary, "protected primary value")
+        run.phases.append({**run.phases[0], "name": "primary value",
+                           "termination": ("Reused proved bucket optimum" if run.phases[0]["proved"] else
+                                           "Reused feasible bucket incumbent")})
+    run.primary_lines = {i: run.values[col] for i, col in model.lines.items()}
+    run.primary_work = {i: sum(run.values[flow["column"]] for flow in model.flow_groups.get((i, 0), []))
+                        for i in model.lines}
+    for name, objective in (("expiry", model.expiry),):
+        if objective and not run.phase(name, objective):
+            return run
+        if not objective:
+            run.phases.append({"name": name, "optimum": 0.0, "bound": 0.0, "proved": True,
+                               "status": "proved", "required": name == "expiry",
+                               "termination": "Constant objective; no native solve", "protection_tolerance": 1e-6})
+    if not _canonicalize(run):
+        return run
+    tie = {}
+    for objective, weight in ((model.speed, 1.0), (model.price, 1e-3), (model.order, 1e-6)):
+        scale = max((abs(value) for value in objective.values()), default=1.0) or 1.0
+        _add(tie, objective, weight / scale)
+    overall_deadline = run.deadline
+    run.deadline = min(overall_deadline, time.perf_counter() + TIE_SECONDS)
+    run.phase("ties (folded)", tie, protect=False)
+    run.deadline = overall_deadline
+    return run
+
+
+def _profiles(model, values, i=None, *, first_only=False, projected_only=False):
+    """Expose proposed spend separately from real standing preview commitments."""
+    result = {}
+    for window in model.problem["windows"]:
+        for t, period in enumerate(model.periods):
+            if first_only and t:
+                break
+            mean, atoms = _sum_spend(model, window, {t: 1}, i)
+            if projected_only and i is None:
+                for pi, program in enumerate(model.problem["programs"]):
+                    if program.get("preview_only"):
+                        own, _ = _sum_spend(model, window, {t: 1}, pi)
+                        _add(mean, own, -1)
+                        atoms.pop(pi, None)
+            if not mean:
+                continue
+            mu = max(0.0, _dot(mean, values))
+            risk = _Risk(mean, atoms, INF, "profile")
+            high = max(mu, _risk_value(risk, values)[0])
+            if high > 0:
+                result.setdefault(window["id"], []).append({
+                    "start": period["start"], "end": period["end"], "mean": mu, "p90": high})
+    return result
+
+
+def _period_output(model, values, i, t):
+    period = model.periods[t]
+    hours = 0.0
+    accepted = 0.0
+    value = 0.0
+    lesser = 0.0
+    preferred = model.problem["language"]["tiers"]["preferred"]["q"]
+    work_by_seat = {}
+    for flow in model.flow_groups.get((i, t), []):
+        amount = max(0.0, values[flow["column"]])
+        hours += amount
+        accepted += amount * flow["accepted"]
+        value += amount * model.primary[i].get(flow["column"], 0.0)
+        if any(seat["q"] < preferred for seat in flow["assignment"].values()):
+            lesser += amount * flow["accepted"]
+        for name, seat in flow["assignment"].items():
+            if model.blocks[i][name]["ladder"] == "implementers":
+                work_by_seat[seat["seat"]] = work_by_seat.get(seat["seat"], 0.0) + amount * flow["accepted"]
+    seats = {}
+    for (pi, pt, block, seat, account), terms in model.hours.items():
+        if pi == i and pt == t:
+            amount = max(0.0, _dot(terms, values))
+            if amount > 0:
+                seats.setdefault(block, {})[f"{seat}|{account}"] = _clean(amount)
+    return {**period, "primary_hours": _clean(hours), "accepted_work": _clean(accepted),
+            "lesser_choice_work": _clean(lesser), "value": _clean(value),
+            "work_by_seat": {key: _clean(value) for key, value in sorted(work_by_seat.items()) if value > 0},
+            "seat_hours": seats}
+
+
+def _stage(problem, deadline, *, relaxed, first_room=None, joined=False, canonical_origins=None,
+           extras_order=DEFAULT_EXTRAS_ORDER, prune_seats=True):
+    started = time.perf_counter()
+    periods = None if relaxed or joined else problem["periods"][:1]
+    model = _build_model(problem, relaxed=relaxed, periods=periods, first_room=first_room,
+                         prune_seats=prune_seats, deadline=deadline)
+    model.canonical_origins = canonical_origins
+    model.whole_line_step = not relaxed and not joined
+    built = time.perf_counter()
+    run = _ordered_solve(model, deadline, extras_order=extras_order)
+    timings = {"build_seconds": built - started, "phases": run.seconds,
+               "total_seconds": time.perf_counter() - started}
+    return model, run, timings
+
+
+def _status(status, detail, timings=None, **evidence):
+    answer = PlanAnswer({"status": status, "detail": detail, **evidence})
+    answer.timings = timings or {}
+    return answer
+
+
+def _shape(model, run):
+    return {"columns": len(model.lower), "rows": len(model.rows), "periods": len(model.periods),
+            "binary_columns": sum(model.integer), "p90_cuts": run.cuts,
+            "cast_counts": {f"{i}|{t}|{level}": count for (i, t, level), count in model.casts.items()}}
+
+
+def _stage_proof(model, run):
+    return {"required_proved": run.required_proved, "fully_proved": run.complete,
+            "required_accepted": run.required_accepted,
+            "criteria": run.phases, "shape": _shape(model, run)}
+
+
+def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", extras_order=DEFAULT_EXTRAS_ORDER):
+    from oc_allocator_loop import digest, landing, row_template, summary_headline, unfilled
+    from oc_allocator_price import window_stale
+    now = problem["now"]
+    rows, forecasts, needs = [], {}, []
+    previews = {p["key"] for p in problem["programs"] if p.get("preview_only")}
+    if previews:
+        from oc_allocator_loop import greedy_fill
+        illustrated = greedy_fill(problem)
+        preview_rows = {r["key"]: r for r in illustrated["programs"] if r["key"] in previews}
+    for i, program in enumerate(problem["programs"]):
+        if program.get("preview_only"):
+            rows.append({**preview_rows[program["key"]], "preview_only": True, "preview_decider": "greedy"})
+            forecasts[program["key"]] = []
+            continue
+        row = row_template(program)
+        if program.get("sensitive"):
+            row["sensitive"] = {
+                "pieces": copy.deepcopy(program["sensitive"]),
+                "ladders": copy.deepcopy(program.get("sensitive_ladders") or {}),
+                "audit_level": program.get("sensitive_audit_level")}
+        row["lines"] = int(round(look_run.values[look.lines[i]]))
+        period0 = _period_output(look, look_run.values, i, 0)
+        future = [_period_output(plan, plan_run.values, i, t) for t in range(1, len(plan.periods))]
+        # The one-look stage can use less of its room than the LP forecast.
+        # Leave that unspent room unused; never invent additional future work.
+        forecast = [period0, *future]
+        backlog = program.get("backlog_line_hours")
+        if _number(backlog):
+            left = max(0, backlog - period0["accepted_work"])
+            for period in future:
+                amount = period["accepted_work"]
+                factor = min(1.0, left / amount) if amount else 1.0
+                if factor < 1:
+                    for key in ("accepted_work", "primary_hours", "lesser_choice_work", "value"):
+                        period[key] = _clean(period[key] * factor)
+                    for key in period["work_by_seat"]:
+                        period["work_by_seat"][key] = _clean(period["work_by_seat"][key] * factor)
+                    for block in period["seat_hours"].values():
+                        for key in block:
+                            block[key] = _clean(block[key] * factor)
+                left -= period["accepted_work"]
+        forecasts[program["key"]] = forecast
+        rule = program.get("rule", {})
+        if rule.get("pause"):
+            reason = rule["pause"]
+            row.update(lines=0, state="halted" if reason == "halt" else "paused",
+                       why=rule.get("why") or f"Dan's {reason} rule holds this program",
+                       wait={"reason": reason, "until": rule.get("until"), "for": rule.get("why") or reason})
+            if reason == "cap":
+                needs.append(f"{program['words']}: {row['why']}")
+        elif program.get("hold") and program.get("state") != "running":
+            row.update(lines=0, state="held", why="Dan holds its queue place; it is not started or resumed")
+        elif row["lines"]:
+            row.update(state="starting" if program.get("state") == "queued" else "running",
+                       audit_level=max(((look_run.values[col], level) for (pi, level), col in look.audits.items()
+                                        if pi == i), default=(0, row["audit_level"]))[1])
+            logins = {}
+            for (pi, name, key, account), (col, seat, route) in look.selections.items():
+                if pi != i or look_run.values[col] <= 0:
+                    continue
+                block = look.blocks[i][name]
+                chosen = {"agent": route["agent"], "seat": key}
+                if block["ladder"] == "implementers":
+                    chosen["lines"] = int(round(look_run.values[col]))
+                    row["seats"].setdefault(block["ladder"], []).append(chosen)
+                elif block["override"]:
+                    row["role_seats"][name.removeprefix("role:")] = [chosen]
+                else:
+                    row["seats"][block["ladder"]] = chosen
+                if account and ":" in account:
+                    pool, label = route["pool"], account.split(":", 1)[1]
+                    actual = _dot(look.hours.get((i, 0, name, key, account), {}), look_run.values)
+                    if actual > 0:
+                        ordering = (_expiry(problem, route, now), label)
+                        if pool not in logins or ordering < logins[pool][0]:
+                            logins[pool] = (ordering, label)
+            row["logins"] = {pool: pair[1] for pool, pair in sorted(logins.items())}
+            for name, chosen in row["seats"].items():
+                if not isinstance(chosen, list):
+                    continue
+                definitions = program["ladders"][name]["seats"]
+                rank = {s["seat"]: (-s["q"], order, s["seat"]) for order, s in enumerate(definitions)}
+                chosen.sort(key=lambda s: rank[s["seat"]])
+            row["why"] = (rule.get("why") + "; " if rule.get("why") else "") + (
+                f"{program['class']} uses share {program['share']:.6g} and {program['patience_hours']:g} h patience; "
+                f"{program['care']} keeps the admitted tiers; plan value precedes expiry and tie preferences")
+            if row["lines"] > rule.get("lines", row["lines"]):
+                accounts = sorted({w["account"] for w in problem["windows"] if (i, w["id"]) in look.extras})
+                cut = set(rule.get("throttle_accounts", []))
+                row["extras_accounts"] = sorted(cut) if cut else accounts
+                row["extras_restored"] = bool(cut and row["lines"] == program["current"]["lines"])
+                row["why"] += "; Extras uses unfilled room that no actionable queued work uses"
+            if program.get("care") == "strict":
+                row["why"] = "strict keeps the cast as written; " + row["why"]
+            if period0["primary_hours"] == 0 and program.get("state") == "running":
+                row["why"] += "; its running line cap stands while the forecast has no new primary work this period"
+        else:
+            future_work = next((p for p in future if p["primary_hours"] > 0), None)
+            until = future_work["start"] if future_work else None
+            reason = "patience"
+            why = (f"{program['class']} patience waits for admitted work"
+                   if until is not None else "no admitted work fits its bucket inside this horizon")
+            if program.get("state") == "queued" and not program.get("start"):
+                why = "its queue entry has no start arguments"
+                needs.append(f"{program['words']}: missing start arguments (launch mode, authority and model)")
+            elif program.get("state") == "queued" and not rule.get("start_pools"):
+                why = "its queue turn waits for two unfilled looks on a pool it may use"
+            row.update(lines=0, state="waiting", why=why,
+                       wait={"reason": reason, "until": until, "for": "the preferred tier or its paced room"})
+        thresholds = []
+        for name, block in look.blocks[i].items():
+            factors = sorted({seat["q"] for seat in block.get("seats", []) if seat["q"] > 0})
+            if len(factors) > 1:
+                lower, higher = factors[-2:]
+                thresholds.append((program["patience_hours"] * math.log2(higher / lower), name, lower, higher))
+        if thresholds:
+            hours, name, lower, higher = min(thresholds)
+            row["break_even"] = (
+                f"{name}: {program['class']} patience {program['patience_hours']:g} h × log₂({higher:g}/{lower:g}) "
+                f"= {hours:.2f} h is its better-tier patience threshold")
+        else:
+            row["break_even"] = "only one admitted tier per ladder; more room can change lines, not its permitted tiers"
+        if program.get("backlog_line_hours") is None:
+            row["why"] += "; work is unknown, so the better-tier wait test remains an admission rule"
+        if ((program.get("pinned_until") or 0) > now and program.get("pinned_allocation") and
+                not _pin_is_forced(problem, program)):
+            row["why"] = f"Dan's undo pins the previous allocation until {program['pinned_until']}"
+        if not look_run.required_proved and row["state"] in ("running", "starting"):
+            row["why"] += "; whole line choices are best found, with bounds and gaps recorded"
+        if _number(backlog):
+            completed = 0.0
+            for period in forecast:
+                completed += period["accepted_work"]
+                if completed >= backlog:
+                    row["finish"]["median"] = period["end"]
+                    break
+        rows.append(row)
+    waiting = [{"key": row["key"], **row["wait"]} for row in rows if row.get("wait")]
+    events = [(row["wait"]["until"], row["words"], row["wait"]["for"]) for row in rows
+              if not row.get("preview_only") and row.get("wait") and _number(row["wait"].get("until"))]
+    for program in problem["programs"]:
+        forecast = forecasts[program["key"]]
+        for before, after in zip(forecast, forecast[1:]):
+            if before["work_by_seat"] != after["work_by_seat"]:
+                events.append((after["start"], f"{program['words']} changes its forecast",
+                               "the plan follows available room across resets"))
+                break
+    pools = []
+    for window in problem["windows"]:
+        if not _bucket(window):
+            continue
+        projected = landing(window, now)
+        pools.append({"account": window["account"], "used": window.get("used"),
+                      "lands": projected or [None, None], "next_reset": window["resets_at"],
+                      "state": "unmeasured" if window_stale(window, now) else "free" if
+                      unfilled(window, now, problem["language"]["defaults"]["unfilled"]) else "on line",
+                      "binding": window["id"], "basis": window.get("basis"), "expiring": None})
+    event = min(events, default=None)
+    stages = (("joined", plan_run),) if method == "joined" else (("plan", plan_run), ("one look", look_run))
+    phases = [{**phase, "stage": stage} for stage, run in stages
+              for phase in run.phases]
+    plan_value = sum(_dot(terms, plan_run.values) for terms in plan.primary.values())
+    look_value = sum(_dot(terms, look_run.values) for terms in look.primary.values())
+    plan_first_work = sum(_period_output(plan, plan_run.values, i, 0)["value"] for i in range(len(problem["programs"])))
+    look_first_work = sum(_period_output(look, look_run.values, i, 0)["value"] for i in range(len(problem["programs"])))
+    reconstructed = look_value - look_first_work + sum(
+        period["value"] for forecast in forecasts.values() for period in forecast)
+    answer = PlanAnswer({
+        "schema": "seat-allocation/2", "look": now, "mode": "dry_run", "decider": "solver",
+        "inputs_sha256": digest(problem), "headline": summary_headline(rows, needs),
+        "next_change": {"at": event[0], "what": event[1], "why": event[2]} if event else None,
+        "pools": pools, "programs": rows, "waiting": waiting, "due_next": [], "needs_you": needs,
+        "options": [], "actions": [],
+        "notes": sorted(plan.notes | look.notes | {
+            f"{p['words']}: {note}" for p in problem["programs"] for note in p.get("notes", [])}),
+        "solver": {"method": method, "proved": plan_run.complete and look_run.complete,
+                   "status": "proved" if plan_run.complete and look_run.complete else "best_found",
+                   "extras_order": extras_order,
+                   "required_criteria_proved": plan_run.required_proved and look_run.required_proved,
+                   "required_criteria_accepted": plan_run.required_proved and look_run.required_accepted,
+                   "whole_line_mip_gap": WHOLE_LINE_MIP_GAP,
+                   "whole_line_best_found": not look_run.complete,
+                   "proof_scope": ("continuous joined model" if method == "joined" else
+                                   "separate continuous plan and whole-line one-look stages, not the joined optimum"),
+                   "criteria": phases, "shape": {"plan": _shape(plan, plan_run), "one_look": _shape(look, look_run)},
+                   "V": _clean(reconstructed), "plan_V": _clean(plan_value), "one_look_V": _clean(look_value),
+                   "first_period_work_value_loss": _clean(plan_first_work - look_first_work),
+                   "stage_proofs": {stage: {"required_proved": run.required_proved, "fully_proved": run.complete,
+                                            "required_accepted": run.required_accepted}
+                                    for stage, run in stages},
+                   "canonicalizations": {stage: run.canonicalizations for stage, run in stages},
+                   "forecasts": forecasts,
+                    "profiles": {p["key"]: {} if p.get("preview_only") else
+                                 _profiles(look, look_run.values, i, first_only=True)
+                                 for i, p in enumerate(problem["programs"])},
+                    "fleet_profiles": _profiles(look, look_run.values, first_only=True, projected_only=True),
+                    "plan_profiles": _profiles(plan, plan_run.values, projected_only=True)}})
+    if previews:
+        answer["solver"].update(
+            preview_deciders={key: "greedy" for key in sorted(previews)},
+            objective_programs=[p["key"] for p in problem["programs"] if not p.get("preview_only")],
+            standing_profiles={p["key"]: _profiles(look, look_run.values, i, first_only=True)
+                               for i, p in enumerate(problem["programs"])
+                               if p.get("preview_only") and p.get("state") == "running"},
+            capacity_profiles=_profiles(look, look_run.values, first_only=True))
+        answer["notes"].append("Mixed-look preview rows use the greedy fill; only real proposals enter the solver proofs")
+    return answer
+
+
+# @beacon[
+#   id=oc-allocator-plan@solve,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Proves the continuous plan and validates whole line choices with explicit bounds; mixed-look previews stay greedy illustrations while actual standing work remains reserved.,
+# ]
+def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=None, prune_seats=True) -> dict:
+    """Never raise at G1's seam or publish unproved required criteria.
+
+    The continuous plan always proves its required stages. Whole line choices
+    may instead be best_found at a one percent gap or a feasible deadline.
+    ``required_criteria_accepted`` exposes that amended policy separately from
+    ``required_criteria_proved`` and the all-stages ``proved`` flag.
+    Native terminations and any canonical wait probes remain in the answer.
+    Mixed-look preview rows use G1's greedy illustration outside the solve;
+    their actual running costs and slots remain fixed native commitments.
+    ``prune_seats=False`` disables R2 dominance but retains the pre-R2
+    coalescing of exact-equivalent free choices, with every incumbent kept.
+    """
+    started = time.perf_counter()
+    timings = {}
+    try:
+        import highspy  # noqa: F401 -- deliberately lazy, including the no-solver path
+    except ImportError as error:
+        return _status("no_solver", f"HiGHS is not importable: {error}")
+    try:
+        if not _number(time_limit) or time_limit <= 0:
+            return _status("timeout", "The look has no remaining solve time")
+        if problem.get("schema") != "seat-allocation-problem/2":
+            return _status("infeasible", "The solver requires a seat-allocation-problem/2")
+        method = method or DEFAULT_METHOD
+        extras_order = extras_order or DEFAULT_EXTRAS_ORDER
+        if method not in ("joined", "two-stage"):
+            return _status("infeasible", f"Unknown solver method: {method}")
+        if extras_order not in ("queue", "value"):
+            return _status("infeasible", f"Unknown extras order: {extras_order}")
+        from oc_allocator_loop import digest
+        input_hash = digest(problem)
+        deadline = started + time_limit
+        problem = json.loads(_json(problem))  # canonical dictionary/column order, preserving ladder lists
+        problem["programs"].sort(key=lambda p: (p.get("queue_place", 0), p["key"]))
+        if not problem.get("periods"):
+            return _status("infeasible", "The recorded problem has no periods")
+        plan, plan_run, timings["plan"] = _stage(
+            problem, deadline, relaxed=method != "joined", joined=method == "joined",
+            extras_order=extras_order, prune_seats=prune_seats)
+        if not plan_run.required_proved:
+            status = "infeasible" if plan_run.termination == "Infeasible" or (
+                plan_run.canonicalizations and not plan_run.canonicalizations[-1]["zeroed"]) else "timeout"
+            timings["total_seconds"] = time.perf_counter() - started
+            return _status(status, f"The continuous plan could not certify the required answer: {plan_run.termination}",
+                           timings, stage="plan", criteria=plan_run.phases, shape=_shape(plan, plan_run),
+                           stage_proofs={"plan": _stage_proof(plan, plan_run)})
+        if method == "joined":
+            look, look_run = plan, plan_run
+        else:
+            room = {(i, window["id"]): max(0.0, _dot(plan.spend.get((i, window["id"], 0), {}), plan_run.values))
+                    for i in range(len(problem["programs"])) for window in problem["windows"]}
+            origins = {i for i, value in plan_run.primary_work.items() if value == 0}
+            look, look_run, timings["one_look"] = _stage(
+                problem, deadline, relaxed=False, first_room=room, canonical_origins=origins,
+                extras_order=extras_order, prune_seats=prune_seats)
+            if not look_run.required_accepted:
+                status = "infeasible" if look_run.termination == "Infeasible" or (
+                    look_run.canonicalizations and not look_run.canonicalizations[-1]["zeroed"]) else "timeout"
+                timings["total_seconds"] = time.perf_counter() - started
+                return _status(status, f"The one-look model could not certify the required answer: {look_run.termination}",
+                               timings, stage="one look", criteria=look_run.phases, shape=_shape(look, look_run),
+                               stage_proofs={"plan": _stage_proof(plan, plan_run),
+                                             "one look": _stage_proof(look, look_run)})
+        answer = _allocation(problem, plan, plan_run, look, look_run, method=method, extras_order=extras_order)
+        answer["inputs_sha256"] = input_hash
+        timings["total_seconds"] = time.perf_counter() - started
+        answer.timings = timings
+        return answer
+    except _SolveTimeout as error:
+        timings["total_seconds"] = time.perf_counter() - started
+        return _status("timeout", str(error), timings, stage="construction", shape=error.shape)
+    except Exception as error:
+        # Invalid input or a native solver error is a status, not a crashed look.
+        timings["total_seconds"] = time.perf_counter() - started
+        return _status("infeasible", f"{type(error).__name__}: {error}", timings)
+
+
+# @beacon[
+#   id=oc-allocator-plan@efficient_set,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Prices adjacent class and care choices while preserving compiled exceptions and shares; strict or looser care needs a recompiled variant rather than invented permissions.,
+# ]
+def efficient_set(problem: dict, program: str, *, variants=None) -> list:
+    """Up to four one-word neighbors, with one consequence and launch command.
+
+    Strict and looser care need G2 variants. Filtering other stricter care keeps
+    compiled block exceptions. A class change preserves a non-default share;
+    equal-valued explicit overrides require a caller's complete variant.
+    """
+    variants = variants or {}
+    original = next((p for p in problem["programs"] if program in (p["key"], p.get("program"), p.get("words"))), None)
+    if original is None:
+        return []
+    language = problem["language"]
+    classes = sorted(language["classes"], key=lambda name: language["classes"][name]["patience_hours"])
+    care = sorted(language["care"], key=lambda name: -language["care"][name]["importance"])
+    settings = []
+    for field, order in (("class", classes), ("care", care)):
+        index = order.index(original[field])
+        settings.extend((field, order[j], j > index) for j in (index - 1, index + 1) if 0 <= j < len(order))
+    budget = problem["language"]["defaults"]["solve_seconds"]
+    baseline = solve(problem, time_limit=budget)
+    signatures = set()
+    if baseline.get("schema"):
+        signatures.add(_json([(r["lines"], r["seats"], r["role_seats"], r["wait"]) for r in baseline["programs"]]))
+    results = []
+    for field, value, looser in settings:
+        key = f"{field}={value}"
+        command = (f"bash {shlex.quote(str(Path(__file__).with_name('oc.sh')))} allocator set "
+                   f"{shlex.quote(original['key'])} {field} {shlex.quote(value)}")
+        if field == "care" and (looser or value == "strict") and key not in variants:
+            results.append({"setting": key, "status": "unavailable", "reason": "needs a recompile through G2",
+                            "command": command})
+            continue
+        candidate = copy.deepcopy(variants.get(key, problem))
+        p = next(p for p in candidate["programs"] if p["key"] == original["key"])
+        p[field] = value
+        if key not in variants:
+            if field == "class":
+                if p["share"] == language["classes"][original["class"]]["share"]:
+                    p["share"] = language["classes"][value]["share"]
+                p["patience_hours"] = language["classes"][value]["patience_hours"]
+            else:
+                importance = language["care"][value]["importance"]
+                p["importance"] = importance
+                for block in list(p["ladders"].values()) + list(p.get("role_overrides", {}).values()):
+                    if block.get("strict") or block.get("care", original["care"]) != original["care"]:
+                        continue
+                    block["seats"] = [s for s in block["seats"] if s.get("rating", 1) + importance <= 11]
+                if not p.get("audit_strict"):
+                    p["audit_levels"] = [a for a in p.get("audit_levels", []) if
+                                         language["tiers"][a["tier"]]["rating"] + importance <= 11]
+        answer = solve(candidate, time_limit=candidate["language"]["defaults"]["solve_seconds"])
+        if answer.get("schema") != "seat-allocation/2":
+            results.append({"setting": key, "status": answer["status"], "reason": answer["detail"],
+                            "command": command})
+            continue
+        signature = _json([(r["lines"], r["seats"], r["role_seats"], r["wait"]) for r in answer["programs"]])
+        if signature in signatures:
+            continue
+        signatures.add(signature)
+        row = next(r for r in answer["programs"] if r["key"] == original["key"])
+        work = sum(period["accepted_work"] for period in answer["solver"]["forecasts"][original["key"]])
+        lesser = sum(period["lesser_choice_work"] for period in answer["solver"]["forecasts"][original["key"]])
+        waits = [f"{r['words']} waits {(r['wait']['until'] - candidate['now']) / 3600:.2f} h"
+                 if _number(r["wait"].get("until")) else f"{r['words']} waits for {r['wait']['for']}"
+                 for r in answer["programs"] if r.get("wait")]
+        room = _room_left(candidate, answer)
+        room_words = ", ".join(f"{r['window']}: {r['amount']:.3g} {r['unit']}" if r["amount"] is not None else
+                               f"{r['window']}: unmeasured" for r in room) or "no dated reset inside the horizon"
+        finish = (datetime.fromtimestamp(row["finish"]["median"]).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+                  if row["finish"]["median"] is not None else
+                  "unknown work" if p.get("backlog_line_hours") is None else "not fully scheduled")
+        results.append({"setting": key, "status": "solved",
+                        "consequence": f"{value}: {row['lines']} lines now; {work:.2f} accepted line-hours in this horizon; "
+                                       f"{100 * lesser / work if work else 0:.2f}% with a lower-tier choice; "
+                                       f"priced room left to reset {room_words}; "
+                                       f"{'; '.join(waits) if waits else 'nobody waits'}; finish forecast {finish}",
+                        "command": command, "as_of": problem["now"], "allocation": answer})
+    return results
+
+
+def _room_left(problem, allocation):
+    """Native room left in the priced forecast; unknown cost is never zero."""
+    from oc_allocator_price import window_scope_matches, window_stale
+    result = []
+    for window in problem["windows"]:
+        if (not _bucket(window) or window["kind"] == "cash_day" or window["resets_at"] <= problem["now"] or
+                window["resets_at"] > problem["now"] + problem["horizon_hours"] * 3600):
+            continue
+        unknown = (window_stale(window, problem["now"]) or
+                   not _number(window.get("used")) or not _number(window.get("limit")))
+        spent = 0.0
+        for program in problem["programs"]:
+            blocks = _blocks(program)
+            for period in allocation["solver"]["forecasts"][program["key"]]:
+                overlap = max(0, min(period["end"], window["resets_at"]) - period["start"])
+                if not overlap:
+                    continue
+                fraction = overlap / (period["end"] - period["start"])
+                for name, hours_by_seat in period["seat_hours"].items():
+                    ladder = blocks[name]["ladder"]
+                    for seat_account, hours in hours_by_seat.items():
+                        key, account = seat_account.rsplit("|", 1)
+                        if account != window["account"] or hours <= 0:
+                            continue
+                        if not window_scope_matches(window, key):
+                            continue
+                        cell = program.get("prices", {}).get(f"{key}|{ladder}", {}).get(window["id"])
+                        if cell is None or not _number(cell.get("mean")):
+                            unknown = True
+                        else:
+                            spent += hours * cell["mean"] * fraction
+        reserve = float(window.get("reserve_per_day") or 0) * (window["resets_at"] - problem["now"]) / 86400
+        amount = (None if unknown else max(0.0, problem["language"]["defaults"]["aim"] * window["limit"] -
+                                           window["used"] - reserve - spent))
+        result.append({"window": window["id"], "account": window["account"], "amount": amount,
+                       "unit": window["unit"], "label": "unmeasured" if unknown else "forecast"})
+    return result
+
+
+# @beacon[
+#   id=oc-allocator-plan@setup,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Creates or updates the companion-owned pinned HiGHS venv, accepting an explicit scratch target without changing system Python.,
+# ]
+def setup(argv=None):
+    parser = argparse.ArgumentParser(prog="oc.sh allocator setup")
+    parser.add_argument("target", nargs="?", default=None)
+    parser.add_argument("--path", dest="path", help="explicit venv target, including a scratch directory")
+    args = parser.parse_args(argv)
+    target = Path(args.path or args.target or Path.home() / ".local/share/opencode-companion/allocator-venv").expanduser()
+    requirements = Path(__file__).with_name("requirements-allocator.txt")
+    try:
+        subprocess.run(["python3", "-m", "venv", "--system-site-packages", str(target)], check=True)
+        subprocess.run([str(target / "bin/python"), "-m", "pip", "install", "-r", str(requirements)], check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"allocator setup: {error}", file=sys.stderr)
+        return 2
+    print(f"Allocator environment ready at {target}")
+    return 0
+
+
+# @beacon[
+#   id=oc-allocator-plan@main,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Solves a recorded /2 problem through the existing launcher dispatch, writing canonical JSON and separate measured timing diagnostics.,
+# ]
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="oc.sh allocator solve")
+    parser.add_argument("--file", required=True)
+    parser.add_argument("--time-limit", type=float, default=10.0)
+    parser.add_argument("--method", choices=("joined", "two-stage"), default=DEFAULT_METHOD)
+    parser.add_argument("--extras-order", choices=("queue", "value"), default=DEFAULT_EXTRAS_ORDER)
+    parser.add_argument("--json", action="store_true", help="JSON is also the default output")
+    parser.add_argument("--out")
+    args = parser.parse_args(argv)
+    try:
+        problem = json.loads(Path(args.file).read_text(encoding="utf-8"))
+        answer = solve(problem, time_limit=args.time_limit, method=args.method, extras_order=args.extras_order)
+    except (OSError, ValueError) as error:
+        answer = _status("infeasible", str(error))
+    text = _json(answer)
+    if args.out:
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+    print(_json({"timings": answer.timings}), file=sys.stderr)
+    return 0 if answer.get("schema") == "seat-allocation/2" else 2
