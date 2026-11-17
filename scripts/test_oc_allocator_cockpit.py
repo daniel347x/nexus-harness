@@ -847,6 +847,22 @@ def test_audit_comparison_pointer_is_real_once_and_beside_corrections(
     assert why.index("To change it:") < why.index("Compare audits:")
 
 
+@pytest.mark.parametrize("verb,description", [
+    ("status", "the latest decision, every pool and what changes next"),
+    ("why", "the setting, rule, reading and break-even of a recorded choice"),
+    ("what-if", "re-solve the recorded problem; change nothing anywhere"),
+    ("pin", "keep one program ladder or role on its cast"),
+    ("never", "remove a seat from a ladder, group or role on the ladders page"),
+    ("hold", "fix one program's lines, or lift the hold with off"),
+    ("set", "change just one program's class or care")])
+def test_each_cockpit_verb_help_has_a_description_without_running_handlers(monkeypatch, capsys, verb, description):
+    forbid_commands(monkeypatch)
+    with pytest.raises(SystemExit) as result:
+        module().main([verb, "--help"])
+    assert result.value.code == 0
+    assert description in " ".join(capsys.readouterr().out.split())
+
+
 # Reuse line A's real fixtures rather than manufacturing a second windows builder.
 from test_allocator_status import db_path  # noqa: E402,F401
 from test_allocator_windows import usage, ledger  # noqa: E402,F401

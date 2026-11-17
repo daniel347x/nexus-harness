@@ -919,12 +919,15 @@ def correction(args):
 #   id=oc-allocator-cockpit@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Parses cockpit-only verbs for the allocator dispatcher with lazy gate imports and no Workflowy client in the fast path.,
+#   comment=Parses cockpit verbs with the same one-line description in their parent and per-verb help; lazy gate imports and the fast path still open no Workflowy client.,
 # ]
 def main(argv=None):
+    """Give each cockpit verb its own help description without importing its handler's dependencies."""
     parser = argparse.ArgumentParser(prog="oc.sh allocator", description=__doc__)
     verbs = parser.add_subparsers(dest="verb", required=True)
-    show = verbs.add_parser("status", help="the latest decision, every pool and what changes next")
+    def command(name, description):
+        return verbs.add_parser(name, help=description, description=description)
+    show = command("status", "the latest decision, every pool and what changes next")
     from oc_allocator import _read_options
     _read_options(show)
     show.add_argument("--now", type=float, help="snapshot epoch time for fixtures")
@@ -932,24 +935,24 @@ def main(argv=None):
     show.add_argument("--json", action="store_true", help="existing pools, allocation and state schemas")
     show.add_argument("--publish", action="store_true", help="publish through allocator_statements")
     show.set_defaults(handler=status)
-    explain = verbs.add_parser("why", help="the setting, rule, reading and break-even of a recorded choice")
+    explain = command("why", "the setting, rule, reading and break-even of a recorded choice")
     explain.add_argument("program")
     explain.set_defaults(handler=why)
-    counter = verbs.add_parser("what-if", help="re-solve the recorded problem; change nothing anywhere")
+    counter = command("what-if", "re-solve the recorded problem; change nothing anywhere")
     counter.add_argument("program")
     counter.add_argument("change", help="class=important, care=open or lines=3")
     counter.set_defaults(handler=what_if)
-    pin = verbs.add_parser("pin", help="keep one program ladder or role on its cast")
+    pin = command("pin", "keep one program ladder or role on its cast")
     pin.add_argument("program")
     pin.add_argument("ladder")
     pin.add_argument("off", nargs="?", choices=["off"])
-    never = verbs.add_parser("never", help="remove a seat from a ladder, group or role on the ladders page")
+    never = command("never", "remove a seat from a ladder, group or role on the ladders page")
     never.add_argument("seat")
     never.add_argument("target")
-    hold = verbs.add_parser("hold", help="fix one program's lines, or lift the hold with off")
+    hold = command("hold", "fix one program's lines, or lift the hold with off")
     hold.add_argument("program")
     hold.add_argument("lines")
-    setting = verbs.add_parser("set", help="change just one program's class or care")
+    setting = command("set", "change just one program's class or care")
     setting.add_argument("program")
     setting.add_argument("key", choices=["class", "care"])
     setting.add_argument("value")
