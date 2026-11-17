@@ -538,7 +538,7 @@ def stub_telemetry(monkeypatch, tmp_path):
     sqlite3.connect(path).close()
     monkeypatch.setenv("OC_USAGE_DB", str(path))
     seen = []
-    def empty(db, *args):
+    def empty(db, *args, **kwargs):
         seen.append(db)
         assert db.in_transaction
         return {}
@@ -547,6 +547,10 @@ def stub_telemetry(monkeypatch, tmp_path):
     monkeypatch.setattr(telemetry, "_pool_fits", lambda report: {})
     monkeypatch.setattr(telemetry, "_rows", lambda db, *args: [])
     monkeypatch.setattr(telemetry, "_priced", lambda *args: [])
+    def prepare(db, *args, **kwargs):
+        empty(db)
+        return {"long": {}, "reserve": {}, "priced_cells": []}
+    monkeypatch.setattr(telemetry, "prepare_snapshot", prepare)
     return telemetry, seen
 
 
@@ -556,13 +560,14 @@ def test_telemetry_demand_uses_existing_read_only_snapshot(fixture, tmp_path, mo
     p = f["programs"]["programs"][0]
     p["ladders"]["conductor"]["roles"] = ["Conductor", "verdict_author"]
     exposure = {KEY: [[f["now"] - 900, 1]]}
-    def reader(db, since, until, *, programs, exposure):
+    def reader(db, since, until, *, programs, exposure, prepared):
         assert db is seen[0]
         assert since == until - 14 * 86400
         assert programs == {KEY: {"root": KEY, "primary_roles": ["implementer", "quick worker"],
                                   "conductor_roles": ["Conductor", "verdict_author"],
                                   "prior": block()["prior"], "constants": block()["constants"]}}
         assert exposure == {KEY: [[f["now"] - 900, 1]]}
+        assert prepared == {}
         return {KEY: report()}
     monkeypatch.setattr(telemetry, "program_demand", reader, raising=False)
     result = loop.read_telemetry(f["programs"], f["now"] - 900, f["now"], exposure=exposure)

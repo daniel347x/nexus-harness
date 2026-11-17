@@ -483,8 +483,8 @@ def pricing_bootstrap(db, runs, fits, until, *, catalog=None):
             "as_of": until, "label": "unmeasured"}
 
 
-def _rates(db, rows, since, until, fits, cells=()):
-    runs = _runs(rows, since, until)
+def _rates(db, rows, since, until, fits, cells=(), *, runs=None):
+    runs = _runs(rows, since, until) if runs is None else runs
     grouped = defaultdict(list)
     for run in runs:
         grouped[_key(run)].append(run)
@@ -501,12 +501,47 @@ def _rates(db, rows, since, until, fits, cells=()):
 
 
 # @beacon[
+#   id=allocator-telemetry@prepare_snapshot,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Prepares one ordered caller snapshot with the existing overlap-window validation; shares long-window fits rates and both partitions while raw speed rows and reserve pricing remain independent.,
+# ]
+def prepare_snapshot(db, since, until, *, cells_since, reserve_since):
+    """Prepare only this look, on the caller's existing read-only transaction.
+
+    Read the widest required window once. Filtering retains SQL order and exact
+    tap resolution per call. Pricing owns copies: raw speed members never gain
+    cost fields, and the reserve retains its own interval and quota fit.
+    The overlap retains _rows' existing invalid-window error even when the
+    shared wider window itself is valid.
+    """
+    if cells_since >= until:
+        raise ValueError("The start of the window must precede its end")
+    raw = _rows(db, min(since, cells_since, reserve_since), until)
+    fits = _pool_fits(quota_fits(db, since, until))
+    long_raw = [r for r in raw if since <= r["timestamp"] < until]
+    calls = _priced([dict(r) for r in long_raw], fits)
+    raw_runs = _runs(long_raw, since, until, conductor_cut=False)
+    by_id = {r["id"]: r for r in calls}
+    runs = [{**run, "members": [by_id[r["id"]] for r in run["members"]]} for run in raw_runs]
+    rates, rate_runs = _rates(db, calls, since, until, fits)
+    long = {"raw": long_raw, "calls": calls, "fits": fits, "rates": rates,
+            "rate_runs": rate_runs, "runs": runs, "raw_runs": raw_runs}
+    long["multipliers"] = _program_multipliers(calls, rates, since, until, runs=runs)
+    reserve_fits = _pool_fits(quota_fits(db, reserve_since, until))
+    reserve = {"fits": reserve_fits, "calls": _priced(
+        [dict(r) for r in raw if reserve_since <= r["timestamp"] < until], reserve_fits)}
+    return {"long": long, "reserve": reserve,
+            "priced_cells": _priced([dict(r) for r in raw if cells_since <= r["timestamp"] < until], fits)}
+
+
+# @beacon[
 #   id=allocator-telemetry@seat_rates,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads unchanged recency-weighted seat rates beside a frozen list-price and observed-token bootstrap; thin cells stay visible and requested missing cells retain their explicit unmeasured fallbacks.,
+#   comment=Reads unchanged recency-weighted rates and the same-snapshot bootstrap using optional look-local prepared fits rows and runs; requested missing cells retain their unmeasured fallbacks.,
 # ]
-def seat_rates(db, since, until, *, cells=()):
+def seat_rates(db, since, until, *, cells=(), prepared=None):
     """Fleet prices with a seven-day half-life and no minimum-sample gate.
 
     Costs are weighted at call time, hours by the exact exponential integral.
@@ -514,10 +549,16 @@ def seat_rates(db, since, until, *, cells=()):
     denominators include only completely priced positive-duration runs; missing
     calls and all observed hours remain visible beside each result. The bootstrap
     captures fallback inputs for unused admitted seats on this same snapshot.
+    Optional prepared inputs belong only to this caller's window and look.
     """
-    fits = _pool_fits(quota_fits(db, since, until))
-    rows = _priced(_rows(db, since, until), fits)
-    rates, runs = _rates(db, rows, since, until, fits, cells)
+    if prepared is None:
+        fits = _pool_fits(quota_fits(db, since, until))
+        rows = _priced(_rows(db, since, until), fits)
+        rates, runs = _rates(db, rows, since, until, fits, cells)
+    else:
+        fits, rows = prepared["fits"], prepared["calls"]
+        rates, runs = (prepared["rates"], prepared["rate_runs"]) if not cells else _rates(
+            db, rows, since, until, fits, cells, runs=prepared["rate_runs"])
     return _report("rates", since, until, rows=rates, half_life_days=7,
                    conductor_since=iso(max(since, PRELOAD_REWRITE_AT)),
                     fits=_fit_evidence(fits), bootstrap=pricing_bootstrap(db, runs, fits, until),
@@ -555,19 +596,21 @@ def role_blocks(db, since, until):
 #   id=allocator-telemetry@seat_speed,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reports session-leg wall clocks and generated tokens plus seat comparisons only in shared dated UTC hours with ten timed calls per seat; missing clocks are counted.,
+#   comment=Reports unchanged leg clocks and matched-hour speed from raw rows and uncut runs optionally prepared for this look; speed members remain unpriced and missing clocks stay explicit.,
 # ]
-def seat_speed(db, since, until):
+def seat_speed(db, since, until, *, prepared=None):
     """One session is one leg; seat changes split its observations, not its count.
 
     Pair only the same role, source and provider, in the same dated UTC hour.
     There is deliberately no unmatched window-wide tokens-per-second figure.
     Matched aggregate rates use only common hours; median ratios compare each
     hour first, as in [ap:QLWOJS] F1. Work sizes are not normalised per piece.
+    Prepared raw members remain distinct from every priced consumer.
     """
-    calls = _rows(db, since, until)
+    calls = _rows(db, since, until) if prepared is None else prepared["raw"]
     legs, grouped = [], defaultdict(list)
-    for run in _runs(calls, since, until, conductor_cut=False):
+    runs = (_runs(calls, since, until, conductor_cut=False) if prepared is None else prepared["raw_runs"])
+    for run in runs:
         members = run["members"]
         wall = max(r["timestamp"] for r in members) - min(r["timestamp"] for r in members)
         generated = sum((r["output"] or 0) + (r["reasoning"] or 0) for r in members)
@@ -654,9 +697,9 @@ def seat_speed(db, since, until):
 #   id=allocator-telemetry@program_multipliers,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Backcasts unchanged program seats and hours at unadjusted fleet rates through the shared calculation and returns weighted actual A forecast F one-day k and bounded m without writing the ledger.,
+#   comment=Backcasts unchanged program seats and hours with optional look-local shared rates and uncut runs; weighted actual forecast prior and bounded multiplier bytes remain unchanged.,
 # ]
-def program_multipliers(db, since, until, *, programs=(), pools=()):
+def program_multipliers(db, since, until, *, programs=(), pools=(), prepared=None):
     """Seed m from the ledger, preserving the unadjusted forecast for later checks.
 
     k is one day of the observed fleet-predicted daily cadence: F divided by
@@ -670,16 +713,22 @@ def program_multipliers(db, since, until, *, programs=(), pools=()):
     independently known A and F and calibrate m
     only on their common completely priced runs; those calibration totals and
     their missing-call counts are explicit, never presented as the whole program.
+    A prepared look reuses the same rates and uncut partition, never another look.
     """
+    if prepared is not None:
+        if not programs and not pools:
+            return prepared["multipliers"]
+        return _program_multipliers(prepared["calls"], prepared["rates"], since, until,
+                                    programs=programs, pools=pools, runs=prepared["runs"])
     fits = _pool_fits(quota_fits(db, since, until))
     calls = _priced(_rows(db, since, until), fits)
     rates, _ = _rates(db, calls, since, until, fits)
     return _program_multipliers(calls, rates, since, until, programs=programs, pools=pools)
 
 
-def _program_multipliers(calls, rates, since, until, *, programs=(), pools=()):
+def _program_multipliers(calls, rates, since, until, *, programs=(), pools=(), runs=None):
     """The multiplier calculation, shared without changing its historical runs."""
-    runs = _runs(calls, since, until, conductor_cut=False)
+    runs = _runs(calls, since, until, conductor_cut=False) if runs is None else runs
     lookup = {_key(r): r for r in rates}
     grouped = defaultdict(list)
     for run in runs:
@@ -763,8 +812,15 @@ def _demand_stretches(run, idle_split_hours, until):
             for a, b, group in groups]
 
 
-def _demand_inputs(db, since, until, *, excluded=()):
+def _demand_inputs(db, since, until, *, excluded=(), prepared=None):
     """One native fleet table and the multiplier's own clamped figures."""
+    if prepared is not None and not excluded:
+        read, calls, rates = prepared["raw"], prepared["calls"], prepared["rates"]
+        return calls, prepared["runs"], {
+            _key(r): r["pool_units"]["pooled_mean"]["value"] for r in rates}, {
+            (r["program"], r["pool"]): r["m"] for r in prepared["multipliers"]["rows"]}, {
+            "calls": len(read), "sessions": len({r["session_id"] for r in read}),
+            "roots": len({r["program"] for r in read if r["program"]}), "excluded_calls": 0}
     fits = _pool_fits(quota_fits(db, since, until))
     read = _rows(db, since, until)
     calls = _priced([r for r in read if r["program_root"] not in excluded and
@@ -959,14 +1015,15 @@ def _demand_exposure_hours(segments, start, end, *, until=None, conductor=False)
 #   id=allocator-telemetry@program_demand,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Measures each adapted program's duty burst Conductor figure and stateless guard from native equivalent hours and exposed looks on the caller's read-only snapshot; primary idle gaps and unexposed time are not evidence.,
+#   comment=Measures unchanged demand and guard figures on the caller snapshot using optional look-local fleet rates multipliers and uncut runs; primary idle gaps and unexposed time remain excluded.,
 # ]
-def program_demand(db, since, until, *, programs, exposure) -> dict:
+def program_demand(db, since, until, *, programs, exposure, prepared=None) -> dict:
     """Rev 3 demand figures before the guard, with one exposed day of prior.
 
     Words and constants come only from each compiled block. Missing program
     inputs leave that program on its prior through the caller, not an exception
     that loses every program's telemetry. No report is cached between looks.
+    Prepared inputs reuse only this snapshot's raw fleet calculation.
     """
     selected = {}
     for key in sorted(programs):
@@ -985,7 +1042,7 @@ def program_demand(db, since, until, *, programs, exposure) -> dict:
             continue
     if not selected:
         return {}
-    _, runs, rates, multipliers, _ = _demand_inputs(db, since, until)
+    _, runs, rates, multipliers, _ = _demand_inputs(db, since, until, prepared=prepared)
     report = {}
     for key, (root, primary_roles, conductor_roles, prior, constants) in selected.items():
         primary = [_demand_equivalents(stretch, rates, multipliers, until)
@@ -1063,9 +1120,9 @@ def _demand_state_inputs(program_filter):
     return programs, exposure
 
 
-def _daily(db, since, until, *, outside=False):
-    fits = _pool_fits(quota_fits(db, since, until))
-    calls = _priced(_rows(db, since, until), fits)
+def _daily(db, since, until, *, outside=False, prepared=None):
+    fits = _pool_fits(quota_fits(db, since, until)) if prepared is None else prepared["fits"]
+    calls = _priced(_rows(db, since, until), fits) if prepared is None else prepared["calls"]
     grouped = defaultdict(list)
     for r in calls:
         if outside:
@@ -1113,16 +1170,17 @@ def program_daily_costs(db, since, until):
 #   id=allocator-telemetry@daily_reserve,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compares all outside-program Claude spend with the fleet-wide ten-point daily reserve; quick programs stay inside programs and meter-fit evidence travels with the figures.,
+#   comment=Compares unchanged outside-program spend with the fleet-wide reserve using its own interval fit and pricing even when raw rows were shared for this look.,
 # ]
-def daily_reserve(db, since, until):
+def daily_reserve(db, since, until, *, prepared=None):
     """Every Claude call without program ownership counts, regardless of role.
 
     Include Managers, native children, forks, forklift agents and quick workers.
     A program stamp overrides missing inferred ownership. Dollars and points
     retain their own coverage; an unknown fit never manufactures zero points.
+    Prepared reserve rows use this interval's fit, never the long-window prices.
     """
-    rows, fits = _daily(db, since, until, outside=True)
+    rows, fits = _daily(db, since, until, outside=True, prepared=prepared)
     result = []
     for day in range(int(since // DAY) * DAY, math.ceil(until / DAY) * DAY, DAY):
         members = [r for r in rows if r["day"] == iso(day)[:10]]
