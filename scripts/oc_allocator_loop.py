@@ -4241,7 +4241,7 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins rules and previews then rechecks capped seats; records zero-inclusive demand exposure after final start outcomes and passes resolved demand figures to the cockpit without changing compiled programs.,
+#   comment=Joins rules and previews then rechecks capped seats; records zero-inclusive demand exposure after final starts using every observed program identity and passes resolved figures to the cockpit without changing compiled programs.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
     """Commit spend and structured Extras with actionable starts and local forced changes.
@@ -4252,7 +4252,8 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     not apply their intentions; crash is a test-only hook.
     Saved waits retain the decider's binding account when a route was closed.
     Each adapted program records one exposure entry, including zero, with the
-    final proposed lines and a live session of any role; no sidecar is written.
+    final proposed lines and a live session of any role matched by key, compiled
+    root or saved started root, exactly as observe does; no sidecar is written.
     """
     state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
     prices["running"] = copy.deepcopy(running)
@@ -4492,12 +4493,13 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     if crash:
         crash("before_state")
     final_rows = {row["key"]: row for row in allocation["programs"]}
+    compiled_roots = {p["key"]: p.get("program") for p in programs["programs"]}
     for p in problem["programs"]:
         if "demand" not in p:
             continue
         saved = state["programs"][p["key"]]
         row = final_rows[p["key"]]
-        roots = {p["key"], p.get("program"), saved.get("started_root")}
+        roots = {p["key"], compiled_roots.get(p["key"]), saved.get("started_root")}
         live = any(session.get("program") and session.get("program") in roots
                    for session in running.get("sessions", []))
         lines = row["lines"] if row["state"] in {"running", "starting"} and live else 0

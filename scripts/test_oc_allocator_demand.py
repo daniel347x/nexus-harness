@@ -433,6 +433,23 @@ def proposed_look(monkeypatch, *, final_state="running", lines=2):
     monkeypatch.setattr(loop, "decide", decide)
 
 
+def test_f6_both_perform_look_builds_apply_same_figures_once(fixture, tmp_path, monkeypatch):
+    f, state = quiet(fixture)
+    before = loop.canonical([f, state])
+    actual, calls = demand.adapt, []
+    def track(p, *args, **kwargs):
+        actual(p, *args, **kwargs)
+        calls.append({name: copy.deepcopy(p["demand"][name]) for name in (
+            "duty", "burst", "effective_burst", "conductor", "ladder_duty")})
+    monkeypatch.setattr(demand, "adapt", track)
+    proposed_look(monkeypatch)
+    loop.perform_look(f["windows"], f["programs"], f["prices"], f["running"],
+                      state, tmp_path, f["now"])
+    assert len(calls) == 2
+    assert loop.canonical(calls[0]) == loop.canonical(calls[1])
+    assert loop.canonical([f, state]) == before
+
+
 def test_f20_unreadable_section_adds_only_one_attention_line(fixture, tmp_path, monkeypatch):
     f, state = quiet(fixture)
     p = f["programs"]["programs"][0]
@@ -665,7 +682,7 @@ def real_example_inputs(*, reset_hours=12, in_flight=False, queued=False, full_t
          "prices": {"programs": {key: {**ratios, "backlog_line_hours": None}},
                     "rates": context.get("rates", {}), "context": context, "running": running,
                     "remaining_hours": oc_allocator.DEFAULT_REMAINING_HOURS},
-         "source": saved["meta"]}
+         "source": saved["meta"], "statements": statements}
     return f, state
 
 
@@ -769,3 +786,80 @@ def test_f22_exposure_end_to_end_with_a1_reader(fixture, tmp_path, monkeypatch):
     assert whole == pytest.approx(6, abs=.25)
     assert one_missing == pytest.approx(whole, abs=1e-9)
     assert whole - two_missing == pytest.approx(.25, abs=.01)
+
+
+def test_f22_compiled_root_counts_beside_a_saved_started_root(fixture, tmp_path, monkeypatch):
+    f, state = quiet(fixture)
+    f["programs"]["programs"][0]["program"] = "[ap:COMPILED]"
+    state["programs"][KEY]["started_root"] = "[ap:STARTED]"
+    f["running"]["sessions"] = [{"sid": "live Conductor", "program": "[ap:COMPILED]",
+                                 "role": "conductor"}]
+    proposed_look(monkeypatch)
+    _, saved, _ = loop.perform_look(f["windows"], f["programs"], f["prices"],
+                                    f["running"], state, tmp_path, f["now"])
+    assert saved["programs"][KEY]["demand_exposure"] == [[f["now"], 2]]
+
+
+@pytest.mark.parametrize("tripped", [False, True])
+def test_recorded_variant_after_real_care_recompile(tripped):
+    import oc_allocator
+    import oc_allocator_compile as compiler
+    import oc_allocator_price as evaluator
+    f, state = real_example_inputs()
+    key = f["programs"]["programs"][0]["key"]
+    figures = report(tripped=tripped)
+    f["prices"]["demand"] = {key: figures}
+    pr = build(f, state)
+    recorded = pr["programs"][0]
+    old = loop.canonical(recorded)
+    statements = copy.deepcopy(f["statements"])
+    statements["programs"][key]["policy"]["care"] = "open"
+    compiled = compiler.compile_programs(statements, {}, str(oc_allocator.AGENTS_DIR))["programs"][0]
+    # A3 owns resolution; before it lands this hand-written compiled block is
+    # exactly the same format the adapter already records.
+    compiled.setdefault("demand", {name: copy.deepcopy(recorded["demand"][name]) for name in (
+        "schema", "source", "shape", "cadence", "lines_possible", "work_left", "prior", "constants")})
+    assert len(compiled["audit_levels"]) > len(recorded["audit_levels"])
+    assert any({seat["seat"] for seat in block["seats"]} -
+               {seat["seat"] for seat in recorded["ladders"][name]["seats"]}
+               for name, block in compiled["ladders"].items())
+    variant = copy.deepcopy(recorded)
+    for name, value in compiled.items():
+        if name not in {"key", "program"}:
+            variant[name] = copy.deepcopy(value)
+    raw = copy.deepcopy(variant)
+    raw.update(copy.deepcopy(recorded["demand"]["raw_inputs"]))
+    context = {**copy.deepcopy(f["prices"]["context"]), "windows": pr["windows"]}
+    ratios = evaluator.option_ratios(variant, context)
+    # The same overhead is added and subtracted inside option_ratios, so
+    # today's new levels are independent of the recorded Conductor figure.
+    assert ratios == evaluator.option_ratios(raw, context)
+    for p in (variant, raw):
+        for name, cells in ratios["prices"].items():
+            p.setdefault("prices", {}).setdefault(name, copy.deepcopy(cells))
+        levels = {option["audit_level"] for option in p["options"]}
+        p["options"].extend(copy.deepcopy(option) for option in ratios["options"]
+                             if option["audit_level"] not in levels)
+        for seat, speed in ratios["speed"].items():
+            p.setdefault("speed", {}).setdefault(seat, copy.deepcopy(speed))
+    hours = (pr["periods"][0]["end"] - pr["now"]) / 3600
+    demand.adapt(raw, figures, now=pr["now"], first_period_hours=hours, windows=pr["windows"])
+    demand.reapply_recorded(recorded, variant, now=pr["now"],
+                            first_period_hours=hours, windows=pr["windows"])
+    assert loop.canonical(variant) == loop.canonical(raw)
+    assert loop.canonical(recorded) == old
+
+
+def test_recorded_mixed_channel_keeps_exactly_one_note(fixture):
+    f, state = quiet(fixture)
+    f["prices"]["programs"][KEY]["overhead_seat_hours_per_hour"]["audit"] = .2
+    recorded = build(f, state)["programs"][0]
+    raw, variant = copy.deepcopy(recorded), copy.deepcopy(recorded)
+    raw.update(copy.deepcopy(recorded["demand"]["raw_inputs"]))
+    for p in (raw, variant):
+        p["demand"], p["notes"] = block(), []
+    demand.adapt(raw, report(), now=f["now"], first_period_hours=6, windows=f["windows"])
+    demand.reapply_recorded(recorded, variant, now=f["now"],
+                            first_period_hours=6, windows=f["windows"])
+    assert loop.canonical(variant) == loop.canonical(raw)
+    assert len([note for note in variant["demand"]["notes"] if "both" in note]) == 1

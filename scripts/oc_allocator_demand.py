@@ -28,7 +28,7 @@ def _figure(value, fallback):
 #   id=oc-allocator-demand@adapt,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies duty burst support floors and the Conductor figure to one per-look copy; raw flights precede it and a tripped guard uses flat-out duty without losing its display figures.,
+#   comment=Applies duty burst support floors and the Conductor figure to one per-look copy; a tripped guard keeps its display figures and a mixed ladder stays as today with one note even in a recorded variant.,
 # ]
 def adapt(p, report, *, now, first_period_hours, windows) -> None:
     """Apply A0's rows 1 and 3–6 once; no section and row 2 stay untouched.
@@ -37,6 +37,7 @@ def adapt(p, report, *, now, first_period_hours, windows) -> None:
     retain their busy draw, null prices stay null, and Dan's hold and ceiling
     take precedence over lines possible. The raw input snapshot is recorded
     data for recompiled variants, not an additional reader or a cached report.
+    Mixed ladder notes remain single facts when a recorded variant is adapted.
     """
     if "demand" not in p:
         return
@@ -82,7 +83,9 @@ def adapt(p, report, *, now, first_period_hours, windows) -> None:
         positive = [eta for eta in etas if eta > 0]
         o = overhead.get(ladder, 0)
         if positive and o > 0:
-            notes.append(f"The {ladder} ladder has both duty and overhead; its figures stay as today")
+            note = f"The {ladder} ladder has both duty and overhead; its figures stay as today"
+            if note not in notes:
+                notes.append(note)
         elif ladder != "implementers" and positive:
             support[ladder] = min(1, max(d, constants["support_min"] / min(positive)))
         elif o > 0:
