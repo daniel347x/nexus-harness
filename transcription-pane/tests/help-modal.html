@@ -270,8 +270,8 @@
         /straight to its Conductor/.test(t[0].rows[0][2])&&/^\*\*You, then the Manager\.\*\*/.test(t[0].rows[5][2])&&/restart message/.test(t[0].rows[5][2])&&/^\*\*The allocator, by itself:\*\*/.test(t[0].rows[6][2])&&
         /^\*\*The Manager\.\*\*/.test(t[0].rows[7][2])&&/missing start arguments \(launch mode, authority and model\)/.test(t[0].rows[7][3])&&
         t[1].columns.join('|')==='What|Where it goes|Who acts on it|Does it wait for you?'&&t[1].rows.length===9&&/the Manager can move that Conductor seat/.test(t[1].rows[5][1])&&/Seat allocator writes/.test(t[1].rows[0][1])&&/does not pass through the Manager/.test(t[1].rows[0][3])&&/approved to make the switch for you/.test(t[1].rows[4][2])&&
-        (()=>{const d=atables('al-today')[1];return d.columns.join('|')==='Today|What it means for you|What ends it'&&d.rows.length>=10&&/dry run, on a timer/.test(d.rows[0][0])&&/placeholders/.test(d.rows[1][0])&&/three lines at most/.test(JSON.stringify(d.rows));})()&&
-        has(notes,/"mark":"Today","note":"\*\*The allocator cannot see a halt\.\*\*/,/"mark":"Today","note":"\*\*A recommendation that comes and goes wakes the Manager each time\.\*\*/,/"mark":"Not settled","note":"\*\*Which messages should pass through the Manager is still yours to rule\.\*\*/,/Your own word outranks a line/)&&(notes.match(/\*Ends when\*/g)||[]).length>=3&&
+        (()=>{const d=atables('al-today')[1];return d.columns.join('|')==='Today|What it means for you|What ends it'&&d.rows.length>=9&&/dry run, on a timer/.test(d.rows[0][0])&&/placeholders/.test(d.rows[1][0])&&/three lines at most/.test(JSON.stringify(d.rows));})()&&
+        has(notes,/"mark":"Today","note":"\*\*The allocator cannot see a halt\.\*\*/,/\*\*A change has to hold before it is sent:\*\* for two looks in a row/,/"mark":"Not settled","note":"\*\*Which messages should pass through the Manager is still yours to rule\.\*\*/,/Your own word outranks a line/)&&(notes.match(/\*Ends when\*/g)||[]).length>=1&&
         has(aunder('al-who','What the Manager does'),/Keeps the queue ready to launch/,/Writes restart messages/);})()&&
       has(JSON.stringify(asec('al-start').items.filter(i=>i.note)),/Step 1, on a timer, and it stays there on your ruling/,/The Toolkit text is in place/)&&/A correction changes exactly its own key/.test(JSON.stringify(asec('al-correct').items.filter(i=>i.note)))&&
       ['halt','ready to launch'].every(t=>terms.has(t))&&alloc.glance.why.some(w=>/Who moves a program on/.test(w))&&/51ac7af0/.test(content.checked));
@@ -289,11 +289,11 @@
         has(t[3].rows[2].join('|'),/The same recommendation/,/not the Manager's/)&&
         has(login,/Use ‹login› for new work/,/pauses nothing/,/Would switch new Claude work third → personal: dry run, nothing run/,/ChatGPT personal → work: switched; why: work has pool room/,/the Manager may run: bash scripts\/oc\.sh claude_accounts use personal --json/,
           /Run the command a recommendation names/,/does not try that switch again/,/Manager notice was not confirmed/)&&
-        has(notes,/One decision, acted on once; the same move, when it comes round again, is a new decision/,/"mark":"Today","note":"\*\*The code still reads a login's room stretch by stretch\.\*\*/)&&(notes.match(/\*Ends when\*/g)||[]).length>=3&&
-        has(login,/whose week resets first, for as long as it has room up to its 95% line/,/A forecast never moves a login/,/Prior attempt at …; not run again/)&&
+        has(notes,/One decision, acted on once; the same move, when it comes round again, is a new decision/)&&(notes.match(/\*Ends when\*/g)||[]).length>=1&&
+        has(login,/has pool room to its 95% line after mean standing work/,/whose week resets first, for as long as it has room up to its 95% line/,/A forecast never moves a login/,/Prior attempt at …; not run again/)&&
         has(aunder('al-who','What the Manager is told'),/one message from a look, and none from a look that changes nothing/,/the program inbox when one is open, else the current Manager/,/Seat allocator · dry run · recommendations changed/,/"New:"/,/\*\*Changed\*\*/,/\*\*Cleared\*\*/)&&
         has(aunder('al-who','What the Manager does'),/In a dry run, or frozen, the allocator only recommends a switch/,/After a switch the allocator could not make/,/May move a Conductor's seat/)&&
-        has(today,/Your word, after the dual audit/,/Nine kinds of role have no ladder/,/five minutes in the code; your ruling is about ten/,/still read stretch by stretch/,/comes and goes is sent each time/,/lists no options yet/,/cannot see a halt/,/Six support ladders cost the plan nothing/)&&
+        has(today,/Your word, after the dual audit/,/Nine kinds of role have no ladder/,/five minutes in the code; your ruling is about ten/,/lists no options yet/,/`oc\.sh allocator what-if` lists them when you ask/,/cannot see a halt/,/Six support ladders cost the plan nothing/)&&
         !/A send that failed can be recorded as delivered|A start can take a pool past its limit|can cost it a line\. A reset|Your `oc\.sh allocator act`/.test(today)&&!/hold you take off/.test(today)&&/^\*\*You:\*\* take the hold off the row\. Meanwhile the allocator neither starts nor resumes it\.$/.test(t[0].rows[4][2]);})()&&
       has(aent('al-freeze'),/no login switch/,/It still tells the Manager when its recommendations change/)&&has(aent('al-undo'),/was not sent; serving allocation unchanged; requested pin lasts six hours/,/never moves a login back/)&&
       (()=>{const rows=atables('al-cockpit')[0].rows;return /\*not sent\*/.test(rows[7][1])&&/a login switch that did not take/.test(rows[8][1])&&/\*New\*, \*Changed\* and \*Cleared\*/.test(rows[9][1])&&/In a dry run, and frozen/.test(rows[11][1]);})()&&
@@ -307,7 +307,7 @@
         return /\*\*Today the allocator only looks\.\*\*/.test(s.lead[0])&&/dry runs only/.test(s.lead[0])&&/\*\*What you do now\.\*\*/.test(s.lead[1])&&(s.cards||[]).length===3&&
         t[0].rows.map(r=>r[0].replace(/\*/g,'')).join('|')==='1 · The algorithm and the fixes|2 · Your seat table|3 · Stable dry runs|4 · The serious dual audit|5 · The gentle start|6 · The parallelization sidecar'&&
         has(t[0].rows[3].join('|'),/GPT-6 Astra at max/,/Opus 5\.5 at max/,/post-mortem/)&&/Not built/.test(t[0].rows[5][2])&&
-        marks.every(i=>['Today','Not yet','Not settled'].includes(i.mark)&&i.note)&&by('Today').length>=10&&by('Today').every(i=>/\*Ends when\*/.test(i.note))&&
+        marks.every(i=>['Today','Not yet','Not settled'].includes(i.mark)&&i.note)&&by('Today').length>=8&&by('Today').every(i=>/\*Ends when\*/.test(i.note))&&
         by('Not yet').length===3&&by('Not yet').some(i=>/\*\*The parallelization sidecar is not built, and its design is still open\.\*\*/.test(i.note))&&
         by('Not settled').length===5&&by('Not settled').some(i=>/How often the solver should run/.test(i.note))&&by('Not settled').some(i=>/Which allocator messages pass through the Manager/.test(i.note));})()&&
       (()=>{const l=atables('al-layers'),says=l.find(t=>t.columns[0]==='What the screen says'),notes=JSON.stringify(asec('al-layers').items.filter(i=>i.note));
@@ -325,7 +325,7 @@
       has(JSON.stringify(asec('al-start').items.filter(i=>i.mark)),/no agent runs `oc\.sh allocator act` until you say so again/,/Step 3 waits for the parallelization sidecar/)&&
       has(aent('al-why'),/decided by solver/,/--all/)&&has(aent('al-what-if'),/Zero projected spend/,/plan: as running at/)&&
       ['dry run','seat table','rule fill','best found','recommendation','pool state','landing','unmapped role'].every(t=>terms.has(t))&&
-      !/simple fill stands in|not merged|plugged in|At most 10 seconds|timer is not installed/.test(JSON.stringify(alloc))&&/bda7b229/.test(content.checked)&&/5e6226dc/.test(content.checked));
+      !/simple fill stands in|not merged|plugged in|At most 10 seconds|timer is not installed|stretch by stretch|wakes the Manager each time/.test(JSON.stringify(alloc))&&/bda7b229/.test(content.checked)&&/5e6226dc/.test(content.checked)&&/c5543c8b/.test(content.checked));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
