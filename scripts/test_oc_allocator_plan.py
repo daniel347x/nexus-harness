@@ -1487,3 +1487,78 @@ def test_real_look_certifies_after_short_future_periods_are_merged():
     assert answer["solver"]["stage_proofs"]["plan"]["required_proved"]
     assert answer["solver"]["shape"]["plan"]["periods"] == 26
     assert answer["solver"]["forecasts"][pr["programs"][0]["key"]][0]["end"] == pr["periods"][0]["end"]
+
+
+def network_product_problem(*, lesser="support", exposure=.25):
+    """A fixed-role product, including zero-cost and zero-exposure lesser seats."""
+    p = program(work=12, choices=[seat(SOL, "chatgpt", tier=(
+        "acceptable" if lesser in ("implementers", "both") else "preferred"))])
+    p["share"] = 1
+    p["ladders"]["support"] = {
+        "roles": ["navigator", "test analyst"], "exposure": exposure,
+        "seats": [seat("claude-opus-5-5@max", "claude", tier=(
+            "acceptable" if lesser in ("support", "both") else "preferred"))]}
+    if lesser == "override":
+        p["role_overrides"]["test analyst"] = {
+            "ladder": "support", "exposure": exposure, "strict": False, "care": "open", "importance": 2,
+            "roles": ["test analyst"],
+            "seats": [seat("claude-haiku-5-5@high", "claude", tier="last_resort")]}
+    return problem([p], [window("chatgpt:personal", limit=10000),
+                         window("claude:personal", limit=10000)], horizon=6)
+
+
+@solver
+@pytest.mark.parametrize("lesser,exposure", [
+    ("none", .25), ("implementers", .25), ("support", .25), ("both", .25),
+    ("override", .6), ("support", 0), ("override", 0)])
+def test_network_lesser_work_counts_every_role_once(lesser, exposure):
+    pr = network_product_problem(lesser=lesser, exposure=exposure)
+    answer = solved(pr)
+    forecast = answer["solver"]["forecasts"][pr["programs"][0]["key"]][0]
+    assert forecast["accepted_work"] == pytest.approx(12, rel=3e-6)
+    assert forecast["lesser_choice_work"] == pytest.approx(
+        0 if lesser == "none" else forecast["accepted_work"], abs=1e-8)
+    item = pr["programs"][0]
+    blocks = plan._blocks(item)
+    choices = {name: plan._routes(pr, item, block) for name, block in blocks.items()}
+    quality = plan._casts(pr, item, blocks, choices, item["options"][0], NOW, NOW + 21600, 0)[0][1]
+    assert forecast["value"] == pytest.approx(12 * quality * 2 ** (-3 / item["patience_hours"]), rel=3e-6)
+
+
+def test_network_shares_implementer_classes_and_splits_same_tier_seats(monkeypatch):
+    p = program(work=12, choices=[seat(SOL, "chatgpt"), seat("gpt-6.1-sol@xhigh", "chatgpt")])
+    p["ladders"]["support"] = {
+        "roles": ["navigator"], "exposure": .25,
+        "seats": [seat("claude-opus-5-5@max", "claude"),
+                  seat("claude-haiku-5-5@high", "claude", tier="acceptable")]}
+    p["options"][0]["eta"] = {"support": .1}
+    pr = problem([p], [window("chatgpt:personal", limit=10000),
+                       window("claude:personal", limit=10000)], horizon=6)
+    monkeypatch.setattr(plan, "_casts", lambda *args, **kwargs: pytest.fail("The network enumerated whole teams"))
+    first = plan._build_model(pr, relaxed=True, prune_seats=False)
+    assert sum(name.startswith("work|") for name in first.names) == 2
+    assert sum(name.startswith("arc|") for name in first.names) == 2
+    pr["programs"][0]["ladders"]["support"]["seats"].append(
+        seat("claude-opus-5-5@xhigh", "claude", tier="acceptable"))
+    pr["programs"][0]["prices"]["claude-opus-5-5@xhigh|support"] = copy.deepcopy(
+        pr["programs"][0]["prices"]["claude-haiku-5-5@high|support"])
+    second = plan._build_model(pr, relaxed=True, prune_seats=False)
+    assert sum(name.startswith("arc|") for name in second.names) == 2
+    assert sum(name.startswith("seat flow|") for name in second.names) == 2
+    assert first.casts[0, 0, "thorough"] == 4
+    assert second.casts[0, 0, "thorough"] == 6
+    # A different implementer speed is another class, not an averaged source.
+    pr["programs"][0]["speed"]["gpt-6.1-sol@xhigh"] = 2
+    third = plan._build_model(pr, relaxed=True, prune_seats=False)
+    assert sum(name.startswith("arc|") for name in third.names) == 4
+
+
+def test_network_polish_preserves_future_arc_and_seat_split_dust():
+    model = plan._Model({}, [], True)
+    source, arc, split = [model.var(1, name) for name in ("future source", "future arc", "future seat split")]
+    model.flows = [{"column": source, "period": 1}]
+    model.group_routes[0, 1] = [arc, split]
+    model.row(0, 0, {source: 1, arc: -1}, "network state balance")
+    model.row(0, 0, {arc: 1, split: -1}, "network seat split")
+    raw = [-9e-8, -9e-8, -9e-8]
+    assert plan._polish(model, raw) == raw

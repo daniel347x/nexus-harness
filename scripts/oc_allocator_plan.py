@@ -463,6 +463,8 @@ class _Model:
     canonical_origins: set | None = None
     standing_slots: dict = field(default_factory=dict)
     standing_logins: set = field(default_factory=set)
+    cell_value: dict = field(default_factory=dict)
+    cell_lesser: dict = field(default_factory=dict)
 
     def var(self, upper, name, integral=False):
         col = len(self.lower)
@@ -719,12 +721,11 @@ def _prune_seats(program, blocks, name, seats, *, free, primary, deciding):
     return result
 
 
-def _casts(problem, program, blocks, choices, option, start, end, index, *, prune=True, deadline=INF, model=None,
-           first_limit=None):
-    """Exact complete-model casts; account routing is factored, not multiplied."""
+def _admitted(problem, program, blocks, choices, option, start, end, index, *, prune=True, first_limit=None):
+    """Keep the existing per-role admission and R2 reductions before either form."""
     primary = [name for name, block in blocks.items() if block["ladder"] == "implementers"]
     if len(primary) != 1:
-        return []
+        return None
     primary = primary[0]
     active = list(blocks)
     deciding = program.get("rules", problem.get("rules", {})).get("deciding_ladders", [])
@@ -757,6 +758,23 @@ def _casts(problem, program, blocks, choices, option, start, end, index, *, prun
                 key = (seat["q"], seat["family"], seat["seat"] if seat["seat"] in old else False)
                 equivalent.setdefault(key, seat)
             allowed[name] = list(equivalent.values())
+    return allowed, primary, deciding
+
+
+def _quality_factor(blocks, name, seat):
+    # Equal role overrides recover the unsplit ladder's exposure factor.
+    return (1 - blocks[name].get("exposure", 1.0) * (1 - seat["q"])) ** blocks[name]["fraction"]
+
+
+def _casts(problem, program, blocks, choices, option, start, end, index, *, prune=True, deadline=INF, model=None,
+           first_limit=None):
+    """Whole-team reference form, kept internally for exactness comparisons."""
+    info = _admitted(problem, program, blocks, choices, option, start, end, index,
+                     prune=prune, first_limit=first_limit)
+    if info is None:
+        return []
+    allowed, primary, deciding = info
+    active = list(blocks)
     casts = []
     for members in itertools.product(*(allowed[name] for name in active)):
         _check_time(deadline, "enumerating complete casts", model)
@@ -768,15 +786,152 @@ def _casts(problem, program, blocks, choices, option, start, end, index, *, prun
         quality = option["q"] * assignment[primary]["q"]
         for name, seat in assignment.items():
             if name != primary:
-                exposure = blocks[name].get("exposure", 1.0)
-                # A role override receives its part of the parent ladder's
-                # exposure. Equal role seats recover the unsplit ladder factor.
-                quality *= (1 - exposure * (1 - seat["q"])) ** blocks[name]["fraction"]
+                quality *= _quality_factor(blocks, name, seat)
         speed = program.get("speed", {}).get(assignment[primary]["seat"], 1.0)
         speed = speed.get("value", 1.0) if isinstance(speed, dict) else speed
         speed = speed if _number(speed) and speed > 0 else 1.0
         casts.append((assignment, quality, speed, primary))
     return casts
+
+
+# @beacon[
+#   id=oc-allocator-plan@arcflow,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Builds exact per-cell quality-product networks shared by implementer class; tier flows split among seats and terminal states count work with any lesser role once.,
+# ]
+def _arcflow(model, program, blocks, choices, option, start, end, t, i, limit, capacity, backlog,
+             weight, discount, all_work, by_audit, by_primary, by_support, groups, *, prune, deadline):
+    """Replace whole-team enumeration without changing its projected feasible set.
+
+    Each implementer class has one source, one layer per support role and a
+    state for the quality product so far. Seats in one tier split that tier's
+    flow. Every existing row sees only role-seat marginals, and value sees only
+    the terminal product, so network flows and mixtures of whole teams project
+    to the same rows and objectives. A state also remembers whether any role
+    is lesser, including zero-exposure roles, for the efficient set's union.
+
+    A sorted multiset of factors keys each product: multiplication order never
+    creates duplicate states, and no rounding, state cap or additive loss is
+    used. Networks share only implementers with equal family, speed, tier and q.
+    """
+    problem, level = model.problem, option["audit_level"]
+    info = _admitted(problem, program, blocks, choices, option, start, end, t,
+                     prune=prune, first_limit=limit)
+    model.casts[i, t, level] = 0
+    if info is None:
+        return
+    allowed, primary_block, deciding = info
+    overheads = program.get("overhead_seat_hours_per_hour", {})
+    cell = model.cell_value.setdefault((i, t), {})
+    lesser = model.cell_lesser.setdefault((i, t), {})
+    extra = model.group_routes.setdefault((i, t), [])
+    preferred = problem["language"]["tiers"]["preferred"]["q"]
+    classes = {}
+    for maker in allowed[primary_block]:
+        _check_time(deadline, "building quality-product networks", model)
+        speed = program.get("speed", {}).get(maker["seat"], 1.0)
+        speed = speed.get("value", 1.0) if isinstance(speed, dict) else speed
+        speed = speed if _number(speed) and speed > 0 else 1.0
+        accepted = speed * option.get("accepted_per_line_hour", 1.0)
+        if accepted <= 0:
+            continue
+        compatible = {name: [seat for seat in allowed[name] if blocks[name]["ladder"] not in deciding or
+                             seat["family"] != maker["family"]] for name in blocks if name != primary_block}
+        if any(not seats for seats in compatible.values()):
+            continue
+        key = (maker["family"], speed, maker.get("tier"), maker["q"])
+        classes.setdefault(key, []).append((maker, compatible))
+    for (_, speed, _, _), members in classes.items():
+        maker, compatible = members[0]
+        accepted = speed * option.get("accepted_per_line_hour", 1.0)
+        upper = min(capacity, backlog / accepted) if _number(backlog) else capacity
+        tag = f"{i}|{t}|{level}|{maker['seat']}"
+
+        def demand(name, seat, terms, *, primary=False):
+            block = blocks[name]
+            ratio = 1 if primary else option.get("eta", {}).get(block["ladder"], 0) * block["fraction"]
+            overhead = overheads.get(block["ladder"], 0)
+            if t and not primary:
+                ratio += overhead * block["fraction"] / max(1, limit)
+            if not t and not primary:
+                _add(by_support.setdefault((name, seat["seat"]), {}), terms)
+            if ratio or overhead:
+                key = (level, name, seat["seat"], accepted)
+                group = groups.setdefault(key, {"seat": seat, "block": name, "ratio": ratio,
+                                                "demand": {}, "accepted": accepted})
+                _add(group["demand"], terms)
+
+        def split(name, seats, inflow):
+            if len(seats) == 1:
+                demand(name, seats[0], inflow)
+                return
+            balance = {col: -coef for col, coef in inflow.items()}
+            for seat in seats:
+                col = model.var(upper, f"seat flow|{tag}|{name}|{seat['seat']}|{len(extra)}")
+                extra.append(col)
+                balance[col] = 1.0
+                demand(name, seat, {col: 1.0})
+            model.row(0, 0, balance, f"seat split|{tag}|{name}|{len(extra)}")
+
+        source = {}
+        for member, _ in members:
+            col = model.var(upper, f"work|{i}|{t}|{level}|{member['seat']}")
+            all_work[col] = 1
+            by_audit.setdefault(level, {})[col] = 1
+            by_primary.setdefault(member["seat"], {})[col] = 1
+            model.work[i][col] = accepted
+            model.speed[col] = weight * speed * accepted
+            flow = {"program": i, "period": t, "audit": level, "column": col,
+                    "accepted": accepted, "assignment": {primary_block: member}}
+            model.flows.append(flow)
+            model.flow_groups.setdefault((i, t), []).append(flow)
+            demand(primary_block, member, {col: 1.0}, primary=True)
+            source[col] = 1.0
+        layers, implied = [], 1
+        for name, seats in compatible.items():
+            tiers = {}
+            for seat in seats:
+                factor = _quality_factor(blocks, name, seat)
+                tiers.setdefault((factor, seat["q"] < preferred), []).append(seat)
+            layers.append((name, tiers))
+            implied *= len(seats)
+        model.casts[i, t, level] += implied * len(members)
+        scale = weight * discount * accepted * option["q"] * maker["q"]
+        states = {((), maker["q"] < preferred): dict(source)}
+        # Single-tier roles add no branching. Earlier large losses merge common
+        # products sooner, exactly as in the study's network.
+        layers.sort(key=lambda layer: (len(layer[1]) > 1, min(key[0] for key in layer[1]), layer[0]))
+        for name, tiers in layers:
+            _check_time(deadline, "building a quality-product layer", model)
+            following = {}
+            if len(tiers) == 1:
+                (factor, is_lesser), seats = next(iter(tiers.items()))
+                split(name, seats, dict(source))
+                for (factors, had_lesser), terms in states.items():
+                    product = tuple(sorted((*factors, factor))) if factor != 1 else factors
+                    _add(following.setdefault((product, had_lesser or is_lesser), {}), terms)
+            else:
+                inflow = {tier: {} for tier in tiers}
+                for si, ((factors, had_lesser), terms) in enumerate(states.items()):
+                    _check_time(deadline, "building quality-product arcs", model)
+                    balance = {col: -coef for col, coef in terms.items()}
+                    for ti, (factor, is_lesser) in enumerate(tiers):
+                        col = model.var(upper, f"arc|{tag}|{name}|{si}|{ti}")
+                        extra.append(col)
+                        balance[col] = 1.0
+                        inflow[factor, is_lesser][col] = 1.0
+                        product = tuple(sorted((*factors, factor))) if factor != 1 else factors
+                        following.setdefault((product, had_lesser or is_lesser), {})[col] = 1.0
+                    model.row(0, 0, balance, f"state balance|{tag}|{name}|{si}")
+                for tier, seats in tiers.items():
+                    split(name, seats, inflow[tier])
+            states = following
+        for (factors, had_lesser), terms in states.items():
+            _add(model.primary[i], terms, scale * math.prod(factors))
+            _add(cell, terms, scale * math.prod(factors))
+            if had_lesser:
+                _add(lesser, terms, accepted)
 
 
 def _charge(model, i, t, block, seat, route, hours):
@@ -883,8 +1038,9 @@ def _reserve_preview(model, i, program, standing):
             model.standing_logins.add(account)
 
 
-def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats=True, deadline=INF):
-    """Optimize real proposals on coalesced periods with standing previews."""
+def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats=True, deadline=INF,
+                 _whole_teams=False):
+    """Build exact role networks; whole teams remain an internal test reference."""
     from oc_allocator_loop import capped_assignments, FillRoom
     periods = periods if periods is not None else _coalesced_periods(problem)
     model = _Model(problem, periods, relaxed)
@@ -1048,6 +1204,11 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                 weight = cfg["queue_decay"] ** (program.get("queue_place", i + 1) - 1)
             for option in options:
                 level = option["audit_level"]
+                if not _whole_teams:
+                    _arcflow(model, program, blocks, choices, option, start, end, t, i, limit, capacity, backlog,
+                             weight, discount, all_work, by_audit, by_primary, by_support, groups,
+                             prune=prune_seats, deadline=deadline)
+                    continue
                 casts = _casts(problem, program, blocks, choices, option, start, end, t,
                                prune=prune_seats, deadline=deadline, model=model, first_limit=limit0)
                 model.casts[i, t, level] = len(casts)
@@ -1063,6 +1224,10 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                     by_primary.setdefault(assignment[primary_block]["seat"], {})[x] = 1
                     model.work[i][x] = accepted
                     model.primary[i][x] = weight * quality * discount * accepted
+                    model.cell_value.setdefault((i, t), {})[x] = weight * quality * discount * accepted
+                    if any(seat["q"] < problem["language"]["tiers"]["preferred"]["q"]
+                           for seat in assignment.values()):
+                        model.cell_lesser.setdefault((i, t), {})[x] = accepted
                     model.speed[x] = weight * speed * accepted
                     flow = {"program": i, "period": t, "audit": level, "column": x,
                             "accepted": accepted, "quality": quality, "assignment": assignment}
@@ -1414,7 +1579,7 @@ def _risk_tolerance(risk, values, gradient=None):
 #   id=oc-allocator-plan@polish,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Preserves legal future feasibility dust and its balancing equalities while normalizing only acted work locally; rejected candidates retain raw and polished row witnesses.,
+#   comment=Preserves legal future work and network balancing dust while scaling every acted cell arc split and route together; rejected candidates retain raw and polished row witnesses.,
 # ]
 def _polish(model, values, *, diagnostics=None):
     """Remove native feasibility dust without changing any input limit.
@@ -1422,11 +1587,13 @@ def _polish(model, values, *, diagnostics=None):
     Future work and routing already inside the loaded native tolerance stay
     untouched: clamping one legal bound residual can break an equality that it
     was balancing. Acted choices are rounded, deviations recomputed, and only
-    period-zero work/routing can shrink. No tolerance or limit is changed.
+    period-zero work, network arcs, seat splits and routing can shrink together.
+    No tolerance or limit is changed.
     A phase is proved only if every original check and objective lock holds.
     """
     future = {flow["column"] for flow in model.flows if flow["period"] > 0}
     future.update(col for col, (_, t) in model.route_group.items() if t > 0)
+    future.update(col for (_, t), columns in model.group_routes.items() if t > 0 for col in columns)
     result = [value if col in future else min(upper, max(lower, value))
               for col, (lower, upper, value) in enumerate(zip(model.lower, model.upper, values))]
     def reject(reason):
@@ -1724,20 +1891,16 @@ def _period_output(model, values, i, t):
     period = model.periods[t]
     hours = 0.0
     accepted = 0.0
-    value = 0.0
-    lesser = 0.0
-    preferred = model.problem["language"]["tiers"]["preferred"]["q"]
     work_by_seat = {}
     for flow in model.flow_groups.get((i, t), []):
         amount = max(0.0, values[flow["column"]])
         hours += amount
         accepted += amount * flow["accepted"]
-        value += amount * model.primary[i].get(flow["column"], 0.0)
-        if any(seat["q"] < preferred for seat in flow["assignment"].values()):
-            lesser += amount * flow["accepted"]
         for name, seat in flow["assignment"].items():
             if model.blocks[i][name]["ladder"] == "implementers":
                 work_by_seat[seat["seat"]] = work_by_seat.get(seat["seat"], 0.0) + amount * flow["accepted"]
+    value = math.fsum(coef * max(0.0, values[col]) for col, coef in model.cell_value.get((i, t), {}).items())
+    lesser = math.fsum(coef * max(0.0, values[col]) for col, coef in model.cell_lesser.get((i, t), {}).items())
     seats = {}
     for (pi, pt, block, seat, account), terms in model.hours.items():
         if pi == i and pt == t:
@@ -1997,7 +2160,7 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
 #   id=oc-allocator-plan@solve,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Proves the continuous plan and validates whole line choices with explicit bounds; mixed-look previews stay greedy illustrations while actual standing work remains reserved.,
+#   comment=Solves exact per-role quality-product networks for the continuous plan and whole line choices with explicit bounds; mixed-look previews stay greedy while standing work remains reserved.,
 # ]
 def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=None, prune_seats=True) -> dict:
     """Never raise at G1's seam or publish unproved required criteria.
@@ -2011,6 +2174,8 @@ def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=
     their actual running costs and slots remain fixed native commitments.
     ``prune_seats=False`` disables R2 dominance but retains the pre-R2
     coalescing of exact-equivalent free choices, with every incumbent kept.
+    Per-cell layered networks retain the whole-team quality product without
+    enumerating teams; there is no quality-state cap or additive approximation.
     """
     started = time.perf_counter()
     timings = {}
