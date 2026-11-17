@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import types
 import time
@@ -235,7 +236,7 @@ def test_why_reads_only_record_and_state(home, monkeypatch, look, capsys):
     assert "care flexible" in text and "6 more points" in text
     assert "Reading at" in text and "stale" in text
     assert "chatgpt:personal/weekly" in text
-    assert "measured" not in text
+    assert "measured" not in "\n".join(line for line in text.splitlines() if line.startswith("Reading at"))
 
 
 def gates(monkeypatch, look, seen):
@@ -479,7 +480,406 @@ def test_fresh_pool_rows_label_each_actual_range_without_reforecast(look, usage,
     assert without_landing_labels(text) == "\n".join(
         allocator_status.render_status(report).splitlines()[1:
             allocator_status.render_status(report).splitlines().index(
-                "PROGRAM BURN · totals over 1 / 6 / 24 h · role × model@level")]) + "\n"
+                 "PROGRAM BURN · totals over 1 / 6 / 24 h · role × model@level")]) + "\n"
+
+
+@pytest.fixture
+def notes_0230():
+    fixture = json.loads((FIXTURES / "notes-0230.json").read_text())
+    fixture["allocation"]["notes"] = (
+        fixture["shared_notes"] * fixture["program_count"] + fixture["single_notes"])
+    return fixture
+
+
+def note_rows(text):
+    return [line.removeprefix("Note: ") for line in text.splitlines() if line.startswith("Note: ")]
+
+
+def note_facts(notes):
+    """Independent expansion of old individual notes and new grouped notes."""
+    facts = []
+    for text in notes:
+        if match := re.fullmatch(r"(.+?) in (.+): (.+)", text):
+            seat, role, kind = match.groups()
+            if "@" in seat:
+                facts.append((kind, seat, role, ""))
+                continue
+        if match := re.fullmatch(
+                r"(Priced from the same model in another role|List price times block tokens per hour; unmeasured): "
+                r"(\S+@\S+) \((.+)\)", text):
+            kind, seat, roles = match.groups()
+            facts.extend((kind[0].lower() + kind[1:], seat, role, "") for role in roles.split(", "))
+        elif match := re.fullmatch(r"(.+): Unmapped roles? (.+): keeps its cast as written \(strict\)\.", text):
+            program, roles = match.groups()
+            facts.extend(("keeps its cast as written (strict)", "", role, program) for role in roles.split(", "))
+        else:
+            facts.append((text, "", "", ""))
+    return facts
+
+
+def test_0230_note_block_groups_each_kind_model_and_program_once(notes_0230):
+    f = notes_0230
+    text = module().render(f["allocation"], {}, f["programs"])
+    notes = note_rows(text)
+    expected = ("Priced from the same model in another role: claude-opus-5-5@max "
+                "(Conductor, consolidator, findings auditor, planner, prompt author, prose worker)")
+    assert notes.count(expected) == 1
+    assert notes.count("List price times block tokens per hour; unmeasured: "
+                       "glm-5.3-flash@high (helper, navigator)") == 1
+    unmapped = [note for note in notes if ": Unmapped " in note]
+    assert len(unmapped) == f["program_count"]
+    assert ("daemon fixes: Unmapped roles spec_auditor, whole_unit_auditor, spine_planner, "
+            "support_planner, verdict_reviewer, audit_challenge_reviewer: keeps its cast as written (strict)."
+            in unmapped)
+    assert "Unmapped role" not in "\n".join(line for line in text.splitlines() if line.startswith("  why:"))
+
+
+def test_0230_grouping_preserves_every_distinct_kind_model_role_and_program(notes_0230):
+    f = notes_0230
+    old = note_facts([module()._local_times(note) for note in f["allocation"]["notes"]])
+    before = copy.deepcopy(f)
+    new = note_facts(note_rows(module().render(f["allocation"], {}, f["programs"])))
+    assert set(new) == set(old)
+    assert len(new) == len(set(old)), "every distinct fact must appear once, not once per program"
+    assert f == before
+
+
+def test_0230_shape_is_well_under_half_the_old_line_count(notes_0230):
+    f = notes_0230
+    assert len(f["allocation"]["programs"]) == f["program_count"] == 5
+    assert len(f["shared_notes"]) == 44 and len(f["single_notes"]) == 63
+    assert len(f["allocation"]["notes"]) == f["original_note_count"] == 283
+    text = module().render(f["allocation"], {}, f["programs"])
+    assert len(text.splitlines()) == 79  # one real audit-comparison pointer, not a fixture-only note
+    assert len(text.splitlines()) < f["original_line_count"] / 2
+    assert len(note_rows(text)) == 42
+    assert text.splitlines()[-1] == module()._local_times(f["allocation"]["dry_run_paragraph"])
+
+
+def test_note_sources_dedupe_exact_text_without_swallowing_unknown_kinds(look):
+    pricing = "glm-5.3@max in implementer: list price times block tokens per hour; unmeasured"
+    unknown = {"text": "A distinct note keeps all of its words and its label: prior."}
+    look["notes"] = [pricing, unknown, pricing, "Unmeasured stays different from measured."]
+    compiled = compile_fixture(look)
+    compiled["unresolved"] = [unknown]
+    pools = {"notes": [pricing, unknown, "A distinct note keeps all of its words and its label: measured."]}
+    # Use the real render's merge without changing the separately pinned pool renderer.
+    original = module()._pool_lines
+    try:
+        module()._pool_lines = lambda report: []
+        notes = note_rows(module().render(look, {}, compiled, pools={"as_of": look["look"], **pools}))
+    finally:
+        module()._pool_lines = original
+    assert len(notes) == len(set(notes)) == 4
+    assert notes.count(unknown["text"]) == 1
+    assert "A distinct note keeps all of its words and its label: measured." in notes
+    assert "Unmeasured stays different from measured." in notes
+
+
+@pytest.mark.parametrize("surface", ["status", "publish", "why"])
+def test_0230_status_publish_and_why_share_the_grouped_note_block(
+        home, monkeypatch, notes_0230, capsys, surface):
+    f = notes_0230
+    record = {"allocation": f["allocation"], "compiled_programs": f["programs"]}
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    stub_pools(monkeypatch, f["allocation"]["look"])
+    import allocator_status
+    pools = allocator_status.build_status({}, {})
+    pools["notes"] = [f["shared_notes"][0]] * 2
+    published = []
+    def publish(arguments):
+        assert arguments == ["allocator_statements", "publish", "--file", str(home / "cockpit.txt")]
+        published.append(Path(arguments[-1]).read_text())
+        return {"exit_code": 0, "stdout": "Published the complete cockpit.\n"}
+    monkeypatch.setattr(module(), "_invoke", publish if surface == "publish" else
+                        lambda args: pytest.fail("a read-only surface called a command"))
+    before = snapshot(home)
+    args = ["why", "[ap:MDQ6N8]"] if surface == "why" else [
+        "status", *(["--publish"] if surface == "publish" else [])]
+    assert module().main(args) == 0
+    text = capsys.readouterr().out
+    expected = note_rows(module().render(f["allocation"], {}, f["programs"]))
+    assert note_rows(text) == expected
+    assert len(note_rows(text)) == 42
+    assert "conductor: conductor" not in text
+    assert "conductor: claude-opus-5-5@xhigh (cast unreadable)" in text
+    if surface == "publish":
+        assert note_rows(published[0]) == expected
+        assert (home / "cockpit.txt").read_text() == published[0]
+    elif surface == "why":
+        assert snapshot(home) == before
+
+
+def test_no_look_status_also_deduplicates_notes(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    (tmp_path / "state.json").write_text(json.dumps({"schema": "allocator-state/1", "mode": "dry_run"}))
+    stub_pools(monkeypatch, 1794816000)
+    import allocator_status
+    allocator_status.build_status({}, {})["notes"] *= 3
+    assert module().main(["status"]) == 0
+    assert note_rows(capsys.readouterr().out) == ["a stale meter still renders"]
+
+
+@pytest.mark.parametrize("cast_seat,cast_agent,expected", [
+    ("claude-opus-5-5@xhigh", "opus55-xhigh", "as written"),
+    ("claude-opus-5-5@max", "opus55-max", "conductor: claude-opus-5-5@xhigh"),
+    ("claude-opus-5-5@max", "conductor", "conductor: claude-opus-5-5@xhigh"),
+    ("None@default", None, "conductor: claude-opus-5-5@xhigh (cast unreadable)")])
+def test_conductor_alias_shows_actual_seat_only_when_cast_does_not_match(cast_seat, cast_agent, expected):
+    row = {"seats": {"conductor": {"agent": "conductor", "seat": "claude-opus-5-5@xhigh"}}}
+    compiled = {"cast": [{"role": "Conductor", "agent": cast_agent, "seat": cast_seat}],
+                "ladders": {"conductor": {"roles": ["Conductor"]}}}
+    assert module()._seats(row, compiled) == expected
+
+
+@pytest.fixture
+def display_0245():
+    return json.loads((FIXTURES / "display-0245.json").read_text())
+
+
+@pytest.mark.parametrize("level,expected", [(None, "standard"), ("light", "light"), ("thorough", "thorough")])
+def test_null_audit_uses_compiled_level_then_standard_without_changing_inputs(display_0245, level, expected):
+    import oc_allocator_price
+    f = display_0245
+    row = f["allocation"]["programs"][1]
+    program = f["programs"]["programs"][1]
+    program["audit_level_fixed"] = level
+    before = copy.deepcopy(f)
+    plan = module()._plan(row, program)
+    assert plan["audit_level"] == expected
+    # Exercise the actual evaluator's validation, not just a permissive mock.
+    tag = oc_allocator_price.price(plan, {"program": program, "windows": [], "runs": 2, "seed": 1,
+                                        "now": f["allocation"]["look"]})
+    assert tag["schema"] == "allocator-price-tag/1"
+    assert f == before
+
+
+def test_partial_recorded_plan_prices_cast_per_ladder_not_first_permitted_seat(display_0245):
+    f = display_0245
+    before = copy.deepcopy(f)
+    row = f["allocation"]["programs"][0]
+    program = f["programs"]["programs"][0]
+    plan = module()._plan(row, program)
+    assert plan["seats"]["implementers"][0]["seat"] == "gpt-6.1-sol-fast@xhigh"
+    assert plan["seats"]["findings"]["seat"] == "gpt-6.1-sol-fast@max"
+    assert plan["seats"]["consolidators"]["seat"] == "claude-opus-5-5@xhigh"
+    assert plan["seats"]["conductor"] == row["seats"]["conductor"]
+    assert f == before
+
+
+def test_what_if_prices_missing_recorded_ladders_from_cast(home, monkeypatch, look, capsys, display_0245):
+    f = display_0245
+    look["programs"][0]["seats"] = copy.deepcopy(f["allocation"]["programs"][0]["seats"])
+    record = saved_record(home, look)
+    program = record["problem"]["programs"][0]
+    for name in ("cast", "ladders", "current"):
+        program[name] = copy.deepcopy(f["programs"]["programs"][0][name])
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=2"]) == 0
+    expected = f["programs"]["programs"][0]["cast"][0]
+    assert seen["plans"][0]["seats"].get("implementers") == [expected]
+    assert seen["plans"][0]["seats"].get("findings", {}).get("seat") == "gpt-6.1-sol-fast@max"
+    assert snapshot(home) == before
+
+
+def test_plan_selected_and_observed_seats_override_cast_without_losing_role_choices(display_0245):
+    row = display_0245["allocation"]["programs"][0]
+    program = display_0245["programs"]["programs"][0]
+    program["current"]["seats"]["implementers"] = [{"seat": "glm-5.3@max", "lines": 2}]
+    row["seats"]["findings"] = {"seat": "gpt-6-astra@max"}
+    row["role_seats"] = {"prompt author": {"seat": "claude-opus-5-5@max"}}
+    program["current"]["role_seats"] = {"helper": {"seat": "deepseek-v4.1-flash@max"}}
+    plan = module()._plan(row, program)
+    assert plan["seats"]["implementers"] == program["current"]["seats"]["implementers"]
+    assert plan["seats"]["findings"] == row["seats"]["findings"]
+    assert set(plan["role_seats"]) == {"prompt author", "helper"}
+
+
+@pytest.mark.parametrize("change", ["lines=2", "class=important"])
+@pytest.mark.parametrize("level,source", [(None, "language default"), ("light", "compiled program")])
+def test_what_if_null_audit_is_completed_and_labelled(home, monkeypatch, look, capsys, change, level, source):
+    look["programs"][0]["audit_level"] = None
+    record = saved_record(home, look)
+    record["problem"]["programs"][0]["audit_level_fixed"] = level
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", change]) == 0
+    assert all(plan["audit_level"] == (level or "standard") for plan in seen["plans"])
+    assert source in capsys.readouterr().out
+    assert snapshot(home) == before
+
+
+def test_dry_run_displays_observed_lines_and_states_beside_proposals(display_0245):
+    f = display_0245
+    before = copy.deepcopy(f)
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    assert "4 running, 1 waiting · dry run would leave 2 running, 3 waiting · 4 needs you" in text
+    lines = text.splitlines()
+    conversation = next(line for line in lines if line.startswith("conversation view · "))
+    assert "3 lines · would pause" in conversation
+    assert conversation.endswith(" · running")
+    assert "0 lines · paused" not in conversation
+    seat_allocator = next(line for line in lines if line.startswith("seat allocator · "))
+    assert "3 lines · would run 2 lines" in seat_allocator
+    assert seat_allocator.endswith(" · running")
+    archive = next(line for line in lines if line.startswith("unified archiving · "))
+    assert "3 lines · would wait" in archive and archive.endswith(" · running")
+    assert "0 lines · would hold" not in text  # already held, not a new proposal
+    assert f == before
+
+
+def test_acting_rows_and_headline_keep_the_allocation_as_facts(display_0245):
+    f = display_0245
+    text = module().render(f["allocation"], {"mode": "acting", "acting_on": ["*"]}, f["programs"])
+    assert " · 2 running, 3 waiting · 4 needs you" in text.splitlines()[0]
+    row = next(line for line in text.splitlines() if line.startswith("conversation view · "))
+    assert "0 lines · " in row and row.endswith(" · paused")
+    assert "would" not in row
+
+
+def test_missing_observations_do_not_turn_proposals_into_facts(display_0245):
+    f = display_0245
+    text = module().render(f["allocation"], {"mode": "dry_run"}, {})
+    assert "5 observed states not recorded" in text.splitlines()[0]
+    row = next(line for line in text.splitlines() if line.startswith("conversation view · "))
+    assert "? lines · would pause" in row
+    assert row.endswith(" · observed state not recorded")
+
+
+def test_record_view_uses_the_looks_problem_observations_not_current_state(display_0245):
+    f = display_0245
+    record = {"allocation": f["allocation"], "problem": f["programs"]}
+    before = copy.deepcopy(record)
+    view = module()._record_view(record, f["allocation"])
+    assert view["programs"][2]["observed"] == {"lines": 3, "seats": {}, "state": "running"}
+    text = module().render(view, {"mode": "dry_run", "programs": {"[ap:6MU3WV]": {"lines": 0}}}, {})
+    assert "3 lines · would pause" in text
+    assert record == before
+
+
+def test_direct_loop_render_uses_observed_state_when_compiled_programs_have_no_current(display_0245):
+    f = display_0245
+    state = {"mode": "dry_run", "programs": {}}
+    for program in f["programs"]["programs"]:
+        state["programs"][program["key"]] = {
+            **program.pop("current"), "state": program["state"]}
+    state["programs"]["[ap:6MU3WV]"].update(lines=0, observed_lines=3)
+    text = module().render(f["allocation"], state, f["programs"])
+    assert "4 running, 1 waiting · dry run would leave 2 running, 3 waiting" in text
+    assert "3 lines · would pause" in text
+    assert "I would pause conversation view." in text
+
+
+@pytest.fixture
+def local_clock(monkeypatch):
+    with monkeypatch.context() as clock:
+        clock.setenv("TZ", "America/New_York")
+        time.tzset()
+        try:
+            yield
+        finally:
+            clock.undo()
+            time.tzset()
+
+
+def test_one_line_in_program_rows_decisions_and_settings(display_0245, home, monkeypatch, look, capsys):
+    f = display_0245
+    text = module().render(f["allocation"], {"mode": "acting"}, f["programs"])
+    daemon = next(line for line in text.splitlines() if line.startswith("daemon fixes · "))
+    assert " · 1 line · " in daemon and "1 lines" not in text
+    look["programs"][0]["lines"] = 1
+    record = saved_record(home, look)
+    assert module().main(["why", "[ap:VIEW]"]) == 0
+    assert " · 1 line\n" in capsys.readouterr().out
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=1"]) == 0
+    assert "Decision: 1 line · " in capsys.readouterr().out
+
+
+def test_waiting_sentences_have_no_internal_window_ids_or_for_clauses(display_0245, local_clock):
+    f = display_0245
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    waiting = text[text.index("WAITING"):text.index("DUE NEXT")]
+    assert ("unified archiving waits until Sun 22 Nov 02:00 EST "
+            "for claude:third's weekly room (patience).") in waiting
+    assert "because zai:main ran 9.22 h ahead of its line" in waiting
+    assert "for zai:main ran" not in waiting
+    assert "/weekly" not in waiting
+    assert text.count("  why:") == 5
+    assert f["allocation"]["programs"][2]["why"] in text  # loop why text is untouched
+
+
+def test_cockpit_formats_its_timestamps_locally_and_keeps_boundaries(display_0245, local_clock):
+    f = display_0245
+    f["allocation"]["due_next"] = [
+        {"key": "[ap:MDQ6N8]", "at": "2026-11-22T07:00:00Z", "change": "lines 3 → 2"},
+        {"key": "[ap:GRC9YD]", "at": "next launch", "change": "seats"}]
+    before = copy.deepcopy(f)
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    notes = "\n".join(note_rows(text))
+    assert "2026-11-22 07:00:00 UTC" not in notes
+    assert "resets at Sun 22 Nov 02:00 EST" in notes
+    assert "personal resets at Sun 22 Nov 16:00 EST" in notes
+    assert "resets at Sun 22 Nov 01:32 EST" in notes
+    assert " · Sun 22 Nov 02:00 EST · not sent" in text
+    assert " · next launch · not sent" in text
+    assert "UTC" not in text
+    assert f == before
+
+
+def test_dry_paragraph_is_a_short_summary_not_a_second_why_block(display_0245):
+    f = display_0245
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    paragraph = text.splitlines()[-1]
+    assert paragraph.startswith("This is a dry run: nothing was sent or launched.")
+    assert "I would run seat allocator at 2 lines instead of 3 lines." in paragraph
+    assert "I would run daemon fixes at 1 line instead of 2 lines." in paragraph
+    assert "I would pause conversation view." in paragraph
+    assert "I would wait to resume unified archiving until " in paragraph
+    for row in f["allocation"]["programs"]:
+        assert row["why"] in text
+        assert row["why"] not in paragraph
+    assert len(note_rows(text)) == len(f["allocation"]["notes"])
+
+
+def test_audit_comparison_pointer_is_real_once_and_beside_corrections(
+        display_0245, home, look, capsys):
+    f = display_0245
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    assert text.count("oc.sh allocator price") == 1
+    assert text.index("Compare audits:") < text.index("WAITING")
+    assert "--vary audit_level=light,standard,thorough" in text
+    record = saved_record(home, look)
+    record["allocation"]["notes"] = []
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    assert module().main(["why", "[ap:VIEW]"]) == 0
+    why = capsys.readouterr().out
+    assert why.count('oc.sh allocator price --program "[ap:VIEW]"') == 1
+    assert why.index("To change it:") < why.index("Compare audits:")
+
+
+@pytest.mark.parametrize("verb,description", [
+    ("status", "the latest decision, every pool and what changes next"),
+    ("why", "the setting, rule, reading and break-even of a recorded choice"),
+    ("what-if", "re-solve the recorded problem; change nothing anywhere"),
+    ("pin", "keep one program ladder or role on its cast"),
+    ("never", "remove a seat from a ladder, group or role on the ladders page"),
+    ("hold", "fix one program's lines, or lift the hold with off"),
+    ("set", "change just one program's class or care")])
+def test_each_cockpit_verb_help_has_a_description_without_running_handlers(monkeypatch, capsys, verb, description):
+    forbid_commands(monkeypatch)
+    with pytest.raises(SystemExit) as result:
+        module().main([verb, "--help"])
+    assert result.value.code == 0
+    assert description in " ".join(capsys.readouterr().out.split())
 
 
 # Reuse line A's real fixtures rather than manufacturing a second windows builder.

@@ -148,10 +148,10 @@ def call_outcome(block, diagnostic=None):
 #   id=opc@WorkflowyInvocations,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Binds tool-use IDs to fresh keys and cached decisions; unresolved identical reissues recover the same key and conclusive answers end adoption; a refused or unavailable recovery never becomes fresh unkeyed execution.,
+#   comment=Binds tool-use IDs and exact cached decisions to unresolved logical keys across pending reissues; conclusive outcomes close every sibling and legacy compatibility stays on known attempt affinity, never fresh unkeyed recovery.,
 # ]
 class WorkflowyInvocations:
-    """One generation's calls. Durable permission rows retain keys beside their exact answers."""
+    """One generation's bindings; durable permission rows retain keys beside their exact answers."""
 
     def __init__(self):
         self.calls = {}
@@ -161,12 +161,12 @@ class WorkflowyInvocations:
     #   id=opc@WorkflowyInvocations.restore,
     #   slice_labels=opc-claude-seats,opc-claude-restart,
     #   kind=ast,
-    #   comment=Rebuilds an adopted generation's calls from immutable permission rows and committed outcome events, signature back to a tuple and adoption derived from a repeated key, so an unresolved identical reissue recovers the same key and never becomes a fresh or unkeyed write.,
+    #   comment=Rebuilds tuple signatures and same-key pending-reissue eligibility from permission rows and committed outcomes; conclusive lineage outcomes win over stale pending siblings and retry delays/attempt affinity survive adoption.,
     # ]
     def restore(self, rows, outcomes):
         """An adopted generation's calls, from what was committed. ``rows`` are its permission bodies in request
         order, ``outcomes`` its workflowy_invocation_outcome details in event order. JSON gives ``signature`` back as
-        a list and prepare() compares tuples: left a list, an unresolved reissue would silently mint a fresh key."""
+        a list and prepare() compares tuples. Conclusive outcomes dominate later stale loss for the whole key."""
         for body in rows:
             row = body.get('workflowy_invocation')
             if row:
@@ -175,17 +175,71 @@ class WorkflowyInvocations:
         for outcome in outcomes:
             for row in self.calls.values():
                 if (row['tool_use_id'], row['invocation_id']) == (outcome.get('tool_use_id'), outcome.get('invocation_id')):
+                    if row['state'] == 'resolved':
+                        continue
                     row['state'] = outcome['state']
                     if outcome.get('retry_after'):
                         row['retry_after'] = outcome['retry_after']
+        # A committed ambiguity is sticky even when a later permission body was stored as pending/invoke.
+        recover = {row['invocation_id'] for row in self.calls.values()
+                   if row['state'] == 'ambiguous' or row['intent'] == 'recover'}
+        for row in self.calls.values():
+            if row['invocation_id'] in recover:
+                row['intent'] = 'recover'
         # prepare() marks the older row when a reissue takes its key; the row itself was immutable by then.
         newest = {}
         for row in self.calls.values():
             if row['invocation_id'] in newest:
-                newest[row['invocation_id']]['state'] = 'adopted'
+                previous = newest[row['invocation_id']]
+                if previous['state'] != 'resolved':
+                    previous['state'] = 'adopted'
+                row['reissue'] = True
             newest[row['invocation_id']] = row
+        resolved = {row['invocation_id'] for row in self.calls.values() if row['state'] == 'resolved'}
+        for row in self.calls.values():
+            if row['invocation_id'] in resolved:
+                row['state'] = 'resolved'
+            if row['state'] == 'legacy' and row.get('attempt_instance'):
+                row['legacy_instance'] = row['attempt_instance']
+
+    # @beacon[
+    #   id=opc@WorkflowyInvocations.merge_cached,
+    #   slice_labels=opc-claude-seats,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Associates one exact cached decision before redelivery using its original facts and scoped committed outcomes; an existing live/newer/resolved binding is never replaced and stale pending cannot reopen a resolved key.,
+    # ]
+    def merge_cached(self, body, outcomes):
+        """Only this decision's association, not a generation restore or permission mutation."""
+        stored = body.get('workflowy_invocation')
+        if not stored:
+            return
+        row = {**stored, 'signature': tuple(stored['signature'])}
+        identity = (row['signature'][0], row['tool_use_id'])
+        if identity in self.calls:
+            return self.calls[identity]
+        siblings = [other for other in self.calls.values() if other['invocation_id'] == row['invocation_id']]
+        for outcome in outcomes:
+            if outcome.get('invocation_id') != row['invocation_id']:
+                continue
+            if outcome.get('state') == 'resolved':
+                row['state'] = 'resolved'
+            elif outcome.get('tool_use_id') == row['tool_use_id'] and row['state'] != 'resolved':
+                row['state'] = outcome['state']
+                if outcome.get('retry_after'):
+                    row['retry_after'] = outcome['retry_after']
+        if any(other['state'] == 'resolved' for other in siblings):
+            row['state'] = 'resolved'
+        elif siblings and row['state'] != 'resolved':
+            row['state'] = 'adopted'  # Keep transport observation, not a stale extra adoption candidate.
+        if row['state'] == 'legacy' and row.get('attempt_instance'):
+            row['legacy_instance'] = row['attempt_instance']
+        if row['state'] == 'ambiguous' or any(other['intent'] == 'recover' for other in siblings):
+            row['intent'] = 'recover'
+        self.calls[identity] = row
+        return row
 
     def prepare(self, request, input_raw):
+        """Bind fresh intent independently, or join the first still-unresolved exact logical lineage."""
         tool_id = request.get('tool_use_id')
         if not isinstance(tool_id, str):
             tool_id = 'request:' + str(request.get('request_id'))
@@ -194,22 +248,31 @@ class WorkflowyInvocations:
         if existing is not None:
             return existing
         signature = (request.get('agent_id'), request.get('tool_name'), input_raw)
-        adopt = next((row for row in self.calls.values() if row['signature'] == signature
-                      and row['state'] in ('ambiguous', 'not_sent', 'legacy')), None)
+        resolved = {row['invocation_id'] for row in self.calls.values() if row['state'] == 'resolved'}
+        candidates = {row['invocation_id']: row for row in self.calls.values() if row['signature'] == signature
+                      and row['invocation_id'] not in resolved
+                      and (row['state'] in ('ambiguous', 'not_sent', 'legacy') or
+                           row['state'] == 'pending' and (row.get('reissue') or row['intent'] == 'recover'))}
+        # Keep the pre-existing logical groups in first-binding order, using each group's latest evidence.
+        adopt = next((candidates[row['invocation_id']] for row in self.calls.values()
+                      if row['invocation_id'] in candidates), None)
         row = {'invocation_id': adopt['invocation_id'] if adopt else 'nxi1-' + str(uuid.uuid4()),
-               'intent': 'recover' if adopt and adopt['state'] == 'ambiguous' else 'invoke',
+               'intent': 'recover' if adopt and (adopt['state'] == 'ambiguous' or adopt['intent'] == 'recover') else 'invoke',
                'signature': signature, 'state': 'pending', 'input_raw': input_raw,
                'tool_use_id': tool_id, 'keyed': False}
         if adopt:
             row['retry_after'] = adopt.get('retry_after', 0)
-            row['unkeyed_fallback'] = adopt['state'] == 'legacy'
+            row['reissue'] = True
+            row['legacy_instance'] = adopt.get('legacy_instance')
             adopt['state'] = 'adopted'
         self.calls[identity] = row
         return row
 
     def input(self, row, capability):
-        """None means recovery cannot be sent here; it must become the typed unknown outcome."""
-        row['keyed'] = capability.get('protocol') == 1 and not row.get('unkeyed_fallback')
+        """None means typed unknown. Legacy evidence applies only to a known attempt/probe affinity."""
+        row['attempt_instance'] = capability.get('instance_id')
+        same_legacy = bool(row.get('legacy_instance') and row['legacy_instance'] == row['attempt_instance'])
+        row['keyed'] = capability.get('protocol') == 1 and not same_legacy
         if row['keyed']:
             try:
                 return splice_workflowy_invocation(row['input_raw'], row['invocation_id'], row['intent'])
@@ -218,18 +281,31 @@ class WorkflowyInvocations:
         return None if row['intent'] == 'recover' else row['input_raw']
 
     def observe(self, block, diagnostic=None):
+        """Observe even an adopted sibling; conclusive delivery closes K and cannot be undone by late loss."""
         tool_id = block.get('tool_use_id')
         for row in self.calls.values():
-            if row['tool_use_id'] != tool_id or row['state'] not in ('pending', 'ambiguous', 'not_sent'):
+            if row['tool_use_id'] != tool_id or row['state'] not in ('pending', 'ambiguous', 'not_sent', 'adopted', 'legacy'):
                 continue
+            siblings = [other for other in self.calls.values() if other['invocation_id'] == row['invocation_id']]
+            if any(other['state'] == 'resolved' for other in siblings):
+                return None  # A stale ambiguous sibling cannot reopen a delivered conclusive answer.
             state, error = call_outcome(block, diagnostic)
             # Refusing a lookup says nothing about the ORIGINAL possibly executed invocation.
             # A recover request can never become invoke, including after rollback/session refusal.
-            row['state'] = ('ambiguous' if row['intent'] == 'recover' and state in ('not_sent', 'legacy') else state)
+            recover = any(other['intent'] == 'recover' for other in siblings)
+            row['state'] = ('ambiguous' if recover and state in ('not_sent', 'legacy') else state)
+            if row['state'] == 'ambiguous':
+                for other in siblings:
+                    other['intent'] = 'recover'
+            elif row['state'] == 'resolved':
+                for other in siblings:
+                    other['state'] = 'resolved'
             if state == 'not_sent':
                 delay = (error or {}).get('retry_after', 0)
                 row['retry_after'] = delay if type(delay) in (int, float) and delay > 0 else 0
             if state == 'legacy':
-                self.capability = {}  # This daemon refused before dispatch; next attempt is unkeyed.
+                # Save attempt evidence before invalidation. A generic refusal does not identify a new B.
+                row['legacy_instance'] = row.get('attempt_instance', self.capability.get('instance_id'))
+                self.capability = {}
             return row
         return None

@@ -9,10 +9,12 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 import oc_seal_ledger
+import seal_queue
 from oc_history_settings import load
 from oc_pins import SessionPins
 from program_cards import ProgramCards
@@ -44,6 +46,21 @@ class FakeChild:
         if isinstance(answer, str):
             return 1, answer, ''
         return (0 if answer['ok'] else 1), 'transcript on stderr\n' + json.dumps(answer) + '\n', ''
+
+
+class FakeStop:
+    """A stop event whose waits record their timeout and answer from a script (never really waits)."""
+
+    def __init__(self, answers):
+        self.answers, self.waits, self.stopped = list(answers), [], False
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        self.stopped = bool(self.answers.pop(0)) if self.answers else True
+        return self.stopped
+
+    def is_set(self):
+        return self.stopped
 
 
 class Queue(unittest.TestCase):
@@ -194,6 +211,91 @@ class Scan(unittest.TestCase):
         now[0] += NOTES_EVERY
         last = scan.run_once()
         assert '--seal-notes' in calls[3] and last['programs'] == [] and last['error'] is None
+
+    def test_scan_waits_a_minute_before_the_first_sweep(self):
+        calls = []
+        scan = SealScan(runner=lambda argv, deadline: calls.append(argv) or (0, '{}', ''), clock=lambda: 5000.0)
+        stop = FakeStop([True])
+        scan._stop = stop
+        scan._loop()
+        assert stop.waits == [60.0] and calls == []
+
+    def test_scan_default_interval_is_independent_thirty_minutes(self):
+        now, calls = [5000.0], []
+
+        def runner(argv, deadline):
+            calls.append(argv)
+            return 0, json.dumps({'as_of': 5000, 'programs': []}), ''
+        scan = SealScan(runner=runner, clock=lambda: now[0])
+        stop = FakeStop([False, True])
+        scan._stop = stop
+        with mock.patch.object(seal_queue.oc_history_settings, 'load',
+                               side_effect=AssertionError('the shared idle setting was read')):
+            scan._loop()
+        assert seal_queue.SCAN_EVERY == 1800.0
+        assert stop.waits == [60.0, seal_queue.SCAN_EVERY] and len(calls) == 1
+
+    def test_scan_every_override_is_taken_exactly(self):
+        for every in (90.0, 0.0):
+            scan = SealScan(runner=lambda argv, deadline: (0, json.dumps({'as_of': 1, 'programs': []}), ''),
+                            clock=lambda: 5000.0, every=every)
+            stop = FakeStop([False, True])
+            scan._stop = stop
+            scan._loop()
+            assert stop.waits == [60.0, every]
+
+    def test_scan_publishes_the_answer_then_one_summary(self):
+        now = [5000.0]
+        rows = [{'core': 'ARCH01', 'status': 'Finished', 'archived': True, 'finish': False, 'accepts': True,
+                 'reopened': True, 'error': None},
+                {'core': 'BAD001', 'status': 'Root unreadable', 'archived': None, 'finish': False, 'accepts': False,
+                 'reopened': False, 'error': 'unreadable'}]
+
+        def runner(argv, deadline):
+            now[0] += 2.5
+            return 0, json.dumps({'as_of': 9000, 'programs': rows,
+                                  'seal_notes': [{'core': 'SEAL01', 'state': 'lost'}]}), ''
+        scan = SealScan(runner=runner, clock=lambda: now[0])
+        seen = []
+
+        def summary(*args, **kwargs):
+            seen.append((args, kwargs, scan.status()))
+        with mock.patch.object(seal_queue, 'print', summary, create=True):
+            answer = scan.run_once()
+        assert len(seen) == 1 and seen[0][1] == {'flush': True}
+        assert 'seal scan: 2 programs, 1 error, notes ran, 2.5 s, as of 9000' in seen[0][0][0]
+        published = seen[0][2]
+        assert published['programs'] == rows and published['seal_notes'] == [{'core': 'SEAL01', 'state': 'lost'}]
+        assert published['as_of'] == 9000 and published['error'] is None and published['running'] is False
+        assert answer == published
+
+    def test_scan_failure_summary_says_the_old_answer_was_retained(self):
+        now, answers = [5000.0], [(0, json.dumps({'as_of': 7000, 'programs': [{'core': 'KEPT01',
+                                                                               'status': 'Finished'}]}), ''),
+                                  (1, 'Traceback: no JSON', 'boom')]
+
+        def runner(argv, deadline):
+            return answers.pop(0)
+        scan = SealScan(runner=runner, clock=lambda: now[0])
+        scan.run_once()
+        seen = []
+
+        def summary(*args, **kwargs):
+            seen.append((args, kwargs, scan.status()))
+        with mock.patch.object(seal_queue, 'print', summary, create=True):
+            answer = scan.run_once()
+        assert len(seen) == 1
+        assert 'old answer retained (as of 7000)' in seen[0][0][0]
+        assert answer['programs'] == [{'core': 'KEPT01', 'status': 'Finished'}] and answer['error']
+        assert answer['as_of'] == 7000
+
+    def test_scan_summary_does_not_call_missing_notes_not_due(self):
+        scan = SealScan(runner=lambda argv, deadline: (0, json.dumps({'as_of': 9000, 'programs': []}), ''),
+                        clock=lambda: 5000.0)
+        with mock.patch.object(seal_queue, 'print', create=True) as summary:
+            answer = scan.run_once()
+        assert summary.call_count == 1 and 'notes unconfirmed' in summary.call_args.args[0]
+        assert answer['notes_as_of'] is None and answer['seal_notes'] == []
 
 
 class Route(unittest.TestCase):

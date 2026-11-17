@@ -12,6 +12,8 @@ fixture drift. `--out` writes elsewhere and `--only` writes just the named files
 release wrote another way (scripts/fixtures/upgrade_source/overlay-v*/), laid over the fixture by the tests.
 """
 import argparse
+import hashlib
+import json
 import subprocess
 import sys
 from collections import defaultdict
@@ -42,6 +44,18 @@ EXTRA = {
     "core/src/session/affinity.ts": ["session.parentID ?? session.fork?.sessionID ?? session.id"],
     "plugin/src/promise/tool.ts": ["readonly transform"],
 }
+# Only these version-sensitive H4 inputs get a committed provenance manifest; every other locus keeps the existing
+# generator behavior and bytes. The manifest is new: no earlier candidate/manifest.json is assumed or validated.
+H4_LOCI = (
+    "protocol/src/groups/mcp.ts",
+    "protocol/src/groups/location.ts",
+    "protocol/src/api.ts",
+    "server/src/handlers/mcp.ts",
+)
+
+
+def file_sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def line_of(text, offset):
@@ -110,6 +124,7 @@ for rel, needles in EXTRA.items():
         else:
             print(f"  note: extra needle absent in {rel}: {needle!r}")
 
+merged_by_file = {}
 for rel in sorted(spans):
     if rel.endswith(".json"):
         continue  # the openapi projection is maintained separately
@@ -122,6 +137,7 @@ for rel in sorted(spans):
             merged[-1][1] = max(merged[-1][1], last)
         else:
             merged.append([first, last])
+    merged_by_file[rel] = merged
     out = []
     for first, last in merged:
         out.append(f"// ── excerpt · packages/{rel} lines {first}–{last} · upstream {tag} {commit[:7]} ──")
@@ -130,3 +146,30 @@ for rel in sorted(spans):
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text("\n".join(out) + "\n", encoding="utf-8")
     print(f"  {rel}: {len(merged)} region(s), {sum(l - f + 1 for f, l in merged)} lines")
+
+# H4's committed source bridge: tag/commit, exact selected inputs, excerpt ranges and hashes. Other fixture loci are
+# intentionally outside this narrow manifest, which makes no claim that a pre-existing manifest was checked.
+manifest = {
+    "schema": "oc-upgrade-h4-source-fixture/v1",
+    "upstream": {"tag": tag, "commit": commit, "clone": str(clone), "packages": "packages"},
+    "selection": {
+        "purpose": "H4 same-folder failed-connect route, registration, location query and handler",
+        "command": f"python3 scripts/regen_upgrade_fixture.py {clone}",
+        "generator": {"path": "scripts/regen_upgrade_fixture.py", "sha256": file_sha256(Path(__file__))},
+        "checker": {"path": "scripts/oc_upgrade_checks.py", "sha256": file_sha256(worktree / "scripts/oc_upgrade_checks.py")},
+    },
+    "files": [],
+}
+for rel in H4_LOCI:
+    source = packages / rel
+    excerpt = FIXTURE / rel
+    regions = merged_by_file.get(rel, [])
+    manifest["files"].append({
+        "path": rel,
+        "source_sha256": file_sha256(source),
+        "excerpt_path": str(excerpt.relative_to(worktree)),
+        "excerpt_sha256": file_sha256(excerpt),
+        "regions": [{"first_line": first, "last_line": last} for first, last in regions],
+    })
+(FIXTURE / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+print(f"  manifest.json: {len(H4_LOCI)} H4 source/excerpt hashes")

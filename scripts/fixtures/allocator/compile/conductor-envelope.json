@@ -1,0 +1,71 @@
+{
+  "source": "Reduced model fields from the 2026-11-17T02-30-35.107514Z look, plus compatibility and unreadable controls.",
+  "cases": [
+    {
+      "name": "native id and thinking level",
+      "session": {"model": {"providerID": "anthropic", "id": "claude-opus-5-5", "variant": "xhigh"}},
+      "expected_model": "anthropic/claude-opus-5-5#xhigh",
+      "expected_seat": "claude-opus-5-5@xhigh"
+    },
+    {
+      "name": "legacy modelID and thinking level",
+      "session": {"model": {"providerID": "anthropic", "modelID": "claude-opus-5-5", "variant": "xhigh"}},
+      "expected_model": "anthropic/claude-opus-5-5#xhigh",
+      "expected_seat": "claude-opus-5-5@xhigh"
+    },
+    {
+      "name": "native id wins over the legacy spelling",
+      "session": {"model": {"providerID": "anthropic", "id": "claude-opus-5-5", "modelID": "different-model", "variant": "xhigh"}},
+      "expected_model": "anthropic/claude-opus-5-5#xhigh",
+      "expected_seat": "claude-opus-5-5@xhigh"
+    },
+    {
+      "name": "missing thinking level keeps the existing default",
+      "session": {"model": {"providerID": "anthropic", "id": "claude-opus-5-5"}},
+      "expected_model": "anthropic/claude-opus-5-5",
+      "expected_seat": "claude-opus-5-5@default"
+    },
+    {
+      "name": "string model is already normalized",
+      "session": {"model": "anthropic/claude-opus-5-5#xhigh"},
+      "expected_model": "anthropic/claude-opus-5-5#xhigh",
+      "expected_seat": "claude-opus-5-5@xhigh"
+    },
+    {
+      "name": "absent model",
+      "session": {},
+      "expected_model": null,
+      "expected_seat": null
+    },
+    {
+      "name": "null model",
+      "session": {"model": null},
+      "expected_model": null,
+      "expected_seat": null
+    },
+    {
+      "name": "empty model dictionary",
+      "session": {"model": {}},
+      "expected_model": null,
+      "expected_seat": null
+    },
+    {
+      "name": "provider without a model id",
+      "session": {"model": {"providerID": "anthropic", "variant": "xhigh"}},
+      "expected_model": null,
+      "expected_seat": null
+    },
+    {
+      "name": "model id without a provider",
+      "session": {"model": {"id": "claude-opus-5-5", "variant": "xhigh"}},
+      "expected_model": null,
+      "expected_seat": null
+    },
+    {
+      "name": "host placeholder is not a readable model",
+      "session": {"model": {"providerID": "anthropic", "id": "?", "variant": "xhigh"}},
+      "expected_model": null,
+      "expected_seat": null
+    }
+  ]
+}

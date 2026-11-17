@@ -375,3 +375,147 @@ test("capable stateless sessions and zero-arg/string params preserve the carrier
     if (typeof params === "string") assert.match(params, /9007199254740993, "x": 1\.2300/)
   }
 })
+
+function deferred() {
+  let resolve
+  const promise = new Promise((r) => { resolve = r })
+  return { promise, resolve }
+}
+
+// Actual registered hooks/fetch; receipt effects and held replies are the synthetic peer boundary.
+async function heldRecoveries() {
+  const arrivals = []
+  const receipts = new Map()
+  let effects = 0
+  const f = await fixture((_input, init, frame) => {
+    const carrier = frame.params.arguments.params._nexus
+    if (carrier.intent === "invoke" && !receipts.has(carrier.invocation_id)) {
+      receipts.set(carrier.invocation_id, { content: [{ type: "text", text: `effect-${++effects}` }] })
+    }
+    if (!arrivals.length) {
+      arrivals.push({ carrier })
+      return new Response("lost after effect", { status: 500 })
+    }
+    const reply = deferred()
+    arrivals.push({ carrier, reply, id: frame.id })
+    return new Promise((resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject(init.signal.reason), { once: true })
+      reply.promise.then((value) => resolve(value ?? result(frame.id, receipts.get(carrier.invocation_id))))
+    })
+  })
+  const original = event("held-original")
+  f.before(original)
+  await f.call(original)
+  f.after(original, "error")
+  return { f, arrivals, receipts, original, effects: () => effects,
+    release: (index, value) => arrivals[index].reply.resolve(value) }
+}
+
+for (const order of [[1, 2], [2, 1]]) {
+  for (const terminal of ["success", "completed-error", "unknown", "conflict"]) {
+    test(`held overlapping recoveries retain K, one effect, live transport and terminal delivery: ${order}/${terminal}`, async () => {
+      const h = await heldRecoveries()
+      const { f, original } = h
+      const key = original.input.params._nexus.invocation_id
+      const events = [null, event("retry-one"), event("retry-two")]
+      const sends = []
+      try {
+        for (const i of [1, 2]) {
+          f.before(events[i])
+          sends[i] = f.call(events[i], i + 1)
+          // The peer is entered synchronously, but no recovery response has been released.
+          assert.equal(h.arrivals.length, i + 1)
+        }
+        assert.deepEqual(h.arrivals.map((r) => r.carrier.invocation_id), [key, key, key])
+        assert.deepEqual(h.arrivals.map((r) => r.carrier.intent), ["invoke", "recover", "recover"])
+        assert.equal(h.effects(), 1)
+        const first = order[0], last = order[1]
+        const payload = terminal === "success" ? h.receipts.get(key) : failure(
+          terminal === "unknown" ? "upstream_outcome_unknown" : terminal === "conflict" ? "invocation_key_conflict" : "domain_failure")
+        h.release(first, result(first + 1, payload))
+        assert.deepEqual((await (await sends[first]).json()).result, payload)
+        f.after(events[first], terminal === "success" ? "completed" : "error", payload.content[0].text)
+        assert.ok(globalThis[STATE].invocations.has(key), "a live sibling still needs transport lookup after resolution")
+        const fresh = event("new-after-delivery")
+        f.before(fresh)
+        assert.notEqual(fresh.input.params._nexus.invocation_id, key)
+        h.release(last)
+        await sends[last]
+        f.after(events[last], "error", "core closed the stale sibling after parsing")
+        const later = event("after-stale-cleanup")
+        f.before(later)
+        assert.notEqual(later.input.params._nexus.invocation_id, key, "stale ambiguity cannot resurrect resolved K")
+        assert.equal(globalThis[STATE].invocations.has(key), false)
+      } finally {
+        for (let i = 1; i < h.arrivals.length; i++) h.release(i)
+        await Promise.allSettled(sends.filter(Boolean))
+      }
+    })
+  }
+}
+
+test("lost/aborted recovery cleanup keeps pending siblings and further ambiguous reissues on K", async () => {
+  const h = await heldRecoveries()
+  const { f, original } = h
+  const key = original.input.params._nexus.invocation_id
+  const one = event("abort-one"), two = event("live-two")
+  const controller = new AbortController()
+  const sends = []
+  try {
+    f.before(one)
+    sends.push(f.call(one, 2, { signal: controller.signal }))
+    const rejected = assert.rejects(sends[0])
+    f.before(two)
+    sends.push(f.call(two, 3))
+    controller.abort(new Error("owned fixture abort"))
+    await rejected
+    f.after(one, "error")
+    assert.ok(globalThis[STATE].invocations.has(key))
+    const three = event("another-ambiguous-recovery")
+    f.before(three)
+    sends.push(f.call(three, 4))
+    assert.deepEqual(h.arrivals.map((r) => r.carrier.invocation_id), [key, key, key, key])
+    assert.deepEqual(h.arrivals.map((r) => r.carrier.intent), ["invoke", "recover", "recover", "recover"])
+    h.release(2, new Response("lost recovery", { status: 500 }))
+    await sends[1]
+    f.after(two, "error")
+    h.release(3, new Response("no session", { status: 404 }))
+    await sends[2]
+    f.after(three, "error")
+    const four = event("still-sticky-after-refusal")
+    f.before(four)
+    assert.deepEqual(four.input.params._nexus, { protocol: 1, invocation_id: key, intent: "recover" })
+    assert.equal(h.effects(), 1)
+  } finally {
+    for (let i = 1; i < h.arrivals.length; i++) h.release(i)
+    await Promise.allSettled(sends)
+  }
+})
+
+test("overlapping error evidence is not overwritten by another fetch, and distinct unresolved groups stay ordered", async () => {
+  const terminal = failure("domain_failure")
+  let count = 0
+  const f = await fixture((_input, _init, frame) => ++count <= 2
+    ? new Response("lost", { status: 500 }) : count === 3 ? result(frame.id, terminal) : new Response("lost sibling", { status: 500 }))
+  const a = event("independent-a"), b = event("independent-b")
+  f.before(a); f.before(b)
+  const ka = a.input.params._nexus.invocation_id, kb = b.input.params._nexus.invocation_id
+  assert.notEqual(ka, kb)
+  await f.call(a); await f.call(b)
+  f.after(a, "error"); f.after(b, "error")
+  const a1 = event("a1"), a2 = event("a2")
+  f.before(a1); f.before(a2)
+  assert.equal(a1.input.params._nexus.invocation_id, ka)
+  assert.equal(a2.input.params._nexus.invocation_id, ka, "first unresolved group is not consumed")
+  await f.call(a1)
+  // A sibling begins a request after a1's error was parsed, before a1's delivered after-hook.
+  await f.call(a2)
+  f.after(a1, "error", terminal.content[0].text)
+  f.after(a2, "error", "Connection closed")
+  const next = event("next-unresolved-group")
+  f.before(next)
+  assert.equal(next.input.params._nexus.invocation_id, kb)
+  const changed = { ...event("changed-tool"), tool: "workflowy_anchor" }
+  f.before(changed)
+  assert.notEqual(changed.input.params._nexus.invocation_id, kb)
+})

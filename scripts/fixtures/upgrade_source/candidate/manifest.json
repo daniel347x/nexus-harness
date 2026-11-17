@@ -1,0 +1,75 @@
+{
+  "schema": "oc-upgrade-h4-source-fixture/v1",
+  "upstream": {
+    "tag": "v2.2.6",
+    "commit": "dc2ffcf8bf26f9e669b6aa22b95f50e12be15e06",
+    "clone": "/home/daniel347x/diagnostics/opencode-src/opencode-v2.2.6",
+    "packages": "packages"
+  },
+  "selection": {
+    "purpose": "H4 same-folder failed-connect route, registration, location query and handler",
+    "command": "python3 scripts/regen_upgrade_fixture.py /home/daniel347x/diagnostics/opencode-src/opencode-v2.2.6",
+    "generator": {
+      "path": "scripts/regen_upgrade_fixture.py",
+      "sha256": "5cb11044ae894439a2f0a9ec0b34584f25a4871da1d0b65d35e0b7ca151701cd"
+    },
+    "checker": {
+      "path": "scripts/oc_upgrade_checks.py",
+      "sha256": "34a0bd712f29c0b43428e1db76533e68b011ba1fa78f7be9adc2d52ceac1dee7"
+    }
+  },
+  "files": [
+    {
+      "path": "protocol/src/groups/mcp.ts",
+      "source_sha256": "6e6f52b090957b3a411e52acfede367ac6c7bb6f80f7ce564bd1192cbb3e4db7",
+      "excerpt_path": "scripts/fixtures/upgrade_source/candidate/protocol/src/groups/mcp.ts",
+      "excerpt_sha256": "4b04c8daae4a5795ea0cded043180b819fa06bd5c787507d3064ce82f2d46538",
+      "regions": [
+        {
+          "first_line": 21,
+          "last_line": 155
+        }
+      ]
+    },
+    {
+      "path": "protocol/src/groups/location.ts",
+      "source_sha256": "574f2502d1927d8884805bec252b11670803be9422c6ad40b533ec4492236119",
+      "excerpt_path": "scripts/fixtures/upgrade_source/candidate/protocol/src/groups/location.ts",
+      "excerpt_sha256": "baadc386a2524c97dda953f09965bcc511c3769025a71c5ce0ebca1431709f48",
+      "regions": [
+        {
+          "first_line": 6,
+          "last_line": 31
+        }
+      ]
+    },
+    {
+      "path": "protocol/src/api.ts",
+      "source_sha256": "da2a8a109e83b8afefe308992fc3036f7c06c5a40ba36276679bec7d0397cc40",
+      "excerpt_path": "scripts/fixtures/upgrade_source/candidate/protocol/src/api.ts",
+      "excerpt_sha256": "f90f134ce8afffc2b6b5ab06cd28b53277e775a5ffb490a8cd05e214715d6a77",
+      "regions": [
+        {
+          "first_line": 31,
+          "last_line": 31
+        },
+        {
+          "first_line": 145,
+          "last_line": 179
+        }
+      ]
+    },
+    {
+      "path": "server/src/handlers/mcp.ts",
+      "source_sha256": "e89bb87bb69916aaef42a0948ec063a519ffa71c992513af8e8f0a8287e5fee3",
+      "excerpt_path": "scripts/fixtures/upgrade_source/candidate/server/src/handlers/mcp.ts",
+      "excerpt_sha256": "eaab154f9c8060d7b3b6665e2a36ad04b22c78b310aefeea0768e05443be4e4d",
+      "regions": [
+        {
+          "first_line": 19,
+          "last_line": 159
+        }
+      ]
+    }
+  ]
+}

@@ -339,6 +339,7 @@ class SealQueue:
 
 
 SCAN_DEADLINE = 300.0         # one listing child's wall-clock deadline
+SCAN_EVERY = 1800.0           # the seal scan's own interval (30 minutes); never the shared idle-scan setting
 NOTES_EVERY = 3600.0          # the seal-note check (A8, C8, an Unseal that will refuse): hourly
 
 
@@ -346,7 +347,7 @@ NOTES_EVERY = 3600.0          # the seal-note check (A8, C8, an Unseal that will
 #   id=opc-pane@SealScan,
 #   slice_labels=opc-pane,opc-history,
 #   kind=ast,
-#   comment=The status scan's pane thread: every universe_idle_scan_minutes one nice-19 child `oc.sh seal --unsealed --json` (with --seal-notes hourly) reads every unsealed program's root by handle, archived roots answered; the last answer is kept in memory for the ⏳/🔓 filters, the 🗄️ marker and the A8/C8 rows. A failed or slow child keeps the last answer and says so; never a Workflowy read in a request thread.,
+#   comment=The status scan's pane thread: a minute after start, then every independent SCAN_EVERY (30 minutes, never the shared universe_idle_scan_minutes) one nice-19 child `oc.sh seal --unsealed --json` (with --seal-notes hourly) reads every unsealed program's root by handle, archived roots answered; the kept full-row answer feeds the ⏳/🔓 filters, the 🗄️ marker and the A8/C8 rows and is published before one concise sweep summary (programs, errors, notes confirmation, elapsed, as-of), never a per-program success line. A failed or slow child keeps the last answer and says so; never a Workflowy read in a request thread.,
 # ]
 class SealScan:
     def __init__(self, *, runner=None, clock=time.time, every=None, delay=60.0, deadline=SCAN_DEADLINE):
@@ -367,7 +368,8 @@ class SealScan:
             ['--seal-notes'] if notes else [])
 
     def run_once(self):
-        """One listing child → the kept answer. The seal-note check rides along once an hour."""
+        """Publish one sweep, then summarize it with honest note confirmation; notes ride along hourly."""
+        started = self.clock()
         with self._mutex:
             last_notes = self._last['notes_as_of']
             self._last['running'] = True
@@ -385,16 +387,28 @@ class SealScan:
                 raise RuntimeError('the status scan passed its deadline' if code == 'deadline' else
                                    f'the status scan gave no answer (exit {code}): {(err or "").strip()[-200:]}')
             with self._mutex:
-                self._last.update(as_of=data.get('as_of') or self.clock(), programs=data['programs'], error=None)
-                if notes and isinstance(data.get('seal_notes'), list):
+                as_of = data.get('as_of') or self.clock()
+                notes_ran = bool(notes and isinstance(data.get('seal_notes'), list))
+                self._last.update(as_of=as_of, programs=data['programs'], error=None)
+                if notes_ran:
                     self._last.update(seal_notes=data['seal_notes'], notes_as_of=self.clock())
+            errors = sum(1 for row in data['programs'] if isinstance(row, dict) and row.get('error'))
+            summary = (f'seal scan: {len(data["programs"])} programs, {errors} '
+                       f'{"error" if errors == 1 else "errors"}, notes {"ran" if notes_ran else "unconfirmed" if notes else "not due"}, '
+                       f'{self.clock() - started:.1f} s, as of {as_of}')
         except Exception as error:  # noqa: BLE001 — the last answer stays, and says it is old
             with self._mutex:
                 self._last['error'] = str(error)[:300]
+                as_of = self._last['as_of']
+            summary = (f'seal scan failed after {self.clock() - started:.1f} s: '
+                       f'{" ".join(str(error).split())[:300]}; old answer retained '
+                       f'(as of {as_of if as_of is not None else "never"})')
         finally:
             with self._mutex:
                 self._last['running'] = False
-        return self.status()
+        answer = self.status()
+        print(summary, flush=True)
+        return answer
 
     def start(self):
         threading.Thread(target=self._loop, name='seal-scan', daemon=True).start()
@@ -406,7 +420,7 @@ class SealScan:
     def _loop(self):
         if self._stop.wait(self.delay):
             return
+        every = SCAN_EVERY if self.every is None else self.every
         while not self._stop.is_set():
             self.run_once()
-            every = self.every or 60.0 * oc_history_settings.load().universe_idle_scan_minutes
             self._stop.wait(every)

@@ -45,8 +45,11 @@ interface Invocation {
   match: string
   intent: "invoke" | "recover"
   keyed: boolean
-  answered: boolean
-  errorText?: string
+  bindings: number
+  unresolved: boolean
+  resolved: boolean
+  replySeen: boolean
+  deliveredErrors: Set<string> // Immutable terminal reply evidence; overlapping sends never clear a sibling's evidence.
 }
 
 const INVOCATION_META = "workflowy-nexus/invocation"
@@ -174,8 +177,8 @@ function unknownReply(id: any, invocation: Invocation): Response {
     code: "upstream_outcome_unknown", message: "The current daemon cannot recover this keyed invocation.",
     retryable: false, outcome: "unknown", invocation_id: invocation.key, recovery: "read_back_before_retry",
   } }
-  invocation.answered = true
-  invocation.errorText = JSON.stringify(body)
+  invocation.replySeen = true
+  invocation.deliveredErrors.add(JSON.stringify(body))
   return Response.json({ jsonrpc: "2.0", id, result: {
     isError: true, structuredContent: body, content: [{ type: "text", text: JSON.stringify(body) }],
   } })
@@ -185,7 +188,7 @@ function unknownReply(id: any, invocation: Invocation): Response {
 //   id=oc-workflowy@workflowyFetch,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Learns per-session Workflowy capability; sends keyed calls or unkeyed compatibility calls and recovers ambiguous keyed sends without starting missing work. Keeps the caller's abort signal and timeout unchanged.,
+//   comment=Learns per-session capability and recovers keyed sends without starting missing work; terminal reply evidence accumulates per logical key until hook delivery while live bindings retain transport lookup. Caller abort and timeout stay unchanged.,
 // ]
 async function workflowyFetch(state: WrapperState, input: any, init: any, url: string): Promise<Response> {
   let frame: any
@@ -215,8 +218,6 @@ async function workflowyFetch(state: WrapperState, input: any, init: any, url: s
     if (!capable && invocation.keyed && invocation.intent === "recover") return unknownReply(frame.id, invocation)
     const args = capable ? withInvocation(invocation.input, invocation) : invocation.input
     const body = JSON.stringify({ ...frame, params: { ...frame.params, arguments: args } })
-    invocation.answered = false
-    invocation.errorText = undefined
     if (capable) invocation.keyed = true
     let response: Response
     let mayHaveRun = true
@@ -229,31 +230,28 @@ async function workflowyFetch(state: WrapperState, input: any, init: any, url: s
       }
       const reply = await rpcReply(response.clone(), frame.id)
       if (!reply) throw new Error("Workflowy response stream ended before its RPC reply")
-      invocation.answered = true
       const error = toolError(reply.result)
       if (error?.code === "restarting" && error.outcome === "not_sent") {
         mayHaveRun = false
-        invocation.answered = false
         void response.body?.cancel().catch(() => {})
         await pause(error.retry_after > 0 ? error.retry_after : 1, init?.signal)
         continue
       }
       if (capable && error?.code === "forbidden_parameter" && JSON.stringify(error).includes("_nexus")) {
         mayHaveRun = false
-        invocation.answered = false
         state.capabilities.set(scope, false)
         void response.body?.cancel().catch(() => {})
         if (invocation.intent === "invoke") invocation.keyed = false
         continue
       }
-      if (reply.result?.isError) {
-        invocation.errorText = (reply.result.content ?? []).filter((part: any) => part.type === "text")
-          .map((part: any) => part.text).join("\n").trim() || "MCP tool returned an error"
-      }
+      invocation.replySeen = true
+      if (reply.result?.isError) invocation.deliveredErrors.add(
+        (reply.result.content ?? []).filter((part: any) => part.type === "text")
+          .map((part: any) => part.text).join("\n").trim() || "MCP tool returned an error")
       return response
     } catch (error) {
       if (init?.signal?.aborted) {
-        if (capable && mayHaveRun && !invocation.answered && !refusedConnection(error)) invocation.intent = "recover"
+        if (capable && mayHaveRun && !refusedConnection(error)) invocation.intent = "recover"
         throw error
       }
       if (!refusedConnection(error)) {
@@ -345,7 +343,7 @@ function install(): WrapperState {
 //   role=McpFetchTimeoutPlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Preserves MCP timeout:false and binds Workflowy calls through capability/recovery/re-issue identity; hot reload over a captured timeout-only wrapper remains usable unkeyed until the normal process restart.,
+//   comment=Preserves legacy fetch timeout:false and unresolved-key adoption across overlapping hook bindings; on OpenCode 2.2, execute.before still keys calls and the tool transform installs retryNotSent while fetch recovery and adoption are inactive. Captured legacy wrappers require process replacement.,
 // ]
 const McpFetchTimeoutPlugin = {
   id: "opencode-companion.mcp-fetch-timeout",
@@ -361,12 +359,13 @@ const McpFetchTimeoutPlugin = {
       let invocation = active.get(identity)
       if (!invocation) {
         const match = JSON.stringify([event.sessionID, event.tool, event.input])
-        const previous = pending.get(match)?.shift()
-        if (!pending.get(match)?.length) pending.delete(match)
+        // Adoption is a property of unresolved K, not a consumable slot for one retry.
+        const previous = pending.get(match)?.find((candidate) => !candidate.resolved)
         invocation = previous ?? {
           key: "nxi1-" + crypto.randomUUID(), input: event.input, match, intent: "invoke",
-          keyed: false, answered: false,
+          keyed: false, bindings: 0, unresolved: false, resolved: false, replySeen: false, deliveredErrors: new Set(),
         }
+        invocation.bindings++
         active.set(identity, invocation)
         state.invocations.set(invocation.key, invocation)
       }
@@ -377,18 +376,27 @@ const McpFetchTimeoutPlugin = {
       const invocation = active.get(identity)
       if (!invocation) return
       active.delete(identity)
-      // Keep the identity until core delivers a conclusive answer, including when it closes a sibling.
-      const deliveredError = invocation.errorText !== undefined && event.error?.message === invocation.errorText
-      if (event.status === "error" && invocation.keyed && !deliveredError) {
+      invocation.bindings--
+      // The after-hook is THIS binding's delivery witness. Fetch replies alone cannot prove SDK delivery.
+      // Error evidence is additive under K: there is no last-writer answered/errorText for a sibling to reset.
+      const deliveredError = invocation.deliveredErrors.has(event.error?.message)
+      if (event.status === "error" && invocation.keyed && !deliveredError && !invocation.resolved) {
         // Even a reply observed here can be lost when core closes a sibling before the SDK consumes it.
-        if (invocation.answered) invocation.intent = "recover"
+        if (invocation.replySeen) invocation.intent = "recover"
+        invocation.unresolved = true
         // `invoke` survives a refused 404; an ambiguous send already made intent sticky `recover`.
         const queue = pending.get(invocation.match) ?? []
-        queue.push(invocation)
+        if (!queue.includes(invocation)) queue.push(invocation)
         pending.set(invocation.match, queue)
       } else {
-        state.invocations.delete(invocation.key)
+        // Conclusive delivery closes the lineage, even if a stale sibling later reports ambiguity.
+        invocation.resolved = true
+        invocation.unresolved = false
+        const queue = (pending.get(invocation.match) ?? []).filter((candidate) => candidate !== invocation)
+        if (queue.length) pending.set(invocation.match, queue)
+        else pending.delete(invocation.match)
       }
+      if (!invocation.bindings && !invocation.unresolved) state.invocations.delete(invocation.key)
     })
     // A transform is replayed on every reload; adding to a Set keeps it idempotent.
     await ctx.mcp.transform((editor: any) => {

@@ -23,6 +23,7 @@ import re
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest.mock import patch
 
@@ -696,6 +697,138 @@ class RuntimeAdmission(unittest.TestCase):
             oc_seat.start_quick_fork(source="ses_mgr", before="msg_boundary", socket="[ap:S]", lookup_conductor=False)
             switch.assert_not_called()
             self.assertEqual(fork.call_args.kwargs["metadata"]["model"], "openai/gpt-6.1-sol#xhigh")
+
+    def test_quick_start_waits_for_the_mcp_then_sends_the_prompt_once(self):
+        order = []
+        actual_wait = oc_seat.wait_quick_mcp
+        states = iter(["failed", "connected", "connected"])
+        requests = []
+
+        def request(method, path, body=None):
+            requests.append((method, path, body))
+            return ((204, None) if method == "POST" else
+                    (200, [{"name": "workflowy", "status": {"status": next(states)}}]))
+
+        def wait():
+            order.append("wait")
+            with patch.object(oc_seat, "oc_request", side_effect=request), \
+                 patch.object(oc_seat.time, "time", return_value=1000), \
+                 patch.object(oc_seat.time, "sleep") as settle:
+                actual_wait()
+            settle.assert_called_once_with(5.0)
+
+        def created(**kwargs):
+            order.append("create")
+            return 200, {"id": "ses_fixture"}
+
+        with patch.object(oc_seat, "guard_socket"), patch.object(oc_seat, "oc_models", return_value=[self.model]), \
+             patch.object(oc_seat, "oc_get", return_value=[{"id": "quick-sol61-fast-xhigh"}]), \
+             patch.object(oc_seat, "title_prefix", return_value="test"), \
+             patch.object(oc_seat, "socket_title", return_value="fixture"), \
+             patch.object(oc_seat, "manager_session", return_value="213"), \
+              patch.object(oc_seat, "wait_quick_mcp", side_effect=wait), \
+             patch.object(oc_seat, "oc_create_session", side_effect=created), \
+             patch.object(oc_seat, "send", side_effect=lambda *a, **k: order.append("send")) as send, \
+             contextlib.redirect_stdout(io.StringIO()):
+            oc_seat.start_quick(agent="quick-sol61-fast-xhigh", socket="[ap:S]", lookup_conductor=False)
+        self.assertEqual(order, ["wait", "create", "send"], "the wait owns the one prompt, sent after it settles")
+        self.assertEqual([method for method, _, _ in requests], ["GET", "POST", "GET", "GET"])
+        send.assert_called_once()
+
+
+class QuickMcpWait(unittest.TestCase):
+    """H4: a failed first Workflowy connection is POSTed at most once per poll, and a reconnect settles and re-observes.
+
+    Only the clock is faked; every request crosses the recorded ``oc_seat.oc_request`` boundary, so the recorded calls
+    prove method, path, body and the absence of a busy loop, and the recorded sleeps prove the poll and the settle."""
+
+    QUERY = urllib.parse.urlencode({"location[directory]": oc_seat.QUICK_DIR})
+    LIST_PATH = "/api/mcp?" + QUERY
+    CONNECT_PATH = "/api/experimental/mcp/workflowy/connect?" + QUERY
+
+    def setUp(self):
+        self.now = 1_000.0
+        self.calls = []
+        self.sleeps = []
+
+    def _clock(self):
+        return self.now
+
+    def _sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def _wait(self, statuses, *, max_s=90, post=(204, None)):
+        pending = list(statuses)
+
+        def fake(method, path, body=None, timeout=60):
+            self.calls.append((method, path, body))
+            if method == "POST":
+                return post
+            return 200, [{"name": "workflowy", "status": {"status": pending.pop(0)}}]
+
+        with patch.object(oc_seat, "oc_request", side_effect=fake), \
+             patch.object(oc_seat.time, "time", self._clock), \
+             patch.object(oc_seat.time, "sleep", self._sleep):
+            oc_seat.wait_quick_mcp(max_s=max_s)
+
+    def _post_calls(self):
+        return [call for call in self.calls if call[0] == "POST"]
+
+    def test_failed_first_connection_is_repaired_then_settled_and_reobserved(self):
+        self._wait(["failed", "connected", "connected"])
+        self.assertEqual(self.calls, [("GET", self.LIST_PATH, None), ("POST", self.CONNECT_PATH, None),
+                                      ("GET", self.LIST_PATH, None), ("GET", self.LIST_PATH, None)])
+        self.assertEqual(self.sleeps, [5.0], "five seconds settle, then the existing status is re-observed")
+
+    def test_an_already_connected_folder_sends_nothing_and_settles_nothing(self):
+        self._wait(["connected"])
+        self.assertEqual(self.calls, [("GET", self.LIST_PATH, None)])
+        self.assertEqual(self.sleeps, [])
+
+    def test_connecting_and_pending_keep_todays_wait_without_a_connect(self):
+        self._wait(["connecting", "pending", "connected"])
+        self.assertEqual([call[0] for call in self.calls], ["GET", "GET", "GET"])
+        self.assertEqual(self.sleeps, [2, 2])
+
+    def test_a_still_failed_connection_posts_once_per_poll_and_honours_max(self):
+        with self.assertRaises(SystemExit) as caught:
+            self._wait(["failed"] * 7, max_s=5)
+        self.assertIn("not connected after 5s", str(caught.exception))
+        self.assertEqual(len(self._post_calls()), 3, "one POST per 2 s poll, never a busy loop")
+        self.assertEqual({(call[1], call[2]) for call in self._post_calls()}, {(self.CONNECT_PATH, None)},
+                         "every attempt is the same bodyless connect route for the same location")
+        self.assertEqual(self.sleeps, [2, 2, 1])
+
+    def test_the_settle_never_outlasts_the_existing_max(self):
+        with self.assertRaisesRegex(SystemExit, "not connected after 4s.*nothing sent"):
+            self._wait(["failed", "pending", "connected", "connected"], max_s=4)
+        self.assertEqual(self.sleeps, [2, 2], "the poll sleep, then the settle clamped to the remaining budget")
+        self.assertEqual(self.calls[-1], ("GET", self.LIST_PATH, None))
+
+    def test_a_truncated_settle_never_admits_a_prompt(self):
+        with self.assertRaisesRegex(SystemExit, "not connected after 1s.*nothing sent"):
+            self._wait(["failed", "connected", "connected"], max_s=1)
+        self.assertEqual(self.sleeps, [1])
+        self.assertEqual(len(self._post_calls()), 1)
+
+    def test_connect_requires_the_guarded_no_content_response(self):
+        with self.assertRaisesRegex(SystemExit, "connect → 200: nothing sent"):
+            self._wait(["failed"], post=(200, {}))
+
+    def test_other_statuses_refuse_with_nothing_sent(self):
+        with self.assertRaises(SystemExit) as caught:
+            self._wait(["disabled"])
+        self.assertIn("'disabled', not connected: nothing sent", str(caught.exception))
+        self.assertEqual([call[0] for call in self.calls], ["GET"])
+        self.assertEqual(self.sleeps, [])
+
+    def test_a_failing_connect_route_refuses_with_nothing_sent(self):
+        with self.assertRaises(SystemExit) as caught:
+            self._wait(["failed"], post=(500, {"_tag": "UnknownError"}))
+        self.assertIn("POST /api/experimental/mcp/workflowy/connect → 500: nothing sent", str(caught.exception))
+        self.assertEqual([call[0] for call in self.calls], ["GET", "POST"])
+        self.assertEqual(self.sleeps, [])
 
 
 @pytest.mark.parametrize('route', oc_quick.ROUTES)

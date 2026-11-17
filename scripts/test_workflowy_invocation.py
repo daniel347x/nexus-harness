@@ -24,13 +24,14 @@ def result(payload, **extra):
 
 
 class Peer:
-    def __init__(self, fault=None, *, advertised=True, sse=False, fault_on=None):
+    def __init__(self, fault=None, *, advertised=True, sse=False, fault_on=None, rejection=None):
         self.fault, self.advertised, self.sse = fault, advertised, sse
         self.requests, self.initializes, self.effects = [], [], []
         self.receipts = {}
         self.tool_faults = 0
         self.reader = None
         self.fault_on = fault_on
+        self.rejection = rejection
 
     def tool(self, request):
         self.requests.append(deepcopy(request))
@@ -129,7 +130,13 @@ def serving(peer):
             else:
                 raise AssertionError(method)
             if reply == '404':
-                self.answer(404, b'Session not found')
+                if peer.rejection is None:
+                    self.answer(404, b'Session not found')
+                else:
+                    status, error = peer.rejection
+                    self.answer(status, json.dumps({'jsonrpc': '2.0',
+                                                    'id': None if status == 404 else request['id'],
+                                                    'error': error}).encode())
                 return
             if reply == '500':
                 self.answer(500, b'Interrupted upstream reply')
@@ -315,6 +322,92 @@ def test_only_request_specific_evidence_is_not_sent():
     assert not I.not_sent(I.TransportFailure('unknown'))
     assert I.not_sent(I.TransportFailure('404 for this POST', not_sent=True))
     assert not I.not_sent(ExceptionGroup('mixed', [ConnectionRefusedError(), ConnectionResetError()]))
+
+
+def wrap_error(error, wrapping):
+    if wrapping == 'cause':
+        outer = RuntimeError('adapter task failed')
+        outer.__cause__ = error
+        return outer
+    if wrapping == 'group':
+        return ExceptionGroup('adapter task group', [error])
+    return error
+
+
+@pytest.mark.parametrize('wrapping', ['direct', 'cause', 'group'])
+@pytest.mark.parametrize('fault', ['404', 'recover-404'])
+def test_structured_session_rejection_reopens_actual_adapter_with_same_key(adapter, fault, wrapping, record_property):
+    """The SDK preserves JSON errors on 404; plain text exercises a different path."""
+    peer = Peer(fault, rejection=(404, {'code': -32600, 'message': 'Session not found'}))
+    failures = []
+    with serving(peer) as url:
+        wf = adapter(url)
+        original = wf._send_tool
+
+        async def send(family, args):
+            try:
+                return await original(family, args)
+            except Exception as error:
+                failures.append({'type': type(error).__module__ + '.' + type(error).__name__,
+                                 'error': I.as_dict(getattr(error, 'error', None)),
+                                 'not_sent': I.not_sent(error)})
+                raise wrap_error(error, wrapping)
+
+        wf._send_tool = send
+
+        async def run():
+            async with wf:
+                answer = json.loads(await wf.call('node', 'append_note', {'text': 'once'}))
+                assert answer['success'] and wf.last_result['_meta'][I.META_KEY]['retained']
+        asyncio.run(run())
+    assert len(peer.effects) == 1 and len(peer.initializes) == (2 if fault == '404' else 3)
+    sent = carriers(peer)
+    assert len({item['invocation_id'] for item in sent}) == 1
+    assert [item['intent'] for item in sent] == (['invoke', 'invoke'] if fault == '404' else
+                                               ['invoke', 'recover', 'recover'])
+    rejection = failures[-1]
+    if isinstance(wf, oc_common.WorkflowyHTTP):
+        assert rejection['type'] == 'workflowy_invocation.TransportFailure' and rejection['not_sent']
+    else:
+        assert rejection['type'] == 'mcp.shared.exceptions.MCPError'
+        assert rejection['error'] == {'code': -32600, 'message': 'Session not found'}
+    record_property('actual_failures', json.dumps(failures))
+    record_property('carriers', json.dumps(sent))
+
+
+@pytest.mark.parametrize('status,error', [
+    (200, {'code': -32602, 'message': 'Session not found'}),
+    (200, {'code': -32600, 'message': 'Session not found in the user document'}),
+    (401, {'code': -32001, 'message': 'Unauthorized: Session not found'}),
+    (403, {'code': -32003, 'message': 'Forbidden: Session not found'}),
+], ids=['application-code', 'application-message', 'unauthorized', 'forbidden'])
+def test_actual_adapter_conclusive_rpc_errors_do_not_reconnect(adapter, status, error):
+    peer = Peer('404', rejection=(status, error))
+    with serving(peer) as url:
+        async def run():
+            async with adapter(url) as wf:
+                await wf.call('node', 'append_note', {'text': 'not executed'})
+        with pytest.raises(Exception) as caught:
+            asyncio.run(run())
+    assert error['message'] in str(caught.value)
+    assert len(peer.requests) == len(peer.initializes) == 1 and peer.effects == []
+
+
+def test_structured_session_evidence_outranks_earlier_socket_cause():
+    from mcp.shared.exceptions import MCPError
+    for error in [I.RPCFailure({'code': -32602, 'message': 'Session not found'}),
+                  MCPError(-32602, 'Session not found'),
+                  I.TransportFailure('current send may have run')]:
+        error.__cause__ = ConnectionRefusedError('earlier connection refused')
+        assert not I.not_sent(error)
+        if not isinstance(error, I.TransportFailure):
+            assert not I.transport_loss(error)
+    for error in [RuntimeError('Session not found'), MCPError(-32000, 'Session not found')]:
+        assert not I.not_sent(error) and not I.transport_loss(error)
+    stale = MCPError(-32600, 'Session not found')
+    stale.__cause__ = ConnectionResetError('earlier reply lost')
+    assert I.not_sent(stale)
+    assert not I.not_sent(ExceptionGroup('different requests', [stale, ConnectionResetError('current loss')]))
 
 
 def test_initial_refused_tcp_connect_reopens_before_delivering_work(adapter, monkeypatch):
