@@ -801,3 +801,129 @@ test('U06 Chain 3 take-over set: a deliberate finish ends exactly the versions t
   });
   assert.equal(failures.length, 0, failures.length + ' order(s) failed:\n' + failures.join('\n'));
 });
+
+// W-G. One unfinished open must not store another record inside itself. KB is 1,000 bytes.
+function growthWorld() {
+  const storage = makeStorage();
+  let t = 1700000000000, n = 0;
+  const owner = tabId => create({ storage, tabId, now: () => ++t, random: () => 'g-' + (++n) });
+  return { storage, owner };
+}
+function growthValues(storage) {
+  return Object.entries(storage.snapshot().entries).filter(([key]) => key.startsWith(P)).map(([, value]) => value);
+}
+function assertNoEmbedding(values, where) {
+  for (let i = 0; i < values.length; i++) {
+    for (let j = 0; j < values.length; j++) {
+      if (i === j || values[j].length < 40) continue;
+      const escaped = JSON.stringify(values[j]).slice(1, -1);
+      assert.equal(values[i].includes(values[j]), false, where + ' embeds another record raw');
+      assert.equal(values[i].includes(escaped), false, where + ' embeds another record JSON-escaped');
+    }
+  }
+}
+function unfinishedChain(noteText, unsent, hops, bound) {
+  const { storage, owner } = growthWorld();
+  const key = 'session:growth';
+  const d1 = owner('D1');
+  const begun = d1.begin({ targetKind: 'note', key, base: noteText, text: noteText });
+  const typed = d1.transition(begun.record.id, { text: unsent });
+  const plain = typed.witness.value.length;
+  assert.equal(typed.witness.value.includes('"takenOver"'), false, 'the plain copy already carries a take-over field');
+  console.log('plain copy size', plain, 'note', noteText.length, 'unsent', unsent.length);
+  const curve = [];
+  for (let hop = 2; hop <= hops; hop++) {
+    const page = owner('D' + hop);
+    const entries = page.read({ key });
+    const latest = automaticCandidates(entries);
+    const selected = latest.find(entry => entry.record.text !== entry.record.base) || latest[0];
+    page.restore(selected, { consume: false });
+    const values = growthValues(storage);
+    const total = storage.snapshot().serializedBytes;
+    const largest = Math.max(...values.map(value => value.length));
+    curve.push({ hop, total, largest, records: values.length });
+    console.log('hop', hop, 'total', total, 'largest', largest, 'records', values.length);
+    assertNoEmbedding(values, 'hop ' + hop);
+    const recordCap = 3 * plain;
+    assert.ok(largest <= recordCap, 'largest record ' + largest + ' exceeds 3 x plain copy ' + plain + ' (' + recordCap + ') at N=' + hop);
+    if (bound.total) {
+      const cap = bound.total(hop);
+      assert.ok(total <= cap, 'total ' + total + ' exceeds ' + cap + ' at N=' + hop);
+    }
+  }
+  const finisher = owner('finisher');
+  const open = finisher.read({ key });
+  const picked = automaticCandidates(open).find(entry => entry.record.text !== entry.record.base) || automaticCandidates(open)[0];
+  const copied = finisher.restore(picked, { consume: false });
+  finisher.restore(copied.record.id, { settleCopied: true });
+  if (copied.record.original !== null || copied.record.parked != null) {
+    finisher.transition(copied.record.id, { text: noteText, base: noteText });
+  } else if (copied.witness) finisher.clear(copied.record.id, copied.witness);
+  const fresh = owner('fresh');
+  const candidates = automaticCandidates(fresh.read({ key }));
+  const unresolved = candidates.filter(entry => entry.record.text !== entry.record.base);
+  assert.deepEqual(unresolved.map(entry => entry.record.text), [], 'a chain member remained automatic current: ' + JSON.stringify(unresolved.map(entry => entry.record.text)));
+  const selected = unresolved[0] || candidates[0];
+  assert.equal(selected ? selected.record.text : noteText, noteText, 'a fresh open would not show the saved note');
+  return { plain, curve };
+}
+const growthNote = 'A realistic saved note for Dan. '.repeat(12).slice(0, 420);
+const growthEdit = 'Unsent correction typed over the saved note, about the same length as an ordinary edit. '.repeat(3).slice(0, 130);
+const growthLong = 'A realistic saved note for Dan, long enough to fill a real edit. '.repeat(90).slice(0, 5000);
+
+test('U06 W-G byte growth: unfinished opens stay linear and one finish ends the chain', () => {
+  assert.equal(growthNote.length, 384);
+  assert.equal(growthEdit.length, 130);
+  assert.equal(growthLong.length, 5000);
+  unfinishedChain(growthNote, growthEdit, 20, { total: hop => 50000 + 1500 * hop });
+  unfinishedChain(growthLong, growthEdit, 12, { total: hop => hop === 12 ? 300000 : Infinity });
+});
+
+test('U06 W-G control: planted bytes at a taken-over key are not removed', () => {
+  const { storage, owner } = growthWorld();
+  const key = 'session:planted', S = 'Saved note', T = 'Unsent text', planted = 'planted bytes that are not the captured record';
+  function scenario(depth) {
+    const writer = owner('W' + depth);
+    const begun = writer.begin({ targetKind: 'note', key: key + depth, base: S, text: S });
+    const typed = writer.transition(begun.record.id, { text: T });
+    let page = owner('C' + depth + '-2');
+    let selected = automaticCandidates(page.read({ key: key + depth })).find(entry => entry.record.text !== entry.record.base);
+    let copied = page.restore(selected, { consume: false });
+    for (let hop = 3; hop <= depth; hop++) {
+      page = owner('C' + depth + '-' + hop);
+      selected = automaticCandidates(page.read({ key: key + depth })).find(entry => entry.record.text !== entry.record.base);
+      copied = page.restore(selected, { consume: false });
+    }
+    storage.setItem(typed.witness.key, planted);
+    page.restore(copied.record.id, { settleCopied: true });
+    assert.equal(storage.getItem(typed.witness.key), planted, 'planted bytes at depth ' + depth + ' were removed');
+  }
+  scenario(2);
+  scenario(4);
+});
+
+test('U06 W-G control: a copy published without the field settles as before', () => {
+  const { storage, owner } = growthWorld();
+  const key = 'session:absent', S = 'Saved note', T = 'Old unsent text';
+  const d1 = owner('old-D1');
+  const typed = d1.transition(d1.begin({ targetKind: 'note', key, base: S, text: S }).record.id, { text: T });
+  const oldCopy = { ...JSON.parse(typed.witness.value), id: 'oldcopy1', owner: 'old-D2', rev: 1, at: typed.record.at + 5 };
+  delete oldCopy.takenOver;
+  storage.setItem(P + encodeURIComponent('oldcopy1') + '~' + encodeURIComponent('old-D2') + '~1', JSON.stringify(oldCopy));
+  const finishCopy = tab => {
+    const page = owner(tab);
+    const selected = automaticCandidates(page.read({ key })).find(entry => entry.record.text !== entry.record.base) || automaticCandidates(page.read({ key }))[0];
+    const copied = page.restore(selected, { consume: false });
+    page.restore(copied.record.id, { settleCopied: true });
+    if (copied.witness && copied.record.original == null && copied.record.parked == null) page.clear(copied.record.id, copied.witness);
+    return copied;
+  };
+  const first = finishCopy('D3');
+  assert.equal(first.record.text, T, 'the field-less copy was not the automatic selection');
+  const afterFirst = growthValues(storage).map(value => JSON.parse(value));
+  assert.ok(!afterFirst.some(record => record.id === 'oldcopy1' && record.text === T), 'the finished old copy itself survived');
+  assert.ok(afterFirst.some(record => record.id === typed.record.id && record.text === T), 'the grandfathered source did not survive the first finish');
+  finishCopy('D4');
+  const stale = automaticCandidates(owner('fresh').read({ key })).filter(entry => entry.record.text !== entry.record.base);
+  assert.deepEqual(stale.map(entry => entry.record.text), [], 'a second finish did not end the remaining stale version');
+});
