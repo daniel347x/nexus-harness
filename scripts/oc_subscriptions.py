@@ -650,6 +650,7 @@ def _clean_text(value: Any) -> str | None:
 
 
 def _normalize_window(row: Any) -> dict | None:
+    """Project one window, retaining numeric scoped shares in their parent weekly units."""
     if not isinstance(row, dict):
         return None
     label = _clean_text(row.get("label") or row.get("id") or "window") or "window"
@@ -681,11 +682,15 @@ def _normalize_window(row: Any) -> dict | None:
     semantics = row.get("reset_semantics")
     if semantics not in {"timestamp", "rolling_after_consumption", "unknown"}:
         semantics = "timestamp" if reset is not None else "unknown"
-    return {"id": _clean_text(row.get("id") or _slug(label)) or "window", "label": label, "kind": kind,
-            "seconds": seconds, "unit": unit, "used": used, "limit": limit, "remaining": remaining,
-            "percent_used": percent, "percent_resolution": _num(row.get("percent_resolution")),
-            "resets_at": reset, "reset_semantics": semantics, "scope": scope,
-            "model": _clean_text(row.get("model")) if row.get("model") is not None else None}
+    result = {"id": _clean_text(row.get("id") or _slug(label)) or "window", "label": label, "kind": kind,
+              "seconds": seconds, "unit": unit, "used": used, "limit": limit, "remaining": remaining,
+              "percent_used": percent, "percent_resolution": _num(row.get("percent_resolution")),
+              "resets_at": reset, "reset_semantics": semantics, "scope": scope,
+              "model": _clean_text(row.get("model")) if row.get("model") is not None else None}
+    for key in ("allowance_percent_of_weekly", "used_percent_of_weekly"):
+        if _num(row.get(key)) is not None:
+            result[key] = _num(row[key])
+    return result
 
 
 def _normalize_balance(row: Any) -> dict | None:
@@ -837,6 +842,7 @@ def _expire_windows(reading: dict, now: float) -> None:
 
 
 def _claude_window(row: Any) -> dict | None:
+    """Keep each Claude allowance in its own points and preserve the reported parent shares."""
     if not isinstance(row, dict):
         return None
     kind = row.get("kind")
@@ -852,12 +858,17 @@ def _claude_window(row: Any) -> dict | None:
     else:
         window_id, normalized_kind, seconds, scope = _slug(kind or label), "period", None, "account"
     percent = _num(row.get("percent"))
-    return {"id": window_id, "label": label, "kind": normalized_kind, "seconds": seconds, "unit": "percent",
-            "used": percent, "limit": 100 if percent is not None else None,
-            "remaining": round(100 - percent, 2) if percent is not None else None, "percent_used": percent,
-            "percent_resolution": None, "resets_at": row.get("resets_at"),
-            "reset_semantics": "timestamp" if _epoch(row.get("resets_at")) is not None else "unknown",
-            "scope": scope, "model": model}
+    result = {"id": window_id, "label": label, "kind": normalized_kind, "seconds": seconds, "unit": "percent",
+              "used": percent, "limit": 100 if percent is not None else None,
+              "remaining": round(100 - percent, 2) if percent is not None else None, "percent_used": percent,
+              "percent_resolution": None, "resets_at": row.get("resets_at"),
+              "reset_semantics": "timestamp" if _epoch(row.get("resets_at")) is not None else "unknown",
+              "scope": scope, "model": model}
+    if kind == "weekly_scoped":
+        for key in ("allowance_percent_of_weekly", "used_percent_of_weekly"):
+            if _num(row.get(key)) is not None:
+                result[key] = _num(row[key])
+    return result
 
 
 def _minor(row: Any) -> float | None:
@@ -897,9 +908,10 @@ def _claude_balances(raw: dict) -> list[dict]:
 #   id=oc-subscriptions@normalize_claude,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Normalize today's composed Claude account reading into windows, spend-cap/prepaid balances, banked resets and honest status without exposing native paths or tokens.,
+#   comment=Normalize Claude account windows with provider-reported scoped allowance shares and matching banked-reset ids plus separate spend-cap/prepaid balances and honest status; never expose native paths or tokens.,
 # ]
 def normalize_claude(account: Account, raw: dict, ctx: Context) -> dict:
+    """Normalize account-bound Claude quota and scoped shares without changing point units."""
     transformed = dict(raw)
     error_text = str(raw.get("error") or "").lower()
     not_enrolled = "not enrolled" in error_text or "no usable enrolled native login" in error_text
@@ -943,8 +955,11 @@ def normalize_claude(account: Account, raw: dict, ctx: Context) -> dict:
         transformed["retry_at"] = ctx.now + 60
     result = conform(transformed, account)
     if result["banked_resets"] is not None:
+        clears = {"seven_day": "weekly"}
+        if any(w["id"] == "weekly:fable" for w in result["windows"]):
+            clears["seven_day_overage_included"] = "weekly:fable"
         for grant in result["banked_resets"]:
-            grant["clears"] = ["weekly" if c == "seven_day" else c for c in grant["clears"]]
+            grant["clears"] = [clears.get(c, c) for c in grant["clears"]]
     _expire_windows(result, ctx.now)
     return result
 

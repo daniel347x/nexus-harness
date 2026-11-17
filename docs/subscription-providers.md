@@ -105,6 +105,10 @@ quick-worker body. Name files for model and route (`ds41go-flash`, `quick-ds41go
 5. The account in Dan's `~/.config/opencode-companion/subscriptions.json` (credential reference only).
 
 The response shape is read live with the account, never written from documentation alone.
+Claude's model-scoped windows retain `allowance_percent_of_weekly` and
+`used_percent_of_weekly` when the provider reports them; their own `percent_used`
+still measures that model's allowance. Banked reset targets use the matching
+normalized window ids, including `weekly:fable`.
 
 ### b · No usage endpoint: a `ledger` account, no code
 

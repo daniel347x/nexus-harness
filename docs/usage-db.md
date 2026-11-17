@@ -325,8 +325,10 @@ for z.ai's and OpenCode Go's DeepSeek clocks, from the one peak table in
 `config/allocator-providers.json`, `null` otherwise). A meter that cannot be read
 (Grok's goes stale while Grok sits idle) gets `pace.estimated: true` and an
 estimate from our own calls since its last good reading, at about 15.6M tokens a
-point. Pace fields are additive: `null` when the database is missing, and a
-reading never fails for lack of pace. `OC_USAGE_PACE=0` omits them.
+point. Ledger-derived windows also keep `pace.estimated: true`: a current call
+database does not turn an estimate into a provider meter. Pace fields are additive:
+`null` when the database is missing, and a reading never fails for lack of pace.
+`OC_USAGE_PACE=0` omits them.
 
 ## Prices and targeting
 

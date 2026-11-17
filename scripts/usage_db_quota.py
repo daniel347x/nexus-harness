@@ -1365,7 +1365,7 @@ def peak_for_reading(reading: dict, now: float | None = None) -> dict | None:
 #   id=usage-db@attach_pace,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Attaches burn the line to the data-owned landing aim projections state and stale-meter estimates to every window and balance plus the peak clock; additive and None when the database is missing or unreadable and never fails a reading.,
+#   comment=Attaches burn the line to the data-owned landing aim projections state and the peak clock; marks ledger-derived pace and stale-meter extrapolations as estimated without using ledger estimates as calibration meters.,
 # ]
 def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
                 now: float | None = None) -> dict:
@@ -1374,7 +1374,8 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
     ``pace`` is None per window when the database has no series for it, and the whole
     attachment is skipped quietly when the database is missing or ``OC_USAGE_PACE=0``.
     ``db`` accepts a path or an open connection (tests pass their own). The default
-    aim is the provider data's landing aim, converted to percent.
+    aim is the provider data's landing aim, converted to percent. Ledger-derived
+    pace remains explicitly estimated even when its source database is current.
     """
     now = time.time() if now is None else now
     reading["peak"] = peak_for_reading(reading, now)
@@ -1404,6 +1405,8 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
             if isinstance(window, dict):
                 window["pace"] = _window_pace(conn, provider, account, window, now=now, aim=aim,
                                               status=status, observed_at=observed_at, since=since)
+                if provider == "ledger" and isinstance(window["pace"], dict):
+                    window["pace"]["estimated"] = True
         for balance in reading.get("balances") or []:
             if not isinstance(balance, dict) or not balance.get("id"):
                 continue

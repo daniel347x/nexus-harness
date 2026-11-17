@@ -317,6 +317,40 @@ def test_normalize_claude_today_shape_and_secret_projection():
                            "models", "capabilities", "provider_data", "notes"}
 
 
+def test_claude_scoped_shares_and_banked_targets_survive_the_meter_database_chain(tmp_path):
+    import usage_db_quota as quota
+    import usage_db_store as store
+
+    raw = claude_fixture()
+    raw["windows"][1].update(percent=26, allowance_percent_of_weekly=50, used_percent_of_weekly=13)
+    raw["reset_credits"][0]["clears"] = ["seven_day", "seven_day_overage_included", "future_limit"]
+    result = subs.normalize_claude(make_account("claude", "work"), raw, subs.Context(now=NOW))
+    fable = result["windows"][1]
+    assert fable["percent_used"] == 26 and fable["limit"] == 100
+    assert fable["allowance_percent_of_weekly"] == 50
+    assert fable["used_percent_of_weekly"] == 13
+    assert result["banked_resets"][0]["clears"] == ["weekly", "weekly:fable", "future_limit"]
+    with store.connect(tmp_path / "usage.sqlite") as db:
+        quota.import_reading(db, result, "fixture", sampled_at=NOW)
+        row = db.execute("SELECT used_percent, raw FROM quota_readings WHERE window='weekly:fable'").fetchone()
+        assert row["used_percent"] == 26
+        stored = json.loads(row["raw"])["window"]
+        assert stored["allowance_percent_of_weekly"] == 50
+        assert stored["used_percent_of_weekly"] == 13
+
+
+def test_claude_unknown_scoped_shares_are_not_invented():
+    raw = claude_fixture()
+    raw["windows"][1].update(allowance_percent_of_weekly=None, used_percent_of_weekly=True)
+    result = subs.normalize_claude(make_account("claude", "work"), raw, subs.Context(now=NOW))
+    assert "allowance_percent_of_weekly" not in result["windows"][1]
+    assert "used_percent_of_weekly" not in result["windows"][1]
+    raw["windows"] = raw["windows"][:1]
+    raw["reset_credits"][0]["clears"] = ["seven_day_overage_included"]
+    result = subs.normalize_claude(make_account("claude", "work"), raw, subs.Context(now=NOW))
+    assert result["banked_resets"][0]["clears"] == ["seven_day_overage_included"]
+
+
 def test_normalize_claude_auth_rate_refresh_and_expired_window():
     account = make_account("claude", "missing")
     raw = {"ok": False, "needs_login": True, "local_auth_error": True,
