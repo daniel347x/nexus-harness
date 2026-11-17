@@ -116,6 +116,9 @@
     try { storage.removeItem(part.storage); return { ok: true }; }
     catch (e) { return { ok: false, error: e?.message || String(e) }; }
   }
+  // @beacon-close[
+  //   id=opc-pane@readPart,
+  // ]
 
   // The per-field resolvers the surface delegates need, composed by
   // resolveRefineSettings. Each reads injected storage, applies the one policy and
