@@ -608,7 +608,7 @@ def build_problem(windows, programs, prices, state, now):
 #   id=oc-allocator-loop@update_credits,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Accrues period-local total and line-scaling credits in parallel; overhead still debits total credit and every reset discards both buckets and their line-change baselines.,
+#   comment=Accrues account-only total and line-scaling credits; scoped pace creates no second bucket and every account reset discards both balances and their line-change baselines.,
 # ]
 def update_credits(problem, state, spend, *, since):
     """Keep all-spend credit and a parallel throttle-only line-scaling bucket."""
@@ -622,7 +622,7 @@ def update_credits(problem, state, spend, *, since):
         starts = saved.setdefault("credit_period_starts", {})
         accruing = saved.get("state", p["state"]) in {"running", "paused"}
         for w in problem["windows"]:
-            if w["account"] not in program_accounts(p, problem["windows"]):
+            if scoped_window(w) or w["account"] not in program_accounts(p, problem["windows"]):
                 continue
             rate = line_rate(w, now, cfg["aim"])
             if rate is None:
@@ -867,7 +867,7 @@ def overrun_seats(p, window, windows, saved):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Closes overrun logins to first-stretch work instead of pausing programs; retains ranked turn closures and saved waits until recovery while every scoped wall and line-credit gate still binds.,
+#   comment=Closes overrun logins rather than programs using account-only turn and start signals; scoped dated pace remains local while every hard wall and saved route closure still binds.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
     """Close routes before either decider tries the other admitted logins and seats."""
@@ -878,15 +878,15 @@ def apply_rules(problem, state, *, hard_accounts=None):
         aid = w["account"]
         cell = pools.setdefault(aid, {"ahead": [], "unfilled": [], "until": []})
         if window_stale(w, now):
-            if dated(w):
+            if dated(w) and not scoped_window(w):
                 cell["unfilled"].append(True)
             continue
         if number(w.get("resets_at")):
             cell["until"].append(w["resets_at"])
-        ahead = window_ahead(w, now, cfg["aim"])
+        ahead = window_ahead(w, now, cfg["aim"]) if not scoped_window(w) else None
         if ahead is not None:
             cell["ahead"].append(ahead)
-        if dated(w):
+        if dated(w) and not scoped_window(w):
             cell["unfilled"].append(unfilled(w, now, cfg["unfilled"]))
         readable = number(w.get("used")) and number(w.get("limit")) and w["limit"] > 0
         if readable and not dated(w) and w["used"] >= cfg["window_watch"] * w["limit"]:
@@ -1169,7 +1169,7 @@ def standing_allocation(p, current):
 #   id=oc-allocator-loop@FillRoom,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps departing capped seats booked while pricing standing work on captured accounts; new choices share one ChatGPT account and every native watch and p90 wall still binds.,
+#   comment=Keeps departing capped seats booked and scoped dated pace pool-wide without a second bucket; new choices share one ChatGPT account and every native watch and p90 wall still binds.,
 # ]
 class FillRoom:
     """Keep captured native bookings separate from the one fresh ChatGPT account lock."""
@@ -1291,7 +1291,7 @@ class FillRoom:
                 rate = max(0, line_rate(w, now, cfg["aim"]) or 0) * p["share"]
                 available = p["share"] * paced + p.get("credit_hours", {}).get(wid, 0) * rate
                 above_share = extra is True or (isinstance(extra, set) and w["account"] in extra)
-                if total_mean > paced or (not above_share and (own_mean > max(0, available) or
+                if total_mean > paced or (not scoped_window(w) and not above_share and (own_mean > max(0, available) or
                                                               p.get("credit_hours", {}).get(wid, 0) < 0)):
                     return False, w
             pending.append((wid, key, own, total_mean))
@@ -1516,7 +1516,7 @@ def cost_accounts(p, room):
 #   id=oc-allocator-loop@extras_context,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Publishes one-look native Extras grants as debt neutralization plus actual spend above the ordinary bucket; bookkeeping never adds pool capacity or erases credit.,
+#   comment=Publishes account-only Extras as debt neutralization plus spend above the ordinary bucket; scoped pace has no separate share or grant and bookkeeping adds no pool capacity.,
 # ]
 def extras_context(problem, p, row, *, spend=None):
     """Project a granted row for price checks, keeping debt and physical spend separate."""
@@ -1528,7 +1528,7 @@ def extras_context(problem, p, row, *, spend=None):
     grants, evidence = {}, {}
     for w in problem["windows"]:
         wid = w["id"]
-        if w["account"] not in row.get("extras_accounts", []) or spend.get(wid, 0) <= 0:
+        if scoped_window(w) or w["account"] not in row.get("extras_accounts", []) or spend.get(wid, 0) <= 0:
             continue
         rate = line_rate(w, now, cfg["aim"])
         room = w.get("paced_room", [None])[0]

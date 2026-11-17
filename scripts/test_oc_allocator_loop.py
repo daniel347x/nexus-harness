@@ -2358,9 +2358,9 @@ def test_ruling2_watch_and_cap_leave_other_models_open(fixture, scope):
     room.release(p)
     opus, fable = loop.routes_for(p, "implementers", pr["windows"])
     assert room.take(p, "implementers", opus, 1)[0]
-    assert not room.take(p, "implementers", fable, 1)[0]
+    assert room.take(p, "implementers", fable, 1)[0]
     assert loop.pool_login_targets(pr)[0]["claude"] == "third"
-    assert "claude" not in loop.pool_login_targets(pr, seat=seats[1]["seat"])[0]
+    assert loop.pool_login_targets(pr, seat=seats[1]["seat"])[0]["claude"] == "third"
     assert loop.pool_login_targets(pr, seat=seats[0]["seat"])[0]["claude"] == "third"
     # An unrelated model can still increase, including through Extras.
     p["hard"] = False
@@ -2392,7 +2392,7 @@ def test_ruling2_capped_fable_uses_withdrawn_seat_path(fixture, replacement):
         assert row["seats"]["implementers"][0]["seat"] == seats[0]["seat"]
         assert "next boundary" in row["why"]
     else:
-        assert row["wait"]["reason"] == "window_watch"
+        assert row["wait"]["reason"] == "hard_cap"
 
 
 def test_ruling2_pool_wide_unpaced_watch_holds_every_model(fixture):

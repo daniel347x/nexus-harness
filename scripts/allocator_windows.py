@@ -23,14 +23,14 @@ def number(value):
 #   id=allocator-windows@has_paced_line,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Identifies dated account windows with a paced line in either window vocabulary; the ninety-percent watch belongs only to the other windows.,
+#   comment=Identifies account and scoped dated pace lines in either window vocabulary; scoped lines constrain their own work without creating another share and short-window watches stay separate.,
 # ]
 def has_paced_line(window):
-    """Share the dated-line distinction without consulting a burn projection."""
-    kind = window.get("kind")
+    """A scoped dated allowance has pace too, but only account windows own buckets."""
+    kind = window.get("source_kind") or window.get("kind")
     dated_kind = kind in {"weekly", "monthly", "daily", "period", "cash_day"} or (
         kind == "cash" and window.get("period") == "daily")
-    return (dated_kind and window.get("scope", "account") == "account" and
+    return (dated_kind and
             not window.get("opens_at_first_use") and not window.get("rolling") and
             number(window.get("resets_at", window.get("reset"))) is not None)
 

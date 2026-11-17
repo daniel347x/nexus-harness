@@ -104,9 +104,8 @@ def _family(seat):
 
 
 def _dated(window):
-    return (window.get("resets_at") is not None and
-            window.get("kind") in ("weekly", "monthly", "daily", "period", "cash_day") and
-            not window.get("opens_at_first_use") and not window.get("rolling"))
+    from allocator_windows import has_paced_line
+    return has_paced_line(window)
 
 
 def _bucket(window):
@@ -345,7 +344,7 @@ def _availability(problem, program, route, start, end, period, needed_hours):
             continue
         readable = _number(window.get("used")) and _number(window.get("limit"))
         if readable and start <= problem["now"]:
-            if (forced_watch or relevant) and not _bucket(window) and window["used"] >= cfg["window_watch"] * window["limit"]:
+            if (forced_watch or relevant) and not _dated(window) and window["used"] >= cfg["window_watch"] * window["limit"]:
                 blocked(window)
                 continue
             if forced_hard and (window["used"] + float(window.get("in_flight_p90") or 0) +
@@ -655,7 +654,7 @@ def _route_allowed(problem, program, route, seat, start, index, *, primary=False
             continue
         if window["id"] in rule.get("hard_windows", []) + rule.get("watch_windows", []):
             return False
-        if not _bucket(window):
+        if not _dated(window):
             if (_number(window.get("used")) and _number(window.get("limit")) and
                     window["used"] >= problem["language"]["defaults"]["window_watch"] * window["limit"]):
                 return False
