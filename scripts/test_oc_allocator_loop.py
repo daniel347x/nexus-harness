@@ -2182,6 +2182,60 @@ def test_ruling4_old_forecast_does_not_close_start_or_extras(fixture):
     assert w["account"] in loop.extras_pools(pr, loop.FillRoom(pr), [])
 
 
+def ruling5_fixture(fixture, *, queued=False):
+    free_preferred(fixture)
+    fixture["windows"] = fixture["windows"][:1]
+    first = fixture["programs"]["programs"][0]
+    first["ladders"]["implementers"]["seats"] = first["ladders"]["implementers"]["seats"][:1]
+    first.update(hard=True, patience_hours=0)
+    actual = duplicate_program(fixture, "[ap:ACTUAL]")
+    actual.update(words="acting program", hard=False, max_lines=2)
+    fixture["programs"]["seat_caps"] = {"chatgpt": 1 if queued else 2}
+    state = seeded(fixture)
+    state.update(mode="acting", acting_on=[actual["key"]])
+    chosen = actual["ladders"]["implementers"]["seats"][0]
+    state["programs"][actual["key"]] = {
+        "state": "queued" if queued else "running", "lines": 0 if queued else 1,
+        "seats": {} if queued else {"implementers": [{**chosen, "lines": 1}]},
+        "role_seats": {}, "logins": {"chatgpt": "personal"}, "audit_level": "standard",
+        "since": fixture["now"] - 86400}
+    return state
+
+
+def test_ruling5_mixed_preview_cannot_consume_acting_extras(fixture, tmp_path, monkeypatch):
+    state = ruling5_fixture(fixture)
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw: manager_result())
+    record, _, _ = run_fixture(fixture, tmp_path, state=state)
+    preview, actual = record["allocation"]["programs"]
+    assert preview["state"] == "starting" and preview["lines"] == 1
+    assert actual["lines"] == 2 and actual["why"].startswith("Extras:")
+    assert preview.get("preview_only") is True
+    assert record["allocation"]["headline"].startswith("1 running")
+
+
+def test_ruling5_mixed_preview_leaves_start_capacity_and_slot_free(fixture, tmp_path, monkeypatch):
+    state = ruling5_fixture(fixture, queued=True)
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw: manager_result())
+    record, _, _ = run_fixture(fixture, tmp_path, state=state)
+    assert all(row["state"] == "starting" for row in record["allocation"]["programs"])
+    real = [a for a in record["actions"] if a["kind"] == "start" and a.get("real_attempt")]
+    assert len(real) == 1 and real[0]["key"] == "[ap:ACTUAL]"
+    assert record["allocation"]["headline"].startswith("1 running")
+
+
+def test_ruling5_all_dry_run_retains_its_shared_preview(fixture, tmp_path, monkeypatch):
+    state = ruling5_fixture(fixture)
+    state.update(mode="dry_run", acting_on=[])
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw: manager_result())
+    record, _, _ = run_fixture(fixture, tmp_path, state=state)
+    assert not any(p.get("preview_only") for p in record["problem"]["programs"])
+    preview, actual = record["allocation"]["programs"]
+    assert preview["state"] == "starting" and actual["lines"] == 1
+    assert record["allocation"]["headline"].startswith("2 running")
+    assert not any(a.get("real_attempt") or a["kind"] == "steer" and a.get("attempted")
+                   for a in record["actions"])
+
+
 def test_pool_selector_forecast_and_bucket_debt_do_not_move_fleet(fixture, tmp_path, monkeypatch):
     pr, data = pool_login_fixture(fixture)
     for p in pr["programs"]:

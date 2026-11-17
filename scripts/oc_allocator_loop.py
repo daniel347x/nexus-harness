@@ -1596,10 +1596,10 @@ def extras_pools(problem, room, rows):
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Offers buckets then six-hour unfilled Extras in queue order; actionable positive-cost starts take only their own accounts' slots while previews retain their room reservations.,
+#   comment=Offers buckets and six-hour Extras in queue order; mixed-look previews keep their own proposals but reserve no new work or start slot and never close acting programs' spare room.,
 # ]
 def greedy_fill(problem, *, fresh_logins=None):
-    """Fill buckets then six-hour spare room with account-local start slots."""
+    """Fill real claims; mixed-look previews never book their proposed work."""
     room = FillRoom(problem)
     fresh = {}
     rows, needs, started = [], [], set()
@@ -1622,6 +1622,10 @@ def greedy_fill(problem, *, fresh_logins=None):
             else:
                 started.update(used)
         rows.append(row)
+        if p.get("preview_only"):
+            row["preview_only"] = True
+            room = before
+            fresh.pop(p["key"], None)
         for kind, blocks in (("ladder", p["ladders"]), ("role", p.get("role_overrides", {}))):
             for name, block in blocks.items():
                 if not block.get("strict") and not block.get("seats") and block.get("roles"):
@@ -1674,11 +1678,14 @@ def greedy_fill(problem, *, fresh_logins=None):
         if any(sum(mu for mu, _ in parts) > sum(mu for mu, _ in known.get(wid, []))
                for wid, parts in full.items()):
             row["why"] += "; some seat rates are unmeasured, so their forecast cannot cut existing work"
-        reserve_current(room, p, row)
+        if not p.get("preview_only"):
+            reserve_current(room, p, row)
         fresh.pop(p["key"], None)  # Retained seats are not fresh login advice.
         raised.add(p["key"])
     for account, windows in available.items():
-        for p in ordered:
+        # A preview gets its own explanation but never takes this account's
+        # single Extras offer away from an acting program.
+        for p in sorted(ordered, key=lambda entry: not entry.get("preview_only", False)):
             if (p["state"] != "running" or p.get("hard") or p.get("hold_lines") is not None or
                     p["key"] in raised or p["rule"].get("lines", 0) < p["current"]["lines"]):
                 continue
@@ -1694,7 +1701,8 @@ def greedy_fill(problem, *, fresh_logins=None):
             for other in rows:
                 if other["key"] != p["key"] and other["lines"]:
                     other_program = next(item for item in problem["programs"] if item["key"] == other["key"])
-                    reserve_current(trial, other_program, other)
+                    if not other_program.get("preview_only"):
+                        reserve_current(trial, other_program, other)
             candidate_fresh = {}
             candidate = fill_program(problem, more, trial, extra={account}, fresh_logins=candidate_fresh)
             before_cost = cost_profile(p, row, problem["windows"])
@@ -1706,10 +1714,14 @@ def greedy_fill(problem, *, fresh_logins=None):
             if candidate["lines"] > row["lines"] and candidate["seats"] and uses_room:
                 candidate["why"] = "Extras: nothing queued can use the unfilled room; its bucket is a ceiling, not a reservation"
                 candidate["extras_accounts"] = [account]
+                if p.get("preview_only"):
+                    candidate["preview_only"] = True
                 rows[rows.index(row)] = candidate
+                raised.add(p["key"])
+                if p.get("preview_only"):
+                    continue
                 room = trial
                 fresh[p["key"]] = candidate_fresh.get(p["key"], {})
-                raised.add(p["key"])
                 break
         current = [w for w in windows if not window_stale(w, problem["now"])]
         if current:
@@ -1745,7 +1757,8 @@ def greedy_fill(problem, *, fresh_logins=None):
 
 
 def summary_headline(rows, needs):
-    running = sum(row["state"] in {"running", "starting"} for row in rows)
+    running = sum(row["state"] == "running" or row["state"] == "starting" and not row.get("preview_only")
+                  for row in rows)
     waiting = sum(row["state"] in {"waiting", "paused", "held", "halted"} for row in rows)
     return f"{running} running, {waiting} waiting · " + (f"{len(needs)} needs you" if needs else "nothing needs you")
 
@@ -2736,7 +2749,7 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins once-only total spend with reconstructed line-scaling throttle credit; independent Conductor overruns use the session-less Manager notice route before program delivery.,
+#   comment=Joins total spend with line-scaling throttle credit and marks mixed-look previews before deciding; Conductor notices precede delivery while previews create no real capacity or start claims.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
     """Commit spend and Extras with actionable starts and local forced changes.
@@ -2777,6 +2790,11 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     problem = build_problem(windows, programs, prices, state, now)
     for p in problem["programs"]:
         p["can_act"] = can_act(state, p)
+    mixed = any(p["can_act"] for p in problem["programs"]) and any(not p["can_act"] for p in problem["programs"])
+    if mixed:
+        for p in problem["programs"]:
+            if not p["can_act"]:
+                p["preview_only"] = True
     hard_accounts = set()
     apply_rules(problem, state, hard_accounts=hard_accounts)
     last = latest_record(directory, state)
