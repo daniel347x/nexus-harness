@@ -1,7 +1,8 @@
 """Dan's words and lists into allocator-programs/1, without Workflowy or a solver.
 
 Contract [ap:1J8RYL] rev 1, §5.4 and §6.2–§6.5. The page owns every
-ladder name and role mapping. LANGUAGE owns the vocabulary and its numbers.
+ladder name and role mapping. LANGUAGE owns the existing vocabulary and numbers;
+DEMAND_LANGUAGE separately owns the opt-in demand words and fixed priors.
 Unknown page keys are text; unresolved seats are reported, not guessed.
 """
 from __future__ import annotations
@@ -59,6 +60,122 @@ LANGUAGE = {
         "period_grid_hours": [6, 12, 18, 24, 36, 48, 72, 96, 120, 144, 168],
     },
 }
+
+
+# @beacon[
+#   id=oc-allocator-compile@DEMAND_LANGUAGE,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=The separate opt-in demand table owns fixed cadence meanings shape priors and constants; derived values are copied from A1's committed fourteen-day derivation and never recomputed at a look.,
+# ]
+DEMAND_LANGUAGE = {
+    "words": {
+        "flat_out": {"d": 1, "d90": 1, "label": "stated",
+                     "meaning": "every allowed line, every hour (today's assumption; by definition, no derivation)"},
+        "working": {
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.working.d.
+            "d": 0.14481110456782853,
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.working.d90, capped.
+            "d90": 1,
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.working.label.
+            "label": "stated",
+            "meaning": "a program in its working stretch",
+        },
+        "daily": {
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.daily.d.
+            "d": 0.03708820625760462,
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.daily.d90, capped.
+            "d90": 0.23715936633748994,
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.daily.label.
+            "label": "stated",
+            "meaning": "about an hour a day on each line (Dan's example)",
+        },
+        "occasional": {
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.occasional.d.
+            "d": 0.012741388888270767,
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.occasional.d90, capped.
+            "d90": 0.07489212963316176,
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.occasional.label.
+            "label": "stated",
+            "meaning": "less than half an hour a day on each line",
+        },
+    },
+    "shapes": {
+        "full": {"d": 1, "d90": 1, "conductor": 1.0, "lines_possible": None, "label": "prior"},
+        # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): quick_conductor.prior, already max(0.10, min(1, raw_median)).
+        "quick": {"d": 1, "d90": 1, "conductor": 1, "lines_possible": 1, "label": "prior"},
+        "relay_series": {"d": 1, "d90": 1, "conductor": 1.0, "lines_possible": None,
+                         "label": "prior (no relay population yet)"},
+    },
+    "constants": {
+        "burst_floor_hours": 2.25, "burst_window_hours": 6,
+        "conductor_min": 0.10, "support_min": 0.01, "duty_min": 0.01,
+        "idle_split_hours": 2.0, "prior_weight_days": 1,
+    },
+}
+
+
+# @beacon[
+#   id=oc-allocator-compile@resolve_demand,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Resolves the first present demand home with exact grammar and fixed table priors; unreadable sections return one named note without fallback or a compile refusal.,
+# ]
+def resolve_demand(data, entry, words):
+    """Resolve A0 §4 into (block, error), neither deriving nor changing inputs.
+
+    Presence is key existence, not truthiness. Rooted queue entries are not
+    homes, even when the ordinary policy inheritance uses the queue entry.
+    A malformed first home keeps today's plan, never a later home's section.
+    """
+    policy = data.get("policy") or {}
+    if "demand" in data:
+        source, section, home = "stage_configuration", data["demand"]["section"], "StageConfiguration"
+    elif "demand" in policy:
+        source, section, home = "policy", policy["demand"], "root policy"
+    elif not entry.get("program") and "demand" in entry:
+        source, section, home = "queue_entry", entry["demand"], "queue entry"
+    else:
+        return None, None
+
+    error = None
+    if not isinstance(section, dict):
+        error = "use a mapping with shape and optional cadence, lines, work_left"
+    elif section.keys() - {"shape", "cadence", "lines", "work_left"}:
+        extra = ", ".join(repr(key) for key in section
+                          if key not in {"shape", "cadence", "lines", "work_left"})
+        error = f"unknown demand key {extra}"
+    elif "shape" not in section:
+        error = f"shape is required ({', '.join(DEMAND_LANGUAGE['shapes'])})"
+    elif not isinstance(section["shape"], str) or section["shape"] not in DEMAND_LANGUAGE["shapes"]:
+        error = f"shape {section['shape']!r} is not a demand shape ({', '.join(DEMAND_LANGUAGE['shapes'])})"
+    elif "cadence" in section and (
+            not isinstance(section["cadence"], str) or section["cadence"] not in DEMAND_LANGUAGE["words"]):
+        error = f"cadence {section['cadence']!r} is not a demand word ({', '.join(DEMAND_LANGUAGE['words'])})"
+    else:
+        for field, key, minimum in (("lines", "possible_now", 1), ("work_left", "pieces", 0)):
+            if field not in section:
+                continue
+            value = section[field]
+            if not isinstance(value, dict) or value.keys() != {key}:
+                error = f"{field} must be a mapping with only {key}"
+            elif type(value[key]) is not int or value[key] < minimum:
+                error = f"{field}.{key} must be a whole number at least {minimum}"
+            if error:
+                break
+    if error:
+        return None, f"{words}: demand section in its {home} is unreadable: {error}; planned as today"
+
+    shape = DEMAND_LANGUAGE["shapes"][section["shape"]]
+    cadence = section.get("cadence")
+    prior = DEMAND_LANGUAGE["words"][cadence] if cadence is not None else shape
+    return {
+        "schema": "program-demand/1", "source": source, "shape": section["shape"], "cadence": cadence,
+        "lines_possible": section["lines"]["possible_now"] if "lines" in section else shape["lines_possible"],
+        "work_left": copy.deepcopy(section.get("work_left")),
+        "prior": {"d": prior["d"], "d90": prior["d90"], "conductor": shape["conductor"], "label": prior["label"]},
+        "constants": copy.deepcopy(DEMAND_LANGUAGE["constants"]),
+    }, None
 
 
 def state_dir() -> Path:
@@ -336,7 +453,7 @@ def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
 #   id=oc-allocator-compile@compile_programs,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compiles ladders and role overrides with per-key root queue and default label inheritance; named seat lists bind over care while audit pins sensitive pieces and standing rules remain intact.,
+#   comment=Compiles unchanged cast and label rules plus an optional resolved demand block; unreadable first-home sections add one note and error marker while absent sections and LANGUAGE keep today's bytes.,
 # ]
 def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     """Compile §6.5.2. No clock read: compiled_at is the statements' read_at.
@@ -354,6 +471,9 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     A correction's new fence never discards the queue's other label. A named
     only list overrides its block's care, including strict, but never entries
     and standing rules still remove seats.
+    Demand resolves independently of policy inheritance, from its first present
+    home only. Unreadable demand adds a note and demand_error, never a refusal;
+    no section adds no demand key and LANGUAGE remains unchanged.
     """
     statements = _jsonable(statements)
     block = statements.get("ladders", {}).get("block") or {}
@@ -465,6 +585,12 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
                 notes.append(f"Unmapped role {role}: keeps its cast as written (strict).")
         if program["sensitive"]:
             program["sensitive_audit_level"] = "thorough"
+        demand, demand_error = resolve_demand(data, entry, program["words"])
+        if demand is not None:
+            program["demand"] = demand
+        elif demand_error is not None:
+            program["demand_error"] = demand_error
+            notes.append(demand_error)
         programs.append(program)
     unique = {json.dumps(row, sort_keys=True): row for row in unresolved}
     return {

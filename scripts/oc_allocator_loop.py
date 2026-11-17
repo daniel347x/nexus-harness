@@ -334,7 +334,7 @@ def chatgpt_same_plan_priors(prices, windows, programs=None):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins native list-price fallbacks without changing finite cells; records unpriced candidates for one selected-fleet note and emits the unmeasured in-flight count once while capped standing bookings remain intact.,
+#   comment=Joins native prices and raw flights then applies demand once per adapted copy before standing costs; absent sections preserve bytes and capped standing bookings remain intact.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -356,6 +356,8 @@ def build_problem(windows, programs, prices, state, now):
     spread, visibly unmeasured. Missing prices never remove an admitted seat.
     Candidate price gaps carry identities for the cockpit's selected-fleet
     count; an unknown in-flight count is one fleet fact, not a per-program fact.
+    Demand adapts only this call's copies, after raw flights and before standing
+    costs, so commitments and every reader share the same applied figures.
     """
     prices = chatgpt_same_plan_priors(prices, windows, programs)
     cfg = defaults(programs)
@@ -584,8 +586,6 @@ def build_problem(windows, programs, prices, state, now):
     # observed legs still landing are different native-unit commitments.
     # A missing or unmeasured cell is explicit, never a reason to pause.
     period_hours = (periods[0]["end"] - now) / 3600
-    current_costs = {p["key"]: cost_profile(p, p["current"], adapted, period_hours, trusted=True)
-                     for p in rows if p["state"] == "running"}
     flying, unknown_flights = {}, set()
     by_root = {root: p for p in rows for root in (p["key"], p.get("program")) if root}
     for session in prices.get("running", {}).get("sessions", []):
@@ -614,6 +614,13 @@ def build_problem(windows, programs, prices, state, now):
                 continue
             high = cell["p90"] if number(cell.get("p90")) else cell["mean"]
             flying.setdefault((p["key"], w["id"]), []).append((cell["mean"] * remaining, high * remaining))
+    for p in rows:
+        if "demand" in p:
+            importlib.import_module("oc_allocator_demand").adapt(
+                p, prices.get("demand", {}).get(p["key"]), now=now,
+                first_period_hours=period_hours, windows=adapted)
+    current_costs = {p["key"]: cost_profile(p, p["current"], adapted, period_hours, trusted=True)
+                     for p in rows if p["state"] == "running"}
     for w in adapted:
         for field, parts in (
                 ("committed_p90", [costs[w["id"]] for costs in current_costs.values() if w["id"] in costs]),
@@ -2730,7 +2737,7 @@ def allocation_fields(row):
 
 
 def seat_value(row, p, hours):
-    """Six-hour accepted value, without speed or expiry trading a tier."""
+    """Busy-rate accepted value for payback; speed and expiry never trade a tier."""
     factors = {}
     for ladder, assigned in row.get("seats", {}).items():
         assigned = assigned if isinstance(assigned, list) else [assigned]
@@ -2745,8 +2752,10 @@ def seat_value(row, p, hours):
         value = total / count if count else 1
         factors[ladder] = value if ladder == "implementers" else 1 - block.get("exposure", 1) * (1 - value)
     audit_q = next((a["q"] for a in p["audit_levels"] if a["level"] == row.get("audit_level")), 1)
-    accepted = next((o.get("accepted_per_line_hour", 1) for o in p["options"]
-                     if o["audit_level"] == row.get("audit_level")), 1)
+    option = next((o for o in p["options"] if o["audit_level"] == row.get("audit_level")), None)
+    accepted = (option["accepted_per_line_hour"] /
+                importlib.import_module("oc_allocator_demand").applied_duty(p)
+                if option is not None and "accepted_per_line_hour" in option else 1)
     return hours * row.get("lines", 0) * accepted * audit_q * math.prod(factors.values())
 
 
@@ -3533,10 +3542,10 @@ def perform_overhead_notices(record, path, problem, history, last):
 #   id=oc-allocator-loop@planned_login_work,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads fresh positive period-zero work for the selector and stand comparison; Claude uses the largest new seat-hour share with earliest reset as the tie break.,
+#   comment=Reads expected busy period-zero seat-hours for the selector and stand comparison; only primary hours carry applied duty including role overrides and preview fleet work.,
 # ]
 def planned_login_work(problem, allocation, fresh_logins):
-    """Use the same actual decider work to select a login and test its stand."""
+    """Use expected busy primary hours beside unchanged support and Conductor hours."""
     work = {"claude": {}, "chatgpt": {}}
     programs = {p["key"]: p for p in problem["programs"]}
     forecasts = allocation.get("solver", {}).get("forecasts", {})
@@ -3545,13 +3554,19 @@ def planned_login_work(problem, allocation, fresh_logins):
                 row["state"] not in {"running", "starting"}):
             continue
         fresh = fresh_logins.get(row["key"], {})
+        p = programs.get(row["key"])
+        duty = importlib.import_module("oc_allocator_demand").applied_duty(p or {})
         first = next(iter(forecasts.get(row["key"], [])), None)
         for pool, label in fresh.items():
             if pool not in work or row.get("logins", {}).get(pool) != label:
                 continue
             account = f"{pool}:{label}"
             if first is not None:
-                hours = sum(value for cells in first.get("seat_hours", {}).values()
+                primary = {"implementers"} | {
+                    "role:" + role for role, block in (p or {}).get("role_overrides", {}).items()
+                    if block.get("ladder") == "implementers"}
+                hours = sum(value * (duty if name in primary else 1)
+                            for name, cells in first.get("seat_hours", {}).items()
                             for route, value in cells.items() if route.rsplit("|", 1)[-1] == account)
             else:
                 p = programs.get(row["key"])
@@ -3563,7 +3578,8 @@ def planned_login_work(problem, allocation, fresh_logins):
                             if any(route["account"] == account for route in
                                    routes_for(p, ladder, problem["windows"], block)
                                    if route["seat"] == seat.get("seat")):
-                                hours += duration * work_factor(p, row, ladder, seat, roles)
+                                hours += duration * work_factor(p, row, ladder, seat, roles) * (
+                                    duty if ladder == "implementers" else 1)
             if hours > 0:
                 work[pool][label] = work[pool].get(label, 0) + hours
     fleet = ChatGPTFleet(problem)
@@ -3581,11 +3597,13 @@ def planned_login_work(problem, allocation, fresh_logins):
                 continue
             duration = (problem["periods"][0]["end"] - problem["now"]) / 3600
             hours = 0
+            duty = importlib.import_module("oc_allocator_demand").applied_duty(p)
             for ladder, chosen, block, roles in allocation_groups(p, p["current"]):
                 for seat in chosen if isinstance(chosen, list) else [chosen]:
                     if any(route["pool"] == "chatgpt" for route in routes_for(
                             p, ladder, problem["windows"], block) if route["seat"] == seat.get("seat")):
-                        hours += duration * work_factor(p, p["current"], ladder, seat, roles)
+                        hours += duration * work_factor(p, p["current"], ladder, seat, roles) * (
+                            duty if ladder == "implementers" else 1)
             if hours > 0:
                 label = account.split(":", 1)[-1]
                 work["chatgpt"][label] = work["chatgpt"].get(label, 0) + hours
@@ -4223,7 +4241,7 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins rules and previews before deciding then rechecks capped seats after stability and overrides; handoff slots remain booked and login notices share one changed-set Manager message.,
+#   comment=Joins rules and previews then rechecks capped seats; records zero-inclusive demand exposure after final starts using every observed program identity and passes resolved figures to the cockpit without changing compiled programs.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
     """Commit spend and structured Extras with actionable starts and local forced changes.
@@ -4233,6 +4251,9 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     and Manager notices speak as Seat allocator. Definite not-sent steers do
     not apply their intentions; crash is a test-only hook.
     Saved waits retain the decider's binding account when a route was closed.
+    Each adapted program records one exposure entry, including zero, with the
+    final proposed lines and a live session of any role matched by key, compiled
+    root or saved started root, exactly as observe does; no sidecar is written.
     """
     state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
     prices["running"] = copy.deepcopy(running)
@@ -4240,7 +4261,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
         if not p.get("program"):
             old_key = p["key"]
             p["key"] = "queue:" + digest({"words": p["words"], "start": p.get("start")})
-            for name in ("programs", "spend"):
+            for name in ("programs", "spend", "demand"):
                 if old_key in prices.get(name, {}):
                     prices[name][p["key"]] = prices[name].pop(old_key)
     history = attempted_actions(directory)
@@ -4283,6 +4304,9 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
         f"{w['id']}: stale or past-reset reading; unmeasured for this look, no decision uses it"
         for w in problem["windows"] if window_stale(w, now))
     allocation["notes"].extend(f"{p['words']}: {note}" for p in problem["programs"] for note in p.get("notes", []))
+    allocation["needs_you"].extend(
+        f"{p['words']}: its demand section is unreadable ({p['demand_error']}); planned as today until it is fixed"
+        for p in problem["programs"] if p.get("demand_error"))
     allocation["notes"].extend(f"Unresolved seat: {entry.get('entry')} in {entry.get('where')}"
                                 for entry in programs.get("unresolved", []))
     if programs.get("statements_read_at") is not None:
@@ -4453,7 +4477,14 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
             raise
         renderer = fallback_render
         used_cockpit = False
-    cockpit = renderer(allocation, state, programs)
+    cockpit_programs = programs
+    resolved_demand = {p["key"]: p["demand"] for p in problem["programs"] if "demand" in p}
+    if resolved_demand:
+        cockpit_programs = copy.deepcopy(programs)
+        for p in cockpit_programs["programs"]:
+            if p["key"] in resolved_demand:
+                p["demand"] = copy.deepcopy(resolved_demand[p["key"]])
+    cockpit = renderer(allocation, state, cockpit_programs)
     if not used_cockpit and (state["mode"] == "dry_run" or state.get("frozen")):
         cockpit = cockpit.rstrip() + "\n\n" + record["paragraph"] + "\n"
     (Path(directory) / "cockpit.txt").write_text(cockpit, encoding="utf-8")
@@ -4461,6 +4492,20 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     atomic_json(path, record)
     if crash:
         crash("before_state")
+    final_rows = {row["key"]: row for row in allocation["programs"]}
+    compiled_roots = {p["key"]: p.get("program") for p in programs["programs"]}
+    for p in problem["programs"]:
+        if "demand" not in p:
+            continue
+        saved = state["programs"][p["key"]]
+        row = final_rows[p["key"]]
+        roots = {p["key"], compiled_roots.get(p["key"]), saved.get("started_root")}
+        live = any(session.get("program") and session.get("program") in roots
+                   for session in running.get("sessions", []))
+        lines = row["lines"] if row["state"] in {"running", "starting"} and live else 0
+        timeline = saved.setdefault("demand_exposure", [])
+        timeline.append([now, lines])
+        saved["demand_exposure"] = [entry for entry in timeline if entry[0] >= now - 14 * 86400]
     atomic_json(Path(directory) / "state.json", state)
     return record, state, cockpit
 
@@ -4469,13 +4514,15 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
 #   id=oc-allocator-loop@read_telemetry,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads the caller's overlapped call interval and Stage 1 reports with B's long-window fit on one read-only snapshot; preserves call ids for the allocator-owned debit cursor.,
+#   comment=Reads overlapped calls and Stage 1 reports on one read-only snapshot; adapted programs alone receive the fourteen-day demand report with their recorded exposure and attributed roles.,
 # ]
-def read_telemetry(programs, since, now):
+def read_telemetry(programs, since, now, *, exposure=None):
     """Only Stage 1 functions query and price the read-only ledger.
 
     [ap:MSRRLF] permits B's private priced-cell seam until it gains a public
     function: overlapped calls retain their ids and use the long-window quota fit.
+    Demand uses the same snapshot and each compiled block's own priors and
+    constants. Before its telemetry reader lands the adapter uses those priors.
     """
     import sqlite3
     from contextlib import closing
@@ -4486,11 +4533,28 @@ def read_telemetry(programs, since, now):
         db.execute("BEGIN")
         fits = telemetry._pool_fits(telemetry.quota_fits(db, now - 14 * 86400, now))
         cells = telemetry._priced(telemetry._rows(db, since, now), fits)
-        return {"rates": telemetry.seat_rates(db, now - 14 * 86400, now),
+        result = {"rates": telemetry.seat_rates(db, now - 14 * 86400, now),
                 "speed": telemetry.seat_speed(db, now - 14 * 86400, now),
                 "multipliers": telemetry.program_multipliers(db, now - 14 * 86400, now),
                 "priced_cells": cells,
                 "reserve": telemetry.daily_reserve(db, now - 7 * 86400, now)}
+        demand_programs = {}
+        norm = lambda value: str(value).replace("-", " ").replace("_", " ").casefold()
+        for p in programs.get("programs", []):
+            if "demand" not in p:
+                continue
+            block = p["demand"]
+            demand_programs[p["key"]] = {
+                "root": p.get("program"),
+                "primary_roles": p["ladders"].get("implementers", {}).get("roles", []),
+                "conductor_roles": next((ladder.get("roles", []) for ladder in p["ladders"].values()
+                                          if any(norm(role) == "conductor" for role in ladder.get("roles", []))), []),
+                "prior": block["prior"], "constants": block["constants"]}
+        reader = getattr(telemetry, "program_demand", None)
+        if demand_programs and reader is not None:
+            result["demand"] = reader(db, now - 14 * 86400, now,
+                                      programs=demand_programs, exposure=exposure or {})
+        return result
 
 
 def read_statements(directory):
@@ -4507,10 +4571,10 @@ def read_statements(directory):
 #   id=oc-allocator-loop@read_live,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads live or fixture inputs with all capped-session observations for the problem join and labelled ChatGPT priors; native spend keeps its account attribution and overlapped cursor.,
+#   comment=Reads live or fixture inputs and passes adapted programs their saved exposure and started roots; the preview still precedes measured options and native spend keeps its own account attribution.,
 # ]
 def read_live(args, state):
-    """Join inputs with labelled same-plan priors and the unchanged native ledger cursor."""
+    """Join native inputs and demand exposure without mutating compiled programs or state."""
     now = args.now if args.now is not None else time.time()
     statements = read_json(args.statements) if args.statements else None
     if args.programs:
@@ -4525,7 +4589,20 @@ def read_live(args, state):
     else:
         import sqlite3
         try:
-            prices = read_telemetry(programs, state.get("last_look_at", now) - SPEND_OVERLAP_SECONDS, now)
+            adapted_programs = [p for p in programs["programs"] if "demand" in p]
+            if adapted_programs:
+                telemetry_programs = copy.deepcopy(programs)
+                exposure = {}
+                for p in telemetry_programs["programs"]:
+                    if "demand" in p:
+                        saved = state.get("programs", {}).get(p["key"], {})
+                        p["program"] = saved.get("started_root") or p.get("program")
+                        exposure[p["key"]] = copy.deepcopy(saved.get("demand_exposure", []))
+                prices = read_telemetry(
+                    telemetry_programs, state.get("last_look_at", now) - SPEND_OVERLAP_SECONDS,
+                    now, exposure=exposure)
+            else:
+                prices = read_telemetry(programs, state.get("last_look_at", now) - SPEND_OVERLAP_SECONDS, now)
         except (sqlite3.Error, OSError) as exc:
             prices = {"notes": [f"telemetry unreadable: {exc}; rates stay unmeasured and nothing pauses for it"]}
     try:

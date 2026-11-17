@@ -8,6 +8,8 @@ visible. API dollars are the ledger's list-price proxy, not subscription bills.
 seat_rates(..., cells=[{role, model, level, provider, account, band}]) also prices
 requested cells with no history. Fallbacks are always labelled unmeasured.
 program_multipliers returns A, the unadjusted fleet forecast F, k and m together.
+program_demand reads each compiled demand prior and its exposure timeline on the
+caller's snapshot. Only the separate one-off derivation computes word values.
 Stage 2 can explicitly store that result in its own allocator database using
 store_multiplier_snapshot; none of the CLI paths writes, even to a fixture DB.
 """
@@ -929,6 +931,138 @@ def derive_demand_language(db):
                                 "population": quick}}
 
 
+def _demand_exposure(timeline, since, until):
+    """Build the allocator's half-hour exposure segments, never filling a gap."""
+    entries = sorted(((float(t), float(lines)) for t, lines in timeline), key=lambda pair: pair[0])
+    first = next((t for t, lines in entries if lines > 0), None)
+    start = max(since, first) if first is not None else until
+    segments = []
+    for index, (t, lines) in enumerate(entries):
+        end = min(until, t + 1800, entries[index + 1][0] if index + 1 < len(entries) else until)
+        a, b = max(start, t), end
+        if lines > 0 and b > a:
+            segments.append((a, b, lines))
+    return start, segments, entries[-1][1] if entries else 0
+
+
+def _demand_exposure_hours(segments, start, end, *, until=None, conductor=False):
+    total = 0.0
+    for a, b, lines in segments:
+        a, b = max(a, start), min(b, end)
+        if b > a:
+            total += (1 if conductor else lines) * (
+                _weighted_hours(a, b, until) if until is not None else (b - a) / 3600)
+    return total
+
+
+# @beacon[
+#   id=allocator-telemetry@program_demand,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Measures each adapted program's duty burst Conductor figure and stateless guard from native equivalent hours and exposed looks on the caller's read-only snapshot; primary idle gaps and unexposed time are not evidence.,
+# ]
+def program_demand(db, since, until, *, programs, exposure) -> dict:
+    """Rev 3 demand figures before the guard, with one exposed day of prior.
+
+    Words and constants come only from each compiled block. Missing program
+    inputs leave that program on its prior through the caller, not an exception
+    that loses every program's telemetry. No report is cached between looks.
+    """
+    selected = {}
+    for key in sorted(programs):
+        try:
+            program = programs[key]
+            prior, constants = program["prior"], program["constants"]
+            values = {name: float(prior[name]) for name in ("d", "d90", "conductor")}
+            values["label"] = prior["label"]
+            numbers = {name: float(constants[name]) for name in (
+                "burst_floor_hours", "burst_window_hours", "conductor_min",
+                "duty_min", "idle_split_hours", "prior_weight_days")}
+            primary = {_demand_role(r) for r in program["primary_roles"]}
+            conductor = {_demand_role(r) for r in program["conductor_roles"]}
+            selected[key] = (program.get("root"), primary, conductor, values, numbers)
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not selected:
+        return {}
+    _, runs, rates, multipliers, _ = _demand_inputs(db, since, until)
+    report = {}
+    for key, (root, primary_roles, conductor_roles, prior, constants) in selected.items():
+        primary = [_demand_equivalents(stretch, rates, multipliers, until)
+                   for run in runs if root and run["program"] == root and
+                   _demand_role(run["role"]) in primary_roles
+                   for stretch in _demand_stretches(run, constants["idle_split_hours"], until)]
+        conductors = [_demand_equivalents(run, rates, multipliers, until)
+                      for run in runs if root and run["program"] == root and
+                      _demand_role(run["role"]) in conductor_roles]
+        first, segments, last = _demand_exposure(exposure.get(key, []), since, until)
+        e = _demand_exposure_hours(segments, first, until, until=until)
+        ec = _demand_exposure_hours(segments, first, until, until=until, conductor=True)
+        days = ec / 24
+        h = _demand_window_hours(primary, first, until, weighted=True)
+        hc = _demand_window_hours(conductors, first, until, weighted=True)
+        prior_days = constants["prior_weight_days"]
+        e0, ec0 = (prior_days * e / days, prior_days * ec / days) if days else (0, 0)
+        duty = min(1, max(constants["duty_min"], (h + prior["d"] * e0) / (e + e0) if e else prior["d"]))
+        conductor = min(1, max(constants["conductor_min"],
+                              (hc + prior["conductor"] * ec0) / (ec + ec0) if ec else prior["conductor"]))
+        window = constants["burst_window_hours"] * 3600
+        windows = []
+        for s in range(math.ceil(first / 3600) * 3600, math.floor((until - window) / 3600) * 3600 + 1, 3600):
+            ew = _demand_exposure_hours(segments, s, s + window)
+            if ew >= 1:
+                hw = _demand_window_hours(primary, s, s + window)
+                windows.append((min(1, hw / ew), _weight(s + window, until)))
+        q, n = _weighted_quantile(windows, .9), len(windows)
+        burst = min(1, max(duty, (n * (q if q is not None else 0) + 24 * prior_days * prior["d90"]) /
+                               (n + 24 * prior_days)))
+        g = _demand_window_hours(primary, until - window, until)
+        threshold = max(max(burst, duty) * last * constants["burst_window_hours"],
+                        constants["burst_floor_hours"] * last)
+        label = "measured" if days >= 1 else prior["label"]
+        report[key] = {"duty": duty, "duty_label": label, "burst": burst, "burst_label": label,
+                       "conductor": conductor, "conductor_label": label,
+                       "guard": {"tripped": g > threshold, "last_6h_line_hours": g,
+                                 "threshold_line_hours": threshold},
+                       "evidence": {"exposure_line_hours": e, "evidence_days": days, "windows": n},
+                       "measures": {"H": h, "Hc": hc, "Ec": ec, "q": q, "L_last": last}}
+    return report
+
+
+def _demand_state_inputs(program_filter):
+    """Read the latest small problem and state, never the full look record."""
+    from oc_allocator_compile import state_dir
+    directory = state_dir()
+    try:
+        state = json.loads((directory / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}
+    allocation = state.get("last_allocation")
+    if not allocation:
+        return {}, {}
+    path = Path(allocation)
+    if not path.is_absolute():
+        path = directory / path
+    try:
+        problem = json.loads(path.with_suffix(".problem.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}
+    programs, exposure = {}, {}
+    for program in problem.get("programs", []):
+        demand = program.get("demand")
+        key, root = program.get("key"), program.get("program")
+        if not demand or not key or (program_filter and program_filter not in (key, root)):
+            continue
+        ladders = program.get("ladders", {})
+        conductor_roles = next((ladder.get("roles", []) for ladder in ladders.values()
+                                if any(_demand_role(r) == "conductor" for r in ladder.get("roles", []))), [])
+        programs[key] = {"root": root, "primary_roles": ladders.get("implementers", {}).get("roles", []),
+                         "conductor_roles": conductor_roles, "prior": demand.get("prior", {}),
+                         "constants": demand.get("constants", {})}
+        exposure[key] = state.get("programs", {}).get(key, {}).get("demand_exposure", [])
+    return programs, exposure
+
+
 def _daily(db, since, until, *, outside=False):
     fits = _pool_fits(quota_fits(db, since, until))
     calls = _priced(_rows(db, since, until), fits)
@@ -1040,7 +1174,21 @@ def store_multiplier_snapshot(db, report):
 
 def _render(report, kind):
     lines = [f"ALLOCATOR TELEMETRY · {kind} · {report['since']} to {report['until']}"]
-    if kind == "rates":
+    if kind == "demand":
+        for key, row in sorted(report["programs"].items()):
+            guard = row["guard"]
+            lines.append(
+                f"{key} · duty {row['duty']:.4g} ({row['duty_label']}, "
+                f"{row['evidence']['evidence_days']:.3g} evidence days) · "
+                f"burst {row['burst']:.4g} ({row['burst_label']}) · "
+                f"the Conductor figure {row['conductor']:.4g} ({row['conductor_label']})" +
+                (f" · the guard tripped: {guard['last_6h_line_hours']:.3g} line-hours in the last "
+                 f"six hours exceed {guard['threshold_line_hours']:.3g}; planned as flat_out."
+                 if guard["tripped"] else ""))
+        if not report["programs"]:
+            lines.append("No matching program carries a demand: section." if report.get("program_filter") else
+                         "No program carries a demand: section yet.")
+    elif kind == "rates":
         lines.append("role | seat | pool | context | label | seat-hours | pooled units/h | median units/h | pooled API USD/h")
         for r in report["rows"]:
             lines.append(" | ".join(map(str, (r["role"], r["seat"], r["pool"], r["band"], r["label"],
@@ -1089,7 +1237,7 @@ def _render(report, kind):
 #   id=allocator-telemetry@_command,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Opens one explicit read-only SQLite snapshot for rates speed multipliers costs reserve blocks or the fixed demand derivation without invoking the ledger's migrating connection owner.,
+#   comment=Opens one explicit read-only SQLite snapshot for rates speed multipliers costs reserve blocks or fresh demand figures and the separate fixed derivation; demand reads only state and the small latest problem.,
 # ]
 def _command(args):
     from oc_usage_db import stamp
@@ -1106,9 +1254,11 @@ def _command(args):
             readers = {"rates": seat_rates, "speed": seat_speed, "blocks": role_blocks,
                        "multipliers": program_multipliers, "costs": program_daily_costs, "reserve": daily_reserve}
             if args.figure == "demand":
-                report = (derive_demand_language(db) if args.derive else
-                          _report("demand", since, until, programs={},
-                                  notes=["No program carries a demand: section yet."]))
+                if args.derive:
+                    report = derive_demand_language(db)
+                else:
+                    programs, exposure = _demand_state_inputs(args.program)
+                    report = program_demand(db, since, until, programs=programs, exposure=exposure)
             else:
                 report = readers[args.figure](db, since, until)
     except (sqlite3.Error, OSError, ValueError) as exc:
@@ -1116,8 +1266,10 @@ def _command(args):
         print(f"oc.sh allocator telemetry: {exc}", file=sys.stderr)
         return 2
     as_json = args.json or (args.figure == "demand" and args.derive)
+    rendered = (_report("demand", since, until, programs=report, program_filter=args.program)
+                if args.figure == "demand" and not args.derive else report)
     print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) if as_json else
-          _render(report, args.figure), end="\n" if as_json else "")
+          _render(rendered, args.figure), end="\n" if as_json else "")
     return 0
 
 
@@ -1125,11 +1277,11 @@ def _command(args):
 #   id=allocator-telemetry@add_verb,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Registers allocator telemetry rates speed multipliers costs reserve blocks and demand with its fixed derivation as additive read-only verbs; existing pools and usage_db rates are unchanged.,
+#   comment=Registers allocator telemetry rates speed multipliers costs reserve blocks and fresh demand with a program filter or fixed derivation as additive read-only verbs; existing pools and usage_db rates are unchanged.,
 # ]
 def add_verb(verbs, read_options):
     """The Stage 1 verb hook; no solver dependency or live read at import time."""
-    parser = verbs.add_parser("telemetry", help="read-only prices, speed, program costs and the daily reserve")
+    parser = verbs.add_parser("telemetry", help="read-only prices, speed, program costs, daily reserve and demand")
     parser.add_argument("figure", choices=("rates", "speed", "multipliers", "costs", "reserve", "blocks", "demand"))
     parser.add_argument("--program", help="one program key or root for the demand figure")
     parser.add_argument("--derive", action="store_true", help="derive the fixed demand words and quick Conductor prior as JSON")
