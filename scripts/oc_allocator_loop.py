@@ -3813,7 +3813,7 @@ def fallback_render(allocation, state, programs):
 
 
 def _decide_once(problem, last, *, fresh_logins, time_limit):
-    """One existing solver/fill pass, with the caller's remaining look budget."""
+    """Use the remaining budget and preserve a native funding wait's actual bucket or window."""
     try:
         module = importlib.import_module("oc_allocator_plan")
     except ModuleNotFoundError as exc:
@@ -3825,6 +3825,12 @@ def _decide_once(problem, last, *, fresh_logins, time_limit):
     if answer.get("schema") == "seat-allocation/2":
         for row in answer["programs"]:
             p = next((p for p in problem["programs"] if p["key"] == row["key"]), None)
+            funding = answer.get("solver", {}).get("forced_activity_yields", {}).get(row["key"], {})
+            if (p is not None and row["state"] == "waiting" and not row.get("lines") and
+                    any(item["to"] == 0 for item in funding.values())):
+                if p["state"] in {"running", "paused"}:
+                    row["state"] = "paused"
+                continue
             if (p is not None and row["state"] == "waiting" and not row.get("lines") and
                     p.get("rule", {}).get("closed_routes") and p["state"] in {"running", "paused"}):
                 wait = allocation_wait(p, problem["windows"], problem["now"])
