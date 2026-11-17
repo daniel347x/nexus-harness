@@ -312,6 +312,30 @@ def test_display18_loop_times_are_local_without_changing_notice_identity(tmp_pat
         time.tzset()
 
 
+def test_display18_manager_clear_times_are_local_without_rewriting_the_saved_item(tmp_path, monkeypatch):
+    import time
+    old = {"text": "The login resets at 2026-11-17 02:45:40 UTC.", "signature": {"kind": "old"}}
+    record = {"look": 1794883540, "allocation": {"mode": "dry_run", "needs_you": []}, "actions": []}
+    state = loop.initial_state()
+    state["last_manager_notice"] = {"schema": "allocator-manager-notice/1", "recommendations": {"old": old}}
+    def record_action(record, path, action, **kwargs):
+        action["receipt"] = {"delivery_state": "delivered"}
+        record["actions"].append(copy.deepcopy(action))
+    monkeypatch.setattr(loop, "record_action", record_action)
+    try:
+        with monkeypatch.context() as local:
+            local.setenv("TZ", "America/New_York")
+            time.tzset()
+            loop.flush_manager_notices(record, tmp_path / "look.json", state)
+            action = record["actions"][0]
+            assert "Mon 16 Nov 21:45 EST" in action["text"] and "UTC" not in action["text"]
+            assert action["changes"] == {"new": [], "changed": [], "cleared": ["old"]}
+            assert action["at"] == 1794883540
+            assert old["text"] == "The login resets at 2026-11-17 02:45:40 UTC."
+    finally:
+        time.tzset()
+
+
 def test_selected_entry_without_start_yields_pool_to_next(real_pace_fixture, tmp_path, monkeypatch):
     f = real_pace_fixture
     duplicate_program(f)

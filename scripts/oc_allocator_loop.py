@@ -2466,10 +2466,11 @@ def remember_manager_notice(state, action):
 #   id=oc-allocator-loop@flush_manager_notices,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Sends at most one session-less Manager message for a changed recommendation set; lists only new changed or cleared items and recovers attempted sets without retrying.,
+#   comment=Sends one changed-set Manager message with local labelled times even for cleared legacy items; signatures and attempted-set recovery remain unchanged with no retry.,
 # ]
 def flush_manager_notices(record, path, state, history=(), *, crash=None):
-    """Diff the complete current set, journal one batch, then remember its receipt."""
+    """Diff the unchanged recommendation set and render its one message in local time."""
+    from oc_allocator_cockpit import _local_times
     for action in history:
         if action["kind"] == "manager_notice":
             remember_manager_notice(state, action)
@@ -2491,7 +2492,7 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
                 lines.append(heading + ":")
                 lines.extend("- " + entries[key]["text"] for key in keys)
         sequence = (last.get("sequence") or 0) + 1
-        text = "\n".join(lines)
+        text = _local_times("\n".join(lines))
         action = {
             "id": digest({"recommendations": {key: value["signature"] for key, value in current.items()},
                           "previous": last.get("id"), "sequence": sequence}),
