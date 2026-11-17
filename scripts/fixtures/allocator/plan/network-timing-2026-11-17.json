@@ -1,0 +1,120 @@
+{
+  "schema": "allocator-network-timing-receipt/1",
+  "record": "[ap:NXNPYP]",
+  "source_commit": "901bcfedff145d42a39d4bc9f725396a2d0453e6",
+  "source_tree": "378cb1f84a3152b004c958d8f49251cc06a260e2",
+  "plan_module_sha256": "8090326be890693ebeccaa76ec2e0ab0d9cf50122a8129791830f318bc3c15ec",
+  "environment": {"highspy": "1.16.0", "numpy": "2.5.5", "threads": 1},
+  "runs_per_case": 1,
+  "concurrency": "Two separate processes, one R2-on sequence and one R2-off sequence.",
+  "budget_seconds": 300,
+  "whole_line_mip_gap": 0.01,
+  "basis": "The frozen real look and the reframing study's clones. All-role loads use network-acceptance.json guesses, including 0.02 for otherwise missing support eta. These are not new production telemetry.",
+  "proof": "Every required continuous-plan criterion was proved. Every whole-line answer was accepted under the unchanged one-percent incumbent policy. Native Optimal at a nonzero MIP gap is not relabelled as a 1e-6 proof.",
+  "phase_order": ["buckets", "primary value", "expiry", "ties (folded)"],
+  "stage_timing_columns": ["build_seconds", "total_seconds", "buckets_seconds", "primary_value_seconds", "expiry_seconds", "ties_seconds"],
+  "native_terminations": "All required phases returned native Optimal. Per-row fields retain optional tie terminations; whole-line phase gaps below retain the distinction between proved and best_found.",
+  "raw_receipts": ["timing-r2-on.jsonl", "timing-r2-off.jsonl"],
+  "rows": [
+    {
+      "case": "real", "r2": true, "wall_seconds": 13.916, "peak_rss_mb": 129.2,
+      "plan_columns": 10965, "look_columns": 1215,
+      "plan_seconds": [4.5296, 5.4452, 0.1637, 0.0805, 0.5065, 0.1456],
+      "look_seconds": [4.3678, 7.8234, 0.5404, 0.9898, 0.9110, 1.0119],
+      "plan_tie_native": "Optimal", "look_tie_native": "Optimal",
+      "look_phase_gaps": [0.0012566372, 0.0078692819, 0.0, 0.0000546213],
+      "inputs_sha256": "f1f11ce990d4d22d3d7abb642699ab9afb27c6c326e246b7aed44ba79a659103",
+      "answer_sha256": "fbf65f1449dd07c4a430e68dc373fac38dbbd7d902f31e78a3972a18621820fe"
+    },
+    {
+      "case": "real,priced:real", "r2": true, "wall_seconds": 21.777, "peak_rss_mb": 188.3,
+      "plan_columns": 32856, "look_columns": 2056,
+      "plan_seconds": [5.1643, 9.0748, 0.6963, 0.3048, 2.4286, 0.4152],
+      "look_seconds": [5.1010, 12.2341, 1.9221, 1.5203, 1.7623, 1.9246],
+      "plan_tie_native": "Optimal", "look_tie_native": "Optimal",
+      "look_phase_gaps": [0.0085204879, 0.0043391707, 0.0, 0.0],
+      "inputs_sha256": "09ccd91af77062c0e75908f56374691fea51c24b22ee4351e38edf8230b0f5de",
+      "answer_sha256": "635e5077cb3c425477b99e0bf1cb56b6a95ab05f784c5ffbb7408fd36cdc8ff2"
+    },
+    {
+      "case": "c6,priced:real", "r2": true, "wall_seconds": 40.925, "peak_rss_mb": 377.1,
+      "plan_columns": 96992, "look_columns": 4592,
+      "plan_seconds": [5.9218, 26.6778, 2.5717, 3.8363, 10.5887, 3.5595],
+      "look_seconds": [5.8509, 13.6942, 0.6359, 0.5433, 3.4783, 3.1791],
+      "plan_tie_native": "Optimal", "look_tie_native": "Optimal",
+      "look_phase_gaps": [0.0021676181, 0.0009485991, 0.0086245085, 0.0061335032],
+      "inputs_sha256": "e48c5e4df6c9d94d258f60e438ad3da3ee3f12d8ffd0cea473c4d56bab52f3fe",
+      "answer_sha256": "1c1cf784f0eb56e2404044ed1a68dacc66a981fc1fb089c444967ab19272a64b"
+    },
+    {
+      "case": "c12,priced:real", "r2": true, "wall_seconds": 96.639, "peak_rss_mb": 641.8,
+      "plan_columns": 193982, "look_columns": 9182,
+      "plan_seconds": [20.6822, 72.0385, 6.2329, 7.7774, 26.0721, 10.8585],
+      "look_seconds": [21.3353, 23.5340, 0.4201, 0.2722, 0.5331, 0.9594],
+      "plan_tie_native": "Time limit reached", "look_tie_native": "Optimal",
+      "look_phase_gaps": [0.0000000169, 0.0003378962, 0.0044390876, 0.0000755950],
+      "inputs_sha256": "4126448eb07eba567d8a3fb8375c5392092a831e454233601e69b7a812cf88b5",
+      "answer_sha256": "4a861eb0ffcdc27b583b79cea9b85b4d6d864a64b89a7ced3885675fe083e5eb"
+    },
+    {
+      "case": "c20,priced:real", "r2": true, "wall_seconds": 224.588, "peak_rss_mb": 1006.0,
+      "plan_columns": 323302, "look_columns": 15302,
+      "plan_seconds": [53.7367, 142.4514, 10.7142, 14.5409, 52.7863, 9.9849],
+      "look_seconds": [62.1342, 80.5017, 1.3465, 1.3641, 5.6000, 10.0322],
+      "plan_tie_native": "Time limit reached", "look_tie_native": "Time limit reached",
+      "look_phase_gaps": [0.0000785282, 0.0001034553, 0.0060410957, 0.0772784421],
+      "inputs_sha256": "09b7f3a20eb494e17ddee9f4e10b18c9d0e3da287f9501ca16d46f638c523ce6",
+      "answer_sha256": "399a3d7a44b19407c9ffb4ffd585fcbd18c980c2e5c2052740332e34e20e6f8d"
+    },
+    {
+      "case": "real", "r2": false, "wall_seconds": 17.001, "peak_rss_mb": 163.0,
+      "plan_columns": 28229, "look_columns": 1879,
+      "plan_seconds": [4.5272, 7.1437, 0.3503, 0.1705, 1.6309, 0.4198],
+      "look_seconds": [4.2462, 9.1944, 0.8065, 1.3543, 1.4752, 1.3092],
+      "plan_tie_native": "Optimal", "look_tie_native": "Optimal",
+      "look_phase_gaps": [0.0067703722, 0.0026239050, 0.0000468918, 0.0064959200],
+      "inputs_sha256": "f1f11ce990d4d22d3d7abb642699ab9afb27c6c326e246b7aed44ba79a659103",
+      "answer_sha256": "a751bd2c160678727b728bc6e696a007341f2f49c0c9a29388cf94588f7fdd2a"
+    },
+    {
+      "case": "real,priced:real", "r2": false, "wall_seconds": 23.047, "peak_rss_mb": 210.3,
+      "plan_columns": 37744, "look_columns": 2244,
+      "plan_seconds": [5.3379, 10.0138, 0.7258, 0.3804, 2.7963, 0.6987],
+      "look_seconds": [5.2752, 12.5733, 1.7066, 1.8542, 2.2407, 1.4931],
+      "plan_tie_native": "Optimal", "look_tie_native": "Optimal",
+      "look_phase_gaps": [0.0098749086, 0.0091406628, 0.0099932932, 0.0072294308],
+      "inputs_sha256": "09ccd91af77062c0e75908f56374691fea51c24b22ee4351e38edf8230b0f5de",
+      "answer_sha256": "f8683a51d1779c16fbe60445e46df848ecd088a4ca40d4b945f7dd2d23c19751"
+    },
+    {
+      "case": "c6,priced:real", "r2": false, "wall_seconds": 46.448, "peak_rss_mb": 421.0,
+      "plan_columns": 111656, "look_columns": 5156,
+      "plan_seconds": [5.8661, 32.9968, 2.8471, 4.9314, 12.8150, 6.3165],
+      "look_seconds": [5.7089, 12.8503, 0.6215, 0.9813, 2.3745, 3.1558],
+      "plan_tie_native": "Optimal", "look_tie_native": "Optimal",
+      "look_phase_gaps": [0.0007565919, 0.0032319604, 0.0021920903, 0.0061334285],
+      "inputs_sha256": "e48c5e4df6c9d94d258f60e438ad3da3ee3f12d8ffd0cea473c4d56bab52f3fe",
+      "answer_sha256": "d0d790d0a648d1d7441a38ab8a7ceabbad4719bfe4e6c75300300fbad215abf4"
+    },
+    {
+      "case": "c12,priced:real", "r2": false, "wall_seconds": 107.242, "peak_rss_mb": 708.3,
+      "plan_columns": 223310, "look_columns": 10310,
+      "plan_seconds": [19.3228, 83.3111, 6.5362, 12.1808, 34.0163, 10.7928],
+      "look_seconds": [20.7443, 22.9810, 0.4083, 0.4617, 0.8134, 0.5372],
+      "plan_tie_native": "Time limit reached", "look_tie_native": "Optimal",
+      "look_phase_gaps": [0.0000000169, 0.0000000173, 0.0001436095, 0.0003260597],
+      "inputs_sha256": "4126448eb07eba567d8a3fb8375c5392092a831e454233601e69b7a812cf88b5",
+      "answer_sha256": "d18be383d6a0713e3adc155bc26ea08370afd18fc26ab04ecc67c5939ec4ce54"
+    },
+    {
+      "case": "c20,priced:real", "r2": false, "wall_seconds": 269.360, "peak_rss_mb": 1186.6,
+      "plan_columns": 372182, "look_columns": 17182,
+      "plan_seconds": [52.8877, 188.1714, 11.3603, 19.4217, 93.6243, 10.0561],
+      "look_seconds": [57.4603, 79.2488, 1.7295, 2.3438, 7.6573, 10.0306],
+      "plan_tie_native": "Time limit reached", "look_tie_native": "Time limit reached",
+      "look_phase_gaps": [0.0000326609, 0.0001007003, 0.0098434185, 0.0062858854],
+      "inputs_sha256": "09b7f3a20eb494e17ddee9f4e10b18c9d0e3da287f9501ca16d46f638c523ce6",
+      "answer_sha256": "ca03e1ca5cb6d0196fbb4bcc6d3be47de004a8e6cdd61b628e88cc03bed8e011"
+    }
+  ]
+}
