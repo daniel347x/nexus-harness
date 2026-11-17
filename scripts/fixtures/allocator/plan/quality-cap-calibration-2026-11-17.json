@@ -87,6 +87,17 @@
     "failure_detail": "The continuous plan could not certify the required answer: Independent feasibility check failed",
     "worst_balance_residual": 0.0000010730339976561254,
     "retained_balance_tolerance": 0.0000001,
+    "raw_and_polished_violation_lists_identical": true,
+    "polish_changed_column_count": 3,
+    "largest_polish_change": 0.0000000000000236,
+    "diagnosis": "All rejecting future balance witnesses were already in the raw native point. Polish changed only three period-zero quantities by at most about 2.4e-14. Witness row scales are 1, so the explicit row normalization did not amplify them. Internal solver scaling or numerical conditioning remains a hypothesis, not a proved cause.",
+    "fallback_replay": {
+      "scope": "Cold frozen problem with no previous allocation; cached measured solver rejection, followed by the real merged rule fill and cockpit. No live commands or live input I/O.",
+      "decider": "greedy",
+      "running_lines": [2, 1, 2, 1, 2, 1],
+      "fallback_and_render_seconds": 10.892669382039458,
+      "combined_frozen_pipeline_seconds": 573.0068693820394
+    },
     "note": "No allocation was published. The existing API reports timeout for this uncertified answer, but the 600-second deadline did not expire. No tolerance, retry, phase floor or fallback was changed to force acceptance.",
     "answer_sha256": "727be31bf6923aad434f048227ce8daf967ce7fb0a359fca99e03cd9cceaf741"
   },
