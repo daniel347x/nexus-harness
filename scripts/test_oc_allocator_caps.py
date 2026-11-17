@@ -196,3 +196,15 @@ def test_capped24_immediate_undo_uses_the_same_cap_owner(tmp_path, monkeypatch):
     after = loop.read_json(tmp_path / "state.json")["programs"]["[ap:CAP4]"]
     assert after["pinned_allocation"]["seats"]["conductor"]["seat"] == SPEC["opus"]
     assert after["seats"]["conductor"]["seat"] == SPEC["opus"]
+
+
+def test_capped24_explicit_account_routes_keep_the_pool_cap(tmp_path, monkeypatch):
+    f, state = capped_look()
+    for p in f["programs"]["programs"]:
+        p["ladders"]["conductor"]["seats"][0]["routes"][0]["pool"] = "kimi:main"
+    pr = loop.build_problem(f["windows"], f["programs"], f["prices"], state, f["now"])
+    route = loop.routes_for(pr["programs"][4], "conductor", pr["windows"])[0]
+    assert route["pool"] == "kimi"
+    assert not loop.FillRoom(pr).take(pr["programs"][4], "conductor", route, 6)[0]
+    record, _, _ = run(f, state, tmp_path, monkeypatch, solver=False)
+    assert seats(record).count(SPEC["kimi"]) == 4

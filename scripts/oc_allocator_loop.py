@@ -1087,8 +1087,9 @@ def routes_for(p, ladder, windows, block=None):
             accounts = sorted({w["account"] for w in matching}) or [route.get("pool")]
             for account in accounts:
                 expiry = login_expiry(matching, account)
+                pool = next((w["pool"] for w in matching if w["account"] == account), route.get("pool"))
                 rows.append({**seat, "agent": route["agent"], "account": account,
-                             "pool": route.get("pool"), "_order": order, "_expiry": expiry})
+                             "pool": pool, "_order": order, "_expiry": expiry})
     return sorted(rows, key=lambda s: (-s["q"], s["_expiry"],
                                       -p.get("speed", {}).get(s["seat"], 1), s["_order"], s["agent"],
                                       str(s["account"])))
@@ -1169,7 +1170,7 @@ def standing_allocation(p, current):
 #   id=oc-allocator-loop@FillRoom,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps capped departures booked and scoped pace pool-wide; explicit model unavailability filters new routes while missing or stale facts stay open and native walls still bind.,
+#   comment=Keeps capped departures booked and scoped pace pool-wide; explicit model unavailability filters working and dormant choices while missing or stale facts stay open and native walls bind.,
 # ]
 class FillRoom:
     """Keep captured native bookings separate from the one fresh ChatGPT account lock."""
@@ -1223,20 +1224,20 @@ class FillRoom:
                                     for key in base.keys() | self.cap_taken.keys() if key[2] == pool)
 
     def take(self, p, ladder, seat, hours, *, slots=1, extra=False, cap_key=None):
-        # A dormant support choice still binds quality and permission, not room.
-        if hours <= 0:
-            return True, None
         now = self.problem["now"]
-        cfg = self.problem["language"]["defaults"]
-        end = self.problem["periods"][0]["end"]
-        caps = self.problem["seat_caps"]
-        pool = seat.get("pool")
         available = importlib.import_module("allocator_windows").model_available
         unavailable = next((w for w in self.problem["windows"] if
                             w["account"] == seat.get("account") and
                             not available(w, seat["seat"], now=now)), None)
         if unavailable:
             return False, unavailable
+        # A dormant support choice still binds quality and permission, not room.
+        if hours <= 0:
+            return True, None
+        cfg = self.problem["language"]["defaults"]
+        end = self.problem["periods"][0]["end"]
+        caps = self.problem["seat_caps"]
+        pool = seat.get("pool")
         if pool == "chatgpt" and self.logins.get(pool) not in (None, seat.get("account")):
             return False, next((w for w in self.problem["windows"] if
                                 w["account"] == seat.get("account") and dated(w)), None)
@@ -1440,7 +1441,7 @@ def book_seat_caps(problem, prices):
 #   id=oc-allocator-loop@enforce_seat_caps,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Rechecks standing plus proposed capped seats after every override and explains full-pool overflow; prefers the decider choice then admitted order without lending a departing handoff slot.,
+#   comment=Rechecks actionable capped seats after every override and explains full-pool overflow; previews retain only physical standing bookings and departing handoff slots are never lent.,
 # ]
 def enforce_seat_caps(problem, allocation, *, preferred=None, fresh_logins=None):
     """One final cap authority for looks and undo; no new pause or refusal gate."""
@@ -1448,7 +1449,7 @@ def enforce_seat_caps(problem, allocation, *, preferred=None, fresh_logins=None)
     preferred = {r["key"]: r for r in (preferred or {}).get("programs", [])}
     for row in allocation["programs"]:
         p = next((p for p in problem["programs"] if p["key"] == row["key"]), None)
-        if p is None:
+        if p is None or p.get("preview_only"):
             continue
         room.release(p)
         def excess(candidate):
@@ -1490,7 +1491,7 @@ def enforce_seat_caps(problem, allocation, *, preferred=None, fresh_logins=None)
     # overridden fifth seat; read the completed fleet booking, not queue order.
     for row in allocation["programs"]:
         p = next((p for p in problem["programs"] if p["key"] == row["key"]), None)
-        if p is None or not row.get("lines"):
+        if p is None or p.get("preview_only") or not row.get("lines"):
             continue
         for ladder, chosen, block, roles in allocation_groups(p, row):
             name = "role:" + roles[0] if len(roles) == 1 and roles[0] in row.get("role_seats", {}) else ladder
@@ -2457,7 +2458,7 @@ def seat_choices(value):
 #   id=oc-allocator-loop@keep_stable,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps seat stand and payback unless a proposal relieves an active watched or hard-capped account; unrelated limits and changes keep normal stability.,
+#   comment=Keeps seat stand and payback unless a proposal relieves an active native limit or explicit model unavailability; unrelated limits and stale availability retain ordinary stability.,
 # ]
 def keep_stable(row, p, cfg, now, *, windows=()):
     """Lift stability only for pauses or work removed from forced accounts."""
@@ -3469,7 +3470,7 @@ def fallback_render(allocation, state, programs):
 #   id=oc-allocator-loop@decide,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Uses solved or fresh-fill routes and pauses exhausted overflow rows only after the decision; previews and historical closed logins never replace fresh account choices.,
+#   comment=Uses solved or fresh-fill routes and pauses exhausted overflow only after deciding; retained history cannot restore an unavailable model or a closed login and previews never choose fresh logins.,
 # ]
 def decide(problem, last, *, fresh_logins=None):
     """Accept period-zero choices; retain history only when it does not restore a closed route."""
@@ -3512,6 +3513,7 @@ def decide(problem, last, *, fresh_logins=None):
                  (None, row.get("logins", {}).get("chatgpt"))) and
                 not p["rule"].get("pause") and p["state"] != "queued" and not row.get("extras_restored") and
                 not forced_accounts(p, problem["windows"]) and
+                not forced_accounts({**p, "current": old[row["key"]]}, problem["windows"], now=problem["now"]) and
                 not capped_assignments(p, p["current"], problem["windows"]) and
                 not forbidden_assignments(p, old[row["key"]]) and not forbidden_assignments(p, p["current"])):
             # Rules still change lines; solver absence does not replace seats.
@@ -3936,7 +3938,7 @@ def read_statements(directory):
 #   id=oc-allocator-loop@read_live,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads live or fixture inputs and labels ChatGPT same-plan rate priors before evaluation; native spend retains its account attribution overlapped cursor and nonempty bootstrap interval.,
+#   comment=Reads live or fixture inputs with all capped-session observations for the problem join and labelled ChatGPT priors; native spend keeps its account attribution and overlapped cursor.,
 # ]
 def read_live(args, state):
     """Join inputs with labelled same-plan priors and the unchanged native ledger cursor."""

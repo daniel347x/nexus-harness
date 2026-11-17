@@ -340,7 +340,7 @@ def test_meter_replaces_older_estimated_ledger_calls():
 def test_window_watch_includes_pool_wide_and_scoped_limits():
     profile = [{"start": 0, "end": 30, "mean": 1, "p90": 1}]
     assert kernel(window(used=95), profile)["fits"]
-    assert kernel(window(used=95, scope="model"), profile)["rule"] == "window_watch"
+    assert kernel(window(used=95, scope="model"), profile)["fits"]
     assert kernel(window(kind="rolling_5h", used=95, resets_at=None, seconds=18000), profile)["rule"] == "window_watch"
 
 
@@ -852,7 +852,7 @@ def test_ruling2_canonical_fable_allowance_matches_prices_and_kernel(scope):
     opus = {"lines": 1, "seats": {"implementers": seats[0]}, "logins": {"claude": "third"}}
     fable = {**opus, "seats": {"implementers": seats[1]}}
     assert price.fits_now(opus, context, profiles)["fits"]
-    assert price.fits_now(fable, context, profiles)["rule"] == "window_watch"
+    assert price.fits_now(fable, context, profiles)["fits"]
 
 
 def test_an_unrelated_exhausted_pool_cannot_refuse_the_plan(plan, context):

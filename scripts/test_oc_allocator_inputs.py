@@ -114,7 +114,8 @@ def test_inputs24_no_scoped_windows_keep_identical_answers(monkeypatch):
     ({"available": True}, "gpt-6-astra@xhigh"),
     ({}, "gpt-6-astra@xhigh"),
 ])
-def test_inputs24_astra_availability_reaches_both_deciders(reading, expected):
+@pytest.mark.parametrize("decider", ["solver", "fill"])
+def test_inputs24_astra_availability_reaches_both_deciders(reading, expected, decider):
     import oc_allocator_plan as plan
     from test_oc_allocator_plan import NOW, SOL, problem, program, seat, window
     astra = "gpt-6-astra@xhigh"
@@ -126,14 +127,45 @@ def test_inputs24_astra_availability_reaches_both_deciders(reading, expected):
     meter = window("chatgpt:personal")
     meter["models"] = {"gpt-6-astra": reading}
     pr = problem([p], [meter], horizon=6)
-    solved = plan.solve(pr, time_limit=15)
-    assert solved.get("schema") == "seat-allocation/2", solved
-    for allocation in (solved, loop.greedy_fill(pr)):
-        row = allocation["programs"][0]
-        loop.keep_stable(row, pr["programs"][0], pr["language"]["defaults"], NOW,
-                         windows=pr["windows"])
-        assert row["lines"] == 1 and not row["wait"]
-        assert row["seats"]["implementers"][0]["seat"] == expected
+    allocation = plan.solve(pr, time_limit=15) if decider == "solver" else loop.greedy_fill(pr)
+    assert allocation.get("schema") == "seat-allocation/2", allocation
+    row = allocation["programs"][0]
+    loop.keep_stable(row, pr["programs"][0], pr["language"]["defaults"], NOW,
+                     windows=pr["windows"])
+    assert row["lines"] == 1 and not row["wait"]
+    assert row["seats"]["implementers"][0]["seat"] == expected
+
+
+def test_inputs24_unavailable_dormant_choice_is_not_selected():
+    from test_oc_allocator_plan import problem, program, seat, window
+    p = program(choices=[seat("gpt-6-astra@xhigh", "chatgpt")])
+    meter = window("chatgpt:personal")
+    meter["models"] = {"gpt-6-astra": {"available": False}}
+    pr = problem([p], [meter], horizon=6)
+    route = loop.routes_for(pr["programs"][0], "implementers", pr["windows"])[0]
+    assert not loop.FillRoom(pr).take(pr["programs"][0], "implementers", route, 0)[0]
+
+
+def test_inputs24_last_answer_cannot_restore_unavailable_astra(monkeypatch):
+    import importlib
+    import types
+    from test_oc_allocator_plan import NOW, SOL, problem, program, seat, window
+    astra = "gpt-6-astra@xhigh"
+    p = program(choices=[seat(astra, "chatgpt"), seat(SOL, "chatgpt", tier="acceptable")])
+    p.update(state="running", max_lines=1, patience_hours=1)
+    p["rule"]["lines"] = 1
+    p["current"].update(lines=1, seats={"implementers": [{
+        "agent": SOL, "seat": SOL, "lines": 1}]}, logins={"chatgpt": "personal"}, since=NOW - 86400)
+    meter = window("chatgpt:personal")
+    meter["models"] = {"gpt-6-astra": {"available": False}}
+    pr = problem([p], [meter], horizon=6)
+    old = {**copy.deepcopy(p["current"]), "key": p["key"], "state": "running",
+           "seats": {"implementers": [{"agent": astra, "seat": astra, "lines": 1}]}}
+    actual_import = importlib.import_module
+    monkeypatch.setattr(importlib, "import_module", lambda name: types.SimpleNamespace(
+        solve=lambda *a, **k: {"status": "no_solver"}) if name == "oc_allocator_plan" else actual_import(name))
+    answer = loop.decide(pr, {"programs": [old]})
+    assert answer["programs"][0]["seats"]["implementers"][0]["seat"] == SOL
 
 
 def test_inputs24_models_survive_windows_and_stale_stays_open():

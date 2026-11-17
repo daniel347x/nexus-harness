@@ -438,14 +438,14 @@ def test_fable_allowance_uses_model_id_not_display_name():
                        model="claude-fable-5-2", suffix="weekly:fable")
     pr = problem([p], [window("claude:personal", limit=10000), allowance], horizon=6)
     pr["programs"][0]["prices"][f"{key}|implementers"][allowance["id"]].update(mean=1, p90=1)
-    # A model window at 94 percent is on the existing window watch, not a
-    # second funding share. It cannot start another Fable leg.
+    # A dated model window at 94 percent is paced, not watched and not a
+    # second funding share. Only work inside its remaining line may start.
     answer = solved(pr)
-    assert answer["programs"][0]["lines"] == 0
+    assert answer["programs"][0]["lines"] == 1
     alias = copy.deepcopy(pr)
     alias["windows"][1]["model"] = "Fable"
     answer = solved(alias)
-    assert answer["programs"][0]["lines"] == 0
+    assert answer["programs"][0]["lines"] == 1
 
 
 @solver
@@ -1196,7 +1196,9 @@ def test_ruling2_scoped_fable_limits_leave_opus_and_its_pin_open(scope, used):
     # Even deliberately positive cross-model price cells cannot turn Fable's
     # allowance into an Opus debit or constrain the Opus native window rows.
     model = plan._build_model(pr, relaxed=True)
-    assert not model.spend.get((0, "claude:third/weekly:fable", 0))
+    opus_columns = {col for (_i, _t, _block, seat, _account), terms in model.hours.items()
+                    if seat.startswith("claude-opus-5-5@") for col in terms}
+    assert not opus_columns.intersection(model.spend.get((0, "claude:third/weekly:fable", 0), {}))
 
 
 @solver
