@@ -52,7 +52,7 @@ def problem(f, state=None):
 
 
 def prime_notice_observation(record, state, history=()):
-    """Delivery fixtures start after an identical prior observation, not a prior send."""
+    """Delivery fixtures start after settlement, including two-hour overrun recovery."""
     for action in history:
         if action["kind"] == "manager_notice":
             loop.remember_manager_notice(state, action)
@@ -61,7 +61,9 @@ def prime_notice_observation(record, state, history=()):
     current = record.get("manager_recommendations") or {}
     state["manager_notice_candidates"] = {
         "schema": "allocator-manager-candidates/1", "look": record["look"] - 900,
-        "items": {key: {"signature": copy.deepcopy((current.get(key) or {}).get("signature")), "count": 1}
+        "items": {key: {"signature": copy.deepcopy((current.get(key) or {}).get("signature")), "count": 1,
+                        "since": record["look"] - (7200 if key not in current and
+                                                  old[key].get("kind") == "overhead_notice" else 900)}
                   for key in current.keys() | old.keys()
                   if (current.get(key) or {}).get("signature") != (old.get(key) or {}).get("signature")}}
 

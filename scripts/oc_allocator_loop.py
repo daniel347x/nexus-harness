@@ -3398,15 +3398,89 @@ def remember_manager_notice(state, action):
                ("id", "at", "sequence", "recommendations", "receipt", "result")}}
 
 
+def _manager_decision_line(notice):
+    """Keep the move and its owned command even if the display explanation was clipped."""
+    text = notice["text"]
+    if notice["kind"] == "login_notice":
+        decision = text.partition("; why: ")[0]
+        if notice.get("decision_kind") == "recommendation":
+            command = shlex.join(["bash", "scripts/oc.sh",
+                                  *login_arguments(notice["pool"], notice["target"])])
+            return decision + "; approved: " + command + "."
+        for marker, label in (
+                ("; the Manager is approved to carry it out on Dan's behalf: ", "; approved: "),
+                ("; the Manager may run: ", "; the Manager may run: ")):
+            if marker in text:
+                return decision + label + text.rpartition(marker)[2]
+        return decision.rstrip(".") + "."
+    if notice["kind"] == "overhead_notice":
+        return text.replace(" with line-independent spend; no implementer line is cut for it", "", 1)
+    return text
+
+
+# @beacon[
+#   id=oc-allocator-loop@manager_notice_text,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Composes the existing Manager batch unchanged when it fits the steer owner's cap; otherwise keeps whole decision lines and owner-built approved commands before the full-look path with an exact count of any overflow.,
+# ]
+def manager_notice_text(record, path, groups):
+    """Budget the actual pre-label steer text, not its later sender wrapper.
+
+    Full recommendation objects remain in the journal and look. Login
+    commands come from login_arguments even if a long display explanation
+    already displaced them. Only an overlong batch uses decision-first
+    wording and the record pointer; if even the decision list overflows,
+    keep its whole prefix and count the remaining lines rather than cutting
+    one or sending a second message.
+    """
+    from oc_allocator_cockpit import _local_times
+    from oc_steer import MANAGER_CAP
+
+    header = f"Seat allocator · {record['allocation']['mode'].replace('_', ' ')} · recommendations changed"
+    lines = [header]
+    for heading, keys, entries in groups:
+        if keys:
+            lines.append(heading + ":")
+            lines.extend("- " + entries[key]["text"] for key in keys)
+    text = _local_times("\n".join(lines))
+    if len(text) <= MANAGER_CAP:
+        return text
+
+    decisions = [(heading, _local_times(_manager_decision_line(entries[key])))
+                 for heading, keys, entries in groups for key in keys]
+    kept = len(decisions)
+    while True:
+        lines = [header]
+        previous_heading = None
+        for heading, decision in decisions[:kept]:
+            if heading != previous_heading:
+                lines.append(heading + ":")
+                previous_heading = heading
+            lines.append("- " + decision)
+        if kept < len(decisions):
+            lines.append(f"{len(decisions) - kept} more decision lines in the full look record.")
+        lines.append(f"Full look record: {path}")
+        text = "\n".join(lines)
+        if len(text) <= MANAGER_CAP or kept == 0:
+            return text
+        kept -= 1
+
+
 # @beacon[
 #   id=oc-allocator-loop@flush_manager_notices,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reports a changed recommendation after two consecutive looks or a five-percent credit-bucket margin for Conductor overruns; batches once and never resends an unchanged attempted set.,
+#   comment=Reports new Conductor overruns after two looks or a five-percent bucket margin and clears them after two hours of observed recovery; other kinds keep two looks and the single length-budgeted batch is never resent unchanged.,
 # ]
 def flush_manager_notices(record, path, state, history=(), *, crash=None):
-    """Settle noisy observations before the existing once-only journal and sender."""
-    from oc_allocator_cockpit import _local_times
+    """Hold Conductor recovery for two hours before the once-only batch sender.
+
+    Lumpy reload spend can jump across any useful bucket margin in one look.
+    New overruns retain their existing two-look or five-percent notice; only
+    their clearance must remain observed for two hours. A returning overrun
+    cancels that recovery candidate without changing allocation or spend.
+    """
     for action in history:
         if action["kind"] == "manager_notice":
             remember_manager_notice(state, action)
@@ -3427,23 +3501,30 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
             continue
         candidate = (prior.get("items") or {}).get(key) or {}
         count = 1
+        since = now
         if candidate and candidate.get("signature") == signature:
             before = prior.get("look")
             if before == now:
                 count = candidate["count"]
+                since = candidate.get("since", before)
             elif number(before) and now > before:
                 count = candidate["count"] + 1
+                since = candidate.get("since", before)
         kind = (target or old or {}).get("kind")
         margin = (record.get("manager_notice_margins", {}).get(key) or {}).get(
             "new" if target else "clear")
-        beyond_margin = kind == "overhead_notice" and number(margin) and margin >= .05
-        if count >= 2 or beyond_margin:
+        recovery = kind == "overhead_notice" and target is None
+        beyond_margin = kind == "overhead_notice" and not recovery and number(margin) and margin >= .05
+        settled = count >= 2 and (not recovery or now - since >= 2 * 3600)
+        if settled or beyond_margin:
             if target:
                 current[key] = copy.deepcopy(target)
             else:
                 current.pop(key, None)
         else:
             pending[key] = {"signature": copy.deepcopy(signature), "count": count}
+            if recovery:
+                pending[key]["since"] = since
     state["manager_notice_candidates"] = {
         "schema": "allocator-manager-candidates/1", "look": now, "items": pending}
     record["manager_notice_pending"] = copy.deepcopy(pending)
@@ -3453,14 +3534,9 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
     cleared = sorted(previous.keys() - current.keys())
     attempted = last
     if new or changed or cleared:
-        lines = [f"Seat allocator · {record['allocation']['mode'].replace('_', ' ')} · recommendations changed"]
-        for heading, keys, entries in (("New", new, current), ("Changed", changed, current),
-                                       ("Cleared", cleared, previous)):
-            if keys:
-                lines.append(heading + ":")
-                lines.extend("- " + entries[key]["text"] for key in keys)
         sequence = (last.get("sequence") or 0) + 1
-        text = _local_times("\n".join(lines))
+        text = manager_notice_text(record, path, (
+            ("New", new, current), ("Changed", changed, current), ("Cleared", cleared, previous)))
         action = {
             "id": digest({"recommendations": {key: value["signature"] for key, value in current.items()},
                           "previous": last.get("id"), "sequence": sequence}),
