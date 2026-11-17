@@ -31,6 +31,7 @@ import time
 import threading
 import sqlite3
 import shlex
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -845,8 +846,8 @@ def claude_stall(record: dict, transcript: list[dict], *, now: float, minutes: f
 
 
 def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_files=(), test_paths=(),
-              baseline_worktree=False) -> Evidence:
-    """Row F's sole git reader, including exact head bytes and test integrity."""
+              baseline_worktree=False, head=None, prescreen=False, base_tests=(), changed_tests=()) -> Evidence:
+    """The sole git reader, extended with pinned pre-screen paths and source diff."""
     def git(*args, check=True, binary=False):
         result = subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=not binary)
         if check and result.returncode:
@@ -867,16 +868,20 @@ def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_fil
                 target = Path(worktree) / path
                 if target.is_file():
                     baseline[path] = hashlib.sha256(target.read_bytes()).hexdigest()
-        head_result = git("rev-parse", "--verify", "HEAD", check=False)
+        head_result = git("rev-parse", "--verify", f"{head or 'HEAD'}^{{commit}}", check=False)
         if head_result.returncode:
+            if prescreen:
+                raise OSError("The pre-screen's head commit could not be read")
             return known({"base": previous_head, "head": None, "tree": None, "pushed": None,
                           "files": [], "diff_stat": "", "empty": True,
                           "acceptance": {}, "baseline_acceptance": baseline})
         head = head_result.stdout.strip()
-        tree = git("rev-parse", "HEAD^{tree}").stdout.strip()
+        tree = git("rev-parse", f"{head}^{{tree}}").stdout.strip()
+        if prescreen and previous_head:
+            previous_head = git("rev-parse", "--verify", f"{previous_head}^{{commit}}").stdout.strip()
         args = [previous_head, head] if previous_head else ["--root", head]
         if previous_head:
-            files = git("diff", "--name-only", "-z", *args).stdout.split("\0")
+            files = git("diff", "--name-only", "-z", *(["--no-renames"] if prescreen else []), *args).stdout.split("\0")
             stat = git("diff", "--stat", *args).stdout.strip()
         else:
             files = git("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", *args).stdout.split("\0")
@@ -891,10 +896,28 @@ def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_fil
         for path in files:
             if any(fnmatch.fnmatchcase(path, pattern) for pattern in test_paths):
                 integrity.append(test_integrity_delta(path, snapshot(previous_head, path), snapshot(head, path)))
-        return known({"base": previous_head, "head": head, "tree": tree, "pushed": pushed,
+        facts = {"base": previous_head, "head": head, "tree": tree, "pushed": pushed,
                       "files": files, "diff_stat": stat, "empty": not files,
-                      "clean": not git("status", "--porcelain").stdout.strip(),
-                      "acceptance": acceptance, "baseline_acceptance": baseline, "integrity": integrity})
+                       "clean": not git("status", "--porcelain").stdout.strip(),
+                       "acceptance": acceptance, "baseline_acceptance": baseline, "integrity": integrity}
+        if prescreen:
+            if not previous_head:
+                raise OSError("The pre-screen's base commit is unavailable")
+            tests = sorted(set(changed_tests) | {path for path in files if any(
+                fnmatch.fnmatchcase(path, pattern) for pattern in test_paths)})
+            base_paths = set(git("ls-tree", "-r", "--name-only", "-z", previous_head).stdout.split("\0")) - {""}
+            selections = []
+            for selection in base_tests:
+                path, separator, suffix = selection.partition("::")
+                for existing in sorted(base_paths):
+                    if fnmatch.fnmatchcase(existing, path):
+                        selections.append(existing + (separator + suffix if separator else ""))
+            facts.update(changed_tests=tests, restore_tests=[path for path in tests if path in base_paths],
+                         remove_tests=[path for path in tests if path not in base_paths],
+                         base_tests=list(dict.fromkeys(selections)),
+                         source_diff=git("diff", "--no-renames", previous_head, head, "--", ".",
+                             *[f":(exclude,literal){path}" for path in tests]).stdout)
+        return known(facts)
     except (OSError, ValueError) as exc:
         return Evidence("unknown", detail=f"Git read failed: {exc}")
 
@@ -1626,13 +1649,36 @@ class Runtime:
         if (current.status != "available" or not current.value.get("clean")
                 or current.value["head"] != git.value["head"] or current.value["tree"] != git.value["tree"]):
             return Evidence("unknown", detail="The worktree is not clean at the leg's head; no claim command ran")
-        began = time.time()
+        return run_command(item["run"], worktree)
+
+    def prescreen_worktrees(self, worktree: str, paths: dict, facts: Evidence) -> Evidence:
+        """Only constructions here; all git observations come from git_facts."""
+        if facts.status != "available":
+            return Evidence("unknown", detail=facts.detail)
+        def git(directory, *args):
+            result = subprocess.run(["git", "-C", str(directory), *args], capture_output=True, text=True)
+            if result.returncode:
+                raise OSError(result.stderr.strip() or f"git {args[0]} exited {result.returncode}")
+        data = facts.value
         try:
-            result = subprocess.run(["bash", "-c", item["run"]], cwd=worktree, capture_output=True, text=True)
-        except (OSError, UnicodeError) as exc:
-            return Evidence("unknown", detail=f"The claim command could not be read: {exc}")
-        return known({"run": item["run"], "exit": result.returncode, "stdout": result.stdout,
-                      "stderr": result.stderr, "started_at": began, "ended_at": time.time()})
+            git(worktree, "worktree", "add", "--detach", paths["open_worktree"], data["head"])
+            git(worktree, "worktree", "add", "--detach", paths["blind_worktree"], data["head"])
+            blind = paths["blind_worktree"]
+            if data["restore_tests"]:
+                git(blind, "restore", f"--source={data['base']}", "--staged", "--worktree", "--",
+                    *[f":(literal){path}" for path in data["restore_tests"]])
+            if data["remove_tests"]:
+                git(blind, "rm", "--ignore-unmatch", "--", *[f":(literal){path}" for path in data["remove_tests"]])
+            # The finder can branch and commit immediately, with no restoration
+            # edits mixed into its Phase 1 tests. This commit is local only.
+            git(blind, "-c", "user.name=Relay pre-screen", "-c", "user.email=relay@example.invalid",
+                "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "Blind pre-screen start")
+            return known({"blind_start": "Local detached commit with base test bytes"})
+        except (OSError, ValueError) as exc:
+            return Evidence("unknown", detail=f"Pre-screen worktree construction failed: {exc}")
+
+    def run_prescreen(self, command: str, worktree: str) -> Evidence:
+        return run_command(command, worktree)
 
     def first_turn_error(self, sid: str) -> Evidence:
         """Use native terminal error fields, never the wording of a tool error."""
@@ -1832,6 +1878,17 @@ def receipt_evidence(note: Evidence, runner: str) -> Evidence:
 def token_total(calls: list[dict]) -> int | None:
     values = [call.get(key) for call in calls for key in ("input_uncached", "cache_read", "cache_write", "output")]
     return sum(values) if all(isinstance(n, int) for n in values) else None
+
+
+def run_command(command: str, worktree: str) -> Evidence:
+    """One command runner for C8 and the pre-screen, with no relay timeout."""
+    began = time.time()
+    try:
+        result = subprocess.run(["bash", "-c", command], cwd=worktree, capture_output=True, text=True)
+    except (OSError, UnicodeError) as exc:
+        return Evidence("unknown", detail=f"The command could not be read: {exc}")
+    return known({"run": command, "exit": result.returncode, "stdout": result.stdout,
+                  "stderr": result.stderr, "started_at": began, "ended_at": time.time()})
 
 
 # @beacon[
@@ -2344,6 +2401,7 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 context.acceptance = Evidence(**baseline) if baseline is not None else Evidence(
                     "n/a", detail="P0 has not completed; no acceptance baseline exists yet")
                 context.facts = build_facts(context, leg)
+                pending_eval["ledger"] = evidence_record(context.ledger)
                 pending_eval["gathered"] = context.facts
                 save_leg(store, leg)
             ctx.facts_builder = gather
@@ -2539,9 +2597,210 @@ def resume(args, *, runtime: Runtime | None = None) -> int:
     return 0
 
 
-def prescreen(args) -> int:
-    print("not_built: prescreen")
-    return 3
+def heading_rows(note: str):
+    """Markdown headings outside fences; never a YAML parser."""
+    fenced = None
+    for index, line in enumerate(note.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            if fenced is None:
+                fenced = stripped[:3]
+            elif stripped.startswith(fenced):
+                fenced = None
+            continue
+        if fenced is None:
+            match = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+            if match:
+                yield index, len(match[1]), match[2]
+
+
+def section_text(note: str, title: str) -> str | None:
+    rows = list(heading_rows(note))
+    for index, (line, level, name) in enumerate(rows):
+        if name.casefold() == title.casefold():
+            end = next((r[0] for r in rows[index + 1:] if r[1] <= level), len(note.splitlines()))
+            return "\n".join(note.splitlines()[line + 1:end]).strip()
+    return None
+
+
+def prescreen_leg_sections(record: dict, runtime: Runtime) -> dict:
+    """Project R2's retained facts and raw F rows; no new ledger or tool reader."""
+    what_ran, departures, process = [], [], []
+    for leg in record["legs"]:
+        prefix = {"series": record["series"], "leg": leg["leg"], "socket": leg["socket"]}
+        evaluations = leg.get("evaluations") or []
+        latest = evaluations[-1] if evaluations else {}
+        raw = latest.get("ledger")
+        facts = latest.get("facts") or leg.get("facts") or {}
+        if raw is None:
+            status = "n/a" if not leg.get("session") or facts.get("ledger", {}).get("status") == "n/a" else "unknown"
+            raw = {"status": status, "detail": "No F session input exists" if status == "n/a" else
+                   "The retained F session rows are unavailable", "value": None}
+        if raw["status"] != "available":
+            what_ran.append({**prefix, "status": raw["status"], "detail": raw.get("detail", "")})
+            process.append({**prefix, "status": raw["status"], "detail": raw.get("detail", "")})
+        else:
+            data = raw["value"]
+            tools = data["tools"]
+            edits = [t for t in tools if t.get("edited_paths")]
+            last_edit = max((t["ended_at"] for t in edits if isinstance(t.get("ended_at"), (int, float))), default=0)
+            unknown_clock = any(not isinstance(t.get("ended_at"), (int, float)) for t in edits)
+            tests = []
+            for test in facts.get("tests") or []:
+                began = test.get("started_at")
+                after = ("unknown" if unknown_clock or not isinstance(began, (int, float)) else began >= last_edit)
+                if after is not False:
+                    tests.append({**test, "after_last_edit": after,
+                                  "receipt_tree_hashes": facts.get("receipts") or {
+                                      "status": "unknown", "detail": "Receipt facts are unavailable"}})
+            what_ran.append({**prefix, "status": "unknown" if unknown_clock or any(
+                t["after_last_edit"] == "unknown" or t["exit_code"] == "unknown" or
+                t["receipt_tree_hashes"].get("status") == "unknown" for t in tests) else "available",
+                "last_edit": last_edit, "tests": tests,
+                "receipts": facts.get("receipts") or {"status": "unknown", "detail": "Receipt facts are unavailable"},
+                "sessions": facts.get("sessions")})
+            scan = destructive_scan(tools, {s["id"] for s in data["sessions"]}, data["worktree"], data["scratch"],
+                                    data.get("process_owners"))
+            effort = [c for evaluation in evaluations for c in (evaluation.get("result") or {}).get("checks", [])
+                      if c["id"] == "C11"]
+            process.append({**prefix, "status": "unknown" if scan["unknown"] else "available",
+                            "destructive": scan, "effort": effort or {"status": "n/a", "detail": "C11 was not reached"},
+                            "totals": facts.get("totals"), "size": {p["id"]: p["size"] for p in record["plan"]["pieces"]
+                                if p["id"] in leg["header"]["pieces"]}})
+        values = [(e.get("number"), e.get("addendum")) for e in evaluations if e.get("addendum")]
+        if not values and leg.get("addendum"):
+            values = [(None, leg["addendum"])]
+        try:
+            _, note = runtime.read(leg["socket"])
+            lines = section_text(note, "Departures")
+            line_evidence = {"status": "available", "text": lines} if lines else {
+                "status": "unknown" if any(v["departures"] for _, v in values) else "n/a",
+                "detail": "No Departures lines are present"}
+        except Exception as exc:
+            line_evidence = {"status": "unknown", "detail": f"The leg's Departures lines could not be read: {exc}"}
+        departures.append({**prefix, "status": "unknown" if line_evidence["status"] == "unknown" else
+                           "available" if values else "n/a", "addenda": [
+                               {"evaluation": number, "departures": value["departures"],
+                                "done_when_unsure": value["done_when_unsure"]} for number, value in values],
+                           "lines": line_evidence})
+    def section(rows):
+        return {"status": "unknown" if any(r["status"] == "unknown" for r in rows) else
+                "available" if any(r["status"] == "available" for r in rows) else "n/a", "items": rows}
+    return {"what_ran": section(what_ran), "departures": section(departures), "process": section(process)}
+
+
+# @beacon[
+#   id=oc-relay@build_prescreen,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Builds immutable per-run open and blind evidence from pinned git and retained R2 facts then publishes all six pre-screen sections.,
+# ]
+def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, records=None) -> dict:
+    """Evidence only: all typed items run at the head, absent and failed inputs explicit."""
+    records = records or [state]
+    patterns = list(dict.fromkeys(p for record in records for p in record["plan"]["series"]["tests"]["paths"]))
+    acceptance = list(dict.fromkeys(p for record in records for p in record["plan"]["series"]["acceptance_files"]))
+    selections = list(dict.fromkeys(t for record in records for piece in record["plan"]["pieces"] for t in piece["tests"]))
+    changed = [i["path"] for record in records for leg in record["legs"] for evaluation in leg.get("evaluations", [])
+               for i in (evaluation.get("git", {}).get("value") or {}).get("integrity", [])]
+    root = Path(state["options"]["scratch"]).expanduser().resolve() / "relay" / series_core(state["series"]) / "prescreen"
+    root.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S-"), dir=root))
+    paths = {"open_worktree": str(directory / "open"), "blind_worktree": str(directory / "blind"),
+             "source_diff": str(directory / "source.diff")}
+    facts = git_facts(state["options"]["worktree"], base or records[0]["base"], head=head or state["head"],
+                      acceptance_files=acceptance, test_paths=patterns, prescreen=True, base_tests=selections,
+                      changed_tests=changed)
+    Path(paths["source_diff"]).write_text(facts.value["source_diff"] if facts.status == "available" else "", encoding="utf-8")
+    trees = runtime.prescreen_worktrees(state["options"]["worktree"], paths, facts)
+    trace, base_runs, comparisons = [], [], []
+    for record in records:
+        for piece in record["plan"]["pieces"]:
+            for item in piece["done_when"]:
+                row = {"series": record["series"], "piece": piece["id"], **item}
+                if item["kind"] == "review":
+                    row.update(status="n/a", result="review", detail="Left to the auditor")
+                else:
+                    run = (runtime.run_prescreen(item["run"], paths["open_worktree"]) if trees.status == "available"
+                           else Evidence("unknown", detail=trees.detail))
+                    row.update(evidence_record(run))
+                    if run.status == "available":
+                        expect, value = item["expect"], run.value
+                        row["result"] = "green" if (
+                            ("exit" not in expect or value["exit"] == expect["exit"]) and
+                            ("stdout_contains" not in expect or expect["stdout_contains"] in value["stdout"]) and
+                            ("stdout_equals" not in expect or expect["stdout_equals"] == value["stdout"])) else "red"
+                trace.append(row)
+        runner = record["plan"]["series"]["tests"]["run"]
+        for piece in record["plan"]["pieces"]:
+            for selection in piece["tests"]:
+                path, separator, suffix = selection.partition("::")
+                matching = ([t for t in facts.value["base_tests"] if fnmatch.fnmatchcase(t.partition("::")[0], path)
+                             and (not separator or t.partition("::")[2] == suffix)] if facts.status == "available" else [])
+                if not matching:
+                    base_runs.append({"series": record["series"], "piece": piece["id"], "test": selection,
+                                      "status": "n/a" if facts.status == "available" else "unknown",
+                                      "detail": "The selection did not exist at the base" if facts.status == "available" else facts.detail})
+                for target in matching:
+                    run = (runtime.run_prescreen(runner + " " + shlex.quote(target), paths["blind_worktree"])
+                           if trees.status == "available" else Evidence("unknown", detail=trees.detail))
+                    base_runs.append({"series": record["series"], "piece": piece["id"], "test": target,
+                                      **evidence_record(run)})
+        baselines = record.get("acceptance_baselines")
+        if baselines is None:
+            comparisons.append({"series": record["series"], "status": "n/a", "detail": "P0 has not completed"})
+        elif baselines["status"] != "available" or facts.status != "available":
+            comparisons.append({"series": record["series"], "status": "unknown",
+                                "detail": baselines.get("detail") or facts.detail})
+        elif not baselines["value"]:
+            comparisons.append({"series": record["series"], "status": "n/a", "detail": "No acceptance baseline applies"})
+        else:
+            for path, baseline in baselines["value"].items():
+                digest = facts.value["acceptance"].get(path)
+                comparisons.append({"series": record["series"], "path": path, "status": "available",
+                                    "baseline": baseline, "head_sha256": digest, "equal": digest == baseline["sha256"]})
+    section_rows = [prescreen_leg_sections(record, runtime) for record in records]
+    sections = {"done_when_trace": {"status": "unknown" if any(r["status"] == "unknown" for r in trace) else "available", "items": trace},
+                "base_tests": {"status": "unknown" if any(r["status"] == "unknown" for r in base_runs) else
+                               "available" if any(r["status"] == "available" for r in base_runs) else "n/a", "items": base_runs},
+                "test_integrity": {"status": "unknown" if facts.status == "unknown" or any(
+                    r["status"] == "unknown" for r in comparisons + (facts.value["integrity"] if facts.status == "available" else []))
+                    else "available",
+                    "changes": (facts.value["integrity"] if facts.status == "available" else None),
+                    "evaluations": [{"series": record["series"], "leg": leg["leg"], "evaluation": evaluation["number"],
+                                     "git": evaluation.get("git", {"status": "unknown", "detail": "Retained git facts are unavailable"})}
+                                    for record in records for leg in record["legs"] for evaluation in leg.get("evaluations", [])],
+                    "acceptance": comparisons, "detail": facts.detail}}
+    for key in ("what_ran", "departures", "process"):
+        rows = [r for part in section_rows for r in part[key]["items"]]
+        sections[key] = {"status": "unknown" if any(part[key]["status"] == "unknown" for part in section_rows) else
+                         "available" if any(part[key]["status"] == "available" for part in section_rows) else "n/a", "items": rows}
+    base_value = facts.value["base"] if facts.status == "available" else base or records[0]["base"]
+    head_value = facts.value["head"] if facts.status == "available" else head or state["head"]
+    note = "```yaml\n" + yaml.safe_dump({"paths": paths}, sort_keys=False, allow_unicode=True) + "```\n"
+    for title, key in (("The done-when trace", "done_when_trace"), ("The base tests on the head's source", "base_tests"),
+                       ("Test integrity", "test_integrity"), ("What ran", "what_ran"), ("Departures", "departures"), ("Process", "process")):
+        note += f"\n## {title}\n\n```yaml\n" + yaml.safe_dump({key: sections[key]}, sort_keys=False, allow_unicode=True) + "```\n"
+    note += "\n```yaml\n" + yaml.safe_dump({"worktrees": evidence_record(trees)}, sort_keys=False, allow_unicode=True) + "```\n"
+    title = f"🔬 Pre-screen · S{state['n']} · base {base_value}..head {head_value}"
+    handle = runtime.capture(state["series"], title, note)
+    return {"handle": handle, "paths": paths, "base": base_value, "head": head_value,
+            "sections": sections, "worktrees": evidence_record(trees), "git": evidence_record(facts)}
+
+
+# @beacon[
+#   id=oc-relay@prescreen,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Publishes a standalone close-short pre-screen and its paths without changing owner state or starting any seat.,
+# ]
+def prescreen(args, *, runtime: Runtime | None = None) -> int:
+    """A standalone run reads one locked snapshot and never writes series state."""
+    state = SeriesStore(args.series).read()
+    result = build_prescreen(state, runtime or Runtime(), base=args.base, head=args.head)
+    print(f"Pre-screen: {result['handle']}")
+    print(yaml.safe_dump({"paths": result["paths"]}, sort_keys=False), end="")
+    return 0
 
 
 def parser() -> argparse.ArgumentParser:

@@ -1655,3 +1655,156 @@ def test_r3_finished_handup_never_starts_a_stronger_redo(process_fixture):
     state = R.SeriesStore("[ap:SERIES]").read()
     assert len(runtime.started) == 1 and not state["pending"]
     assert any(flag["id"] == "C14" for flag in state["flags"])
+
+
+class ScreenRuntime(FakeRuntime, R.Runtime):
+    """Real scratch git and command boundaries; only Workflowy and seats are fake."""
+
+
+def screen_state(root, base, head, value=None):
+    return {"series": "[ap:SERIES]", "program": "[ap:PROG]", "n": 1, "base": base, "head": head,
+            "options": {"worktree": str(root), "scratch": str(root / "evidence")}, "plan": value or plan(),
+            "legs": [], "acceptance_baselines": {"status": "available", "value": {}, "detail": ""}}
+
+
+def test_r3_prescreen_real_blind_bytes_added_deleted_and_renamed_tests_source_diff_and_paths(relay_git):
+    root, git, commit = relay_git
+    base = commit("scripts/test_old.py", "def test_old():\n    assert True\n")
+    commit("scripts/test_deleted.py", "def test_deleted():\n    assert True\n")
+    commit("scripts/test_renamed.py", "def test_renamed():\n    assert True\n")
+    base = commit("source.txt", "base\n")
+    (root / "scripts/test_deleted.py").unlink()
+    (root / "scripts/test_renamed.py").rename(root / "renamed_source.py")
+    commit("scripts/test_old.py", "def test_old():\n    assert False\n")
+    commit("scripts/test_new.py", "def test_new():\n    assert True\n")
+    head = commit("source.txt", "head\n")
+    value = plan()
+    value["pieces"][0]["done_when"] = [{"id": "P1.1", "kind": "check", "run": "cat source.txt",
+                                       "expect": {"stdout_equals": "head\n"}}]
+    value["pieces"][0]["tests"] = []
+    runtime = ScreenRuntime()
+    result = R.build_prescreen(screen_state(root, base, head, value), runtime)
+    paths = {key: R.Path(path) for key, path in result["paths"].items()}
+    assert all(path.exists() and path.is_absolute() for path in paths.values())
+    assert (paths["open_worktree"] / "scripts/test_new.py").exists()
+    assert (paths["blind_worktree"] / "scripts/test_old.py").read_bytes() == git(
+        "show", f"{base}:scripts/test_old.py").encode() + b"\n"
+    assert (paths["blind_worktree"] / "scripts/test_deleted.py").exists()
+    assert (paths["blind_worktree"] / "scripts/test_renamed.py").exists()
+    assert not (paths["blind_worktree"] / "scripts/test_new.py").exists()
+    assert (paths["blind_worktree"] / "source.txt").read_text() == "head\n"
+    diff = paths["source_diff"].read_text()
+    assert "source.txt" in diff and "scripts/test_" not in diff
+    note = runtime.notes[result["handle"]]
+    assert yaml.safe_load(R.yaml_fences(note)[0].body) == {"paths": result["paths"]}
+    assert note.startswith("```yaml\npaths:\n")
+    status = R.subprocess.run(["git", "-C", str(paths["blind_worktree"]), "status", "--porcelain"],
+                              capture_output=True, text=True, check=True)
+    assert status.stdout == ""
+    # A stable detached commit is ready for the finder's own Phase 1 branch.
+    branch = R.subprocess.run(["git", "-C", str(paths["blind_worktree"]), "symbolic-ref", "-q", "HEAD"],
+                              capture_output=True, text=True)
+    assert branch.returncode == 1
+
+
+def test_r3_prescreen_trace_base_tests_integrity_acceptance_and_per_run_evidence(relay_git):
+    root, git, commit = relay_git
+    base = commit("scripts/test_old.py", "def test_old():\n    assert True\n")
+    commit("runner.sh", 'printf "%s" "$1"; test "$1" != "scripts/test_old.py::test_old"\n')
+    base = commit("source.txt", "base\n")
+    baseline = R.acceptance_baselines(plan(), R.git_facts(root, base, acceptance_files=["scripts/test_old.py"]))
+    commit("scripts/test_old.py", "def test_old():\n    return\n    assert False\n")
+    head = commit("source.txt", "head\n")
+    value = plan()
+    value["series"]["tests"]["run"] = "bash runner.sh"
+    value["series"]["acceptance_files"] = ["scripts/test_old.py"]
+    value["pieces"][0]["tests"] = ["scripts/test_old.py::test_old", "scripts/test_absent.py"]
+    value["pieces"][0]["done_when"] = [
+        {"id": "P1.1", "kind": "test", "run": "cat source.txt", "expect": {"exit": 0, "stdout_equals": "head\n"}},
+        {"id": "P1.2", "kind": "check", "run": "printf exact", "expect": {"stdout_contains": "act", "stdout_equals": "exact"}},
+        {"id": "P1.3", "kind": "review", "text": "Review the source seam"}]
+    state = screen_state(root, base, head, value)
+    state["acceptance_baselines"] = baseline
+    runtime = ScreenRuntime()
+    result = R.build_prescreen(state, runtime)
+    sections = result["sections"]
+    assert [item.get("result") for item in sections["done_when_trace"]["items"]] == ["green", "green", "review"]
+    assert sections["base_tests"]["items"][0]["value"]["exit"] == 1
+    assert sections["base_tests"]["items"][0]["value"]["stdout"] == "scripts/test_old.py::test_old"
+    assert sections["base_tests"]["items"][1]["status"] == "n/a"
+    integrity = sections["test_integrity"]
+    assert "Early return added" in integrity["changes"][0]["findings"]
+    assert integrity["acceptance"][0]["equal"] is False
+    second = R.build_prescreen(state, runtime)
+    assert result["paths"] != second["paths"]
+    assert all(R.Path(path).exists() for path in result["paths"].values())
+
+
+def test_r3_prescreen_projects_all_session_tests_departures_and_process_from_retained_r2_facts(relay_git):
+    root, git, commit = relay_git
+    base = commit("source.py", "value = 1\n")
+    head = commit("source.py", "value = 2\n")
+    runtime = ScreenRuntime()
+    state = screen_state(root, base, head)
+    state["plan"]["pieces"][0].update(tests=[], done_when=[
+        {"id": "P1.1", "kind": "review", "text": "Review the seam"}])
+    ctx = ledger_context(addendum(confidence="medium", departures=["S2: used the alternative"],
+                                  done_when_unsure=["P1.1"]))
+    ctx.ledger.value["tools"] = [
+        tool("edit", end=3, edited_paths=[str(root / "source.py")]),
+        tool("before edit", ident="before", kind="tests", start=1, end=2),
+        tool("after edit", ident="after", sid="ses_helper", kind="tests", start=4, end=5, code=1),
+        tool("rm -rf /outside", ident="remove", sid="ses_helper", start=6, end=7)]
+    ctx.ledger.value["sessions"].append({"id": "ses_helper", "backend": "opencode"})
+    ctx.ledger.value["worktree"] = str(root)
+    ctx.git = R.git_facts(root, base)
+    leg = {"leg": 1, "socket": "[ap:FIRSTL]", "session": "ses_main", "header": header(), "addendum": ctx.addendum}
+    facts = R.build_facts(ctx, leg)
+    leg["facts"] = facts
+    leg["evaluations"] = [{"number": 1, "ledger": R.evidence_record(ctx.ledger), "facts": facts,
+                           "addendum": ctx.addendum, "git": R.evidence_record(ctx.git),
+                           "result": {"checks": [{"id": "C11", "status": "flag", "detail": "Effort over size"}]}}]
+    state["legs"] = [leg]
+    runtime.notes["[ap:FIRSTL]"] += "\n## Departures\nS2 · old rule · alternative · the reason\n"
+    result = R.build_prescreen(state, runtime)
+    sections = result["sections"]
+    ran = sections["what_ran"]["items"][0]
+    assert [t["id"] for t in ran["tests"]] == ["after"] and ran["tests"][0]["exit_code"] == 1
+    assert ran["tests"][0]["receipt_tree_hashes"]["status"] == "n/a"
+    assert len(ran["sessions"]) == 2
+    assert "the reason" in sections["departures"]["items"][0]["lines"]["text"]
+    assert sections["departures"]["items"][0]["addenda"][0]["done_when_unsure"] == ["P1.1"]
+    process = sections["process"]["items"][0]
+    assert process["destructive"]["findings"] and process["effort"][0]["id"] == "C11"
+
+
+def test_r3_prescreen_failed_reads_are_unknown_and_absent_inputs_na(relay_git):
+    root, git, commit = relay_git
+    base = commit("source.py", "value = 1\n")
+    runtime = ScreenRuntime()
+    state = screen_state(root, base, base)
+    good = R.build_prescreen(state, runtime)
+    assert all(good["sections"][key]["status"] == "n/a" for key in ("what_ran", "departures", "process"))
+    bad = R.build_prescreen(state, runtime, head="does-not-exist")
+    assert bad["worktrees"]["status"] == "unknown"
+    assert bad["sections"]["done_when_trace"]["status"] == "unknown"
+    assert bad["sections"]["base_tests"]["status"] == "unknown"
+    assert bad["sections"]["test_integrity"]["status"] == "unknown"
+    assert bad["sections"]["done_when_trace"]["items"][0]["status"] == "unknown"
+
+
+def test_r3_standalone_prescreen_on_a_stopped_or_live_series_never_changes_state_or_starts_a_seat(relay_git, monkeypatch, capsys):
+    root, git, commit = relay_git
+    base = commit("source.py", "value = 1\n")
+    monkeypatch.setenv("HOME", str(root / "home"))
+    state = screen_state(root, base, base)
+    state.update(outcome={"code": 3, "reason": "blocked", "detail": "Close short"}, ownerPid=123, ownerStart="fixture")
+    store = R.SeriesStore("[ap:SERIES]")
+    with store.locked() as lock:
+        store._save(lock, state)
+    before = store.path.read_bytes()
+    runtime = ScreenRuntime()
+    assert R.prescreen(R.parser().parse_args(["prescreen", "--series", "[ap:SERIES]", "--base", base, "--head", base]),
+                       runtime=runtime) == 0
+    assert store.path.read_bytes() == before and not runtime.started
+    assert "Pre-screen: [ap:" in capsys.readouterr().out
