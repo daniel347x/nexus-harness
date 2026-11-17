@@ -1168,10 +1168,10 @@ def standing_allocation(p, current):
 #   id=oc-allocator-loop@FillRoom,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Seeds complete standing work transactionally and names closed-route refusals; unpaced watches stay scope-local and every applicable p90 wall still counts all work.,
+#   comment=Prices standing work on its captured accounts without seeding the fresh ChatGPT fleet lock; new choices share one account and every scoped watch and p90 wall still binds.,
 # ]
 class FillRoom:
-    """Reserve standing facts and native costs; closed routes refuse with their binding window."""
+    """Keep captured native bookings separate from the one fresh ChatGPT account lock."""
 
     def __init__(self, problem):
         self.problem = problem
@@ -1181,6 +1181,10 @@ class FillRoom:
         for p in problem["programs"]:
             if p["state"] == "running":
                 reserve_current(self, p, p["current"], complete=True)
+        # Captured sessions and in-flight work retain their original native
+        # bookings. They are not choices for this look's new work.
+        self.account_choices.clear()
+        self.logins.clear()
         self.external_committed = {}
         for w in problem["windows"]:
             groups = [parts for (_program, wid), parts in self.own.items() if wid == w["id"]]
@@ -1655,13 +1659,16 @@ def allocation_wait(p, windows, now, first_failure=None, *, patience_wait=None):
 #   id=oc-allocator-loop@fill_program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Tries admitted overflow routes and smaller positive line counts before a ranked wait; closed logins cannot return through standing-cast fallback and every window still binds.,
+#   comment=Tries admitted overflow and smaller positive line counts before a ranked wait; retained casts cannot restore a closed login or split the fresh ChatGPT fleet account.,
 # ]
 def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
     """Try permitted overflow work before waiting; never restore work on a closed login."""
     room.release(p)
     row, now = row_template(p), problem["now"]
     rule = p.get("rule", {})
+    fleet_account = room.logins.get("chatgpt")
+    global_move = bool(fleet_account and any(a.startswith("chatgpt:") and a != fleet_account for a in
+                       active_accounts({**p, "running_accounts": []}, problem["windows"])))
     current_forced = forced_accounts(p, problem["windows"])
     capped = capped_assignments(p, p["current"], problem["windows"])
     removed = forbidden_assignments(p, p["current"]) | capped
@@ -1827,7 +1834,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
         row["binding_windows"].append(binding)
     wait = allocation_wait(p, problem["windows"], now, first_failure,
                            patience_wait=patience_wait)
-    if rule.get("closed_routes") and current_forced:
+    if rule.get("closed_routes") and current_forced or global_move:
         if not _permission_retry:
             for lines in range(row["lines"] - 1, 0, -1):
                 less = copy.deepcopy(p)
@@ -1838,8 +1845,13 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                 if smaller["state"] == "running" and smaller["lines"]:
                     room.adopt(trial)
                     return smaller
+        cause = rule.get("why", "")
+        if global_move and not rule.get("closed_routes"):
+            wait.update(reason="fleet_account", account=fleet_account,
+                        **{"for": f"room on {fleet_account} for the fleet's new ChatGPT work"})
+            cause = f"the fleet's new ChatGPT work uses {fleet_account}"
         row.update(state="paused", lines=0, seats={}, role_seats={}, wait=wait,
-                   why=(rule.get("why", "") + "; no permitted seat has room for new work; waits by rank; " +
+                   why=(cause + "; no permitted seat has room for new work; waits by rank; " +
                         wait_words(wait)).lstrip("; "))
     elif removed:
         if not _permission_retry:
@@ -3188,7 +3200,10 @@ def decide(problem, last, *, fresh_logins=None):
     for index, row in enumerate(allocation["programs"]):
         p = next(p for p in problem["programs"] if p["key"] == row["key"])
         if (row["key"] in old and old[row["key"]].get("state") in {"running", "starting"} and
+                row["state"] in {"running", "starting"} and row.get("lines", 0) > 0 and
                 bool(old[row["key"]].get("seats") or old[row["key"]].get("role_seats")) and
+                (old[row["key"]].get("logins", {}).get("chatgpt") in
+                 (None, row.get("logins", {}).get("chatgpt"))) and
                 not p["rule"].get("pause") and p["state"] != "queued" and not row.get("extras_restored") and
                 not forced_accounts(p, problem["windows"]) and
                 not capped_assignments(p, p["current"], problem["windows"]) and
@@ -3331,7 +3346,7 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins rules and previews before deciding and books Extras from structured account grants; login and Conductor recommendations share one changed-set Manager message.,
+#   comment=Joins rules and previews before deciding and books structured Extras; ranked pause actions retain the binding account and login notices share one changed-set Manager message.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
     """Commit spend and structured Extras with actionable starts and local forced changes.
@@ -3340,6 +3355,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     Fresh positive-work choices are separate from historical fallback. Steers
     and Manager notices speak as Seat allocator. Definite not-sent steers do
     not apply their intentions; crash is a test-only hook.
+    Saved waits retain the decider's binding account when a route was closed.
     """
     state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
     for p in programs["programs"]:
@@ -3492,7 +3508,8 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                   "before": allocation_fields(p["current"]),
                   "credit_at_change": copy.deepcopy(saved.get("credit_hours", {})),
                   "line_credit_at_change": copy.deepcopy(saved.get("line_credit_hours", {})),
-                  "wait": ({**row["wait"], "account": p["rule"].get("account")} if row["wait"] else None),
+                  "wait": ({**row["wait"], "account": row["wait"].get("account") or p["rule"].get("account")}
+                           if row["wait"] else None),
                   "attempted": can_act(state, p)}
         record_action(record, path, action, execute=action["attempted"])
         if action["attempted"] and action.get("receipt", {}).get("delivery_state") != "not sent":

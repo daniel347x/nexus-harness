@@ -6,7 +6,7 @@ import pytest
 import oc_allocator_loop as loop
 import oc_allocator_plan as plan
 from test_oc_allocator_loop import fixture, isolated, seeded, problem, free_preferred
-from test_oc_allocator_loop import login_fixture
+from test_oc_allocator_loop import login_fixture, duplicate_program, run_fixture
 
 
 def overflow_fixture(f, *, reason="turn", alternative="login"):
@@ -296,3 +296,46 @@ def test_overflow_no_same_model_source_stays_null_not_measured_zero(fixture):
     pr, _ = problem(fixture, state)
     assert pr["programs"][0]["prices"]["gpt-6-astra@xhigh|findings"]["chatgpt:work/weekly"] == target
     assert "no same-model rate" in " ".join(pr["programs"][0]["notes"])
+
+
+def test_overflow_two_standing_gpt_programs_do_not_pin_new_work(fixture):
+    state = overflow_fixture(fixture, reason="hard_cap")
+    second = duplicate_program(fixture)
+    state["programs"][second["key"]] = copy.deepcopy(state["programs"]["[ap:EXAMPLE]"])
+    pr, _ = problem(fixture, state)
+    fresh = {}
+    answer = loop.decide(pr, None, fresh_logins=fresh)
+    assert all(row["state"] == "running" and row["lines"] > 0 for row in answer["programs"])
+    assert {row["logins"]["chatgpt"] for row in answer["programs"]} == {"work"}
+    assert {logins["chatgpt"] for logins in fresh.values()} == {"work"}
+    # Old native bookings remain on their captured account; only the new lock is fresh.
+    standing = loop.FillRoom(pr)
+    assert standing.used["chatgpt:personal/weekly"] > 0
+    assert standing.logins == {} and standing.account_choices == {}
+
+
+def test_overflow_retained_cast_cannot_split_the_fleet_account(fixture):
+    state = overflow_fixture(fixture)
+    second = duplicate_program(fixture)
+    state["programs"][second["key"]] = copy.deepcopy(state["programs"]["[ap:EXAMPLE]"])
+    pr, _ = problem(fixture, state)
+    first, second = pr["programs"]
+    # First has to move; the second has only a full bucket on work, not another model.
+    first["rule"].update(hard=["chatgpt:personal"], closed_routes={
+        "chatgpt:personal": {"reason": "turn", "until": pr["now"] + 3600,
+                             "binding_windows": ["chatgpt:personal/weekly"], "why": "personal is ahead"}})
+    second["rule"].pop("closed_routes", None)
+    second["rule"]["hard"] = []
+    second["credit_hours"]["chatgpt:work/weekly"] = -24
+    old = {"programs": [{**p["current"], "key": p["key"], "state": "running"} for p in pr["programs"]]}
+    answer = loop.decide(pr, old)
+    assert answer["programs"][0]["logins"]["chatgpt"] == "work"
+    assert all(row["logins"].get("chatgpt") == "work" for row in answer["programs"] if row["lines"] > 0)
+    assert answer["programs"][1]["lines"] == 0
+
+
+def test_overflow_saved_pause_action_retains_its_binding_account(fixture, tmp_path):
+    state = overflow_fixture(fixture, alternative=None)
+    record, _, _ = run_fixture(fixture, tmp_path, state=state)
+    action = next(a for a in record["actions"] if a["kind"] == "steer")
+    assert action["wait"]["account"] == "chatgpt:personal"

@@ -1611,14 +1611,13 @@ def test_sweep_relieving_an_active_limit_updates_the_pin_at_once(fixture, tmp_pa
     assert any(a["kind"] == "steer" for a in record["actions"])
     assert after["programs"][p["key"]]["pinned_allocation"] == loop.delivered_fields(
         row, record["problem"]["programs"][0])
-    assert row["state"] == ("paused" if constraint == "hard" else "running")
-    if constraint == "watch":
-        assert row["logins"].get("zai") == "main"
+    assert row["state"] == "running"
+    assert row["logins"].get("zai") == "main"
 
 
 @pytest.mark.parametrize("reason", ["hard_cap", "turn"])
 @pytest.mark.parametrize("active_on_fault", [False, True])
-def test_sweep_pause_victim_falls_back_to_active_accounts(fixture, reason, active_on_fault):
+def test_sweep_closed_route_uses_active_accounts_without_pausing(fixture, reason, active_on_fault):
     facts = json.loads(FIXTURE.with_name("sweep-victim-0130.json").read_text())
     fixture["now"] = facts["now"]
     free_preferred(fixture)
@@ -1644,7 +1643,10 @@ def test_sweep_pause_victim_falls_back_to_active_accounts(fixture, reason, activ
         seats={"implementers": [selected]},
         logins={"claude": "personal"} if active_on_fault else {"chatgpt": facts["login"]})
     pr, _ = problem(fixture, state)
-    assert (pr["programs"][0]["rule"].get("pause") == reason) is active_on_fault
+    rule = pr["programs"][0]["rule"]
+    assert not rule.get("pause")
+    assert (rule.get("closed_routes", {}).get("claude:personal", {}).get("reason") == reason) is (
+        active_on_fault or reason == "hard_cap")
 
 
 @pytest.mark.parametrize("projected,expected", [(89.999, 2), (90, 0)])
@@ -3929,8 +3931,10 @@ def test_kimi_month_width_enables_measured_turn_relay(occupancy_fixture, reset, 
     month = next(item for item in pr["windows"] if item["id"] == w["id"])
     assert month["seconds"] == width
     assert loop.window_ahead(month, f["now"], .95) == pytest.approx(4)
-    assert pr["programs"][1]["rule"]["pause"] == "turn"
-    assert pr["programs"][1]["rule"]["until"] == pytest.approx(f["now"] + 4 * 3600)
+    closure = pr["programs"][1]["rule"]["closed_routes"]["kimi:main"]
+    assert closure["reason"] == "turn"
+    assert closure["until"] == pytest.approx(f["now"] + 4 * 3600)
+    assert not pr["programs"][1]["rule"].get("pause")
     assert not pr["programs"][0]["rule"].get("pause")
     # The relay is measured and worsening, never a forecast or a flat overrun.
     for basis, previous in [("stale", 3.5), ("measured", 4.01)]:
