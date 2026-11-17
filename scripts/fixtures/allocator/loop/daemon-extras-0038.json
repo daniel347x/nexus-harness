@@ -1,0 +1,40 @@
+{
+  "source": "Reduced from the read-only 2026-11-17T00-38-47.513576Z problem at 87acd8bb; the complete original is replayed separately.",
+  "now": 1794875927.5135758,
+  "windows": [
+    {"id": "chatgpt:personal/weekly", "account": "chatgpt:personal", "pool": "chatgpt", "kind": "weekly", "scope": "account", "unit": "points", "limit": 100, "used": 20, "resets_at": 1795329138, "seconds": 604800, "basis": "measured", "reserve_per_day": 0, "pace": {"projected_percent_at_reset": {"h1": 249.3, "h6": 20, "h24": 20}}},
+    {"id": "claude:third/weekly", "account": "claude:third", "pool": "claude", "kind": "weekly", "scope": "account", "unit": "points", "limit": 100, "used": 17, "resets_at": 1795330800.248155, "seconds": 604800, "basis": "measured", "reserve_per_day": 1.3984893122895303, "committed_p90": 0.6419925679465803, "in_flight_p90": 4.976251087506556, "pace": {"projected_percent_at_reset": {"h1": 290.3, "h6": 106.4, "h24": 106.4}}},
+    {"id": "zai:main/5h", "account": "zai:main", "pool": "zai", "kind": "rolling_5h", "scope": "account", "unit": "credits", "limit": 28000, "used": 21048, "resets_at": 1794882504.241, "seconds": 18000, "opens_at_first_use": true, "basis": "measured", "reserve_per_day": 0},
+    {"id": "zai:main/weekly", "account": "zai:main", "pool": "zai", "kind": "weekly", "scope": "account", "unit": "credits", "limit": 140000, "used": 21048, "resets_at": 1795389896.984, "seconds": 604800, "basis": "measured", "reserve_per_day": 0, "pace": {"projected_percent_at_reset": {"h1": 15.3, "h6": 15.1, "h24": 15.1}}}
+  ],
+  "programs": [
+    {
+      "key": "[ap:MDQ6N8]",
+      "program": "[ap:MDQ6N8]",
+      "words": "seat allocator",
+      "queue_place": 1,
+      "class": "critical",
+      "share": 1,
+      "patience_hours": 12,
+      "state": "running",
+      "running_accounts": ["chatgpt:personal", "claude:third"],
+      "credit_hours": {"chatgpt:personal/weekly": -9.828587008566176, "claude:third/weekly": -3.5892813574570224, "zai:main/weekly": 6.49474268343607},
+      "measured_spend": {"chatgpt:personal/weekly": 2.7723831897254514, "claude:third/weekly": 2.4202823395663002},
+      "current": {"lines": 3, "audit_level": "standard", "final_audit": false, "since": 1794854603.988, "last_steer_at": null, "role_seats": {}, "logins": {"chatgpt": "personal", "claude": "third"}, "seats": {"conductor": {"agent": "conductor", "seat": "claude-opus-5-5@xhigh"}}}
+    },
+    {
+      "key": "[ap:GRC9YD]",
+      "program": "[ap:GRC9YD]",
+      "words": "daemon fixes",
+      "queue_place": 2,
+      "class": "important",
+      "share": 0.5,
+      "patience_hours": 36,
+      "state": "running",
+      "running_accounts": ["claude:third", "zai:main"],
+      "credit_hours": {"chatgpt:personal/weekly": 6.0297398591656455, "claude:third/weekly": -3.625464791780479, "zai:main/weekly": -44.258878414217016},
+      "measured_spend": {"claude:third/weekly": 1.246716713605851, "zai:main/weekly": 14074.973189999993},
+      "current": {"lines": 2, "audit_level": null, "final_audit": false, "since": 1794863279.483, "last_steer_at": null, "role_seats": {}, "logins": {"claude": "third", "zai": "main"}, "seats": {"conductor": {"agent": "conductor", "seat": "claude-opus-5-5@xhigh"}, "implementers": [{"agent": "quick-glm53sub-max", "seat": "glm-5.3@max", "lines": 2}]}}
+    }
+  ]
+}

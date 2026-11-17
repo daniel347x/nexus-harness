@@ -1001,6 +1001,219 @@ def test_extras_only_when_no_queue_and_not_hard(fixture):
     assert loop.greedy_fill(p)["programs"][0]["lines"] == 1
 
 
+@pytest.fixture
+def daemon_extras_problem(fixture):
+    """Keep the recorded debt, meters and cast, with only the relevant routes."""
+    recorded = json.loads(FIXTURE.with_name("daemon-extras-0038.json").read_text())
+    fixture.update(now=recorded["now"], windows=recorded["windows"])
+    template = fixture["programs"]["programs"][0]
+    programs, state = [], loop.initial_state()
+    for facts in recorded["programs"]:
+        p = copy.deepcopy(template)
+        p.update({k: facts[k] for k in
+                  ("key", "program", "words", "queue_place", "class", "share", "patience_hours")})
+        p["start"] = None
+        p["ladders"]["conductor"] = {
+            "roles": ["Conductor"], "strict": True, "exposure": 1,
+            "seats": [{"agent": "conductor", "seat": "claude-opus-5-5@xhigh",
+                       "tier": "preferred", "q": 1, "routes": [{"agent": "conductor", "pool": "claude"}]}]}
+        saved = {**copy.deepcopy(facts["current"]), "state": facts["state"],
+                 "running_accounts": facts["running_accounts"],
+                 "credit_hours": facts["credit_hours"], "credit_at_last_change": {}}
+        saved["credit_rates"] = {w["id"]: p["share"] * max(
+            0, loop.line_rate(w, fixture["now"], .95) or 0) for w in fixture["windows"]}
+        state["programs"][p["key"]] = saved
+        prices = copy.deepcopy(fixture["prices"]["programs"]["[ap:EXAMPLE]"])
+        prices["backlog_line_hours"] = None
+        prices["prices"]["glm-5.3@max|implementers"] = {
+            w["id"]: {"mean": 3965, "p90": 8649, "label": "unmeasured"}
+            for w in fixture["windows"] if w["pool"] == "zai"}
+        prices["prices"]["claude-opus-5-5@xhigh|conductor"] = {
+            "claude:third/weekly": {"mean": .1913 if p["share"] == 1 else .04973,
+                                    "p90": .4172 if p["share"] == 1 else .108455, "label": "prior"}}
+        fixture["prices"]["programs"][p["key"]] = prices
+        programs.append(p)
+    fixture["programs"]["programs"] = programs
+    fixture["prices"]["spend"] = {p["key"]: p["measured_spend"] for p in recorded["programs"]}
+    pr = loop.build_problem(fixture["windows"], fixture["programs"], fixture["prices"],
+                            state, fixture["now"])
+    loop.apply_rules(pr, state)
+    return pr, state
+
+
+def test_recorded_daemon_debt_uses_extras_instead_of_a_cut(daemon_extras_problem):
+    pr, state = daemon_extras_problem
+    daemon = next(p for p in pr["programs"] if p["key"] == "[ap:GRC9YD]")
+    assert daemon["rule"]["lines"] == 1  # The bucket pass still applies its original threshold.
+    assert daemon["share"] == .5
+    assert state["pools"]["zai:main"]["unfilled_looks"] == 1  # Extras need not wait for two looks.
+    rows = {r["key"]: r for r in loop.greedy_fill(pr)["programs"]}
+    row = rows[daemon["key"]]
+    assert row["state"] == "running" and row["lines"] == 2
+    assert row["seats"] == daemon["current"]["seats"]
+    assert row["logins"] == daemon["current"]["logins"]
+    assert row["why"].startswith("Extras:")
+    assert "measured room" in row["why"] and "some seat rates are unmeasured" in row["why"]
+    assert row["extras_accounts"] == ["zai:main"]
+    # Unfilled z.ai is not a license to forgive the other program's ChatGPT debt.
+    assert rows["[ap:MDQ6N8]"]["lines"] == 2
+    assert "bucket fell" in rows["[ap:MDQ6N8]"]["why"]
+
+
+def test_debt_extras_keep_the_current_cast_not_a_previous_refit(daemon_extras_problem):
+    pr, _ = daemon_extras_problem
+    daemon = next(p for p in pr["programs"] if p["key"] == "[ap:GRC9YD]")
+    previous = copy.deepcopy(daemon["current"])
+    previous.update(key=daemon["key"], state="running", seats={
+        "implementers": [{"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh", "lines": 1}]})
+    allocation = loop.decide(pr, {"programs": [previous]})
+    row = next(r for r in allocation["programs"] if r["key"] == daemon["key"])
+    loop.keep_stable(row, daemon, pr["language"]["defaults"], pr["now"])
+    assert row["lines"] == 2
+    assert row["seats"] == daemon["current"]["seats"]
+    assert row["logins"] == daemon["current"]["logins"]
+
+
+@pytest.mark.parametrize("block", ["hard", "hold_lines", "busy_support", "watch", "hard_cap", "commitments", "unknown"])
+def test_daemon_extras_do_not_override_other_rules(daemon_extras_problem, block):
+    pr, state = daemon_extras_problem
+    daemon = next(p for p in pr["programs"] if p["key"] == "[ap:GRC9YD]")
+    if block == "hard":
+        daemon["hard"] = True
+    elif block == "hold_lines":
+        daemon["hold_lines"] = 1
+    elif block == "busy_support":
+        state["programs"][daemon["key"]]["credit_hours"]["claude:third/weekly"] = -4
+    elif block == "unknown":
+        next(w for w in pr["windows"] if w["id"] == "zai:main/weekly")["lands"] = None
+    else:
+        w = next(w for w in pr["windows"] if w["id"] == "zai:main/5h")
+        if block == "commitments":
+            w["in_flight_p90"] = w["limit"] - w["used"] + 1
+        else:
+            w["used"] = w["limit"] * (.9 if block == "watch" else 1.01)
+    loop.apply_rules(pr, state)
+    row = next(r for r in loop.greedy_fill(pr)["programs"] if r["key"] == daemon["key"])
+    assert row["lines"] == (0 if block in {"hard_cap", "commitments"} else 1)
+    assert not row["why"].startswith("Extras:")
+
+
+def test_near_line_pool_still_cuts_the_overrunning_program(fixture):
+    free_preferred(fixture)
+    duplicate_program(fixture)
+    w = fixture["windows"][0]
+    w.update(used=95 * 150 / 168, resets_at=fixture["now"] + 18 * 3600)
+    w["pace"]["projected_percent_at_reset"] = {"h1": 95, "h6": 95, "h24": 95}
+    state = seeded(fixture, running=True)
+    for p in fixture["programs"]["programs"]:
+        state["programs"][p["key"]] = {
+            "state": "running", "lines": 2, "audit_level": "standard",
+            "running_accounts": [w["account"]], "credit_hours": {w["id"]: -4 if p["queue_place"] == 1 else 0},
+            "credit_rates": {w["id"]: 1}, "credit_at_last_change": {},
+            "seats": {"implementers": [{"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh", "lines": 2}]},
+            "logins": {"chatgpt": "personal"}}
+    pr, _ = problem(fixture, state)
+    assert loop.window_ahead(pr["windows"][0], pr["now"], .95) == pytest.approx(0)
+    rows = {r["key"]: r for r in loop.greedy_fill(pr)["programs"]}
+    assert rows["[ap:EXAMPLE]"]["lines"] == 1
+    assert "bucket fell" in rows["[ap:EXAMPLE]"]["why"]
+    assert rows["[ap:SECOND]"]["lines"] == 2
+
+
+def test_usable_queue_gets_its_bucket_before_debt_extras(fixture):
+    free_preferred(fixture)
+    duplicate_program(fixture)
+    state = seeded(fixture, running=True)
+    wid = fixture["windows"][0]["id"]
+    state["programs"]["[ap:EXAMPLE]"].update(
+        lines=2, running_accounts=["chatgpt:personal"], credit_hours={wid: -4},
+        credit_rates={wid: 1}, credit_at_last_change={wid: 0},
+        seats={"implementers": [{"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh", "lines": 2}]})
+    pr, _ = problem(fixture, state)
+    rows = {r["key"]: r for r in loop.greedy_fill(pr)["programs"]}
+    assert rows["[ap:SECOND]"]["state"] == "starting"
+    assert rows["[ap:EXAMPLE]"]["lines"] == 1
+    assert "bucket fell" in rows["[ap:EXAMPLE]"]["why"]
+
+
+def test_extras_use_queue_order_even_if_program_rows_are_reversed(fixture):
+    free_preferred(fixture)
+    duplicate_program(fixture)
+    state = seeded(fixture, running=True)
+    for p in fixture["programs"]["programs"]:
+        state["programs"][p["key"]] = {
+            "state": "running", "lines": 1, "audit_level": "standard",
+            "running_accounts": ["chatgpt:personal"], "logins": {"chatgpt": "personal"},
+            "seats": {"implementers": [{"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh", "lines": 1}]}}
+    # Only one account has unfilled room. One ordinary Extras offer goes to
+    # the first program in the queue, not the first serialized program row.
+    fixture["windows"][1]["pace"] = {}
+    pr, _ = problem(fixture, state)
+    pr["programs"].reverse()
+    rows = {r["key"]: r for r in loop.greedy_fill(pr)["programs"]}
+    assert rows["[ap:EXAMPLE]"]["lines"] == 2
+    assert rows["[ap:SECOND]"]["lines"] == 1
+
+
+def test_restored_cast_is_reserved_before_any_new_extras_line(fixture):
+    free_preferred(fixture)
+    duplicate_program(fixture)
+    w = fixture["windows"][0]
+    w["resets_at"] = fixture["now"] + 24 * 3600
+    fixture["windows"][1]["pace"] = {}
+    state = seeded(fixture, running=True)
+    for p in fixture["programs"]["programs"]:
+        p["max_lines"] = 2
+        p["ladders"]["implementers"]["seats"] = p["ladders"]["implementers"]["seats"][:1]
+        fixture["prices"]["programs"][p["key"]]["backlog_line_hours"] = None
+        fixture["prices"]["programs"][p["key"]]["prices"]["gpt-6.1-sol@xhigh|implementers"][
+            w["id"]].update(mean=1, p90=1)
+        first = p["queue_place"] == 1
+        state["programs"][p["key"]] = {
+            "state": "running", "lines": 2 if first else 1, "audit_level": "standard",
+            "running_accounts": [w["account"]], "logins": {"chatgpt": "personal"},
+            "credit_hours": {w["id"]: -4 if first else 0}, "credit_rates": {w["id"]: 1},
+            "seats": {"implementers": [{"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh",
+                                       "lines": 2 if first else 1}]}}
+    pr, _ = problem(fixture, state)
+    assert pr["windows"][0]["paced_room"][0] == pytest.approx(23.75)
+    rows = {r["key"]: r for r in loop.greedy_fill(pr)["programs"]}
+    assert rows["[ap:EXAMPLE]"]["lines"] == 2
+    assert rows["[ap:SECOND]"]["lines"] == 1  # Four total lines would cost 24, not 18.
+
+
+def test_restored_extras_credit_belongs_only_to_the_granted_account(fixture, tmp_path):
+    free_preferred(fixture)
+    p = fixture["programs"]["programs"][0]
+    p["ladders"]["conductor"] = {
+        "roles": ["Conductor"], "strict": True,
+        "seats": [{"agent": "glm53sub-max", "seat": "glm-5.3@max", "q": 1,
+                   "tier": "acceptable", "routes": [{"agent": "glm53sub-max", "pool": "zai"}]}]}
+    used, other = (w["id"] for w in fixture["windows"])
+    fixture["windows"][1]["pace"]["projected_percent_at_reset"] = {"h1": 95}
+    prices = fixture["prices"]["programs"][p["key"]]["prices"]
+    prices["gpt-6.1-sol@xhigh|implementers"][used].update(mean=2, p90=2)
+    prices["glm-5.3@max|conductor"] = {other: {"mean": 3, "p90": 3, "label": "measured"}}
+    state = seeded(fixture, running=True)
+    state.update(mode="acting", acting_on=[p["key"]])
+    state["programs"][p["key"]].update(
+        lines=2, running_accounts=["chatgpt:personal", "zai:main"],
+        credit_hours={used: -4, other: -3}, credit_rates={used: 1, other: 1},
+        credit_at_last_change={used: 0, other: 0},
+        seats={"implementers": [{"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh", "lines": 2}],
+               "conductor": {"agent": "glm53sub-max", "seat": "glm-5.3@max"}},
+        logins={"chatgpt": "personal", "zai": "main"})
+    state["programs"][p["key"]]["credit_rates"] = {
+        w["id"]: p["share"] * loop.line_rate(w, fixture["now"], .95) for w in fixture["windows"]}
+    record, after, _ = run_fixture(fixture, tmp_path, state=state)
+    row = record["allocation"]["programs"][0]
+    assert row["lines"] == 2 and row["extras_accounts"] == ["chatgpt:personal"]
+    rates = after["programs"][p["key"]]["extras_rates"]
+    assert rates[used] > 0
+    assert other not in rates  # Its support bucket was not granted Extras.
+    assert record["actions"] == []  # Keeping the cast sends no steer.
+
+
 @pytest.mark.parametrize("change", [
     {"verb": "run", "lines": 3},
     {"verb": "run", "lines": 2, "held_by_dan": True},

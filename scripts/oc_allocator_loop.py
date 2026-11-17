@@ -559,10 +559,10 @@ def landing(w, now):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies measured pauses and active-account hysteresis with two unfilled looks for Start; watch stays account-local in the fill and hard-cap accounts feed login decisions.,
+#   comment=Applies measured pauses and active-account hysteresis and records every account causing a cut for the later Extras pass; two unfilled looks still gate Start only.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
-    """Apply rules without making an admitted alternative a program-wide clamp."""
+    """Apply bucket rules first and retain their account-local cut witnesses."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     for w in windows:
@@ -619,7 +619,7 @@ def apply_rules(problem, state, *, hard_accounts=None):
         accounts = program_accounts(p, windows)
         lines = saved.get("lines", p["current"]["lines"])
         rule = {"lines": max(1, lines), "watch": sorted(accounts & watch),
-                "hard": sorted(accounts & hard), "start_pools": [], "extras": False}
+                "hard": sorted(accounts & hard), "start_pools": []}
         wait = saved.get("wait")
         if p["state"] == "halted":
             rule.update(pause="halt", until=None, why="Dan halted this program; only Dan resumes it")
@@ -652,13 +652,15 @@ def apply_rules(problem, state, *, hard_accounts=None):
                     rule.update(pause="cap", until=None, why=f"Dan's {pool} cap is reached; needs you")
         if not rule.get("pause"):
             binding_accounts = active_accounts(p, windows)
-            delta = [credit.get(w["id"], 0) - baseline.get(w["id"], 0)
+            delta = {w["id"]: credit.get(w["id"], 0) - baseline.get(w["id"], 0)
                      for w in windows if dated(w) and w["account"] in binding_accounts
-                     and saved.get("credit_rates", {}).get(w["id"], 0) > 0]
-            if delta and min(delta) <= -cfg["throttle_hours"]:
+                     and saved.get("credit_rates", {}).get(w["id"], 0) > 0}
+            if delta and min(delta.values()) <= -cfg["throttle_hours"]:
                 rule.update(lines=max(1, lines - 1),
+                            throttle_accounts=sorted({w["account"] for w in windows
+                                                      if delta.get(w["id"], 0) <= -cfg["throttle_hours"]}),
                             why=f"its bucket fell {cfg['throttle_hours']} h of pace since the last lines change")
-            elif delta and min(delta) >= cfg["throttle_hours"]:
+            elif delta and min(delta.values()) >= cfg["throttle_hours"]:
                 rule.update(lines=min(p["max_lines"], lines + 1),
                             why=f"its bucket gained {cfg['throttle_hours']} h of pace since the last lines change")
             if p.get("hold_lines") is not None:
@@ -1198,17 +1200,50 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
 
 
 # @beacon[
+#   id=oc-allocator-loop@extras_pools,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Finds unfilled accounts whose room no launch-ready queued program can use after buckets are offered; Extras never inherits Start's two-look gate.,
+# ]
+def extras_pools(problem, room, rows):
+    """Use the same landing ranges and queue feasibility for every Extras grant."""
+    available = {}
+    for account in sorted({w["account"] for w in problem["windows"]}):
+        windows = [w for w in problem["windows"] if w["account"] == account and dated(w)]
+        if not windows or not all(landing(w, problem["now"]) is not None and
+                                  landing(w, problem["now"])[1] < problem["language"]["defaults"]["unfilled"] * 100
+                                  for w in windows):
+            continue
+        usable_queue = False
+        for queued in problem["programs"]:
+            if (queued["state"] != "queued" or queued.get("hold") or not queued.get("start") or
+                    account not in program_accounts(queued, problem["windows"])):
+                continue
+            probe = copy.deepcopy(queued)
+            probe["rule"]["start_pools"] = [account]
+            preview = fill_program(problem, probe, copy.deepcopy(room))
+            if preview["state"] == "starting" or any(
+                    r["key"] == queued["key"] and r["state"] == "starting" for r in rows):
+                usable_queue = True
+                break
+        if not usable_queue:
+            available[account] = windows
+    return available
+
+
+# @beacon[
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Fills from all running commitments with per-program replacement and native limits; fresh logins exclude retained or start-less work and Extras uses the shared landing range.,
+#   comment=Offers buckets before Extras in queue order; unfilled accounts can restore a throttled running line on its current cast while new lines still pass the complete native fill.,
 # ]
 def greedy_fill(problem, *, fresh_logins=None):
-    """Fill against the complete standing fleet, replacing one program at a time."""
+    """Fill buckets, then offer unused room without mistaking a share for a cap."""
     room = FillRoom(problem)
     fresh = {}
     rows, needs, started = [], [], set()
-    for p in sorted(problem["programs"], key=lambda p: (p["queue_place"], p["key"])):
+    ordered = sorted(problem["programs"], key=lambda p: (p["queue_place"], p["key"]))
+    for p in ordered:
         before = copy.deepcopy(room)
         row = fill_program(problem, p, room, fresh_logins=fresh)
         if row["state"] == "starting":
@@ -1235,28 +1270,37 @@ def greedy_fill(problem, *, fresh_logins=None):
         if p["rule"].get("pause") == "cap":
             needs.append(f"{p['words']}: {p['rule']['why']}")
     # Extras only after all buckets have been offered and no queued program can use the pool.
+    available = extras_pools(problem, room, rows)
     raised = set()
-    for account in sorted({w["account"] for w in problem["windows"]}):
-        windows = [w for w in problem["windows"] if w["account"] == account and dated(w)]
-        if not windows or not all(landing(w, problem["now"]) is not None and
-                                  landing(w, problem["now"])[1] < problem["language"]["defaults"]["unfilled"] * 100
-                                  for w in windows):
+    for p in ordered:
+        row = next(r for r in rows if r["key"] == p["key"])
+        cut = set(p["rule"].get("throttle_accounts", []))
+        active = active_accounts(p, problem["windows"])
+        if (not cut or not cut <= available.keys() or p["state"] != "running" or
+                row["state"] != "running" or p.get("hard") or p.get("hold_lines") is not None or
+                row["lines"] != p["current"]["lines"] - 1 or p["current"]["lines"] > p["max_lines"] or
+                active & set(p["rule"].get("watch", []) + p["rule"].get("hard", [])) or
+                forbidden_assignments(p, p["current"])):
             continue
-        usable_queue = False
-        for queued in problem["programs"]:
-            if (queued["state"] != "queued" or queued.get("hold") or not queued.get("start") or
-                    account not in program_accounts(queued, problem["windows"])):
-                continue
-            probe = copy.deepcopy(queued)
-            probe["rule"]["start_pools"] = [account]
-            preview = fill_program(problem, probe, copy.deepcopy(room))
-            if preview["state"] == "starting" or any(
-                    r["key"] == queued["key"] and r["state"] == "starting" for r in rows):
-                usable_queue = True
-                break
-        if usable_queue:
-            continue
-        for p in problem["programs"]:
+        # This keeps work already running, not a new fit or a new commitment.
+        # A missing price or an unmeasured prior is not a fifth reason to cut it.
+        row.update(allocation_fields(p["current"]))
+        row.update(extras_accounts=sorted(cut), extras_restored=True)
+        measured = all(w.get("basis") == "measured" for account in cut for w in available[account])
+        row["why"] = ("Extras: " + ", ".join(sorted(cut)) +
+                      " is unfilled and nothing queued can use its " +
+                      ("measured" if measured else "recorded") +
+                      f" room; keeps {row['lines']} running lines on its current cast")
+        full = cost_profile(p, row, problem["windows"])
+        known = cost_profile(p, row, problem["windows"], trusted=True)
+        if any(sum(mu for mu, _ in parts) > sum(mu for mu, _ in known.get(wid, []))
+               for wid, parts in full.items()):
+            row["why"] += "; some seat rates are unmeasured, so their forecast cannot cut existing work"
+        reserve_current(room, p, row)
+        fresh.pop(p["key"], None)  # Retained seats are not fresh login advice.
+        raised.add(p["key"])
+    for account, windows in available.items():
+        for p in ordered:
             if (p["state"] != "running" or p.get("hard") or p.get("hold_lines") is not None or
                     p["key"] in raised or p["rule"].get("lines", 0) < p["current"]["lines"]):
                 continue
@@ -1283,6 +1327,7 @@ def greedy_fill(problem, *, fresh_logins=None):
                             for w in problem["windows"])
             if candidate["lines"] > row["lines"] and candidate["seats"] and uses_room:
                 candidate["why"] = "Extras: nothing queued can use the unfilled room; its bucket is a ceiling, not a reservation"
+                candidate["extras_accounts"] = [account]
                 rows[rows.index(row)] = candidate
                 room = trial
                 fresh[p["key"]] = candidate_fresh.get(p["key"], {})
@@ -2075,9 +2120,10 @@ def fallback_render(allocation, state, programs):
 #   id=oc-allocator-loop@decide,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Uses the solver or the last allocation with a fresh greedy fill; exposes fresh program login advice while the global selector independently follows pool room.,
+#   comment=Uses the solver or the last allocation with a fresh greedy fill; an Extras restoration keeps the current cast rather than a historical refit and global logins still follow pool room.,
 # ]
 def decide(problem, last, *, fresh_logins=None):
+    """Retain historical choices except when Extras explicitly keeps today's cast."""
     try:
         module = importlib.import_module("oc_allocator_plan")
     except ModuleNotFoundError as exc:
@@ -2100,7 +2146,7 @@ def decide(problem, last, *, fresh_logins=None):
         p = next(p for p in problem["programs"] if p["key"] == row["key"])
         if (row["key"] in old and old[row["key"]].get("state") in {"running", "starting"} and
                 bool(old[row["key"]].get("seats") or old[row["key"]].get("role_seats")) and
-                not p["rule"].get("pause") and p["state"] != "queued" and
+                not p["rule"].get("pause") and p["state"] != "queued" and not row.get("extras_restored") and
                 not forbidden_assignments(p, old[row["key"]]) and not forbidden_assignments(p, p["current"])):
             # Rules still change lines; solver absence does not replace seats.
             previous = old[row["key"]]
@@ -2240,10 +2286,10 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Debits each selected call once to caps and only its current allowances to credit; journals login and program actions with not-sent allocations unchanged and saves state last.,
+#   comment=Debits caps and period-local credit once and accrues Extras only on granted accounts; journals actions with not-sent allocations unchanged and saves state last.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
-    """Commit spend ids with period-local credit and whole-program cap debits.
+    """Commit spend ids, period-local credit and account-specific Extras grants.
 
     Login actions precede program launches and never mutate program state.
     Fresh positive-work choices are separate from historical fallback. Steers
@@ -2407,6 +2453,8 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                 saved.get("lines") == row["lines"] and saved.get("seats") == row["seats"]):
             for wid, parts in cost_profile(p, row, problem["windows"]).items():
                 w = next(w for w in problem["windows"] if w["id"] == wid)
+                if w["account"] not in row.get("extras_accounts", [w["account"]]):
+                    continue
                 rate = line_rate(w, now, cfg["aim"])
                 if rate is not None:
                     saved["extras_rates"][wid] = max(0, sum(mu for mu, _ in parts) - p["share"] * max(0, rate))
