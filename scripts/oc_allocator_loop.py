@@ -138,6 +138,10 @@ def window_scope_matches(window, seat):
     return importlib.import_module("oc_allocator_price").window_scope_matches(window, seat)
 
 
+def window_stale(window, now):
+    return importlib.import_module("oc_allocator_price").window_stale(window, now)
+
+
 def independent_call(p, call):
     """Use the existing overhead and eta classification, never a new role table."""
     role = str(call.get("role") or "").replace("-", " ").replace("_", " ").casefold()
@@ -203,7 +207,7 @@ def reserve(window, now):
 
 
 def line_rate(window, now, aim):
-    if not dated(window) or not number(window.get("limit")) or not number(window.get("used")):
+    if window_stale(window, now) or not dated(window) or not number(window.get("limit")) or not number(window.get("used")):
         return None
     hours = (window["resets_at"] - now) / 3600
     return ((aim * window["limit"] - window["used"] - reserve(window, now)) / hours
@@ -212,7 +216,7 @@ def line_rate(window, now, aim):
 
 def paced_room(window, end, now, aim):
     """Cumulative native room, with each reset beginning a fresh allowance."""
-    if not dated(window) or not number(window.get("limit")) or not number(window.get("used")):
+    if window_stale(window, now) or not dated(window) or not number(window.get("limit")) or not number(window.get("used")):
         return None
     reset = window["resets_at"]
     if reset <= now:
@@ -686,7 +690,7 @@ def active_accounts(p, windows):
 
 def window_ahead(w, now, aim):
     width = w.get("seconds")
-    if not dated(w) or not width or width <= 0 or w.get("basis") != "measured":
+    if window_stale(w, now) or not dated(w) or not width or width <= 0 or w.get("basis") != "measured":
         return None
     used = w.get("used")
     if not number(used) or not number(w.get("limit")) or w["limit"] <= 0:
@@ -700,11 +704,11 @@ def window_ahead(w, now, aim):
 #   id=oc-allocator-loop@landing,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Returns line A's percent landing range adapted by build_problem; projections describe room and never trigger a pause.,
+#   comment=Reads line A's landing range only for a current meter; stale forecasts stay unmeasured and projections never trigger a pause.,
 # ]
 def landing(w, now):
-    """Read the one adapted percent range, never reinterpret attach_pace."""
-    return w.get("lands")
+    """Read the current adapted range, never reinterpret an old meter's pace."""
+    return None if window_stale(w, now) else w.get("lands")
 
 
 # @beacon[
@@ -719,6 +723,8 @@ def unfilled(w, now, threshold):
     Cash has only the existing daily-burn range, not hourly lookbacks; retain
     that reader's available basis rather than inventing a six-hour forecast.
     """
+    if window_stale(w, now):
+        return True                     # Unknown warns; an old forecast is not a gate.
     middle = ((w.get("pace") or {}).get("projected_percent_at_reset") or {}).get("h6")
     if w.get("kind") == "cash_day" and not number(middle):
         projected = landing(w, now)
@@ -739,7 +745,7 @@ def overrun_seats(p, window, windows, saved):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies scope-local walls and six-hour Start gates; only line-scaling credit drives throttle steps while independent Conductor overruns become Manager recommendations.,
+#   comment=Applies current scope-local walls and six-hour gates; stale readings warn without binding and only line-scaling credit drives throttle steps.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
     """Keep limits seat-local and throttle only measured line-scaling spend."""
@@ -749,6 +755,10 @@ def apply_rules(problem, state, *, hard_accounts=None):
     for w in windows:
         aid = w["account"]
         cell = pools.setdefault(aid, {"ahead": [], "unfilled": [], "until": []})
+        if window_stale(w, now):
+            if dated(w):
+                cell["unfilled"].append(True)
+            continue
         if number(w.get("resets_at")):
             cell["until"].append(w["resets_at"])
         ahead = window_ahead(w, now, cfg["aim"])
@@ -844,7 +854,7 @@ def apply_rules(problem, state, *, hard_accounts=None):
         if not rule.get("pause"):
             binding_accounts = active_accounts(p, windows)
             total_delta = {w["id"]: credit.get(w["id"], 0) - baseline.get(w["id"], 0)
-                     for w in windows if dated(w) and w["account"] in binding_accounts
+                      for w in windows if dated(w) and not window_stale(w, now) and w["account"] in binding_accounts
                       and saved.get("credit_rates", {}).get(w["id"], 0) > 0}
             delta = {wid: line_credit.get(wid, credit.get(wid, 0)) -
                      line_baseline.get(wid, baseline.get(wid, 0)) for wid in total_delta}
@@ -1025,6 +1035,8 @@ class FillRoom:
             return False, None
         pending = []
         for w in self.problem["windows"]:
+            if window_stale(w, now):
+                continue
             cell = price_cell(p, seat, ladder).get(w["id"])
             if (not window_scope_matches(w, seat["seat"]) or
                     seat.get("account") not in (None, w["account"])):
@@ -1550,7 +1562,8 @@ def extras_pools(problem, room, rows):
     """Use six-hour spare room, closed only by actionable account-local work."""
     available = {}
     for account in sorted({w["account"] for w in problem["windows"]}):
-        windows = [w for w in problem["windows"] if w["account"] == account and dated(w)]
+        windows = [w for w in problem["windows"] if w["account"] == account and dated(w) and
+                   not window_stale(w, problem["now"])]
         if not windows or not all(unfilled(w, problem["now"], problem["language"]["defaults"]["unfilled"])
                                   for w in windows):
             continue
@@ -1698,9 +1711,11 @@ def greedy_fill(problem, *, fresh_logins=None):
                 fresh[p["key"]] = candidate_fresh.get(p["key"], {})
                 raised.add(p["key"])
                 break
-        amount = sum(max(0, problem["language"]["defaults"]["aim"] * w["limit"] - (w["used"] or 0))
-                     for w in windows[:1])
-        needs.append(f"{account}: {amount:.4g} {windows[0]['unit']} of room would expire; nothing queued can use it")
+        current = [w for w in windows if not window_stale(w, problem["now"])]
+        if current:
+            amount = sum(max(0, problem["language"]["defaults"]["aim"] * w["limit"] - (w["used"] or 0))
+                         for w in current[:1])
+            needs.append(f"{account}: {amount:.4g} {current[0]['unit']} of room would expire; nothing queued can use it")
     waiting = [{"key": r["key"], **r["wait"]} for r in rows if r["wait"]]
     dated_changes = [(r["wait"]["until"], r["words"], r["wait"]["for"]) for r in rows
                      if r["wait"] and number(r["wait"].get("until"))]
@@ -1715,7 +1730,7 @@ def greedy_fill(problem, *, fresh_logins=None):
         projected = landing(w, problem["now"])
         pools.append({"account": w["account"], "used": w.get("used"), "lands": projected or [None, None],
                        "lands_basis": _landing_basis(w, problem["now"]),
-                       "next_reset": w["resets_at"], "state": "free" if
+                       "next_reset": w["resets_at"], "state": "unmeasured" if window_stale(w, problem["now"]) else "free" if
                        unfilled(w, problem["now"], problem["language"]["defaults"]["unfilled"]) else "on line",
                       "binding": w["id"], "basis": w.get("basis"), "expiring": None})
     if fresh_logins is not None:
@@ -2071,6 +2086,9 @@ def pool_login_room(problem, room, account, *, seat=None):
     reset = min((w["resets_at"] for w in windows if dated(w)), default=None)
     blockers, positive = [], False
     for w in windows:
+        if window_stale(w, now):
+            positive = True              # Unmeasured room never refuses new work.
+            continue
         if scoped_window(w) and (seat is None or not window_scope_matches(w, seat)):
             continue
         wid = w["id"]
@@ -2766,6 +2784,9 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     allocation = decide(problem, last.get("allocation"), fresh_logins=fresh_logins)
     allocation["mode"] = "frozen" if state.get("frozen") else state["mode"]
     allocation["notes"].extend(prices.get("notes", []))
+    allocation["notes"].extend(
+        f"{w['id']}: stale or past-reset reading; unmeasured for this look, no decision uses it"
+        for w in problem["windows"] if window_stale(w, now))
     allocation["notes"].extend(f"{p['words']}: {note}" for p in problem["programs"] for note in p.get("notes", []))
     allocation["notes"].extend(f"Unresolved seat: {entry.get('entry')} in {entry.get('where')}"
                                 for entry in programs.get("unresolved", []))

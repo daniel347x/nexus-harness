@@ -207,12 +207,20 @@ def window_scope_matches(window, seat):
     return model == str(seat or "").partition("@")[0].rsplit("/", 1)[-1].casefold()
 
 
-def _readable_window(window):
-    return _is_num(window.get("limit")) and _is_num(window.get("used"))
+def window_stale(window, now):
+    """Use meter-owned staleness or an expired reset, never an invented age."""
+    reset = window.get("resets_at", window.get("reset"))
+    return (window.get("basis") == "stale" or window.get("stale") is True or
+            _is_num(reset) and reset <= now)
 
 
-def _profile_basis(window):
-    if not _readable_window(window):
+def _readable_window(window, now=None):
+    return (_is_num(window.get("limit")) and _is_num(window.get("used")) and
+            (now is None or not window_stale(window, now)))
+
+
+def _profile_basis(window, now=None):
+    if not _readable_window(window, now):
         return "unmeasured"
     if window.get("kind") == "rolling_5h" and not window.get("opens_at_first_use") and window["used"] > 0:
         meter = window.get("meter_at")
@@ -455,6 +463,8 @@ def fits_now(plan, context, profiles=None):
         return rule
     profiles = profiles if profiles is not None else context.get("profiles", {})
     cuts = _cuts(context)
+    warnings = [f"{w['id']}: stale or past-reset reading; unmeasured, no decision uses it"
+                for w in context.get("windows", []) if window_stale(w, context["now"])]
     for window in context.get("windows", []):
         chosen = [r for value in [*plan.get("seats", {}).values(), *plan.get("role_seats", {}).values()]
                   for r in _choices(value)]
@@ -463,21 +473,22 @@ def fits_now(plan, context, profiles=None):
             continue
         refusal = _window_refusal(window, profiles.get(window["id"], []), program, context["now"], cuts)
         if refusal:
-            return refusal
-    return {"fits": True, "refused_by": None, "rule": None, "until": None, "short_by": None}
+            return {**refusal, **({"warnings": warnings} if warnings else {})}
+    return {"fits": True, "refused_by": None, "rule": None, "until": None, "short_by": None,
+            **({"warnings": warnings} if warnings else {})}
 
 
 # @beacon[
 #   id=oc-allocator-price@_window_refusal,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Owns native-window refusals for both fitting and pricing; mean buckets and later dated limits share exact resets while rolling and first-use risk switches to mean after twelve hours.,
+#   comment=Owns fitting and pricing refusals for current readings only; stale or expired meters are unmeasured while mean budgets and near-term p90 walls retain exact resets.,
 # ]
 def _window_refusal(window, proposed, program, now, period_cuts):
-    """The one native-window check, shared by the kernel and work envelope."""
+    """Share the kernel and envelope; stale readings never supply a refusal."""
     if not proposed or all(r.get("p90") == 0 and r.get("mean") == 0 for r in proposed):
         return None
-    if not _readable_window(window):
+    if not _readable_window(window, now):
         return None
     limit, used = window["limit"], window["used"]
     end = max(r["end"] for r in proposed)
@@ -726,7 +737,7 @@ def _quantile(values, fraction):
 #   id=oc-allocator-price@_capacity,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Defers work across resets using mean native budgets and the kernel's shared period-zero and twelve-hour p90 walls; the histories retain both mean and p90 spend.,
+#   comment=Defers work on current mean budgets and shared near-term p90 walls; stale readings only warn and histories retain both mean and p90 spend.,
 # ]
 def _capacity(plan, program, context, rate_by_window, throughput, target):
     """Price the work envelope across resets; do not solve for different seats.
@@ -756,7 +767,7 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
         pending += fresh
         capacity = throughput * hours if start >= wait else 0.0
         for window in context.get("windows", []):
-            if not _readable_window(window):
+            if not _readable_window(window, now):
                 continue
             price_row = rate_by_window[window["id"]]
             per_work = price_row["mean"]
@@ -806,7 +817,7 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
             row = rate_by_window[window["id"]]
             reset, width = window.get("resets_at"), window.get("seconds")
             period = math.floor((start - reset) / (width or reset - now)) + 1 \
-                if _readable_window(window) and reset is not None and start >= reset else 0
+                if _readable_window(window, now) and reset is not None and start >= reset else 0
             if row["mean"] is not None:
                 spent[(window["id"], period)] = spent.get((window["id"], period), 0) + take * row["mean"]
             histories[window["id"]].append({"start": start, "end": end,
@@ -853,7 +864,10 @@ def _price(plan, context, shared):
             "label": label,
         }
         all_labels.append(label)
-        if not _readable_window(window) and (
+        if window_stale(window, context["now"]):
+            all_labels.append("unmeasured")
+            fallbacks.add(f"{window['id']}: stale or past-reset reading; room is unmeasured and no decision uses it")
+        elif not _readable_window(window, context["now"]) and (
             native[window["id"]]["mean"] is None or native[window["id"]]["p90"] is None
             or native[window["id"]]["mean"] > 0 or native[window["id"]]["p90"] > 0
         ):
@@ -889,7 +903,7 @@ def _price(plan, context, shared):
         unused = row["mean"] == 0 and row["p90"] == 0
         reserve = window.get("reserve_per_day", 0) * max(0, (window.get("resets_at") or cuts[-1]) - context["now"]) / 86400
         room = max(0, LANGUAGE["defaults"]["aim"] * window["limit"] - window["used"] - reserve) \
-            if _readable_window(window) else None
+            if _readable_window(window, context["now"]) else None
         mean = done * row["mean"] if row["mean"] is not None else None
         p90 = done * row["p90"] if row["p90"] is not None else None
         share_spend = _integral(histories[window["id"]], context["now"], window.get("resets_at") or cuts[-1]) \
@@ -899,11 +913,11 @@ def _price(plan, context, shared):
             "spend": {"mean": mean, "p90": p90, "label": weakest(row["label"], allocation_label)},
             "share_of_room": 0.0 if unused else (
                 (share_spend / room if share_spend is not None and room else
-                 0.0 if share_spend == 0 else None) if _readable_window(window) else None),
+                  0.0 if share_spend == 0 else None) if _readable_window(window, context["now"]) else None),
             "share_of_room_label": weakest(row["label"], allocation_label,
                                            ("measured" if window.get("basis") == "measured" else "prior")
-                                           if _readable_window(window) else "prior" if unused else "unmeasured"),
-            "profile_basis": _profile_basis(window),
+                                            if _readable_window(window, context["now"]) else "prior" if unused else "unmeasured"),
+            "profile_basis": _profile_basis(window, context["now"]),
             "periods": [{**r, "label": weakest(row["label"], allocation_label)} for r in histories[window["id"]]],
         })
     label = weakest(*all_labels, backlog_label) if backlog is not None else weakest(*all_labels)

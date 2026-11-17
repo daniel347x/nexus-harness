@@ -682,6 +682,19 @@ def test_ruling3_conductor_overhead_never_becomes_line_eta(context):
     assert all("conductor" not in row["eta"] for row in ratios["options"])
 
 
+@pytest.mark.parametrize("native", [
+    window(kind="rolling_5h", used=95, resets_at=-1, seconds=18000),
+    window(used=100, basis="stale")])
+def test_ruling4_stale_kernel_and_price_capacity_only_warn(native):
+    profile = [{"start": 0, "end": 3600, "mean": 100, "p90": 200}]
+    result = kernel(native, profile, {"share": .01, "credit_hours": {native["id"]: -100}})
+    assert result["fits"]
+    assert len(result.get("warnings", [])) == 1
+    context = {"now": 0, "horizon_hours": 6, "windows": [native]}
+    capacity = price._capacity({}, {}, context, {native["id"]: {"mean": 100, "p90": 200}}, 1, 6)
+    assert capacity[0] == 6
+
+
 def test_import_paths():
     import oc_allocator_compile
     import oc_allocator_statements

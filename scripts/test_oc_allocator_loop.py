@@ -2140,6 +2140,48 @@ def test_ruling3_overrun_names_the_current_conductor_not_historical_seats(fixtur
     assert "claude-opus-5-5@max" in line and "old-conductor@max" not in line
 
 
+@pytest.mark.parametrize("kind,basis,reset,used", [
+    ("rolling_5h", "measured", -1, 95), ("weekly", "stale", 86400, 100)])
+def test_ruling4_stale_readings_warn_and_never_bind(fixture, tmp_path, monkeypatch, kind, basis, reset, used):
+    free_preferred(fixture)
+    fixture["windows"] = fixture["windows"][:1]
+    stale = {**fixture["windows"][0], "id": "chatgpt:personal/old", "kind": kind,
+             "basis": basis, "used": used, "resets_at": fixture["now"] + reset,
+             "seconds": 18000 if kind == "rolling_5h" else 604800,
+             "in_flight_p90": 20, "committed_p90": 20}
+    fixture["windows"].append(stale)
+    fixture["prices"]["in_flight_p90"][stale["id"]] = 20
+    fixture["prices"]["committed_p90"][stale["id"]] = 20
+    state = seeded(fixture, running=True)
+    state["programs"]["[ap:EXAMPLE]"].update(
+        lines=1, running_accounts=["chatgpt:personal"],
+        credit_hours={stale["id"]: -100}, credit_rates={stale["id"]: 1})
+    pr, _ = problem(fixture, state)
+    p = pr["programs"][0]
+    assert not p["rule"]["watch"] and not p["rule"]["hard"]
+    assert not p["rule"].get("pause") and p["rule"]["lines"] == 1
+    room = loop.FillRoom(pr)
+    assert room.take(p, "implementers", loop.routes_for(p, "implementers", pr["windows"])[0], 1)[0]
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw: manager_result())
+    record, _, _ = run_fixture(fixture, tmp_path, state=state)
+    warnings = [n for n in record["allocation"]["notes"] if stale["id"] in n and "stale or past-reset" in n]
+    assert len(warnings) == 1 and "no decision uses it" in warnings[0]
+
+
+def test_ruling4_old_forecast_does_not_close_start_or_extras(fixture):
+    free_preferred(fixture)
+    fixture["windows"] = fixture["windows"][:1]
+    w = fixture["windows"][0]
+    w.update(basis="stale", used=100)
+    w["pace"]["projected_percent_at_reset"] = {"h1": 200, "h6": 200, "h24": 200}
+    fixture["windows"].append({**w, "id": "chatgpt:personal/monthly", "basis": "measured", "used": 0,
+                               "pace": {"projected_percent_at_reset": {"h6": 50}}})
+    pr, _ = problem(fixture)
+    assert pr["programs"][0]["rule"]["start_pools"] == [w["account"]]
+    pr["programs"][0]["start"] = None
+    assert w["account"] in loop.extras_pools(pr, loop.FillRoom(pr), [])
+
+
 def test_pool_selector_forecast_and_bucket_debt_do_not_move_fleet(fixture, tmp_path, monkeypatch):
     pr, data = pool_login_fixture(fixture)
     for p in pr["programs"]:
@@ -3483,7 +3525,7 @@ def test_throttle_still_reduces_lines_in_debt(fixture):
     state["programs"]["[ap:EXAMPLE]"].update(
         lines=2, credit_hours={wid: -4}, credit_rates={wid: 1}, credit_at_last_change={wid: 0},
         seats={"implementers": [{"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh", "lines": 2}]})
-    fixture["windows"][0]["basis"] = "stale"
+    fixture["windows"][0].update(basis="measured", used=0)
     fixture["windows"][0]["pace"] = {}  # No Extras can reverse the throttle.
     fixture["windows"][1]["pace"] = {}
     pr, _ = problem(fixture, state)
