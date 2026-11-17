@@ -59,7 +59,7 @@ function histServer(convs,rows) {
   };
   return srv;
 }
-function fixture(hist) {
+function fixture(hist, extra={}) {
   const elements=new Map(),requests=[],messages=[],timers=new Map();let time=100000,timerId=0;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.dataset={};this.attributes={};this.scrollTop=0;this.clientHeight=100;this.hidden=false;this.value='';this.content='';this.style={setProperty:(k,v)=>this.attributes[k]=v,removeProperty:k=>delete this.attributes[k]};
@@ -94,6 +94,7 @@ function fixture(hist) {
       else if(route==='/api/opencode/activity')data={schemaVersion:1,backend:'opencode',status:'complete',observedAt:time/1000,active:[],sessions:[]};
       else return new Response(JSON.stringify({schemaVersion:1,backend:'claude',status:'unavailable',error:'offline fixture: '+route}),{status:503});
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
+  Object.assign(ctx,extra);
   vm.runInNewContext(shared+'\n'+core+'\n'+reading+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
   const api=ctx.opcClaudeHistory.create(doc);
   const flush=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
@@ -247,4 +248,51 @@ test('📦 phone: Read › of an archived row is admitted as backend history by 
   assert.equal(reader.same(chat,{source:'history',sessionRef:refs.sessionRef}),true);
   assert.equal(reader.same(chat,{source:'opencode',sessionRef:refs.sessionRef}),false,'a page from another backend is refused');
   assert.equal(reader.same(chat,{source:'history',sessionRef:'h_other'}),false,'a page of another conversation is refused');
+});
+
+test('U09: an archived OpenCode Manager keeps recorded role and program, and no Send claim',async()=>{
+  const id='ses_mgr000000001',key='opencode:'+id,star={key:'item:'+key+'@answer',ref:'ref'};
+  const row=ocRow(key,{kind:'manager',role:'Manager',manager:true,program:'AB12CD',title:'Manager-Session-9'});
+  const hist=histServer({[key]:{epoch:'h_e1',info:null,turns:[turn(id,0),turn(id,1,{star})]}},{[key]:row});
+  const f=fixture(hist);
+  await f.api.openOpenCode(clone(row));await f.flush();
+  const s=f.api.state.session;
+  assert.equal(s.backend,'history');assert.equal(s.archivedBackend,'opencode');
+  assert.equal(s.manager,null);assert.equal(s.managerClaim,null);assert.equal(s.targetRef,null);
+  assert.equal(s.kind,'manager');assert.equal(s.role,'Manager');assert.equal(s.program,'AB12CD');
+  assert.deepEqual(f.live(),[],'opening History validates nothing and wakes no process');
+  assert.equal(f.api.managerConversation(s),true,'the archived Manager row is read-eligible');
+  assert.equal(f.api.managerConversation({...s,title:'Manager-Session-9',kind:'worker',role:'worker',ocRole:null,displayRole:null}),false);
+});
+
+test('U09: a Manager-looking archived title is not a Manager, and metadata does not take the reply',async()=>{
+  const id='ses_worker0000001',key='opencode:'+id,star={key:'item:'+key+'@h_'+id+'_1',ref:'ref'};
+  const row=ocRow(key,{kind:'worker',role:'worker',title:'Manager-Session-9',program:'NOPE',label:'Manager'});
+  const turns=[turn(id,0),turn(id,1,{text:'Genuine answer',star}),turn(id,2,{text:'OpenCode · unknown part · future\nlabelled',isMeta:true,originKind:'future-part',kind:'assistant'})];
+  const hist=histServer({[key]:{epoch:'h_e1',info:null,turns}},{[key]:row});
+  const f=fixture(hist);
+  await f.api.openOpenCode(clone(row));await f.flush();
+  const s=f.api.state.session;
+  assert.equal(s.manager,null);assert.equal(s.program,null,'an invalid program stays unknown');
+  assert.equal(f.api.managerConversation(s),false,'a Manager-looking title is not a recorded role');
+  const meta=resident(f).find(r=>r.seq===2);
+  assert.equal(meta.node.classList.contains('turn-final'),false);
+  const items=f.api.state.roundItems;
+  assert.equal(items.find(i=>i.seq===2).isMeta,true);
+  assert.equal(items.find(i=>i.seq===2).originKind,'future-part');
+  assert.equal(items.find(i=>i.seq===1).star.key,star.key);
+});
+
+test('U09 phone: recorded role and program survive; a label alone does not make a Manager',()=>{
+  const rules=phoneRules(),refs=refsOf(KEY),open=session=>({type:'open-session',schemaVersion:1,session});
+  const manager=rules.viewerSession(open({backend:'history',key:KEY,...refs,title:'Manager-Session-9',label:'History',program:'AB12CD',role:'manager',displayRole:'manager',roleSource:'host',archivedBackend:'claude'}));
+  assert.equal(manager.program,'AB12CD');assert.equal(manager.displayRole,'manager');assert.equal(manager.label,'History');
+  assert.equal(rules.recordedManager(manager),true);
+  const labelled=rules.viewerSession(open({backend:'history',key:KEY,...refs,title:'Manager-Session-9',label:'Manager'}));
+  assert.equal(labelled.program,null);assert.equal(labelled.displayRole,undefined);
+  assert.equal(rules.recordedManager(labelled),false,'a Manager label and title are not a recorded role');
+  const item=rules.roundItem({seq:2,kind:'assistant',text:'OpenCode · unknown part · future',isMeta:true,originKind:'future-part',time:1800,star:null,calls:[]},null);
+  assert.equal(item.isMeta,true);assert.equal(item.originKind,'future-part');assert.equal(item.shown,true);
+  const residentItem=rules.roundItem({seq:1,kind:'assistant',text:'Genuine answer',time:1700,star:{key:'item:k@a'},calls:[]},{tag:'article'});
+  assert.equal(residentItem.isMeta,undefined);assert.equal(residentItem.star.key,'item:k@a');assert.equal(residentItem.node.tag,'article');
 });

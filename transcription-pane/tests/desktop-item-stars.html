@@ -14,7 +14,7 @@
     const UUID='11111111-1111-4111-8111-111111111111',SK='claude:cc-'+UUID;
     // Server-stamped stars, exactly as the readers give them (the page never builds a key).
     const star=(message,call)=>({key:'item:'+SK+'@'+message+(call?'/'+call:''),ref:'r1.'+message+(call?'.'+call:'')});
-    window.inert={requests:[],posts:[],mail:{epoch:'mail',revision:0,selection:null},stars:{},revision:0,fail:null,unknown:[],archives:{}};
+    window.inert={requests:[],posts:[],mail:{epoch:'mail',revision:0,selection:null},stars:{},revision:0,fail:null,unknown:[],archives:{},ocEvents:{}};
     const t={schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),
       scope:'main',source:'host',uuid:UUID,leafUuid:null,title:'Fixture Manager',role:'Manager',generation:1,
       executionId:'cc-'+UUID,contextIdentity:ref('C'),capabilities:{history:true,nativeInput:false,controls:false}};
@@ -38,11 +38,19 @@
       const q=Object.fromEntries(new URL(url,'http://inert').searchParams);
       if(url.startsWith('/api/item-stars/resolve')){
         const key=q.key,sk=key.slice(5,key.indexOf('@')),a=inert.archives[sk],uuid=sk.slice('claude:cc-'.length);
-        if(q.reader){const reader=JSON.parse(q.reader),E=reader.backend==='history'?inert.archives[reader.address[0]]?.events:inert.page.events;
+        if(q.reader){const reader=JSON.parse(q.reader),E=reader.backend==='history'?inert.archives[reader.address[0]]?.events:reader.backend==='opencode'?inert.ocEvents[reader.address[0]]:inert.page.events;
           const row=E?.find(e=>e.star?.key===key || e.calls?.some(c=>c.star?.key===key));
           d={schemaVersion:1,key,session:sk,reader,seq:row?.seq??null,available:!!E,complete:!!E};
-        }else d={schemaVersion:1,key,session:sk,seq:inert.stars[key]?.seq,live:{backend:'claude',executionId:'cc-'+uuid,uuid},
-          history:a?{key:sk,sessionRef:a.row.sessionRef,scopeRef:a.row.scopes[0].scopeRef,title:a.row.title}:null};
+        }else{
+          const recorded=name=>typeof a?.row?.[name]==='string' && a.row[name] ? a.row[name] : null;
+          const core=v=>/^[A-Z0-9]{6}$/.test(v || '') ? v : null;
+          d={schemaVersion:1,key,session:sk,seq:inert.stars[key]?.seq,
+            live:sk.startsWith('opencode:')?{backend:'opencode',id:sk.slice(9)}:{backend:'claude',executionId:'cc-'+uuid,uuid},
+            history:a?{key:sk,sessionRef:a.row.sessionRef,scopeRef:a.row.scopes[0].scopeRef,title:a.row.title,
+              program:core(a.row.program) || core(a.row.lineage?.program),role:recorded('role'),displayRole:recorded('displayRole'),
+              roleSource:recorded('roleSource'),kind:recorded('kind'),ocRole:recorded('ocRole'),
+              archivedBackend:sk.startsWith('opencode:')?'opencode':'claude'}:null};
+        }
       }
       else if(url.startsWith('/api/history/programs'))d={schemaVersion:1,backend:'history',status:'complete',units:[],claude:Object.values(inert.archives).map(a=>a.row),opencode:[],hasMore:false};
       else if(url.startsWith('/api/history/sessions'))d={schemaVersion:1,backend:'history',status:'complete',claude:[inert.archives[q.keys].row],opencode:[]};
@@ -76,6 +84,11 @@
             inert.revision++;d={schemaVersion:1,key:q.key,entry:inert.stars[q.key] || null,revision:String(inert.revision),stars:inert.stars};
           }
         }
+      }
+      else if(url.startsWith('/api/opencode/events')){
+        const id=q.id,events=inert.ocEvents[id];
+        d=events?{schemaVersion:1,backend:'opencode',source:'opencode',sessionRef:id,scopeRef:'main',fileEpoch:'oc-epoch',events,eventUpdates:[],hasMore:false,status:'complete',change:'snapshot',deltaCursor:'oc-delta',busy:false,rowsAhead:false}
+          :{schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]};
       }
       else if(url.startsWith('/api/opencode/'))d={schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]};
       else {inert.unknown.push(url);throw new Error('No live route allowed '+url);}
@@ -221,6 +234,23 @@
     const plainJump=await api.showTurn({session:{title:hr.title,descriptor:{identity:'history:'+hs}},seq:5,uuid:'history-u5'});
     record('desktop: the non-key View/rounds jump keeps its position-and-UUID path unchanged',plainJump&&
       he('history-events').querySelector('.reveal-flash .event-prose')?.textContent.trim()==='History message 5'&&inert.posts.length===writes);
+    // The fold: a live OpenCode star whose conversation is outside the sidebar's window keeps the saved program.
+    // The list is back on live sessions (History would skip the live open) and OpenCode programs stay unavailable, so no sidebar row lists it.
+    await api.setView('week');await sleep(80);
+    const foldId='ses_foldprog01',foldSession='opencode:'+foldId,foldKey='item:'+foldSession+'@msg_fold',foldFresh='item:'+foldSession+'@msg_fresh';
+    inert.ocEvents[foldId]=[
+      {seq:0,uuid:'fold-u0',recordRef:'fold-r0',kind:'user',status:'stored',text:'Open the unlisted program',calls:[],time:1761868800,star:{key:foldKey,ref:'fold.0'}},
+      {seq:1,uuid:'fold-u1',recordRef:'fold-r1',kind:'assistant',status:'stored',text:'Unlisted program answer',calls:[],time:1761868801,star:{key:foldFresh,ref:'fold.1'}}];
+    inert.stars[foldKey]={session:foldSession,backend:'opencode',seq:0,pinned_at:1761869100,kind:'message',role:'user',excerpt:'Open the unlisted program',label:{title:'Program worker',role:'worker',program:'ABC123'}};
+    inert.revision++;await hw.opcItemStars.refresh();
+    const foldPosts=inert.posts.length,foldJump=await api.showStar(foldKey,inert.stars[foldKey]);await sleep(120);
+    const foldArticle=[...he('history-events').querySelectorAll('article.history-event')].find(a=>a.textContent.includes('Unlisted program answer'));
+    foldArticle?.querySelector('.event-star')?.click();await sleep(40);
+    const foldPost=inert.posts.slice(foldPosts).at(-1);
+    record('desktop fold: a live OpenCode star outside the sidebar keeps saved program ABC123, and a fresh ☆ stores it '+
+      JSON.stringify({foldJump,program:api.state.session?.program,id:api.state.session?.id,listed:api.state.oc?.rows?.some(r=>r.id===foldId),archive:!!api.state.archive,posted:foldPost?.label?.program,notice:he('sessions-notice')?.textContent,errors:hw.fixture.errors}),
+      foldJump&&!api.state.archive&&api.state.session?.backend==='opencode'&&api.state.session?.id===foldId&&api.state.session?.program==='ABC123'&&
+      !api.state.oc?.rows?.some(r=>r.id===foldId)&&foldPost?.key===foldFresh&&foldPost?.label?.program==='ABC123'&&inert.posts.length===foldPosts+1);
     check('actual scripts ran without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
   }catch(e){checks.push({name:e.message,passed:false});}
   window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,

@@ -4461,7 +4461,9 @@ it never decides a round's read state. The pill counts unread finished rounds ab
 **⋯** while a round is still under way: **red** (the final-answer red) while any finished round is unread, amber
 **⋯ ↓** while only the round under way has new rows below, the grey **Rounds** otherwise; it pulses ~5 s as new
 material arrives and as it turns red. A reply just before a receipt stays final (red) whatever the next round does
-first, so a wake-up's tool calls never turn the unread answer before it orange. The same on the desktop viewer, in ☀
+first, so a wake-up's tool calls never turn the unread answer before it orange. A labelled metadata row after that
+answer (an unknown or malformed part, a Claude `isMeta` record) is not the reply: the answer keeps its read key, its
+time and its unread dot, on the desktop and on the phone, live and in 📦 History. The same on the desktop viewer, in ☀
 glare mode, and with no layout shift.
 **A tap on the pill always opens the rounds sheet** (never a jump), a bottom sheet over the visible
 screen (`setRounds` in `m.js`; the list is `seen-latest.js` `paintRounds`): oldest first, every round of

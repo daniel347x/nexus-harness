@@ -403,7 +403,11 @@
     el('rounds-close').click();await sleep(40);
     // 📦 the Manager's own conversation as History (opened as a Manager's copy): the same read state as live, by the same keys.
     archives[pkey]=archived(P.E);
-    api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key:pkey,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Archived Manager',label:'Manager'}});
+    api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key:hkey,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Manager-Session-9',label:'Manager'}});
+    await until(()=>chat()?.key===hkey&&chat().loaded&&settled(),'label-only History');await sleep(40);
+    check('phone 📦: a Manager-looking title and label, with no recorded role, stay unknown: no dots, the pill grey '+say(),
+      pill.textContent==='Rounds'&&rounds().total===0&&!pill.dataset.unseen&&rgb(w,pill,'backgroundColor')===GREY);
+    api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key:pkey,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Archived Manager',label:'History',role:'manager',displayRole:'manager',roleSource:'host',archivedBackend:'claude'}});
     await until(()=>chat()?.key===pkey&&chat().loaded&&settled()&&has('Bellthree answer'),'phone Manager History');await sleep(60);
     pill.click();await until(()=>replies().length===8&&list.querySelector('.round-read'),'phone Manager History rounds');await sleep(40);
     check('phone 📦 Manager: its History copy shows the same read state as live for the same keys (Second unread, the rest read), its dots and its pill too '+
