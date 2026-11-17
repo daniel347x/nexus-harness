@@ -63,10 +63,10 @@ def _lines(value) -> int:
 #   id=allocator-actuation@format_steer,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Adapts legacy actuation decisions to the one locked compose_steer formatter with unchanged fill order and test marker; it never sends.,
+#   comment=Adapts only the six existing legacy actions to the locked compose_steer formatter with unchanged fill order and test marker; it never sends.,
 # ]
 def format_steer(program, decision) -> str:
-    """Translate the legacy input shape, then delegate every wire field."""
+    """Translate the six existing legacy actions, then delegate every wire field."""
     from oc_allocator_loop import compose_steer
     handle, name = _program(program)
     name = name or str(decision.get("program_name") or "program").strip()
@@ -75,7 +75,7 @@ def format_steer(program, decision) -> str:
     if not why:
         raise ValueError("why must be a sentence in Dan's terms")
     verbs = {"start": "run", "resume": "run", "throttle": "run", "hold": "run",
-             "pause": "pause", "stop": "stop", "halt": "halt"}
+             "pause": "pause", "stop": "stop"}
     if action not in verbs:
         raise ValueError(f"unknown steer action: {action!r}")
     change = {"verb": verbs[action], "program": handle, "words": name, "why": why,

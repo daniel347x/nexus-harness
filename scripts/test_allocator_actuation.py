@@ -114,6 +114,7 @@ def test_lines_and_audit_keep_their_own_boundaries():
 
 @pytest.mark.parametrize("bad", [
     {"action": "kill", "why": "Not a steer action."},
+    {"action": "halt", "why": "Not one of the legacy adapter actions."},
     {"action": "throttle", "lines": -1, "why": "Malformed lines."},
     {"action": "hold", "lines": True, "why": "Malformed lines."},
     {"action": "resume"},
