@@ -758,7 +758,11 @@ def test_conductor_alias_shows_actual_seat_only_when_cast_does_not_match(cast_se
 
 @pytest.fixture
 def display_0245():
-    return json.loads((FIXTURES / "display-0245.json").read_text())
+    """Display cases use explicit synthetic observations; legacy cases remove them."""
+    data = json.loads((FIXTURES / "display-0245.json").read_text())
+    for program in data["programs"]["programs"]:
+        program["current"]["observed_lines"] = program["current"]["lines"]
+    return data
 
 
 @pytest.mark.parametrize("level,expected", [(None, "standard"), ("light", "light"), ("thorough", "thorough")])
@@ -882,9 +886,30 @@ def test_record_view_uses_the_looks_problem_observations_not_current_state(displ
     record = {"allocation": f["allocation"], "problem": f["programs"]}
     before = copy.deepcopy(record)
     view = module()._record_view(record, f["allocation"])
-    assert view["programs"][2]["observed"] == {"lines": 3, "seats": {}, "state": "running"}
+    assert view["programs"][2]["observed"] == {
+        "lines": 3, "observed_lines": 3, "seats": {}, "state": "running"}
     text = module().render(view, {"mode": "dry_run", "programs": {"[ap:6MU3WV]": {"lines": 0}}}, {})
     assert "3 lines · would pause" in text
+    assert record == before
+
+
+def test_fix21_legacy_caps_are_not_observations(display_0245):
+    f = display_0245
+    for program in f["programs"]["programs"]:
+        program["current"].pop("observed_lines", None)
+    record = {"allocation": f["allocation"], "problem": f["programs"]}
+    before = copy.deepcopy(record)
+    view = module()._record_view(record, f["allocation"])
+    observed = view["programs"][0]["observed"]
+    assert observed.get("lines") is None and observed["line_cap"] == 3
+    state = {"mode": "dry_run", "programs": {
+        p["key"]: {"state": "running", "lines": 9, "observed_lines": 9}
+        for p in f["programs"]["programs"]}}
+    text = module().render(view, state, f["programs"])
+    row = next(line for line in text.splitlines() if line.startswith("seat allocator · "))
+    assert "cap 3 lines; observed count not recorded" in row
+    assert "instead of 3 lines" not in text.splitlines()[-1]
+    assert "instead of 9 lines" not in text.splitlines()[-1]
     assert record == before
 
 

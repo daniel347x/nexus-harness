@@ -359,7 +359,7 @@ def _dry_paragraph(allocation, compiled_index=None):
 
 
 def _observation(row, compiled):
-    """Prefer the saved observation count over the previous allocation's line cap."""
+    """Keep captured worker counts distinct from an unobserved legacy line cap."""
     if row.get("observed") is not None:
         observed = dict(row["observed"])
     else:
@@ -367,6 +367,8 @@ def _observation(row, compiled):
         observed = {**current, "state": current.get("state", compiled.get("state"))}
     if observed.get("observed_lines") is not None:
         observed["lines"] = observed["observed_lines"]
+    elif row.get("observed") is None and observed.get("lines") is not None:
+        observed["line_cap"] = observed.pop("lines")
     return observed
 
 
@@ -412,10 +414,10 @@ def _audit_comparison(program="PROGRAM"):
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Separates observations from dry-run proposals and labels rule-fill previews beside solver rows; retains local times sentence waits every reason and grouped note facts.,
+#   comment=Separates captured observations and labelled legacy caps from dry-run proposals and rule-fill previews; retains local times sentence waits every reason and grouped note facts.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render observations, proposals and preview sources with lossless local human wording."""
+    """Render captured observations or explicit legacy caps beside unchanged proposals."""
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
@@ -454,6 +456,8 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
             observed = _observation(row, compiled)
             state_text = _words(observed.get("state") or "observed state not recorded")
             line_text = _lines(observed.get("lines", "?"))
+            if observed.get("lines") is None and observed.get("line_cap") is not None:
+                line_text = f"cap {_lines(observed['line_cap'])}; observed count not recorded"
             if would := _would(row, observed):
                 line_text += f" · {would}"
         if row.get("preview_only") and row.get("preview_decider") == "greedy":

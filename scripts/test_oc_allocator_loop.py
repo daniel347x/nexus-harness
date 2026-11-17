@@ -92,6 +92,57 @@ def free_preferred(f):
     return f
 
 
+def test_fix21_look_preserves_observed_counts_through_record_view(fixture, tmp_path, monkeypatch):
+    """The same captured zero/zero/one survives a save, reload and later live counts."""
+    import oc_allocator_cockpit as cockpit
+    observed = json.loads((FIXTURE.parent.parent / "cockpit" / "row49-observations.json").read_text())
+    f = free_preferred(fixture)
+    template = copy.deepcopy(f["programs"]["programs"][0])
+    prices = copy.deepcopy(f["prices"]["programs"]["[ap:EXAMPLE]"])
+    f["programs"]["programs"], f["prices"]["programs"] = [], {}
+    f["running"]["sessions"] = []
+    state, counts = loop.initial_state(), {}
+    for example in observed["programs"]:
+        key = example["key"]
+        program = copy.deepcopy(template)
+        program.update(key=key, program=key, words=example["words"], start=None,
+                       queue_place=len(f["programs"]["programs"]) + 1)
+        f["programs"]["programs"].append(program)
+        f["prices"]["programs"][key] = copy.deepcopy(prices)
+        state["programs"][key] = {"state": "running", "lines": example["cap"],
+                                  "seats": {}, "audit_level": "standard", "since": f["now"] - 86400}
+        counts[key] = {"lines": example["observed_lines"]}
+    def proposed(problem, last, **kwargs):
+        answer = loop.greedy_fill(problem)
+        for row, example in zip(answer["programs"], observed["programs"]):
+            row.update(state="running", lines=example["proposed_lines"], wait=None,
+                       seats={}, role_seats={}, why="The fixture preserves the chosen cap.")
+        return answer
+    monkeypatch.setattr(loop, "decide", proposed)
+    record, saved, direct = run_fixture(f, tmp_path, state=state, counts=counts)
+    reloaded = json.loads((tmp_path / saved["last_allocation"]).read_text())
+    assert [p["current"].get("observed_lines") for p in reloaded["problem"]["programs"]] == [0, 0, 1]
+    assert [p["current"]["lines"] for p in reloaded["problem"]["programs"]] == [3, 2, 3]
+    before_record, before_notice = copy.deepcopy(reloaded), {
+        key: copy.deepcopy(value) for key, value in saved.items() if "notice" in key}
+    later = copy.deepcopy(saved)
+    for p in later["programs"].values():
+        p.update(lines=9, observed_lines=9)
+    status = cockpit.render(cockpit._record_view(reloaded, reloaded["allocation"]),
+                            later, reloaded["programs"])
+    names = [p["words"] + " · " for p in observed["programs"]]
+    assert [line for line in direct.splitlines() if line.startswith(tuple(names))] == [
+        line for line in status.splitlines() if line.startswith(tuple(names))]
+    assert direct.splitlines()[-1] == status.splitlines()[-1]
+    assert "I would run seat allocator at 3 lines instead of 0 lines." in status
+    assert "I would run daemon fixes at 1 line instead of 0 lines." in status
+    assert "I would run conversation view at 2 lines instead of 1 line." in status
+    assert reloaded == before_record
+    assert reloaded["paragraph"] == record["paragraph"] == reloaded["allocation"]["dry_run_paragraph"]
+    assert {key: value for key, value in later.items() if "notice" in key} == before_notice
+    assert not any(a.get("sent_this_look") for a in record["actions"])
+
+
 def duplicate_program(f, key="[ap:SECOND]", place=2):
     p = copy.deepcopy(f["programs"]["programs"][0])
     p.update(key=key, program=key, words="second queue entry", queue_place=place)

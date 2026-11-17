@@ -233,7 +233,7 @@ def paced_room(window, end, now, aim):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins native debits and the existing overhead classification while retaining delivered sensitive-piece bindings beside current seats; no spend is removed from credit or caps.,
+#   comment=Joins unchanged native debits and overhead with current seats and captured observed line counts so saved looks retain their factual baseline; no credit or cap changes.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -249,6 +249,7 @@ def build_problem(windows, programs, prices, state, now):
     Timestamped credit spend is allowance-local; cap debits retain all selected
     attributed calls without changing the existing whole-program cap semantics.
     Calls with no program remain pool use, never a root-less entry's debit.
+    Observed workers are saved separately from the serving line cap.
     """
     cfg = defaults(programs)
     read_lands = importlib.import_module("allocator_status")._lands
@@ -354,7 +355,8 @@ def build_problem(windows, programs, prices, state, now):
                                        "basis": "Stage 1 native mean; no measured rate variance"}
         p.update(state=saved.get("state", "queued"),
                  current={k: copy.deepcopy(saved.get(k)) for k in
-                          ("lines", "seats", "role_seats", "audit_level", "logins", "since", "last_steer_at")},
+                          ("lines", "observed_lines", "seats", "role_seats", "audit_level", "logins",
+                           "since", "last_steer_at")},
                  credit_hours=copy.deepcopy(saved.get("credit_hours", {})),
                  multiplier=copy.deepcopy(measured.get("multiplier", multipliers)),
                  backlog_line_hours=measured.get("backlog_line_hours"),

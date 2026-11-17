@@ -1,0 +1,8 @@
+{
+  "source": "Reduced from the 03:15 EST run journal and saved look on 2026-11-17; observed workers and saved caps are deliberately different.",
+  "programs": [
+    {"key": "[ap:MDQ6N8]", "words": "seat allocator", "observed_lines": 0, "cap": 3, "proposed_lines": 3},
+    {"key": "[ap:GRC9YD]", "words": "daemon fixes", "observed_lines": 0, "cap": 2, "proposed_lines": 1},
+    {"key": "[ap:6MU3WV]", "words": "conversation view", "observed_lines": 1, "cap": 3, "proposed_lines": 2}
+  ]
+}
