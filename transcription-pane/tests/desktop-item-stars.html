@@ -14,7 +14,7 @@
     const UUID='11111111-1111-4111-8111-111111111111',SK='claude:cc-'+UUID;
     // Server-stamped stars, exactly as the readers give them (the page never builds a key).
     const star=(message,call)=>({key:'item:'+SK+'@'+message+(call?'/'+call:''),ref:'r1.'+message+(call?'.'+call:'')});
-    window.inert={requests:[],posts:[],mail:{epoch:'mail',revision:0,selection:null},stars:{},revision:0,fail:null,unknown:[],archives:{},ocEvents:{}};
+    window.inert={requests:[],posts:[],mail:{epoch:'mail',revision:0,selection:null},stars:{},revision:0,fail:null,unknown:[],archives:{},ocEvents:{},extraSessions:[],claudePages:{}};
     const t={schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),
       scope:'main',source:'host',uuid:UUID,leafUuid:null,title:'Fixture Manager',role:'Manager',generation:1,
       executionId:'cc-'+UUID,contextIdentity:ref('C'),capabilities:{history:true,nativeInput:false,controls:false}};
@@ -38,7 +38,7 @@
       const q=Object.fromEntries(new URL(url,'http://inert').searchParams);
       if(url.startsWith('/api/item-stars/resolve')){
         const key=q.key,sk=key.slice(5,key.indexOf('@')),a=inert.archives[sk],uuid=sk.slice('claude:cc-'.length);
-        if(q.reader){const reader=JSON.parse(q.reader),E=reader.backend==='history'?inert.archives[reader.address[0]]?.events:reader.backend==='opencode'?inert.ocEvents[reader.address[0]]:inert.page.events;
+        if(q.reader){const reader=JSON.parse(q.reader),E=reader.backend==='history'?inert.archives[reader.address[0]]?.events:reader.backend==='opencode'?inert.ocEvents[reader.address[0]]:inert.claudePages[reader.address[0]]?.events || inert.page.events;
           const row=E?.find(e=>e.star?.key===key || e.calls?.some(c=>c.star?.key===key));
           d={schemaVersion:1,key,session:sk,reader,seq:row?.seq??null,available:!!E,complete:!!E};
         }else{
@@ -59,10 +59,10 @@
         d={schemaVersion:1,backend:'history',source:'history',status:'complete',sessionRef:a.row.sessionRef,scopeRef:a.row.scopes[0].scopeRef,fileEpoch:'history-epoch',
           events:E.slice(start,end),eventUpdates:[],branches:[],traces:[],diagnostics:[],hasMore:more,rowsAhead:more,nextCursor:more?String(end):null,deltaCursor:null};
       }
-      else if(url.startsWith('/api/claude/sessions'))d=env({sessions:[session],status:'complete',hasMore:false});
+      else if(url.startsWith('/api/claude/sessions'))d=env({sessions:[session,...(inert.extraSessions || [])],status:'complete',hasMore:false});
       else if(url==='/api/pins')d={schemaVersion:1,pins:{}};
       else if(url==='/api/showcase')d={schemaVersion:1,showcase:{}};
-      else if(url.startsWith('/api/claude/events')||url.startsWith('/api/claude/target'))d=inert.page;
+      else if(url.startsWith('/api/claude/events')||url.startsWith('/api/claude/target'))d=(q.sessionRef && inert.claudePages[q.sessionRef]) || inert.page;
       else if(url==='/api/claude/inspect'){
         const q=JSON.parse(opts.body),n=Number(q.callRef.slice(4)),identity={storeRef:t.storeRef,sessionRef:t.sessionRef,scopeRef:t.scopeRef,leafRef:t.leafRef,recordRef:'r'+n,
           sessionUuid:t.uuid,scope:'main',leafUuid:null,recordUuid:'uuid-'+n,recordHash:'hash'+n,blockIndex:0,callId:'toolu_'+n,callRef:q.callRef,fileEpoch:t.fileEpoch};
@@ -251,6 +251,69 @@
       JSON.stringify({foldJump,program:api.state.session?.program,id:api.state.session?.id,listed:api.state.oc?.rows?.some(r=>r.id===foldId),archive:!!api.state.archive,posted:foldPost?.label?.program,notice:he('sessions-notice')?.textContent,errors:hw.fixture.errors}),
       foldJump&&!api.state.archive&&api.state.session?.backend==='opencode'&&api.state.session?.id===foldId&&api.state.session?.program==='ABC123'&&
       !api.state.oc?.rows?.some(r=>r.id===foldId)&&foldPost?.key===foldFresh&&foldPost?.label?.program==='ABC123'&&inert.posts.length===foldPosts+1);
+    // L1: a live Claude Show of a native transcript twin with no recorded program files the next ☆ under the saved core.
+    const natUuid='22222222-2222-4222-8222-222222222222',natSession='claude:cc-'+natUuid,natShown='item:'+natSession+'@msg_shown',natFresh='item:'+natSession+'@msg_fresh';
+    const natRow={schemaVersion:1,backend:'claude',source:'native',uuid:natUuid,sessionRef:ref('N'),storeRef:ref('S'),title:'Native twin',role:'worker',status:'ready',lifecycle:'ended',
+      scopes:[{scopeRef:ref('P'),label:'main'}],capabilities:{history:true,nativeInput:false,controls:false}};
+    inert.extraSessions=[natRow];
+    inert.claudePages[natRow.sessionRef]=env({sessionRef:natRow.sessionRef,scopeRef:ref('P'),uuid:natUuid,source:'native',fileEpoch:'native-epoch-1',targetRef:null,targetInfo:null,
+      events:[
+        {seq:0,uuid:'nat-u0',recordRef:'nat-r0',kind:'user',status:'stored',text:'Open the native twin',calls:[],time:1761870000,star:{key:natShown,ref:'nat.0'}},
+        {seq:1,uuid:'nat-u1',recordRef:'nat-r1',kind:'assistant',status:'stored',text:'Native twin answer',calls:[],time:1761870001,star:{key:natFresh,ref:'nat.1'}}],
+      branches:[],diagnostics:[],traces:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:ref('D'),liveState:null});
+    inert.stars[natShown]={session:natSession,backend:'claude',seq:0,pinned_at:1761870100,kind:'message',role:'user',excerpt:'Open the native twin',label:{title:'Native twin',role:'worker',program:'SAVE01'}};
+    inert.revision++;await hw.opcItemStars.refresh();
+    const natPosts=inert.posts.length,natJump=await api.showStar(natShown,inert.stars[natShown]);await sleep(200);
+    const natArticle=[...he('history-events').querySelectorAll('article.history-event')].find(a=>a.textContent.includes('Native twin answer'));
+    natArticle?.querySelector('.event-star')?.click();await sleep(40);
+    const natPost=inert.posts.slice(natPosts).at(-1),natListed=api.state.inventory.find(r=>r.uuid===natUuid && r.source==='native');
+    record('desktop fold: a live Claude native twin with no recorded program files the next ☆ under saved SAVE01 '+
+      JSON.stringify({natJump,program:api.state.session?.program,source:api.state.session?.source,uuid:api.state.session?.uuid,same:api.state.session===natListed,listedProgram:natListed?.program,posted:natPost?.label?.program,notice:he('sessions-notice')?.textContent,errors:hw.fixture.errors}),
+      natJump&&!api.state.archive&&api.state.session?.source==='native'&&api.state.session?.uuid===natUuid&&api.state.session?.program==='SAVE01'&&
+      api.state.session!==natListed&&natListed&&natListed.program===undefined&&!natListed.lineage&&
+      natPost?.key===natFresh&&natPost?.label?.program==='SAVE01'&&inert.posts.length===natPosts+1);
+
+    // L1: a History Show of an archived row with no program does the same.
+    const arcUuid='33333333-3333-4333-8333-333333333333',arcKey='claude:cc-'+arcUuid,arcShown='item:'+arcKey+'@msg_shown',arcFresh='item:'+arcKey+'@msg_fresh';
+    const arcRow={schemaVersion:1,backend:'claude',storeRef:'history',source:'native',uuid:arcUuid,sessionRef:ref('Q'),title:'Archived without a program',role:'worker',
+      scopes:[{scopeRef:ref('R'),label:'main'}],archived:{key:arcKey,prunedAt:null},lifecycle:'ended',capabilities:{history:true}};
+    inert.archives[arcKey]={row:arcRow,events:[
+      {seq:0,uuid:'arc-u0',recordRef:'arc-r0',kind:'user',status:'stored',text:'Open the archived row',calls:[],time:1761871000,star:{key:arcShown,ref:'arc.0'}},
+      {seq:1,uuid:'arc-u1',recordRef:'arc-r1',kind:'assistant',status:'stored',text:'Archived answer',calls:[],time:1761871001,star:{key:arcFresh,ref:'arc.1'}}]};
+    inert.stars[arcShown]={session:arcKey,backend:'claude',seq:0,pinned_at:1761871100,kind:'message',role:'user',excerpt:'Open the archived row',label:{title:'Archived without a program',role:'worker',program:'SAVE02'}};
+    inert.revision++;await hw.opcItemStars.refresh();
+    const arcPosts=inert.posts.length,arcJump=await api.showStar(arcShown,inert.stars[arcShown]);await sleep(250);
+    const arcArticle=[...he('history-events').querySelectorAll('article.history-event')].find(a=>a.textContent.includes('Archived answer'));
+    arcArticle?.querySelector('.event-star')?.click();await sleep(40);
+    const arcPost=inert.posts.slice(arcPosts).at(-1);
+    record('desktop fold: a History Show of an archived row with no program files the next ☆ under saved SAVE02 '+
+      JSON.stringify({arcJump,backend:api.state.session?.backend,key:api.state.session?.key,program:api.state.session?.program,same:api.state.session===arcRow,rowProgram:arcRow.program,postKey:arcPost?.key,posts:inert.posts.length-arcPosts,posted:arcPost?.label?.program,notice:he('sessions-notice')?.textContent,errors:hw.fixture.errors}),
+      arcJump&&api.state.session?.backend==='history'&&api.state.session?.key===arcKey&&api.state.session?.program==='SAVE02'&&
+      api.state.session!==arcRow&&arcRow.program===undefined&&!arcRow.lineage&&
+      arcPost?.key===arcFresh&&arcPost?.label?.program==='SAVE02'&&inert.posts.length===arcPosts+1);
+
+    // L1 control: a recorded program wins over the star's saved core. Back on live sessions so the host row opens.
+    await api.setView('week');await sleep(80);
+    const recUuid='44444444-4444-4444-8444-444444444444',recSession='claude:cc-'+recUuid,recShown='item:'+recSession+'@msg_shown',recFresh='item:'+recSession+'@msg_fresh';
+    const recRow={schemaVersion:1,backend:'claude',source:'host',uuid:recUuid,executionId:'cc-'+recUuid,sessionRef:ref('V'),storeRef:ref('S'),title:'Recorded program',role:'worker',status:'ready',lifecycle:'live',generation:1,
+      scopes:[{scopeRef:ref('W'),label:'main'}],lineage:{program:'REC123',kind:'worker'},capabilities:{history:true,nativeInput:false,controls:false}};
+    inert.extraSessions=[natRow,recRow];
+    inert.claudePages[recRow.sessionRef]=env({sessionRef:recRow.sessionRef,scopeRef:ref('W'),uuid:recUuid,source:'host',executionId:recRow.executionId,fileEpoch:'recorded-epoch-1',targetRef:null,targetInfo:null,
+      events:[
+        {seq:0,uuid:'rec-u0',recordRef:'rec-r0',kind:'user',status:'stored',text:'Open the recorded program',calls:[],time:1761872000,star:{key:recShown,ref:'rec.0'}},
+        {seq:1,uuid:'rec-u1',recordRef:'rec-r1',kind:'assistant',status:'stored',text:'Recorded program answer',calls:[],time:1761872001,star:{key:recFresh,ref:'rec.1'}}],
+      branches:[],diagnostics:[],traces:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:ref('D'),liveState:{status:'ready',owner:'live'}});
+    inert.stars[recShown]={session:recSession,backend:'claude',seq:0,pinned_at:1761872100,kind:'message',role:'user',excerpt:'Open the recorded program',label:{title:'Recorded program',role:'worker',program:'SAVED1'}};
+    inert.revision++;await hw.opcItemStars.refresh();
+    const recPosts=inert.posts.length,recJump=await api.showStar(recShown,inert.stars[recShown]);await sleep(200);
+    const recArticle=[...he('history-events').querySelectorAll('article.history-event')].find(a=>a.textContent.includes('Recorded program answer'));
+    recArticle?.querySelector('.event-star')?.click();await sleep(40);
+    const recPost=inert.posts.slice(recPosts).at(-1),recListed=api.state.inventory.find(r=>r.uuid===recUuid && r.source==='host');
+    record('desktop fold: a recorded program wins over the saved core, and the inventory row is not rewritten '+
+      JSON.stringify({recJump,program:api.state.session?.program,lineage:api.state.session?.lineage?.program,same:api.state.session===recListed,listed:recListed?.lineage?.program,posted:recPost?.label?.program,notice:he('sessions-notice')?.textContent,errors:hw.fixture.errors}),
+      recJump&&!api.state.archive&&api.state.session?.source==='host'&&api.state.session?.uuid===recUuid&&api.state.session?.program==='REC123'&&
+      api.state.session!==recListed&&recListed?.lineage?.program==='REC123'&&recListed?.program!=='SAVED1'&&
+      recPost?.key===recFresh&&recPost?.label?.program==='REC123'&&recPost?.label?.program!=='SAVED1');
     check('actual scripts ran without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
   }catch(e){checks.push({name:e.message,passed:false});}
   window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,

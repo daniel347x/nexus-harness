@@ -2398,7 +2398,7 @@
     //   id=opc-pane@desktopShowStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop ★ list's read-only jump: discover live/History copies, then resolve the key in each chosen reader's exact backend/address before opening it through showTurn. Prefer the on-screen copy, then live host/native or OpenCode unless the list is in History, else History; a forget tombstone never opens live. A live OpenCode conversation the sidebar does not list keeps the star's saved program on that one open (a listed row's program still wins). Saved seq is not transferred between readers; missing keys never flash neighbours, and Send target/draft/stars stay untouched.,
+    //   comment=The desktop ★ list's read-only jump: discover live/History copies, then resolve the key in each chosen reader's exact backend/address before opening it through showTurn. Prefer the on-screen copy, then live host/native or OpenCode unless the list is in History, else History; a forget tombstone never opens live. A live OpenCode conversation the sidebar does not list keeps the star's saved program on that one open (a listed row's program still wins). A live Claude open and a History open carry the recorded program first (sessionProgram) and that saved core only when the opened row has none, on a copy so the inventory or History row is not mutated. Saved seq is not transferred between readers; missing keys never flash neighbours, and Send target/draft/stars stay untouched.,
     // ]
     async function showStar(key,entry) {
       let where;
@@ -2424,17 +2424,19 @@
       if(where.session && where.session===conversationKey() && (!where.trimmed || archived(state.session)))
         if(await turn(state.session,state.scope))return true;
       const savedProgram=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
+      // A copy. The recorded program wins; the star's saved core is only the fallback. The inventory and History rows stay as they were.
+      const withProgram=row=>({...row,program:sessionProgram(row) || savedProgram});
       if(!state.archive && live?.backend==='opencode')if(await turn({...openCodeSession(live.id),program:savedProgram}))return true;
       if(!state.archive && live?.backend==='claude') {
         for(let pass=0;pass<3;pass++) {
           if(pass)await list(pass===2);
           if(live.agentId) {
             const row=await sameSession({parentUuid:live.uuid,agentId:live.agentId,role:'subagent',source:'native'}).catch(()=>null);
-            if(row && await turn(row))return true;
+            if(row && await turn(withProgram(row)))return true;
           } else {
             const rows=state.inventory.filter(r=>role(r)!=='subagent' && r.uuid===live.uuid && Array.isArray(r.scopes))
               .sort((a,b)=>Number(b.source==='host')-Number(a.source==='host') || (b.generation || 0)-(a.generation || 0));
-            for(const row of rows)if(await turn(row))return true;
+            for(const row of rows)if(await turn(withProgram(row)))return true;
           }
         }
       }
@@ -2442,7 +2444,7 @@
         try {
           const data=await json('/api/history/sessions?'+new URLSearchParams({keys:where.history.key}),{},Infinity);
           const row=[...(data?.claude || []),...(data?.opencode || [])].find(r=>archived(r) && r.archived?.key===where.history.key && ref(r.sessionRef) && Array.isArray(r.scopes) && r.scopes.length);
-          if(row && await turn(historySession(row)))return true;
+          if(row && await turn({...historySession(row),program:sessionProgram(row) || savedProgram}))return true;
         } catch(e){if(e.code!==404)failure=e.message;}
       }
       starNotice(failure?'Cannot find that starred item: '+failure:missing?
