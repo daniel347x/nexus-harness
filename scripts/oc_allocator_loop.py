@@ -964,6 +964,13 @@ def cost_profile(p, row, windows, hours=1, *, trusted=False):
     return costs
 
 
+def cost_accounts(p, room):
+    """Read positive booked work, not zero cells or alternative priced routes."""
+    return {w["account"] for w in room.problem["windows"]
+            if any(mu > 0 or high > 0 for mu, high in room.own.get((p["key"], w["id"]), []))}
+
+
+
 # @beacon[
 #   id=oc-allocator-loop@reserve_current,
 #   slice_labels=opc-allocator,
@@ -1278,10 +1285,10 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
 #   id=oc-allocator-loop@extras_pools,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Finds unfilled accounts whose room no launch-ready queued program can use after buckets are offered; Extras never inherits Start's two-look gate.,
+#   comment=Finds unfilled accounts unused by actionable queued starts or positive-cost account-local previews; a start elsewhere and a nonacting preview never close Extras here.,
 # ]
 def extras_pools(problem, room, rows):
-    """Use the same landing ranges and queue feasibility for every Extras grant."""
+    """Close Extras only for actionable queue work that actually uses the account."""
     available = {}
     for account in sorted({w["account"] for w in problem["windows"]}):
         windows = [w for w in problem["windows"] if w["account"] == account and dated(w)]
@@ -1291,14 +1298,22 @@ def extras_pools(problem, room, rows):
             continue
         usable_queue = False
         for queued in problem["programs"]:
-            if (queued["state"] != "queued" or queued.get("hold") or not queued.get("start") or
+            if (queued["state"] != "queued" or not queued.get("can_act", True) or
+                    queued.get("hold") or not queued.get("start") or
                     account not in program_accounts(queued, problem["windows"])):
+                continue
+            actual = next((r for r in rows if r["key"] == queued["key"] and r["state"] == "starting"), None)
+            if actual is not None:
+                if account in cost_accounts(queued, room):
+                    usable_queue = True
+                    break
                 continue
             probe = copy.deepcopy(queued)
             probe["rule"]["start_pools"] = [account]
-            preview = fill_program(problem, probe, copy.deepcopy(room))
-            if preview["state"] == "starting" or any(
-                    r["key"] == queued["key"] and r["state"] == "starting" for r in rows):
+            trial = copy.deepcopy(room)
+            preview = fill_program(problem, probe, trial)
+            if (preview["state"] == "starting" and
+                    account in cost_accounts(probe, trial)):
                 usable_queue = True
                 break
         if not usable_queue:
@@ -1306,14 +1321,15 @@ def extras_pools(problem, room, rows):
     return available
 
 
+
 # @beacon[
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Offers unchanged buckets then Extras in queue order; names causal accounts that cannot restore a cut and records landing burn provenance without changing any fit.,
+#   comment=Offers buckets then Extras in queue order; actionable positive-cost starts take only their own accounts' slots while previews retain their existing room reservations.,
 # ]
 def greedy_fill(problem, *, fresh_logins=None):
-    """Fill buckets then Extras; explain refused restoration without a new rule."""
+    """Fill buckets then Extras with account-local actionable start slots."""
     room = FillRoom(problem)
     fresh = {}
     rows, needs, started = [], [], set()
@@ -1322,8 +1338,7 @@ def greedy_fill(problem, *, fresh_logins=None):
         before = copy.deepcopy(room)
         row = fill_program(problem, p, room, fresh_logins=fresh)
         if row["state"] == "starting":
-            used = {w["account"] for w in problem["windows"] if (p["key"], w["id"]) in room.own}
-            used.update(f"{pool}:{login}" for pool, login in row["logins"].items())
+            used = cost_accounts(p, room) if p.get("can_act", True) else set()
             if not p.get("start"):
                 why = f"{p['words']}: missing start arguments (launch mode, authority and model)"
                 row.update(state="waiting", lines=0, seats={}, role_seats={}, logins={}, why=why)
@@ -1456,6 +1471,7 @@ def greedy_fill(problem, *, fresh_logins=None):
                             if next_event else None),
             "pools": pools, "programs": rows, "waiting": waiting, "due_next": [],
             "needs_you": needs, "options": [], "actions": [], "notes": []}
+
 
 
 def summary_headline(rows, needs):
@@ -2419,6 +2435,8 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
             if number(value):
                 saved.setdefault("cap_spend", {})[wid] = saved.setdefault("cap_spend", {}).get(wid, 0) + value
     problem = build_problem(windows, programs, prices, state, now)
+    for p in problem["programs"]:
+        p["can_act"] = can_act(state, p)
     hard_accounts = set()
     apply_rules(problem, state, hard_accounts=hard_accounts)
     last = latest_record(directory, state)

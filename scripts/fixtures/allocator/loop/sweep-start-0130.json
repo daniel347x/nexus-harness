@@ -1,0 +1,11 @@
+{
+  "source": "Sweep copy of the 2026-11-17T01-30-40.258768Z problem. Original meters; isolated small seat prices and zero cells in the tests.",
+  "now": 1794879040.258768,
+  "key": "[ap:6MU3WV]",
+  "words": "conversation view",
+  "windows": [
+    {"id": "chatgpt:work/weekly", "account": "chatgpt:work", "pool": "chatgpt", "kind": "weekly", "scope": "account", "unit": "points", "limit": 100, "used": 0, "resets_at": 1795483913, "seconds": 604800, "basis": "measured", "lands": [0, 0]},
+    {"id": "zai:main/weekly", "account": "zai:main", "pool": "zai", "kind": "weekly", "scope": "account", "unit": "credits", "limit": 140000, "used": 22146, "resets_at": 1795389896.984, "seconds": 604800, "basis": "measured", "lands": [15.9, 16.1]},
+    {"id": "kimi:main/monthly", "account": "kimi:main", "pool": "kimi", "kind": "monthly", "scope": "account", "unit": "points", "limit": 100, "used": 12.68, "resets_at": 1796774400, "seconds": null, "basis": "measured", "lands": [12.7, 20.6]}
+  ]
+}

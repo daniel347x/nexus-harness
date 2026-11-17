@@ -982,6 +982,96 @@ def test_two_unfilled_looks_and_one_start_per_pool(fixture):
     assert sum(r["state"] == "starting" for r in rows) == 1
 
 
+def sweep_start_fixture(f):
+    """Reduce the sweep's meters, retaining admitted alternatives and zero cells."""
+    facts = json.loads(FIXTURE.with_name("sweep-start-0130.json").read_text())
+    f["now"], f["windows"] = facts["now"], facts["windows"]
+    for w in f["windows"]:
+        w["pace"] = {"projected_percent_at_reset": {"h1": w["lands"][0], "h24": w["lands"][1]}}
+    p = f["programs"]["programs"][0]
+    old_key = p["key"]
+    p.update(key=facts["key"], program=facts["key"], words=facts["words"],
+             hard=True, patience_hours=0)
+    p["start"][1] = p["key"]
+    seats = p["ladders"]["implementers"]["seats"]
+    seats.append({"agent": "kimi31-max", "seat": "kimi-k3.1@max", "tier": "acceptable", "q": .8,
+                  "routes": [{"agent": "kimi31-max", "pool": "kimi"}]})
+    price = f["prices"]["programs"].pop(old_key)
+    price["backlog_line_hours"] = None
+    price["prices"] = {
+        f"{s['seat']}|implementers": {
+            w["id"]: {"mean": .001 if s["routes"][0]["pool"] == w["pool"] else 0,
+                      "p90": .001 if s["routes"][0]["pool"] == w["pool"] else 0, "label": "measured"}
+            for w in f["windows"]} for s in seats}
+    # The sweep's complete casts contain standing support choices whose option
+    # draws no hours. Their zero-cost cells and non-Claude logins took slots too.
+    for name, chosen in (("planning", seats[1]), ("reviews", seats[2])):
+        p["ladders"][name] = {"roles": [name], "strict": False, "exposure": 1,
+                              "seats": [copy.deepcopy(chosen)]}
+        price["prices"][chosen["seat"] + "|" + name] = copy.deepcopy(
+            price["prices"][chosen["seat"] + "|implementers"])
+    f["prices"]["programs"][p["key"]] = price
+    state = loop.initial_state()
+    state["programs"][p["key"]] = {
+        "state": "queued", "lines": 0, "seats": {}, "role_seats": {},
+        "audit_level": "standard", "since": f["now"] - 86400}
+    state["pools"] = {w["account"]: {"unfilled_looks": 1, "ahead_hours_last": 1000}
+                      for w in f["windows"]}
+    return p, state
+
+
+@pytest.mark.parametrize("actionable", [False, True])
+def test_sweep_start_closes_extras_only_on_its_positive_cost_accounts(fixture, actionable):
+    _, state = sweep_start_fixture(fixture)
+    pr, _ = problem(fixture, state)
+    p = pr["programs"][0]
+    p["can_act"] = actionable
+    room = loop.FillRoom(pr)
+    row = loop.fill_program(pr, p, room)
+    assert row["state"] == "starting" and row["logins"]["chatgpt"] == "work"
+    assert all((p["key"], w["id"]) in room.own for w in pr["windows"])
+    available = loop.extras_pools(pr, room, [row])
+    assert set(available) == ({"zai:main", "kimi:main"} if actionable else
+                              {"chatgpt:work", "zai:main", "kimi:main"})
+
+
+@pytest.mark.parametrize("same_account,first_actionable", [(False, True), (True, False), (True, True)])
+def test_sweep_one_start_slot_is_account_local_and_actionable(fixture, same_account, first_actionable):
+    _, state = sweep_start_fixture(fixture)
+    pr, _ = problem(fixture, state)
+    first = pr["programs"][0]
+    first["can_act"] = first_actionable
+    second = copy.deepcopy(first)
+    second.update(key="[ap:SECOND]", program="[ap:SECOND]", words="second queue entry",
+                  queue_place=2, can_act=True)
+    second["start"][1] = second["key"]
+    if not same_account:
+        second["ladders"]["implementers"]["seats"] = [second["ladders"]["implementers"]["seats"][-1]]
+    pr["programs"].append(second)
+    rows = loop.greedy_fill(pr)["programs"]
+    assert rows[0]["state"] == "starting"
+    assert rows[1]["state"] == ("waiting" if same_account and first_actionable else "starting")
+
+
+@pytest.mark.parametrize("mode,frozen,acting_on,expected", [
+    ("dry_run", False, [], False), ("acting", True, ["*"], False),
+    ("acting", False, ["another program"], False), ("acting", False, ["*"], True)])
+def test_sweep_look_passes_start_actionability_to_the_shared_gate(fixture, tmp_path, monkeypatch,
+                                                                mode, frozen, acting_on, expected):
+    _, state = sweep_start_fixture(fixture)
+    state.update(mode=mode, frozen=frozen, acting_on=acting_on)
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw:
+                        {"exit_code": 0, "stdout": "LAUNCHED [ap:6MU3WV]", "stderr": ""})
+    record, _, _ = run_fixture(fixture, tmp_path, state=state)
+    p = record["problem"]["programs"][0]
+    # Nonacting programs remain in the simulated fill, as before; only the
+    # start slot and Extras gate change. No mixed-look admission policy is added.
+    assert record["allocation"]["programs"][0]["state"] == "starting"
+    needs = "\n".join(record["allocation"]["needs_you"])
+    assert ("chatgpt:work:" in needs) is not expected
+    assert p.get("can_act", True) is expected
+
+
 @pytest.mark.parametrize("projected,expected", [(89.999, 2), (90, 0)])
 def test_unfilled_threshold(fixture, projected, expected):
     fixture["windows"][1]["pace"]["projected_percent_at_reset"] = {"h1": projected}
