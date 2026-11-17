@@ -405,7 +405,7 @@
         if (!noContext && spec.contextQuery) {
           progress('context', 'Reading the conversation before this message…');
           const q = new URLSearchParams({ ...spec.contextQuery, historyMode: s.historyMode });
-          if (s.historyMode === 'budgeted') q.set('budgetBytes', String((Number(s.budgetKb) || 50) * 1024));  // resolver-resolved valid; no clamp here anymore
+          if (s.historyMode === 'budgeted') q.set('budgetBytes', String(Number(s.budgetKb) * 1024));  // every supplier now resolves; no second 50 KiB fallback
           try { ctx = await api('GET', '/api/read-aloud/context?' + q, null, job.controller.signal); }
           catch (e) {
             if (job.controller.signal.aborted) throw e;

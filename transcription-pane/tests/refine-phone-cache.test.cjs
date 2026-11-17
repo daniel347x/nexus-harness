@@ -58,7 +58,7 @@ function phoneFixture({hold=false}={}) {
       return new Promise(resolve=>{ releaseProvider=()=>resolve(provider()); });
     }};
   vm.createContext(ctx);
-  vm.runInContext(read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
+  vm.runInContext(read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'').replace('rules:{backendOf','test:{readAloudSpec},rules:{backendOf')+'\nthis.phone=phoneManager;',ctx);
   ctx.phone.state.target=target;ctx.phone.state.selected=target.executionId;
   const words = () => ({draft:el('m-draft').value, original:el('m-original').value, stored:store.get('pane_m_v1:original')});
   return {ctx,el,store,requests,bodies,urls,pin,target,words,
@@ -305,6 +305,26 @@ test('U32: a saved phone history budget is the resolver\'s, and a fresh one stay
   fresh.store.set('refine_history_mode','budgeted');
   await fresh.refine('fresh budget');
   assert.equal(fresh.requests[0].get('budgetBytes'),'51200');
+});
+
+test('U32: the phone Read Aloud supplier delegates thinking and budget to the one resolution', ()=>{
+  const f=phoneFixture();
+  f.store.set('refine_anthropic_api_key','offline-not-a-key');
+  f.store.set('refine_think_level','high');
+  f.store.set('refine_history_mode','budgeted');
+  f.store.set('pane_context_kb','80');
+  const spec=f.ctx.phone.test.readAloudSpec({reader:{backend:'claude'},label:'Manager',targetRef:'offline-target'},
+    {uuid:'msg-1',kind:'assistant',text:'Hello',time:1});
+  const s=spec.settings();
+  assert.equal(s.thinking,'high');
+  assert.equal(s.budgetKb,80);
+  assert.equal(s.historyMode,'budgeted');
+  assert.equal(s.apiKey,'offline-not-a-key');
+  f.store.set('refine_think_level','nope');
+  f.store.set('pane_context_kb','1');
+  const bad=spec.settings();
+  assert.equal(bad.thinking,'medium');
+  assert.equal(bad.budgetKb,50);
 });
 
 test('U32: a stored dictionary value never blocks phone Refine, and no note says dictionary', async()=>{

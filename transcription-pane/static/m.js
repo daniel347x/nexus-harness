@@ -1873,16 +1873,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     opcReadAloud.open({...readAloudSpec(chat,event),next:phoneReadAloudNext(chat,event)});
   }
   // The player's spec in Chat: native identity, raw event time, text, speaker and context read; no caption parsing.
+  // The player's spec in Chat: native identity, raw event time, text, speaker and context read; no caption parsing.
+  // settings is a thin delegate of the one resolution (model, thinking, history and budget). The API key stays this page's read.
+  // Playback rate, Auto-play and spoken lead-ins are the player's own choices, not fields here.
   function readAloudSpec(chat, event) {
-    const oc=chat.reader.backend === 'opencode', who=chat.label || 'Manager', p=provider();
+    const oc=chat.reader.backend === 'opencode', who=chat.label || 'Manager';
     const conversation=oc ? chat.sessionRef : ((chat.viewer ? state.viewing?.uuid : state.target?.uuid) || 'claude');
     return {backend:oc ? 'opencode' : 'claude',conversation,message:event.uuid,part:'text',text:event.text,time:event.time,
       speaker:event.kind === 'user' ? 'the user' : 'the assistant ('+who+')',
       title:[event.kind === 'user' ? (chat.you || 'You') : who,clockTime(event.time)].filter(Boolean).join(' · '),
       contextQuery:oc ? {backend:'opencode',id:chat.sessionRef} : chat.targetRef ? {backend:'claude',targetRef:chat.targetRef} : null,
       contextNote:'no conversation context (this view has no main conversation path)',
-      settings:()=>({provider:p,model:model(p),apiKey:(setting('refine_'+p+'_api_key','') || '').trim(),
-        thinking:setting('refine_think_level','medium'),historyMode:contextMode(),budgetKb:50})};
+      settings:()=>{ const r=phoneResolved(); return {provider:r.provider,model:r.model,
+        apiKey:(setting('refine_'+r.provider+'_api_key','') || '').trim(),
+        thinking:r.thinking,historyMode:r.historyMode,budgetKb:r.budget}; }};
   }
   // @beacon[
   //   id=opc-pane@phoneReadAloudNext,
