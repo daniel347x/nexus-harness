@@ -1033,7 +1033,9 @@ def test_sweep_start_closes_extras_only_on_its_positive_cost_accounts(fixture, a
     room = loop.FillRoom(pr)
     row = loop.fill_program(pr, p, room)
     assert row["state"] == "starting" and row["logins"]["chatgpt"] == "work"
-    assert all((p["key"], w["id"]) in room.own for w in pr["windows"])
+    assert any(cell["mean"] == 0 for cells in p["prices"].values() for cell in cells.values())
+    assert all(sum(mu for mu, _ in room.own.get((p["key"], w["id"]), [])) == 0
+               for w in pr["windows"] if w["pool"] != "chatgpt")
     available = loop.extras_pools(pr, room, [row])
     assert set(available) == ({"zai:main", "kimi:main"} if actionable else
                               {"chatgpt:work", "zai:main", "kimi:main"})
