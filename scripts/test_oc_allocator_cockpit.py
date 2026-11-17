@@ -165,8 +165,9 @@ def test_frozen_render_keeps_recorded_no_action_paragraph(look):
 
 
 def without_landing_labels(text):
-    """Only the new labels may differ from line A's pinned readings."""
-    return "\n".join(line.split(" · landing uses ", 1)[0] for line in text.splitlines()).replace(
+    """Only the added landing and since-reset labels may differ from line A."""
+    return "\n".join(re.split(r" · (?:landing uses |since reset: |pace since reset not recorded)",
+                             line, maxsplit=1)[0] for line in text.splitlines()).replace(
         "lands if recent burn continues", "lands if nothing changes") + "\n"
 
 
@@ -657,6 +658,73 @@ def test_cash_landing_label_reuses_line_a_daily_burn():
     window["lands"] = _lands({**window, "kind": "cash", "period": "daily"}, 0)
     assert window["lands"] == [20, 30]
     assert module()._landing_basis(window, 0) == "1 day – 7 days burn"
+
+
+@pytest.fixture
+def pace_reset23():
+    return json.loads((FIXTURES / "pace-reset23.json").read_text())
+
+
+@pytest.mark.parametrize("case_index", [0, 1, 2])
+def test_walkthrough23_since_reset_average_uses_usage_units_and_words(pace_reset23, case_index):
+    from oc_usage_api import pace_line
+    f, case = pace_reset23, pace_reset23["cases"][case_index]
+    w = {"kind": "daily" if case["unit"] == "usd" else "weekly", "unit": case["unit"],
+         "used": case["used"], "seconds": case["seconds"],
+         "resets_at": f["now"] + case["seconds"] - case["elapsed_hours"] * 3600}
+    expected_usage = pace_line({
+        "unit": "percent" if case["unit"] == "points" else case["unit"],
+        "pace": {"burn_per_hour": {"h24": {"rate": case["used"] / case["elapsed_hours"],
+                                         "measured_over_hours": case["elapsed_hours"]}}}})
+    assert module()._since_reset_pace(w, f["now"]) == case["text"]
+    assert case["text"] == "since reset: " + expected_usage
+
+
+@pytest.mark.parametrize("change", [
+    {"seconds": None}, {"used": None},
+    {"resets_at": 1794902400}, {"resets_at": 1794902400 + 604800},
+])
+def test_walkthrough23_since_reset_unknowns_are_not_an_invented_rate(pace_reset23, change):
+    w = {"kind": "weekly", "used": 24, "unit": "points", "seconds": 604800,
+         "resets_at": pace_reset23["now"] + 156 * 3600, **change}
+    assert module()._since_reset_pace(w, pace_reset23["now"]) == "pace since reset not recorded"
+
+
+def test_walkthrough23_unknown_reset_has_no_since_reset_rate(pace_reset23):
+    assert module()._since_reset_pace(
+        {"kind": "weekly", "used": 24, "unit": "points", "seconds": 604800, "resets_at": None},
+        pace_reset23["now"]) is None
+
+
+@pytest.mark.parametrize("kind", ["five_hour", "rolling_5h", "wallet"])
+def test_walkthrough23_limit_only_windows_have_no_since_reset_pace(pace_reset23, kind):
+    w = {"kind": kind, "used": 24, "unit": "points", "seconds": 18000,
+         "resets_at": pace_reset23["now"] + 3600}
+    assert module()._since_reset_pace(w, pace_reset23["now"]) is None
+
+
+def test_walkthrough23_saved_and_fresh_pool_rows_show_same_reset_pace(pace_reset23, usage, ledger, db_path):
+    import allocator_status
+    f = pace_reset23
+    report = allocator_status.build_status(usage, {"sessions": []}, now=f["now"],
+                                           ledger_settings=ledger, ledger_path=db_path)
+    w = next(w for w in report["windows"] if w["enabled"] and w["kind"] == "weekly")
+    w.update(used=24, width=604800, reset=f["now"] + 156 * 3600, lands=[80, 120],
+             pace={"projected_percent_at_reset": {"h24": 80, "h6": 120}})
+    saved_window = {**w, "seconds": w["width"], "resets_at": w["reset"]}
+    allocation = {"look": f["now"], "headline": "0 running, 0 waiting · nothing needs you",
+                  "pools": [{"account": w["account"], "binding": w["id"], "used": 24,
+                             "lands": [80, 120], "next_reset": w["reset"]}]}
+    record = {"problem": {"windows": [saved_window]}, "allocation": allocation}
+    before = copy.deepcopy(record), copy.deepcopy(report)
+    view = module()._record_view(record, allocation)
+    saved = module().render(view, {}, {})
+    fresh = module().render(view, {}, {}, pools=report)
+    for text in (saved, fresh):
+        pool_line = next(line for line in text.splitlines()
+                         if line.startswith(w["account"]) and "80" in line and "120" in line)
+        assert f["cases"][0]["text"] in pool_line
+    assert record == before[0] and report == before[1]
 
 
 def test_fresh_pool_rows_label_each_actual_range_without_reforecast(look, usage, ledger, db_path):

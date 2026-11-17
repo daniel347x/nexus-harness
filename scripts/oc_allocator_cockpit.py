@@ -216,9 +216,30 @@ def _landing_text(window, now=None):
             f"% if recent burn continues ({_landing_basis(window, now)})")
 
 
+def _since_reset_pace(window, now):
+    """Format used divided by elapsed allowance hours with usage's units and words."""
+    from allocator_windows import has_paced_line
+    from oc_usage_api import pace_line
+    if not has_paced_line(window):
+        return None
+    reset = window.get("resets_at", window.get("reset"))
+    width = window.get("seconds", window.get("width"))
+    used = window.get("used")
+    if (any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v)
+            for v in (reset, width, used, now)) or width <= 0 or not reset - width < now < reset):
+        return "pace since reset not recorded"
+    hours = (now - (reset - width)) / 3600
+    fragment = pace_line({
+        "unit": "percent" if window.get("unit") == "points" else window.get("unit"),
+        "pace": {"burn_per_hour": {"h24": {"rate": used / hours, "measured_over_hours": hours}},
+                 "estimated": (window.get("pace") or {}).get("estimated") or window.get("basis") == "estimate"},
+    })
+    return "since reset: " + fragment
+
+
 def _pool_lines(report):
     from allocator_status import _window_text, render_status
-    # Keep line A's readings and states; add only the landing's burn provenance.
+    # Keep line A's readings and states; add landing provenance and since-reset pace.
     lines = render_status(report).splitlines()
     start = next(i for i, line in enumerate(lines) if line.startswith("POOLS"))
     end = next(i for i, line in enumerate(lines) if line.startswith("PROGRAM BURN"))
@@ -226,14 +247,20 @@ def _pool_lines(report):
     lines[0] = lines[0].replace("lands if nothing changes", "lands if recent burn continues")
     for account in report["accounts"]:
         for window in account["windows"]:
-            if (not window.get("lands") or not window["enabled"] or
+            if (not window["enabled"] or
                     (window["kind"] == "cash" and window["period"] == "lifetime")):
+                continue
+            labels = ([f"landing uses {_landing_basis(window, report['as_of'])}"]
+                      if window.get("lands") else [])
+            if pace := _since_reset_pace(window, report["as_of"]):
+                labels.append(pace)
+            if not labels:
                 continue
             marker = "*" if window["id"] == account["binding"] else " "
             prefix = f"{account['id']}{marker} · {_window_text(window)}"
             for i, line in enumerate(lines):
                 if line == prefix or line.startswith(prefix + " · "):
-                    lines[i] += f" · landing uses {_landing_basis(window, report['as_of'])}"
+                    lines[i] += " · " + " · ".join(labels)
                     break
     return lines
 
@@ -245,6 +272,7 @@ def _recorded_pools(allocation):
         landing = " – ".join(_number(v) for v in lands) + "%" if lands else "? not recorded"
         if lands and all(value is not None for value in lands):
             landing += f" ({pool.get('lands_basis') or 'burn lookbacks not recorded'})"
+        landing += " · " + (pool.get("since_reset_pace") or "pace since reset not recorded")
         text = (f"{pool.get('account', 'account not recorded')} · {_number(pool.get('used'))}"
                 f" · {landing} · {_when(pool.get('next_reset'))}"
                 f" · {pool.get('basis', 'basis not recorded')} · {_words(pool.get('state', 'unknown'))}")
@@ -643,9 +671,13 @@ def _statements_missing(receipt, verb):
 
 
 def _record_view(record, allocation):
-    """Project saved observations and known pace provenance without rewriting the record."""
+    """Project observations and both recent-burn and since-reset pace without record writes."""
     view = copy.deepcopy(allocation)
     problem_index = _program_index(record.get("problem") or {})
+    windows = {w["id"]: w for w in record.get("problem", {}).get("windows") or []}
+    for pool in view.get("pools") or []:
+        if window := windows.get(pool.get("binding")):
+            pool["since_reset_pace"] = _since_reset_pace(window, view.get("look"))
     for row in view.get("programs") or []:
         program = problem_index.get(_key(row), {})
         if program.get("current") is not None:
