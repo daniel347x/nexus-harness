@@ -1,0 +1,30 @@
+{
+  "scenarios": [
+    {
+      "duty": 0.25,
+      "conductor": 0.3,
+      "tripped": false,
+      "label": "priced as continuous use; the plan uses duty d = 0.25; the Conductor at its demand figure 0.3"
+    },
+    {
+      "duty": 0.25,
+      "conductor": 0.3,
+      "tripped": true,
+      "label": "priced as continuous use; the plan uses duty d = 1; the Conductor at its demand figure 0.3 (the guard tripped: flat out this look; measured 0.25)"
+    },
+    {
+      "duty": 0.25,
+      "conductor": 1,
+      "tripped": false,
+      "label": "priced as continuous use; the plan uses duty d = 0.25"
+    },
+    {
+      "duty": 0.25,
+      "conductor": 1,
+      "tripped": true,
+      "label": "priced as continuous use; the plan uses duty d = 1 (the guard tripped: flat out this look; measured 0.25)"
+    }
+  ],
+  "unadapted_price_text_sha256": "6c1210fdce69641d7869d7be6f34bda174501d05d21d289476cf81bcb12d7334",
+  "unadapted_cockpit_price_text_sha256": "fc15ee862db107fbe008d6e33cf70de5e4551d00c0e72ab049f9ace5e810c158"
+}

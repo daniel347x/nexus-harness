@@ -800,7 +800,12 @@ def status(args):
         programs = _compiled(record, directory, gaps)
         if any("demand" in p for p in _program_index(programs).values()):
             programs = copy.deepcopy(programs)
-            resolved = _program_index(_problem(record, path))
+            try:
+                problem = _problem(record, path)
+            except (OSError, ValueError):
+                # An unavailable sidecar must not hide the saved compiled block.
+                problem = record.get("problem") or {}
+            resolved = _program_index(problem)
             for key, program in _program_index(programs).items():
                 if "demand" in program and "demand" in resolved.get(key, {}):
                     program["demand"] = copy.deepcopy(resolved[key]["demand"])
@@ -974,6 +979,7 @@ def _plan(row, program=None):
 
 
 def _price_text(tag):
+    """Render the tag's figures and its own demand label without recomputing either."""
     figures = tag.get("figures") or {}
     finish = figures.get("finish") or {}
     label = finish.get("label", "unmeasured")
@@ -996,6 +1002,8 @@ def _price_text(tag):
     parts.append("fits now" if fits.get("fits") else
                  f"waits for {fits.get('refused_by', 'limit not recorded')}"
                  f" until {_when(fits.get('until'))} · {_words(fits.get('rule', 'rule not recorded'))}")
+    if tag.get("demand_label") is not None:
+        parts.append(tag["demand_label"])
     return " · ".join(parts)
 
 

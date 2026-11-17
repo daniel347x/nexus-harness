@@ -999,7 +999,39 @@ def _capacity(plan, program, context, rate_by_window, throughput, target, work_l
     return done, deferred, max(0, target - done), finish, histories, opens
 
 
+# @beacon[
+#   id=oc-allocator-price@demand_label,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Labels continuous-use prices with the recorded plan duty Conductor demand figure and any guard trip; changes no input or price figure and adds nothing for an unadapted program.,
+# ]
+def _demand_label(program):
+    """Describe the price tag's assumptions, not a demand-adjusted simulation."""
+    if "demand" not in program:
+        return None
+    from oc_allocator_cockpit import _demand_value
+    from oc_allocator_demand import applied_duty
+    block = program["demand"]
+    block = block if isinstance(block, dict) else {}
+    guard = block.get("guard", {})
+    guard = guard if isinstance(guard, dict) else {}
+    recorded = isinstance(program["demand"], dict) and isinstance(block.get("guard", {}), dict)
+    duty = (applied_duty(program) if recorded and
+            (guard.get("tripped") or block.get("duty") is not None) else None)
+    label = "priced as continuous use; the plan uses duty d = " + _demand_value(duty)
+    conductor = block.get("conductor")
+    if type(conductor) not in (int, float):
+        label += "; the Conductor figure " + _demand_value(conductor)
+    elif conductor < 1:
+        label += "; the Conductor at its demand figure " + _demand_value(conductor)
+    if guard.get("tripped"):
+        label += (" (the guard tripped: flat out this look; measured " +
+                  _demand_value(block.get("duty")) + ")")
+    return label
+
+
 def _price(plan, context, shared):
+    """Build the unchanged seeded figures plus the recorded demand display label."""
     program = _program(plan, context)
     runs = context.get("runs", 200)
     if type(runs) is not int or runs < 1:
@@ -1138,6 +1170,8 @@ def _price(plan, context, shared):
         "fits_now": fits_now(plan, {**context, "program": program}, immediate),
         "efficient": True, "fallbacks": sorted(fallbacks),
     }
+    if (label := _demand_label(program)) is not None:
+        result["demand_label"] = label
     return _rounded(result)
 
 
@@ -1250,10 +1284,10 @@ def _work_limits_text(limits):
 #   id=oc-allocator-price@text,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Renders local times and one-decimal figures with zero-spend windows named once per row; unknowns stay inline and --all-windows plus JSON retain every detail.,
+#   comment=Renders local times one-decimal figures and the recorded demand price label with zero-spend windows named once per row; unknowns stay inline and JSON retains every detail.,
 # ]
 def _text(tag, *, all_windows=False):
-    """Round human figures and compact known zeros, never unknown prices or machine data."""
+    """Show price assumptions and round display figures, never changing machine data."""
     from oc_allocator_cockpit import _when
     def moment(value):
         return _when(value)
@@ -1303,6 +1337,8 @@ def _text(tag, *, all_windows=False):
         if zeros:
             lines.append("  Zero projected spend: " + "; ".join(
                 f"{', '.join(names)} (0.0% of room; {label} basis)" for label, names in zeros.items()))
+        if row.get("demand_label") is not None:
+            lines.append("  " + row["demand_label"])
     lines.append("Full figures and period detail: add --json; every window share inline: add --all-windows.")
     return "\n".join(lines)
 

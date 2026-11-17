@@ -156,6 +156,30 @@ def test_a4_incomplete_demand_still_renders(look, value):
     assert "not recorded" in text and "work left not recorded (not fed)" in text
 
 
+@pytest.mark.parametrize("sidecar", ["absent", "unreadable", "directory"])
+def test_a4_status_compiled_only_record_keeps_missing_figures_visible(
+        home, monkeypatch, look, capsys, demand_a4, sidecar):
+    record = saved_record(home, look)
+    record["compiled_programs"]["programs"][0]["demand"] = copy.deepcopy(demand_a4["compiled"])
+    record.pop("problem")
+    record_path = home / "looks" / "fixture.json"
+    record_path.write_text(json.dumps(record))
+    if sidecar == "unreadable":
+        record_path.with_suffix(".problem.json").write_text("{")
+    elif sidecar == "directory":
+        record_path.with_suffix(".problem.json").mkdir()
+    before = copy.deepcopy(record)
+    monkeypatch.setattr(module(), "_latest", lambda _: (
+        {"mode": "dry_run"}, record, record["allocation"], record_path, []))
+    stub_pools(monkeypatch, look["look"])
+    forbid_commands(monkeypatch)
+    assert module().main(["status"]) == 0
+    text = capsys.readouterr().out
+    assert [line for line in text.splitlines() if line.startswith("  demand:")] == [
+        demand_a4["compiled_line"]]
+    assert record == before
+
+
 @pytest.fixture
 def walkthrough23():
     return json.loads((FIXTURES / "walkthrough23.json").read_text())
@@ -533,6 +557,22 @@ def test_a4_unadapted_what_if_bytes_match_base(home, monkeypatch, look, capsys, 
         text = capsys.readouterr().out
         assert hashlib.sha256(text.encode()).hexdigest() == demand_a4["unadapted_what_if_sha256"]
         assert snapshot(home) == before
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_a4_unadapted_status_bytes_match_base(home, monkeypatch, look, capsys, demand_a4):
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    try:
+        saved_record(home, look)
+        stub_pools(monkeypatch, look["look"])
+        forbid_commands(monkeypatch)
+        assert module().main(["status"]) == 0
+        text = capsys.readouterr().out
+        assert hashlib.sha256(text.encode()).hexdigest() == demand_a4["unadapted_status_sha256"]
+        assert (home / "cockpit.txt").read_text() == text
     finally:
         monkeypatch.undo()
         time.tzset()
