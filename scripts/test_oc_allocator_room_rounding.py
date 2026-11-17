@@ -133,3 +133,62 @@ def test_rounding_penalty_is_unchanged_when_native_units_are_rescaled():
     assert [[{field: row[field] for field in fields} for row in answer["programs"]]
             for answer in answers][0] == [
                 {field: row[field] for field in fields} for row in answers[1]["programs"]]
+
+
+def bucket_problem():
+    """A pinned Conductor has physical room but its program's own bucket is empty."""
+    result = rounding_problem(personal=2.4)
+    first = result["programs"][0]
+    first["ladders"]["conductor"]["seats"] = first["ladders"]["conductor"]["seats"][:1]
+    first["credit_hours"]["claude:personal/weekly"] = -24
+    return result
+
+
+@solver
+def test_unfundable_continuous_floor_waits_alone_on_its_bucket():
+    pr = bucket_problem()
+    answer = loop.decide(pr, None)
+    assert answer["decider"] == "solver"
+    first, other = answer["programs"]
+    assert first["state"] == "paused" and first["lines"] == 0
+    assert other["state"] == "running" and other["lines"] == 1
+    assert first["wait"]["reason"] == "bucket"
+    assert first["wait"]["window"] == "claude:personal/weekly"
+    assert "its bucket on claude:personal/weekly" in first["why"]
+    assert "waits by rank" in first["why"]
+    assert "solver: infeasible" not in first["why"]
+    stages = answer["solver"]["forced_activity_yields"]["[ap:WHOLE]"]
+    assert stages["plan"]["from"] == 1 and stages["plan"]["to"] == 0
+    assert all(not probe["funded"] and probe["termination"] == "Infeasible"
+               for probe in stages["plan"]["proofs"])
+    kernel_check(pr, answer)
+
+
+@solver
+def test_fundable_continuous_floor_never_yields_voluntarily():
+    pr = bucket_problem()
+    pr["programs"][0]["credit_hours"]["claude:personal/weekly"] = 0
+    answer = native_answer(pr)
+    assert [row["lines"] for row in answer["programs"]] == [1, 1]
+    assert "forced_activity_yields" not in answer["solver"]
+    assert "plan_room_rounding" not in answer["solver"]
+
+
+@solver
+def test_shared_physical_room_keeps_the_earlier_rank_running():
+    pr = rounding_problem(personal=1.4)
+    conductor = copy.deepcopy(pr["programs"][0]["ladders"]["conductor"])
+    conductor["seats"] = conductor["seats"][:1]
+    for p in pr["programs"]:
+        p["ladders"]["conductor"] = copy.deepcopy(conductor)
+        p["overhead_seat_hours_per_hour"]["conductor"] = 1
+        p["prices"]["claude-opus-5-5@xhigh|conductor"] = {
+            "claude:personal/weekly": {"mean": 1, "p90": 1, "label": "measured"}}
+    answer = native_answer(pr)
+    first, other = answer["programs"]
+    assert first["lines"] == 1 and first["state"] == "running"
+    assert other["lines"] == 0 and other["state"] == "waiting"
+    assert "claude:personal/weekly" in other["why"]
+    assert "waits by rank" in other["why"]
+    assert "[ap:WHOLE]" not in answer["solver"]["forced_activity_yields"]
+    assert answer["solver"]["forced_activity_yields"]["[ap:OTHER]"]["plan"]["to"] == 0
