@@ -379,6 +379,22 @@ def test_integration4_what_if_uses_current_five_minute_budget(home, monkeypatch,
     assert snapshot(home) == before
 
 
+def test_integration4_greedy_preview_is_labelled_beside_solver_rows(home, look, capsys):
+    look["decider"] = "solver"
+    preview = look["programs"][0]
+    preview.update(preview_only=True, preview_decider="greedy")
+    saved_record(home, look)
+    before = copy.deepcopy(look)
+    text = module().render(look, {"mode": "dry_run"}, {})
+    program_line = next(line for line in text.splitlines() if line.startswith(preview["words"] + " ·"))
+    assert "preview (rule fill)" in program_line
+    assert module().main(["why", preview["key"]]) == 0
+    explanation = capsys.readouterr().out
+    assert "decided by preview (rule fill)" in explanation
+    assert "decided by solver" not in explanation
+    assert look == before
+
+
 @pytest.mark.parametrize("field", ["care", "class"])
 def test_old_look_without_statements_does_not_claim_new_care(home, monkeypatch, look, capsys, field):
     record = saved_record(home, look)

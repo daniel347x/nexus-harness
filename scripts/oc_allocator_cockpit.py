@@ -397,10 +397,10 @@ def _audit_comparison(program="PROGRAM"):
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Separates observed facts from dry-run proposals with singular lines sentence waits local display times and a short summary; retains every reason seat and grouped note fact plus one audit comparison pointer.,
+#   comment=Separates observations from dry-run proposals and labels rule-fill previews beside solver rows; retains local times sentence waits every reason and grouped note facts.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render observed facts and proposals in local human wording, with lossless notes and no I/O."""
+    """Render observations, proposals and preview sources with lossless local human wording."""
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
@@ -441,6 +441,8 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
             line_text = _lines(observed.get("lines", "?"))
             if would := _would(row, observed):
                 line_text += f" · {would}"
+        if row.get("preview_only") and row.get("preview_decider") == "greedy":
+            state_text += " · preview (rule fill)"
         lines.append(f"{_name(key, index)} · {row.get('class', compiled.get('class', 'class not recorded'))}"
                      f" · {row.get('care', compiled.get('care', 'care not recorded'))}"
                      f" · {line_text} · {_seats(row, compiled)}{audit_text}"
@@ -644,18 +646,20 @@ def _find_program(program, allocation):
 #   id=oc-allocator-cockpit@why,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains a saved choice with its causal window readings and local times; all other readings remain reachable with --all and no command or write is performed.,
+#   comment=Explains a saved choice with its actual decider including rule-fill previews and causal readings; --all retains every reading without commands or writes.,
 # ]
 def why(args):
-    """Show the causal saved readings by default, with every reading reachable through --all."""
+    """Name the row's actual decider and causal readings; --all reaches every reading."""
     state, record, allocation, _, gaps = _latest(_directory())
     row = _find_program(args.program, allocation)
     if not row:
         print("why: no recorded choice for " + args.program +
               ("; no look has run yet" if not allocation else " in the latest look"))
         return 2
+    decider = ("preview (rule fill)" if row.get("preview_only") and row.get("preview_decider") == "greedy" else
+               allocation.get("decider", "not recorded"))
     print(f"{row.get('words') or _key(row)} · look {_when(allocation.get('look'))}"
-          f" · decided by {allocation.get('decider', 'not recorded')}")
+          f" · decided by {decider}")
     print(f"Your setting: class {row.get('class', 'not recorded')}"
           f" · care {row.get('care', 'not recorded')} · {_lines(row.get('lines', '?'))}")
     print(f"Why: {row.get('why') or 'reason not recorded'}")
