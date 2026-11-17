@@ -1400,13 +1400,52 @@ def patience_words(p, language):
 
 
 # @beacon[
+#   id=oc-allocator-loop@allocation_wait,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Projects a decided pause or failed fit into the shared sentence target and admission reason; neither decider changes its chosen wait time here.,
+# ]
+def allocation_wait(p, windows, now, first_failure=None, *, patience_wait=None):
+    """Describe an existing rule or failed fit, without choosing work or a deadline."""
+    rule = p.get("rule", {})
+    if rule.get("pause"):
+        reason = rule["pause"]
+        return {"reason": reason, "until": rule.get("until"),
+                "window": next(iter(rule.get("binding_windows", [])), None),
+                "account": rule.get("account"),
+                "for": ("Dan to lift its cap" if reason == "cap" else
+                        "Dan to resume it" if reason == "halt" else
+                        "room to appear on its pool" if reason == "hard_cap" and rule.get("until") is None else
+                        f"{rule['account']} to return to its line" if rule.get("account") else rule["why"])}
+    wait = copy.deepcopy(patience_wait) if patience_wait else {
+        "until": release_at(first_failure, now),
+        "reason": ("window_watch" if first_failure and not dated(first_failure) else
+                   "hard_cap" if first_failure and number(first_failure.get("used")) and
+                   number(first_failure.get("limit")) and
+                   first_failure["used"] >= first_failure["limit"] else "patience"),
+        "window": (first_failure or {}).get("id"),
+        "for": room_wait(first_failure) if first_failure else "room inside an admitted seat's bucket"}
+    capped = capped_assignments(p, p["current"], windows)
+    removed = forbidden_assignments(p, p["current"]) | capped
+    if removed:
+        empty_roles = [role for block in list(p["ladders"].values()) + list(p.get("role_overrides", {}).values())
+                       if not block.get("strict") and not block.get("seats") for role in block.get("roles", [])]
+        if empty_roles:
+            wait = {"until": None, "reason": "seat_not_admitted",
+                    "for": "Dan to admit a seat for " + ", ".join(empty_roles)}
+        if not patience_wait and wait["reason"] == "patience":
+            wait["reason"] = "hard_cap" if capped else "seat_not_admitted"
+    return wait
+
+
+# @beacon[
 #   id=oc-allocator-loop@fill_program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Refits admitted work unchanged with causal readings and sentence-ready waits; names withdrawn seats and uses one rounded preferred-seat patience phrase on every path.,
+#   comment=Refits admitted work unchanged with causal readings and shared allocation wait targets; names withdrawn seats and uses one rounded preferred-seat patience phrase.,
 # ]
 def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
-    """Refit work unchanged and explain readings, admission and consistently rounded patience."""
+    """Refit work unchanged and share wait targets, admission reasons and rounded patience."""
     room.release(p)
     row, now = row_template(p), problem["now"]
     rule = p.get("rule", {})
@@ -1421,14 +1460,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
         reason = rule["pause"]
         row.update(state="halted" if reason == "halt" else "paused", lines=0, why=rule["why"],
                    seats={}, role_seats={},
-                    wait={"reason": reason, "until": rule.get("until"),
-                          "window": next(iter(row["binding_windows"]), None),
-                          "account": rule.get("account"),
-                          "for": ("Dan to lift its cap" if reason == "cap" else
-                                  "Dan to resume it" if reason == "halt" else
-                                  "room to appear on its pool" if reason == "hard_cap" and rule.get("until") is None else
-                                  f"{rule['account']} to return to its line" if rule.get("account") else
-                                  rule["why"])})
+                   wait=allocation_wait(p, problem["windows"], now))
         return row
     if p.get("hold") and p["state"] != "running":
         row.update(state="held", lines=0, why="Dan holds its place in the queue; it is not started or resumed")
@@ -1580,20 +1612,9 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
     binding = (patience_wait or {}).get("window") or (first_failure or {}).get("id")
     if binding and binding not in row["binding_windows"]:
         row["binding_windows"].append(binding)
-    wait = patience_wait or {"until": release_at(first_failure, now), "reason":
-                            "window_watch" if first_failure and not dated(first_failure) else
-                            "hard_cap" if first_failure and number(first_failure.get("used")) and
-                            number(first_failure.get("limit")) and
-                             first_failure["used"] >= first_failure["limit"] else "patience",
-                             "window": (first_failure or {}).get("id"),
-                             "for": (room_wait(first_failure) if first_failure else
-                                     "room inside an admitted seat's bucket")}
+    wait = allocation_wait(p, problem["windows"], now, first_failure,
+                           patience_wait=patience_wait)
     if removed:
-        empty_roles = [role for block in list(p["ladders"].values()) + list(p.get("role_overrides", {}).values())
-                       if not block.get("strict") and not block.get("seats") for role in block.get("roles", [])]
-        if empty_roles:
-            wait = {"until": None, "reason": "seat_not_admitted",
-                    "for": "Dan to admit a seat for " + ", ".join(empty_roles)}
         if not _permission_retry:
             for lines in range(row["lines"] - 1, 0, -1):
                 less = copy.deepcopy(p)
@@ -1604,8 +1625,6 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                 if smaller["state"] == "running" and smaller["lines"]:
                     room.adopt(trial)
                     return smaller
-        if not patience_wait and wait["reason"] == "patience":
-            wait["reason"] = "hard_cap" if capped else "seat_not_admitted"
         reason = withdrawn_seat_reason(p, removed, capped)
         row.update(state="waiting", lines=0, seats={}, role_seats={}, wait=wait,
                    why=f"{reason}; {wait_words(wait)}")

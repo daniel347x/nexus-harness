@@ -1783,8 +1783,18 @@ def _stage_proof(model, run):
             "criteria": run.phases, "shape": _shape(model, run)}
 
 
+# @beacon[
+#   id=oc-allocator-plan@allocation,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Publishes solved choices with native binding readings and the loop's shared pause wait patience and pool display meanings; no solve constraint or chosen work is changed.,
+# ]
 def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", extras_order=DEFAULT_EXTRAS_ORDER):
-    from oc_allocator_loop import digest, landing, row_template, summary_headline, unfilled
+    """Publish solved work with the loop's causal readings and human row vocabulary."""
+    from oc_allocator_loop import (
+        allocation_wait, capped_assignments, digest, forbidden_assignments, landing,
+        patience_words, pool_state, row_template, summary_headline, wait_words, withdrawn_seat_reason)
+    from oc_allocator_cockpit import _landing_basis, _when
     from oc_allocator_price import window_stale
     now = problem["now"]
     rows, forecasts, needs = [], {}, []
@@ -1827,11 +1837,53 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
                 left -= period["accepted_work"]
         forecasts[program["key"]] = forecast
         rule = program.get("rule", {})
+        # Read active native constraints from the proved plan; do not re-solve
+        # or let a display projection change any line, seat, or wait deadline.
+        bindings = set(row["binding_windows"])
+        for window in problem["windows"]:
+            wid = window["id"]
+            if window_stale(window, now):
+                continue
+            own = plan.spend.get((i, wid, 0), {})
+            used_now = _dot(own, plan_run.values) > 0
+            used_later = not row["lines"] and any(
+                _dot(plan.spend.get((i, wid, t), {}), plan_run.values) > 0
+                for t in range(1, len(plan.periods)))
+            if not own or not (used_now or used_later):
+                continue
+            for constraint in plan.rows:
+                name = constraint.name.removesuffix(" mean relaxation")
+                if (not constraint.resource or constraint.upper >= INF or f"|{wid}|" not in constraint.name or
+                        constraint.bucket is not None and constraint.bucket != (i, wid) or
+                        not set(own).intersection(constraint.terms)):
+                    continue
+                # Future-only limits do not explain this look's line or wait.
+                if name.startswith(("bucket mean|", "paced mean|", "dated mean limit|",
+                                    "rolling mean|", "first-use mean|", "rolling p90|", "first-use p90|")):
+                    if float(name.rsplit("|", 1)[1]) > plan.periods[0]["end"]:
+                        continue
+                elif not name.startswith("hard p90|"):
+                    continue
+                activity = _dot(constraint.terms, plan_run.values)
+                if abs(constraint.upper - activity) <= VALUE_TOL * max(1.0, abs(constraint.upper)):
+                    bindings.add(wid)
+            for risk in plan.risks:
+                if f"|{wid}|" not in risk.name or not set(own).intersection(risk.mean):
+                    continue
+                if risk.name.startswith(("rolling p90|", "first-use p90|")) and (
+                        float(risk.name.rsplit("|", 1)[1]) > plan.periods[0]["end"]):
+                    continue
+                if abs(risk.upper - _risk_value(risk, plan_run.values)[0]) <= (
+                        VALUE_TOL * max(1.0, abs(risk.upper))):
+                    bindings.add(wid)
+        row["binding_windows"] = sorted(bindings)
+        capped = capped_assignments(program, program["current"], problem["windows"])
+        removed = forbidden_assignments(program, program["current"]) | capped
         if rule.get("pause"):
             reason = rule["pause"]
             row.update(lines=0, state="halted" if reason == "halt" else "paused",
                        why=rule.get("why") or f"Dan's {reason} rule holds this program",
-                       wait={"reason": reason, "until": rule.get("until"), "for": rule.get("why") or reason})
+                       wait=allocation_wait(program, problem["windows"], now))
             if reason == "cap":
                 needs.append(f"{program['words']}: {row['why']}")
         elif program.get("hold") and program.get("state") != "running":
@@ -1878,39 +1930,36 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
                 row["why"] += "; Extras uses unfilled room that no actionable queued work uses"
             if program.get("care") == "strict":
                 row["why"] = "strict keeps the cast as written; " + row["why"]
+            if removed:
+                row["why"] = withdrawn_seat_reason(program, removed, capped) + "; " + row["why"]
             if period0["primary_hours"] == 0 and program.get("state") == "running":
                 row["why"] += "; its running line cap stands while the forecast has no new primary work this period"
         else:
             future_work = next((p for p in future if p["primary_hours"] > 0), None)
             until = future_work["start"] if future_work else None
-            reason = "patience"
             why = (f"{program['class']} patience waits for admitted work"
                    if until is not None else "no admitted work fits its bucket inside this horizon")
+            candidates = [w for w in problem["windows"] if w["id"] in bindings]
+            window = next((w for w in candidates if w.get("resets_at") == until),
+                          next(iter(candidates), None))
+            wait = allocation_wait(program, problem["windows"], now, window)
+            wait["until"] = until  # The solved forecast, not a greedy deadline.
+            if removed:
+                why = withdrawn_seat_reason(program, removed, capped) + "; " + wait_words(wait)
             if program.get("state") == "queued" and not program.get("start"):
                 why = "its queue entry has no start arguments"
                 needs.append(f"{program['words']}: missing start arguments (launch mode, authority and model)")
             elif program.get("state") == "queued" and not rule.get("start_pools"):
                 why = "its queue turn waits for two unfilled looks on a pool it may use"
             row.update(lines=0, state="waiting", why=why,
-                       wait={"reason": reason, "until": until, "for": "the preferred tier or its paced room"})
-        thresholds = []
-        for name, block in look.blocks[i].items():
-            factors = sorted({seat["q"] for seat in block.get("seats", []) if seat["q"] > 0})
-            if len(factors) > 1:
-                lower, higher = factors[-2:]
-                thresholds.append((program["patience_hours"] * math.log2(higher / lower), name, lower, higher))
-        if thresholds:
-            hours, name, lower, higher = min(thresholds)
-            row["break_even"] = (
-                f"{name}: {program['class']} patience {program['patience_hours']:g} h × log₂({higher:g}/{lower:g}) "
-                f"= {hours:.2f} h is its better-tier patience threshold")
-        else:
-            row["break_even"] = "only one admitted tier per ladder; more room can change lines, not its permitted tiers"
+                       wait=wait)
+        row["break_even"] = patience_words(program, problem["language"])
         if program.get("backlog_line_hours") is None:
             row["why"] += "; work is unknown, so the better-tier wait test remains an admission rule"
         if ((program.get("pinned_until") or 0) > now and program.get("pinned_allocation") and
                 not _pin_is_forced(problem, program)):
-            row["why"] = f"Dan's undo pins the previous allocation until {program['pinned_until']}"
+            row["why"] = f"Dan's undo pins the previous allocation until {_when(program['pinned_until'])}"
+            row["binding_windows"] = []
         if not look_run.required_proved and row["state"] in ("running", "starting"):
             row["why"] += "; whole line choices are best found, with bounds and gaps recorded"
         if _number(backlog):
@@ -1937,9 +1986,9 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
             continue
         projected = landing(window, now)
         pools.append({"account": window["account"], "used": window.get("used"),
-                      "lands": projected or [None, None], "next_reset": window["resets_at"],
-                      "state": "unmeasured" if window_stale(window, now) else "free" if
-                      unfilled(window, now, problem["language"]["defaults"]["unfilled"]) else "on line",
+                       "lands": projected or [None, None], "next_reset": window["resets_at"],
+                       "lands_basis": _landing_basis(window, now),
+                       "state": pool_state(window, now, problem["language"]["defaults"]),
                       "binding": window["id"], "basis": window.get("basis"), "expiring": None})
     event = min(events, default=None)
     stages = (("joined", plan_run),) if method == "joined" else (("plan", plan_run), ("one look", look_run))

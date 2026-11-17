@@ -1351,6 +1351,78 @@ def test_ruling5_all_dry_run_keeps_the_shared_solver_simulation():
     assert "standing_profiles" not in answer["solver"]
 
 
+@solver
+def test_integration4_binding_row_and_pool_use_shared_display_fields():
+    p = program(work=None, choices=[seat(SOL, "chatgpt")])
+    p.update(share=1, state="running")
+    p["current"].update(lines=3, seats={"implementers": [{"seat": SOL, "agent": SOL, "lines": 3}]},
+                        logins={"chatgpt": "personal"})
+    p["rule"].update(lines=2, binding_windows=["chatgpt:personal/weekly"])
+    w = window("chatgpt:personal", reset=6, limit=1000)
+    w["pace"]["projected_percent_at_reset"].update(h1=120, h6=110, h24=100)
+    w["lands"] = [100, 120]
+    unused = window("zai:main", reset=1, limit=10000)
+    pr = problem([p], [w, unused], horizon=6)
+    pr["programs"][0]["prices"][f"{SOL}|implementers"][w["id"]].update(mean=1, p90=1)
+    answer = solved(pr)
+    row = answer["programs"][0]
+    assert 0 < row["lines"] < p["max_lines"]
+    assert row["binding_windows"] == [w["id"]]
+    assert row["break_even"] == loop.patience_words(p, pr["language"])
+    pool = next(pool for pool in answer["pools"] if pool["binding"] == w["id"])
+    greedy_pool = next(pool for pool in loop.greedy_fill(pr)["pools"] if pool["binding"] == w["id"])
+    assert pool["state"] == greedy_pool["state"] == "tight"
+    assert pool["lands_basis"] == greedy_pool["lands_basis"]
+
+
+@solver
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_integration4_solver_wait_records_its_reading_and_sentence_target(withdrawn, tmp_path, monkeypatch, capsys):
+    pr = dans_example(work=None)
+    p = pr["programs"][0]
+    if withdrawn:
+        p["ladders"]["implementers"]["seats"] = p["ladders"]["implementers"]["seats"][:1]
+        p.update(state="waiting")
+        p["current"].update(lines=1, seats={"implementers": [
+            {"seat": GLM, "agent": "old GLM seat", "lines": 1}]}, logins={"zai": "main"})
+        p["rule"]["lines"] = 1
+    answer = solved(pr)
+    row = answer["programs"][0]
+    greedy = loop.greedy_fill(pr)["programs"][0]
+    assert row["state"] == greedy["state"] == "waiting"
+    assert row["wait"]["reason"] == greedy["wait"]["reason"]
+    assert row["wait"]["window"] == greedy["wait"]["window"] == "chatgpt:personal/weekly"
+    assert row["binding_windows"] == greedy["binding_windows"] == ["chatgpt:personal/weekly"]
+    assert row["wait"]["for"].startswith("chatgpt:personal's weekly room to reset")
+    assert row["break_even"] == greedy["break_even"]
+    if withdrawn:
+        assert "old GLM seat is not admitted" in row["why"]
+        assert row["wait"]["reason"] == "seat_not_admitted"
+    import oc_allocator_cockpit as cockpit
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    (tmp_path / "state.json").write_text(json.dumps({"last_allocation": "look.json"}))
+    (tmp_path / "look.json").write_text(json.dumps({"allocation": answer, "problem": pr}))
+    screen = cockpit.render(answer, loop.initial_state(), {"programs": pr["programs"]})
+    assert "weekly room to reset" in screen and "has room" not in screen
+    assert cockpit.main(["why", p["key"]]) == 0
+    text = capsys.readouterr().out
+    assert "decided by solver" in text
+    assert text.count("Reading at ") == 1
+    assert "zai:main/weekly" not in text
+    assert cockpit.main(["why", p["key"], "--all"]) == 0
+    assert capsys.readouterr().out.count("Reading at ") == 2
+
+
+@solver
+def test_integration4_solver_pause_uses_the_shared_action_target():
+    pr = problem()
+    p = pr["programs"][0]
+    p["rule"].update(pause="halt", why="Dan halted this program", until=None)
+    row = solved(pr)["programs"][0]
+    assert row["wait"] == loop.greedy_fill(pr)["programs"][0]["wait"]
+    assert row["wait"]["for"] == "Dan to resume it"
+
+
 def test_close_future_cuts_merge_without_moving_the_acted_or_cash_endpoints():
     pr = problem(windows=[
         window("chatgpt:personal", reset=12 + 5 / 60),
