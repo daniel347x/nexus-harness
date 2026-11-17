@@ -1,5 +1,7 @@
 """Native context fixtures; bounded waits here are not host execution deadlines."""
 import asyncio
+from copy import deepcopy
+from datetime import datetime
 import json
 from pathlib import Path
 import sys
@@ -7,7 +9,7 @@ import uuid
 
 import pytest
 
-from claude_headless.context import normalize, validate_target, previous_call_report, latest_transcript_call
+from claude_headless.context import normalize, validate_target, previous_call_report, latest_transcript_call, unavailable
 from claude_headless.host import Host
 from claude_headless.client import Client, HostError
 from test_claude_headless_host import auth, builder, teardown, until
@@ -31,6 +33,40 @@ def measured_row(role='worker', model='claude-haiku-5-5', target=None):
     record['last_completed_model_call'] = {'usage': dict(BODY['apiUsage']),
         'generation': 1, 'model': model, 'measured_at': '2026-10-14T19:11:00Z'}
     return record
+
+
+@pytest.mark.parametrize('utc,local', [
+    ('2026-11-17T07:52:00Z', '2026-11-17 02:52:00 EST'),
+    ('2026-07-04T00:05:00Z', '2026-07-03 20:05:00 EDT'),
+    ('2026-03-08T06:59:59Z', '2026-03-08 01:59:59 EST'),
+    ('2026-03-08T07:00:00Z', '2026-03-08 03:00:00 EDT'),
+    ('2026-11-01T05:30:00Z', '2026-11-01 01:30:00 EDT'),
+    ('2026-11-01T06:30:00Z', '2026-11-01 01:30:00 EST'),
+])
+def test_current_clock_is_not_the_completed_call_timestamp(utc, local):
+    record = measured_row()
+    before = deepcopy(record)
+    call = record['last_completed_model_call']
+    now = datetime.fromisoformat(utc.replace('Z', '+00:00')).timestamp()
+    result = previous_call_report(record, call['usage'], call['measured_at'], 1000000, now=now)
+    assert result['clock'] == {'utc': utc, 'local': local, 'timezone': 'America/New_York'}
+    assert result['as_of'] == call['measured_at']
+    assert result['provenance']['measured_at'] == call['measured_at']
+    assert result['age_seconds'] == now - datetime.fromisoformat(call['measured_at'].replace('Z', '+00:00')).timestamp()
+    assert result['occupancy_tokens'] == 600000 and result['fresh'] is False
+    assert record == before
+
+
+def test_unknown_and_stale_occupancy_still_report_the_actual_clock(monkeypatch):
+    from claude_headless import context
+    now = datetime.fromisoformat('2026-11-17T07:52:00+00:00').timestamp()
+    monkeypatch.setattr(context.time, 'time', lambda: now)
+    unknown = previous_call_report(row(), None, None)
+    stale = unavailable(row(), 'stale', 'launch generation changed while reading its window')
+    for result in (unknown, stale):
+        assert not result['ok'] and result['occupancy_tokens'] is None
+        assert result['clock'] == {'utc': '2026-11-17T07:52:00Z',
+            'local': '2026-11-17 02:52:00 EST', 'timezone': 'America/New_York'}
 
 
 @pytest.mark.parametrize('role,expected,crossed', [('Manager', .60, True), ('conductor', .60, True),
@@ -159,6 +195,8 @@ def test_context_binding_two_independent_sessions_and_no_arbitrary_args(tmp_path
             await until(lambda: host.store.get('receipts', other.sid, warm)['completed'])
             own = await client.acall('context_status', execution_id=first.record['execution_id'], binding=token)
             assert own['ok'] and own['target']['fraction'] == .65
+            assert own['clock']['timezone'] == 'America/New_York'
+            assert own['clock']['utc'].endswith('Z')
             with pytest.raises(HostError, match='binding invalid'):
                 await client.acall('context_status', execution_id=other.record['execution_id'], binding=token)
             with pytest.raises(HostError, match='unexpected context'):

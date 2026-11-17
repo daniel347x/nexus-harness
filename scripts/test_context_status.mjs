@@ -3,14 +3,17 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import ContextStatusPlugin from "../plugins/context-status.ts"
 
-async function run({ used = 0, model = "gpt-6.1-sol-fast", parentID, metadata = {}, args = {}, window = 872000 } = {}) {
+async function run({ used = 0, model = "gpt-6.1-sol-fast", parentID, metadata = {}, args = {}, window = 872000, unavailable = false } = {}) {
   const session = { model: { providerID: "mock", id: model }, parentID, metadata, cost: 1.25, tokens: { input: 123 } }
   const before = structuredClone(session)
   let tool
   await ContextStatusPlugin.setup({
     tool: { transform: async (fn) => fn({ add: (definition) => { tool = definition } }) },
     session: {
-      get: async () => ({ data: session }),
+      get: async () => {
+        if (unavailable) throw new Error("fixture session unavailable")
+        return { data: session }
+      },
       context: async () => ({ data: [
         { type: "assistant", tokens: { input: used }, model: session.model },
         { type: "assistant", tokens: { input: 0 } }, // in-flight message is ignored
@@ -32,7 +35,7 @@ test("GPT hands off at 65% and lands by 70% of its real window, with no price li
   assert.equal(result.metadata.overThreshold, false)
   assert.equal(result.metadata.remainingTokens, 672000)
   assert.deepEqual(Object.keys(result.metadata).sort(), [
-    "sessionID", "agent", "providerID", "modelID", "window", "contextLimit", "outputLimit", "effectiveWindow",
+    "sessionID", "clock", "agent", "providerID", "modelID", "window", "contextLimit", "outputLimit", "effectiveWindow",
     "windowSource", "usedTokens", "percentUsed", "role", "profile", "threshold", "thresholdSource", "thresholdTokens",
     "overThreshold", "remainingTokens", "headroomToThresholdTokens", "sessionCumulativeTokens", "sessionCost", "warnings",
   ].sort())
@@ -48,6 +51,26 @@ test("GPT hands off at 65% and lands by 70% of its real window, with no price li
     assert.equal(at.metadata.threshold, target)
     assert.match(at.verdict, parentID ? /^verdict: LAND:/ : /^verdict: HANDOFF:/)
   }
+})
+
+test("each call reports the current New York clock, including midnight and both DST transitions", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-17T07:52:00Z") })
+  for (const [utc, local] of [
+    ["2026-11-17T07:52:00Z", "2026-11-17 02:52:00 EST"],
+    ["2026-07-04T00:05:00Z", "2026-07-03 20:05:00 EDT"],
+    ["2026-03-08T06:59:59Z", "2026-03-08 01:59:59 EST"],
+    ["2026-03-08T07:00:00Z", "2026-03-08 03:00:00 EDT"],
+    ["2026-11-01T05:30:00Z", "2026-11-01 01:30:00 EDT"],
+    ["2026-11-01T06:30:00Z", "2026-11-01 01:30:00 EST"],
+  ]) {
+    t.mock.timers.setTime(Date.parse(utc))
+    const result = await run()
+    assert.deepEqual(result.metadata.clock, { utc: utc.replace("Z", ".000Z"), local, timezone: "America/New_York" })
+    assert.equal(result.content.split("\n")[1], `current time: ${local} (America/New_York) · UTC: ${utc.replace("Z", ".000Z")}`)
+  }
+  const failed = await run({ unavailable: true })
+  assert.equal(failed.metadata.clock.local, "2026-11-01 01:30:00 EST")
+  assert.match(failed.content, /session.get failed/)
 })
 
 test("explicit/stamped targets beat the profile, the argument first", async () => {

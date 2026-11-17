@@ -77,6 +77,8 @@ prompt. `scripts/claude_headless/manager.py::compose_manager_prompt` produces th
   conversation from its own environment; `--fork-from` stays OpenCode-only.
 * **Context overlay.** `claude_headless.context.RUNTIME` follows the runtime section, preserving
   the no-argument role-tool duty with the explicit native name, native provenance and unknown/stale rule.
+  Every report also carries a separate current `clock` in UTC and America/New_York (EST or EDT),
+  including when occupancy is unknown. Usage `as_of` remains the older completed-call timestamp.
 * **Everything else is the source doctrine, unchanged** — the Manager role, the Workflowy doctrine,
   the Toolkit and initiative, the guardrails — verified by tests that recompose the source body with
   only the declared overrides and by a doctrine-line survival check.

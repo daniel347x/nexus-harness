@@ -10,6 +10,7 @@ import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from .controls import await_control, model_matches
 
@@ -24,6 +25,7 @@ tokens **as of the previous completed model call**, with its timestamp and age, 
 the shared role profile or launch target. It is not exact tool-time occupancy: the pending
 tool result and subsequent input are not included. UNKNOWN means no completed model call
 yet in this generation, not zero. A number remains usable while another call/tool is in flight.
+The separate `clock` is the current wall clock in UTC and America/New_York, not the usage `as_of`.
 Call before large reads, at landing/handoff decisions and whenever instructed. No output reserve
 is subtracted. Targets are goals: finish the thing in hand, then land or hand off as advised.
 Never substitute cumulative usage, byte ratios or another conversation's transcript.
@@ -64,9 +66,18 @@ def input_tokens(usage):
     return sum(usage[k] for k in INPUT_KEYS)
 
 
-def unavailable(record, state, reason, provenance=None):
+def clock_reading(now=None):
+    """One wall-clock instant, separately from a completed call's measurement timestamp."""
+    instant = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc)
+    return {'utc': instant.isoformat().replace('+00:00', 'Z'),
+        'local': instant.astimezone(ZoneInfo('America/New_York')).strftime('%Y-%m-%d %H:%M:%S %Z'),
+        'timezone': 'America/New_York'}
+
+
+def unavailable(record, state, reason, provenance=None, *, now=None):
     return {'ok': False, 'state': state, 'execution_id': record.get('execution_id'),
         'generation': record.get('generation'), 'role': record.get('role'),
+        'clock': clock_reading(now),
         'occupancy_tokens': None, 'window_tokens': None, 'fraction_used': None,
         'target': None, 'fresh': False, 'provenance': provenance,
         'advice': 'UNKNOWN: ' + reason, 'reason': reason}
@@ -76,16 +87,16 @@ def unavailable(record, state, reason, provenance=None):
 #   id=opc@previous_call_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reports one completed model call's measured input with as-of age and shared role targets; never cumulative or exact tool-time occupancy.,
+#   comment=Reports completed-call input and as-of age beside a separate current UTC and New York clock; shared role targets stay advisory and occupancy is never cumulative or exact tool-time.,
 # ]
 def previous_call_report(record, usage, measured_at, window=None, source='native assistant usage', now=None):
-    """Pure presentation/target arithmetic used by both observation surfaces."""
+    """Present historical usage and a separate current clock on both observation surfaces."""
     from oc_common import context_profile, profile_target
+    now = time.time() if now is None else now
     used = input_tokens(usage)
     if used is None:
-        return unavailable(record, 'unknown', 'no completed model call yet in this generation')
+        return unavailable(record, 'unknown', 'no completed model call yet in this generation', now=now)
     stamp = timestamp_seconds(measured_at)
-    now = time.time() if now is None else now
     age = max(0, now - stamp) if stamp is not None else None
     as_of = datetime.fromtimestamp(stamp, timezone.utc).isoformat().replace('+00:00', 'Z') if stamp is not None else None
     age_label = f'{age:.0f}s old' if age is not None else 'age unavailable'
@@ -109,6 +120,7 @@ def previous_call_report(record, usage, measured_at, window=None, source='native
                   if crossed else 'OK: below target as of the previous model call; check again before large loads or new work.')
     return {'ok': True, 'state': 'measured', 'execution_id': record.get('execution_id'),
         'generation': record.get('generation'), 'role': record.get('role'), 'model': model,
+        'clock': clock_reading(now),
         'profile_role': 'worker' if worker else 'primary', 'profile': profile,
         'profile_authority': 'plugins/context-status.ts via oc_common.context_profile/profile_target',
         'profile_fallback': bool(profile.get('fallback')), 'occupancy_tokens': used,

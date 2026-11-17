@@ -113,12 +113,26 @@ function unwrap<T = any>(response: any): T {
 
 const n = (value: number) => value.toLocaleString("en-US")
 
+/** Read one current instant, not the older model call used to measure occupancy. */
+function clockReading() {
+  const instant = new Date()
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZoneName: "short",
+  }).formatToParts(instant).map((part) => [part.type, part.value]))
+  return {
+    utc: instant.toISOString(),
+    local: `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second} ${parts.timeZoneName}`,
+    timezone: "America/New_York",
+  }
+}
+
 // @beacon[
 //   id=auto-beacon@ContextStatusPlugin-sv9x,
 //   role=ContextStatusPlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Reports measured occupancy and advisory role targets from one shared profile table: GPT handoff 65% and land by 70%; other models 60% and 65%; Grok 90%; explicit launch/argument overrides remain authoritative.,
+//   comment=Reports measured occupancy and advisory role targets from the shared table beside a current UTC and New York clock; explicit launch and argument overrides remain authoritative.,
 // ]
 const ContextStatusPlugin = {
   id: "opencode-companion.context-status",
@@ -128,7 +142,7 @@ const ContextStatusPlugin = {
         name: "context_status",
         options: { codemode: false },
         description:
-          "Call it with NO arguments: it knows your session, model and role and reports measured context occupancy, true window, headroom, cost and a verdict against your handoff/landing target (or launch override). Targets, not walls: finish the thing in hand before landing or handing off. Call before large loads, at handoff decisions and whenever instructed. A human-directed full load under the target is pre-authorized; do not refuse it.",
+          "Call it with NO arguments: it knows your session, model and role and reports measured context occupancy, true window, headroom, cost, the current UTC and New York clock, and a verdict against your handoff/landing target (or launch override). Targets, not walls: finish the thing in hand before landing or handing off. Call before large loads, at handoff decisions and whenever instructed. A human-directed full load under the target is pre-authorized; do not refuse it.",
         input: {
           type: "object",
           properties: {
@@ -263,8 +277,10 @@ const ContextStatusPlugin = {
 
           const cum: TokenUsage | undefined = session?.tokens
           const cost = typeof session?.cost === "number" ? session.cost : undefined
+          const clock = clockReading()
           const lines = [
             `CONTEXT STATUS — session ${sessionID} (agent: ${context.agent})`,
+            `current time: ${clock.local} (${clock.timezone}) · UTC: ${clock.utc}`,
             `model: ${providerID || "?"}/${modelID || "?"} · window source: ${windowSource}`,
             `context occupancy (used): ${n(usedTokens)} tokens`,
             `window: ${n(effectiveWindow)} — true window, no output reserve applied` +
@@ -286,6 +302,7 @@ const ContextStatusPlugin = {
             content: lines.join("\n"),
             metadata: {
               sessionID,
+              clock,
               agent: context.agent,
               providerID,
               modelID,

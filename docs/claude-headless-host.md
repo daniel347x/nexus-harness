@@ -509,6 +509,10 @@ Keyed never-twice behavior depends on the daemon's receipt protocol, not merely 
 
 ### Native measured context (U07)
 
+Every context report carries a separate current `clock` in UTC and America/New_York (EST or EDT),
+even when occupancy is unknown. This is the host's wall clock at reporting, not usage `as_of`,
+which remains the timestamp of the previous completed model call.
+
 The installed **2.1.299** supports the captured SDK's exact control request:
 `{"type":"control_request","request_id":"<unique UUID>","request":{"subtype":"get_context_usage","detail":"summary"}}`.
 Its correlated success payload supplies `totalTokens`, `rawMaxTokens`, `maxTokens`, `model`,
