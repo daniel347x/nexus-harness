@@ -144,6 +144,11 @@ def test_inputs24_models_survive_windows_and_stale_stays_open():
     assert built.get("models") == usage["accounts"][0]["models"]
     built["basis"] = "stale"
     assert windows.model_available(built, "gpt-6-astra@xhigh", now=NOW)
+    usage["accounts"][0]["models"]["gpt-6-astra"]["available"] = True
+    all_available = windows.build_windows(usage, now=NOW)
+    usage["accounts"][0].pop("models")
+    assert json.dumps(all_available, sort_keys=True) == json.dumps(
+        windows.build_windows(usage, now=NOW), sort_keys=True)
 
 
 def test_inputs24_available_models_keep_identical_answers(monkeypatch):

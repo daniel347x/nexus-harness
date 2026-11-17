@@ -193,7 +193,7 @@ def _finish(row, now):
 #   id=allocator-windows@build_windows,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Builds every independent window with account availability and meter-owned first-use resets; dated ledger weeks retain their reported boundaries and the Claude reserve follows the new-work login.,
+#   comment=Builds every independent window with sparse explicit unavailability and meter-owned first-use resets; all-available windows keep their bytes and the Claude reserve follows the new-work login.,
 # ]
 def build_windows(usage: dict, *, now: float | None = None, ledger_settings: dict | None = None,
                   provider_data: dict | None = None, reserve_weights: dict | None = None,
@@ -225,7 +225,8 @@ def build_windows(usage: dict, *, now: float | None = None, ledger_settings: dic
                 "reserve_per_day": 0, "reserve_basis": None, "aim": defaults["landing_aim"],
                 "subscription_ceiling": 100 if extra_on else None, "counts_as_room": True,
                 "enabled": True, "provider_enabled": None, "notes": []}
-        if account.get("models"):
+        if any(isinstance(fact, dict) and fact.get("available") is False
+               for fact in (account.get("models") or {}).values()):
             base["models"] = copy.deepcopy(account["models"])
         reserve_window = next((w.get("id") for w in account.get("windows") or []
                                if w.get("kind") == "weekly" and w.get("scope", "account") == "account"), None)
