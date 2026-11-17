@@ -3381,10 +3381,14 @@ def remember_manager_notice(state, action):
 
 
 def _manager_decision_line(notice):
-    """Keep the move and any approved command; leave explanations in the record."""
+    """Keep the move and its owned command even if the display explanation was clipped."""
     text = notice["text"]
     if notice["kind"] == "login_notice":
         decision = text.partition("; why: ")[0]
+        if notice.get("decision_kind") == "recommendation":
+            command = shlex.join(["bash", "scripts/oc.sh",
+                                  *login_arguments(notice["pool"], notice["target"])])
+            return decision + "; approved: " + command + "."
         for marker, label in (
                 ("; the Manager is approved to carry it out on Dan's behalf: ", "; approved: "),
                 ("; the Manager may run: ", "; the Manager may run: ")):
@@ -3400,15 +3404,17 @@ def _manager_decision_line(notice):
 #   id=oc-allocator-loop@manager_notice_text,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Composes the existing Manager batch unchanged when it fits the steer owner's cap; otherwise keeps whole decision lines and approved commands before the full-look path with an exact count of any overflow.,
+#   comment=Composes the existing Manager batch unchanged when it fits the steer owner's cap; otherwise keeps whole decision lines and owner-built approved commands before the full-look path with an exact count of any overflow.,
 # ]
 def manager_notice_text(record, path, groups):
     """Budget the actual pre-label steer text, not its later sender wrapper.
 
-    Full recommendation objects remain in the journal and look. Only an
-    overlong batch uses decision-first wording and the record pointer; if
-    even the decision list overflows, keep its whole prefix and count the
-    remaining lines rather than cutting one or sending a second message.
+    Full recommendation objects remain in the journal and look. Login
+    commands come from login_arguments even if a long display explanation
+    already displaced them. Only an overlong batch uses decision-first
+    wording and the record pointer; if even the decision list overflows,
+    keep its whole prefix and count the remaining lines rather than cutting
+    one or sending a second message.
     """
     from oc_allocator_cockpit import _local_times
     from oc_steer import MANAGER_CAP
@@ -3498,7 +3504,9 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
             else:
                 current.pop(key, None)
         else:
-            pending[key] = {"signature": copy.deepcopy(signature), "count": count, "since": since}
+            pending[key] = {"signature": copy.deepcopy(signature), "count": count}
+            if recovery:
+                pending[key]["since"] = since
     state["manager_notice_candidates"] = {
         "schema": "allocator-manager-candidates/1", "look": now, "items": pending}
     record["manager_notice_pending"] = copy.deepcopy(pending)

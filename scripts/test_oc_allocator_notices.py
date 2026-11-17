@@ -118,6 +118,19 @@ def test_the_same_look_does_not_count_as_two_observations(notices):
     assert len(sent) == 1
 
 
+def test_other_notice_pending_metadata_keeps_its_original_bytes(notices):
+    observe, _ = notices
+    state = loop.initial_state()
+    record = observe(state, 0, ["other"], kind="login_notice")
+    signature = record["manager_recommendations"]["other"]["signature"]
+    assert record["manager_notice_pending"] == {
+        "other": {"signature": signature, "count": 1}}
+    observe(state, 1, ["other"], kind="login_notice")
+    cleared = observe(state, 2, [], kind="login_notice")
+    assert cleared["manager_notice_pending"] == {
+        "other": {"signature": None, "count": 1}}
+
+
 def test_row46_lumpy_hover_sends_one_new_then_one_sustained_clear(notices):
     """Large reload debits must not bypass recovery hysteresis."""
     observe, sent = notices
@@ -313,3 +326,24 @@ def test_compact_refusal_is_remembered_without_retry_and_keeps_the_full_journal(
     assert state["last_manager_notice"]["recommendations"] == recommendations
     assert state["last_manager_notice"]["receipt"]["delivery_state"] == "not sent"
     assert any("never resent" in line for line in record["allocation"]["needs_you"])
+
+
+def test_long_login_explanations_cannot_displace_the_approved_commands(notices, tmp_path):
+    _, sent = notices
+    record = {"look": 1794939340.2121403, "actions": [],
+              "allocation": {"mode": "dry_run", "needs_you": [], "notes": []}}
+    path = tmp_path / "long-explanations.json"
+    for number, fields in enumerate(ROW58_LOGINS):
+        loop.login_notice(record, path, {
+            **fields, "id": f"long-{number}", "at": record["look"],
+            "why": "The complete explanation is retained in the look. " * 50,
+            "decision_kind": "recommendation", "mode": "dry_run"}, set())
+    assert all("approved" not in item["text"] for item in record["manager_recommendations"].values())
+    state = loop.initial_state()
+    loop.flush_manager_notices(record, path, state)
+    record["look"] += 900
+    loop.flush_manager_notices(record, path, state)
+    assert len(sent) == 1 and len(sent[0]["text"]) <= MANAGER_CAP
+    assert "bash scripts/oc.sh chatgpt_accounts use work --json --timeout 10 --probe-timeout 60" in sent[0]["text"]
+    assert "bash scripts/oc.sh claude_accounts use third --json" in sent[0]["text"]
+    assert str(path) in sent[0]["text"]
