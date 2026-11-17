@@ -1,5 +1,10 @@
-# Script-side MCP adapter and usage-ledger test dependencies.
+# Script-side MCP adapter, usage-ledger and allocator test dependencies.
 pytest==9.1.1
 fastmcp==4.0.5
 mcp==2.2.0
 PyYAML>=6,<7
+# Match requirements-allocator.txt without changing the allocator's own venv.
+highspy==1.16.0
+numpy==2.5.5
+# The allocator's frozen historical replay has an optional OR-Tools smoke test.
+ortools>=9,<10
