@@ -320,6 +320,54 @@ def test_self_resume_falls_back_to_the_host_record_when_the_comment_is_gone(env)
 
 # ------------------------------------------------------------------------------------ one active Conductor
 
+@pytest.mark.parametrize("native", ["idle", "running", "requires_action"])
+def test_self_resume_warns_for_a_stopped_predecessors_background_waits(env, native):
+    """Two handoffs: the first predecessor keeps its waits, but only its successor has an open model turn."""
+    code, out = launch()
+    assert code == 0 and "owns its workers" not in out
+    eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    tasks = {"wait-a": {"description": "oc_seat.sh wait worker-a"},
+             "wait-b": {"description": "oc_seat.sh wait worker-b"}}
+    env.host.records[eid2].update(state="ready", setting_control_pending=False, pending_message_uuids=[],
+                                 native_state_required=True, native_session_state=native, primary_turn_open=False,
+                                 background_tasks=tasks)
+    code, out = launch(self_resume=True)
+    assert code == 0 and "owns its workers" not in out       # the caller is not an older row yet
+    eid3 = oc_binding.row_session_id(rows_of(env.wf.note)[3])
+    env.host.records[eid3].update(state="ready", setting_control_pending=False, native_session_state="running",
+                                 primary_turn_open=True)
+
+    code, out = launch(self_resume=True)
+    assert code == 0, out
+    warnings = [line for line in out.splitlines() if "owns its workers" in line]
+    assert len(warnings) == 1
+    assert warnings[0] == (f"⚠️ registry row -002 Claude Conductor {eid2} has only "
+                           f"2 background task(s) (wait-a, wait-b); its own turn is closed; "
+                           f"successor -003 ({eid3}) owns its workers")
+    rows = rows_of(env.wf.note)
+    assert rows[2]["state"] == rows[3]["state"] == "stopped" and oc_binding.row_session_id(rows[4])
+    assert env.host.records[eid2]["background_tasks"] == tasks
+    assert len(env.host.records) == 3 and len(env.host.sent) == 3 and not env.host.steered
+
+
+@pytest.mark.parametrize("native", ["running", "requires_action"])
+def test_self_resume_still_refuses_a_stopped_predecessor_with_an_open_turn(env, native):
+    assert launch()[0] == 0
+    eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    env.host.records[eid2].update(state="ready", setting_control_pending=False, pending_message_uuids=[],
+                                 native_state_required=True, native_session_state=native, primary_turn_open=True,
+                                 background_tasks={"wait-a": {}})
+    assert launch(self_resume=True)[0] == 0
+    assert rows_of(env.wf.note)[2]["state"] == "stopped"
+    note, edits, sent = env.wf.note, len(env.wf.edits), len(env.host.sent)
+
+    code, out = refused(self_resume=True)
+    assert "no second active conductor" in str(code)
+    assert f"registry row -002 Claude Conductor {eid2} is still BUSY" in out
+    assert "owns its workers" not in out and env.wf.note == note
+    assert len(env.wf.edits) == edits and len(env.host.sent) == sent and len(env.host.records) == 2
+
+
 def test_a_busy_or_recovering_claude_conductor_refuses_a_second_on_either_backend(env, monkeypatch):
     assert launch()[0] == 0
     eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])

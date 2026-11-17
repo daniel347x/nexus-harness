@@ -15,7 +15,8 @@ The four manual steps of fixed shape ([ap:V6ZL27] §6 · [ap:8Z49BK]):
      Two reservations, or a reservation that is not the newest → OUT OF SYNC, refuse. The registry is the ONE ground truth
      sanity-glance the OpenCode session list and the Claude host's labels: a title already carrying `[ap:PROG]-NNN` →
      stop, out of sync; refuse while a registry row's session is still busy, on either backend (no second active
-     conductor) — --force overrides
+     conductor) — --force overrides. A stopped Claude predecessor with only background tasks warns instead;
+     its own turn is closed and its successor owns its workers.
   2. write the reserved row (canonical [ap:O2QNOF] §6 keys, sid null, state registered) via node.edit; read it back — skipped when adopting
      A full program's first --seeded row 001 is its scripted birth: star it in SessionPins (Favorite programs),
      with an inert reservation comment claiming the attempt so a failed unbound launch cannot re-star on retry.
@@ -312,10 +313,42 @@ def claude_records(host: "oc_backend.HostConnection | None", *, required: bool) 
         return None, None, str(e).splitlines()[0][:200]
 
 
+# @beacon[
+#   id=oc-launch@stopped_background_warning,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The shared launch/preflight exception for a stopped Claude predecessor busy only with background tasks: reuse the host's own-turn classifier and name the row, tasks and successor in one warning. An open turn or other existing busy reason keeps its refusal.,
+# ]
+def stopped_background_warning(row: dict, record: dict, rows: list[dict]) -> str | None:
+    """One warning for a stopped predecessor's background-only work, otherwise no exception to the busy check.
+
+    Native running/requires_action can describe background work after the primary result; own_turn_busy is the
+    same classifier oc_steer uses, not a second interpretation of those native states."""
+    from claude_headless.host import own_turn_busy
+
+    tasks = record.get("background_tasks") or {}
+    if str(row.get("state") or "").strip() != "stopped" or not (tasks or record.get("background_unsettled")):
+        return None
+    if own_turn_busy(record):
+        return None
+    if (record.get("owner") != "host" or record.get("state") != "ready"
+            or any(record.get(key) for key in ("pending_message_uuids", "pending_recovery", "native_retry_active",
+                                              "native_queued_turns", "native_wake_pending"))):
+        return None
+    later = [r for r in rows if int(r.get("number") or 0) > int(row.get("number") or 0) and row_binding(r)]
+    successor = min(later, key=lambda r: int(r.get("number") or 0)) if later else None
+    owner = (f"successor -{int(successor['number']):03d} ({row_session_id(successor)})"
+             if successor else "the successor")
+    count = f"{len(tasks)} background task(s) ({', '.join(tasks)})" if tasks else "background tasks (count unsettled)"
+    return (f"registry row -{int(row.get('number') or 0):03d} Claude Conductor {row_session_id(row)} has only {count}; "
+            f"its own turn is closed; {owner} owns its workers")
+
+
 def claude_busy_rows(rows: list[dict], records: dict | None, me_id: str | None) -> tuple[list, list]:
     """Claude-bound rows other than the caller's → (busy [(row, why)], unknown [(row, why)]). A record the host no
     longer has is gone (like a deleted OpenCode session); a running, recovering, background-waiting or
-    ownership-unknown Conductor is busy (oc_backend.seat_busy); a host that does not answer makes every one unknown."""
+    ownership-unknown Conductor is busy (oc_backend.seat_busy); a host that does not answer makes every one unknown.
+    A stopped predecessor with only background tasks prints one warning instead of joining the refusing rows."""
     busy, unknown = [], []
     for r in rows:
         if row_backend(r) != "claude" or row_session_id(r) == me_id:
@@ -326,6 +359,10 @@ def claude_busy_rows(rows: list[dict], records: dict | None, me_id: str | None) 
             continue
         rec = records.get(sid)
         if rec is not None and oc_backend.seat_busy(rec):
+            warning = stopped_background_warning(r, rec, rows)
+            if warning:
+                print(f"⚠️ {warning}")
+                continue
             why = "; ".join(oc_claude.busy_reasons(rec)) or ("a scheduled recovery" if rec.get("pending_recovery")
                                                             else f"state {rec.get('state')}, owner {rec.get('owner')}")
             busy.append((r, why))
@@ -562,13 +599,14 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend; Claude admission checks weekly quota and the existing cap. Before any birth write require/validate Purpose and Owed, then claim/star/write the first full seeded card best-effort with exact repair. Quick births belong to oc_quick; successful resume/self-resume binds stamp the local card; a resume/self-resume of a program sealed now (oc_seal_status.sealed_now, never the pointer's presence) refuses before any write, unknown warns; dry-run only prints. The reading session closes before the create-and-ignite wait; the bind runs on fresh sessions (bind_row) and a failed one prints the one way to finish; a reservation whose Claude Conductor an earlier attempt created and ignited is adopted (bound, never a second). Registry/title/one-active/ignition rules stay unchanged. LAUNCHED ends with the one wake line on the Conductor; a self-resume's is the handoff line (no doorbell on its successor).,
+#   comment=Seat either Conductor backend; Claude admission checks weekly quota and the existing cap. Before any birth write require/validate Purpose and Owed, then claim/star/write the first full seeded card best-effort with exact repair. Quick births belong to oc_quick; successful resume/self-resume binds stamp the local card; a resume/self-resume of a program sealed now (oc_seal_status.sealed_now, never the pointer's presence) refuses before any write, unknown warns; dry-run only prints. The reading session closes before the create-and-ignite wait; the bind runs on fresh sessions (bind_row) and a failed one prints the one way to finish; a reservation whose Claude Conductor an earlier attempt created and ignited is adopted (bound, never a second). Registry/title/ignition rules stay unchanged; a stopped Claude predecessor with only background tasks warns, while an open turn still refuses. LAUNCHED ends with the one wake line on the Conductor; a self-resume's is the handoff line (no doorbell on its successor).,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind; validate/card only the unclaimed first full seeded birth,
     and stamp the local resume only after a successful resume/self-resume bind. A reservation whose Claude Conductor
     an earlier attempt created and ignited is adopted: bound, nothing created or sent. Claude admission checks
-    weekly quota and the existing cap, including read-only dry-run reporting."""
+    weekly quota and the existing cap, including read-only dry-run reporting. A stopped predecessor's background-only
+    waits warn instead of refusing; the existing refusal for an older open turn stays in place."""
     program = args.program
     core = ap_core(program)
     if not core:
@@ -640,7 +678,8 @@ async def run(args: argparse.Namespace) -> int:
         # ---- SELF-RESUME ([ap:O3EZZY], Manager-Session-031): the caller IS the running conductor of this program,
         # seating its own successor at the context threshold. "Me" = the newest row with a bound session id (one
         # active conductor per program, so the newest bound row is the caller by construction). My own session is
-        # allowed to be busy (I am running this command inside my turn); any OTHER busy row still refuses. Authority,
+        # allowed to be busy (I am running this command inside my turn); any OTHER busy row still refuses, except a
+        # stopped Claude predecessor whose own turn is closed and whose only work is background tasks. Authority,
         # briefs and model default to my row's when omitted; my row is marked stopped/handed-off after the bind.
         # Every binding is read through oc_binding.row_binding (decision D4): `opencode_session_id` (OpenCode) or the
         # additive `execution: {backend: claude, id: cc-…}` (a Claude Code Conductor). An unreadable one is OUT OF SYNC.
