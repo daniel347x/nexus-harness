@@ -43,6 +43,12 @@
                 0
               ]
             },
+            "rowId": "fixture-text-record",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 0
           },
           {
@@ -67,6 +73,12 @@
               "subtype": "success",
               "is_error": false,
               "task_acceptance": "unjudged"
+            },
+            "rowId": "fixture-result",
+            "semanticKind": "receipt",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
             },
             "seq": 1
           }
@@ -263,6 +275,12 @@
                 0
               ]
             },
+            "rowId": "tool-final",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 0
           },
           {
@@ -283,6 +301,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "tool-result",
+            "semanticKind": "user",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
+            },
             "seq": 1
           },
           {
@@ -307,6 +331,12 @@
               "subtype": "success",
               "is_error": false,
               "task_acceptance": "unjudged"
+            },
+            "rowId": "result",
+            "semanticKind": "receipt",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
             },
             "seq": 2
           }
@@ -539,6 +569,12 @@
                 0
               ]
             },
+            "rowId": "proved",
+            "semanticKind": "user",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 0
           },
           {
@@ -559,6 +595,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "unproved",
+            "semanticKind": "user",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
+            },
             "seq": 1
           },
           {
@@ -611,6 +653,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "tool",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 2
           },
           {
@@ -631,6 +679,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "output-1",
+            "semanticKind": "user",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
+            },
             "seq": 3
           },
           {
@@ -651,6 +705,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "output-2",
+            "semanticKind": "user",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
+            },
             "seq": 4
           },
           {
@@ -730,6 +790,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "join-cases",
+            "semanticKind": "toolCarrier",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
+            },
             "seq": 5
           },
           {
@@ -750,6 +816,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "join-results",
+            "semanticKind": "user",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
+            },
             "seq": 6
           },
           {
@@ -802,6 +874,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": null,
+            "semanticKind": "toolCarrier",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
+            },
             "seq": 7
           },
           {
@@ -823,6 +901,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": null,
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 8
           },
           {
@@ -855,6 +939,12 @@
                 9
               ]
             },
+            "rowId": "conflict",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 9
           },
           {
@@ -876,6 +966,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "anchor",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 10
           },
           {
@@ -896,6 +992,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "task:foreground-tool",
+            "semanticKind": "task",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
+            },
             "seq": 11
           },
           {
@@ -917,6 +1019,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": null,
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 12
           },
           {
@@ -947,6 +1055,12 @@
                 "output_tokens": 3
               }
             },
+            "rowId": "result",
+            "semanticKind": "receipt",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
+            },
             "seq": 13
           },
           {
@@ -968,6 +1082,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-0",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 14
           },
           {
@@ -989,6 +1109,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-1",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 15
           },
           {
@@ -1010,6 +1136,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-2",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 16
           },
           {
@@ -1031,6 +1163,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-3",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 17
           },
           {
@@ -1052,6 +1190,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-4",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 18
           },
           {
@@ -1073,6 +1217,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-5",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 19
           },
           {
@@ -1094,6 +1244,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-6",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 20
           },
           {
@@ -1115,6 +1271,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-7",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 21
           },
           {
@@ -1136,6 +1298,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-8",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 22
           },
           {
@@ -1157,6 +1325,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-9",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 23
           },
           {
@@ -1178,6 +1352,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-10",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 24
           },
           {
@@ -1199,6 +1379,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-11",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 25
           },
           {
@@ -1220,6 +1406,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-12",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 26
           },
           {
@@ -1241,6 +1433,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-13",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 27
           },
           {
@@ -1262,6 +1460,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-14",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 28
           },
           {
@@ -1283,6 +1487,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-15",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 29
           },
           {
@@ -1304,6 +1514,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-16",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 30
           },
           {
@@ -1325,6 +1541,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-17",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 31
           },
           {
@@ -1346,6 +1568,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-18",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 32
           },
           {
@@ -1367,6 +1595,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-19",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 33
           },
           {
@@ -1388,6 +1622,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-20",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 34
           },
           {
@@ -1409,6 +1649,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-21",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 35
           },
           {
@@ -1430,6 +1676,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-22",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 36
           },
           {
@@ -1451,6 +1703,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-23",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 37
           },
           {
@@ -1472,6 +1730,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-24",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 38
           },
           {
@@ -1493,6 +1757,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-25",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 39
           },
           {
@@ -1514,6 +1784,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-26",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 40
           },
           {
@@ -1535,6 +1811,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-27",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 41
           },
           {
@@ -1556,6 +1838,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-28",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 42
           },
           {
@@ -1577,6 +1865,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-29",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 43
           },
           {
@@ -1598,6 +1892,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-30",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 44
           },
           {
@@ -1619,6 +1919,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-31",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 45
           },
           {
@@ -1640,6 +1946,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-32",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 46
           },
           {
@@ -1661,6 +1973,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-33",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 47
           },
           {
@@ -1682,6 +2000,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-34",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 48
           },
           {
@@ -1703,6 +2027,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-35",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 49
           },
           {
@@ -1724,6 +2054,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-36",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 50
           },
           {
@@ -1745,6 +2081,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-37",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 51
           },
           {
@@ -1766,6 +2108,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-38",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 52
           },
           {
@@ -1787,6 +2135,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-39",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 53
           },
           {
@@ -1808,6 +2162,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-40",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 54
           },
           {
@@ -1829,6 +2189,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-41",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 55
           },
           {
@@ -1850,6 +2216,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-42",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 56
           },
           {
@@ -1871,6 +2243,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-43",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 57
           },
           {
@@ -1892,6 +2270,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-44",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 58
           },
           {
@@ -1913,6 +2297,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-45",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 59
           },
           {
@@ -1934,6 +2324,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-46",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 60
           },
           {
@@ -1955,6 +2351,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-47",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 61
           },
           {
@@ -1976,6 +2378,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-48",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 62
           },
           {
@@ -1997,6 +2405,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-49",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 63
           },
           {
@@ -2018,6 +2432,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-50",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 64
           },
           {
@@ -2039,6 +2459,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-51",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 65
           },
           {
@@ -2060,6 +2486,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-52",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 66
           },
           {
@@ -2081,6 +2513,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-53",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 67
           },
           {
@@ -2102,6 +2540,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-54",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 68
           },
           {
@@ -2123,6 +2567,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-55",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 69
           },
           {
@@ -2144,6 +2594,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-56",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 70
           },
           {
@@ -2165,6 +2621,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-57",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 71
           },
           {
@@ -2186,6 +2648,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-58",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 72
           },
           {
@@ -2207,6 +2675,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-59",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 73
           },
           {
@@ -2228,6 +2702,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-60",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 74
           },
           {
@@ -2249,6 +2729,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-61",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 75
           },
           {
@@ -2270,6 +2756,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-62",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 76
           },
           {
@@ -2291,6 +2783,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-63",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 77
           },
           {
@@ -2312,6 +2810,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-64",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 78
           },
           {
@@ -2333,6 +2837,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-65",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 79
           },
           {
@@ -2354,6 +2864,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-66",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 80
           },
           {
@@ -2375,6 +2891,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-67",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 81
           },
           {
@@ -2396,6 +2918,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-68",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 82
           },
           {
@@ -2417,6 +2945,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-69",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 83
           },
           {
@@ -2438,6 +2972,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-70",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 84
           },
           {
@@ -2459,6 +2999,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-71",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 85
           },
           {
@@ -2480,6 +3026,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-72",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 86
           },
           {
@@ -2501,6 +3053,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-73",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 87
           },
           {
@@ -2522,6 +3080,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-74",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 88
           },
           {
@@ -2543,6 +3107,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-75",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 89
           },
           {
@@ -2564,6 +3134,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-76",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 90
           },
           {
@@ -2585,6 +3161,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-77",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 91
           },
           {
@@ -2606,6 +3188,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-78",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 92
           },
           {
@@ -2627,6 +3215,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-79",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 93
           },
           {
@@ -2648,6 +3242,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-80",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 94
           },
           {
@@ -2669,6 +3269,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-81",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 95
           },
           {
@@ -2690,6 +3296,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-82",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 96
           },
           {
@@ -2711,6 +3323,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-83",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 97
           },
           {
@@ -2732,6 +3350,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-84",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 98
           },
           {
@@ -2753,6 +3377,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-85",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 99
           },
           {
@@ -2774,6 +3404,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-86",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 100
           },
           {
@@ -2795,6 +3431,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-87",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 101
           },
           {
@@ -2816,6 +3458,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-88",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 102
           },
           {
@@ -2837,6 +3485,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-89",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 103
           },
           {
@@ -2858,6 +3512,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-90",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 104
           },
           {
@@ -2879,6 +3539,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-91",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 105
           },
           {
@@ -2900,6 +3566,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-92",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 106
           },
           {
@@ -2921,6 +3593,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-93",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 107
           },
           {
@@ -2942,6 +3620,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-94",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 108
           },
           {
@@ -2963,6 +3647,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-95",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 109
           },
           {
@@ -2984,6 +3674,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-96",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 110
           },
           {
@@ -3005,6 +3701,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-97",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 111
           },
           {
@@ -3026,6 +3728,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-98",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 112
           },
           {
@@ -3047,6 +3755,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-99",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 113
           },
           {
@@ -3068,6 +3782,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-100",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 114
           },
           {
@@ -3089,6 +3809,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-101",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 115
           },
           {
@@ -3110,6 +3836,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-102",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 116
           },
           {
@@ -3131,6 +3863,12 @@
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "page-103",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 117
           }
         ],
@@ -3993,6 +4731,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "task:agent-task:task_started",
+            "semanticKind": "task",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
+            },
             "seq": 0
           },
           {
@@ -4045,6 +4789,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "child",
+            "semanticKind": "assistant",
+            "prose": {
+              "availability": "stored",
+              "hasProse": true
+            },
             "seq": 1
           },
           {
@@ -4065,6 +4815,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "task:child-task",
+            "semanticKind": "task",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
+            },
             "seq": 2
           },
           {
@@ -4085,6 +4841,12 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "rowId": "task:agent-task:task_notification",
+            "semanticKind": "task",
+            "prose": {
+              "availability": "stored",
+              "hasProse": false
+            },
             "seq": 3
           }
         ],

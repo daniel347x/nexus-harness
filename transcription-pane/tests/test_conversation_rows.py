@@ -2,12 +2,14 @@
 RowRecord facts and the single oversized-row substitution, across all four server readers."""
 import scratch_settings
 import copy
+import json
 import sys
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import conversation_rows  # noqa: E402
+from claude_live import ClaudeFacade  # noqa: E402
 from claude_reader import PAGE_LIMIT  # noqa: E402
 
 SESSION = 'claude:cc-11111111-1111-4111-8111-111111111111'
@@ -162,6 +164,45 @@ class LimitRowTests(unittest.TestCase):
             body_bytes=9_000_000, limit_bytes=PAGE_LIMIT)
         self.assertEqual(carrier['semanticKind'], 'toolCarrier')
         self.assertEqual(carrier['prose'], {'availability': 'unavailable', 'hasProse': False})
+
+
+class FacadeLimitTests(unittest.TestCase):
+    """The host facade's page guard now delegates the substitution (claude_live._limit_event)."""
+
+    def host_row(self, **over):
+        row = {'recordRef': 'r50', 'uuid': 'u50', 'kind': 'assistant', 'scope': 'main', 'status': 'stored',
+               'text': 'B' * 500, 'textBytes': 500, 'calls': [{'block': 1, 'id': 'toolu_9', 'name': 'Bash',
+               'callRef': 'cr50', 'previewData': {'command': 'y' * 5000}, 'inputBytes': 5000,
+               'outputBytes': 5000, 'status': 'stored', 'star': {'key': 'item:%s@msg_9/toolu_9' % SESSION}}],
+               'orphanResults': [], 'thinking': [{'blockIndex': 0, 'text': 'T' * 200, 'textBytes': 200,
+               'availability': 'stored', 'streaming': False}], 'partial': False, 'time': 1760000050.0,
+               'replays': 0, 'source': 'host', 'generation': 3, 'provenance': 'host-durable-feed',
+               'star': {'key': 'item:%s@msg_9' % SESSION}, 'receipt': {'subtype': 'success'},
+               'runId': 'run-50'}
+        row.update(conversation_rows.make_row_record(row))
+        row.update(over)
+        return row
+
+    def test_branch_one_keeps_identity_star_receipt_runId_and_turnEnd(self):
+        result = ClaudeFacade._limit_event(self.host_row(turnEnd='succeeded'), 9_000_000)
+        for key in ('recordRef', 'uuid', 'kind', 'scope', 'time', 'star', 'receipt', 'runId', 'turnEnd',
+                    'textBytes', 'rowId', 'semanticKind', 'prose'):
+            self.assertIsNotNone(result.get(key), key)
+        self.assertEqual(result['calls'][0]['star']['key'], 'item:%s@msg_9/toolu_9' % SESSION)
+        self.assertEqual(result['status'], 'response-limit')
+        self.assertIsNone(result['text'])
+        self.assertNotIn('previewData', str(result))
+
+    def test_the_still_over_guard_keeps_the_identity_core_too(self):
+        # A row still over the page reserve without any body (here: a huge diagnostic list) keeps
+        # uuid, scope, time, star, receipt, runId and turnEnd — the facts branch two used to drop.
+        row = self.host_row(orphanResults=['uuid-%08d' % n for n in range(600_000)], turnEnd='succeeded')
+        result = ClaudeFacade._limit_event(row, 9_000_000)
+        for key in ('recordRef', 'uuid', 'kind', 'scope', 'time', 'star', 'receipt', 'runId', 'turnEnd',
+                    'rowId', 'semanticKind', 'prose'):
+            self.assertIsNotNone(result.get(key), key)
+        self.assertEqual((result['calls'], result['thinking']), ([], []))
+        self.assertLess(len(json.dumps(result, ensure_ascii=False).encode()), PAGE_LIMIT)
 
 
 if __name__ == '__main__':
