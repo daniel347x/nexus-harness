@@ -1,0 +1,96 @@
+{
+  "source": "Exact reduced quota_readings, read with SQLite mode ro, and the live z.ai observation in the 2026-11-17 01:45:40Z allocator look.",
+  "base": "7b46fb3260a3ea4605cf692ea16df107a0e7be7e",
+  "row_fields": ["observed_at", "used", "used_percent", "resets_at"],
+  "cases": {
+    "zai:weekly": {
+      "provider": "zai", "account": "main", "observed_at": 1794880010.1685894,
+      "window": {"id": "weekly", "label": "weekly", "kind": "weekly", "seconds": 604800, "unit": "credits", "used": 23578.0, "limit": 140000.0, "remaining": 116422.0, "percent_used": 16.84, "resets_at": 1795389896.984, "scope": "account"},
+      "rows": [
+        [1794784994.798995, 39900.0, 28.5, 1794785096.998],
+        [1794785108.1977959, 0.0, 0.0, 1795389896.998],
+        [1794793359.8941593, 0.0, 0.0, 1795389896.999],
+        [1794858225.0232773, 0.0, 0.0, 1795389896.999],
+        [1794864238.6711018, 0.0, 0.0, 1795389896.998],
+        [1794864562.0221376, 36.0, 0.03, 1795389896.984],
+        [1794876287.8781924, 21188.0, 15.13, 1795389896.984],
+        [1794878208.6253746, 22068.0, 15.76, 1795389896.984]
+      ]
+    },
+    "zai:5h": {
+      "provider": "zai", "account": "main", "observed_at": 1794880010.1685894,
+      "window": {"id": "5h", "label": "five-hour", "kind": "rolling_5h", "seconds": 18000, "unit": "credits", "used": 23578.0, "limit": 28000.0, "remaining": 4422.0, "percent_used": 84.21, "resets_at": 1794882504.241, "scope": "account"},
+      "rows": [
+        [1794491322.6089127, 4961.0, 17.72, 1794491503.433],
+        [1794491648.7283192, 0.0, 0.0, null],
+        [1794793359.8941593, 0.0, 0.0, null],
+        [1794858225.0232773, 0.0, 0.0, null],
+        [1794864238.6711018, 0.0, 0.0, null],
+        [1794864562.0221376, 36.0, 0.13, 1794882504.241],
+        [1794876287.8781924, 21188.0, 75.67, 1794882504.241],
+        [1794878208.6253746, 22068.0, 78.81, 1794882504.241]
+      ]
+    },
+    "claude": {
+      "provider": "claude", "account": "third", "observed_at": 1794879805.2126515,
+      "window": {"id": "weekly", "label": "weekly", "kind": "weekly", "seconds": 604800, "unit": "percent", "used": 19, "limit": 100, "remaining": 81, "percent_used": 19, "resets_at": 1795330799.823145, "scope": "account"},
+      "rows": [
+        [1794725701.3587544, 94.0, 94.0, 1794726000.396677],
+        [1794726083.2107058, 0.0, 0.0, 1795330800.0],
+        [1794793309.878912, 0.0, 0.0, 1795330800.0],
+        [1794852202.725032, 0.0, 0.0, 1795330800.224112],
+        [1794852584.3858433, 1.0, 1.0, 1795330800.189017],
+        [1794858156.6601598, 5.0, 5.0, 1795330800.075106],
+        [1794875987.8258972, 17.0, 17.0, 1795330800.248155],
+        [1794879805.2126515, 19.0, 19.0, 1795330799.823145]
+      ],
+      "expected": {"burn_per_hour": {"h1": {"rate": 1.886, "measured_over_hours": 1.06}, "h6": {"rate": 2.328, "measured_over_hours": 6.01}, "h24": {"rate": 0.791, "measured_over_hours": 24.03}}, "hours_left": 125.28, "line_per_hour": 0.607, "projected_percent_at_reset": {"h1": 255.3, "h6": 310.7, "h24": 118.1}, "state": "hot", "estimated": false}
+    },
+    "chatgpt": {
+      "provider": "chatgpt", "account": "personal", "observed_at": 1794879816.1316984,
+      "window": {"id": "weekly", "label": "weekly", "kind": "weekly", "seconds": 604800, "unit": "percent", "used": 22, "limit": 100, "remaining": 78, "percent_used": 22, "resets_at": 1795329138.0, "scope": "account"},
+      "rows": [
+        [1794634810.1027758, 91.0, 91.0, 1794635035.0],
+        [1794635121.2542791, 0.0, 0.0, 1795239923.0],
+        [1794725791.8081112, 0.0, 0.0, 1795329138.0],
+        [1794726116.9104474, 1.0, 1.0, 1795329138.0],
+        [1794793358.3790412, 5.0, 5.0, 1795329138.0],
+        [1794858161.9186532, 14.0, 14.0, 1795329138.0],
+        [1794875987.8297539, 20.0, 20.0, 1795329138.0],
+        [1794879816.1316984, 22.0, 22.0, 1795329138.0]
+      ],
+      "expected": {"burn_per_hour": {"h1": {"rate": 1.881, "measured_over_hours": 1.06}, "h6": {"rate": 1.33, "measured_over_hours": 6.02}, "h24": {"rate": 0.708, "measured_over_hours": 24.02}}, "hours_left": 124.81, "line_per_hour": 0.585, "projected_percent_at_reset": {"h1": 256.8, "h6": 188.0, "h24": 110.4}, "state": "hot", "estimated": false}
+    },
+    "kimi": {
+      "provider": "kimi", "account": "main", "observed_at": 1794879818.262628,
+      "window": {"id": "monthly", "label": "month", "kind": "monthly", "seconds": null, "unit": "percent", "used": 12.68, "limit": 100, "remaining": 87.32, "percent_used": 12.68, "resets_at": 1796774400.0, "scope": "account"},
+      "rows": [
+        [1794213660.0, 9.02, 9.02, 1796774400.0],
+        [1794793360.328789, 12.32, 12.32, 1796774400.0],
+        [1794858150.691134, 12.68, 12.68, 1796774400.0],
+        [1794875978.5827146, 12.68, 12.68, 1796774400.0],
+        [1794879818.262628, 12.68, 12.68, 1796774400.0]
+      ],
+      "expected": {"burn_per_hour": {"h1": {"rate": 0.0, "measured_over_hours": 1.07}, "h6": {"rate": 0.0, "measured_over_hours": 6.02}, "h24": {"rate": 0.015, "measured_over_hours": 24.02}}, "hours_left": 526.27, "line_per_hour": 0.156, "projected_percent_at_reset": {"h1": 12.7, "h6": 12.7, "h24": 20.6}, "state": "cold", "estimated": false}
+    },
+    "grok": {
+      "provider": "grok", "account": "main", "observed_at": 1794879817.8365717,
+      "window": {"id": "weekly", "label": "weekly pool", "kind": "weekly", "seconds": 604800, "unit": "percent", "used": 1, "limit": 100, "remaining": 99, "percent_used": 1, "resets_at": 1795355591.043, "scope": "account"},
+      "rows": [
+        [1794750690.2541323, 14.0, 14.0, 1794750791.043],
+        [1794776065.5119085, 1.0, 1.0, 1795355591.043],
+        [1794793359.750532, 1.0, 1.0, 1795355591.043],
+        [1794830800.522065, 1.0, 1.0, 1795355591.043],
+        [1794879817.8365717, 1.0, 1.0, 1795355591.043]
+      ],
+      "expected": {"burn_per_hour": {"h1": {"rate": 0.0, "measured_over_hours": 13.62}, "h6": {"rate": 0.0, "measured_over_hours": 13.62}, "h24": {"rate": 0.0, "measured_over_hours": 24.02}}, "hours_left": 132.16, "line_per_hour": 0.711, "projected_percent_at_reset": {"h1": 1.0, "h6": 1.0, "h24": 1.0}, "state": "cold", "estimated": false}
+    },
+    "go": {
+      "provider": "ledger", "account": "go", "observed_at": 1794879659.9143004, "now": 1794880010.1685894,
+      "source": "The saved look's original share_meter, before Stage 1's separate dollar display conversion. Ledger estimates are deliberately not sampled into quota_readings.",
+      "window": {"id": "monthly", "label": "monthly", "kind": "monthly", "seconds": null, "unit": "percent", "used": 2.95, "limit": 100, "remaining": 97.05, "percent_used": 2.95, "resets_at": 1796878800.0, "scope": "account"},
+      "rows": [],
+      "expected": {"burn_per_hour": {"h1": null, "h6": null, "h24": null}, "hours_left": 555.22, "line_per_hour": 0.166, "projected_percent_at_reset": {"h1": null, "h6": null, "h24": null}, "state": null, "estimated": false}
+    }
+  }
+}
