@@ -76,10 +76,12 @@ const managerHelp = (() => {
     return node;
   }
 
-  // Command or example lines as one block; a line starting "# " is a remark.
+  // Command or example lines as one block; a line starting "# " is a remark. Each line carries its own indent (--i, at
+  // most 12), so that a section's worked example can hang a wrapped line under its start (help.css).
   function pre(lines) {
     const node = el('pre', 'opc-help-run');
-    for (const line of lines) node.appendChild(el('span', line.startsWith('# ') ? 'opc-help-rem' : '', esc(line) + '\n'));
+    for (const line of lines)
+      node.appendChild(el('span', line.startsWith('# ') ? 'opc-help-rem' : '', esc(line) + '\n')).style.setProperty('--i', Math.min(line.search(/\S|$/), 12));
     return node;
   }
 
@@ -151,10 +153,11 @@ const managerHelp = (() => {
     return box;
   }
 
-  // One section's page: its definition, then its rows in order: entries, group headings, plain notes (a `mark` puts a
-  // badge on one: Today, Not yet, Not settled), tables, lists and worked examples (code). When the tab asks for it
-  // (`jump`), a section with several group headings gets a row of chips under its definition, one a heading, that jump
-  // to them: on the phone, where a long section is one scroll, that row stays in view under the tabs.
+  // One section's page: its definition, then its rows in order: entries (under the column header, which starts at the
+  // first group that holds one), group headings, plain notes (a `mark` puts a badge on one: Today, Not yet, Not
+  // settled), tables, lists and worked examples (code). When the tab asks for it (`jump`), a section with several group
+  // headings gets a row of chips under its definition, one a heading, that jump to them: on the phone, where a long
+  // section is one scroll, that row stays in view under the tabs.
   function section(sec, columns, jump) {
     const page = el('div', 'opc-help-page'), groups = [];
     page.dataset.section = sec.id;
@@ -170,12 +173,17 @@ const managerHelp = (() => {
         box.appendChild(blocks(card.lines));
       }
     }
-    if ((sec.items || []).some(item => item.id)) {
-      const cols = page.appendChild(el('div', 'opc-help-cols'));
-      cols.appendChild(el('span'));
-      for (const name of columns) cols.appendChild(el('span', '', inline(name)));
-    }
-    for (const item of sec.items || []) {
+    // The column header sits above the first group that holds a row (above that row when no heading leads it), so what
+    // a section says before its rows (a table of its own, notes) is never under it.
+    const items = sec.items || [], row = items.findIndex(item => item.id);
+    let colsAt = row;
+    for (let at = row - 1; at >= 0; at--) if (items[at].group) { colsAt = at; break; }
+    for (const [at, item] of items.entries()) {
+      if (at === colsAt) {
+        const cols = page.appendChild(el('div', 'opc-help-cols'));
+        cols.appendChild(el('span'));
+        for (const name of columns) cols.appendChild(el('span', '', inline(name)));
+      }
       if (item.group) {
         const group = page.appendChild(el('h3', 'opc-help-group', inline(item.group) + (item.sub ? `<span>${inline(item.sub)}</span>` : '')));
         group.dataset.cat = item.cat || '';

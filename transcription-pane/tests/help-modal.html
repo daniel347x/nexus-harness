@@ -12,8 +12,9 @@
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   // ?shot=desk|phone stops with the modal open, for a Chrome screenshot (chrome --headless=new --screenshot …): w and h size
-  // the frame; tab, sec and open (entry ids, comma-separated) choose what shows; fold=1 folds At a glance; term=N shows the
-  // Nth term's definition.
+  // the frame; tab, sec and open (entry ids, comma-separated) choose what shows; fold=1 folds At a glance; y scrolls the
+  // section (the whole Help on the phone); chip=N presses the open section's Nth jump chip; term=N shows the Nth term's
+  // definition. <body data-shot> then carries the scroller's height/viewport@position, for a script that pages through.
   const Q=new URLSearchParams(location.search),SHOT=Q.get('shot'),stop=()=>{throw Object.assign(new Error('stopped for a screenshot'),{shot:true});};
   try{
     const base=new URL('../static/',location.href),read=async n=>(await fetch(new URL(n,base))).text();
@@ -36,7 +37,10 @@
       for(const id of (Q.get('open')||'').split(',').filter(Boolean))w.managerHelp.show(Q.get('sec')||'jobs',id);
       for(const id of (Q.get('fine')||'').split(',').filter(Boolean))d.querySelector('#opc-help-e-'+id+' .opc-help-fine').open=true;
       if(Q.get('fold'))d.querySelector('.opc-help-glance-toggle').click();
-      if(Q.get('y'))(d.querySelector(SHOT==='phone'?'.opc-help-body':'.opc-help-pane:not([hidden]) .opc-help-main')||d.querySelector('.opc-help-glossary')).scrollTop=+Q.get('y');
+      const scroller=d.querySelector(SHOT==='phone'?'.opc-help-body':'.opc-help-pane:not([hidden]) .opc-help-main')||d.querySelector('.opc-help-glossary');
+      if(Q.get('y'))scroller.scrollTop=+Q.get('y');
+      if(Q.get('chip'))d.querySelectorAll('.opc-help-page:not([hidden]) .opc-help-jump button')[+Q.get('chip')].click();
+      document.body.dataset.shot=scroller.scrollHeight+'/'+scroller.clientHeight+'@'+Math.round(scroller.scrollTop);
       if(Q.get('term')){await sleep(400);[...d.querySelectorAll('.opc-help-pane:not([hidden]) .opc-help-page:not([hidden]) .opc-help-term, .opc-help-glossary:not([hidden]) .opc-help-term')][+Q.get('term')].click();}
       stop();
     }
@@ -476,10 +480,22 @@
     check('desktop: the cockpit\'s sample screen is one block, shown as written, above its line-by-line table; the page never widens',acurrent()==='al-cockpit'&&!!sample&&sample.tagName==='PRE'&&
       /^ALLOCATOR · /.test(sample.textContent)&&sample.querySelectorAll('span').length>20&&!!(sample.compareDocumentPosition(q('.opc-help-table',cock))&4)&&
       amain().scrollWidth<=amain().clientWidth+1&&dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1);
+    // Leg 6, 17 November: the tab looked at by eye, desktop and phone; what read badly is pinned here and in the phone's checks.
+    check('desktop: each line of a worked example is a block, and one too long for the window wraps under its own start, two characters in (a why line under its why), so a wrapped line is never taken for the next; an entry\'s command block is as it was',
+      (()=>{const lines=qa('span',sample),first=lines[0],why=lines.find(s=>/^  why: /.test(s.textContent)),cs=n=>dw.getComputedStyle(n),ch=parseFloat(cs(first).paddingLeft)/2,line=parseFloat(cs(first).lineHeight);
+        return lines.every(s=>cs(s).display==='block'&&Math.abs(parseFloat(cs(s).paddingLeft)+parseFloat(cs(s).textIndent))<.01)&&ch>5&&rect(first).height<line*1.5&&
+          !!why&&Math.abs(parseFloat(cs(why).paddingLeft)-4*ch)<.5&&rect(why).height>line*1.5&&cs(q('.opc-help-run span',lad)).display==='inline';})());
+    check('desktop: the column header a section\'s rows line up under sits above its first group that holds a row, never over what the section says before its rows: in What you state after Your seat table and that group\'s own table, in Overriding and correcting after its opening notes; in the kinds tab where it always was, right under the section\'s definition',
+      (()=>{const st=pageOf('al-state'),co=pageOf('al-correct'),kinds=[jobs(),pageOf('questions'),pageOf('messages')],cols=p=>qa('.opc-help-cols',p);
+        return [st,co,...kinds].every(p=>cols(p).length===1)&&cols(st)[0].nextElementSibling===qa('.opc-help-group',st)[1]&&/^Once/.test(qa('.opc-help-group',st)[1].textContent)&&
+          !!(q('.opc-help-table',st).compareDocumentPosition(cols(st)[0])&4)&&cols(co)[0].nextElementSibling===qa('.opc-help-group',co)[0]&&
+          cols(co)[0].previousElementSibling.classList.contains('opc-help-note')&&q('.opc-help-jump',co).nextElementSibling.classList.contains('opc-help-note')&&
+          kinds.every(p=>cols(p)[0].previousElementSibling===q('.opc-help-sec-head',p));})());
     asecs()[2].click();await sleep(10);
     const who=pageOf('al-who'),wchips=qa('.opc-help-jump button',who),wgroups=qa('.opc-help-group',who),wbefore=rect(wgroups[3]).top;
     wchips[3].click();await sleep(10);
-    check('desktop: a long section lists its group headings as chips under its definition, above its first heading; a chip brings its heading up to the top',acurrent()==='al-who'&&wchips.length===5&&
+    check('desktop: a long section lists its group headings as chips under its definition, above its first heading (they wrap, so the row has no fade at its edge); a chip brings its heading up to the top',acurrent()==='al-who'&&wchips.length===5&&
+      dw.getComputedStyle(q('.opc-help-jump',who),'::after').content==='none'&&
       wchips.map(b=>b.textContent).join('|')===wgroups.map(g=>g.firstChild.textContent).join('|')&&wchips[3].textContent==='Login switches'&&
       !!(q('.opc-help-jump',who).compareDocumentPosition(wgroups[0])&4)&&wbefore-rect(wgroups[3]).top>400&&rect(wgroups[3]).top>=0&&Math.min(rect(wgroups[3]).top,rect(wgroups[3]).top-rect(amain()).top)<150);
     tabs()[0].click();await sleep(10);
@@ -568,12 +584,15 @@
       pbody.scrollWidth<=pbody.clientWidth+1);
     pal.querySelectorAll('.opc-help-toc-sec')[4].click();await sleep(10);
     const pcock=pal.querySelector('.opc-help-page[data-section="al-cockpit"]'),psample=pcock.querySelector('.opc-help-run');
-    check('phone: the cockpit\'s sample screen wraps inside the screen, and each row of its line-by-line table is a card',shown(pcock)&&inside(psample)&&psample.scrollWidth<=psample.clientWidth+1&&
+    check('phone: the cockpit\'s sample screen wraps inside the screen, each of its lines a block whose wrapped part hangs under its start (the headline takes several lines and still reads as one), and each row of its line-by-line table is a card',shown(pcock)&&inside(psample)&&psample.scrollWidth<=psample.clientWidth+1&&
+      (()=>{const lines=[...psample.querySelectorAll('span')],cs=n=>pw.getComputedStyle(n),line=parseFloat(cs(lines[0]).lineHeight);
+        return lines.every(s=>cs(s).display==='block'&&parseFloat(cs(s).paddingLeft)>8&&Math.abs(parseFloat(cs(s).paddingLeft)+parseFloat(cs(s).textIndent))<.01)&&
+          rect(lines[0]).height>line*1.5&&lines.some(s=>rect(s).height<line*1.5);})()&&
       pw.getComputedStyle(pcock.querySelector('.opc-help-table tbody tr')).display==='block'&&[...pcock.querySelectorAll('.opc-help-table td, .opc-help-note, .opc-help-text')].every(inside)&&
       pbody.scrollWidth<=pbody.clientWidth+1);
     pal.querySelectorAll('.opc-help-toc-sec')[2].click();await sleep(10);
     const pwho=pal.querySelector('.opc-help-page[data-section="al-who"]'),pwt=[...pwho.querySelectorAll('.opc-help-table')],pwrow=n=>pwt[n].querySelector('tbody tr');
-    check('phone: Who moves a program on: its three cards stack in one column, each row of its four tables is a card with a cell under its column\'s name, the examples of the Manager\'s line wrap, nothing is wider than the screen, and a chip of its second row brings its heading up under that row',
+    check('phone: Who moves a program on: its three cards stack in one column, each row of its four tables is a card with a cell under its column\'s name, the examples of the Manager\'s line wrap, nothing is wider than the screen, a chip of its second row brings its heading up under that row, and that row fades out at its right edge because more chips lie that way',
       shown(pwho)&&!shown(pcock)&&pwt.length===4&&pwt.every((t,n)=>pw.getComputedStyle(pwrow(n)).display==='block'&&rect(pwrow(n).cells[1]).top>=rect(pwrow(n).cells[0]).bottom-1)&&
       pw.getComputedStyle(pwrow(0).cells[2],'::before').content==='"Who moves it on"'&&pw.getComputedStyle(pwrow(2).cells[1],'::before').content==='"When the allocator moves it"'&&
       pw.getComputedStyle(pwrow(3).cells[2],'::before').content==='"What the Manager gets"'&&
@@ -581,7 +600,11 @@
       [...pwho.querySelectorAll('.opc-help-table td, .opc-help-text, .opc-help-note, .opc-help-card, .opc-help-cases dt, .opc-help-cases dd, .opc-help-run')].every(n=>inside(n)&&n.scrollWidth<=n.clientWidth+1)&&
       pbody.scrollWidth<=pbody.clientWidth+1&&
       (()=>{const j=pwho.querySelector('.opc-help-jump'),g=[...pwho.querySelectorAll('.opc-help-group')];j.querySelectorAll('button')[3].click();const top=rect(g[3]).top,under=rect(j).bottom;
-        return pw.getComputedStyle(j).position==='sticky'&&j.querySelectorAll('button').length===5&&top>=under-2&&top<under+90;})());
+        return pw.getComputedStyle(j).position==='sticky'&&j.querySelectorAll('button').length===5&&top>=under-2&&top<under+90;})()&&
+      // five chips are wider than the screen: the row fades out at its right edge, and at its end the fade lies past the last chip
+      (()=>{const j=pwho.querySelector('.opc-help-jump'),fade=pw.getComputedStyle(j,'::after'),last=j.querySelectorAll('button')[4];j.scrollLeft=j.scrollWidth;
+        const clear=j.scrollLeft>40&&rect(last).right<=rect(j).right-33;j.scrollLeft=0;
+        return fade.position==='sticky'&&fade.content==='""'&&parseFloat(fade.width)>=30&&j.scrollWidth>j.clientWidth+40&&clear&&rect(last).left>rect(j).right;})());
     pqa('[role="tab"]')[2].click();await sleep(10);
     check('phone: the Glossary is one column, inside the screen',shown(pq('.opc-help-glossary'))&&new Set(pqa('.opc-help-gloss-term').map(t=>Math.round(rect(t).left))).size===1&&
       pqa('.opc-help-gloss-term').every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);

@@ -5,7 +5,8 @@
    Wide (over 1240 px): a section's rows line up under one column header. Narrower: each row's cells carry their own label.
    A short or narrow window (860 px high or 1000 px wide, and under): the table is no longer pinned; the whole Help scrolls
    as one, the tabs and the contents staying in view. Phone (760 px and under): one column, the contents a row of chips,
-   and under it, in a tab that asks (`jump`), a second row for the open section's group headings, kept in view. */
+   and under it, in a tab that asks (`jump`), a second row for the open section's group headings, kept in view (it fades
+   out at its right edge when there are more chips than fit). */
 .opc-help-overlay { --h-panel: #1a202b; --h-sunk: #151a23; --h-raise: #232b3a; --h-line: #394254; --h-hair: #2b3343;
   --h-text: #e6eaf1; --h-soft: #bcc6d8; --h-faint: #8d97a9; --h-accent: #8fb8ff; --h-pick: #2d3a4f; --h-code: rgba(0, 0, 0, .36);
   --h-cols: minmax(220px, 1.1fr) 1fr 1.15fr 1.15fr; --h-tabs: 43px; --c: #c9d3e6;
@@ -129,6 +130,7 @@
 .opc-help-jump button { padding: 3px 11px; border: 1px solid var(--h-line); border-radius: 999px; font-size: 12.5px; color: var(--h-soft); white-space: nowrap; }
 .opc-help-jump button::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 2px; background: var(--c); }
 .opc-help-jump button:hover { border-color: var(--h-accent); color: var(--h-text); }
+.opc-help-jump + .opc-help-note { margin-top: 8px; }
 .opc-help-group { scroll-margin-top: 40px; }
 
 /* An entry: closed, one row (its name, then the three cells); open, the brief, the mechanics, the fine print. */
@@ -172,6 +174,9 @@
 .opc-help-fine :is(.opc-help-more, .opc-help-list) { margin-top: 6px; font-size: 13px; color: var(--h-soft); }
 /* Doorbells and edge cases: a plain table, plain paragraphs, named cases; a worked example between them. */
 .opc-help-table, .opc-help-page > .opc-help-run { margin: 10px 0; }
+/* A worked example is a screen or a file, line by line: a line too long for the window wraps under its own start, two
+   characters in (its indent is --i, from help.js), so a wrapped line is never taken for the next one. */
+.opc-help-page > .opc-help-run span { display: block; padding-left: calc((var(--i, 0) + 2) * 1ch); text-indent: calc((var(--i, 0) + 2) * -1ch); }
 .opc-help-text { margin: 10px 0; max-width: 118ch; }
 .opc-help-cases dt { margin-top: 13px; font-weight: 700; }
 .opc-help-cases dd { margin-top: 2px; max-width: 118ch; color: var(--h-soft); overflow-wrap: anywhere; }
@@ -253,6 +258,10 @@
     border-top: 1px solid var(--h-hair); border-bottom: 1px solid var(--h-line); background: var(--h-panel); }
   .opc-help-jump-label { display: none; }
   .opc-help-jump button { flex: none; padding: 5px 11px; font-size: 13px; }
+  /* More chips than the screen is wide: the row fades out at its right edge, which says there are more that way even
+     when the cut falls between two chips. At the row's end the fade lies past the last chip. */
+  .opc-help-jump::after { content: ""; position: sticky; right: 0; flex: none; align-self: stretch; width: 34px; margin: -7px 0 -7px -6px;
+    background: linear-gradient(to right, transparent, var(--h-panel) 75%); pointer-events: none; }
   .opc-help-group, .opc-help-jumps .opc-help-entry { scroll-margin-top: calc(var(--h-tabs) + 50px); }
   .opc-help-entry > summary { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 9px 10px; }
   .opc-help-cell, .opc-help-small .opc-help-cell { padding-left: 0; font-size: 14px; }
