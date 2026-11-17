@@ -250,10 +250,10 @@ def _multiplier(program, window, context):
 #   id=oc-allocator-price@list_rate,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prices missing native cells from captured list prices and block tokens; unpublished cache classes use the ordinary input rate with a visible reason while published rates and account-local conversions retain their authority.,
+#   comment=Prices missing cells from target-native schedules before dollar aliases; observed block tokens and visible unpublished cache substitutions keep published rates and account-local conversions authoritative.,
 # ]
 def _list_rate(seat, role, ladder, window, context):
-    """Price block tokens natively; name unpublished cache-class substitutions."""
+    """Prefer the native schedule and name unpublished cache-class substitutions."""
     rates = context.get("rates") or {}
     bootstrap = rates.get("bootstrap", {}) if isinstance(rates, dict) else {}
     listing = (context.get("list_prices") or {}).get(seat) or {}
@@ -266,8 +266,11 @@ def _list_rate(seat, role, ladder, window, context):
         providers = bootstrap.get("providers", {})
         candidates = providers.get(window["account"], providers.get(window["pool"], []))
         model = str(seat or "").rpartition("@")[0]
-        listing = next((bootstrap["list_prices"][provider][model] for provider in candidates
-                        if model in bootstrap.get("list_prices", {}).get(provider, {})), {})
+        listings = [bootstrap["list_prices"][provider][model] for provider in candidates
+                    if model in bootstrap.get("list_prices", {}).get(provider, {})]
+        listing = next((item for item in listings if item.get(window["unit"])), {})
+        if not listing and window["unit"] == "points":
+            listing = next((item for item in listings if item.get("usd")), {})
     native = dict(listing.get(window["unit"]) or {})
     if not native and window["unit"] == "points":
         factor = bootstrap.get("usd_to_native", {}).get(window["account"], {}).get("factor")
