@@ -168,3 +168,87 @@ def test_a_strand_notice_is_a_restart_from_the_script():
     oc._prompt = lambda sid, text, **k: seen.update(k) or (200, {"id": k["id"]})
     assert oc.send("ses_1", "notice", "msg_1") == "delivered"
     assert seen["metadata"]["stamp"] == {"v": 1, "kind": "restart", "sender": "oc_strands", "sender_kind": "script"}
+
+
+# Relay series additions: existing test bodies above remain unchanged.
+def relay_resume_fixture(monkeypatch, backend):
+    seen = {"sent": [], "waits": [], "metadata": {}, "busy": False, "context": False}
+    sid = "ses_worker" if backend == "opencode" else "cc-worker"
+    args = SimpleNamespace(sid=sid, socket="[ap:SOCKET]", row="IMPL.primary", timeout=540, force=False,
+                           check_only=False, extend=False, no_wait=False, window=None, land_by=None,
+                           model=None, variant=None)
+    monkeypatch.setattr(oc_seat, "stamp_sender", lambda: ("cc-conductor", "conductor"))
+    monkeypatch.setattr(oc_seat, "follow_up_leg", lambda sid: 4)
+    monkeypatch.setattr(oc_seat, "seal_warning", lambda p: None)
+    monkeypatch.setattr(oc_seat, "rang", lambda sid, code: code)
+    monkeypatch.setattr(oc_seat, "resolve_sid", lambda sid: sid)
+    monkeypatch.setattr(oc_seat, "oc_request", lambda *a: (200, {"agent": "a", "metadata": seen["metadata"],
+                         "model": {"providerID": "p", "id": "m"}}))
+    monkeypatch.setattr(oc_seat, "oc_status", lambda: (True, {sid: {}} if seen["busy"] else {}))
+    monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [])
+    monkeypatch.setattr(oc_seat, "seat_context", lambda *a, **k: (80 if seen["context"] else 1, 100, .65))
+    monkeypatch.setattr(oc_seat, "split_session_turns", lambda *a: ([{}, {}], []))
+    monkeypatch.setattr(oc_seat, "send", lambda sid, text, **kw: seen["sent"].append((text, kw["stamp"])))
+    monkeypatch.setattr(oc_seat, "do_wait",
+                        lambda sid, maximum, **kw: seen["waits"].append((sid, maximum, kw)) or 2)
+    monkeypatch.setattr(oc_seat, "claude_parent", lambda sid: (sid, {"labels": seen["metadata"]}))
+    monkeypatch.setattr(oc_claude, "switch_choice", lambda *a: {"model": None, "effort": None})
+    def follow_up(sid, text, **kw):
+        from oc_backend import SeatError
+        if seen["busy"]:
+            raise SeatError("Busy refusal")
+        if seen["context"]:
+            raise SeatError("Context target reached", exit_code=3)
+        assert kw["force"] is False
+        seen["sent"].append((text, kw["stamp"]))
+    monkeypatch.setattr(oc_claude, "follow_up", follow_up)
+    monkeypatch.setattr(oc_claude, "wait",
+                        lambda sid, **kw: seen["waits"].append((sid, kw["max_s"], {})) or 2)
+    return args, seen
+
+
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_relay_resume_inputs_preserve_absent_bytes_and_override_both_fields(monkeypatch, backend):
+    args, seen = relay_resume_fixture(monkeypatch, backend)
+    for custom in (False, True):
+        if custom:
+            args.message, args.sender = "BACK from the relay\nL2: fix the addendum", ("oc_relay", "script")
+        assert oc_seat.cmd_resume(args) == 2
+        text, stamp = seen["sent"][-1]
+        assert text == (args.message if custom else oc_seat.follow_up_prompt(args.sid, args.socket))
+        assert stamp == {"v": 1, "kind": "follow-up", "sender": "oc_relay" if custom else "cc-conductor",
+                         "sender_kind": "script" if custom else "conductor", "leg": 4,
+                         "socket": "[ap:SOCKET]", "row": "IMPL.primary"}
+    assert len(seen["waits"]) == 2
+    if backend == "opencode":
+        assert all(wait[2] == {"after": 2} for wait in seen["waits"])
+
+
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+@pytest.mark.parametrize("guard", ["busy", "pre_pass", "context"])
+def test_relay_resume_inputs_keep_every_existing_refusal(monkeypatch, backend, guard):
+    from oc_backend import SeatError
+    args, seen = relay_resume_fixture(monkeypatch, backend)
+    args.message, args.sender = "BACK from the relay\nC7: rerun the test", ("oc_relay", "script")
+    if guard == "pre_pass":
+        seen["metadata"]["pre_pass"] = True
+    else:
+        seen[guard] = True
+    if backend == "opencode" and guard == "context":
+        assert oc_seat.cmd_resume(args) == 3
+    else:
+        with pytest.raises((SystemExit, SeatError)):
+            oc_seat.cmd_resume(args)
+    assert seen["sent"] == [] and seen["waits"] == []
+    # The explicit sender API is part of this test's contract as well as the guard.
+    assert oc_seat.follow_up_stamp(args.sid, args.socket, args.row, sender=args.sender)["sender_kind"] == "script"
+
+
+def test_relay_send_stamp_override_does_not_change_defaults_or_seed_identity(monkeypatch):
+    calls = []
+    monkeypatch.setattr(oc_seat, "stamp_sender", lambda: calls.append("caller") or ("ses_owner", "conductor"))
+    normal = oc_seat.send_stamp_for("follow-up", leg=2, socket="[ap:SOCKET]", row="IMPL.primary")
+    scripted = oc_seat.send_stamp_for("follow-up", leg=2, socket="[ap:SOCKET]", row="IMPL.primary",
+                                     sender=("oc_relay", "script"))
+    assert calls == ["caller"]
+    assert scripted == {**normal, "sender": "oc_relay", "sender_kind": "script"}
