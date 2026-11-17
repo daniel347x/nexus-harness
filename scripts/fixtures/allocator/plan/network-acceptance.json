@@ -1,0 +1,47 @@
+{
+  "schema": "allocator-network-acceptance/1",
+  "source": "real-look-2026-11-16.problem.json",
+  "provenance": "The reframing study [ap:QHUE7E] uses guessed support loads for size tests, not measured production prices.",
+  "support_eta_guess": {
+    "consolidators": 0.05,
+    "spec_authors": 0.08,
+    "planners": 0.03,
+    "prose_writers": 0.03,
+    "helpers": 0.20,
+    "support": 0.05
+  },
+  "priced_subset": ["helpers", "support"],
+  "otherwise_unpriced_eta_guess": 0.02,
+  "comparison_tolerance": 0.000001,
+  "budget_seconds": 300,
+  "whole_team_reference": {
+    "record": "[ap:QHUE7E], out/long.jsonl, real,priced:real, whole teams at d7e00909",
+    "scope": "Every seat on the program with positive first-period work; the other running program has zero new work and unfinished whole-team seat ties.",
+    "working_program": "[ap:MDQ6N8]",
+    "support_seats": {
+      "conductor": "claude-opus-5-5@xhigh",
+      "consolidators": "claude-opus-5-5@xhigh",
+      "deciding": "claude-opus-5-5@max",
+      "findings": "gpt-6.1-sol@max",
+      "helpers": "deepseek-v4.1-flash@max",
+      "planners": "claude-opus-5-5@xhigh",
+      "prompt_authors": "claude-opus-5-5@max",
+      "prose_writers": "claude-opus-5-5@xhigh",
+      "spec_authors": "claude-opus-5-5@xhigh",
+      "support": "gpt-6.1-sol@xhigh"
+    },
+    "zero_work_program": "[ap:GRC9YD]"
+  },
+  "expected_running_implementers": {
+    "[ap:MDQ6N8]": {
+      "lines": 2,
+      "audit_level": "standard",
+      "seats": [{"seat": "gpt-6.1-sol@max", "lines": 2}]
+    },
+    "[ap:GRC9YD]": {
+      "lines": 1,
+      "audit_level": "thorough",
+      "seats": [{"seat": "glm-5.3@max", "lines": 1}]
+    }
+  }
+}

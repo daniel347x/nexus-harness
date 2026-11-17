@@ -1562,3 +1562,159 @@ def test_network_polish_preserves_future_arc_and_seat_split_dust():
     model.row(0, 0, {arc: 1, split: -1}, "network seat split")
     raw = [-9e-8, -9e-8, -9e-8]
     assert plan._polish(model, raw) == raw
+
+
+def network_real_problem(priced=None):
+    """Frozen real look with the study's explicitly guessed scaling loads."""
+    recipe = json.loads((FIXTURES / "network-acceptance.json").read_text())
+    pr = json.loads((FIXTURES / recipe["source"]).read_text())
+    for p in pr["programs"]:
+        names = (recipe["priced_subset"] if priced == "subset" else
+                 [name for name in p["ladders"] if name != "implementers"] if priced == "all" else ())
+        for option in p["options"]:
+            for name in names:
+                if (name in p["ladders"] and not option["eta"].get(name) and
+                        not p.get("overhead_seat_hours_per_hour", {}).get(name)):
+                    option["eta"][name] = recipe["support_eta_guess"].get(
+                        name, recipe["otherwise_unpriced_eta_guess"])
+    return json.loads(plan._json(pr))
+
+
+def network_reference_stage(pr, monkeypatch, deadline, *, whole_teams=False, **kwargs):
+    build = plan._build_model
+    with monkeypatch.context() as patch:
+        patch.setattr(plan, "_build_model", lambda *args, **options: build(
+            *args, **options, _whole_teams=whole_teams))
+        return plan._stage(pr, deadline, **kwargs)
+
+
+def assert_network_phase_parity(first, second):
+    """Compare every solved optimum; no feasible incumbent is called a proof."""
+    a = {row["name"]: row for row in first.phases}
+    b = {row["name"]: row for row in second.phases}
+    assert first.required_proved and second.required_proved, (a, b)
+    for name in ("buckets", "primary value", "expiry", "ties (folded)"):
+        assert name in a and name in b
+        if a[name]["required"]:
+            assert a[name]["proved"] and b[name]["proved"], (name, a[name], b[name])
+        if a[name]["proved"] and b[name]["proved"]:
+            assert a[name]["optimum"] == pytest.approx(b[name]["optimum"], rel=1e-6, abs=1e-6), (
+                name, a[name], b[name])
+
+
+@solver
+@pytest.mark.parametrize("priced", [None, "subset"])
+def test_network_real_phase_and_same_room_whole_line_parity(priced, monkeypatch, record_property):
+    pr = network_real_problem(priced)
+    pr["programs"].sort(key=lambda p: (p.get("queue_place", 0), p["key"]))
+    deadline = time.perf_counter() + 300
+    network, nr, nt = network_reference_stage(pr, monkeypatch, deadline, relaxed=True)
+    whole, wr, wt = network_reference_stage(pr, monkeypatch, deadline, relaxed=True, whole_teams=True)
+    assert_network_phase_parity(nr, wr)
+    room = {(i, w["id"]): max(0, plan._dot(network.spend.get((i, w["id"], 0), {}), nr.values))
+            for i in range(len(pr["programs"])) for w in pr["windows"]}
+    origins = {i for i, value in nr.primary_work.items() if value == 0}
+    # Production keeps its existing one-percent policy. Only this internal
+    # equivalence comparison asks both integer forms to prove the same optimum.
+    monkeypatch.setattr(plan, "WHOLE_LINE_MIP_GAP", 1e-7)
+    looks = []
+    for reference in (False, True):
+        model, run, timing = network_reference_stage(
+            pr, monkeypatch, deadline, whole_teams=reference, relaxed=False,
+            first_room=room, canonical_origins=origins)
+        looks.append((model, run, timing))
+    assert_network_phase_parity(looks[0][1], looks[1][1])
+    record_property("network_comparison", plan._json({
+        "priced": priced, "inputs_sha256": loop.digest(pr),
+        "plan": {
+            "network": {"shape": plan._shape(network, nr), "criteria": nr.phases, "timing": nt},
+            "whole_teams": {"shape": plan._shape(whole, wr), "criteria": wr.phases, "timing": wt}},
+        "same_room_whole_line": {
+            name: {"shape": plan._shape(model, run), "criteria": run.phases, "timing": timing}
+            for name, (model, run, timing) in zip(("network", "whole_teams"), looks)}}))
+    assert len(network.lower) < len(whole.lower)
+
+
+@solver
+def test_network_all_ten_support_roles_priced_in_budget_same_bytes(monkeypatch, record_property):
+    recipe = json.loads((FIXTURES / "network-acceptance.json").read_text())
+    pr = network_real_problem("all")
+    for p in pr["programs"]:
+        assert len(p["ladders"]) == 11  # Implementers plus all ten support ladders.
+        for name in p["ladders"]:
+            if name != "implementers":
+                assert all(option["eta"].get(name, 0) > 0 or
+                           p.get("overhead_seat_hours_per_hour", {}).get(name, 0) > 0 for option in p["options"])
+    # Ask for a proof in this acceptance fixture, not merely the production
+    # whole-line policy's existing one-percent incumbent. No runtime knob moves.
+    monkeypatch.setattr(plan, "WHOLE_LINE_MIP_GAP", 1e-7)
+    answers = [solved(pr, seconds=recipe["budget_seconds"]) for _ in range(2)]
+    assert plan._json(answers[0]) == plan._json(answers[1])
+    for answer in answers:
+        assert answer.timings["total_seconds"] < recipe["budget_seconds"]
+        assert answer["solver"]["required_criteria_proved"], answer["solver"]["criteria"]
+        assert answer["solver"]["shape"]["plan"]["columns"] < 100000
+        by_key = {row["key"]: row for row in answer["programs"]}
+        for key, expected in recipe["expected_running_implementers"].items():
+            row = by_key[key]
+            assert row["lines"] == expected["lines"]
+            assert row["audit_level"] == expected["audit_level"]
+            assert [{"seat": s["seat"], "lines": s["lines"]} for s in row["seats"]["implementers"]] == expected["seats"]
+        reference = recipe["whole_team_reference"]
+        working = by_key[reference["working_program"]]
+        assert {name: working["seats"][name]["seat"] for name in reference["support_seats"]} == reference["support_seats"]
+        forecasts = answer["solver"]["forecasts"]
+        assert forecasts[reference["working_program"]][0]["primary_hours"] > 0
+        assert forecasts[reference["zero_work_program"]][0]["primary_hours"] == 0
+    record_property("all_roles_priced", plan._json({
+        "fixture_loads": "Guessed scaling loads from the reframing study, not production telemetry",
+        "answer_sha256": loop.digest(answers[0]), "shape": answers[0]["solver"]["shape"],
+        "criteria": answers[0]["solver"]["criteria"],
+        "timing_repeats": [answer.timings for answer in answers],
+        "programs": answers[0]["programs"]}))
+
+
+def network_three_tier_problem():
+    p = program(work=30, program_class="critical", choices=[
+        seat(SOL, "chatgpt"), seat(GLM, "zai", tier="acceptable"),
+        seat("deepseek-v4.1-flash@max", "go", tier="last_resort")])
+    p.update(share=1, care="open", importance=2)
+    p["ladders"]["implementers"].update(care="open", importance=2)
+    p["ladders"]["support"] = {
+        "roles": ["navigator", "test analyst"], "care": "open", "importance": 2, "exposure": .6,
+        "seats": [seat("claude-opus-5-5@max", "claude"),
+                  seat("gpt-6.1-sol@xhigh", "chatgpt", tier="acceptable"),
+                  seat("deepseek-v4.1-flash@max", "go", tier="last_resort")]}
+    p["ladders"]["deciding"] = {
+        "roles": ["adjudicator"], "care": "open", "importance": 2, "exposure": 1,
+        "seats": [seat("claude-opus-5-5@max", "claude"),
+                  seat("claude-fable-5-2@max", "claude", tier="acceptable"),
+                  seat("claude-haiku-5-5@high", "claude", tier="last_resort")]}
+    p["role_overrides"]["test analyst"] = {
+        **copy.deepcopy(p["ladders"]["support"]), "ladder": "support", "roles": ["test analyst"]}
+    p["options"][0]["eta"] = {"support": .8, "deciding": .4}
+    pr = problem([p], [window("chatgpt:personal", reset=12, limit=10),
+                       window("claude:personal", reset=12, limit=4),
+                       window("zai:main", reset=12, limit=1000),
+                       window("go:main", reset=12, limit=1000)], horizon=12)
+    for name, cells in pr["programs"][0]["prices"].items():
+        for cell in cells.values():
+            cell.update(mean=1, p90=1)
+    # The override has its own seat-hour fraction but shares the parent prices.
+    return json.loads(plan._json(pr))
+
+
+@solver
+def test_network_three_tier_continuous_product_and_role_override_parity(monkeypatch, record_property):
+    pr = network_three_tier_problem()
+    deadline = time.perf_counter() + 60
+    results = [network_reference_stage(pr, monkeypatch, deadline, relaxed=True, whole_teams=reference)
+               for reference in (False, True)]
+    assert_network_phase_parity(results[0][1], results[1][1])
+    forecasts = [plan._period_output(model, run.values, 0, t)
+                 for model, run, _ in results[:1] for t in range(len(model.periods))]
+    assert sum(row["lesser_choice_work"] for row in forecasts) > 1
+    assert sum(row["lesser_choice_work"] for row in forecasts) <= sum(row["accepted_work"] for row in forecasts) + 1e-6
+    record_property("three_tier_continuous", plan._json({
+        name: {"shape": plan._shape(model, run), "criteria": run.phases, "timing": timing}
+        for name, (model, run, timing) in zip(("network", "whole_teams"), results)}))
