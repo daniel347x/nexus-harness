@@ -815,3 +815,125 @@ test('T6 lost reply, type, Escape and reopen: the Save posts the base that windo
   assert.equal(posts[0].base, 'submitted S', 'Escape and reopen posted the pre-save base');
   assert.notEqual(posts[0].base, 'base B');
 });
+
+function falseNotice(page) {
+  return [...page.document.querySelectorAll('.opc-note-toast-text')].map(node => node.textContent).filter(text => text.includes('not kept locally'));
+}
+
+// T7/T8: the same leftover, finished by a Save that types nothing and by Delete. The leftover is read
+// immediately after that acknowledgement, before any later Save.
+test('T7 lost reply then Save without typing: the post uses the saved note as its base, the leftover ends, and a later open is not covered', async () => {
+  const { store, key, page1Posts } = await lostReply('item:t7');
+  const page2 = editorPage(store);
+  const posts = [];
+  let afterSave = 0;
+  assert.equal(page2.ctx.opcNoteEditor.open({
+    title: 'Note', text: 'submitted S', key,
+    save: async (text, capture) => { posts.push(JSON.parse(JSON.stringify(capture))); return { outcome: 'applied', current: text }; },
+    afterSave: () => { afterSave++; },
+  }), true);
+  assert.equal(page2.document.querySelector('textarea').value, 'submitted S');
+  page2.document.querySelector('.opc-note-save').click();
+  await flush();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].text, 'submitted S');
+  assert.equal(posts[0].base, 'submitted S');
+  assert.equal(posts[0].retry, false);
+  assert.notEqual(posts[0].operationId, page1Posts[0].operationId);
+  assert.equal(afterSave, 1);
+  assert.equal(falseNotice(page2).length, 0, 'plain Save showed a false notice: ' + falseNotice(page2).join(' | '));
+  assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false,
+    'a stored record still holds the discarded page leftover');
+  const later = editorPage(store);
+  const follow = [];
+  assert.equal(later.ctx.opcNoteEditor.open({
+    title: 'Note', text: 'other', key,
+    save: async (text, capture) => { follow.push(JSON.parse(JSON.stringify(capture))); return { outcome: 'applied', current: text }; },
+  }), true);
+  assert.equal(later.document.querySelector('textarea').value, 'other');
+  assert.equal(later.document.querySelector('.opc-note-restored'), null, 'a later note was covered by the leftover');
+  later.document.querySelector('.opc-note-save').click();
+  await flush();
+  assert.equal(follow.length, 1);
+  assert.equal(follow[0].text, 'other');
+  assert.equal(follow[0].base, 'other');
+});
+
+test('T8 lost reply then Delete: one question, empty text on the saved base, the leftover ends, and the deleted words are not offered back', async () => {
+  const { store, key } = await lostReply('item:t8');
+  const page2 = editorPage(store);
+  const posts = [];
+  let afterSave = 0;
+  let asked = 0;
+  assert.equal(page2.ctx.opcNoteEditor.open({
+    title: 'Note', text: 'submitted S', key,
+    save: async (text, capture) => { posts.push(JSON.parse(JSON.stringify(capture))); return { outcome: 'applied', current: text }; },
+    afterSave: () => { afterSave++; },
+  }), true);
+  assert.equal(page2.document.querySelector('textarea').value, 'submitted S');
+  page2.ctx.confirm = () => { asked++; return true; };
+  page2.document.querySelector('.opc-note-delete').click();
+  await flush();
+  assert.equal(asked, 1, 'Delete asked ' + asked + ' times');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].text, '');
+  assert.equal(posts[0].base, 'submitted S');
+  assert.equal(afterSave, 1);
+  assert.equal(falseNotice(page2).length, 0, 'Delete showed a false notice: ' + falseNotice(page2).join(' | '));
+  assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false,
+    'a stored record still holds the discarded page leftover');
+  const later = editorPage(store);
+  assert.equal(later.ctx.opcNoteEditor.open({
+    title: 'Note', text: '', key,
+    save: async () => ({ ok: true }),
+  }), true);
+  assert.equal(later.document.querySelector('textarea').value, '');
+  assert.equal(later.document.querySelector('.opc-note-restored'), null, 'the deleted note was offered back');
+});
+
+// The other window has already ended the leftover. These must not gain a false notice. The second
+// Cancel is CV-121; the Save and Delete rows are the same face on the acknowledgement that closes first.
+async function twoWindows(key) {
+  const lost = await lostReply(key);
+  const pageA = editorPage(lost.store);
+  const pageB = editorPage(lost.store);
+  const open = page => page.ctx.opcNoteEditor.open({
+    title: 'Note', text: 'submitted S', key,
+    save: async () => ({ outcome: 'applied' }),
+  });
+  assert.equal(open(pageA), true);
+  assert.equal(open(pageB), true);
+  return { ...lost, pageA, pageB };
+}
+
+test('two windows: a later plain Save does not say not kept locally after the other window ended the leftover', async () => {
+  const { store, key, pageA, pageB } = await twoWindows('item:two-save');
+  pageA.document.querySelector('.opc-note-cancel').click();
+  assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false);
+  pageB.document.querySelector('.opc-note-save').click();
+  await flush();
+  assert.equal(falseNotice(pageB).length, 0, 'plain Save showed a false notice: ' + falseNotice(pageB).join(' | '));
+  assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false);
+});
+
+test('two windows: a later Delete does not say not kept locally after the other window ended the leftover', async () => {
+  const { store, key, pageA, pageB } = await twoWindows('item:two-delete');
+  pageA.document.querySelector('.opc-note-cancel').click();
+  assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false);
+  let asked = 0;
+  pageB.ctx.confirm = () => { asked++; return true; };
+  pageB.document.querySelector('.opc-note-delete').click();
+  await flush();
+  assert.equal(asked, 1);
+  assert.equal(falseNotice(pageB).length, 0, 'Delete showed a false notice: ' + falseNotice(pageB).join(' | '));
+  assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false);
+});
+
+test('two windows: the second Cancel does not say not kept locally after the other window ended the leftover', async () => {
+  const { store, key, pageA, pageB } = await twoWindows('item:two-cancel');
+  pageA.document.querySelector('.opc-note-cancel').click();
+  assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false);
+  pageB.document.querySelector('.opc-note-cancel').click();
+  assert.equal(falseNotice(pageB).length, 0, 'the second Cancel showed a false notice: ' + falseNotice(pageB).join(' | '));
+  assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false);
+});

@@ -146,7 +146,7 @@
   //   id=opc-pane@settleNoteEdit,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Settle only a captured note edit: exact clear for acknowledged unsent words or one complete settled tuple retaining unique originals and parked results. Explicit Save, Cancel, Delete and Send, and that operation's acknowledgement, end that edit's take-over set through the owner, including a lingering equal-text copy whose recovered words are the note this buffer stands on. A resolved copy of those saved words is not reported as not kept locally. When the recovered words are not that note, the finish still waits for a durable tuple with the recovered base, and leaves protected words in Recovery rather than as the next automatic draft; failure keeps the set and does not refuse Save. A same-document replacement still on that revision receives its own record before the acknowledgement clears it, so the reopened window stays usable. If that replacement still holds the saved words, the new record's base is those words, so the next Save posts them and they are not left as an unsaved draft; the acknowledgement does not close that window or change its box, words or focus. A newer revision is never rebased or cleared by an older Save ACK; failed local settlement remains in memory.,
+  //   comment=Settle only a captured note edit: exact clear for acknowledged unsent words or one complete settled tuple retaining unique originals and parked results. Explicit Save, Cancel, Delete and Send, and that operation's acknowledgement, end that edit's take-over set through the owner, including a lingering equal-text copy whose recovered words are the note this buffer stands on. That finish runs before the acknowledgement closes the window, so a resolved equal-text copy still in memory reaches it; an untyped Save and Delete included. A resolved copy of those saved words is not reported as not kept locally, including when the captured source is already gone. When the recovered words are not that note, the finish still waits for a durable tuple with the recovered base, and leaves protected words in Recovery rather than as the next automatic draft; failure keeps the set and does not refuse Save. A same-document replacement still on that revision receives its own record before the acknowledgement clears it, so the reopened window stays usable. If that replacement still holds the saved words, the new record's base is those words, so the next Save posts them and they are not left as an unsaved draft; the acknowledgement does not close that window or change its box, words or focus. A newer revision is never rebased or cleared by an older Save ACK; failed local settlement remains in memory.,
   // ]
   function settleEdit(open, captured = open.edit, settled = open.noteText) {
     // Explicit Save/Cancel and that operation's acknowledgement only. Opening, Escape and close do not call this.
@@ -1049,7 +1049,9 @@
   // these words: settlement gives that replacement its own record and removes only the captured version. A reused
   // edit id is not authority over later words. Settlement never deletes by note key. Delete still settles: that
   // version was not rewritten after the empty submission. A background run does not pass a presentation, and reopen
-  // of that key is already refused while it runs.
+  // of that key is already refused while it runs. Settlement runs before close: close clears a resolved equal-text
+  // record, and that clear deletes the live state that holds the take-over set. An untyped Save or Delete would
+  // otherwise never reach the finish. Escape, opening and a background close do not come through here.
   function finishOwned(owned, capture, result) {
     try { owned.afterSave?.(result); } catch (e) { console.error('note after-save', e); }
     const submitted = typeof capture?.text === 'string' ? capture.text : null;
@@ -1057,11 +1059,11 @@
     const laterWords = reopened && submitted !== null && current.box.value !== submitted;
     const sameLiveVersion = reopened && current?.edit?.record?.id === owned.captured?.record?.id
       && current.edit.record.rev === owned.captured.record.rev;
-    if (current && current === owned.presentation && !laterWords) close();
     if (owned.captured?.record && !owned.versionChoice && !(laterWords && sameLiveVersion)) {
       const host = owned.presentation || { edit: owned.captured, local: null, noteText: submitted ?? '', key: owned.key };
       settleEdit(host, owned.captured, submitted ?? '');
     }
+    if (current && current === owned.presentation && !laterWords) close();
     if (result?.keptVersionId || result?.outcome === 'keptBoth' || result?.outcome === 'merged') void loadVersions(owned.key);
   }
   function undo(open) {
@@ -1154,7 +1156,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root (context.view) its View renders, for ✍️ only (its Refine reads nothing). Prefix discovery restores words that differ from the fetched note with that draft's own base, never a freshly fetched note substituted for them; an open that shows the fetched note, with no such draft, no supplied base and no carried unsettled operation, posts that fetched note as its base. A lingering equal-text copy, whose stored words are the fetched note, is stood on that note without consuming its source. Automatic opening copies without consuming, and a supplied edit id resumes that record. The edit's identity is the record id, and a supplied or still-unsettled operation id is carried so a lost reply resends the same operation. Save passes that base and one operation id; afterSave runs only for that acknowledgement. An older acknowledgement does not close a reopened editor, even when the words still match, and does not settle its later words. Quiet versions sit beside the count; Recovery shows discovered versions, originals and parked words on demand. Escape and close keep an unresolved source; Cancel and Save end that edit's take-over set, including the lingering equal-text copy. A failed local write stays memory-only and does not refuse Save. Phone: the full visible screen; desktop: the panel. Background RA&S keeps its per-note run; a running note says so rather than opening twice.,
+  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root (context.view) its View renders, for ✍️ only (its Refine reads nothing). Prefix discovery restores words that differ from the fetched note with that draft's own base, never a freshly fetched note substituted for them; an open that shows the fetched note, with no such draft, no supplied base and no carried unsettled operation, posts that fetched note as its base. A lingering equal-text copy, whose stored words are the fetched note, is stood on that note without consuming its source. Automatic opening copies without consuming, and a supplied edit id resumes that record. The edit's identity is the record id, and a supplied or still-unsettled operation id is carried so a lost reply resends the same operation. Save passes that base and one operation id; afterSave runs only for that acknowledgement. An older acknowledgement does not close a reopened editor, even when the words still match, and does not settle its later words. Quiet versions sit beside the count; Recovery shows discovered versions, originals and parked words on demand. Escape and close keep an unresolved source; Cancel, Save and Delete end that edit's take-over set, including the lingering equal-text copy, and an untyped Save and Delete reach that finish before the window clears the resolved record. A failed local write stays memory-only and does not refuse Save. Phone: the full visible screen; desktop: the panel. Background RA&S keeps its per-note run; a running note says so rather than opening twice.,
   // ]
   let editSerial = 0;
   function open(args = {}) {

@@ -425,6 +425,34 @@ test('U06 equal-text adoption finishes the captured set when the recovered words
   assert.equal(failed.storage.getItem(failedSource.witness.key), failedSource.witness.value, 'a failed store removed the only durable source');
 });
 
+test('U06 a resolved copy treats a positively absent captured source as already done', () => {
+  const f = fixture(), A = f.owner('A'), B = f.owner('B');
+  const source = A.begin(fields('submitted S', { base: 'base B', key: 'session:gone' }));
+  const copied = B.restore(source, { consume: false });
+  const stood = B.transition(copied.record.id, { base: 'submitted S' });
+  assert.equal(stood.record.text, stood.record.base);
+  f.storage.removeItem(source.witness.key);
+  const finished = B.restore(stood.record.id, { settleCopied: true });
+  assert.notEqual(finished && finished.outcome, 'memoryOnly', 'an already-ended set was reported as not kept');
+  assert.equal(finished.sourceKept, undefined);
+  assert.equal(B.restore(stood.record.id, { settleCopied: true }), null, 'a second finish rediscovered a source');
+
+  const changed = A.begin(fields('submitted S', { base: 'base B', key: 'session:changed' }));
+  const changedCopy = B.restore(changed, { consume: false });
+  const changedStood = B.transition(changedCopy.record.id, { base: 'submitted S' });
+  f.storage.setItem(changed.witness.key, '{"not":"the captured witness"}');
+  const refusedChanged = B.restore(changedStood.record.id, { settleCopied: true });
+  assert.equal(refusedChanged.sourceKept, true, 'a key that still exists was treated as already gone');
+  assert.equal(f.storage.getItem(changed.witness.key), '{"not":"the captured witness"}');
+
+  const unsavedSource = A.begin(fields('submitted S', { base: 'base B', key: 'session:gone-unsaved' }));
+  const unsavedCopy = B.restore(unsavedSource, { consume: false });
+  B.transition(unsavedCopy.record.id, { base: 'submitted S', text: 'submitted S and unsaved' });
+  f.storage.removeItem(unsavedSource.witness.key);
+  const refusedUnsaved = B.restore(unsavedCopy.record.id, { settleCopied: true });
+  assert.equal(refusedUnsaved.sourceKept, true, 'unsaved words on a gone source were treated as done');
+});
+
 test('U06 explicit settlement of a non-consuming copy removes only the captured source witness', () => {
   const f = fixture(), A = f.owner('A'), B = f.owner('B');
   const source = A.begin(fields('Words dictated before the page went away\n'));
