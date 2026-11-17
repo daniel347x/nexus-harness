@@ -31,6 +31,7 @@
           thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'THINKING_SECRET <script>not markup<\/script>'},{blockIndex:1,availability:'omitted',streaming:false,text:''}]}),
         event(13,'task','TASK_SECRET'),event(14,'result','RESULT_SECRET'),event(15,'assistant','Final **answer** after the tools.')],eventQueue:[],failStorage:null,clipboardWrites:[],
       readouts:{},contextReads:[],usageReads:[],usage:null,launches:[],
+      pin:{leafRef:'leaf-ref-frozen',fileEpoch:'file-epoch-frozen',contextIdentity:'context-identity-frozen'},pinMode:'match',leafUuid:null,
       // Read Aloud: one inert saved reading, its audio served as seconds-bearing blobs, and a deterministic audio element.
       ra:{item:null,config:{configured:true,voiceId:'fixturevoice',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000},
         audios:[],fetches:[],releases:new Map(),hold:[],seconds:[],posts:[],holdProvider:false,providerRelease:null},
@@ -113,6 +114,14 @@
         }else if(u.pathname==='/api/claude/sessions'){
           if(q.role!=='Manager')throw new Error('role not repeated');
           data=env(q.cursor?{sessions:fixture.rows.slice(2),hasMore:false,status:'complete'}:{sessions:fixture.rows.slice(0,2),hasMore:true,nextCursor:'managers-page-2',status:'complete'});
+        }else if(u.pathname==='/api/claude/events'&&q.targetRef&&q.leafRef&&q.fileEpoch&&!q.sessionRef&&!q.scopeRef){
+          const pinned=managers().find(t=>t.targetRef===q.targetRef); if(!pinned) throw new Error('unknown pinned target');
+          if(fixture.pinMode==='outage') return new Response(JSON.stringify({error:'bad gateway'}),{status:502});
+          if(fixture.pinMode==='changed') return new Response(JSON.stringify(env({status:'changed-context',error:'an earlier message Refine read was rewritten'})),{status:409});
+          const info={schemaVersion:1,backend:'claude',source:'host',role:pinned.role,scope:'main',uuid:pinned.uuid,executionId:pinned.executionId,
+            generation:pinned.generation,targetRef:pinned.targetRef,leafRef:q.leafRef,fileEpoch:q.fileEpoch,
+            contextIdentity:fixture.pin.contextIdentity,leafUuid:fixture.leafUuid};
+          data=env({...info,status:'complete',events:[],targetInfo:info});
         }else if(u.pathname==='/api/claude/events'){
           if(q.targetRef||!q.sessionRef||!q.scopeRef)throw new Error('wrong phone events authority');
           const t=managers().find(t=>t.sessionRef===q.sessionRef),fresh=(fixture.launched||[]).includes(t);
@@ -158,8 +167,10 @@
           if(fixture.contextFailure)return new Response(JSON.stringify(env({status:'incomplete-context',error:'replay still draining'})),{status:409});
           const t=[fixture.A,fixture.B].find(t=>t.targetRef===q.targetRef);
           const text='[USER] Context for '+t.title+'\\n[ASSISTANT] buildContext handles [ap:ABC123].'+(fixture.longContext?'\\n[ASSISTANT] More context, line by line.'.repeat(300):'');
-          data=env({status:'stored',targetRef:q.targetRef,targetRevision:Number(q.targetRevision),source:'host',executionId:fixture.contextMismatch?'different':t.executionId,
-            generation:t.generation,text,turns:2,historyMode:q.historyMode||'budgeted',historyBoundaries:[{id:'context-block-1',end:text.length}]});
+          data=env({status:'stored',targetRef:q.targetRef,targetRevision:Number(q.targetRevision),source:'host',role:t.role,scope:'main',uuid:t.uuid,
+            executionId:fixture.contextMismatch?'different':t.executionId,generation:t.generation,
+            leafRef:fixture.pin.leafRef,fileEpoch:fixture.pin.fileEpoch,contextIdentity:fixture.pin.contextIdentity,leafUuid:fixture.leafUuid,
+            text,turns:2,historyMode:q.historyMode||'budgeted',historyBoundaries:[{id:'context-block-1',end:text.length}]});
         }else if(u.pathname==='/api/claude/reconnect'){
           fixture.reconnects.push(body);const t=target(body),old=t.generation;
           t.generation++;t.targetRef='reconnected-'+t.uuid;t.lifecycle='live';t.capabilities={nativeInput:true,controls:true,reconnect:true};
@@ -1413,6 +1424,17 @@
     check('failed context is shown, never silently skipped',phoneFixture.providers.length===providerCount&&box.value==='Keep the whole input.'&&el('status').textContent.includes('replay still draining'));
     phoneFixture.contextMismatch=true;await api.refine();phoneFixture.contextMismatch=false;
     check('another Manager context never reaches provider',phoneFixture.providers.length===providerCount&&el('status').textContent.includes('context mismatch'));
+    phoneFixture.pinMode='outage';await api.refine();phoneFixture.pinMode='match';
+    check('a pin read outage keeps the words and never applies',box.value==='Keep the whole input.'&&phoneFixture.providers.length===providerCount&&el('status').textContent.includes('text kept'));
+    phoneFixture.leafUuid='33333333-3333-4333-8333-333333333333';await api.refine();phoneFixture.leafUuid=null;
+    check('a streaming leaf taking its record UUID still applies',box.value==='Use [ap:ABC123] and buildContext.');
+    edit('Keep the whole input.');phoneFixture.providerMode='defer';phoneFixture.providerRelease=null;
+    const replacing=api.refine();await until(()=>phoneFixture.providerRelease);
+    const revision=api.state.selectionRevision;api.bindManager({...api.state.target,generation:2});
+    check('bindManager can replace this execution’s generation without a selection bump',api.state.selectionRevision===revision&&api.state.selected===A.executionId&&api.state.target.generation===2);
+    phoneFixture.providerRelease();await replacing;phoneFixture.providerMode='ok';
+    check('that replaced generation does not apply the finished result',box.value==='Keep the whole input.');
+    api.bindManager({...A,backend:'claude',scope:'main'});
     phoneFixture.providerMode='defer';const refining=api.refine();await until(()=>phoneFixture.providerRelease);edit('Edited during Refine.');phoneFixture.providerRelease();await refining;
     check('Refine cannot overwrite a changed box',box.value==='Edited during Refine.');
     phoneFixture.providerRelease=null;const cancelling=api.refine();await until(()=>phoneFixture.providerRelease);await api.refine();await cancelling;

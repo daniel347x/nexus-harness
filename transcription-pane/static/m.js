@@ -3172,7 +3172,43 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   function sameManagerTarget(t) {
     if (backendOf(t) === 'opencode')
       return state.selected === t.sessionId && state.target?.sessionId === t.sessionId && state.target?.witness === t.witness;
-    return state.selected === t.executionId;
+    // Execution id alone is not a process witness: bindManager adopts a new generation or targetRef
+    // for this same execution without bumping selectionRevision. leafRef/fileEpoch/leafUuid are not
+    // compared here; a live turn moves those, and the frozen pin below is what judges the prefix.
+    return state.selected === t.executionId && state.target?.executionId === t.executionId &&
+      state.target?.generation === t.generation && state.target?.targetRef === t.targetRef;
+  }
+  // The context read's frozen-prefix witness. Production host context always carries these; a missing
+  // one means this Refine cannot prove the pin, so it must not apply.
+  function hostContextPin(ctx) {
+    if (!ctx || ctx.source !== 'host') return null;
+    const pin={leafRef:ctx.leafRef,fileEpoch:ctx.fileEpoch,contextIdentity:ctx.contextIdentity};
+    return ['leafRef','fileEpoch','contextIdentity'].every(k=>typeof pin[k] === 'string' && pin[k]) ? pin : null;
+  }
+  // Desktop revalidateRefineTarget's host pin, at the phone's existing checkpoints. Not a new owner:
+  // the existing events route, the captured target, and the context read's pin. leafUuid is not
+  // compared: the frozen path's last row can be the reply still streaming. budget null adds no deadline.
+  async function revalidatePhonePin(t, pin, signal) {
+    if (signal?.aborted) throw new Error('Refine cancelled');
+    if (state.selected !== t.executionId || state.target?.executionId !== t.executionId ||
+        state.target?.generation !== t.generation || state.target?.targetRef !== t.targetRef)
+      throw Object.assign(new Error('Manager process changed; text kept'),{stale:true});
+    if (!pin) throw new Error('Claude frozen context pin missing; text kept');
+    const query=new URLSearchParams({targetRef:t.targetRef,leafRef:pin.leafRef,fileEpoch:pin.fileEpoch});
+    let data;
+    try { data=await request('/api/claude/events?'+query,undefined,{signal,budget:null}); }
+    catch (e) {
+      if (signal?.aborted) throw e;
+      if (['changed-context','stale-generation','stale-epoch','stale'].includes(e?.code)) throw Object.assign(e,{stale:true});
+      throw e;
+    }
+    const info=data?.targetInfo;
+    if (!info || typeof info !== 'object') throw new Error('Claude frozen context witness missing; text kept');
+    const scope=t.scope || 'main';
+    if (info.source !== t.source || info.executionId !== t.executionId || info.generation !== t.generation ||
+        info.uuid !== t.uuid || info.role !== t.role || info.scope !== scope ||
+        info.leafRef !== pin.leafRef || info.fileEpoch !== pin.fileEpoch || info.contextIdentity !== pin.contextIdentity)
+      throw Object.assign(new Error('Claude frozen context changed; text kept'),{stale:true});
   }
   async function refineContext(t, revision, signal) {
     if (backendOf(t) === 'opencode') {
@@ -3229,7 +3265,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine, one per draft in the background (jobs; drafts.js): it freezes its draft, passage and Manager, and applies a complete result to THAT draft only if it is unchanged (its own revision and text), in the box when shown, else in the stored draft (chip ✨); an edit meanwhile keeps the edits and parks the result as the draft's Use Refine result, and the version before an applied Refine stays as its Undo Refine. Genuine whole/budgeted Manager prose, or explicit no-context without target validation; a Manager change still discards; the context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Its progress and Refined notes are quiet (Status messages, no toast; the ring's pulse shows it running), its cancel and stops toast. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result. It reads the selected Manager's context from every view, also while Chat shows a viewed session.,
+  //   comment=Phone Refine, one per draft in the background (jobs; drafts.js): it freezes its draft, passage and Manager, and applies a complete result to THAT draft only if it is unchanged (its own revision and text), in the box when shown, else in the stored draft (chip ✨); an edit meanwhile keeps the edits and parks the result as the draft's Use Refine result, and the version before an applied Refine stays as its Undo Refine. Genuine whole/budgeted Manager prose, or explicit no-context without target validation; a Manager change still discards. A host Claude target re-checks the server frozen pin (GET /api/claude/events with that read's leafRef, fileEpoch and contextIdentity, never leafUuid) after the context read and again before apply: a replaced generation or targetRef (bindManager, even with no selection bump), a rewritten prefix, or a pin read that cannot finish never applies, while append-only growth and a streaming leaf taking its record UUID still do. At the second check the desktop's order holds: an edited draft (drafts present and its text changed) whose pin read fails for a non-stale reason parks the finished result (Use Refine result, outcome discarded) instead of failing; an unedited draft's outage still fails, parks nothing and applies nothing. The context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Its progress and Refined notes are quiet (Status messages, no toast; the ring's pulse shows it running), its cancel and stops toast. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result. It reads the selected Manager's context from every view, also while Chat shows a viewed session.,
   // ]
   async function phoneRefine(mode, chained=false) {
     $('draft').classList.remove('m-refined');
@@ -3256,7 +3292,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     say((omit ? 'Refining without conversation context (explicit choice)…' : 'Reading this Manager’s context…')+(backupNote ? ' '+backupNote : ''),false,!backupNote);
     try {
       const ctx=omit ? null : await refineContext(t,selection,controller.signal);
+      const pin=!omit && backendOf(t) === 'claude' ? hostContextPin(ctx) : null;
       if (controller.signal.aborted) throw new Error('Refine cancelled');
+      // Checkpoint 1: the host pin, before any provider call. A known-stale pin discards; an outage fails.
+      // OpenCode and explicit no-context do not take this read.
+      if (!omit && backendOf(t) === 'claude') {
+        try { await revalidatePhonePin(t,pin,controller.signal); }
+        catch (e) {
+          if (controller.signal.aborted) throw new Error('Refine cancelled');
+          if (e?.stale) throw Object.assign(e,{discarded:true});
+          throw e;
+        }
+      }
       if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || !draftSame(id,rev,original))
         throw Object.assign(new Error('Manager or text changed; Refine not applied'),{discarded:true});
       const requestText=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : []), thinking=setting('refine_think_level','medium');
@@ -3266,11 +3313,28 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         cacheKey:omit ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid),signal:controller.signal});
       if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
       const cleaned=result.text.replace(/\s+$/,''), next=original.slice(0,start)+cleaned+original.slice(end);
-      if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || !draftSame(id,rev,original)) {
-        // The draft was edited while it ran: the edits stay, and the finished result waits in that draft's menu.
+      // Checkpoint 2: the same pin, after inference and before apply. A known-stale result follows the
+      // existing park (never presented as current). An outage fails with the words left as they are,
+      // except an edited draft, which takes that same edit park (the desktop's order: edited first).
+      let stalePin=false;
+      if (!omit && backendOf(t) === 'claude') {
+        try { await revalidatePhonePin(t,pin,controller.signal); }
+        catch (e) {
+          if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
+          if (e?.stale) stalePin=true;
+          else if (!(drafts && !draftSame(id,rev,original))) throw e;
+        }
+      }
+      if (stalePin || (!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || !draftSame(id,rev,original)) {
+        // An edit keeps the edits and parks the finished result in that draft's menu. A known-stale pin
+        // uses the same park and is never applied or sent; without drafts the box is simply left. The
+        // stopped mark names what actually happened, so a stale pin never claims an edit that did not occur.
         let kept='';
-        try { if (drafts?.get(id)) { drafts.setAlt(id,next,'refined'); drafts.mark(id,'failed','Refine finished after an edit: its result is in the menu'); kept=' The result waits in its menu (hold the draft’s chip): Use Refine result.'; } } catch (_) {}
-        stop('Refine completed, but the Manager or text changed; your text was kept.'+kept); remindThinking(thinking); return 'discarded';
+        try { if (drafts?.get(id)) { const parkedCause=draftSame(id,rev,original) ? 'the Manager or its frozen context changed' : 'an edit';
+          drafts.setAlt(id,next,'refined');
+          drafts.mark(id,'failed','Refine finished after '+parkedCause+': its result is in the menu');
+          kept=' The result waits in its menu (hold the draft’s chip): Use Refine result.'; } } catch (_) {}
+        stop('Refine completed, but the Manager or text changed'+(stalePin ? ', or its frozen context' : '')+'; your text was kept.'+kept); remindThinking(thinking); return 'discarded';
       }
       // Its own draft gets the result, wherever the box is: the box itself when it shows that draft.
       if (!drafts || id === drafts.activeId()) {
@@ -4448,7 +4512,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // ---- The words Dan adds when he starts a session: ↳'s reason and ＋'s paragraphs, each in its own box under the first
   // message, with the text box's Refine, After ---, ⋯ (Paste, Undo Refine) and RA&S; the form's Send/Start is its Send.
   // One more ordinary host of phoneRefine's pieces: the shared passage rule (refinePassage, breakPassage), the selected
-  // Manager's context read and checks (refineContext, sameManagerTarget), refineRequest and opcRefineCore.callWithRetry with
+  // Manager's context read and checks (refineContext, sameManagerTarget, and phoneRefine's two frozen-pin checkpoints), refineRequest and opcRefineCore.callWithRetry with
   // this browser's settings. The first message itself never goes to Refine; the drafts, their jobs and Send are untouched.
   const ADDED={sub:{what:'the reason',start:'Send',send:'sub-send',status:'sub-status'},new:{what:'your paragraphs',start:'Start',send:'new-start',status:'new-status'}};
   // Each box's running Refine ({controller, mode, chained}) and its one other version ({text, kind}: 'original' = before its last
@@ -4481,7 +4545,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefineAdded,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine of a session-start box (↳'s reason, ＋'s paragraphs; which = 'sub' | 'new'), one more ordinary host of phoneRefine's pieces: the shared passage rule (mode 'refine': the selection, else the whole box; 'break': After ---'s), the selected Manager's context read and checks (refineContext, sameManagerTarget; the explicit no-context choice and phoneRefine's refusals), refineRequest and opcRefineCore.callWithRetry with this browser's provider, model, key and thinking, Last Refine's record. The first message never goes to Refine; the drafts, their jobs and Send are never touched. Never read-only: a complete result applies only to an unchanged box (the words before it kept as ⋯ → Undo Refine), else it waits as ⋯ → Use Refine result. Its notes go to the form's own status line; the pressed button reads Cancel (a second tap cancels). chained = RA&S's Refine, its stops saying nothing was started. Resolves applied, cancelled, discarded, failed or refused.,
+  //   comment=Phone Refine of a session-start box (↳'s reason, ＋'s paragraphs; which = 'sub' | 'new'), one more ordinary host of phoneRefine's pieces: the shared passage rule (mode 'refine': the selection, else the whole box; 'break': After ---'s), the selected Manager's context read and checks (refineContext, sameManagerTarget; the explicit no-context choice and phoneRefine's refusals), refineRequest and opcRefineCore.callWithRetry with this browser's provider, model, key and thinking, Last Refine's record. A host Claude target that is not the explicit no-context choice re-checks phoneRefine's frozen pin (hostContextPin, revalidatePhonePin; never leafUuid) at two checkpoints: after the context read and before the provider (a stale pin is refused, words kept; an outage fails, words kept), and again after inference and before apply (a stale pin, a changed Manager or selection, or an edit parks in ⋯ → Use Refine result and never applies; an outage fails, except an edited box, which takes that same park). OpenCode and explicit no-context take no pin read. The first message never goes to Refine; the drafts, their jobs and Send are never touched. Never read-only: a complete result applies only to an unchanged box (the words before it kept as ⋯ → Undo Refine), else it waits as ⋯ → Use Refine result. Its notes go to the form's own status line; the pressed button reads Cancel (a second tap cancels). chained = RA&S's Refine, its stops saying nothing was started. Resolves applied, cancelled, discarded, failed or refused.,
   // ]
   async function phoneRefineAdded(which, mode='refine', chained=false) {
     const host=ADDED[which], box=$(which+'-added'); if (!host || !box) return 'refused';
@@ -4503,6 +4567,17 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       addedSay(which,lead+'Refining '+what+(omit ? ' without conversation context (explicit choice)…' : '… reading this Manager’s context'));
       const ctx=omit ? null : await refineContext(t,selection,controller.signal);
       if (controller.signal.aborted) throw new Error('Refine cancelled');
+      // Checkpoint 1: phoneRefine's pin, before any provider call. OpenCode and explicit no-context take no read.
+      // A known-stale pin is the box's existing stop (refused, words kept); an outage fails, words kept.
+      const pin=!omit && backendOf(t) === 'claude' ? hostContextPin(ctx) : null;
+      if (!omit && backendOf(t) === 'claude') {
+        try { await revalidatePhonePin(t,pin,controller.signal); }
+        catch (e) {
+          if (controller.signal.aborted) throw new Error('Refine cancelled');
+          if (e?.stale) return stop('the selected Manager changed · your words are kept.');
+          throw e;
+        }
+      }
       if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision) throw new Error('the selected Manager changed');
       const request=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : []), thinking=setting('refine_think_level','medium');
       addedSay(which,lead+'Refining '+what+(omit ? ' without conversation context' : ' with this Manager’s context and your dictionary')+'…');
@@ -4512,11 +4587,27 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       const cleaned=String(result.text).replace(/\s+$/,''), next=original.slice(0,start)+cleaned+original.slice(end), cache=cacheLine(result.cache);
       if (!cleaned.trim()) throw new Error('the provider answered with no text');
       recordLastRefine(cache,result);
+      // Checkpoint 2: the same pin, after inference and before apply. A stale pin, a changed Manager or
+      // selection, or an edit takes the existing park and never applies. An outage fails, except an edited
+      // box, which takes that same park (L1's order).
+      let stalePin=false;
+      const edited=()=>box.value !== original;
+      if (!omit && backendOf(t) === 'claude') {
+        try { await revalidatePhonePin(t,pin,controller.signal); }
+        catch (e) {
+          if (controller.signal.aborted) throw new Error('Refine cancelled');
+          if (e?.stale) stalePin=true;
+          else if (!edited()) throw e;
+        }
+      }
       let outcome='applied';
-      if (box.value !== original) {
-        // Edited while it ran: the edits stay, and the finished result waits in ⋯.
+      const changed=edited();
+      if (stalePin || (!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || changed) {
+        // The existing park: edits stay, or the words stay, and the finished result waits in ⋯. Never applied.
         addedAlt.set(which,{text:next,kind:'refined'}); outcome='discarded';
-        addedSay(which,stopped+'Refined, but '+host.what+' changed meanwhile: your edits stay, and the result waits in ⋯ → Use Refine result.'+after,true);
+        addedSay(which,stopped+(changed
+          ? 'Refined, but '+host.what+' changed meanwhile: your edits stay, and the result waits in ⋯ → Use Refine result.'
+          : 'Refined, but the selected Manager or its frozen context changed: your words are kept, and the result waits in ⋯ → Use Refine result.')+after,true);
       } else {
         box.value=next; addedAlt.set(which,{text:original,kind:'original'});
         if (end === original.length || passage.sinceBreak) { box.setSelectionRange(next.length,next.length); box.scrollTop=box.scrollHeight; }
@@ -5934,7 +6025,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     setInterval(()=>{if (!document.hidden) { refreshToolRunning(); void phoneOpenCodeActivity(); poll(); renderOlder(); }},1000);
     await poll();
   }
-  return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
+  return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,bindManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:paneActivity('refine',()=>phoneRefine()),refineBreak:paneActivity('refine',()=>phoneRefine('break')),send:paneActivity('send',()=>phoneSend()),refineSend:paneActivity('send',phoneRefineAndSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,rounds:setRounds,
