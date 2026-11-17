@@ -516,6 +516,7 @@ class FakeRuntime:
         self.wait_codes = []
         self.refusal = None
         self.appends = []
+        self.series = "[ap:SERIES]"
 
     def read(self, handle):
         return self.names.get(handle, "Fixture node"), self.notes[handle]
@@ -524,7 +525,7 @@ class FakeRuntime:
         return copy.deepcopy(self.child_rows.get(handle, []))
 
     def capture(self, parent, name, note):
-        assert parent == "[ap:SERIES]"
+        assert parent == self.series
         handle = f"[ap:CAP{len(self.captures):04d}]"
         self.captures.append((parent, name, note))
         self.names[handle], self.notes[handle] = name, note
@@ -1933,6 +1934,9 @@ def test_r3_incomplete_findings_never_start_adjudicator(process_fixture, note):
 def test_r3_findings_completion_ignores_fenced_partial_and_old_partial_before_the_complete_headings():
     assert R.findings_complete("## PARTIAL\nOld stop\n## Findings\nList\n## Coverage\nScope\n```text\n## PARTIAL\n```\n")
     assert not R.findings_complete("## Findings\n## Coverage\n### ⚖️ PARTIAL\n")
+    assert R.findings_complete("## Findings\nOld list\n## Coverage\nOld scope\n## PARTIAL\n"
+                              "## Findings\nComplete list\n## Coverage\nComplete scope\n")
+    assert R.findings_complete("## Findings\n## Coverage\n### Test for PARTIAL recovery\n")
 
 
 @pytest.mark.parametrize("partial_role", ["finder", "adjudicator"])
@@ -2027,3 +2031,232 @@ def test_r3_cap_runs_prescreen_and_pair_after_counting_stepup_legs(process_fixtu
     assert len(state["legs"]) == 2 and state["legs"][1]["header"]["role"] == "step-up implementer"
     assert [s["role"] for s in runtime.audit_started] == ["finder", "adjudicator"]
     assert runtime.captures[-2][1].startswith("🔬") and runtime.captures[-1][1].endswith("cap_reached")
+
+
+@pytest.mark.parametrize("unclean", [False, True])
+def test_r3_lump_first_defers_only_a_clean_series(process_fixture, unclean):
+    runtime = AuditRuntime()
+    if unclean:
+        runtime.landings[0]["confidence"] = "low"
+    assert R.start(audit_args("--lump", "first"), runtime=runtime) == 0
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["clean"] is not unclean
+    assert state["audit"]["verdict"] == ("GO" if unclean else "deferred")
+    assert len(runtime.audit_started) == (2 if unclean else 0)
+    assert state["prescreen"] and state["outcome"]["reason"] == "series_done"
+
+
+def test_r3_clean_has_no_silent_unknown_or_red_and_na_is_not_a_flag(process_fixture):
+    runtime = AuditRuntime()
+    state = R.validate_start(audit_args(), runtime)
+    screen = fake_prescreen(state, runtime)
+    assert R.series_clean(state, screen) is True
+    screen["sections"]["optional"] = {"status": "n/a", "detail": "No receipt is written"}
+    assert R.series_clean(state, screen) is True
+    screen["sections"]["optional"] = {"status": "unknown", "detail": "A read failed"}
+    assert R.series_clean(state, screen) is False
+    screen["sections"].pop("optional")
+    screen["sections"]["done_when_trace"]["items"][0]["result"] = "red"
+    assert R.series_clean(state, screen) is False
+    screen["sections"]["done_when_trace"]["items"][0]["result"] = "green"
+    for field, value in (("flags", [{"id": "C10", "status": "flag"}]), ("stops", [{"reason": "blocked"}])):
+        changed = {**state, field: value}
+        assert R.series_clean(changed, screen) is False
+    state["legs"][0]["addendum"] = addendum(confidence="low")
+    assert R.series_clean(state, screen) is False
+
+
+def test_r3_interim_wait_returns_audit_running_once_while_owner_continues_then_final(process_fixture, capsys):
+    runtime = AuditRuntime()
+    returns = []
+    args = R.parser().parse_args(["wait", "--series", "[ap:SERIES]", "--max", "0"])
+    def wait(role):
+        if role == "finder":
+            returns.append(R.wait(args))
+            assert capsys.readouterr().out.startswith("audit_running:")
+            returns.append(R.wait(args))
+            assert "Still running:" in capsys.readouterr().out
+    runtime.on_audit_wait = wait
+    assert R.start(audit_args("--overlap"), runtime=runtime) == 0
+    capsys.readouterr()
+    assert returns == [0, 2]
+    assert R.wait(args) == 0 and capsys.readouterr().out.startswith("series_done:")
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["interim_return"]["consumed"] is True
+    reports = [yaml.safe_load(R.yaml_fences(note)[0].body)["series_report"]
+               for _, name, note in runtime.captures if name.startswith("📊")]
+    assert [r["audit"]["verdict"] for r in reports] == ["running", "GO"]
+    assert reports[0]["clean"] is True
+
+
+def test_r3_an_uncollected_interim_return_is_consumed_once_even_after_final_publication(process_fixture, capsys):
+    runtime = AuditRuntime()
+    assert R.start(audit_args("--overlap"), runtime=runtime) == 0
+    capsys.readouterr()
+    args = R.parser().parse_args(["wait", "--series", "[ap:SERIES]", "--max", "0"])
+    assert R.wait(args) == 0 and capsys.readouterr().out.startswith("audit_running:")
+    assert R.wait(args) == 0 and capsys.readouterr().out.startswith("series_done:")
+
+
+@pytest.mark.parametrize("cause", ["low", "unknown", "red"])
+def test_r3_unclean_overlap_has_no_interim_report_or_return(process_fixture, monkeypatch, cause):
+    runtime = AuditRuntime()
+    if cause == "low":
+        runtime.landings[0]["confidence"] = "low"
+    else:
+        def screen(state, runtime, **kw):
+            result = fake_prescreen(state, runtime, **kw)
+            if cause == "red":
+                result["sections"]["done_when_trace"]["items"][0]["result"] = "red"
+            else:
+                result["sections"]["process"] = {"status": "unknown", "detail": "A read failed"}
+            return result
+        monkeypatch.setattr(R, "build_prescreen", screen)
+    assert R.start(audit_args("--overlap"), runtime=runtime) == 0
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["clean"] is False and "interim_return" not in state
+    assert len([name for _, name, _ in runtime.captures if name.startswith("📊")]) == 1
+
+
+def test_r3_deferred_audit_resume_runs_its_pair_and_appends_one_exact_supersession_line(process_fixture, monkeypatch):
+    runtime = AuditRuntime()
+    assert R.start(audit_args("--lump", "first"), runtime=runtime) == 0
+    store = R.SeriesStore("[ap:SERIES]")
+    first = store.read()
+    earlier, original = first["report"], runtime.notes[first["report"]]
+    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
+    args = R.parser().parse_args(["resume", "--series", "[ap:SERIES]", "--audit-deferred",
+                                  "--finder-agent", "new-finder", "--adjudicator-agent", "new-ruler"])
+    assert R.resume(args, runtime=runtime) == 0
+    assert R.owner(store, runtime=runtime) == 0
+    final = store.read()
+    assert final["audit"]["verdict"] == "GO" and final["report"] != earlier
+    assert [s["agent"] for s in runtime.audit_started] == ["new-finder", "new-ruler"]
+    line = f"Superseded by {final['report']}"
+    assert runtime.notes[earlier] == original + "\n\n" + line
+    assert len(runtime.started) == 1
+    # Recovery of the publication is idempotent even after the append succeeded.
+    R.complete_report_links(store, runtime, final["report"])
+    assert runtime.notes[earlier].splitlines().count(line) == 1
+    R.complete_report_links(store, runtime, "[ap:OTHER]")
+    assert runtime.notes[earlier] == original + "\n\n" + line
+    with pytest.raises(R.FormError, match="deferred"):
+        R.resume(args, runtime=runtime)
+
+
+def second_series_runtime(runtime):
+    runtime.series = "[ap:SECOND]"
+    runtime.notes["[ap:SECOND]"] = runtime.notes.pop("[ap:SERIES]")
+    runtime.child_rows["[ap:SECOND]"] = runtime.child_rows.pop("[ap:SERIES]")
+    h = R.parse_leg_header(runtime.notes["[ap:FIRSTL]"])["series_leg"]
+    h["series"] = 2
+    runtime.notes["[ap:FIRSTL]"] = R.leg_note(h, [])
+    return runtime
+
+
+def test_r3_lumped_second_covers_both_records_from_first_base_and_settles_the_first_deferral(process_fixture, capsys):
+    first_runtime = AuditRuntime()
+    first_runtime.landings[0]["new_facts"] = ["The first series boundary is stable"]
+    assert R.start(audit_args("--lump", "first"), runtime=first_runtime) == 0
+    first_store = R.SeriesStore("[ap:SERIES]")
+    first_store.update(lambda state: state.update(base="first-base"))
+    earlier = first_store.read()["report"]
+    original = first_runtime.notes[earlier]
+    runtime = second_series_runtime(AuditRuntime())
+    runtime.landings[0]["new_facts"] = ["The second series boundary is stable"]
+    args = audit_args("--lump-with", "[ap:SERIES]")
+    args.series = "[ap:SECOND]"
+    assert R.start(args, runtime=runtime) == 0
+    second = R.SeriesStore("[ap:SECOND]").read()
+    assert second["prescreen_run"]["base"] == "first-base"
+    assert "first-base" in runtime.notes["[ap:FINDER]"]
+    report = yaml.safe_load(R.yaml_fences(runtime.notes[second["report"]])[0].body)["series_report"]
+    assert report["series"]["base"] == "first-base" and report["series"]["lumped_with"] == "[ap:SERIES]"
+    assert [leg["series"] for leg in report["legs"]] == ["[ap:SERIES]", "[ap:SECOND]"]
+    assert len(report["pieces"]) == 6
+    assert [j["new_facts"][0] for j in report["judgment"]] == [
+        "The first series boundary is stable", "The second series boundary is stable"]
+    covered = first_store.read()
+    assert covered["audit"]["verdict"] == "GO"
+    assert covered["audit"]["covered_by"] == {"series": "[ap:SECOND]", "report": second["report"]}
+    assert first_runtime.notes[earlier] == original  # No write in the first report.
+    capsys.readouterr()
+    assert R.wait(R.parser().parse_args(["wait", "--series", "[ap:SERIES]", "--max", "0"])) == 0
+    assert "Audit covered by [ap:SECOND]" in capsys.readouterr().out
+    R.status(R.parser().parse_args(["status", "--series", "[ap:SERIES]", "--json"]))
+    assert json.loads(capsys.readouterr().out)["audit"]["covered_by"]["report"] == second["report"]
+    with pytest.raises(R.FormError, match="deferred"):
+        R.validate_start(args, second_series_runtime(AuditRuntime()))
+
+
+def test_r3_lumped_real_prescreen_restores_both_series_tests_and_lists_both_traces(relay_git):
+    root, git, commit = relay_git
+    commit("scripts/test_one.py", "def test_one():\n    assert 1\n")
+    base = commit("scripts/test_two.py", "def test_two():\n    assert 2\n")
+    first_head = commit("scripts/test_one.py", "def test_one():\n    assert 3\n")
+    second_head = commit("scripts/test_two.py", "def test_two():\n    assert 4\n")
+    one, two = plan(piece()), plan(piece("P2"))
+    for value in (one, two):
+        value["pieces"][0]["tests"] = []
+        value["pieces"][0]["done_when"] = [{"id": value["pieces"][0]["id"] + ".1", "kind": "review", "text": "Review this piece"}]
+    first = screen_state(root, base, first_head, one)
+    second = screen_state(root, first_head, second_head, two)
+    first["series"] = "[ap:FIRST]"
+    result = R.build_prescreen(second, ScreenRuntime(), records=[first, second], base=base)
+    blind = R.Path(result["paths"]["blind_worktree"])
+    assert (blind / "scripts/test_one.py").read_text().endswith("assert 1\n")
+    assert (blind / "scripts/test_two.py").read_text().endswith("assert 2\n")
+    assert [r["series"] for r in result["sections"]["done_when_trace"]["items"]] == ["[ap:FIRST]", "[ap:SERIES]"]
+    assert {r["path"] for r in result["sections"]["test_integrity"]["changes"]} == {
+        "scripts/test_one.py", "scripts/test_two.py"}
+
+
+def test_r3_base_test_node_ids_must_exist_at_the_base_not_just_the_file(relay_git):
+    root, git, commit = relay_git
+    base = commit("scripts/test_one.py", "def test_old():\n    assert 1\n")
+    head = commit("scripts/test_one.py", "def test_old():\n    assert 1\ndef test_new():\n    assert 2\n")
+    facts = R.git_facts(root, base, head=head, prescreen=True, test_paths=["scripts/test_*.py"],
+                        base_tests=["scripts/test_one.py::test_old", "scripts/test_one.py::test_new"])
+    assert facts.value["base_tests"] == ["scripts/test_one.py::test_old"]
+
+
+def test_r3_failed_findings_read_is_unknown_never_a_silent_complete_list(process_fixture):
+    runtime = AuditRuntime()
+    native = runtime.read
+    def read(handle):
+        if handle == "[ap:FINDER]" and "finder" in runtime.audit_waited:
+            raise OSError("The note is unavailable")
+        return native(handle)
+    runtime.read = read
+    assert R.start(audit_args(), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["outcome"]["reason"] == "check_failed: audit_partial"
+    assert any(flag["status"] == "unknown" for flag in state["flags"])
+    assert [s["role"] for s in runtime.audit_started] == ["finder"]
+
+
+def test_r3_a_slot_lost_during_the_native_edit_starts_no_auditor(process_fixture):
+    runtime = AuditRuntime()
+    runtime.replace_slots = lambda *a: False
+    assert R.start(audit_args(), runtime=runtime) == 3
+    assert R.SeriesStore("[ap:SERIES]").read()["outcome"]["reason"] == "check_failed: audit_slots"
+    assert not runtime.audit_started
+
+
+@pytest.mark.parametrize("matched", [True, False])
+def test_r3_native_slot_edit_is_only_three_replace_all_entries_and_checks_its_match_ledger(monkeypatch, matched):
+    import oc_common
+    seen = []
+    class Workflowy:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            pass
+        async def call(self, family, verb, params):
+            seen.append((family, verb, params))
+            return {"success": True, "edit_results": [{"matched": True}, {"matched": matched}, {"matched": True}]}
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", Workflowy)
+    replacements = dict(zip(R.AUDIT_TOKENS, ("base", "head", "[ap:SCREEN]")))
+    assert R.Runtime().replace_slots("[ap:FINDER]", replacements) is matched
+    assert seen == [("node", "edit", {"node_handle": "[ap:FINDER]", "diff": "none",
+        "note_edits": [{"search": token, "replace": value, "replace_all": True} for token, value in replacements.items()]})]

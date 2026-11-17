@@ -887,7 +887,7 @@ def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_fil
             files = git("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", *args).stdout.split("\0")
             stat = git("show", "--format=", "--stat", head).stdout.strip()
         files = [path for path in files if path]
-        pushed = git("rev-list", "--count", "HEAD", "--not", "--remotes").stdout.strip() == "0"
+        pushed = git("rev-list", "--count", head, "--not", "--remotes").stdout.strip() == "0"
         acceptance = {}
         for path in acceptance_files:
             content = snapshot(head, path)
@@ -911,6 +911,11 @@ def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_fil
                 path, separator, suffix = selection.partition("::")
                 for existing in sorted(base_paths):
                     if fnmatch.fnmatchcase(existing, path):
+                        if separator and existing.endswith(".py"):
+                            selector = ".".join(part.partition("[")[0] for part in suffix.split("::"))
+                            names = test_measures(existing, snapshot(previous_head, existing))["functions"]
+                            if not any(name == selector or name.startswith(selector + ".") for name in names):
+                                continue
                         selections.append(existing + (separator + suffix if separator else ""))
             facts.update(changed_tests=tests, restore_tests=[path for path in tests if path in base_paths],
                          remove_tests=[path for path in tests if path not in base_paths],
@@ -918,7 +923,7 @@ def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_fil
                          source_diff=git("diff", "--no-renames", previous_head, head, "--", ".",
                              *[f":(exclude,literal){path}" for path in tests]).stdout)
         return known(facts)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, SyntaxError) as exc:
         return Evidence("unknown", detail=f"Git read failed: {exc}")
 
 
@@ -1460,6 +1465,10 @@ class Runtime:
         value = json.loads(reply) if isinstance(reply, str) else reply
         if not isinstance(value, dict) or not value.get("success"):
             raise RuntimeError(f"Audit slot replacement was not acknowledged: {reply}")
+        edits = value.get("edit_results")
+        if not isinstance(edits, list) or len(edits) != len(replacements):
+            raise RuntimeError("The audit slot replacement's match ledger is unavailable")
+        return all(entry.get("matched") for entry in edits)
 
     def replace_slots(self, handle, replacements):
         return asyncio.run(self._replace_slots(handle, replacements))
@@ -1861,6 +1870,7 @@ def validate_start(args, runtime: Runtime) -> dict:
             "acceptance_baselines": (None if any(p["id"] == "P0" for p in parsed["pieces"])
                                      else acceptance_baselines(parsed, base)),
             "audit": {"verdict": "none"}, "prescreen": None,
+            "lumped_records": [prior] if args.lump_with else [],
             "done": [], "spills": {}, "pending": {}, "addenda": [], "flags": [],
             "cancel_requested": False, "ruling": None, "outcome": None, "report": None, "created": utc_now(),
             "ownerPid": None, "ownerStart": None,
@@ -1986,7 +1996,23 @@ def start(args, *, runtime: Runtime | None = None) -> int:
     return 0
 
 
+def report_records(state: dict) -> list[dict]:
+    return [*state.get("lumped_records", []), state]
+
+
 def report_payload(state: dict, outcome: dict) -> dict:
+    if state.get("lumped_records"):
+        # Project both records through the existing report writer, not a second
+        # report schema. The source series is kept on every combined row.
+        state = copy.deepcopy(state)
+        records = report_records(state)
+        state["legs"] = [{**leg, "source_series": record["series"]} for record in records for leg in record["legs"]]
+        state["plan"]["pieces"] = [{**piece, "source_series": record["series"]} for record in records
+                                   for piece in record["plan"]["pieces"]]
+        state["spills"] = {pid: sum(record["spills"].get(pid, 0) for record in records)
+                           for record in records for pid in record["spills"]}
+        state["flags"] = [{**flag, "series": record["series"]} for record in records for flag in record["flags"]]
+        state["base"] = (state.get("prescreen_run") or {}).get("base") or records[0]["base"]
     legs = []
     for leg in state["legs"]:
         value = leg.get("addendum") or {}
@@ -2005,21 +2031,28 @@ def report_payload(state: dict, outcome: dict) -> dict:
                      "calls": totals.get("calls"), "tokens": totals.get("tokens"), "landing": leg.get("landing", value.get("landing")),
                      "pieces_done": value.get("pieces_done"), "confidence": value.get("confidence"),
                      "flag": value.get("flag"), "head": facts.get("head"), "tests": tally,
-                     "checks": leg["checks"], "attempts": leg.get("attempts", []), "switches": leg.get("switches", [])})
+                      "checks": leg["checks"], "attempts": leg.get("attempts", []), "switches": leg.get("switches", [])})
+        if leg.get("source_series"):
+            legs[-1]["series"] = leg["source_series"]
     pieces = []
     for piece in state["plan"]["pieces"]:
         relevant = [leg.get("addendum") or {} for leg in state["legs"]
-                    if piece["id"] in (leg.get("addendum") or {}).get("pieces_done", [])]
+                    if piece["id"] in (leg.get("addendum") or {}).get("pieces_done", []) and
+                    (not piece.get("source_series") or leg.get("source_series") == piece["source_series"])]
         pieces.append({"id": piece["id"], "risk": piece["risk"], "spills": state["spills"].get(piece["id"], 0),
                        "confidence": relevant[-1]["confidence"] if relevant else None,
                        "done_when_unsure": [item for value in relevant for item in value["done_when_unsure"]],
                        "departures": sum(len(value["departures"]) for value in relevant),
-                       "step_up": piece["id"] in state["pending"], "verdict_findings": None, "departures_reversed": None})
+                        "step_up": piece["id"] in state["pending"], "verdict_findings": None, "departures_reversed": None})
+        if piece.get("source_series"):
+            pieces[-1]["series"] = piece["source_series"]
     judgment = []
     for leg in state["legs"]:
         if value := leg.get("addendum"):
             judgment.append({"leg": leg["leg"], **{field: value[field] for field in (
                 "new_facts", "dead_ends", "stale", "doubts", "departures", "flag_detail")}})
+            if leg.get("source_series"):
+                judgment[-1]["series"] = leg["source_series"]
     facts = state.get("series_git") or {}
     return {"series_report": {
         "series": {"program": state["program"], "unit": state["unit"], "n": state["n"],
@@ -2035,7 +2068,8 @@ def report_payload(state: dict, outcome: dict) -> dict:
         "audit": {"verdict": state["audit"]["verdict"], "confidence": state["audit"].get("confidence"),
                   "work_order_items": state["audit"].get("work_order_items", 0), "socket": state["audit"].get("socket")},
         "exit": {"reason": outcome["reason"], "detail": outcome["detail"]}, "series_result": state.get("series_result"),
-        "pending_hand_up": state["pending"], "then": state["options"].get("then") or ""}}
+         "pending_hand_up": state["pending"], "unstarted_step_ups": state.get("unstarted_step_ups", []),
+         "then": state["options"].get("then") or ""}}
 
 
 # @beacon[
@@ -2061,11 +2095,13 @@ def write_report(store: SeriesStore, runtime: Runtime, outcome: dict) -> str:
 def finish(store: SeriesStore, runtime: Runtime, reason: str, detail: str = "", code: int = 3) -> int:
     outcome = {"code": code, "reason": reason, "detail": detail}
     state = store.read()
-    facts = git_facts(state["options"]["worktree"], state["base"])
+    pinned = state.get("prescreen_run") or {}
+    facts = git_facts(state["options"]["worktree"], pinned.get("base") or state["base"], head=pinned.get("head"))
     def ending(current):
         current["series_git"] = facts.value if facts.status == "available" else None
         if facts.status == "unknown":
             current["flags"].append({"id": "git", "status": "unknown", "detail": facts.detail})
+            current["clean"] = False
         if code == 3:
             current.setdefault("stops", []).append({**outcome, "at": utc_now()})
             current["clean"] = False
@@ -2074,6 +2110,7 @@ def finish(store: SeriesStore, runtime: Runtime, reason: str, detail: str = "", 
     store.update(ending)
     try:
         handle = write_report(store, runtime, outcome)
+        complete_report_links(store, runtime, handle)
         store.update(lambda current: current.update(report=handle))
     except Exception as exc:
         # Preserve the intended exit, and the write failure, for a later re-attach.
@@ -2088,10 +2125,9 @@ AUDIT_TOKENS = ("‹relay:base›", "‹relay:head›", "‹relay:prescreen›")
 
 def findings_complete(note: str) -> bool:
     rows = list(heading_rows(note))
-    starts = [line for line, level, name in rows if level == 2 and name.casefold() in ("findings", "coverage")]
-    names = {name.casefold() for _, level, name in rows if level == 2}
-    return {"findings", "coverage"} <= names and not any(
-        line > min(starts) and re.search(r"\bPARTIAL\b", name, re.I) for line, _, name in rows)
+    starts = {name.casefold(): line for line, level, name in rows if level == 2 and name.casefold() in ("findings", "coverage")}
+    return {"findings", "coverage"} <= starts.keys() and not any(
+        line > min(starts.values()) and re.match(r"^(?:⚖️\s+)?PARTIAL\b", name, re.I) for line, _, name in rows)
 
 
 def verdict_title(name: str) -> dict | None:
@@ -2131,7 +2167,8 @@ def fill_audit_slots(store: SeriesStore, runtime: Runtime) -> int | None:
     progress = state["audit_progress"]
     if progress.get("slots_filled"):
         return None
-    replacements = dict(zip(AUDIT_TOKENS, (state["prescreen_run"]["base"], state["prescreen_run"]["head"], state["prescreen"])))
+    replacements = dict(zip(AUDIT_TOKENS, (state["prescreen_run"]["base"] or "unknown",
+                                         state["prescreen_run"]["head"] or "unknown", state["prescreen"])))
     if not progress.get("slots"):
         slots = {}
         # Read both before replacing anything; a missing token starts no auditor.
@@ -2155,7 +2192,8 @@ def fill_audit_slots(store: SeriesStore, runtime: Runtime) -> int | None:
                 return finish(store, runtime, "check_failed: audit_slots", f"The {role} socket is missing an audit slot token")
             # The daemon changes only these exact strings, preserving all other
             # live text even if the author edited it since our first read.
-            runtime.replace_slots(slot["handle"], replacements)
+            if runtime.replace_slots(slot["handle"], replacements) is False:
+                return finish(store, runtime, "check_failed: audit_slots", f"The {role} socket lost an audit slot token")
         slot["done"] = True
         store.update(lambda current: current.update(audit_progress=progress))
     progress["slots_filled"] = True
@@ -2229,14 +2267,24 @@ def run_audit_pair(store: SeriesStore, runtime: Runtime) -> int | None:
     if (terminal := wait_auditor(store, runtime, "finder")) is not None:
         return terminal
     state = store.read()
-    _, note = runtime.read(state["audit_sockets"]["finder"])
+    try:
+        _, note = runtime.read(state["audit_sockets"]["finder"])
+    except Exception as exc:
+        store.update(lambda current: current["flags"].append(
+            {"id": "audit", "status": "unknown", "detail": f"The findings note could not be read: {exc}"}))
+        note = ""
     if not findings_complete(note):
         store.update(lambda current: current["audit_progress"].update(partial="finder"))
         return finish(store, runtime, "check_failed: audit_partial", "The finder has not left complete Findings and Coverage")
     if (terminal := wait_auditor(store, runtime, "adjudicator")) is not None:
         return terminal
     state = store.read()
-    candidates = [(child, verdict_title(child["name"])) for child in runtime.children(state["options"]["audit"])]
+    try:
+        candidates = [(child, verdict_title(child["name"])) for child in runtime.children(state["options"]["audit"])]
+    except Exception as exc:
+        store.update(lambda current: current["flags"].append(
+            {"id": "audit", "status": "unknown", "detail": f"The verdict titles could not be read: {exc}"}))
+        candidates = []
     parsed = next(((child, title) for child, title in reversed(candidates) if title), None)
     if parsed is None:
         store.update(lambda current: current["audit_progress"].update(partial="adjudicator"))
@@ -2270,10 +2318,47 @@ def series_clean(state: dict, screen: dict) -> bool:
 
 
 # @beacon[
+#   id=oc-relay@complete_report_links,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Completes a deferred audit with one Superseded by line or settles a lumped first series through its own state and lock only.,
+# ]
+def complete_report_links(store: SeriesStore, runtime: Runtime, report: str) -> None:
+    """The only edits to prior evidence are the contract's two completion writes."""
+    state = store.read()
+    deferred = state.get("deferred_audit")
+    if deferred and not deferred.get("superseded_by") and state["audit"]["verdict"] in ("GO", "AMEND"):
+        earlier = deferred["report"]
+        line = f"Superseded by {report}"
+        _, note = runtime.read(earlier)
+        if line not in note.splitlines():
+            runtime.append(earlier, line)
+        store.update(lambda current: current["deferred_audit"].update(superseded_by=report))
+    if state["options"].get("lump_with") and state["audit"]["verdict"] in ("GO", "AMEND"):
+        prior = SeriesStore(state["options"]["lump_with"])
+        def covered(current):
+            current["audit"] = {**copy.deepcopy(state["audit"]),
+                                "covered_by": {"series": state["series"], "report": report}}
+        prior.update(covered)
+
+
+def interim_report(store: SeriesStore, runtime: Runtime) -> None:
+    state = store.read()
+    if not state.get("interim_return"):
+        outcome = {"code": 0, "reason": "audit_running", "detail": "The clean series audit is running"}
+        store.update(lambda current: current.update(
+            audit={"verdict": "running"}, interim_return={"outcome": outcome, "report": None, "consumed": False}))
+    state = store.read()
+    if not state["interim_return"]["report"]:
+        handle = write_report(store, runtime, state["interim_return"]["outcome"])
+        store.update(lambda current: current["interim_return"].update(report=handle))
+
+
+# @beacon[
 #   id=oc-relay@close_series,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Journals the series end runs the pre-screen and its audit route then publishes series_done or the audited cap_reached stop.,
+#   comment=Journals the pre-screen and audit route including clean deferral combined records the once-only interim return and audited cap completion.,
 # ]
 def close_series(store: SeriesStore, runtime: Runtime, *, reason="series_done", detail="The series reached its end", code=0) -> int:
     state = store.read()
@@ -2282,10 +2367,19 @@ def close_series(store: SeriesStore, runtime: Runtime, *, reason="series_done", 
                                                     audit_progress={}))
     state = store.read()
     if not state.get("prescreen_run"):
-        result = build_prescreen(state, runtime)
+        result = build_prescreen(state, runtime, records=report_records(state),
+                                 base=report_records(state)[0]["base"])
         store.update(lambda current: current.update(prescreen_run=result, prescreen=result["handle"],
                                                     clean=series_clean(current, result)))
     state = store.read()
+    if (state["options"].get("lump") == "first" and state["clean"]
+            and not state["options"].get("audit_deferred")):
+        store.update(lambda current: current.update(audit={"verdict": "deferred"}))
+        closing = state["closing"]
+        return finish(store, runtime, closing["reason"], closing["detail"], closing["code"])
+    if (state["options"].get("overlap") and state["clean"] and state["options"].get("audit")
+            and not state["audit_progress"].get("complete")):
+        interim_report(store, runtime)
     if state["options"].get("audit") and not state["audit_progress"].get("complete"):
         if (terminal := run_audit_pair(store, runtime)) is not None:
             return terminal
@@ -2298,6 +2392,8 @@ def print_report_head(state: dict) -> None:
     if outcome:
         print(f"{outcome['reason']}: {outcome['detail']}", flush=True)
         print(f"Series report: {state.get('report') or 'unknown'} · series {state['series']}", flush=True)
+        if covered := state.get("audit", {}).get("covered_by"):
+            print(f"Audit covered by {covered['series']} · report {covered['report']}", flush=True)
         if state.get("report_error"):
             print(state["report_error"], flush=True)
 
@@ -2720,13 +2816,25 @@ def rearm_line(series: str, maximum: float = 6900) -> str:
 #   id=oc-relay@wait,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Re-attaches to the series state and returns its report or a still-running rearm without owning a leg.,
+#   comment=Reattaches under the series lock to consume audit_running once then returns the final report or the ordinary still-running rearm.,
 # ]
 def wait(args, *, clock=time.monotonic, sleep=time.sleep) -> int:
     store = SeriesStore(args.series)
     deadline = clock() + args.max
     while True:
         state = store.read()
+        if (state.get("interim_return") or {}).get("report") and not state["interim_return"]["consumed"]:
+            claimed = []
+            def consume(current):
+                interim = current.get("interim_return") or {}
+                if interim.get("report") and not interim["consumed"]:
+                    interim["consumed"] = True
+                    claimed.append({**current, "outcome": interim["outcome"], "report": interim["report"]})
+            store.update(consume)
+            if claimed:
+                print_report_head(claimed[0])
+                return 0
+            continue
         # Publication is complete after capture (or after an explicit capture error).
         if state.get("outcome") and (state.get("report") or state.get("report_error")):
             print_report_head(state)
@@ -2748,13 +2856,16 @@ def status(args) -> int:
         result.append({"series": state["series"], "owner_alive": owner_alive(state), "current_leg": leg["leg"],
                        "session": leg["session"], "phase": leg["phase"], "last_landing": leg.get("landing") or
                        (leg.get("addendum") or {}).get("landing"),
-                       "last_check": leg["checks"][-1] if leg["checks"] else None, "outcome": state.get("outcome")})
+                       "last_check": leg["checks"][-1] if leg["checks"] else None, "outcome": state.get("outcome"),
+                       "audit": state["audit"]})
     if args.json:
         print(json.dumps(result[0] if args.series else result, ensure_ascii=False, indent=2))
     else:
         for row in result:
             print(f"{row['series']} · owner alive: {row['owner_alive']} · leg {row['current_leg']} · "
                   f"{row['phase']} · last landing: {row['last_landing']} · last check: {row['last_check']}")
+            if covered := row["audit"].get("covered_by"):
+                print(f"Audit covered by {covered['series']} · report {covered['report']}")
     return 0
 
 
@@ -2796,6 +2907,8 @@ def resume(args, *, runtime: Runtime | None = None) -> int:
     runtime = runtime or Runtime()
     store = SeriesStore(args.series)
     proposed = store.read()
+    if args.audit_deferred:
+        require(proposed["audit"]["verdict"] == "deferred", "--audit-deferred requires a deferred series audit")
     _, prompt = runtime.read(proposed["standing_prompt"]["ap"])
     refreshed_plan = parse_piece_block(prompt)
     standing_lines(prompt)
@@ -2830,6 +2943,10 @@ def resume(args, *, runtime: Runtime | None = None) -> int:
         state["ruling"] = args.ruling or state.get("ruling")
         state.pop("step_up_unavailable", None)
         state["options"]["audit_deferred"] = args.audit_deferred
+        if args.audit_deferred:
+            state["deferred_audit"] = {"report": state["report"]}
+            state["audit"] = {"verdict": "none"}
+            state["audit_progress"] = {}
         state.update(outcome=None, report=None, cancel_requested=False)
         state.pop("report_error", None)
         # A landed socket is re-read, never started again. Processed legs stay processed.
@@ -3040,7 +3157,7 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
 def prescreen(args, *, runtime: Runtime | None = None) -> int:
     """A standalone run reads one locked snapshot and never writes series state."""
     state = SeriesStore(args.series).read()
-    result = build_prescreen(state, runtime or Runtime(), base=args.base, head=args.head)
+    result = build_prescreen(state, runtime or Runtime(), base=args.base, head=args.head, records=report_records(state))
     print(f"Pre-screen: {result['handle']}")
     print(yaml.safe_dump({"paths": result["paths"]}, sort_keys=False), end="")
     return 0
