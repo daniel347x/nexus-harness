@@ -1052,11 +1052,13 @@
     const laterWords = reopened && submitted !== null && current.box.value !== submitted;
     const sameLiveVersion = laterWords && current?.edit?.record?.id === owned.captured?.record?.id
       && current.edit.record.rev === owned.captured.record.rev;
+    // Close an editor that still holds these words before settlement. Settlement gives a same-revision
+    // replacement its own record; doing that first would leave an unchanged reopen open.
+    if (current && current.editId === owned.editId && !laterWords) close();
     if (owned.captured?.record && !owned.versionChoice && !sameLiveVersion) {
       const host = owned.presentation || { edit: owned.captured, local: null, noteText: submitted ?? '', key: owned.key };
       settleEdit(host, owned.captured, submitted ?? '');
     }
-    if (current && current.editId === owned.editId && !laterWords) close();
     if (result?.keptVersionId || result?.outcome === 'keptBoth' || result?.outcome === 'merged') void loadVersions(owned.key);
   }
   function undo(open) {
