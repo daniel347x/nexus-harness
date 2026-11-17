@@ -1,10 +1,13 @@
 """Leg 25: a Claude stand yields only to actual period-zero consequences."""
 import copy
+import json
+from pathlib import Path
 import types
 
 import pytest
 
 import oc_allocator_loop as loop
+import oc_allocator_plan as plan
 from test_oc_allocator_loop import fixture, isolated, login_fixture, problem
 
 
@@ -149,3 +152,47 @@ def test_stand_preview_never_forces_a_real_login(fixture):
     pr, _ = stand_problem(fixture)
     pr["programs"][0]["preview_only"] = True
     assert loop._login_stand_losses(pr, solved(pr, "personal", 0), solved(pr, "third")) == []
+
+
+def test_stand_native_partial_period_counterexample_does_not_force(fixture, monkeypatch):
+    data = json.loads((Path(__file__).parent / "fixtures/allocator/loop/stand-partial-period.json").read_text())
+    state, _ = login_fixture(fixture, "claude")
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    saved.update(logins={"claude": "personal"}, running_accounts=["claude:personal"])
+    state["login_stands"] = {"claude": {
+        "selected": "personal", "since": fixture["now"] - data["stand_age_seconds"]}}
+    cells = fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"]["claude-opus-5-5@xhigh|implementers"]
+    for label in ("personal", "third"):
+        rate = data[f"{label}_points_per_seat_hour"]
+        cells[f"claude:{label}/weekly"].update(mean=rate, p90=rate)
+    pr, _ = problem(fixture, state)
+    # Reproduce the rejected proxy: a full continuous line does not fit.
+    probe = copy.deepcopy(pr["programs"][0])
+    probe.update(state="paused", hold=False, pinned_until=None, pinned_allocation=None)
+    probe["rule"]["hard"] = ["claude:third"]
+    probe["rule"]["lines"] = data["line_cap"]
+    assert loop.fill_program(pr, probe, loop.FillRoom(pr))["lines"] == 0
+    calls = []
+    def native(candidate, **kwargs):
+        answer = plan.solve(candidate, **kwargs)
+        calls.append(copy.deepcopy(answer))
+        return answer
+    install_solver(monkeypatch, native)
+    loop.apply_login_stands(pr, state, {"claude_default_for_new_work": "personal"})
+    fresh = {}
+    answer = loop.decide(pr, None, fresh_logins=fresh)
+    stand = pr["login_stability"]["claude"]
+    assert not stand["forced"] and stand["held"]
+    assert answer["decider"] == "solver" and len(calls) == 2
+    unheld, held = calls
+    for result, label in ((unheld, "third"), (held, "personal")):
+        row = result["programs"][0]
+        assert row["state"] == "running" and row["lines"] == data["line_cap"] and not row["wait"]
+        assert row["logins"]["claude"] == label
+    assert held["solver"]["forecasts"]["[ap:EXAMPLE]"][0]["primary_hours"] == pytest.approx(
+        data["held_primary_hours"])
+    assert unheld["solver"]["forecasts"]["[ap:EXAMPLE]"][0]["primary_hours"] == pytest.approx(
+        data["unheld_primary_hours"])
+    assert answer["programs"][0]["logins"]["claude"] == "personal"
+    assert fresh["[ap:EXAMPLE]"]["claude"] == "personal"
+    assert stand["comparison"]["losses"] == []

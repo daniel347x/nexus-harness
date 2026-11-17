@@ -1,0 +1,9 @@
+{
+  "description": "A full-line probe fails on personal, but the native solver keeps one line with positive partial-period work. Holding loses neither a line nor a wait.",
+  "personal_points_per_seat_hour": 1,
+  "third_points_per_seat_hour": 0.1,
+  "line_cap": 1,
+  "stand_age_seconds": 60,
+  "held_primary_hours": 5.3125,
+  "unheld_primary_hours": 6
+}
