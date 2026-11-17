@@ -1,0 +1,8 @@
+{
+  "source": "Sweep copy of the 2026-11-17T01-30-40.258768Z problem. Conversation view has just started on ChatGPT work; no sessions are observed yet. Claude personal is set to 99 percent with two points committed to isolate the hard cap.",
+  "now": 1794879040.258768,
+  "key": "[ap:6MU3WV]",
+  "words": "conversation view",
+  "login": "work",
+  "window": {"id": "claude:personal/weekly", "account": "claude:personal", "pool": "claude", "kind": "weekly", "scope": "account", "unit": "points", "limit": 100, "used": 99, "resets_at": 1795381199.896497, "seconds": 604800, "basis": "measured", "committed_p90": 2}
+}

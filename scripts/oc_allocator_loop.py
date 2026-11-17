@@ -590,10 +590,10 @@ def landing(w, now):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies unchanged measured rules and active-account hysteresis; explains each bucket step with its causal account balances and recent-burn landings for the later Extras pass.,
+#   comment=Applies measured rules with pause victims on observed or active accounts; retains admitted-account candidate limits and explains account-local bucket steps.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
-    """Apply bucket rules first; explain their account-local balances and burn."""
+    """Apply account-local pauses and buckets; keep candidate account limits."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     for w in windows:
@@ -626,7 +626,7 @@ def apply_rules(problem, state, *, hard_accounts=None):
     victims = {}
     for aid in sorted(hard | turn):
         candidates = [p for p in problem["programs"] if p["state"] == "running" and
-                      aid in (set(p["running_accounts"]) if "running_accounts" in p else program_accounts(p, windows))]
+                      aid in (set(p["running_accounts"]) if "running_accounts" in p else active_accounts(p, windows))]
         # Hard cap removes new commitments, lowest in the queue first.
         if candidates:
             targets = sorted(candidates, key=lambda p: (-p["queue_place"], p["key"]))
@@ -728,7 +728,6 @@ def apply_rules(problem, state, *, hard_accounts=None):
     if hard_accounts is not None:
         hard_accounts.update(hard)
     return problem
-
 
 
 def price_cell(p, seat, ladder):

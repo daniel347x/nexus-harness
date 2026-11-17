@@ -915,11 +915,12 @@ def test_turn_measured_threshold_and_rising(fixture, hours, old, pauses):
     w["used"] = .95 * w["limit"] * (elapsed_hours + hours) / width_hours
     state = seeded(fixture, running=True)
     state["programs"]["[ap:SECOND]"] = copy.deepcopy(state["programs"]["[ap:EXAMPLE]"])
+    for saved in state["programs"].values():
+        saved["running_accounts"] = [w["account"]]
     state["pools"][w["account"]]["ahead_hours_last"] = old
     p, _ = problem(fixture, state)
     assert bool(p["programs"][1]["rule"].get("pause")) == pauses
     assert not p["programs"][0]["rule"].get("pause")
-
 
 
 @pytest.mark.parametrize("basis", ["stale", "estimate"])
@@ -953,10 +954,10 @@ def test_window_watch_no_pause_no_increase(fixture, used, watch):
 @pytest.mark.parametrize("commit,pauses", [(0, False), (.001, True)])
 def test_hard_cap_at_one_hundred_not_ninety_five(fixture, commit, pauses):
     state = seeded(fixture, running=True)
+    state["programs"]["[ap:EXAMPLE]"]["running_accounts"] = [fixture["windows"][0]["account"]]
     fixture["prices"]["committed_p90"][fixture["windows"][0]["id"]] = commit
     p, _ = problem(fixture, state)
     assert (p["programs"][0]["rule"].get("pause") == "hard_cap") == pauses
-
 
 
 def test_program_cap_and_halt(fixture):
@@ -1216,6 +1217,35 @@ def test_sweep_relieving_an_active_limit_updates_the_pin_at_once(fixture, tmp_pa
         assert row["logins"].get("zai") == "main"
 
 
+@pytest.mark.parametrize("reason", ["hard_cap", "turn"])
+@pytest.mark.parametrize("active_on_fault", [False, True])
+def test_sweep_pause_victim_falls_back_to_active_accounts(fixture, reason, active_on_fault):
+    facts = json.loads(FIXTURE.with_name("sweep-victim-0130.json").read_text())
+    fixture["now"] = facts["now"]
+    free_preferred(fixture)
+    fixture["windows"][0].update(id="chatgpt:work/weekly", account="chatgpt:work",
+                                 resets_at=facts["now"] + 604800)
+    fault = facts["window"]
+    if reason == "turn":
+        fault["committed_p90"] = 0
+    fixture["windows"].append(fault)
+    p = fixture["programs"]["programs"][0]
+    # Both routes are admitted, but there are no observed running accounts.
+    chosen = copy.deepcopy(p["ladders"]["implementers"]["seats"][0])
+    chosen.update(agent="opus55-max", seat="claude-opus-5-5@max")
+    chosen["routes"] = [{"agent": chosen["agent"], "pool": "claude"}]
+    p["ladders"]["implementers"]["seats"].append(chosen)
+    state = seeded(fixture, running=True)
+    state["pools"] = {w["account"]: {"ahead_hours_last": 1000} for w in fixture["windows"]}
+    if reason == "turn":
+        state["pools"]["claude:personal"]["ahead_hours_last"] = 0
+    selected = ({**chosen, "account": "claude:personal", "lines": 1} if active_on_fault else
+                {**p["ladders"]["implementers"]["seats"][0], "account": "chatgpt:work", "lines": 1})
+    state["programs"][p["key"]].update(
+        seats={"implementers": [selected]},
+        logins={"claude": "personal"} if active_on_fault else {"chatgpt": facts["login"]})
+    pr, _ = problem(fixture, state)
+    assert (pr["programs"][0]["rule"].get("pause") == reason) is active_on_fault
 
 
 @pytest.mark.parametrize("projected,expected", [(89.999, 2), (90, 0)])
@@ -2995,13 +3025,14 @@ def test_hard_cap_pauses_lowest_first_not_every_program(fixture):
     state = seeded(fixture, running=True)
     state["programs"]["[ap:SECOND]"] = copy.deepcopy(state["programs"]["[ap:EXAMPLE]"])
     w = fixture["windows"][0]
+    for saved in state["programs"].values():
+        saved["running_accounts"] = [w["account"]]
     w["used"] = 99
     w["committed_p90"] = 2
     fixture["prices"]["programs"]["[ap:SECOND]"]["committed_p90"] = {w["id"]: 2}
     pr, _ = problem(fixture, state)
     assert pr["programs"][1]["rule"].get("pause") == "hard_cap"
     assert not pr["programs"][0]["rule"].get("pause")
-
 
 
 def test_strict_never_sends_seat_or_audit_fields(fixture):
