@@ -123,6 +123,17 @@ def test_hard_cap_reserve_inflight_and_native_shortfall():
     assert kernel(window(used=49.9), [{"start": 0, "end": 3600, "mean": 50, "p90": 50}])["fits"]
 
 
+@pytest.mark.parametrize("pool", ["claude", "chatgpt"])
+def test_fix20_weekly_has_no_ninety_percent_watch_but_rolling_still_does(pool):
+    native = window(id=f"{pool}:main/weekly", pool=pool, account=f"{pool}:main", used=92)
+    profile = [{"start": 0, "end": 3600, "mean": .1, "p90": .2}]
+    assert kernel(native, profile)["fits"]
+    native.update(kind="rolling_5h", seconds=18000, resets_at=None)
+    assert kernel(native, profile)["rule"] == "window_watch"
+    native.update(kind="weekly", seconds=604800, resets_at=3600, used=100)
+    assert kernel(native, profile)["rule"] == "hard_cap"
+
+
 def test_reset_does_not_refund_same_period_or_charge_next():
     profile = [{"start": 0, "end": 3600, "mean": 50, "p90": 50},
                {"start": 3600, "end": 7200, "mean": 100, "p90": 100}]
@@ -328,7 +339,7 @@ def test_meter_replaces_older_estimated_ledger_calls():
 
 def test_window_watch_includes_pool_wide_and_scoped_limits():
     profile = [{"start": 0, "end": 30, "mean": 1, "p90": 1}]
-    assert kernel(window(used=95), profile)["rule"] == "window_watch"
+    assert kernel(window(used=95), profile)["fits"]
     assert kernel(window(used=95, scope="model"), profile)["rule"] == "window_watch"
     assert kernel(window(kind="rolling_5h", used=95, resets_at=None, seconds=18000), profile)["rule"] == "window_watch"
 

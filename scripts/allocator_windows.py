@@ -19,6 +19,22 @@ def number(value):
     return float(value) if type(value) in (int, float) and math.isfinite(value) else None
 
 
+# @beacon[
+#   id=allocator-windows@has_paced_line,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Identifies dated account windows with a paced line in either window vocabulary; the ninety-percent watch belongs only to the other windows.,
+# ]
+def has_paced_line(window):
+    """Share the dated-line distinction without consulting a burn projection."""
+    kind = window.get("kind")
+    dated_kind = kind in {"weekly", "monthly", "daily", "period", "cash_day"} or (
+        kind == "cash" and window.get("period") == "daily")
+    return (dated_kind and window.get("scope", "account") == "account" and
+            not window.get("opens_at_first_use") and not window.get("rolling") and
+            number(window.get("resets_at", window.get("reset"))) is not None)
+
+
 def _reset(value):
     value = number(value)
     return value if value is not None and value > 0 else None
@@ -155,6 +171,7 @@ def _finish(row, now):
     row["line_per_hour"] = (row["paced_room"] / ((row["reset"] - now) / 3600)
                             if row["paced_room"] is not None else None)
     row["would_hold_new_launches"] = bool(row["counts_as_room"] and row["period"] != "lifetime"
+                                          and not has_paced_line(row)
                                           and row["percent_used"] is not None and row["percent_used"] >= 90)
     return row
 

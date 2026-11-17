@@ -1,8 +1,8 @@
 """Stage 1 actuation: one steer, observed primary lines, and a launch dry run.
 
-The loop calls send_steer, count_lines and dry_run_start. Only format_steer owns
-the provisional wording (piece plan [ap:RR6EKJ] §3); Stage 2 replaces that
-formatter when the real contract locks. No function interrupts a session.
+The loop calls send_steer, count_lines and dry_run_start. The legacy decision
+adapter delegates wording to oc_allocator_loop.compose_steer, the one locked
+format owner. No function interrupts a session.
 
 program is an AP handle, or {"program": "[ap:ROOT]", "name": "program words"}.
 A decision is {"action": "throttle", "lines": 2, "why": "One sentence.",
@@ -63,54 +63,43 @@ def _lines(value) -> int:
 #   id=allocator-actuation@format_steer,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Owns the provisional allocator steer grammar, fill order and boundary wording; a test marker is first.,
+#   comment=Adapts only the six existing legacy actions to the locked compose_steer formatter with unchanged fill order and test marker; it never sends.,
 # ]
 def format_steer(program, decision) -> str:
-    """Format every provisional action; a test decision puts its marker first.
-
-    Lines and seats apply at each seat's next launch; an audit-only change
-    applies at the next wave boundary. An audit in a mixed change retains its
-    own explicit next-wave wording. Pause and stop are instructions to quiesce,
-    not session-control operations.
-    """
+    """Translate the six existing legacy actions, then delegate every wire field."""
+    from oc_allocator_loop import compose_steer
     handle, name = _program(program)
     name = name or str(decision.get("program_name") or "program").strip()
     action = decision["action"]
     why = str(decision["why"]).strip()
     if not why:
         raise ValueError("why must be a sentence in Dan's terms")
-    actions = {
-        "start": "start", "resume": "resume",
-        "pause": "pause (no new legs; running legs land)",
-        "stop": "stop (quiesce; never kill)",
-    }
-    if action in ("throttle", "hold"):
-        number = _lines(decision["lines"])
-        wording = f"{action} (lines {'allowed' if action == 'throttle' else 'held at'} {number})"
-    elif action in actions:
-        wording = actions[action]
-    else:
+    verbs = {"start": "run", "resume": "run", "throttle": "run", "hold": "run",
+             "pause": "pause", "stop": "stop"}
+    if action not in verbs:
         raise ValueError(f"unknown steer action: {action!r}")
-    detail = []
+    change = {"verb": verbs[action], "program": handle, "words": name, "why": why,
+              "look": decision.get("look") or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")}
+    if action in ("throttle", "hold") or "lines" in decision:
+        change["lines"] = _lines(decision["lines"])
+    if action == "hold":
+        change["held_by_dan"] = True
     if decision.get("detail"):
-        detail.append(str(decision["detail"]).strip())
-    seats = decision.get("seats") or {}
-    for role, choices in seats.items():
+        change["why"] += "; " + str(decision["detail"]).strip()
+    for role, choices in (decision.get("seats") or {}).items():
         choices = choices if isinstance(choices, list) else [choices]
-        entries = [f"{_lines(choice['lines'])} on {choice['seat']}" if "lines" in choice else str(choice["seat"])
-                   for choice in choices]
-        detail.append(f"{role}: " + ", then ".join(entries))
+        change.setdefault("seats", {})[role] = [
+            {"agent": choice.get("agent") or choice["seat"],
+             **({"lines": _lines(choice["lines"])} if "lines" in choice else {})} for choice in choices]
     audit = decision.get("audit_level")
     if audit:
         if audit not in ("thorough", "standard", "light"):
             raise ValueError("audit_level must be thorough, standard or light")
-        detail.append(f"audit {audit} from the next wave")
-    boundary = ("at the next wave boundary" if audit and not seats and "lines" not in decision
-                else "at each seat's next launch")
-    fields = ["🎛️ Allocator", f"{name} {handle}", wording]
-    fields.extend(detail)
-    fields.extend([f"applies {boundary}", f"why: {why}"])
-    return ("TEST: no action needed\n" if decision.get("test") else "") + " · ".join(fields)
+        change["audit_level"] = audit
+    for field in ("conductor", "until", "sensitive"):
+        if field in decision:
+            change[field] = decision[field]
+    return ("TEST: no action needed\n" if decision.get("test") else "") + compose_steer(change)
 
 
 def _utc() -> str:

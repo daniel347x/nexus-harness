@@ -108,31 +108,42 @@ def _cast_matches(seat, cast):
 #   id=oc-allocator-cockpit@seats,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compares recorded model and level before wrapper aliases; names actual seats behind generic role aliases and labels missing cast identities without inventing a difference.,
+#   comment=Shows only proven cast differences after normalizing role spellings; one unknown-comparison note covers the program and why --all retains every selected seat.,
 # ]
-def _seats(row, compiled):
-    """Show real differences, or the selected seat with an explicit unknown cast."""
+def _seats(row, compiled, *, all_seats=False):
+    """Separate proven changes from missing comparisons without hiding selected seats."""
     cast = compiled.get("cast", row.get("cast", []))
-    differences = []
+    differences, inventory, unknown = [], [], []
+    unreadable = False
+    norm = lambda role: " ".join(str(role).replace("_", " ").replace("-", " ").casefold().split())
     for role_local, selections in ((False, row.get("seats") or {}),
                                     (True, row.get("role_seats") or {})):
         for name, chosen in selections.items():
             ladder = (compiled.get("role_overrides", {}) if role_local else
                       compiled.get("ladders", {})).get(name, {})
             roles = [name] if role_local else ladder.get("roles", [])
-            own_cast = [s for s in cast if (s.get("role") or s.get("seat_role")) in roles]
+            own_cast = [s for s in cast if norm(s.get("role") or s.get("seat_role")) in {norm(r) for r in roles}]
             if not own_cast and ladder.get("strict"):
                 own_cast = ladder.get("seats", [])
             known_cast = [s for s in own_cast if s.get("agent") or
                           (s.get("seat") and s["seat"].partition("@")[0] not in ("None", "unknown"))]
+            inventory.append(f"{_words(name)}: " + ", ".join(_seat_text(s, name) for s in _rows(chosen)))
+            if not known_cast or len(known_cast) < len(own_cast):
+                unknown.append(name)
+                unreadable |= bool(own_cast)
+                continue
             changed = [s for s in _rows(chosen) if not _cast_matches(s, known_cast)]
             if changed:
-                differences.append(f"{_words(name)}: " + ", ".join(_seat_text(s, name) for s in changed) +
-                                   (" (cast unreadable)" if own_cast and not known_cast else
-                                    " (cast comparison unavailable)" if cast and not known_cast else ""))
-    if not differences:
-        return "as written" if cast or compiled.get("ladders") else "cast comparison unavailable"
-    return " and ".join(differences) + ("" if cast else " (cast comparison unavailable)")
+                differences.append(f"{_words(name)}: " + ", ".join(_seat_text(s, name) for s in changed))
+    text = " and ".join(inventory if all_seats else differences)
+    text = text or ("no proven seat changes" if unknown else "as written")
+    if unknown:
+        note = "cast comparison unavailable" + ("; some cast identities are unreadable" if unreadable else "")
+        if not all_seats:
+            target = json.dumps(_key(row)) if _key(row) else "PROGRAM"
+            note += f"; selected seats: why {target} --all"
+        text += f" ({note})"
+    return text
 
 
 def _finish(row):
@@ -304,10 +315,10 @@ def _note_lines(notes):
 #   id=oc-allocator-cockpit@dry_paragraph,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Summarizes observed-to-proposed changes in short sentences without repeating why lines; legacy prose keeps its facts with local timestamps and complete reasons remain above.,
+#   comment=Compares proposals with the shared observed-line projection rather than a saved serving cap; keeps short sentences and all legacy facts with local timestamps.,
 # ]
 def _dry_paragraph(allocation, compiled_index=None):
-    """Summarize proposals briefly; full reasons and login recommendations stay above."""
+    """Compare with observed lines on every call path; full reasons remain above."""
     proposals = []
     observed_any = False
     for row in allocation.get("programs") or []:
@@ -348,11 +359,15 @@ def _dry_paragraph(allocation, compiled_index=None):
 
 
 def _observation(row, compiled):
-    """Only saved observations count as facts in a nonacting view."""
+    """Prefer the saved observation count over the previous allocation's line cap."""
     if row.get("observed") is not None:
-        return row["observed"]
-    current = compiled.get("current") or {}
-    return {**current, "state": current.get("state", compiled.get("state"))}
+        observed = dict(row["observed"])
+    else:
+        current = compiled.get("current") or {}
+        observed = {**current, "state": current.get("state", compiled.get("state"))}
+    if observed.get("observed_lines") is not None:
+        observed["lines"] = observed["observed_lines"]
+    return observed
 
 
 def _would(row, observed):
@@ -646,7 +661,7 @@ def _find_program(program, allocation):
 #   id=oc-allocator-cockpit@why,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains a saved choice with its actual decider including rule-fill previews and causal readings; --all retains every reading without commands or writes.,
+#   comment=Explains proven seat changes and causal readings with the actual decider; --all exposes every selected seat and saved reading without commands or writes.,
 # ]
 def why(args):
     """Name the row's actual decider and causal readings; --all reaches every reading."""
@@ -669,7 +684,9 @@ def why(args):
               f" · {_wait_text(wait)}")
     print(f"Break-even: {row.get('break_even') or 'not recorded in this look'}")
     compiled = _program_index(record.get("compiled_programs") or record.get("problem") or {}).get(_key(row), {})
-    print("Seats different from cast: " + _seats(row, compiled))
+    show_all = getattr(args, "all", False)
+    print(("Selected seats: " if show_all else "Seats different from cast: ") +
+          _seats(row, compiled, all_seats=show_all))
     for name, block in (compiled.get("ladders") or {}).items():
         if block.get("strict"):
             print(f"Permitted {_words(name)}: strict keeps its cast as written")
@@ -798,13 +815,74 @@ def _price_text(tag):
 
 
 # @beacon[
+#   id=oc-allocator-cockpit@compiled_variant,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Recompiles one saved class or care variant through G2 and adds only recorded-context prices; ordinary what-if and efficient neighbors share this permission-authoritative path.,
+# ]
+def _compiled_variant(problem, statements, program_key, field, value, compiler, evaluator, context):
+    """Change one saved statement and let G2 own every resulting permission."""
+    if not statements:
+        return None
+    candidate, statements = copy.deepcopy(problem), copy.deepcopy(statements)
+    changed = next(p for p in candidate["programs"] if _key(p) == program_key)
+    root = changed.get("program")
+    if root and root in statements.get("programs", {}):
+        statements["programs"][root].setdefault("policy", {})[field] = value
+    else:
+        entry = next((q for q in statements.get("queue", {}).get("entries", [])
+                      if q.get("words") == changed.get("words")), None)
+        if entry is None:
+            return None
+        entry[field] = value
+    from oc_allocator import AGENTS_DIR
+    compiled = compiler.compile_programs(statements, {}, str(AGENTS_DIR))
+    updated = next((p for p in compiled["programs"] if
+                    (root and p.get("program") == root) or p.get("words") == changed.get("words")), None)
+    if updated is None:
+        return None
+    for name, setting in updated.items():
+        if name not in ("key", "program"):
+            changed[name] = copy.deepcopy(setting)
+    ratios = evaluator.option_ratios(changed, context)
+    for name, pricing in (ratios.get("prices") or {}).items():
+        changed.setdefault("prices", {}).setdefault(name, pricing)
+    levels = {row["audit_level"] for row in changed.get("options", [])}
+    changed.setdefault("options", []).extend(row for row in ratios.get("options", [])
+                                           if row["audit_level"] not in levels)
+    for seat, speed in (ratios.get("speed") or {}).items():
+        changed.setdefault("speed", {}).setdefault(seat, speed)
+    return candidate
+
+
+def _word_variants(problem, record, program_key, compiler, evaluator, context):
+    if not record.get("statements") or compiler is None:
+        return {}
+    original = next(p for p in problem["programs"] if _key(p) == program_key)
+    language = problem["language"]
+    variants = {}
+    for field, order in (
+            ("class", sorted(language["classes"], key=lambda name: language["classes"][name]["patience_hours"])),
+            ("care", sorted(language["care"], key=lambda name: -language["care"][name]["importance"]))):
+        index = order.index(original[field])
+        for adjacent in (index - 1, index + 1):
+            if 0 <= adjacent < len(order):
+                value = order[adjacent]
+                variant = _compiled_variant(problem, record["statements"], program_key, field, value,
+                                            compiler, evaluator, context)
+                if variant is not None:
+                    variants[f"{field}={value}"] = variant
+    return variants
+
+
+# @beacon[
 #   id=oc-allocator-cockpit@what_if,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Re-solves saved inputs with the current language solve budget and prices complete recorded casts; labels audit defaults and uses local human times without writes.,
+#   comment=Re-solves and prices saved choices then calls the solver efficient set with G2-recompiled neighbors; every selected seat and unavailable alternative stays visible without writes or commands.,
 # ]
 def what_if(args):
-    """Re-solve saved choices with today's solve budget, without rebuilding live inputs."""
+    """Price one saved counterfactual and its authoritative one-word neighbors."""
     _, record, allocation, path, _ = _latest(_directory())
     before = _find_program(args.program, allocation)
     if not before:
@@ -815,6 +893,7 @@ def what_if(args):
         print("what-if: use class=, care= or lines= with one value")
         return 2
     problem = _problem(record, path)
+    baseline_problem = copy.deepcopy(problem)
     context = copy.deepcopy(record.get("context") or record.get("evaluator_context") or {})
     if not problem or not context:
         print("what-if: the last look did not keep its problem and evaluator inputs; no live inputs were rebuilt")
@@ -824,6 +903,9 @@ def what_if(args):
         print("what-if: this program was observed but was not part of the recorded problem")
         return 2
     original_program = copy.deepcopy(changed)
+    evaluator = _gate("oc_allocator_price", "what-if", "G2")
+    if evaluator is None:
+        return 2
     if field in ("class", "care"):
         statements = copy.deepcopy(record.get("statements") or {})
         if not statements:
@@ -842,25 +924,13 @@ def what_if(args):
             except ValueError as error:
                 print(f"what-if: {error}")
                 return 2
-        root = changed.get("program")
-        if root and root in statements.get("programs", {}):
-            statements["programs"][root].setdefault("policy", {})[field] = value
-        else:
-            entry = next((q for q in statements.get("queue", {}).get("entries", [])
-                          if q.get("words") == changed.get("words")), None)
-            if entry is None:
-                print("what-if: the recorded statements do not identify this queued program")
-                return 2
-            entry[field] = value
-        from oc_allocator import AGENTS_DIR
-        compiled = compiler.compile_programs(statements, {}, str(AGENTS_DIR))
-        updated = next(p for p in compiled["programs"]
-                       if (root and p.get("program") == root) or p.get("words") == changed.get("words"))
-        # Replace compiled admission fields only. Keep rule state, all recorded
-        # prices and every input to the original look intact.
-        for name, setting in updated.items():
-            if name not in ("key", "program"):
-                changed[name] = copy.deepcopy(setting)
+        variant = _compiled_variant(problem, statements, _key(before), field, value,
+                                    compiler, evaluator, context)
+        if variant is None:
+            print("what-if: the recorded statements do not identify this queued program")
+            return 2
+        problem = variant
+        changed = next(p for p in problem["programs"] if _key(p) == _key(before))
     else:
         try:
             lines = int(value)
@@ -869,18 +939,6 @@ def what_if(args):
             return 2
         changed["hold_lines"] = lines
         changed.setdefault("rule", {})["lines"] = lines
-    evaluator = _gate("oc_allocator_price", "what-if", "G2")
-    if evaluator is None:
-        return 2
-    if field in ("class", "care"):
-        ratios = evaluator.option_ratios(changed, context)
-        for name, pricing in (ratios.get("prices") or {}).items():
-            changed.setdefault("prices", {}).setdefault(name, pricing)
-        levels = {row["audit_level"] for row in changed.get("options", [])}
-        changed.setdefault("options", []).extend(row for row in ratios.get("options", [])
-                                                  if row["audit_level"] not in levels)
-        for seat, speed in (ratios.get("speed") or {}).items():
-            changed.setdefault("speed", {}).setdefault(seat, speed)
     solver_name = "oc_allocator_plan" if allocation.get("decider") == "solver" else "oc_allocator_loop"
     solver = _gate(solver_name, "what-if", "G3" if solver_name.endswith("_plan") else "G1")
     if solver is None:
@@ -903,7 +961,7 @@ def what_if(args):
             for plan, (row, program) in zip(plans, pairs)]
     print(f"What if {before.get('words') or args.program} had {args.change}?"
           f" · same inputs as {_when(allocation.get('look'))} · nothing changed")
-    print(f"Decision: {_lines(after.get('lines', '?'))} · {_seats(after, changed)}"
+    print(f"Decision: {_lines(after.get('lines', '?'))} · {_seats(after, changed, all_seats=True)}"
           f" · why: {after.get('why', 'reason not recorded')}")
     for title, tag, plan, (row, program) in zip(("As recorded", "What if"), tags, plans, pairs):
         print(f"{title}: {_price_text(tag) if tag is not None else '0 lines; no active plan to price'}")
@@ -911,6 +969,22 @@ def what_if(args):
             source = "compiled program" if program.get("audit_level_fixed") or program.get("audit_level") else "language default"
             print(f"  Audit: {plan['audit_level']} ({source}; not recorded on the choice)")
     print("~ prior; ? unmeasured. All rates, windows, multipliers and time are the recorded look's inputs.")
+    efficient = getattr(solver, "efficient_set", None)
+    if allocation.get("decider") == "solver" and efficient is not None:
+        compiler = _gate("oc_allocator_compile", "what-if", "G2") if record.get("statements") else None
+        from oc_allocator_compile import LANGUAGE
+        neighbors = copy.deepcopy(baseline_problem)
+        neighbors.setdefault("language", copy.deepcopy(LANGUAGE)).setdefault("defaults", {})[
+            "solve_seconds"] = LANGUAGE["defaults"]["solve_seconds"]
+        variants = _word_variants(neighbors, record, _key(before), compiler, evaluator, context)
+        options = efficient(neighbors, _key(before), variants=variants)
+        print("Other one-word choices from the recorded look:")
+        for option in options:
+            consequence = option.get("consequence") or (
+                option.get("status", "unavailable") + ": " + option.get("reason", "not recorded"))
+            print(f"  {option['setting']}: {consequence} · apply: {option['command']}")
+        if not options:
+            print("  No distinct one-word choices were found.")
     return 0
 
 
@@ -941,7 +1015,7 @@ def correction(args):
 #   id=oc-allocator-cockpit@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Parses cockpit verbs with useful parent and per-verb help plus why --all for every saved reading; lazy gates still open no Workflowy client.,
+#   comment=Parses cockpit verbs with useful help and why --all for every saved reading and selected seat; lazy gates still open no Workflowy client.,
 # ]
 def main(argv=None):
     """Give each cockpit verb its own help description without importing its handler's dependencies."""
@@ -959,7 +1033,7 @@ def main(argv=None):
     show.set_defaults(handler=status)
     explain = command("why", "the setting, rule, reading and break-even of a recorded choice")
     explain.add_argument("program")
-    explain.add_argument("--all", action="store_true", help="show every saved reading, not just binding windows")
+    explain.add_argument("--all", action="store_true", help="show every saved reading and selected seat")
     explain.set_defaults(handler=why)
     counter = command("what-if", "re-solve the recorded problem; change nothing anywhere")
     counter.add_argument("program")

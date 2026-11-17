@@ -124,10 +124,7 @@ def epoch(value):
 
 
 def dated(window):
-    return (window.get("kind") in {"weekly", "monthly", "daily", "period", "cash_day"}
-            and window.get("scope", "account") == "account"
-            and not window.get("opens_at_first_use") and not window.get("rolling")
-            and number(window.get("resets_at")))
+    return importlib.import_module("allocator_windows").has_paced_line(window)
 
 
 def scoped_window(window):
@@ -236,7 +233,7 @@ def paced_room(window, end, now, aim):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins dated windows prices and all native debits; the existing overhead and eta classification separately identifies line-independent spend without removing it from credit or caps.,
+#   comment=Joins native debits and the existing overhead classification while retaining delivered sensitive-piece bindings beside current seats; no spend is removed from credit or caps.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -367,7 +364,9 @@ def build_problem(windows, programs, prices, state, now):
                       if any(str(role).casefold() == "conductor" for role in block.get("roles", []))})),
                  options=copy.deepcopy(measured.get("options", [])),
                  prices=native_prices,
-                 speed=copy.deepcopy(measured.get("speed", {})))
+                  speed=copy.deepcopy(measured.get("speed", {})))
+        if "sensitive" in saved:
+            p["current"]["sensitive"] = copy.deepcopy(saved["sensitive"])
         p["speed"] = {key: (value.get("value") if isinstance(value, dict) else value)
                       for key, value in p["speed"].items()}
         p["speed"] = {key: value if number(value) else 1.0 for key, value in p["speed"].items()}
@@ -722,7 +721,7 @@ def pool_state(w, now, cfg):
         **w, "enabled": w.get("enabled", True),
         "period": w.get("period", w.get("kind")), "remaining": w.get("remaining"),
         "percent_used": percent, "lands": landing(w, now), "aim": cfg["aim"],
-        "would_hold_new_launches": percent is not None and percent >= cfg["window_watch"] * 100,
+        "would_hold_new_launches": not dated(w) and percent is not None and percent >= cfg["window_watch"] * 100,
     }) or "unknown"
 
 
@@ -760,10 +759,10 @@ def overrun_seats(p, window, windows, saved):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies unchanged scope-local walls and six-hour gates while recording the windows behind pauses and line steps; human pool words share the POOLS display meaning.,
+#   comment=Applies scoped walls and unpaced watches while retaining causal readings and signed Conductor notice balances; line gates and the full p90 wall are unchanged.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
-    """Keep rules seat-local and record their causal readings without changing gates."""
+    """Keep scoped walls and line rules, with the contract's unpaced-only watch."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     watch_windows, hard_windows = [], []
@@ -782,7 +781,7 @@ def apply_rules(problem, state, *, hard_accounts=None):
         if dated(w):
             cell["unfilled"].append(unfilled(w, now, cfg["unfilled"]))
         readable = number(w.get("used")) and number(w.get("limit")) and w["limit"] > 0
-        if readable and w["used"] >= cfg["window_watch"] * w["limit"]:
+        if readable and not dated(w) and w["used"] >= cfg["window_watch"] * w["limit"]:
             if scoped_window(w):
                 watch_windows.append(w)
             else:
@@ -889,7 +888,12 @@ def apply_rules(problem, state, *, hard_accounts=None):
                       for w in windows if dated(w) and not window_stale(w, now) and w["account"] in binding_accounts
                       and saved.get("credit_rates", {}).get(w["id"], 0) > 0}
             delta = {wid: line_credit.get(wid, credit.get(wid, 0)) -
-                     line_baseline.get(wid, baseline.get(wid, 0)) for wid in total_delta}
+                      line_baseline.get(wid, baseline.get(wid, 0)) for wid in total_delta}
+            rule["overhead_balances"] = [
+                {"window": w["id"], "account": w["account"],
+                 "balance_hours": total_delta[w["id"]], "bucket_hours": cfg["credit_hours"]}
+                for w in windows if w["id"] in total_delta and
+                saved.get("overhead_seats", {}).get(w["id"])]
             rule["overhead_overruns"] = [
                 {"window": w["id"], "account": w["account"], "pool": w["pool"],
                  "seats": overrun_seats(p, w, windows, saved)}
@@ -1008,21 +1012,55 @@ def combined_p90(parts, rho):
 
 
 # @beacon[
+#   id=oc-allocator-loop@standing_allocation,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Completes standing seats through the existing saved-plan projection and observed line count; missing identities stay explicit rather than becoming invented seats or measured zero spend.,
+# ]
+def standing_allocation(p, current):
+    """Complete recorded standing work, not a new choice of admitted alternatives."""
+    from oc_allocator_cockpit import _plan
+    row = _plan({**current, "key": p["key"]}, p)
+    row["seats"] = fit_line_counts(row.get("seats") or {}, row.get("lines", 0))
+    unknown = []
+    for field in ("seats", "role_seats"):
+        for name, chosen in list((row.get(field) or {}).items()):
+            choices = chosen if isinstance(chosen, list) else [chosen]
+            known = [s for s in choices if s.get("seat") and
+                     s["seat"].partition("@")[0] not in ("None", "unknown")]
+            if len(known) < len(choices):
+                unknown.append(name)
+            if not known:
+                row[field].pop(name)
+            else:
+                row[field][name] = known if isinstance(chosen, list) else known[0]
+    option = next((o for o in p.get("options", []) if o["audit_level"] == row.get("audit_level")), {})
+    for name, block in p.get("ladders", {}).items():
+        factor = (row.get("lines", 0) if name == "implementers" else
+                  option.get("eta", {}).get(name, 0) * row.get("lines", 0) +
+                  p.get("overhead_seat_hours_per_hour", {}).get(name, 0))
+        if block.get("roles") and factor > 0 and not row["seats"].get(name):
+            unknown.append(name)
+    return row, sorted(set(unknown))
+
+
+# @beacon[
 #   id=oc-allocator-loop@FillRoom,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Seeds native commitments and working slots transactionally; each seat obeys only its canonical model or product limits while pool-wide walls still count every call.,
+#   comment=Seeds complete recorded standing work and explicit identity unknowns transactionally; unpaced watches stay scope-local and every applicable p90 wall still counts all work.,
 # ]
 class FillRoom:
-    """Reserve working seats and native costs, enforcing only applicable scopes."""
+    """Reserve complete standing facts and native costs, enforcing applicable scopes."""
 
     def __init__(self, problem):
         self.problem = problem
         self.used, self.own, self.counts, self.logins = {}, {}, {}, {}
         self.slots, self.account_choices = {}, {}
+        self.standing_unknowns = {}
         for p in problem["programs"]:
             if p["state"] == "running":
-                reserve_current(self, p, p["current"])
+                reserve_current(self, p, p["current"], complete=True)
         self.external_committed = {}
         for w in problem["windows"]:
             groups = [parts for (_program, wid), parts in self.own.items() if wid == w["id"]]
@@ -1033,6 +1071,7 @@ class FillRoom:
     def release(self, p):
         """Remove only this program before replacing its period-zero entry."""
         key = p["key"]
+        self.standing_unknowns.pop(key, None)
         self.own = {pair: parts for pair, parts in self.own.items() if pair[0] != key}
         self.slots = {pair: count for pair, count in self.slots.items() if pair[0] != key}
         self.account_choices = {pair: account for pair, account in self.account_choices.items() if pair[0] != key}
@@ -1044,7 +1083,7 @@ class FillRoom:
         self.logins = {pool: account for (_program, pool), account in sorted(self.account_choices.items())}
 
     def adopt(self, trial):
-        for name in ("used", "own", "counts", "logins", "slots", "account_choices"):
+        for name in ("used", "own", "counts", "logins", "slots", "account_choices", "standing_unknowns"):
             setattr(self, name, getattr(trial, name))
 
     def take(self, p, ladder, seat, hours, *, slots=1, extra=False):
@@ -1096,7 +1135,7 @@ class FillRoom:
                 if w["used"] + w.get("in_flight_p90", 0) + self.external_committed.get(
                         wid, 0) + total_high + reserve(w, now) > cfg["hard_cap"] * w["limit"]:
                     return False, w
-                if w["used"] >= cfg["window_watch"] * w["limit"]:
+                if not dated(w) and w["used"] >= cfg["window_watch"] * w["limit"]:
                     return False, w
                 if not dated(w):
                     if rolling_peak(w, total_mean, now, end) > w["limit"]:
@@ -1301,11 +1340,14 @@ def forced_accounts(p, windows=(), after=None):
 #   id=oc-allocator-loop@reserve_current,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Replaces standing native costs and working ladder or role slots and logins; dormant support choices take no slot and role overrides never disappear from the cap count.,
+#   comment=Replaces native costs and working slots with optional recorded-cast completion for standing work; dormant choices take no slot and missing identities remain explicit.,
 # ]
-def reserve_current(room, p, row):
-    """Replace native costs and actual working slots, including role overrides."""
+def reserve_current(room, p, row, *, complete=False):
+    """Replace work; complete only retained standing facts, never a new proposed cast."""
+    row, unknown = standing_allocation(p, row) if complete else (row, [])
     room.release(p)
+    if unknown:
+        room.standing_unknowns[p["key"]] = unknown
     hours = (room.problem["periods"][0]["end"] - room.problem["now"]) / 3600
     for wid, parts in cost_profile(p, row, room.problem["windows"], hours).items():
         room.own[(p["key"], wid)] = parts
@@ -1477,7 +1519,7 @@ def allocation_wait(p, windows, now, first_failure=None, *, patience_wait=None):
 #   id=oc-allocator-loop@fill_program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Refits admitted work unchanged with causal readings and shared allocation wait targets; names withdrawn seats and uses one rounded preferred-seat patience phrase.,
+#   comment=Refits admitted work with causal readings and shared wait targets; retained standing casts are completed for accounting while withdrawn seats and patience keep their existing meanings.,
 # ]
 def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
     """Refit work unchanged and share wait targets, admission reasons and rounded patience."""
@@ -1508,7 +1550,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                     if k in p["pinned_allocation"]})
         row["why"] = "Dan's undo pins the previous allocation for six hours"
         row["binding_windows"] = []
-        reserve_current(room, p, row)
+        reserve_current(room, p, row, complete=True)
         if fresh_logins is not None:
             fresh_logins.pop(p["key"], None)
         return row
@@ -1678,7 +1720,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
             row["lines"] = min(row["lines"], max(1, p["current"]["lines"]))
             row["why"] += "; its chosen account is on window watch or at its hard cap; no increase there"
         row["seats"] = fit_line_counts(row["seats"], row["lines"])
-        reserve_current(room, p, row)
+        reserve_current(room, p, row, complete=True)
     else:
         row.update(state="waiting", lines=0, wait=wait,
                    why=f"{p['class']} patience and {p['care']} care: {wait_words(wait)}")
@@ -1732,7 +1774,7 @@ def extras_pools(problem, room, rows):
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Offers unchanged buckets and Extras with native grant evidence and causal readings; next change names binding events and mixed-look previews make no real claims.,
+#   comment=Offers buckets and Extras with complete retained standing accounting and native grant evidence; next change names binding events and mixed-look previews make no real claims.,
 # ]
 def greedy_fill(problem, *, fresh_logins=None):
     """Fill unchanged claims and publish grant evidence, causal readings and relevant events."""
@@ -1815,7 +1857,7 @@ def greedy_fill(problem, *, fresh_logins=None):
                for wid, parts in full.items()):
             row["why"] += "; some seat rates are unmeasured, so their forecast cannot cut existing work"
         if not p.get("preview_only"):
-            reserve_current(room, p, row)
+            reserve_current(room, p, row, complete=True)
         fresh.pop(p["key"], None)  # Retained seats are not fresh login advice.
         raised.add(p["key"])
     for account, windows in available.items():
@@ -1920,14 +1962,14 @@ def summary_headline(rows, needs):
 #   id=oc-allocator-loop@compose_steer,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Composes the locked uppercase ALLOCATOR grammar by role with optional boundary fields; it never sends a message.,
+#   comment=Composes the one locked ALLOCATOR grammar by role and carries sensitive-piece payloads losslessly as JSON; it never sends a message.,
 # ]
 def compose_steer(change):
     """Canonical §6.8 change dictionary; parse_steer is its exact inverse.
 
     Required keys: verb, words, program, why, look (UTC minute string).
     Optional keys: lines, held_by_dan, seats (role expression -> agent rows),
-    audit_level, conductor, until. An omitted field means unchanged.
+    audit_level, conductor, until, sensitive. An omitted field means unchanged.
     """
     fields = ["🎛️ ALLOCATOR", change["verb"], f"{change['words']} {change['program']}"]
     if "lines" in change:
@@ -1944,6 +1986,9 @@ def compose_steer(change):
         fields.append(f"conductor {change['conductor']} at the next handoff")
     if "until" in change:
         fields.append("until " + change["until"])
+    if "sensitive" in change:
+        fields.append("sensitive: " + json.dumps(change["sensitive"], ensure_ascii=True,
+                                                sort_keys=True, separators=(",", ":")))
     return " · ".join([*fields, "why: " + change["why"], "look " + change["look"] + " UTC"])
 
 
@@ -1951,7 +1996,7 @@ def compose_steer(change):
 #   id=oc-allocator-loop@parse_steer,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Parses every locked steer verb and optional field back to the canonical change dictionary without acting on it.,
+#   comment=Parses every locked field including lossless sensitive-piece JSON back to the canonical change dictionary without acting on it.,
 # ]
 def parse_steer(line):
     match = re.fullmatch(
@@ -1990,6 +2035,8 @@ def parse_steer(line):
             change["conductor"] = field[10:-20]
         elif field.startswith("until "):
             change["until"] = field[6:]
+        elif field.startswith("sensitive: "):
+            change["sensitive"] = json.loads(field[11:])
         else:
             raise ValueError(f"unknown allocator field: {field}")
     return change
@@ -2015,7 +2062,8 @@ def can_act(state, p):
 
 def allocation_fields(row):
     return {k: copy.deepcopy(row.get(k)) for k in
-            ("lines", "seats", "role_seats", "audit_level", "final_audit", "logins")}
+            ("lines", "seats", "role_seats", "audit_level", "final_audit", "logins")} | (
+                {"sensitive": copy.deepcopy(row["sensitive"])} if "sensitive" in row else {})
 
 
 def seat_value(row, p, hours):
@@ -2073,7 +2121,7 @@ def keep_stable(row, p, cfg, now, *, windows=()):
 
 
 def change_for(row, p, now):
-    """Expand current roles; withdrawing an exception restores its parent choice."""
+    """Expand roles and carry the compiled sensitive payload, including a payload-only change."""
     before = p["current"]
     change = {"verb": "run", "program": p.get("program") or p["key"], "words": p["words"],
               "why": row["why"], "look": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M")}
@@ -2086,6 +2134,8 @@ def change_for(row, p, now):
         wait = row["wait"]
         change["until"] = (datetime.fromtimestamp(wait["until"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                            if number(wait.get("until")) else wait["for"])
+        if "sensitive" in row:
+            change["sensitive"] = copy.deepcopy(row["sensitive"])
         return change
     if row["lines"] != before.get("lines") or p.get("wait"):
         change["lines"] = row["lines"]
@@ -2120,12 +2170,18 @@ def change_for(row, p, now):
             change.setdefault("seats", {})[role] = [{k: s[k] for k in ("agent", "lines") if k in s} for s in chosen]
     if row["audit_level"] != before.get("audit_level") and p["care"] != "strict" and not p.get("audit_strict"):
         change["audit_level"] = row["audit_level"]
+    if "sensitive" in row and (
+            row["sensitive"] != before.get("sensitive") or
+            set(change) - {"verb", "program", "words", "why", "look"}):
+        change["sensitive"] = copy.deepcopy(row["sensitive"])
     return change if set(change) - {"verb", "program", "words", "why", "look"} else None
 
 
 def delivered_fields(row, p):
-    """A pricing choice in a strict block is not a delivered seat change."""
+    """Keep strict choices and an omitted sensitive field unchanged at delivery."""
     after, current = allocation_fields(row), p["current"]
+    if "sensitive" not in row and "sensitive" in current:
+        after["sensitive"] = copy.deepcopy(current["sensitive"])
     for ladder, block in p["ladders"].items():
         if block.get("strict"):
             if ladder in current["seats"]:
@@ -2245,15 +2301,15 @@ def record_action(record, path, action, *, execute):
 #   id=oc-allocator-loop@pool_login_room,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads marginal native pool room before buckets; model or product windows apply only when choosing work in that scope and never move unrelated new work.,
+#   comment=Reads room to the ninety-five-percent line after mean standing and new work for both providers; retains near-term p90 walls and unpaced scope-local watches without using forecasts or program buckets.,
 # ]
-def pool_login_room(problem, room, account, *, seat=None):
-    """Read pool room; an optional canonical seat includes its scoped windows."""
+def pool_login_room(problem, room, account, *, seat=None, new_work=None):
+    """Use the shared whole-pool aim test, never a forecast or one program's bucket."""
     now, cfg = problem["now"], problem["language"]["defaults"]
     windows = [w for w in problem["windows"] if w["account"] == account]
     label = account.split(":", 1)[1]
     reset = min((w["resets_at"] for w in windows if dated(w)), default=None)
-    blockers, positive = [], False
+    blockers, positive, readings = [], False, []
     for w in windows:
         if window_stale(w, now):
             positive = True              # Unmeasured room never refuses new work.
@@ -2270,34 +2326,40 @@ def pool_login_room(problem, room, account, *, seat=None):
                 w["used"] + w.get("in_flight_p90", 0) + high + reserve(w, now))
             if wall_room <= 0:
                 blockers.append((0, f"{label} reached its hard cap on {wid} after in-flight work, commitments and reserve"))
-            if w["used"] >= cfg["window_watch"] * w["limit"]:
+            if not dated(w) and w["used"] >= cfg["window_watch"] * w["limit"]:
                 blockers.append((1, f"{label} is on {cfg['window_watch']:.0%} window watch on {wid}"))
             if not dated(w):
                 end = problem["periods"][0]["end"]
                 if rolling_peak(w, room.used.get(wid, 0), now, end) >= w["limit"]:
                     blockers.append((0, f"{label} has no pool room in the rolling limit {wid}"))
-        paced = (w.get("paced_room") or [None])[0]
-        if dated(w) and number(paced):
-            if paced - room.used.get(wid, 0) <= 0:
-                blockers.append((2, f"{label} has no paced pool room left in {wid} this period"))
+        if dated(w) and number(w.get("used")) and number(w.get("limit")):
+            mean_new = (new_work or {}).get(wid, 0)
+            mean_new = mean_new if number(mean_new) else 0
+            available = cfg["aim"] * w["limit"] - w["used"] - reserve(w, now) - room.used.get(wid, 0) - mean_new
+            readings.append({"window": wid, "standing_mean": room.used.get(wid, 0),
+                             "new_work_mean": mean_new, "room_to_aim": available, "unit": w["unit"]})
+            if available <= 0:
+                blockers.append((2, f"{label} has no pool room to its {cfg['aim']:.0%} line in {wid}"
+                                 " after mean standing and new work"))
             else:
                 positive = True
     available = positive and not blockers
     expiry = login_expiry(windows, account)
     reason = (f"{label} has pool room" if available else
-              min(blockers, default=(3, f"{label} has no readable positive paced pool room"))[1])
+              min(blockers, default=(3, f"{label} has no readable positive pool room"))[1])
     return {"account": account, "label": label, "available": available,
-            "expiry": expiry, "reset": expiry if available and math.isfinite(expiry) else reset, "reason": reason}
+            "expiry": expiry, "reset": expiry if available and math.isfinite(expiry) else reset, "reason": reason,
+            "aim": cfg["aim"], "readings": readings, "unknown_standing": copy.deepcopy(room.standing_unknowns)}
 
 
 # @beacon[
 #   id=oc-allocator-loop@pool_login_targets,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Chooses the earliest login with pool room for new work; optional canonical seat scope cannot let Fable's allowance move the login's other models.,
+#   comment=Chooses the earliest login with mean room to its aim after complete standing work; optional canonical scope cannot let one model's allowance move unrelated work.,
 # ]
 def pool_login_targets(problem, *, seat=None):
-    """Select pool-wide new work, or one model's work when explicitly supplied."""
+    """Select new work by the common aim-room reading; ChatGPT edges remain outside."""
     room = FillRoom(problem)
     states = {account: pool_login_room(problem, room, account, seat=seat) for account in sorted({
         w["account"] for w in problem["windows"] if w["pool"] in {"claude", "chatgpt"}})}
@@ -2318,12 +2380,13 @@ def login_reset(reset):
 #   id=oc-allocator-loop@login_pool_reason,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains the unchanged login comparison with both reset times in the labelled local zone or the selected login's refusing window; never assumes a later login resets first.,
+#   comment=Explains the actual aim-room comparison and both labelled local reset times or the refusing window; never substitutes a projection or assumes a later login resets first.,
 # ]
 def login_pool_reason(pool, selected, target, states):
-    """Explain the existing comparison with local display times, never change selection."""
+    """Explain the common mean-room target with its actual local reset comparison."""
     chosen = states[f"{pool}:{target}"]
-    target_words = f"{target} has pool room and resets at {login_reset(chosen['reset'])}"
+    target_words = (f"{target} has pool room to its {chosen.get('aim', .95):.0%} line after mean standing work"
+                    f" and resets at {login_reset(chosen['reset'])}")
     current = states.get(f"{pool}:{selected}")
     if selected == target:
         others = [row for account, row in states.items() if account.startswith(pool + ":") and
@@ -2524,10 +2587,10 @@ def remember_manager_notice(state, action):
 #   id=oc-allocator-loop@flush_manager_notices,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Sends one changed-set Manager message with local labelled times even for cleared legacy items; signatures and attempted-set recovery remain unchanged with no retry.,
+#   comment=Reports a changed recommendation after two consecutive looks or a five-percent credit-bucket margin for Conductor overruns; batches once and never resends an unchanged attempted set.,
 # ]
 def flush_manager_notices(record, path, state, history=(), *, crash=None):
-    """Diff the unchanged recommendation set and render its one message in local time."""
+    """Settle noisy observations before the existing once-only journal and sender."""
     from oc_allocator_cockpit import _local_times
     for action in history:
         if action["kind"] == "manager_notice":
@@ -2536,7 +2599,39 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
     last = last if isinstance(last, dict) and last.get("schema") == "allocator-manager-notice/1" else {}
     previous = last.get("recommendations")
     previous = previous if isinstance(previous, dict) else {}
-    current = record.get("manager_recommendations", {})
+    observed = record.get("manager_recommendations", {})
+    current = copy.deepcopy(previous)
+    prior = state.get("manager_notice_candidates") or {}
+    prior = prior if prior.get("schema") == "allocator-manager-candidates/1" else {}
+    pending = {}
+    now = record["look"]
+    for key in sorted(observed.keys() | previous.keys()):
+        target, old = observed.get(key), previous.get(key)
+        signature = target.get("signature") if target else None
+        if signature == (old.get("signature") if old else None):
+            continue
+        candidate = (prior.get("items") or {}).get(key) or {}
+        count = 1
+        if candidate and candidate.get("signature") == signature:
+            before = prior.get("look")
+            if before == now:
+                count = candidate["count"]
+            elif number(before) and now > before:
+                count = candidate["count"] + 1
+        kind = (target or old or {}).get("kind")
+        margin = (record.get("manager_notice_margins", {}).get(key) or {}).get(
+            "new" if target else "clear")
+        beyond_margin = kind == "overhead_notice" and number(margin) and margin >= .05
+        if count >= 2 or beyond_margin:
+            if target:
+                current[key] = copy.deepcopy(target)
+            else:
+                current.pop(key, None)
+        else:
+            pending[key] = {"signature": copy.deepcopy(signature), "count": count}
+    state["manager_notice_candidates"] = {
+        "schema": "allocator-manager-candidates/1", "look": now, "items": pending}
+    record["manager_notice_pending"] = copy.deepcopy(pending)
     new = sorted(current.keys() - previous.keys())
     changed = sorted(key for key in current.keys() & previous.keys()
                      if current[key]["signature"] != previous[key].get("signature"))
@@ -2567,12 +2662,18 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
         if crash:
             crash("after_manager_notice")
     # Per-item cockpit diagnostics and paragraphs keep the shared send's outcome.
-    for notice in current.values():
-        notice["receipt"] = copy.deepcopy(attempted.get("receipt") or {})
-        notice["result"] = copy.deepcopy(attempted.get("result") or {})
+    covered = False
+    for notice in observed.values():
+        reported = current.get(notice["key"])
+        matches = reported and reported["signature"] == notice["signature"]
+        notice["hysteresis_pending"] = not matches
+        notice["receipt"] = copy.deepcopy(attempted.get("receipt") or {}) if matches else {}
+        notice["result"] = copy.deepcopy(attempted.get("result") or {}) if matches else {}
         notice["sent_this_look"] = notice["key"] in new + changed
-        login_notice_problem(record, notice)
-    if not current and attempted.get("id"):
+        if matches:
+            covered = True
+            login_notice_problem(record, notice)
+    if not covered and attempted.get("id"):
         login_notice_problem(record, {**attempted, "pool": "allocator"})
 
 
@@ -2602,12 +2703,22 @@ def login_notice(record, path, action, known_ids, history=()):
 #   id=oc-allocator-loop@perform_overhead_notices,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps Conductor overrun needs-you lines current and collects every recommendation for the one per-look Manager batch; no per-program sender remains.,
+#   comment=Keeps Conductor overrun facts current and publishes signed margins against the existing one-day credit bucket for the shared hysteretic Manager batch.,
 # ]
 def perform_overhead_notices(record, path, problem, history, last):
     """Explain fixed spend every look; the shared batch owns delivery deduplication."""
     comparisons = record["overhead_comparisons"] = {}
     for p in problem["programs"]:
+        balances = {}
+        for balance in p["rule"].get("overhead_balances", []):
+            if number(balance.get("bucket_hours")) and balance["bucket_hours"] > 0:
+                balances.setdefault(balance["account"], []).append(
+                    balance["balance_hours"] / balance["bucket_hours"])
+        for account, fractions in balances.items():
+            key = "manager:overhead:" + p["key"] + ":" + account
+            record.setdefault("manager_notice_margins", {})[key] = {
+                "new": max(-value for value in fractions), "clear": min(fractions),
+                "basis": "fraction of the one-day credit bucket since the allocation baseline"}
         causes = {}
         for cause in p["rule"].get("overhead_overruns", []):
             combined = causes.setdefault(cause["account"], {**cause, "seats": []})
@@ -2634,7 +2745,7 @@ def perform_overhead_notices(record, path, problem, history, last):
 #   id=oc-allocator-loop@perform_login_switches,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Acts once per unchanged pool-room decision and collects its shared Manager recommendation; recurring moves keep distinct command identities and human reset and prior-attempt times are local and labelled.,
+#   comment=Acts once per common aim-room decision with complete standing facts and explicit unknowns; keeps ChatGPT edges and journals the same shared Manager recommendation with local human times.,
 # ]
 def perform_login_switches(record, path, problem, running, state, history, last, fresh_logins, hard, crash=None):
     """Program login choices are advice only; deduplication is the latest pool decision.
@@ -2664,11 +2775,22 @@ def perform_login_switches(record, path, problem, running, state, history, last,
                 record["allocation"]["needs_you"].append(login_line(action))
             login_notice(record, path, action, known, history)
     choices, pool_states = pool_login_targets(problem)
+    unknown = {key: names for value in pool_states.values()
+               for key, names in value.get("unknown_standing", {}).items()}
+    for key, names in sorted(unknown.items()):
+        words = next((p["words"] for p in problem["programs"] if p["key"] == key), key)
+        note = f"{words}: standing seat identity is unmeasured for {', '.join(names)}; no consumption is invented"
+        if note not in allocation["notes"]:
+            allocation["notes"].append(note)
     for pool, field in (("claude", "claude_default_for_new_work"), ("chatgpt", "chatgpt_active")):
         previous = latest.get(pool)
         comparison = {"selected": running.get(field), "target": choices.get(pool),
-                      "decision": "switch" if acting else "recommendation",
-                      "latest_action": previous["id"] if previous else None}
+                       "decision": "switch" if acting else "recommendation",
+                       "latest_action": previous["id"] if previous else None,
+                       "accounts": {account: {**copy.deepcopy(value),
+                                              "expiry": value["expiry"] if number(value["expiry"]) else None}
+                                    for account, value in pool_states.items()
+                                    if account.startswith(pool + ":")}}
         record.setdefault("login_comparisons", {})[pool] = comparison
         if pool not in choices:
             reasons = "; ".join(row["reason"] for account, row in pool_states.items()

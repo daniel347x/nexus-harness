@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import types
+from unittest.mock import patch as mock_patch
 
 import pytest
 
@@ -50,9 +51,39 @@ def problem(f, state=None):
     return p, state
 
 
-def run_fixture(f, tmp_path, *, state=None, **kwargs):
-    return loop.perform_look(f["windows"], f["programs"], f["prices"], f["running"],
-                             state if state is not None else seeded(f), tmp_path, f["now"], **kwargs)
+def prime_notice_observation(record, state, history=()):
+    """Delivery fixtures start after an identical prior observation, not a prior send."""
+    for action in history:
+        if action["kind"] == "manager_notice":
+            loop.remember_manager_notice(state, action)
+    last = state.get("last_manager_notice") or {}
+    old = last.get("recommendations") or {} if isinstance(last, dict) else {}
+    current = record.get("manager_recommendations") or {}
+    state["manager_notice_candidates"] = {
+        "schema": "allocator-manager-candidates/1", "look": record["look"] - 900,
+        "items": {key: {"signature": copy.deepcopy((current.get(key) or {}).get("signature")), "count": 1}
+                  for key in current.keys() | old.keys()
+                  if (current.get(key) or {}).get("signature") != (old.get(key) or {}).get("signature")}}
+
+
+def flush_settled_notices(record, path, state, history=(), **kwargs):
+    prime_notice_observation(record, state, history)
+    return loop.flush_manager_notices(record, path, state, history, **kwargs)
+
+
+def run_fixture(f, tmp_path, *, state=None, notices_settled=True, **kwargs):
+    """Most tests isolate allocation or delivery after notice eligibility has settled."""
+    saved = state if state is not None else seeded(f)
+    if not notices_settled:
+        return loop.perform_look(f["windows"], f["programs"], f["prices"], f["running"],
+                                 saved, tmp_path, f["now"], **kwargs)
+    flush = loop.flush_manager_notices
+    def settled(record, path, current_state, history=(), **options):
+        prime_notice_observation(record, current_state, history)
+        return flush(record, path, current_state, history, **options)
+    with mock_patch.object(loop, "flush_manager_notices", settled):
+        return loop.perform_look(f["windows"], f["programs"], f["prices"], f["running"],
+                                 saved, tmp_path, f["now"], **kwargs)
 
 
 def free_preferred(f):
@@ -160,7 +191,7 @@ def test_cash_day_landing_reuses_daily_burn_reader(fixture):
 @pytest.mark.parametrize("used,projections,expected", [
     (10, {"h1": 140, "h6": 110, "h24": 100}, "tight"),
     (10, {"h1": 110, "h6": 60, "h24": 50}, "on line"),
-    (91, {"h1": 50, "h6": 50, "h24": 50}, "tight"),
+    (91, {"h1": 50, "h6": 50, "h24": 50}, "free"),
     (10, {"h1": 50, "h6": 50, "h24": 50}, "free")])
 def test_display18_pool_words_match_pools_without_changing_gates(fixture, used, projections, expected):
     free_preferred(fixture)
@@ -326,7 +357,7 @@ def test_display18_manager_clear_times_are_local_without_rewriting_the_saved_ite
         with monkeypatch.context() as local:
             local.setenv("TZ", "America/New_York")
             time.tzset()
-            loop.flush_manager_notices(record, tmp_path / "look.json", state)
+            flush_settled_notices(record, tmp_path / "look.json", state)
             action = record["actions"][0]
             assert "Mon 16 Nov 21:45 EST" in action["text"] and "UTC" not in action["text"]
             assert action["changes"] == {"new": [], "changed": [], "cleared": ["old"]}
@@ -334,6 +365,62 @@ def test_display18_manager_clear_times_are_local_without_rewriting_the_saved_ite
             assert old["text"] == "The login resets at 2026-11-17 02:45:40 UTC."
     finally:
         time.tzset()
+
+
+def test_fix20_standing_work_completes_sparse_current_seats_from_cast(fixture):
+    free_preferred(fixture)
+    source = fixture["programs"]["programs"][0]
+    seat = source["ladders"]["implementers"]["seats"][0]
+    source["cast"] = [{**copy.deepcopy(seat), "role": "implementer"}]
+    state = seeded(fixture, running=True)
+    state["programs"][source["key"]].update(lines=3, seats={}, logins={"chatgpt": "personal"})
+    pr, _ = problem(fixture, state)
+    before = copy.deepcopy(pr)
+    room = loop.FillRoom(pr)
+    hours = (pr["periods"][0]["end"] - pr["now"]) / 3600
+    wid = fixture["windows"][0]["id"]
+    assert room.used.get(wid, 0) == pytest.approx(.1 * hours * 3)
+    assert room.counts["chatgpt"] == 3
+    assert pr == before
+    pr["programs"][0]["cast"] = []
+    unknown = loop.FillRoom(pr)
+    assert "implementers" in unknown.standing_unknowns[source["key"]]
+
+
+@pytest.mark.parametrize("pool,label", [("claude", "third"), ("chatgpt", "personal")])
+def test_fix20_login_uses_mean_room_to_ninety_five_not_period_pace(pool, label):
+    now = 1794883540
+    wid = f"{pool}:{label}/weekly"
+    window = {"id": wid, "account": f"{pool}:{label}", "pool": pool, "kind": "weekly",
+              "scope": "account", "limit": 100, "used": 92, "unit": "points",
+              "basis": "measured", "seconds": 604800, "resets_at": now + 86400,
+              "paced_room": [.1], "pace": {"projected_percent_at_reset": {"h1": 380, "h6": 250}}}
+    pr = {"now": now, "language": {"defaults": {"aim": .95, "hard_cap": 1, "window_watch": .9}},
+          "windows": [window], "programs": [], "periods": [{"end": now + 3600}], "seat_caps": {}}
+    room = loop.FillRoom(pr)
+    room.used[wid] = 2
+    assert loop.pool_login_room(pr, room, window["account"])["available"]
+    assert not loop.pool_login_room(pr, room, window["account"], new_work={wid: 1.1})["available"]
+    window["used"] = 100
+    assert not loop.pool_login_room(pr, room, window["account"])["available"]
+
+
+def test_fix20_full_looks_hold_a_login_notice_then_send_once(fixture, tmp_path, monkeypatch):
+    free_preferred(fixture)
+    fixture["running"]["chatgpt_active"] = "work"
+    state = seeded(fixture, running=True)
+    calls = []
+    monkeypatch.setattr(loop, "_launch", lambda args, text=None:
+                        calls.append((args, text)) or manager_result())
+    first, state, _ = run_fixture(fixture, tmp_path, state=state, notices_settled=False)
+    assert calls == [] and first.get("manager_notice_pending")
+    fixture["now"] += 900
+    second, state, _ = run_fixture(fixture, tmp_path, state=state, notices_settled=False)
+    assert len(calls) == 1 and "--manager" in calls[0][0]
+    assert any(a["kind"] == "manager_notice" for a in second["actions"])
+    fixture["now"] += 900
+    run_fixture(fixture, tmp_path, state=state, notices_settled=False)
+    assert len(calls) == 1
 
 
 def test_selected_entry_without_start_yields_pool_to_next(real_pace_fixture, tmp_path, monkeypatch):
@@ -1184,7 +1271,7 @@ def test_window_watch_no_pause_no_increase(fixture, used, watch):
     assert not p["programs"][0]["rule"].get("pause")
     fixture["windows"][0]["used"] = 95
     p, _ = problem(fixture, state)
-    assert p["programs"][0]["rule"]["watch"] == ["chatgpt:personal"]
+    assert bool(p["programs"][0]["rule"]["watch"]) == watch
 
 
 @pytest.mark.parametrize("commit,pauses", [(0, False), (.001, True)])
@@ -1871,6 +1958,46 @@ def test_steer_exact_inverse(change):
     assert "🎛️ ALLOCATOR · " in line
 
 
+def test_fix20_sensitive_payload_round_trips_without_rewriting_piece_names():
+    sensitive = {"pieces": ["U07", "piece · why: exact ✓"],
+                 "ladders": {"implementers": {"strict": True, "roles": ["implementer"],
+                             "seats": [{"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh"}]}},
+                 "audit_level": "thorough"}
+    change = {"verb": "run", "program": "[ap:EXAMPLE]", "words": "sensitive work",
+              "why": "The named piece keeps its compiled choices.", "look": "2026-11-17 06:00",
+              "sensitive": sensitive}
+    assert loop.parse_steer(loop.compose_steer(change)) == change
+
+
+def test_fix20_sensitive_only_change_reaches_the_steer(fixture):
+    pr, _ = problem(fixture, seeded(fixture, running=True))
+    p = pr["programs"][0]
+    row = {**loop.row_template(p), **copy.deepcopy(p["current"]), "state": "running",
+           "why": "A named piece is sensitive.",
+           "sensitive": {"pieces": ["U07"], "ladders": {}, "audit_level": "thorough"}}
+    change = loop.change_for(row, p, pr["now"])
+    assert change is not None and change["sensitive"] == row["sensitive"]
+    assert loop.parse_steer(loop.compose_steer(change))["sensitive"] == row["sensitive"]
+    p["current"].update(loop.delivered_fields(row, p))
+    assert loop.change_for(row, p, pr["now"] + 900) is None
+
+
+@pytest.mark.parametrize("deepseek_first", [False, True])
+def test_fix20_solver_preserves_shared_room_for_glm(fixture, deepseek_first):
+    pytest.importorskip("highspy")
+    import oc_allocator_compile as compiler
+    import oc_allocator_plan as planner
+    pr = shared_pool_fixture(fixture, deepseek_first)
+    pr["language"] = copy.deepcopy(compiler.LANGUAGE)
+    answer = planner.solve(pr, time_limit=30)
+    assert answer.get("schema") == "seat-allocation/2", answer
+    rows = {r["key"]: r for r in answer["programs"]}
+    assert rows["[ap:EXAMPLE]"]["lines"] == rows["[ap:SECOND]"]["lines"] == 3
+    assert rows["[ap:EXAMPLE]"]["logins"] == {"shared": "main"}
+    assert rows["[ap:SECOND]"]["logins"].get("deepseek_only") == "main"
+    assert "shared" not in rows["[ap:SECOND]"]["logins"]
+
+
 def test_dwell_and_payback(fixture):
     free_preferred(fixture)
     p, _ = problem(fixture, seeded(fixture, running=True))
@@ -2010,7 +2137,7 @@ def run_pool_login_decision(pr, data, tmp_path, monkeypatch, *, mode="dry_run", 
     monkeypatch.setattr(loop, "_launch", invoke)
     loop.perform_login_switches(record, tmp_path / "look.json", pr, data["running"], state,
                                 [], {}, data["fresh_logins"], set())
-    loop.flush_manager_notices(record, tmp_path / "look.json", state)
+    flush_settled_notices(record, tmp_path / "look.json", state)
     return record, calls
 
 
@@ -2077,16 +2204,17 @@ def test_pool_selector_does_not_require_program_login_advice(fixture, tmp_path, 
     assert record["actions"][0]["target"] == "third"
 
 
-@pytest.mark.parametrize("constraint", ["paced room", "standing pace", "commitment", "in flight",
+@pytest.mark.parametrize("constraint", ["aim room", "standing mean", "commitment", "in flight",
                                        "reserve", "watch", "another dated window"])
 def test_pool_selector_respects_each_native_pool_constraint(fixture, tmp_path, monkeypatch, constraint):
     pr, data = pool_login_fixture(fixture)
     data["fresh_logins"] = {"wrong advice": {"claude": "third"}}
     w = next(w for w in pr["windows"] if w["id"] == "claude:third/weekly")
-    if constraint == "paced room":
-        w["paced_room"] = [0]
-    elif constraint == "standing pace":
-        w["paced_room"] = [loop.FillRoom(pr).used[w["id"]]]
+    if constraint == "aim room":
+        w["used"] = .95 * w["limit"] - loop.reserve(w, pr["now"])
+    elif constraint == "standing mean":
+        booked = loop.FillRoom(pr).used[w["id"]]
+        w["used"] = .95 * w["limit"] - loop.reserve(w, pr["now"]) - booked / 2
     elif constraint == "commitment":
         w["committed_p90"] = 100
     elif constraint == "in flight":
@@ -2098,13 +2226,13 @@ def test_pool_selector_respects_each_native_pool_constraint(fixture, tmp_path, m
                               "used": 90, "paced_room": [None], "seconds": 18000,
                               "reserve_per_day": 0, "in_flight_p90": 0, "committed_p90": 0})
     else:
-        pr["windows"].append({**w, "id": "claude:third/monthly", "kind": "monthly", "paced_room": [0]})
+        pr["windows"].append({**w, "id": "claude:third/monthly", "kind": "monthly", "used": 95})
     record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
     assert len(calls) == 1
     assert record["actions"][0]["target"] == "personal"
     reason = record["actions"][0]["why"]
     assert ("window watch" if constraint == "watch" else
-            "hard cap" if constraint in {"commitment", "in flight", "reserve"} else "paced pool room") in reason
+            "hard cap" if constraint in {"commitment", "in flight", "reserve"} else "pool room to its 95% line") in reason
 
 
 def ruling2_fixture(fixture, used=91, scope="model:Fable"):
@@ -2181,9 +2309,9 @@ def test_ruling2_capped_fable_uses_withdrawn_seat_path(fixture, replacement):
         assert row["wait"]["reason"] == "window_watch"
 
 
-def test_ruling2_pool_wide_weekly_watch_holds_every_model(fixture):
+def test_ruling2_pool_wide_unpaced_watch_holds_every_model(fixture):
     _, state, _ = ruling2_fixture(fixture, used=0)
-    fixture["windows"][0]["used"] = 91
+    fixture["windows"][0].update(used=91, kind="rolling_5h", resets_at=None, seconds=18000)
     pr, _ = problem(fixture, state)
     p = pr["programs"][0]
     assert p["rule"]["watch"] == ["claude:third"]
@@ -2264,6 +2392,9 @@ def test_ruling3_only_scaling_spend_cuts_a_line(fixture, tmp_path, monkeypatch, 
     needs = [s for s in record["allocation"]["needs_you"] if "line-independent spend" in s]
     assert len(needs) == (1 if lines == 2 else 0)
     if needs:
+        margin = record["manager_notice_margins"]["manager:overhead:" + compiled["key"] + ":" + w["account"]]
+        assert margin["new"] == pytest.approx(8 / fixture["programs"]["language"]["defaults"]["credit_hours"])
+    if needs:
         assert all(s in needs[0] for s in (compiled["words"], w["account"], "claude-opus-5-5@max"))
 
 
@@ -2289,7 +2420,7 @@ def test_ruling3_manager_notice_is_sessionless_once_per_changed_overrun(fixture,
                    "allocation": {"mode": mode, "needs_you": []}}
     loop.perform_overhead_notices(next_notice, tmp_path / "changed-notice.json", changed,
                                  loop.attempted_actions(tmp_path), loop.latest_record(tmp_path, state))
-    loop.flush_manager_notices(next_notice, tmp_path / "changed-notice.json", state,
+    flush_settled_notices(next_notice, tmp_path / "changed-notice.json", state,
                                loop.attempted_actions(tmp_path))
     assert len(calls) == 2 and "claude-fable-5-2@max" in calls[-1][1]
 
@@ -2432,7 +2563,7 @@ def test_notice17_later_kinds_share_order_independent_changed_and_cleared_sets(t
         for key, text in values:
             loop.manager_notice(record, tmp_path / f"{at}.json",
                                 {"id": key, "key": key, "kind": "future_notice", "text": text})
-        loop.flush_manager_notices(record, tmp_path / f"{at}.json", state)
+        flush_settled_notices(record, tmp_path / f"{at}.json", state)
         return record
     look(1, [("one", "First recommendation"), ("two", "Second recommendation")])
     look(2, [("two", "Second recommendation"), ("one", "First recommendation")])
@@ -2476,7 +2607,7 @@ def test_notice17_failed_cleared_update_stays_visible_without_retry(tmp_path, mo
             loop.manager_notice(record, tmp_path / f"{at}.json",
                                 {"id": "future", "key": "future", "kind": "future_notice",
                                  "text": "Future recommendation"})
-        loop.flush_manager_notices(record, tmp_path / f"{at}.json", state)
+        flush_settled_notices(record, tmp_path / f"{at}.json", state)
         return record
     look(1, True)
     look(2, False)
@@ -2596,10 +2727,13 @@ def test_pool_selector_no_room_changes_nothing(fixture, tmp_path, monkeypatch):
     pr, data = pool_login_fixture(fixture)
     for w in pr["windows"]:
         if loop.dated(w):
-            w["paced_room"] = [0]
+            w["used"] = .95 * w["limit"] - loop.reserve(w, pr["now"]) + .01
     record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
     assert calls == [] and record["actions"] == []
-    assert all("no login with pool room" in line for line in record["allocation"]["notes"])
+    login_notes = [line for line in record["allocation"]["notes"]
+                   if line.startswith(("New Claude work", "ChatGPT"))]
+    assert len(login_notes) == 2
+    assert all("no login with pool room" in line for line in login_notes)
 
 
 @pytest.mark.parametrize("mode", ["dry_run", "acting"])
@@ -2637,7 +2771,7 @@ def test_login_moves_recur_over_two_weeks_and_an_inside_week_round_trip(fixture,
                 "mode": mode, "notes": [], "needs_you": [], "programs": []}}
             path = tmp_path / "looks" / f"{index}-{repeat}.json"
             loop.perform_login_switches(record, path, pr, running, state, history, {}, {}, set())
-            loop.flush_manager_notices(record, path, state, history)
+            flush_settled_notices(record, path, state, history)
             loop.atomic_json(path, record)
             history = loop.attempted_actions(tmp_path)
             state["last_look_at"] = pr["now"]
@@ -2679,7 +2813,7 @@ def test_login_move_can_return_after_a_no_switch_look(fixture, tmp_path, monkeyp
         loop.perform_login_switches(record, tmp_path / f"{index}.json", pr,
                                     {"claude_default_for_new_work": selected}, state,
                                     history, last, {}, set())
-        loop.flush_manager_notices(record, tmp_path / f"{index}.json", state, history)
+        flush_settled_notices(record, tmp_path / f"{index}.json", state, history)
         history += [a for a in record["actions"] if a.get("attempted")]
         last = record
     # The middle look clears the old recommendation; its return is a new update.
@@ -3240,9 +3374,9 @@ def test_pool_fixture_shared_models_never_double_count(fixture, monkeypatch, dee
 
 @pytest.mark.parametrize("deepseek_first", [
     False, pytest.param(True, marks=pytest.mark.xfail(strict=True, reason=(
-        "G3 criterion 3a must preserve shared room for GLM: G1 fills the DeepSeek program first "
-        "on the earlier-expiring shared subscription and leaves the later GLM program short; "
-        "do not change expiry-first route ordering.")))])
+        "The greedy fallback takes expiring shared room for DeepSeek before GLM; "
+        "the solver regression proves the global answer preserves both programs. "
+        "Keep the fallback's existing expiry-first route ordering.")))])
 def test_pool_fixture_shared_models_leave_glm_room(fixture, deepseek_first):
     pr = shared_pool_fixture(fixture, deepseek_first)
     rows = {r["key"]: r for r in loop.greedy_fill(pr)["programs"]}

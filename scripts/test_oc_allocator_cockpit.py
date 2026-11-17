@@ -352,6 +352,57 @@ def test_what_if_uses_recorded_inputs_without_writes(home, monkeypatch, look, ca
     assert "finishes ~" in text
 
 
+@pytest.mark.parametrize("have_statements", [True, False])
+def test_fix20_what_if_calls_efficient_set_with_authoritative_variants(
+        home, monkeypatch, look, capsys, have_statements):
+    language = copy.deepcopy(importlib.import_module("oc_allocator_compile").LANGUAGE)
+    look["decider"] = "solver"
+    record = saved_record(home, look)
+    record["problem"]["language"] = language
+    if not have_statements:
+        record["statements"] = {}
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    compiler = sys.modules["oc_allocator_compile"]
+    compiler.LANGUAGE = language
+    compiled = []
+    def compile_variant(statements, cast, agents_dir):
+        policy = statements["programs"]["[ap:VIEW]"]["policy"]
+        compiled.append(copy.deepcopy(policy))
+        return {"programs": [{"key": "[ap:VIEW]", "program": "[ap:VIEW]", "words": "Conversation view",
+                **copy.deepcopy(policy),
+                "ladders": {"implementers": {"roles": ["implementer"], "seats": [
+                    {"agent": "allowed-seat", "seat": "allowed-model@max"}]}},
+                "role_overrides": {"prompt author": {"ladder": "prompt_authors",
+                    "roles": ["prompt author"], "seats": [{"seat": "only-allowed@max"}]}}}]}
+    compiler.compile_programs = compile_variant
+    def efficient(problem, program, *, variants=None):
+        seen["efficient"] = copy.deepcopy((problem, program, variants))
+        if have_statements:
+            assert len(variants) == 4
+            for candidate in variants.values():
+                p = candidate["programs"][0]
+                assert p["ladders"]["implementers"]["seats"][0]["seat"] == "allowed-model@max"
+                assert p["role_overrides"]["prompt author"]["seats"] == [{"seat": "only-allowed@max"}]
+                assert p["prices"]["recorded"] == {"value": 1}
+            return [{"setting": "care=open", "status": "solved", "consequence": "One recorded alternative.",
+                     "command": 'oc.sh allocator set "[ap:VIEW]" care open'}]
+        assert variants == {}
+        return [{"setting": "care=open", "status": "unavailable", "reason": "needs a recompile through G2",
+                 "command": 'oc.sh allocator set "[ap:VIEW]" care open'}]
+    sys.modules["oc_allocator_plan"].efficient_set = efficient
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=3"]) == 0
+    text = capsys.readouterr().out
+    assert "efficient" in seen
+    assert len(compiled) == (4 if have_statements else 0)
+    assert "Other one-word choices" in text
+    assert ("One recorded alternative." if have_statements else "unavailable") in text
+    assert snapshot(home) == before
+
+
 def test_what_if_reads_sibling_problem_not_rebuilt_inputs(home, monkeypatch, look):
     record = saved_record(home, look)
     sibling = copy.deepcopy(record["problem"])
@@ -675,7 +726,7 @@ def test_0230_status_publish_and_why_share_the_grouped_note_block(
     assert note_rows(text) == expected
     assert len(note_rows(text)) == 42
     assert "conductor: conductor" not in text
-    assert "conductor: claude-opus-5-5@xhigh (cast unreadable)" in text
+    assert "some cast identities are unreadable" in text and "--all" in text
     if surface == "publish":
         assert note_rows(published[0]) == expected
         assert (home / "cockpit.txt").read_text() == published[0]
@@ -697,7 +748,7 @@ def test_no_look_status_also_deduplicates_notes(tmp_path, monkeypatch, capsys):
     ("claude-opus-5-5@xhigh", "opus55-xhigh", "as written"),
     ("claude-opus-5-5@max", "opus55-max", "conductor: claude-opus-5-5@xhigh"),
     ("claude-opus-5-5@max", "conductor", "conductor: claude-opus-5-5@xhigh"),
-    ("None@default", None, "conductor: claude-opus-5-5@xhigh (cast unreadable)")])
+    ("None@default", None, "no proven seat changes (cast comparison unavailable; some cast identities are unreadable; selected seats: why PROGRAM --all)")])
 def test_conductor_alias_shows_actual_seat_only_when_cast_does_not_match(cast_seat, cast_agent, expected):
     row = {"seats": {"conductor": {"agent": "conductor", "seat": "claude-opus-5-5@xhigh"}}}
     compiled = {"cast": [{"role": "Conductor", "agent": cast_agent, "seat": cast_seat}],
@@ -848,6 +899,74 @@ def test_direct_loop_render_uses_observed_state_when_compiled_programs_have_no_c
     assert "4 running, 1 waiting · dry run would leave 2 running, 3 waiting" in text
     assert "3 lines · would pause" in text
     assert "I would pause conversation view." in text
+
+
+@pytest.mark.parametrize("source", ["current", "row"])
+def test_fix20_paragraph_and_row_use_observed_two_not_saved_zero(display_0245, source):
+    f = display_0245
+    row = f["allocation"]["programs"][1]
+    program = f["programs"]["programs"][1]
+    saved = {"state": "running", "lines": 0, "observed_lines": 2}
+    program["current"] = copy.deepcopy(saved)
+    row.update(state="running", lines=1)
+    if source == "row":
+        row["observed"] = copy.deepcopy(saved)
+    before = copy.deepcopy(f)
+    paragraph = module()._dry_paragraph(f["allocation"], {program["key"]: program})
+    assert "I would run daemon fixes at 1 line instead of 2 lines." in paragraph
+    assert "instead of 0 lines" not in paragraph
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    line = next(line for line in text.splitlines() if line.startswith("daemon fixes · "))
+    assert "2 lines · would run 1 line" in line
+    assert "I would run daemon fixes at 1 line instead of 2 lines." in text
+    assert f == before
+
+
+def test_fix20_solver_seat_summary_shows_only_proven_differences(display_0245):
+    f = display_0245
+    f["allocation"]["decider"] = "solver"
+    row = f["allocation"]["programs"][0]
+    program = f["programs"]["programs"][0]
+    program["cast"] = [
+        {"role": "Conductor", "seat": "claude-opus-5-5@xhigh"},
+        {"role": "prompt_author", "seat": "claude-opus-5-5@max"},
+        {"role": "findings_auditor", "seat": "gpt-6.1-sol-fast@max"},
+        {"role": "implementer", "seat": "gpt-6.1-sol-fast@xhigh"}]
+    program["ladders"] = {
+        name: {"roles": roles} for name, roles in (
+            ("conductor", ["Conductor"]), ("prompt_authors", ["prompt author"]),
+            ("findings", ["findings auditor"]), ("implementers", ["implementer"]),
+            ("planners", ["planner"]), ("helpers", ["helper"]))}
+    row["seats"] = {
+        "conductor": {"agent": "opus55-xhigh", "seat": "claude-opus-5-5@xhigh"},
+        "prompt_authors": {"agent": "opus55-max", "seat": "claude-opus-5-5@max"},
+        "findings": {"agent": "sol61-fast-max", "seat": "gpt-6.1-sol-fast@max"},
+        "implementers": [{"agent": "sol61-max", "seat": "gpt-6.1-sol@max", "lines": 2}],
+        "planners": {"agent": "opus55-max", "seat": "claude-opus-5-5@max"},
+        "helpers": {"agent": "ds41go-flash", "seat": "deepseek-v4.1-flash@max"}}
+    before = copy.deepcopy(f)
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    line = next(line for line in text.splitlines() if line.startswith("seat allocator · "))
+    assert "implementers: sol61-max ×2" in line
+    for name in ("conductor:", "prompt authors:", "findings:", "planners:", "helpers:"):
+        assert name not in line
+    assert line.count("cast comparison unavailable") == 1
+    assert "--all" in line
+    assert f == before
+
+
+def test_fix20_why_all_keeps_unknown_selected_seats_reachable(home, look, monkeypatch, capsys):
+    record = saved_record(home, look)
+    row = record["allocation"]["programs"][0]
+    row["seats"] = {"helpers": {"agent": "ds41go-flash", "seat": "deepseek-v4.1-flash@max"}}
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    forbid_commands(monkeypatch)
+    assert module().main(["why", "[ap:VIEW]"]) == 0
+    text = capsys.readouterr().out
+    assert "helpers: ds41go-flash" not in text
+    assert text.count("cast comparison unavailable") == 1
+    assert module().main(["why", "[ap:VIEW]", "--all"]) == 0
+    assert "helpers: ds41go-flash" in capsys.readouterr().out
 
 
 @pytest.fixture

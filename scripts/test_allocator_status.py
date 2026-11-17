@@ -71,11 +71,13 @@ def test_report_and_render_show_every_window_and_binding(usage, ledger, db_path)
     assert all(a["id"] in text for a in report["accounts"])
 
 
-def test_watch_at_ninety_percent_is_display_only(usage, ledger, db_path):
+def test_dated_ninety_percent_does_not_advertise_a_watch(usage, ledger, db_path):
     usage["subscriptions"]["accounts"][0]["windows"][0]["used"] = 90
     report = module().build_status(usage, running(), now=NOW, ledger_path=db_path, ledger_settings=ledger)
     text = module().render_status(report)
-    assert "would hold new launches" in text
+    weekly = next(w for w in report["windows"] if w["id"] == "claude:personal/weekly")
+    assert not weekly["would_hold_new_launches"]
+    assert "would hold new launches" not in text
     assert "read-only" in text
     assert report["actions"] == []
 

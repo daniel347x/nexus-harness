@@ -2323,12 +2323,12 @@ def drop_fork_receipt(receipt: str) -> None:
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Shared socketless Manager fork doctrine: preserve FORK and native substitution anchors, fresh overlap routing and five bells; helpers follow the current DeepSeek default with the named company-facing exception. A quick fork worker's 🍴 Result and, on every route, a forklift's 🚜 Forklift receipt are local APs whose ID leads the final message, then ROUTE, then the Worker line. With receipt (pre-created by the call) the fork fills that AP in and creates none; without, it creates its own. A forklift's `oc.sh quick` line carries the job's --row. Forklifts write an inline Dan-facing Purpose at either birth and repeat it after that line; only full programs get Board rows.,
+#   comment=Shared socketless Manager fork doctrine: preserve FORK and native tool spelling including launch timeouts beside row guidance, fresh overlap routing and five bells; helpers follow the current DeepSeek default with the named company-facing exception. A quick fork worker's 🍴 Result and, on every route, a forklift's 🚜 Forklift receipt are local APs whose ID leads the final message, then ROUTE, then the Worker line. With receipt (pre-created by the call) the fork fills that AP in and creates none; without, it creates its own. A forklift's `oc.sh quick` line carries the job's --row. Forklifts write an inline Dan-facing Purpose at either birth and repeat it after that line; only full programs get Board rows.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
                         receipt: str | None = None) -> str:
-    """Shared socketless opening notes with runtime tool spelling, routing and the same five bell sentences.
+    """Shared socketless notes with runtime tool spelling even beside added launch guidance, and the same five bells.
     No socket or job is passed: the fork's assignment is the conversation up to its creating call, named by title
     and tool_use id. Quick results live in a local AP; a forklift prepares one launch or records its routing outcome,
     and whatever its route leaves one local receipt AP. `receipt` is that AP when the call pre-created it
@@ -2343,7 +2343,7 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         return (text.replace("the Claude Manager conversation", "the OpenCode Manager conversation")
                 .replace("role worker, Claude Code", "role worker, OpenCode")
                 .replace("Leave the Agent and SendMessage tools unused", "Leave the `subagent` tool unused (never for program work)")
-                .replace("(Bash `timeout` 300000)", "(the `shell` tool, `timeout: 300000`)")
+                .replace("Bash `timeout` 300000", "the `shell` tool, `timeout: 300000`")
                 .replace("one `node.edit` search/replace", "one `workflowy_node` (`verb: edit`) search/replace")
                 .replace("(`node.append_note`, then `node.edit`)", "(`workflowy_node`, `verb: append_note`, then `edit`)")
                 + " Use the tools you actually have: `workflowy_node` (`verb: read`/`edit`) and `workflowy_anchor` "

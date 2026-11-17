@@ -131,7 +131,8 @@ def test_running_conductor_envelope_reaches_compiler_and_cockpit(case, agents):
     display = cockpit._seats(selected, compiled)
     if case["expected_seat"] is None:
         assert "seat" not in cast[0] and not cast[0].get("routes")
-        assert display == "conductor: claude-opus-5-5@xhigh (cast unreadable)"
+        assert display.startswith("no proven seat changes (cast comparison unavailable;")
+        assert "some cast identities are unreadable" in display and "--all" in display
     elif case["expected_seat"] == "claude-opus-5-5@xhigh":
         assert cast[0]["routes"] == [{"agent": None, "pool": "claude"}]
         assert display == "as written"

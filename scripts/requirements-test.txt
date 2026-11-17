@@ -1,0 +1,5 @@
+# Script-side MCP adapter and usage-ledger test dependencies.
+pytest==9.1.1
+fastmcp==4.0.5
+mcp==2.2.0
+PyYAML>=6,<7

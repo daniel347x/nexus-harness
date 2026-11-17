@@ -601,10 +601,10 @@ def test_the_sub_session_stamp_reaches_seat_quick_from_its_own_flag(monkeypatch)
     monkeypatch.setattr(oc_seat, "start_manager_fork",
                         lambda **kw: (seen.append(kw), oc_seat.ManagerFork(NEW, CALL, True))[1])
     monkeypatch.setattr(sys, "argv", ["oc_seat.py", "--session", "227-a", "quick", "--fork-self", "--title", TITLE,
-                                      "--doorbell", "none"])
+                                      "--doorbell", "none", "--row", "IMPL.repair"])
     assert oc_seat.main() == 0
     assert seen == [{"title": TITLE, "forklift": False, "doorbell": "none", "variant": None,
-                     "allow_high_context": False, "model": None, "row": None}]
+                      "allow_high_context": False, "model": None, "row": "IMPL.repair"}]
     assert oc_seat.manager_session() == "227-a"
 
 
@@ -747,7 +747,8 @@ def test_the_native_note_names_the_actual_opencode_tools_and_not_the_claude_ones
         assert words not in text, words
     assert "context_status` measures you" in text            # the native occupancy tool is real, not the Claude one
     if forklift:
-        assert "(the `shell` tool, `timeout: 300000`)" in text
+        assert "(the `shell` tool, `timeout: 300000`; --row is the job's codebook row" in text
+        assert "Bash `timeout`" not in text
         assert "one `workflowy_node` (`verb: edit`) search/replace" in text
     assert text.endswith("never a native subagent for program work.")
 
@@ -795,6 +796,9 @@ def test_the_default_claude_note_is_not_touched_by_the_native_spelling():
     assert "the Claude Manager conversation" in text and "role worker, Claude Code" in text
     assert "Leave the Agent and SendMessage tools unused" in text
     assert "Use the tools you actually have" not in text and "`workflowy_anchor`" not in text
+    forklift = note(runtime="claude", forklift=True)
+    assert "(Bash `timeout` 300000; --row is the job's codebook row" in forklift
+    assert "the `shell` tool" not in forklift
 
 
 def test_the_native_start_receives_the_cli_modules_own_session_stamp(monkeypatch):
@@ -814,10 +818,11 @@ def test_seat_quick_reaches_the_native_leg_without_a_claude_host(monkeypatch):
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: pytest.fail("the native call read a Claude host"))
     monkeypatch.setattr(oc_doorbell, "identify_caller", lambda label: (None, None))
     monkeypatch.setattr(oc_seat, "wait_any", lambda *a, **k: 0)
-    monkeypatch.setattr(sys, "argv", ["oc_seat.py", "quick", "--fork-self", "--title", TITLE])
+    monkeypatch.setattr(sys, "argv", ["oc_seat.py", "quick", "--fork-self", "--title", TITLE, "--row", "IMPL.repair"])
     assert oc_seat.main() == 0
     assert seen and seen[0]["title"] == TITLE and seen[0]["forklift"] is False and seen[0]["doorbell"] is None
     assert seen[0]["environ"]["OPENCODE_SESSION_ID"] == "ses_quick_caller"
+    assert seen[0]["row"] == "IMPL.repair"
 
 
 @pytest.mark.parametrize("model", ["anthropic/claude-fable-5-2", "openai/gpt-6"])
@@ -825,7 +830,8 @@ def test_an_opencode_managers_fork_refuses_model_and_starts_nothing(monkeypatch,
     monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_quick_caller")
     monkeypatch.setattr(forks, "start", lambda **kw: pytest.fail("a refused --model reached the native fork"))
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: pytest.fail("the native call read a Claude host"))
-    monkeypatch.setattr(sys, "argv", ["oc_seat.py", "quick", "--fork-self", "--title", TITLE, "--model", model])
+    monkeypatch.setattr(sys, "argv", ["oc_seat.py", "quick", "--fork-self", "--title", TITLE, "--model", model,
+                                      "--row", "IMPL.repair"])
     with pytest.raises(SystemExit) as e:
         oc_seat.main()
     assert str(e.value) == (f"❌ --model {model}: an OpenCode Manager's fork keeps the Manager's model (--variant "
