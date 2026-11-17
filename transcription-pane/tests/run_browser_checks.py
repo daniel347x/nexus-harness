@@ -23,14 +23,14 @@ from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 BASELINE_SUITES = {f'conversation-baseline-{source}-{rows}': f'conversation-baseline.html?source={source}&rows={rows}'
                    for source in ('host-stored', 'host-replay', 'opencode', 'history') for rows in (531, 965, 1290)}
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
-          'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown', 'phone-table-widths',
-          'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-thinking', 'phone-glare', 'opencode-conversations',
-          'teams-break', 'diff-view', 'glimpse-view', 'boom-view', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
+          'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown', 'phone-table-widths', 'view-table-widths',
+          'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-quiet-hold', 'phone-thinking', 'phone-glare', 'help-modal', 'opencode-conversations',
+          'teams-break', 'paste-markdown', 'diff-view', 'glimpse-view', 'boom-view', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
           'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast',
           'opencode-managers', 'phone-opencode-managers', 'held-send', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'history', 'ribbon-sidebar', 'phone-programs-max',
           'pane-toggles', 'programs-return', 'empty-manager-offer', 'new-session-buttons', 'session-family-dropdown', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-manager-rows', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'history-marks', 'history-paths', 'sidebar-click-press', 'program-cards', 'phone-program-cards',
-          'refine-and-send', 'rounds-pill', 'rounds-map', 'rounds-pane', 'round-reads', 'rounds-list', 'read-aloud-next', 'desktop-item-stars', 'item-stars', 'starred-todo', 'item-stars-hold', 'item-stars-wheel', 'note-editor', 'note-writer', 'reply', 'reply-desktop', 'reply-send-hosts', 'reply-send-activity', 'message-in-view', 'conversation-notes', 'conversation-width',
-          'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation', 'view-size-source', 'old-program-menus', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'conversation-device') + tuple(BASELINE_SUITES)
+          'refine-and-send', 'u08-chain-focus', 'rounds-pill', 'rounds-map', 'rounds-pane', 'round-reads', 'captured-read-operations', 'rounds-list', 'rounds-messages', 'read-aloud-next', 'desktop-item-stars', 'item-stars', 'starred-todo', 'item-stars-hold', 'item-stars-wheel', 'note-editor', 'note-writer', 'reply', 'reply-desktop', 'reply-send-hosts', 'reply-send-activity', 'message-in-view', 'conversation-notes', 'conversation-width',
+          'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation', 'phone-rounds-timing', 'view-size-source', 'old-program-menus', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'conversation-device') + tuple(BASELINE_SUITES)
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -40,7 +40,7 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
 # The phone Manager fixtures await the native dialog close notification before checked release settles. Virtual time
 # can exhaust their unchanged wait before Chrome delivers that event; the existing real-frame driver observes it.
 NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers')
-CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'conversation-harness', 'conversation-faults', 'conversation-local-state') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES)
+CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES)
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.
@@ -48,23 +48,32 @@ CDP_OBSERVER_MS = {suite: 240000 if suite.endswith('-1290') else 120000 for suit
 # With the real chronological native start, three Following presenters still made native-outline
 # progress at the former 30 s cut (retained phase/requests/timings). Collect the unchanged fault trace.
 CDP_OBSERVER_MS['conversation-faults'] = 90000
+# U08 chain focus boots several actual editor documents and holds reads; the budget is collection room, not a product timeout.
+CDP_OBSERVER_MS['u08-chain-focus'] = 90000
+# The focused U10 matrix mounts two actual desktop editor/viewer pairs and a phone, then remounts one pane.
+CDP_OBSERVER_MS['captured-read-operations'] = 90000
 # This native 10k-item case already approached the old horizon before its previously
 # unobserved phone Following-to-end leg; collect that leg, not a faster API-return sample.
 CDP_OBSERVER_MS['conversation-baseline-host-replay-965'] = 180000
 # Suites with their own trusted-input CDP driver (a real mouse press held across a background redraw; a real divider drag
-# with real frames, which a ResizeObserver needs and virtual time does not give).
-CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs', 'old-program-menus': 'run_sidebar_click_browser.cjs'}
+# with real frames, which a ResizeObserver needs and virtual time does not give; View's table grips, which only a real
+# mouse drags: a scripted event never moves Chrome's resizer).
+CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs', 'old-program-menus': 'run_sidebar_click_browser.cjs', 'view-table-widths': 'run_sidebar_click_browser.cjs'}
+# Six real grip drags of seven mouse steps each, besides the width checks: collection room, not a product timeout.
+CDP_OBSERVER_MS['view-table-widths'] = 60000
 # Virtual time (ms) for a suite that waits longer than the default 16 s: read-aloud-next waits out auto-play's real
 # 5 s countdowns and its slow first syntheses on both devices; item-stars holds a finger down on ★ entries, half a
 # second a press; rounds-list holds on rows and their ⋯ menus on both devices; rounds-map reads a 660-row conversation
 # from ⤒ First down to its newest on both devices and waits out the phone's polls there; boom-view loads Boom alone and
-# View's actual page twice, then resizes the phone frame through four ⋯ geometries.
+# View's actual page twice, then resizes the phone frame through four ⋯ geometries; phone-viewer keeps Programs hidden
+# behind Chat for 12 s, then waits out the frame's 15 s list cadence on its return.
 VIRTUAL_MS = {'read-aloud-next': 200000, 'older-manager': 150000, 'boom-view': 40000,
-             'round-reads': 30000, 'phone-programs': 60000, 'item-stars': 45000, 'rounds-list': 30000, 'rounds-map': 45000}
+             'round-reads': 30000, 'phone-programs': 60000, 'item-stars': 45000, 'rounds-list': 30000, 'rounds-map': 45000,
+             'phone-viewer': 60000}
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
-                 'phone-paging-fling', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',
-                   'item-stars-hold', 'item-stars-wheel', 'conversation-device', 'held-send')
+                 'phone-paging-fling', 'phone-quiet-hold', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',
+                   'item-stars-hold', 'item-stars-wheel', 'conversation-device', 'held-send', 'phone-rounds-timing')
 
 
 def nexus_md_root():
@@ -128,7 +137,7 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual-markup suites including C13 source/scale and settled origin-local baselines on ephemeral HTTP with external receipts and finally-cleaned profiles; observer budgets are not product thresholds. Layout/read and native-dialog phone checks use real frames; the phone fixtures retain their true completion-marker requirement. Trusted-input suites keep their shared mouse driver. Sweeps day-old crash leftovers.,
+#   comment=Runs actual-markup suites including C13 source/scale, captured read-operation races and settled origin-local baselines on ephemeral HTTP with external receipts and finally-cleaned profiles; observer budgets are not product thresholds. Layout/read and native-dialog phone checks use real frames; the phone fixtures retain their true completion-marker requirement. Trusted-input suites keep their shared mouse driver. Sweeps day-old crash leftovers.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

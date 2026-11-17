@@ -330,3 +330,24 @@ def test_missing_health_continuity_is_unknown_not_a_gate_or_zero(warm):
     assert 'warm_counts' not in result
     text = queue.outcome_text(result, h.operation_id)
     assert 'WARNING: session continuity not reported' in text and '0 adopted' not in text
+
+
+def test_restart_record_keeps_only_the_backfill_counters(warm):
+    """The host's per-session built_through map never reaches the envelope or the journal row."""
+    h = warm
+    sessions = {f'cc-{n:05d}': n for n in range(3000)}
+    handler = h.client.handler
+    def health(method, params):
+        answer = handler(method, params)
+        if method == 'health' and h.phase != 'old':
+            answer['rows_backfill'] = {'status': 'running', 'error': None, 'remaining_sessions': 4,
+                                       'built_through': dict(sessions), 'unreadable': ['cc-1', 'cc-2']}
+        return answer
+    h.client.handler = health
+    result = invoke(h)
+    counters = {'status': 'running', 'error': None, 'remaining_sessions': 4, 'unreadable': 2}
+    assert result['service']['evidence']['rows_backfill'] == counters
+    assert row(h)['transition']['service']['evidence']['rows_backfill'] == counters
+    assert 'built_through' not in json.dumps(row(h))
+    assert restart_state.backfill_counters(None) is None
+    assert restart_state.backfill_counters('malformed') is None

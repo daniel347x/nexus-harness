@@ -147,3 +147,46 @@ def test_only_a_manager_its_fork_or_dan_s_own_terminal_relays_dan_s_ruling():
         assert oc_steer.voice(relays, True, "261")["sender"] is None            # `Dan rules: … (relayed by …)`
     assert oc_steer.voice(ADHOC, True, "261")["sender"] == ADHOC["label"]      # never Dan's (and refused: above)
     assert oc_steer.voice(ADHOC, False, "261")["sender"] == ADHOC["label"]
+
+
+@pytest.mark.parametrize("caller", [UNKNOWN, CONDUCTOR, MANAGER, WORKER, FORK])
+def test_allocator_voice_is_its_own_from_every_caller(caller):
+    v = oc_steer.voice(caller, False, None, allocator=True)
+    assert (v["sender"], v["under"], v["reply"]) == ("Seat allocator", None, None)
+    assert oc_steer.compose(TEXT, False, None, sender=v["sender"], reply=v["reply"]) == (
+        f"Seat allocator writes: {TEXT} (from Seat allocator, not Dan)")
+
+
+@pytest.mark.parametrize("text", [TEXT, "line one\nline two"])
+def test_allocator_label_round_trips_through_readers(text):
+    import oc_ask
+    import oc_history
+    message = f"Seat allocator writes: {text}" + ("\n\n" if "\n" in text else " ") + "(from Seat allocator, not Dan)"
+    head, tail = oc_steer.LABEL_HEAD.match(message), oc_steer.LABEL_TAIL.search(message)
+    assert head and tail
+    assert (head["sender"], head["kind"], head["dan"], tail["from"], tail["relay"], tail["reply"]) == (
+        "Seat allocator", "writes", None, "Seat allocator", None, None)
+    record = {"type": "attachment", "attachment": {"type": "queued_command", "prompt": message}}
+    assert oc_history.queued_message(record) == oc_claude_view.queued_message(record) == {
+        "text": message, "origin": "steer", "source_uuid": None}
+    assert oc_ask.question_of(message) == message
+
+
+def test_allocator_history_origin_is_a_steer_not_a_relay_or_human_input():
+    import oc_history
+    message = "Seat allocator writes: carry on (from Seat allocator, not Dan)"
+    record = {"type": "attachment", "attachment": {"type": "queued_command", "prompt": message}}
+    assert oc_history.queued_message(record)["origin"] == "steer"
+
+
+def test_allocator_rules_cli_is_refused_in_one_plain_line(monkeypatch, capsys):
+    import sys
+    monkeypatch.setattr(sys, "argv", ["oc.sh steer", "[ap:PROG01]", "--allocator", "--rules", "--file", "-"])
+    monkeypatch.setattr(oc_steer, "read_text_source", lambda *_: pytest.fail("must refuse before reading input"))
+    monkeypatch.setattr(oc_steer, "identify", lambda: pytest.fail("must refuse before caller lookup"))
+    with pytest.raises(SystemExit) as error:
+        oc_steer.main()
+    assert error.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == "REFUSED: --allocator cannot use --rules; the Seat allocator never speaks for Dan. Nothing sent.\n"
+    assert captured.err == ""

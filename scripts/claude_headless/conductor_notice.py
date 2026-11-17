@@ -28,6 +28,9 @@ import uuid
 
 from .manager_notice import bounded_notice, notice_value
 
+RESTART_STAMP = {'v': 1, 'kind': 'restart', 'sender': 'host', 'sender_kind': 'host'}
+"""The send stamp of every notice here (scripts/oc_stamp.py): a restart notice from the host, on either backend."""
+
 
 EXPIRY = 6 * 3600   # a notice that cannot be delivered for this long is recorded as expired, never sent late
 RETRY = 30          # the publication/notice outage cadence
@@ -229,7 +232,7 @@ class ConductorNotices:
             raise Retry('its running generation is still on the login the switch left; withheld until it ends')
         if session.record.get('state') != 'ready' or not session.record.get('initialized'):
             raise Retry('the Conductor is starting; the notice follows once it is ready', SOON)
-        await session.send(mid, entry['text'], entry['text'], steer=True)
+        await session.send(mid, entry['text'], entry['text'], steer=True, stamp=RESTART_STAMP)
         self.save(record['operation_id'], program, status='sent', sent_at=self.clock(), problem=None)
 
     async def deliver_opencode(self, operation_id, program, entry):
@@ -245,7 +248,7 @@ class ConductorNotices:
                     return 'sent'
                 if seen != 'missing':
                     return 'unknown'
-            code, item = opencode.prompt(sid, entry['text'], delivery='steer', id=mid)
+            code, item = opencode.prompt(sid, entry['text'], delivery='steer', id=mid, metadata={'stamp': RESTART_STAMP})
             if code == 404:
                 return 'gone'
             return 'sent' if code == 200 and isinstance(item, dict) and item.get('id') == mid else 'failed'

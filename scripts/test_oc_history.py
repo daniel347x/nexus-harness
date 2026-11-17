@@ -574,6 +574,8 @@ def test_export_then_rebuild_round_trips_v3_bodies_beside_v1_and_v2_ones(archive
     lines = export_lines(path)
     assert lines[0]['archive_version'] == 3
     for line in lines:
+        if line['type'] != 'session':
+            continue
         if line.get('key') == second:  # last copied by the version-1 archiver
             line['turns'], line['archive_version'] = v1(line['turns']), 1
             line['body_sha256'] = hashlib.sha256(h.compact(line['turns']).encode('utf-8')).hexdigest()
@@ -856,7 +858,8 @@ def test_export_complete_atomic_and_idempotent(archive_env, monkeypatch):
     assert head['month'] == '2026-10' and head['sessions'] == 2 and head['units'] == 1
     unit = lines[1]
     assert set(unit) == {'type', *h.UNIT_COLUMNS}
-    for line in lines[2:]:
+    assert {line['type'] for line in lines[2:]} == {'session', 'facts'}
+    for line in (line for line in lines[2:] if line['type'] == 'session'):
         assert set(line) == {'type', *h.SESSION_COLUMNS}
         assert isinstance(line['turns'], list)
         assert hashlib.sha256(h.compact(line['turns']).encode()).hexdigest() == line['body_sha256']
@@ -1888,7 +1891,8 @@ def test_prune_children_first_marks_only_after_delete_and_republishes_month(trim
     assert not result['failures'] and len(result['exports']['exported']) == 1
     assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (CC,)).fetchone()[0] is None
     assert export_lines(path)[0]['through'] > before
-    assert all(r['pruned_at'] is not None for r in export_lines(path) if r.get('key', '').startswith('opencode:'))
+    assert all(r['pruned_at'] is not None for r in export_lines(path)
+               if r['type'] == 'session' and r.get('key', '').startswith('opencode:'))
     assert body(e.con, OC) == before_body
 
 
@@ -2499,3 +2503,148 @@ def test_prune_source_changed_after_recheck_is_a_skip_without_original(trim_env,
     assert [s['key'] for s in result['skipped']] == [key] and 'changed since it was verified' in result['skipped'][0]['reason']
     assert [o['key'] for o in result['originals']] == [k for k in (OC, CC) if k != key]
     assert not any(method == 'forget' for method, _ in e.host.calls) or backend == 'opencode'
+
+
+# ---------------------------------------------------------------------------- the compact copy's telemetry rows
+
+def facts_of(con, key):
+    row = con.execute('SELECT version,codec,body,sha256 FROM facts WHERE key=?', (key,)).fetchone()
+    if row is None:
+        return None
+    raw = zlib.decompress(row['body'])
+    assert hashlib.sha256(raw).hexdigest() == row['sha256'] and row['codec'] == 'zlib-json'
+    return json.loads(raw)
+
+
+def telemetry_transcript(path):
+    command = 'cd /r && python3 -m pytest scripts/test_x.py -q ' + 'x' * 300   # longer than the 120-character preview
+    return jsonl(path, [
+        {**record('user', 'You are a QUICK WORKER (session x)'), 'uuid': 'u-1'},
+        {**assistant('msg_1', [{'type': 'tool_use', 'id': 'toolu_1', 'name': 'Bash', 'input': {'command': command}},
+                               {'type': 'tool_use', 'id': 'toolu_2', 'name': 'Edit',
+                                'input': {'file_path': '/r/a.py', 'old_string': 'a', 'new_string': 'b'}}]),
+         'uuid': 'a-1', 'timestamp': '2026-10-01T12:35:00.000Z'},
+        {**record('user', [{'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': 'ok'},
+                           {'type': 'tool_result', 'tool_use_id': 'toolu_2', 'content': 'ok'}]),
+         'uuid': 'r-1', 'timestamp': '2026-10-01T12:35:09.500Z'},
+        {**assistant('msg_2', [{'type': 'text', 'text': 'done'}]), 'uuid': 'a-2', 'timestamp': '2026-10-01T12:35:10.000Z'},
+        {**record('user', 'FOLLOW-UP from your conductor (session x): next'), 'uuid': 'u-2',
+         'timestamp': '2026-10-01T12:40:00.000Z'},
+    ]), command
+
+
+def test_the_compact_copy_keeps_turn_and_tool_rows_beside_an_unchanged_body(archive_env):
+    e = archive_env
+    _path, command = telemetry_transcript(e.path)
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    assert h.ARCHIVE_VERSION == 3 and h.valid_turns(body(e.con, CC))
+    assert [t['tools'][0]['preview'] for t in body(e.con, CC) if t.get('tools')][0] == h.compact({'command': command})[:120]
+    facts = facts_of(e.con, CC)
+    assert [(t['kind'], t['leg'], t['absorbed']) for t in facts['turns']] == [
+        ('launch', 1, 'first'), ('follow-up', 2, 'after-turn')]
+    calls = {c['call_id']: c for c in facts['tool_calls']}
+    assert json.loads(calls['toolu_1']['input'])['command'] == command      # the whole command, not the preview
+    assert (calls['toolu_1']['class'], calls['toolu_1']['class_rules']) == ('tests', 'tt0.5')
+    assert (calls['toolu_1']['started_at'], calls['toolu_1']['ended_at']) == (1790858100000, 1790858109500)
+    assert calls['toolu_2']['edited_paths'] == json.dumps(['/r/a.py'])
+    assert (calls['toolu_1']['waits_on_kind'], calls['toolu_1']['waits_on']) == (None, None)   # a test run waits on nothing named
+    assert facts['waits_rules'] == 'w1'
+    assert facts_of(e.con, OC)['turns'][0]['kind'] == 'launch'
+
+
+def test_the_compact_copy_alone_rebuilds_the_ledger_rows(archive_env):
+    """The proof: export, rebuild from the backups alone, and regenerate turns and tool_calls with no transcript."""
+    import usage_db_turns
+    e = archive_env
+    telemetry_transcript(e.path)
+    archive_and_export(e)
+    with e.path.open('rb') as stream:
+        from_transcript = usage_db_turns.claude_facts(stream, 'cc-' + UUID, e.sources.records[0])
+    e.path.unlink()   # trimmed: no transcript is left
+    result = h.rebuild(h.oc_history_settings.load().export_dir, e.tmp / 'rebuilt.sqlite3')
+    rebuilt = h.open_archive(result['path'], readonly=True)
+    try:
+        copied = facts_of(rebuilt, CC)
+        assert copied == facts_of(e.con, CC)
+        expected = usage_db_turns.rows_from_facts('cc-' + UUID, from_transcript, 'history')
+        assert usage_db_turns.rows_from_facts('cc-' + UUID, copied, 'history') == expected
+        row = rebuilt.execute('SELECT * FROM sessions WHERE key=?', (CC,)).fetchone()
+        facts, how = usage_db_turns.history_facts(rebuilt, CC, row)
+        assert how == 'history' and usage_db_turns.rows_from_facts('cc-' + UUID, facts, 'history') == expected
+        turns, calls = expected
+        assert [t['kind'] for t in turns] == ['launch', 'follow-up'] and {c['call_id'] for c in calls} == {'toolu_1', 'toolu_2'}
+    finally:
+        rebuilt.close()
+
+
+def test_an_old_backup_without_facts_rebuilds_and_the_trim_gate_ignores_them(archive_env):
+    e = archive_env
+    telemetry_transcript(e.path)
+    archive_and_export(e)
+    settings = h.oc_history_settings.load()
+    before = h.verified(CC, con=e.con, settings=settings, sources=e.sources)
+    path = h.export_path(settings, MS)
+    lines = export_lines(path)
+    assert [line['key'] for line in lines if line['type'] == 'facts'] == sorted([CC, OC])
+    write_export(path, [line for line in lines if line['type'] != 'facts'])   # as an older archiver wrote it
+    result = h.rebuild(settings.export_dir, e.tmp / 'old.sqlite3')
+    rebuilt = h.open_archive(result['path'], readonly=True)
+    try:
+        assert rebuilt.execute('SELECT count(*) FROM facts').fetchone()[0] == 0
+        assert data_rows(rebuilt)['bodies'] == data_rows(e.con)['bodies']
+    finally:
+        rebuilt.close()
+    e.con.execute('DELETE FROM facts')
+    assert h.verified(CC, con=e.con, settings=settings, sources=e.sources) == before
+
+
+def test_a_failed_compact_copy_never_fails_the_archive(archive_env, monkeypatch):
+    e = archive_env
+    import usage_db_turns
+    monkeypatch.setattr(usage_db_turns, 'claude_facts', lambda *a, **k: 1 / 0)
+    report = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    assert report['failed'] == 0 and facts_of(e.con, CC) is None and h.valid_turns(body(e.con, CC))
+
+
+def test_facts_backfill_gives_old_rows_their_copy_and_the_next_export_carries_it(archive_env):
+    e = archive_env
+    telemetry_transcript(e.path)
+    archive_and_export(e)
+    settings = h.oc_history_settings.load()
+    expected = {key: facts_of(e.con, key) for key in (CC, OC)}
+    gate = h.verified(CC, con=e.con, settings=settings, sources=e.sources)
+    e.con.execute('DELETE FROM facts')   # as archived before the facts table
+    assert h.export_archive(e.con, settings) == {'exported': [], 'failures': []}
+    report = h.backfill_facts(e.con, settings, sources=e.sources, batch=1)
+    assert (report['live'], report['written']) == (2, 2)
+    assert {key: facts_of(e.con, key) for key in (CC, OC)} == expected
+    assert json.loads(h.meta_get(e.con, 'export_stale_periods')) == ['2026-10']
+    exported = h.export_archive(e.con, settings)
+    assert len(exported['exported']) == 1 and json.loads(h.meta_get(e.con, 'export_stale_periods')) == []
+    lines = export_lines(h.export_path(settings, MS))
+    assert sorted(line['key'] for line in lines if line['type'] == 'facts') == sorted([CC, OC])
+    assert h.backfill_facts(e.con, settings, sources=e.sources) == {}   # idempotent: nothing left
+    assert h.verified(CC, con=e.con, settings=settings, sources=e.sources) == gate   # the trim gate never reads copies
+
+
+def test_facts_backfill_reads_the_full_original_when_the_live_source_changed(archive_env, monkeypatch):
+    import usage_db_turns
+    e = archive_env
+    telemetry_transcript(e.path)
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    settings = h.oc_history_settings.load()
+    copy = facts_of(e.con, CC)
+    e.con.execute('DELETE FROM facts')
+    with e.path.open('ab') as stream:   # the live transcript moved on: its witness no longer matches
+        stream.write(b'{"type":"user","uuid":"later","message":{"content":"more"}}\n')
+    folder = Path(settings.originals_dir) / '2026-10'
+    folder.mkdir(parents=True)
+    (folder / ('claude-cc-' + UUID + '.tar.gz')).write_bytes(b'')
+    reads = []
+    monkeypatch.setattr(usage_db_turns, 'original_facts',
+                        lambda path: reads.append(path.name) or {'cc-' + UUID: dict(copy)})
+    e.sources.infos[0]['time']['updated'] += 1   # OpenCode moved on too, and has no original
+    report = h.backfill_facts(e.con, settings, sources=e.sources)
+    assert (report['original'], report['no_source'], report.get('live', 0)) == (1, 1, 0)
+    assert facts_of(e.con, CC) == copy and facts_of(e.con, OC) is None
+    assert reads == ['claude-cc-' + UUID + '.tar.gz']

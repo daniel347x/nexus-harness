@@ -1,0 +1,33 @@
+{
+  "source": "looks/2026-11-16T22-00-21.482394Z.problem.json",
+  "now": 1794866421.4823935,
+  "key": "[ap:GRC9YD]",
+  "words": "daemon fixes",
+  "state": "running",
+  "observed_lines": 2,
+  "current": {
+    "audit_level": null,
+    "final_audit": false,
+    "last_steer_at": null,
+    "lines": 0,
+    "logins": {"claude": "third", "zai": "main"},
+    "role_seats": {},
+    "seats": {
+      "conductor": {"agent": "conductor", "seat": "claude-opus-5-5@xhigh"},
+      "implementers": [
+        {"agent": "quick-glm53sub-max", "lines": 2, "seat": "glm-5.3@max"}
+      ]
+    },
+    "since": 1794863279.483
+  },
+  "rule": {"extras": false, "hard": [], "lines": 1, "start_pools": [], "watch": []},
+  "running_accounts": ["claude:third", "zai:main"],
+  "readings": {
+    "claude_third_credit_hours": -0.029603250838598685,
+    "claude_third_paced_room": 1.1768166968655849,
+    "zai_credit_hours": 1.497491507349217,
+    "zai_paced_room": 1787.0751440565582,
+    "claude_third_lands": [63.5, 512.5],
+    "claude_work_lands": [165.6, 223.3]
+  }
+}

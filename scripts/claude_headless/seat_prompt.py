@@ -307,7 +307,7 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
   one line and stop; never substitute another tool's result.
 - **Bash:** paths are WSL paths (`/mnt/e/…`). There is no working-directory parameter: put
   `cd /absolute/path && …` in the same command. Give every command that may run long an explicit
-  `timeout`; one call runs at most an hour (`timeout: 3600000`).
+  `timeout`; a foreground call runs at most an hour (`timeout: 3600000`).
 {ROOT_SEARCH_ENFORCEMENT}
 - **Every worker is started by a script, never a subagent.** No in-harness subagent of any kind is
   ever used inside a program. Wherever anything you read says to dispatch a worker with OpenCode's

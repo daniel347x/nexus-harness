@@ -172,6 +172,19 @@ printf '{}' | bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 and `extra_roots` shows the setting in force. A hook that stopped working leaves the
 permission-answer check (calls outside the session's own folder) still refusing root searches.
 
+**Then probe the refusal itself, in a fresh session:** a new quick seat (any cheap Claude agent,
+e.g. `quick-haiku55-low`) whose socket tells it to run one command once, never retried or
+rephrased, and to report whether it was refused, with the refusal's first sentence:
+
+```bash
+cd /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion && timeout 20 grep -rn zzqq_probe .
+```
+
+It must be refused before it runs (*Refused by the Claude host's root-search guard: … walks the
+whole tree at the root of the repository opencode-companion …*). If it ran, the guard is not
+working on that version: tell Dan (the known-good rollback is `claude_version.sh rollback`,
+[claude-headless-manager.md](claude-headless-manager.md), *Claude Code updates*).
+
 The Glob setting (above) has no witness, and Claude Code could rename it. To check it after an
 update, from a freshly launched session, Glob a pattern in a scratch git repository whose
 `.gitignore` lists a folder holding a matching file: the file must not be listed.

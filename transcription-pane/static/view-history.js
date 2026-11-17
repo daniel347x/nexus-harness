@@ -446,10 +446,36 @@ const opcViewHistory = (() => {
       return render(current());
     }
     // @beacon[
+    //   id=opc-pane@viewNoteSubject,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=What ✍️ reads for a View note (the Edit Note window's context.view; note-editor.js viewRenders reads it): one render request per entry of the root's outer history, as View itself asks for it (the root's own pick, else its handle as Node, Subtree or Dock, then each handle opened from it), full rather than headings only (an estate keeps each parcel's own read), in trail order, an entry repeated only once, the cursor's marked where Dan stopped. A saved view's frozen trail and the root on screen give them at once; any other Recent root reads its trail (trailOf) when the writer starts.,
+    // ]
+    function noteSubject(title, trail, card = null) {
+      const material = t => {
+        const entries = Array.isArray(t?.entries) ? t.entries.slice(0, MAX_ENTRIES) : [], renders = [], seen = new Set();
+        entries.forEach((e, i) => {
+          if (!e || typeof e !== 'object') return;
+          const sel = i === 0 && e.selection && typeof e.selection === 'object' ? e.selection : null, how = HOW[e.how] ? e.how : 'node';
+          const handle = typeof e.handle === 'string' ? e.handle.trim() : '';
+          const request = sel ? {kind: sel.kind || 'parcel', value: sel.value, options: sel.kind === 'estate' ? {} : {headings_only: false}}
+            : handle ? {kind: 'parcel', value: {[how]: handle}, options: {headings_only: false}} : null;
+          const id = request && JSON.stringify(request);
+          if (!request || seen.has(id)) return;
+          seen.add(id);
+          const name = i === 0 ? rootText(cleanEntry({...e, id: 0}, true) || {handle}, false).title : innerText(e).title;
+          renders.push({label: (i === 0 ? 'the root · ' : 'opened from it · ') + name, request, ...(i === t.cursor ? {here: true} : {})});
+        });
+        return {renders};
+      };
+      const have = trail || (card?.here ? snapshot() : null);
+      return {view: have ? {title, ...material(have)} : {title, material: async () => material(card ? await trailOf(card) : null)}};
+    }
+    // @beacon[
     //   id=opc-pane@viewRootNote,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A Recent-root note on the phone opens the page's shared 16000-character Edit Note window with the same ⌨ Refine and recovery as every other note. Save and background RA&S pass full text to saveNote with this root's captured key through the existing roots writer. Desktop or no editor retains the equally sized inline card box and native focus. Saved-view notes remain independent.,
+    //   comment=A Recent-root note on the phone opens the page's shared 16000-character Edit Note window with the same ⌨ Refine and recovery as every other note, and ✍️ from that root's outer history (noteSubject). Save and background RA&S pass full text to saveNote with this root's captured key through the existing roots writer. Desktop or no editor retains the equally sized inline card box and native focus. Saved-view notes remain independent.,
     // ]
     function startNote(key) {
       const card = cards().find(c => c.key === key); if (!card) return;
@@ -458,6 +484,7 @@ const opcViewHistory = (() => {
         const t = rootText(card.root || {handle: key}, false);
         // The editor (including background RA&S) keeps this key and passes its whole buffer, not the later current root.
         return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Recent root · ' + t.source, text: card.note || '', key: 'recent-root:' + key,
+          context: noteSubject(t.title, null, card),
           save: text => saveNote({key, text})});
       }
       outer.editing = {key, text: card.note || ''}; paintPanel(true);
@@ -607,13 +634,14 @@ const opcViewHistory = (() => {
       return done;
     }
     // A saved view's own note: the Edit Note window (note-editor.js, from this page or the page around it, with its
-    // Refine), else the card's note box. Never the Recent-roots note of the same root.
+    // Refine, and ✍️ writing from its frozen trail's renders: noteSubject), else the card's note box. Never the Recent-roots note of the same root.
     function noteSaved(key) {
       const vkey = savedKey(key), value = saved?.get(vkey); if (!value) return false;
       const ed = (() => { try { return editor?.() || null; } catch (_) { return null; } })();
       if (ed?.open) {
         const t = rootText(savedCard(key, value)?.root || {handle: key}, false);
         return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Saved view · ' + t.source, text: value.note || '', key: vkey,
+          context: noteSubject(t.title, {entries: value.entries, cursor: value.cursor}),
           save: text => { const now = saved.get(vkey); if (!now) throw new Error('that view is no longer saved'); return saved.set(vkey, {text}); }});
       }
       outer.editing = {key, text: value.note || '', saved: true}; paintPanel(true);
@@ -754,17 +782,69 @@ const opcViewHistory = (() => {
     }
     // Dan's note on a root, drawn the way every other note is (item-stars.js renderNote's rule): Markdown through the
     // shared message renderer with its line breaks kept, sanitized, links in a new tab, the opc-note-md styles of
-    // note-editor.css; without the renderer, the exact text (pre-wrap). Display only: the store keeps the source.
+    // note-editor.css; without the renderer, the exact text (pre-wrap). Display only: the store keeps the source. Its
+    // handles are live inside the panel's data-opc-no-handles (data-opc-handles): a tap opens View, never the card.
     function noteBody(text) {
       const body = el('div', 'g-rcard-note-text opc-note-md'), md = globalThis.opcMessageMarkdown;
+      body.setAttribute('data-opc-handles', '');
       if (md?.render) md.render(body, text, true, {breaks: true}); else { body.textContent = text; body.dataset.rendering = 'text'; }
       return body;
+    }
+    // The cards whose long note is open (foldNotes), by kind and key: this page only, until it reloads.
+    const unfolded = new Set();
+    let foldWatch = null, foldWidth = 0;
+    // @beacon[
+    //   id=opc-pane@viewRootNoteFold,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Folds each long card note (★ Saved and Recent roots, phone and desktop) to about three lines with a soft fade, with its own ▸ more / ▾ less button under it that opens and closes the whole note in place; a note within about three lines shows whole with no button. Display only: measured once the cards are in the list (one read pass, then one write pass) and again when the list's width changes; the open cards are kept by key in memory across repaints, never stored. The button's click stops there: it never picks the card or starts a note edit.,
+    // ]
+    function foldNotes(list) {
+      if (!list) return;
+      if (!foldWatch && typeof globalThis.ResizeObserver === 'function') {
+        // A list painted while hidden measures nothing (its notes stay whole); a new width (shown, rotated, the pane
+        // dragged) measures again. Height changes are ignored, so a fold never re-triggers itself.
+        foldWidth = Math.round(list.clientWidth);
+        foldWatch = new globalThis.ResizeObserver(entries => {
+          const width = Math.round(entries[0]?.contentRect?.width || 0);
+          if (width && width !== foldWidth) { foldWidth = width; foldNotes(list); }
+        });
+        foldWatch.observe(list);
+      }
+      const notes = [...list.querySelectorAll('.g-rcard > .g-rcard-note')];
+      for (const note of notes) { note.parentNode.querySelector(':scope > .g-rcard-more')?.remove(); note.dataset.fold = 'closed'; }
+      // Read every height first (one layout), then write. Up to a fifth over three lines (a heading's or a block's
+      // margins) still fits; a note not laid out (clientHeight 0) shows whole.
+      const long = notes.map(note => {
+        const text = note.querySelector('.g-rcard-note-text');
+        return !!text && text.clientHeight > 0 && text.scrollHeight > text.clientHeight * 1.2 + 1;
+      });
+      notes.forEach((note, i) => {
+        if (!long[i]) { delete note.dataset.fold; return; }
+        const card = note.closest('[data-key]'), id = (card?.dataset.saved === 'true' ? 'saved:' : 'root:') + (card?.dataset.key || '');
+        const more = el('button', 'g-rcard-more');
+        more.type = 'button'; more.dataset.act = 'fold';
+        const paint = () => {
+          const open = unfolded.has(id);
+          note.dataset.fold = open ? 'open' : 'closed';
+          more.textContent = open ? '▾ less' : '▸ more';
+          more.title = open ? 'Show only the first lines of this note' : 'Show the whole note';
+          more.setAttribute('aria-expanded', String(open));
+        };
+        more.addEventListener('click', event => {
+          event.preventDefault(); event.stopPropagation();
+          if (unfolded.has(id)) unfolded.delete(id); else unfolded.add(id);
+          paint();
+          if (!unfolded.has(id)) more.scrollIntoView?.({block: 'nearest'});
+        });
+        paint(); note.after(more);
+      });
     }
     // @beacon[
     //   id=opc-pane@viewRootCard,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One Recent-roots card, or (isSaved) one saved view's card: the root's name and depth badge, its one-line description, its note whole and rendered as Markdown (noteBody: the shared message renderer with breaks, opc-note-md; the exact text without it) or the note box while editing, then source/digging/when (a saved view: when it was saved) on one truncated line beside ★ (lit while a saved copy of that root exists: a join by key; a tap saves or unstars), ↻ Save again (a saved view of the root on screen), 📝 Note and ✕ (never on a saved card). The whole card is the tap target (a link in the note opens in a new tab instead, and selected note text holds the tap). A saved card whose note an RA&S is refining and saving in the background carries the Edit Note window's status (data-note-pending: outlined, then done briefly).,
+    //   comment=One Recent-roots card, or (isSaved) one saved view's card: the root's name and depth badge, its one-line description, its note whole and rendered as Markdown (noteBody: the shared message renderer with breaks, opc-note-md; the exact text without it) or the note box while editing, then source/digging/when (a saved view: when it was saved) on one truncated line beside ★ (lit while a saved copy of that root exists: a join by key; a tap saves or unstars), ↻ Save again (a saved view of the root on screen), 📝 Note and ✕ (never on a saved card). The whole card is the tap target (a link in the note opens in a new tab instead, a handle in it opens in View through handle-links.js, and selected note text holds the tap). A saved card whose note an RA&S is refining and saving in the background carries the Edit Note window's status (data-note-pending: outlined, then done briefly).,
     // ]
     function cardNode(card) {
       const t = rootText(card.root, false), box = el('div', 'g-hcard g-hroot g-rcard');
@@ -820,7 +900,7 @@ const opcViewHistory = (() => {
       if ($('roots-foot')) $('roots-foot').hidden = only;
       paintUndo();
       const typing = outer.editing && list.querySelector?.('textarea') && !force;
-      if (!typing) list.replaceChildren(...shown.map(cardNode));
+      if (!typing) { list.replaceChildren(...shown.map(cardNode)); foldNotes(list); }
       if (only) {
         $('roots-status').textContent = outer.note ? outer.note : q && !shown.length ? 'Nothing matches “' + outer.filter.trim() + '”.'
           : !all.length ? 'No saved views yet: ★ a card under All, or ⋯ → ★ Save this view. A saved view keeps its whole inner history until you unstar it.' : '';

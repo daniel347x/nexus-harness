@@ -3,6 +3,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const {makeReader}=require('./conversation-harness.cjs');
 const marksSource=fs.readFileSync(path.join(__dirname,'../static/marks.js'),'utf8');
 const seenSource=fs.readFileSync(path.join(__dirname,'../static/seen-latest.js'),'utf8');
 const SESSION='claude:cc-11111111-2222-4333-8444-555555555555',OTHER='opencode:ses_abcdefgh';
@@ -89,13 +90,13 @@ test('a failed write restores the previous value and says so once; writes are se
   assert.deepEqual(plain(reads.explicit(key('msg_b'))),{read:false,at:200});
 });
 
-test('setMany answers the previous explicit values for Undo and splits above 2000 keys',async()=>{
+test('setMany answers a captured receipt and its legacy Undo adapter splits above 2000 keys',async()=>{
   const fake=server(),{marks}=load(fake),reads=marks.kind('round-reads');
   reads.watch(key('msg_a'));await settle();
   await reads.set(key('msg_a'),false);
   const keys=Array.from({length:2001},(_,i)=>key('msg_'+i));
   const previous=await reads.setMany(Object.fromEntries([...keys,key('msg_a')].map(k=>[k,true])));
-  assert.equal(previous[key('msg_a')],false);assert.equal(previous[key('msg_7')],null);
+  assert.equal(previous.previousValues[key('msg_a')],false);assert.equal(previous.previousValues[key('msg_7')],null);
   const posts=fake.requests.filter(r=>r.method==='POST').slice(-2);
   assert.deepEqual(posts.map(p=>Object.keys(p.body.set).length),[2000,2]);
   const undone=await reads.setMany(previous);
@@ -117,6 +118,167 @@ test('rev answers unchanged; another conversation drops the previous one; null w
   second.watch(key('msg_a'));await settle();
   assert.equal(second.available,false);assert.equal(second.isRead(key('msg_a'),500),true);
   assert.equal(await second.set(key('msg_a'),false),false);
+});
+
+// U10 / MN6 uses C13's request-time protocol effects and post-commit delivery holds, never a substitute marks client.
+function capturedFixture() {
+  const reader=makeReader({fixtures:[]}),page=load(reader.actor('desktop','one'));
+  return {reader,...page,reads:page.marks.kind('round-reads')};
+}
+const postRequests=reader=>reader.requests.filter(request=>request.method==='POST'&&request.path==='/api/marks/round-reads');
+const shardOf=(reader,session=SESSION)=>reader.marks.get('round-reads:'+session)?.entries || {};
+const setters=(n,start=0)=>Object.fromEntries(Array.from({length:n},(_,i)=>[key('u10_'+(i+start)),true]));
+function toastDocument() {
+  const body={children:[],append(node){this.children.push(node);node.parent=this;}};
+  function createElement() {return {children:[],events:{},setAttribute(){},append(...nodes){this.children.push(...nodes);},
+    addEventListener(type,fn){this.events[type]=fn;},remove(){if(this.parent)this.parent.children=this.parent.children.filter(node=>node!==this);},
+    click(){this.events.click?.({preventDefault(){},stopPropagation(){}});}};}
+  return {body,createElement,querySelector:selector=>selector==='.rounds-toast'?body.children.find(node=>node.className==='rounds-toast') || null:null};
+}
+function sharedCommand(page) {
+  const timers=[];
+  const context={setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length;},clearTimeout(){}};
+  vm.runInNewContext(seenSource,context);return {command:context.opcSeenLatest.markAllRead,timers};
+}
+
+test('U10 switch after first ACK: 4001 accepted keys finish in A while only B paints',async()=>{
+  const {reader,reads}=capturedFixture();reads.watch(key('u10_0'));await settle();
+  await reader.actor('phone','two').fetch('/api/marks/round-reads',{method:'POST',body:JSON.stringify({schemaVersion:1,session:OTHER,set:{[key('b',OTHER)]:false}})});
+  reader.plan({id:'first-ack',lane:'ack',path:'/api/marks/round-reads',hold:true});
+  const done=reads.setMany(setters(4001));await settle();
+  assert.equal(postRequests(reader).at(-1).body.session,SESSION);assert.equal(Object.keys(shardOf(reader)).length,2000,'first chunk committed before its ACK');
+  reader.plan({id:'second-ack',lane:'ack',path:'/api/marks/round-reads',hold:true});reader.release('first-ack');await settle();
+  assert.equal(Object.keys(shardOf(reader)).length,4000,'second actor enters after first ACK and before second ACK');
+  reads.watch(key('b',OTHER));await settle();let paints=0;
+  reads.subscribe(()=>{paints++;assert.equal(reads.session(),OTHER);assert.equal(reads.explicit(key('u10_0')),null,'A never joins B paint');});
+  reader.release('second-ack');const receipt=await done;
+  assert.equal(Object.keys(shardOf(reader)).length,4001,'watch B cannot cancel the third accepted chunk');
+  assert.deepEqual(postRequests(reader).filter(r=>r.body.session===SESSION).map(r=>Object.keys(r.body.set).length),[2000,2000,1]);
+  assert.equal(receipt.session,SESSION);assert.equal(receipt.ok,true);assert.equal(receipt.disposition,'confirmed');
+  assert.deepEqual(plain(receipt.committedChunks),[0,1,2]);assert.equal(paints,0,'A completion emits no B paint');
+  assert.equal(reads.explicit(key('b',OTHER)).read,false);assert.equal(postRequests(reader).filter(r=>r.body.session===OTHER).length,1,'only the independent phone setter wrote B');
+});
+
+test('CV-06: Mark all read in A, switch to B, Undo restores false and absence with zero B writes',async()=>{
+  const page=capturedFixture(),{reader,reads}=page;reads.watch(key('u10_0'));await settle();
+  await reads.set(key('u10_0'),false);const start=postRequests(reader).length,doc=toastDocument(),{command,timers}=sharedCommand(page);
+  const rounds={rounds:Object.keys(setters(2002)).map(readKey=>({read:false,info:{readKey}}))};
+  let quiet=0;assert.equal(await command(doc,rounds,reads,{quiet(){quiet++;}}),2002);
+  assert.equal(quiet,1);assert.equal(timers.at(-1).ms,10000,'the existing offered interval stays ten seconds');
+  const toast=doc.querySelector('.rounds-toast');assert.ok(toast);assert.equal(toast.children[0].textContent,'Marked 2002 read');
+  reads.watch(key('b',OTHER));await settle();toast.children[1].click();await settle(15);
+  assert.equal(shardOf(reader)[key('u10_0')]?.read,false,'captured explicit false restored in A from B');
+  assert.equal(Object.hasOwn(shardOf(reader),key('u10_1')),false,'CV-06 restores no-entry/null, not explicit false');
+  assert.equal(Object.keys(shardOf(reader)).length,1);assert.equal(postRequests(reader).slice(start).every(r=>r.body.session===SESSION),true,'zero B writes');
+  assert.equal(reads.session(),OTHER);assert.equal(reads.explicit(key('u10_0')),null);assert.equal(doc.querySelector('.rounds-toast'),null);
+});
+
+test('U10 captured Undo restores true, false and absence and the legacy receipt adapter is not watcher-filtered',async()=>{
+  const {reader,reads}=capturedFixture();reads.watch(key('yes'));await settle();
+  await reads.set(key('yes'),true);await reads.set(key('no'),false);
+  const receipt=await reads.setMany({[key('yes')]:false,[key('no')]:true,[key('absent')]:true});
+  reads.watch(key('b',OTHER));await settle();
+  // This also executes old production's old map adapter during sensitivity, exposing its actual watcher filter.
+  await reads.setMany(receipt);
+  assert.equal(shardOf(reader)[key('yes')].read,true,'true restored to captured A, not filtered by B');
+  assert.equal(shardOf(reader)[key('no')].read,false);assert.equal(Object.hasOwn(shardOf(reader),key('absent')),false);
+  assert.equal(postRequests(reader).some(r=>r.body.session===OTHER),false);assert.deepEqual(plain(receipt.previousValues),{[key('yes')]:true,[key('no')]:false,[key('absent')]:null});
+});
+
+test('U10 third-chunk failure retains committed receipts and excludes never attempted keys from Undo',async t=>{
+  for(const [status,disposition] of [[400,'confirmed'],[502,'uncertain']])await t.test('HTTP '+status,async()=>{
+    const {reader,reads}=capturedFixture();reads.watch(key('u10_0'));await settle();
+    await reads.set(key('u10_0'),false);
+    reader.plan({id:'first',lane:'ack',path:'/api/marks/round-reads',hold:true});
+    const done=reads.setMany(setters(6501));await settle();
+    reader.plan({lane:'ack',path:'/api/marks/round-reads'});
+    reader.plan({lane:'ack',path:'/api/marks/round-reads',status,reply:{schemaVersion:1,status:'read-failure',error:'third chunk failed before publication'}});
+    reader.release('first');const receipt=await done;await settle();
+    assert.equal(Object.keys(shardOf(reader)).length,4000,'the earlier committed chunks remain in the store');
+    assert.ok(receipt,'later failure must not discard the previous map and earlier receipts');
+    assert.equal(receipt.ok,false);assert.deepEqual(plain(receipt.committedChunks),[0,1]);assert.equal(receipt.previousValues[key('u10_0')],false);
+    assert.equal(receipt.previousValues[key('u10_4000')],null);assert.equal(receipt.chunks[3].state,'queued');assert.equal(receipt.disposition,disposition);
+    assert.equal(reads.explicit(key('u10_0')).read,true,'no batch-wide rollback of confirmed chunk');
+    assert.equal(reads.explicit(key('u10_6500')),null,'unsent optimistic values retire');
+    reads.watch(key('b',OTHER));await settle();const before=postRequests(reader).length;await reads.undo(receipt);
+    assert.equal(shardOf(reader)[key('u10_0')].read,false);assert.equal(Object.keys(shardOf(reader)).length,1);
+    const restored=postRequests(reader).slice(before);assert.equal(restored.every(r=>r.body.session===SESSION),true);
+    assert.equal(restored.some(r=>Object.hasOwn(r.body.set,key('u10_6500'))),false,'Undo does not write never attempted chunks');
+  });
+});
+
+test('U10 lost ACK after commit reconciles its original setters and continues remaining chunks',async()=>{
+  const {reader,reads}=capturedFixture();reads.watch(key('u10_0'));await settle();
+  reader.plan({lane:'ack',path:'/api/marks/round-reads',fail:'lost after commit'});
+  const receipt=await reads.setMany(setters(2001));
+  assert.ok(receipt,'a lost reply is not a lost operation receipt');assert.equal(receipt.ok,true);assert.equal(receipt.chunks[0].reconciled,true);
+  assert.equal(Object.keys(shardOf(reader)).length,2001);assert.equal(postRequests(reader).length,2,'one reconciliation read, no blind automatic resend');
+  assert.equal(reader.requests.filter(r=>r.method==='GET'&&r.path==='/api/marks/round-reads').length,2,'initial read plus owner-bound reconciliation');
+});
+
+test('U10 unresolved ACK and read failure retain uncertainty; explicit reconciliation retries original setter, not current toggle',async()=>{
+  const {reader,reads}=capturedFixture();reads.watch(key('u10_0'));await settle();
+  reader.plan({lane:'ack',path:'/api/marks/round-reads',fail:'lost after commit'});
+  reader.plan({path:'/api/marks/round-reads',lane:'auxiliary',fail:'reconciliation unavailable'});
+  const receipt=await reads.setMany(setters(1));assert.ok(receipt);assert.equal(receipt.ok,false);assert.equal(receipt.disposition,'uncertain');
+  assert.equal(receipt.previousValues[key('u10_0')],null);assert.equal(shardOf(reader)[key('u10_0')].read,true,'failure followed a real commit');
+  await reader.actor('phone','two').fetch('/api/marks/round-reads',{method:'POST',body:JSON.stringify({schemaVersion:1,session:SESSION,set:{[key('u10_0')]:false}})});
+  reads.watch(key('b',OTHER));await settle();const id=receipt.operationId;
+  const retried=await reads.reconcile(receipt);assert.equal(retried,receipt);assert.equal(retried.operationId,id);assert.equal(retried.ok,true);
+  assert.equal(retried.previousValues[key('u10_0')],null,'retry does not capture an overwritten previous value');
+  assert.deepEqual(postRequests(reader).map(r=>r.body.set[key('u10_0')]),[true,false,true]);
+  await reads.undo(receipt);assert.equal(Object.hasOwn(shardOf(reader),key('u10_0')),false);assert.equal(postRequests(reader).some(r=>r.body.session===OTHER),false);
+});
+
+test('U10 two same-origin tabs: reordered post-commit ACKs keep captured owners and server-order setters',async()=>{
+  const {reader,reads}=capturedFixture(),phone=load(reader.actor('phone','two')).marks.kind('round-reads');
+  reads.watch(key('x'));phone.watch(key('x'));await settle();
+  reader.plan({id:'older',host:'desktop',lane:'ack',hold:true});const older=reads.setMany({[key('x')]:true});await settle();
+  reader.plan({id:'newer',host:'phone',lane:'ack',hold:true});const newer=phone.set(key('x'),false);await settle();
+  assert.equal(shardOf(reader)[key('x')].read,false,'both server effects happen before either ACK delivery');
+  reads.watch(key('b',OTHER));await settle();reader.release('newer');assert.equal(await newer,true);reader.release('older');assert.equal((await older).ok,true);
+  assert.equal(reads.explicit(key('x')),null);assert.equal(shardOf(reader)[key('x')].read,false,'late ACK is not a toggle or another write');
+  assert.deepEqual(postRequests(reader).map(r=>[r.host,r.tab,r.body.session,r.body.set[key('x')]]),[['desktop','one',SESSION,true],['phone','two',SESSION,false]]);
+});
+
+test('U10 generation renewal and pane remount keep accepted operations; full page reload sees committed marks without durable Undo claims',async()=>{
+  const {reader,reads}=capturedFixture();reads.watch(key('u10_0'));await settle();
+  reader.plan({id:'renewal',lane:'ack',hold:true});const done=reads.setMany(setters(2001));await settle();
+  reads.watch(null);reads.watch(key('u10_0'));await settle();
+  const reloaded=load(reader.actor('desktop','reloaded')).marks.kind('round-reads');reloaded.watch(key('u10_0'));await settle();
+  assert.equal(reloaded.explicit(key('u10_0')).read,true,'recreated pane observes persisted first chunk');
+  reads.watch(key('b',OTHER));await settle();reader.release('renewal');const receipt=await done;
+  assert.equal(Object.keys(shardOf(reader)).length,2001);await reads.undo(receipt);await reloaded.refresh();
+  assert.equal(reloaded.explicit(key('u10_0')),null);assert.equal(postRequests(reader).some(r=>r.body.session===OTHER),false);
+});
+
+test('U10 pending command tokens retain later identical and opposite setters across ACK and refresh',async()=>{
+  const {reader,reads}=capturedFixture();reads.watch(key('x'));await settle();
+  reader.plan({id:'one',lane:'ack',hold:true});const one=reads.set(key('x'),true);await settle();
+  const two=reads.set(key('x'),true),three=reads.set(key('x'),false);assert.equal(reads.explicit(key('x')).read,false);
+  reader.plan({id:'two',lane:'ack',hold:true});reader.release('one');await settle();
+  assert.equal(reads.explicit(key('x')).read,false,'older identical command cannot retire later token');await reads.refresh();assert.equal(reads.explicit(key('x')).read,false);
+  reader.release('two');assert.deepEqual(await Promise.all([one,two,three]),[true,true,true]);assert.equal(reads.explicit(key('x')).read,false);
+});
+
+test('U10 a deliberately transferred captured receipt is usable by another client from B, without a new same-client gate',async()=>{
+  const {reader,reads}=capturedFixture();reads.watch(key('x'));await settle();await reads.set(key('x'),false);
+  const receipt=plain(await reads.setMany({[key('x')]:true,[key('absent')]:true}));
+  const other=load(reader.actor('phone','two')).marks.kind('round-reads');other.watch(key('b',OTHER));await settle();
+  const restored=await other.undo(receipt);assert.equal(restored.ok,true);assert.equal(restored.session,SESSION);
+  assert.equal(shardOf(reader)[key('x')].read,false);assert.equal(Object.hasOwn(shardOf(reader),key('absent')),false);
+  assert.equal(postRequests(reader).some(r=>r.body.session===OTHER),false);
+  assert.equal(other.explicit(key('x')),null,'transferring an object is not a durable receipt store or another paint owner');
+});
+
+test('U10 partial Mark all read toast is honest and Undo includes an uncertain committed chunk',async()=>{
+  const page=capturedFixture(),{reader,reads}=page;reads.watch(key('u10_0'));await settle();
+  reader.plan({lane:'ack',fail:'lost after commit'});reader.plan({lane:'auxiliary',path:'/api/marks/round-reads',fail:'read unavailable'});
+  const doc=toastDocument(),{command}=sharedCommand(page),rounds={rounds:[{read:false,info:{readKey:key('u10_0')}}]};
+  assert.equal(await command(doc,rounds,reads),0,'unknown completion is not counted as confirmed');
+  const toast=doc.querySelector('.rounds-toast');assert.ok(toast);assert.match(toast.children[0].textContent,/completion uncertain/);
+  reads.watch(key('b',OTHER));await settle();toast.children[1].click();await settle();
+  assert.equal(Object.hasOwn(shardOf(reader),key('u10_0')),false,'possibly committed value restores absence');assert.equal(postRequests(reader).some(r=>r.body.session===OTHER),false);
 });
 
 test('the rounds engine: unread only through reads, never by being on screen; no store, nothing unread',async()=>{
@@ -143,7 +305,7 @@ test('the rounds engine: unread only through reads, never by being on screen; no
   assert.deepEqual(plain(s.rounds.map(e=>e.read)),[null,null,null]);assert.equal(s.total,0);
   assert.equal(ctx.opcSeenLatest.summary(count({reads})),'1 unread below');
   const previous=await reads.setMany({[key('r2')]:true});
-  assert.equal(count({reads}).total,0);assert.deepEqual(plain(previous),{[key('r2')]:null});
+  assert.equal(count({reads}).total,0);assert.deepEqual(plain(previous.previousValues),{[key('r2')]:null});
 });
 
 test('the notes badge: noted entries by place (the page, the outline, the ★ store alone), each once, this conversation only',()=>{
@@ -249,7 +411,7 @@ test('unread counts exactly what the pill counts: the same rounds, reply keys an
     push('assistant',{text:'reply '+i,time,star:{key:key('r'+i)}});push('result',{time,receipt:{}});
   }
   push('user',{text:'interrupted',time:1005});push('assistant',{calls:1,time:1005});push('result',{time:1005,receipt:{is_error:true}});
-  push('user',{text:'still going',time:1006});push('assistant',{text:'thinking aloud',time:1006,star:{key:key('live')}});
+  push('user',{text:'still going',time:1006});push('assistant',{text:'thinking aloud',partial:true,time:1006,star:{key:key('live')}});
   reads.watch(key('r0'));await settle();
   await reads.setMany({[key('r1')]:false,[key('r3')]:true});  // an old round marked unread, a new one marked read
   const peek=await reads.peek(SESSION);
@@ -258,7 +420,7 @@ test('unread counts exactly what the pill counts: the same rounds, reply keys an
   assert.equal(unread(items,{reads:peek}),pill,'the row count from a peek is the pill total');
   assert.equal(unread(items,{reads}),pill,'and from the watched client too');
   assert.equal(unread(items,{reads:null}),0,'no store: nothing unread');
-  // History Claude (rounds close at a settled reply without calls): the same equality on the same rows, receipts left out.
+  // History Claude uses the same message rounds: the same equality on the same rows, receipts left out.
   const archived=items.filter(item=>item.kind!=='result').map((item,n)=>({...item,seq:n}));
   const history=tracker.rounds('history',archived,{epoch:'h',end:false,history:'claude',reads}).total;
   assert.equal(unread(archived,{history:'claude',reads:peek}),history);

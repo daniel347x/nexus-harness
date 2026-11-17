@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Regenerate the upgrade-check fixture (scripts/fixtures/upgrade_source/candidate/*.ts) from a real clone.
 
-    python3 scripts/regen_upgrade_fixture.py ~/diagnostics/opencode-src/opencode-vX.Y.Z
+    python3 scripts/regen_upgrade_fixture.py ~/diagnostics/opencode-src/opencode-vX.Y.Z [--out DIR] [--only REL ...]
 
 Runs this repository's oc_upgrade_checks against the clone's packages/ with SourceTree instrumented, records
-every line range a check reads (blocks, windows, need_in patterns, plus EXTRA needles that oc_upgrade.sh's own
-greps read), merges them per file and writes one verbatim excerpt per locus, each headed by its upstream line
-range. protocol/openapi.json (a hand projection) is left alone. Run it once the checker is green on the new clone,
-then scripts/test_oc_upgrade_checks.py: a mutation test whose string no longer exists names its fixture drift.
+every line range a check reads (blocks, windows, need_in and need_either patterns, plus EXTRA needles that
+oc_upgrade.sh's own greps read), merges them per file and writes one verbatim excerpt per locus, each headed by its
+upstream line range. protocol/openapi.json (a hand projection) is left alone. Run it once the checker is green on
+the new clone, then scripts/test_oc_upgrade_checks.py: a mutation test whose string no longer exists names its
+fixture drift. `--out` writes elsewhere and `--only` writes just the named files: an overlay of the loci a newer
+release wrote another way (scripts/fixtures/upgrade_source/overlay-v*/), laid over the fixture by the tests.
 """
+import argparse
 import hashlib
 import json
 import subprocess
@@ -17,14 +20,19 @@ from collections import defaultdict
 from pathlib import Path
 
 worktree = Path(__file__).resolve().parents[1]
-clone = Path(sys.argv[1]).expanduser()
+ap = argparse.ArgumentParser(description="regenerate the upgrade-check fixture from a real clone")
+ap.add_argument("clone")
+ap.add_argument("--out", default=str(worktree / "scripts/fixtures/upgrade_source/candidate"))
+ap.add_argument("--only", nargs="*", default=None, help="write only these packages/-relative files")
+args = ap.parse_args()
+clone = Path(args.clone).expanduser()
 packages = clone / "packages"
 tag = subprocess.run(["git", "-C", str(clone), "describe", "--tags"], capture_output=True, text=True).stdout.strip()
 commit = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 sys.path.insert(0, str(worktree / "scripts"))
 import oc_upgrade_checks as M  # noqa: E402
 
-FIXTURE = worktree / "scripts/fixtures/upgrade_source/candidate"
+FIXTURE = Path(args.out)
 spans = defaultdict(list)  # rel -> [(first_line, last_line)]
 # Strings outside the §9 regions that oc_upgrade.sh's pre-existing greps (or the tests) read in these files.
 EXTRA = {
@@ -90,7 +98,21 @@ def need_in(self, check, rel, patterns, root="packages"):
     return orig_need_in(self, check, rel, patterns, root)
 
 
+orig_need_either = M.SourceTree.need_either
+
+
+def need_either(self, check, rel, shapes):
+    text = self.read(rel)
+    for shape in shapes:
+        for pattern in shape:
+            at = text.find(pattern) if text is not None else -1
+            if at >= 0:
+                record(rel, text, at, at + len(pattern))
+    return orig_need_either(self, check, rel, shapes)
+
+
 M.SourceTree.block, M.SourceTree.window, M.SourceTree.need_in = block, window, need_in
+M.SourceTree.need_either = need_either
 report = M.run(packages, worktree)
 print(f"checker on the clone: {report.fails} failing group(s)")
 for rel, needles in EXTRA.items():
@@ -106,6 +128,8 @@ merged_by_file = {}
 for rel in sorted(spans):
     if rel.endswith(".json"):
         continue  # the openapi projection is maintained separately
+    if args.only is not None and rel not in args.only:
+        continue
     lines = (packages / rel).read_text(encoding="utf-8").split("\n")
     merged = []
     for first, last in sorted(spans[rel]):

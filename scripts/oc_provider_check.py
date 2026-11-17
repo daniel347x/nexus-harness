@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Dry-run check that a subscription provider is fully hooked up: `oc.sh provider_check PROVIDER`.
+
+PROVIDER is an OpenCode provider id (`opencode-go`, `zai-coding-plan` …). The check reads the
+repository's config, proxy routes, agent files and context profiles, the local model catalog,
+the subscriptions registry and the usage database, and says for each piece of the recipe
+(docs/subscription-providers.md) whether it is in place. `--live` also reads OpenCode's public
+integration list (never a credential value) and the proxy's status. It changes nothing.
+Exit 0 when nothing required is missing, 1 otherwise.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+sys.path.insert(0, str(HERE))
+
+PROXY_ORIGIN = "http://127.0.0.1:4097"
+TIMEOUT_MS = 3600000
+DIRECT_ON_PURPOSE = {"xai": "direct on purpose: a used-up Grok pool must reach the Sol fallback at once"}
+MARK = {"ok": "✅", "warn": "⚠️", "fail": "❌", "info": "·"}
+
+
+def _catalog(path: Path | None = None) -> dict:
+    try:
+        return json.loads((path or Path.home() / ".cache/opencode/models.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _proxy_routes(path: Path | None = None) -> dict[str, str]:
+    """ROUTES from the proxy's source, read without importing (the proxy has start-up side effects)."""
+    tree = ast.parse((path or REPO / "proxy/oc_payload_proxy.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "ROUTES" for t in node.targets):
+            return ast.literal_eval(node.value)
+    return {}
+
+
+def _agents(provider: str, folder: Path | None = None) -> list[tuple[str, str]]:
+    """(agent name, model id) for every agent file whose model line names this provider."""
+    found = []
+    for path in sorted((folder or REPO / "agents/agent").glob("*.md")):
+        match = re.search(r"^model:\s*(\S+)", path.read_text(encoding="utf-8"), re.M)
+        if match and match.group(1).startswith(provider + "/"):
+            found.append((path.stem, match.group(1)[len(provider) + 1:].split("#", 1)[0]))
+    return found
+
+
+def _profiles(path: Path | None = None) -> list[dict]:
+    text = (path or REPO / "plugins/context-status.ts").read_text(encoding="utf-8")
+    match = re.search(r"//\s*<context-profiles>\s*const CONTEXT_PROFILE_DATA\s*=\s*(\[.*?\])\s*//\s*</context-profiles>",
+                      text, re.S)
+    return json.loads(match.group(1)) if match else []
+
+
+def _readers(provider: str) -> list[str]:
+    """Registry accounts whose model families cover this provider; a ledger account counts its own providers."""
+    import oc_subscriptions as subs
+    readers = []
+    for name in subs.PROVIDERS:
+        if name == "ledger":
+            continue
+        if f"{provider}/" in subs._static_capabilities(name, None).get("model_families", []):
+            readers.append(f"{name} adapter")
+    try:  # the registry file alone: merging would ask the live OpenCode service for its integrations
+        file_accounts, _ = subs._validate_file(subs.registry_path())
+        for account in file_accounts:
+            if account.provider == "ledger" and account.enabled and provider in (account.settings.get("providers") or []):
+                readers.append(account.id)
+    except subs.RegistryError as error:
+        print(f"⚠️ subscriptions.json is invalid, so its ledger accounts are not counted: {error}", file=sys.stderr)
+    return readers
+
+
+def _list_cost(provider: str, model: str, overrides: dict, catalog_models: dict, config_models: dict) -> dict | None:
+    """The price the usage database will store, by seed_prices' own rules; None when it stores none."""
+    if (provider, model) in overrides:
+        return overrides[(provider, model)][0]
+    base = model.removesuffix("-fast")
+    cost = (catalog_models.get(base) or config_models.get(base) or {}).get("cost") or {}
+    if not cost and base.rsplit("-", 1)[-1].isdigit():
+        cost = (catalog_models.get(base.rsplit("-", 1)[0]) or {}).get("cost") or {}
+    complete = all(key in cost for key in ("input", "output", "cache_read"))
+    return cost if complete and any(cost.get(key) for key in ("input", "output", "cache_read")) else None
+
+
+def _usage_rows(provider: str, db: Path) -> tuple[int, int] | None:
+    if not db.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+        try:
+            calls, unpriced = con.execute(
+                "SELECT COUNT(*), SUM(CASE WHEN api_proxy_usd IS NULL AND usage_known = 1 THEN 1 ELSE 0 END) "
+                "FROM calls WHERE provider = ? AND timestamp >= ?", (provider, time.time() - 7 * 86400)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    return int(calls or 0), int(unpriced or 0)
+
+
+# @beacon[
+#   id=oc-provider-check@check_provider,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One row per recipe piece for an OpenCode provider id: catalog or custom definition, config entry and timeouts, proxy route and upstream, agent files, models, context profiles, usage reader, prices; fail rows are what a hookup still needs. Reads files only.,
+# ]
+def check_provider(provider: str, *, config: dict | None = None, catalog: dict | None = None,
+                   routes: dict | None = None, agents: list | None = None, profiles: list | None = None,
+                   readers: list | None = None, db: Path | None = None) -> list[dict]:
+    rows: list[dict] = []
+
+    def add(level: str, piece: str, message: str) -> None:
+        rows.append({"level": level, "piece": piece, "message": message})
+
+    config = config if config is not None else json.loads((REPO / "config/opencode.json").read_text(encoding="utf-8"))
+    catalog = catalog if catalog is not None else _catalog()
+    routes = routes if routes is not None else _proxy_routes()
+    entry = (config.get("providers") or {}).get(provider)
+    canonical = (entry or {}).get("canonical")
+    source = catalog.get(canonical or provider) or {}
+    if catalog.get(provider):
+        add("ok", "catalog", f"catalog provider · {source.get('npm') or 'package ?'} · {source.get('api') or 'no api URL'}")
+    elif canonical and source:
+        add("ok", "catalog", f"twin of catalog provider {canonical} (its own credential and integration id {provider})")
+    elif entry and entry.get("package") and entry.get("models"):
+        add("ok", "catalog", f"custom provider · {entry['package']} · {len(entry['models'])} model(s) in config")
+    else:
+        add("fail", "catalog", "not in OpenCode's catalog: define it in config/opencode.json with package, "
+                               "settings.baseURL and models (or canonical: ‹catalog id› for a second account)")
+
+    if entry is None:
+        add("fail", "config", f"no providers.{provider} entry in config/opencode.json")
+        settings = {}
+    else:
+        add("ok", "config", f"providers.{provider} in config/opencode.json")
+        settings = entry.get("settings") or {}
+    if entry is not None:
+        bad = [name for name in ("headerTimeout", "chunkTimeout") if settings.get(name) != TIMEOUT_MS]
+        add("fail" if bad else "ok", "timeouts",
+            f"{', '.join(bad)} must be {TIMEOUT_MS} (above the proxy's ~25-minute backoff)" if bad
+            else "headerTimeout and chunkTimeout 3600000")
+
+    base = settings.get("baseURL")
+    upstream = None
+    if entry is not None and not base:
+        add("info" if provider in DIRECT_ON_PURPOSE else "warn", "route",
+            DIRECT_ON_PURPOSE.get(provider, "no baseURL: calls go direct, with no proxy backoff, request log or cache control"))
+    elif base and base.startswith(PROXY_ORIGIN + "/"):
+        rest = base[len(PROXY_ORIGIN):]
+        prefix = rest.lstrip("/").split("/", 1)[0]
+        if prefix in routes and prefix != "v1":
+            upstream = routes[prefix] + "/" + rest.lstrip("/").split("/", 1)[1] if "/" in rest.lstrip("/") else routes[prefix]
+            add("ok", "route", f"proxy route {prefix} → {upstream}")
+        elif rest.startswith("/v1"):
+            upstream = "https://api.anthropic.com" + rest
+            add("ok", "route", "unprefixed proxy route (Anthropic's default upstream)")
+        else:
+            add("fail", "route", f"no proxy ROUTES entry {prefix!r}: an unmatched path goes to Anthropic with this "
+                                 f"provider's headers; add it to ROUTES in proxy/oc_payload_proxy.py")
+    elif base:
+        add("warn", "route", f"baseURL {base} bypasses the proxy (no backoff, request log or cache control)")
+    expected = source.get("api")
+    if upstream and expected and upstream.rstrip("/") != expected.rstrip("/"):
+        add("warn", "upstream", f"the proxy forwards to {upstream}, the catalog's endpoint is {expected}: "
+                                "confirm the plan's own endpoint (z.ai's plan has its own path)")
+
+    agents = agents if agents is not None else _agents(provider)
+    if not agents:
+        add("warn", "agents", f"no agent file in agents/agent/ uses {provider}/…")
+    else:
+        add("ok", "agents", ", ".join(name for name, _ in agents))
+    by_model: dict[str, list[str]] = {}
+    for name, model in agents:
+        by_model.setdefault(model, []).append(name)
+    catalog_models = source.get("models") or {}
+    config_models = (entry or {}).get("models") or {}
+    profiles = profiles if profiles is not None else _profiles()
+    from usage_db_prices import LIST_PRICES
+    for model, names in by_model.items():
+        who = f"{model} ({', '.join(names)})"
+        if catalog_models and model not in catalog_models and model not in config_models:
+            add("warn", "model", f"{who}: not in the local catalog copy; `opencode models | grep {model}` on the "
+                                 "live service decides, and restart_oc_server.sh --check fails an unusable agent")
+        hit = next((p for p in profiles if re.search(p["match"], f"{provider}/{model}", re.I)), None)
+        if profiles and (hit is None or hit is profiles[-1]):
+            add("fail", "profile", f"{who}: falls to the fallback context profile; add a CONTEXT_PROFILES row")
+        elif hit:
+            add("ok", "profile", f"{who}: {hit['name']} ({hit['handoff']} · {hit['land_by']})")
+        cost = _list_cost(provider, model, LIST_PRICES, catalog_models, config_models)
+        if cost:
+            add("ok", "prices", f"{model}: input {cost['input']} · cache read {cost['cache_read']} · "
+                                f"output {cost['output']} $/M")
+        else:
+            add("warn", "prices", f"{model}: no list price (missing, or $0 for a subscription route), so its calls "
+                                  "carry no api_proxy_usd and a ledger estimate counts them as zero; add a "
+                                  "LIST_PRICES row in scripts/usage_db_prices.py")
+
+    readers = readers if readers is not None else _readers(provider)
+    add("ok" if readers else "warn", "reader",
+        "read by " + ", ".join(readers) if readers else
+        "no usage reader: the pool is invisible to oc.sh usage and the seat allocator "
+        "(add a reader module, or a ledger account in subscriptions.json)")
+    db = db or Path(os.environ.get("OC_USAGE_DB") or Path.home() / ".local/state/opencode-companion/usage.sqlite")
+    usage = _usage_rows(provider, db)
+    if usage is not None:
+        calls, unpriced = usage
+        add("warn" if unpriced else "info", "ledger",
+            f"usage database: {calls} call(s) in 7 days, {unpriced} without a price" if calls
+            else "usage database: no calls yet in 7 days")
+    return rows
+
+
+def check_live(provider: str) -> list[dict]:
+    """OpenCode's public integration list (never /api/credential) and the proxy's status."""
+    rows = []
+    try:
+        import oc_client
+        integrations = oc_client.oc_get("/api/integration", timeout=10)
+        row = next((i for i in integrations if isinstance(i, dict) and i.get("id") == provider), None)
+        saved = [c for c in (row or {}).get("connections") or [] if isinstance(c, dict) and c.get("type") == "credential"]
+        rows.append({"level": "ok" if saved else "fail", "piece": "credential",
+                     "message": f"{len(saved)} saved credential(s) on integration {provider}" if saved else
+                                f"no saved credential on integration {provider}: sign in (opencode auth login, or "
+                                "POST /api/integration/{id}/connect/key)"})
+    except Exception as error:  # noqa: BLE001 - a server error message may carry detail; show the type only
+        rows.append({"level": "warn", "piece": "credential", "message": f"OpenCode unreachable ({type(error).__name__})"})
+    try:
+        import urllib.request
+        with urllib.request.urlopen(PROXY_ORIGIN + "/_proxy/status", timeout=5) as response:
+            pid = json.loads(response.read()).get("pid")
+        rows.append({"level": "info", "piece": "proxy", "message": f"proxy answering (pid {pid}); a new route needs "
+                                                                   "the proxy restarted before the config goes live"})
+    except Exception as error:  # noqa: BLE001
+        rows.append({"level": "warn", "piece": "proxy", "message": f"proxy not answering ({type(error).__name__})"})
+    return rows
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="oc.sh provider_check", description=__doc__.split("\n\n")[0])
+    parser.add_argument("provider", nargs="?", help="an OpenCode provider id, e.g. opencode-go")
+    parser.add_argument("--all", action="store_true", help="every provider in config/opencode.json or an agent file")
+    parser.add_argument("--live", action="store_true", help="also read OpenCode's integration list and the proxy status")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    if bool(args.provider) == args.all:
+        parser.error("give one PROVIDER or --all")
+    if args.all:
+        config = json.loads((REPO / "config/opencode.json").read_text(encoding="utf-8"))
+        names = set(config.get("providers") or {})
+        for path in (REPO / "agents/agent").glob("*.md"):
+            match = re.search(r"^model:\s*([^/\s]+)/", path.read_text(encoding="utf-8"), re.M)
+            if match:
+                names.add(match.group(1))
+        providers = sorted(names)
+    else:
+        providers = [args.provider]
+    report, failed = {}, False
+    for provider in providers:
+        rows = check_provider(provider) + (check_live(provider) if args.live else [])
+        report[provider] = rows
+        failed = failed or any(row["level"] == "fail" for row in rows)
+    if args.json:
+        print(json.dumps(report, indent=1, ensure_ascii=False))
+    else:
+        for provider, rows in report.items():
+            print(f"{provider}")
+            for row in rows:
+                print(f"  {MARK[row['level']]} {row['piece']:<10} {row['message']}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

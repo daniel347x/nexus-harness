@@ -150,8 +150,9 @@
      check('registered Manager gets visible native controls',!el('claude-manager-panel').hidden&&!el('send-btn').disabled);
      // Round 5: only Dan's listed controls stay visible; the rest sits behind "details", collapsed by default.
      const shown=id=>el(id).getBoundingClientRect().width>0;
-     check('round 5: the always-visible controls show; receipts, status and Wait/Refresh are folded away by default',
-       ['backend-select','target-pill','claude-effective','claude-model','claude-effort','claude-model-apply','claude-effort-apply','ctx-info','ctx-refresh','ctx-view','claude-fold','send-btn','claude-interrupt-now'].every(shown)&&
+     check('round 5: the always-visible controls show (Interrupt available in ⋯ under the box); receipts, status and Wait/Refresh are folded away by default',
+       ['backend-select','target-pill','claude-effective','claude-model','claude-effort','claude-model-apply','claude-effort-apply','ctx-info','ctx-refresh','ctx-view','claude-fold','send-btn','more-btn'].every(shown)&&
+       !el('claude-interrupt-now').hidden&&el('more-menu').contains(el('claude-interrupt-now'))&&!shown('claude-interrupt-now')&&
        !['claude-send-receipt','claude-control-receipt','claude-state-refresh','claude-wait','claude-settings-recheck','backend-status','claude-manager-observation'].some(shown)&&
        !el('claude-interrupt')&&getComputedStyle(el('claude-effective')).fontSize==='12.5px');
      el('claude-fold').click();await sleep(20);

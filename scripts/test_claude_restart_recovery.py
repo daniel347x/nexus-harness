@@ -438,14 +438,16 @@ def test_same_uuid_reconnect_lost_reply_observes_generation_without_relaunch(rec
 
 
 @pytest.mark.parametrize('problem', ['snapshot_missing', 'readiness_failed', 'fresh_reply_lost'])
-def test_manager_failure_is_separate_from_switched_ready_host(recovery, problem):
+def test_manager_failure_is_separate_from_a_ready_host(recovery, problem):
+    """A plain restart's direct follow-up; an account switch has none (it notifies the current Manager)."""
     h = recovery
     policy = {'policy': 'fresh', 'model': 'claude-sonnet-5-5', 'effort': 'low'} if problem == 'fresh_reply_lost' else {
         'policy': 'exact', 'resume': CANONICAL}
     h.state_record = None if problem == 'fresh_reply_lost' else stored_manager_record(Path(h.state_root).parent)
     if problem == 'snapshot_missing':
         (Path(h.state_record['run_dir']) / 'prompt.md').unlink()
-    result = invoke(h, manager_policy=policy)
+    label = accounts.selected_account()['label']
+    result = invoke(h, account=None, manager_policy=policy)
     selected = accounts.selector_path().read_bytes()
     dispatch = h.client.handler
     def fault(method, params):
@@ -457,7 +459,7 @@ def test_manager_failure_is_separate_from_switched_ready_host(recovery, problem)
         return value
     h.client.handler = fault
     result = restart.complete_followup(h.client, h.state_root, h.operation_id, witness_fn=h.witness)
-    assert result['service']['state'] == 'ready' and result['service']['account']['label'] == 'work'
+    assert result['service']['state'] == 'ready' and result['service']['account']['label'] == label
     assert accounts.selector_path().read_bytes() == selected and h.starts == 1 and h.kills == [HOST_PID]
     if problem == 'fresh_reply_lost':
         assert result['manager']['state'] == 'ready'

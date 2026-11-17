@@ -1,0 +1,212 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>📄 Paste MD, the ⋯ menu and the two shortcuts — the real converter on Chrome's own parser, the actual pane markup, inert clipboard, storage and transport</title>
+<style>#pane { width: 900px; height: 900px; border: 0; } pre { white-space: pre-wrap; }</style>
+<iframe id="pane" title="Actual pane markup"></iframe><pre id="results">running…</pre>
+<script>
+(async () => {
+  const checks = [], progress = () => { document.getElementById('results').textContent = 'running… ' + checks.length + ' checks: ' + (checks[checks.length - 1]?.name || ''); };
+  const check = (name, ok, detail) => { checks.push({name, passed: !!ok, ...(ok ? {} : {detail})}); progress(); if (!ok) throw new Error(name); };
+  const soft = (name, ok, detail) => { checks.push({name, passed: !!ok, ...(ok ? {} : {detail})}); progress(); };  // a fixture case: record it, carry on
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const waitFor = async (ok, tries = 100) => { for (let i = 0; i < tries && !ok(); i++) await sleep(20); return ok(); };
+  try {
+    const base = new URL('../static/', location.href), read = async name => (await fetch(new URL(name, base))).text();
+    const [html, app, defaults, refineCore, teams, paste] = await Promise.all(
+      ['index.html', 'app.js', 'refine-defaults.js', 'refine-core.js', 'teams-break.js', 'paste-markdown.js'].map(read));
+
+    // ------------------------------------------------------------ the converter, on representative clipboard HTML
+    const conv = new Function(paste + '\nreturn opcPasteMarkdown;')();
+    const cases = [
+      // A Teams copy as Chrome hands it over: computed styles on every element, &nbsp; paragraphs as the blank lines,
+      // bold as font-weight 600, an italic tag, a nested list, a link, a link that is its own address, an emoji image.
+      ['a Teams draft: blank lines from empty paragraphs, nested bullets, bold, italic, links, emoji',
+        `<meta charset='utf-8'><div style="color: rgb(36, 36, 36); font-family: &quot;Segoe UI&quot;, system-ui, sans-serif; font-size: 14px; font-style: normal; font-weight: 400; white-space: normal;">` +
+        `<p style="margin: 0px;">Hi Ann,</p><p style="margin: 0px;">&nbsp;</p><p style="margin: 0px;">Here is my update for this week:</p>` +
+        `<ul style="margin: 0px; padding-left: 20px;"><li><span style="font-weight: 600;">Paste MD</span> is back in the Manager App.</li>` +
+        `<li>The <i>dictation pane</i> has a ⋯ menu:<ul><li>Teams break moved into it</li><li>so did <b>Interrupt</b></li></ul></li>` +
+        `<li>See <a href="https://example.com/spec" title="https://example.com/spec" rel="noreferrer noopener" target="_blank">the spec</a> and <a href="https://example.com/x">https://example.com/x</a></li></ul>` +
+        `<p style="margin: 0px;">&nbsp;</p><p style="margin: 0px;">Thanks,</p><p style="margin: 0px;">Dan <img alt="🙂" src="https://statics.teams.cdn.office.net/x.png" style="width: 20px;"></p></div>`,
+        'Hi Ann,\n\nHere is my update for this week:\n- **Paste MD** is back in the Manager App.\n- The *dictation pane* has a ⋯ menu:\n    - Teams break moved into it\n    - so did **Interrupt**\n' +
+        '- See [the spec](https://example.com/spec) and https://example.com/x\n\nThanks,\nDan 🙂'],
+      ['a Windows CF_HTML header and its fragment markers never paste',
+        'Version:0.9\r\nStartHTML:0000000105\r\nEndHTML:0000000245\r\nStartFragment:0000000141\r\nEndFragment:0000000209\r\n<html><body>\r\n<!--StartFragment--><ul><li>one</li><li><strong>two</strong></li></ul><!--EndFragment-->\r\n</body>\r\n</html>',
+        '- one\n- **two**'],
+      ['the editor\'s nesting, a list straight inside a list, and an item holding only its nested list',
+        '<ul><li>a</li><ul><li>b</li><ul><li>c</li></ul></ul><li>d</li><li style="list-style-type: none;"><ul><li>e</li></ul></li></ul>',
+        '- a\n    - b\n        - c\n- d\n    - e'],
+      ['numbered lists keep their start and their own count; nested numbering starts at 1',
+        '<ol start="3"><li>three</li><li>four<ol><li>x</li><li>y</li></ol></li><li value="9">nine</li><li>ten</li></ol>',
+        '3. three\n4. four\n    1. x\n    2. y\n9. nine\n10. ten'],
+      ['lines as <div>s with <div><br></div> blank lines, and <br> inside a paragraph',
+        '<div>Line one</div><div>Line two</div><div><br></div><div>After a blank<br>and a break<br></div><div>end</div>',
+        'Line one\nLine two\n\nAfter a blank\nand a break\nend'],
+      ['without empty-paragraph blank lines, paragraphs are Markdown paragraphs; headings, quotes, code, rule, table',
+        '<h2>Status <strong>now</strong></h2><p>First <em>para</em>.</p><p>Second with <code>a_b</code>.</p><blockquote><p>Quoted <b>bit</b></p></blockquote>' +
+        '<pre><code class="language-js">let a = 1;\n  a++;</code></pre><hr><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>x | <b>y</b></td></tr></table><p>after</p>',
+        '## Status now\n\nFirst *para*.\n\nSecond with `a_b`.\n\n> Quoted **bit**\n\n```js\nlet a = 1;\n  a++;\n```\n\n---\n\n| A | B |\n| --- | --- |\n| 1 | x \\| **y** |\n\nafter'],
+      ['stored-message white space between tags is not text',
+        '<ul>\n  <li>one</li>\n  <li>two\n    words</li>\n</ul>\n<p>after</p>\n',
+        '- one\n- two words\n\nafter'],
+      ['bold from styles: Google Docs\' <b style="font-weight:normal"> stays plain, weight 700 and bold are bold, 500 is not',
+        '<b style="font-weight:normal;" id="docs-internal-guid-1"><p><span style="font-weight:700">Heavy</span> <span style="font-weight:500">medium</span> <span style="font-weight: bold">b</span> <span style="font-style:italic">slant</span></p></b>',
+        '**Heavy** medium **b** *slant*'],
+      ['markers hug the words: spaces stay outside, adjacent runs merge, bold and italic nest',
+        '<p><b>Bold </b><b>still</b> plain <b><i>both</i> and</b><i> italic</i>.</p>',
+        '**Bold still** plain ***both* and** *italic*.'],
+      ['links: Safe Links opened to the address, mailto shown as the address, javascript: kept as text',
+        '<p><a href="https://nam12.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.com%2Fdoc%3Fa%3D1&amp;data=x">doc</a>, <a href="mailto:ann@example.com">ann@example.com</a>, <a href="javascript:alert(1)">click</a>, <a href="https://example.com/a b">sp</a></p>',
+        '[doc](https://example.com/doc?a=1), ann@example.com, click, [sp](https://example.com/a%20b)'],
+      ['head, style, script and hidden markup never paste; &nbsp; is a space; zero-width characters go',
+        '<html><head><title>t</title><style>p{color:red}</style></head><body><script>bad()<\/script><p>Body&nbsp;text​ here</p><span style="display:none">hidden</span></body></html>',
+        'Body text here'],
+      ['strike, inline code with a backtick, an emoji with a word for alt dropped',
+        '<p><s>gone</s> <del>also</del> <code>a`b</code> <img alt="image" src="x.png">done</p>',
+        '~~gone~~ ~~also~~ ``a`b`` done'],
+    ];
+    for (const [name, input, expected] of cases) {
+      let got;
+      try { got = conv.htmlToMarkdown(input); } catch (e) { got = 'THREW ' + e.message; }
+      soft('converts ' + name, got === expected, {got, expected});
+    }
+    const lost = conv.choose({html: '<p><img src="x.png"></p>', text: 'Plain words here'}),
+      formatted = conv.choose({html: '<ul><li>one</li></ul>', text: 'one\r\n'}), none = conv.choose({text: 'a\r\nb'});
+    soft('the clipboard choice: formatted Markdown; the plain text when the formatting lost the words, or with no HTML',
+      formatted.formatted && formatted.text === '- one' && !lost.formatted && lost.text === 'Plain words here' && !none.formatted && none.text === 'a\nb', {lost, formatted, none});
+
+    // ------------------------------------------------------------ the actual pane: ⋯, Paste MD, Ctrl+M anywhere, Ctrl+Alt+Shift+R
+    const safe = text => text.replace(/<\/script/gi, '<\\/script');
+    const seed = JSON.stringify([['teams_message_known_speakers', '["Dan","Pat"]'],
+      ['teams_message_speakers', JSON.stringify(['Dan', 'Pat', '', '', '', '', '', '', '', ''])],
+      ['teams_message_active_speakers', JSON.stringify([true, true, false, false, false, false, false, false, false, false])]]);
+    // Inert storage and network; the clipboard answers what the fixture sets (fixture.clip), or refuses.
+    const mock = `
+      window.fixture = {errors:[], sends:0, refines:0, ras:[], controls:[], clip:{html:'', text:''}, clipFails:null, reads:0};
+      addEventListener('error', e => fixture.errors.push(e.message));
+      const store = fixture.store = new Map(${seed});
+      Object.defineProperty(window, 'localStorage', {value:{getItem:k=>store.has(k)?store.get(k):null, setItem:(k,v)=>{store.set(k,String(v));},
+        removeItem:k=>store.delete(k), get length(){return store.size;}, key:i=>[...store.keys()][i] ?? null}});
+      Object.defineProperty(navigator, 'clipboard', {value:{writeText:async()=>{}, readText:async()=>fixture.clip.text,
+        read:async()=>{ fixture.reads++; if (fixture.clipFails) throw new DOMException(fixture.clipFails, 'NotAllowedError');
+          const types=[...(fixture.clip.html?['text/html']:[]), ...(fixture.clip.text?['text/plain']:[])];
+          return [{types, getType:async t=>({text:async()=>t==='text/html'?fixture.clip.html:fixture.clip.text})}]; }}});
+      Object.defineProperty(navigator, 'sendBeacon', {value:()=>true});
+      window.fetch = () => new Promise(() => {});
+    `;
+    const frame = document.getElementById('pane');
+    frame.srcdoc = html.replace('<head>', `<head><base href="${base.href}">`)
+      .replace(/  <script src="[^"]+"><\/script>/g, '')
+      .replace('</body>', () => [mock, defaults, refineCore, paste,
+        app.replace(/main\(\);\s*$/, '') + '\nfixture.api={state}; wire(); send=()=>{fixture.sends++;}; refine=()=>{fixture.refines++;}; refineAndSend=p=>{fixture.ras.push(p);}; controlClaude=op=>{fixture.controls.push(op);};', teams]
+        .map(x => `<script>${safe(x)}<\/script>`).join('') + '</body>');
+    await new Promise(resolve => { frame.onload = resolve; });
+    const w = frame.contentWindow, d = w.document, el = id => d.getElementById(id), box = el('transcript'), f = w.fixture;
+    const key = (target, k, mods = {}) => { const e = new w.KeyboardEvent('keydown', {key: k, bubbles: true, cancelable: true, ...mods}); target.dispatchEvent(e); return e.defaultPrevented; };
+    const press = target => target.dispatchEvent(new w.PointerEvent('pointerdown', {bubbles: true, cancelable: true}));
+    const menuOpen = () => !el('more-menu').hidden, dlg = () => d.querySelector('dialog.teams-break');
+    const rect = node => node.getBoundingClientRect();
+    check('actual pane initializes with paste-markdown.js, no page errors', f.errors.length === 0 && !!f.api && typeof w.eval('opcPasteMarkdown') === 'object');
+
+    // The bottom strip: Refine, Send, RA&S, ⋯ (the four controls left it), and the menu's five items in their order.
+    const strip = [...d.querySelector('#dictation-area .row.buttons').children].map(n => n.id);
+    const items = [...el('more-menu').children].map(n => n.id);
+    check('the strip under the box keeps Refine, Send and RA&S, then ⋯; last sent, originals, Teams break and Interrupt left it',
+      strip.join() === 'refine-slot,send-btn,claude-send-release,opencode-send-release,ras-slot,more-slot,cost-info' &&
+      !['restore-btn', 'recovery-btn', 'teams-break-btn', 'claude-interrupt-now'].some(id => el(id).parentElement.closest('.row.buttons') !== el('more-slot').parentElement || !el('more-menu').contains(el(id))), strip);
+    check('⋯ holds 📄 Paste MD, 🗨 Teams break, ↩ Last sent, ↩ Originals, then ■ Interrupt (hidden without a Manager target), all menu items',
+      items.join() === 'paste-md-btn,teams-break-btn,restore-btn,recovery-btn,claude-interrupt-now' && !menuOpen() &&
+      [...el('more-menu').children].every(b => b.getAttribute('role') === 'menuitem') && el('claude-interrupt-now').hidden &&
+      /Ctrl\+M/.test(el('teams-break-btn').title + el('teams-break-btn').textContent) && /· Ctrl\+Alt\+Shift\+R/.test(el('ras-refine').title) && /· Ctrl\+Alt\+Shift\+R/.test(el('ras-refine').textContent), items);
+    check('the box\'s help names Ctrl+Alt+Shift+R, Ctrl+M and ⋯ → 📄 Paste MD', /\nCtrl\+Alt\+Shift\+R = ✨📤 Refine, then Send/.test(box.placeholder) && /Ctrl\+M = Teams message break/.test(box.placeholder) && /📄 Paste MD/.test(box.placeholder));
+
+    // Opening and closing: ⋯ toggles, above the button and inside the window; one menu at a time; Escape; a click outside.
+    el('more-btn').click();
+    const mr = rect(el('more-menu')), br = rect(el('more-btn'));
+    check('⋯ opens its menu above the button, inside the window, aria-expanded', menuOpen() && el('more-btn').getAttribute('aria-expanded') === 'true' &&
+      mr.bottom <= br.top + 6 && mr.top < br.top && mr.left >= 0 && mr.right <= w.innerWidth && mr.height > 100, {mr: mr.toJSON(), br: br.toJSON()});
+    el('more-btn').click();
+    check('⋯ again closes it', !menuOpen() && el('more-btn').getAttribute('aria-expanded') === 'false');
+    el('refine-send-btn').disabled = false; el('more-btn').click(); el('refine-send-btn').click();
+    check('opening RA&S closes ⋯ (one menu at a time), and ⋯ closes RA&S', !menuOpen() && !el('ras-menu').hidden && (el('more-btn').click(), menuOpen() && el('ras-menu').hidden));
+    key(d.body, 'Escape');
+    check('Escape closes ⋯', !menuOpen());
+    el('more-btn').click(); press(el('more-menu')); const stays = menuOpen(); press(box);
+    check('a press inside the menu keeps it; a press outside closes it', stays && !menuOpen());
+
+    // 📄 Paste MD: a Teams copy replaces the selection, caret after it, as ordinary input (draft saved, undoable).
+    const teamsCopy = cases[0][1], teamsMd = cases[0][2];
+    f.clip = {html: teamsCopy, text: 'Hi Ann,\n\nHere is my update'};
+    box.value = 'Before XXX after'; box.focus(); box.setSelectionRange(7, 10);
+    const rev = f.api.state.draftRevision;
+    el('more-btn').click(); el('paste-md-btn').click();
+    check('choosing 📄 Paste MD closes the menu at once and reads the clipboard', !menuOpen() && f.reads === 1);
+    await waitFor(() => box.value !== 'Before XXX after');
+    check('the Teams copy lands as Markdown in place of the selection, caret after it, focus in the box',
+      box.value === 'Before ' + teamsMd + ' after' && box.selectionStart === 7 + teamsMd.length && box.selectionEnd === box.selectionStart && d.activeElement === box, box.value);
+    check('the last read stays in memory for a fixture: its raw HTML and what it became', w.eval('opcPasteMarkdown').last().html === teamsCopy &&
+      w.eval('opcPasteMarkdown').last().markdown === teamsMd);
+    check('the paste says what it did', el('status').textContent === '📄 Pasted as Markdown · ' + teamsMd.split('\n').length + ' lines' && /\bok\b/.test(el('status').className), el('status').textContent);
+    check('the paste is the box\'s ordinary input: the draft revision moves and the draft is saved', f.api.state.draftRevision > rev &&
+      (await sleep(500), f.store.get('pane_draft') === box.value));
+    check('Ctrl+Z (undo) takes the paste back out', d.execCommand('undo') && box.value === 'Before XXX after');
+
+    f.clip = {html: '', text: 'plain\r\nwords'}; box.value = 'x'; box.focus(); box.setSelectionRange(1, 1);
+    el('paste-md-btn').click(); await waitFor(() => box.value !== 'x');
+    check('no HTML on the clipboard: the plain text pastes, and the status says so', box.value === 'xplain\nwords' && /plain text \(no formatting on the clipboard\)/.test(el('status').textContent));
+    f.clipFails = 'Read permission denied.'; const kept = box.value;
+    el('paste-md-btn').click(); await waitFor(() => /could not be read/.test(el('status').textContent));
+    check('a refused clipboard read changes nothing and says how to allow it', box.value === kept && /clipboard could not be read/.test(el('status').textContent) &&
+      /\berr\b/.test(el('status').className));
+    f.clipFails = null; f.clip = {html: '', text: '   '};
+    el('paste-md-btn').click(); await waitFor(() => /holds no text/.test(el('status').textContent));
+    check('an empty clipboard pastes nothing', box.value === kept && /holds no text/.test(el('status').textContent));
+
+    // Ctrl+M from anywhere on the pane, not only in the box; in the box it opens once.
+    box.value = 'Hi'; box.focus(); box.setSelectionRange(2, 2); el('more-btn').focus();
+    el('more-btn').click();
+    const fromButton = key(el('more-btn'), 'm', {ctrlKey: true});
+    check('Ctrl+M with the focus outside the box opens the Teams break for the box (and closes ⋯)', fromButton && dlg()?.open && !menuOpen());
+    key(d.activeElement, 'Enter');
+    check('…and Enter inserts at the box\'s own cursor', !dlg().open && box.value.startsWith('Hi===MESSAGE_BREAK===\nSpeaker: Dan') && d.activeElement === box);
+    key(d.body, 'm', {ctrlKey: true});
+    const fromBody = dlg().open; dlg().querySelector('.tb-cancel').click();
+    check('Ctrl+M on the page body opens it too', fromBody && !dlg().open);
+    let opens = 0; const open = w.eval('opcTeamsBreak.open'); w.eval('opcTeamsBreak').open = b => { opens++; return open(b); };
+    key(box, 'm', {ctrlKey: true});
+    check('Ctrl+M in the box opens it once (the box\'s own handler; the page handler leaves it)', opens === 0 && dlg().open);
+    dlg().querySelector('.tb-cancel').click(); w.eval('opcTeamsBreak').open = open;
+    el('teams-break-btn').click();
+    check('the 🗨 Teams break item opens the same popover', dlg().open); dlg().querySelector('.tb-cancel').click();
+
+    // Ctrl+Alt+Shift+R: RA&S's Refine, then Send, exactly as its menu item (not Alt+Shift+R: a Chrome extension can hold it
+    // before the page); Alt+R and Alt+Shift+R stay ✨ Refine.
+    el('refine-send-btn').disabled = false;
+    const rasKey = key(box, 'R', {code: 'KeyR', ctrlKey: true, altKey: true, shiftKey: true});
+    check('Ctrl+Alt+Shift+R runs Refine, then Send (the menu item\'s action), never a plain Refine', rasKey && f.ras.join() === 'refine' && f.refines === 0);
+    key(box, 'r', {altKey: true}); key(box, 'R', {altKey: true, shiftKey: true});
+    check('Alt+R and Alt+Shift+R are ✨ Refine alone', f.refines === 2 && f.ras.length === 1);
+    el('refine-send-btn').disabled = true; key(d.body, 'R', {code: 'KeyR', ctrlKey: true, altKey: true, shiftKey: true}); el('refine-send-btn').disabled = false;
+    check('Ctrl+Alt+Shift+R runs nothing while RA&S is unavailable (Send\'s hold)', f.ras.length === 1 && f.refines === 2);
+    el('ras-refine').click();
+    check('the menu item runs the same choice', f.ras.join() === 'refine,refine');
+
+    // The moved controls keep their behavior: Interrupt's rule and its amber on ⋯, last sent, originals.
+    el('claude-interrupt-now').hidden = false; el('claude-interrupt-now').classList.add('busy');
+    const amber = w.getComputedStyle(el('more-btn')).borderColor;
+    el('claude-interrupt-now').classList.remove('busy');
+    const calm = w.getComputedStyle(el('more-btn')).borderColor;
+    check('while the Manager\'s turn runs (Interrupt lit) ⋯ wears its amber', amber !== calm, {amber, calm});
+    el('more-btn').click(); el('claude-interrupt-now').click();
+    check('■ Interrupt from the menu interrupts, and the menu closes', f.controls.join() === 'interrupt' && !menuOpen());
+    f.store.set('pane_last_sent', 'the last sent words'); box.value = '';
+    el('more-btn').click(); el('restore-btn').click();
+    check('↩ Last sent puts the last sent message back', box.value === 'the last sent words' && !menuOpen());
+    el('more-btn').click(); el('recovery-btn').click();
+    check('↩ Originals opens the originals', el('recovery-dialog').open && !menuOpen()); el('recovery-dialog').close();
+    check('no page errors; nothing sent or refined by the menu', f.errors.length === 0 && f.sends === 0, f.errors);
+  } catch (e) { checks.push({name: e.message, passed: false}); }
+  window.testResults = {passed: checks.filter(x => x.passed).length, failed: checks.filter(x => !x.passed).length, checks};
+  document.body.dataset.testPassed = String(testResults.failed === 0);
+  document.getElementById('results').textContent = JSON.stringify(testResults, null, 2);
+})();
+</script>

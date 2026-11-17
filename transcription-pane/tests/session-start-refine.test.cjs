@@ -1,0 +1,204 @@
+// The session-start boxes' own Refine (↳'s reason, ＋'s paragraphs), desktop and phone: the real app.js and m.js in
+// offline VMs, an inert host and an inert provider. The first message never goes to Refine; RA&S starts the session only
+// when its Refine applied; an empty box launches exactly today's first message.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+const {pane} = require('./pane-fixture.cjs');
+const read = name => fs.readFileSync(path.join(__dirname, '../static/' + name), 'utf8');
+const ORDER = read('manager-order.js'), DRAFTS = read('drafts.js'), DEFAULTS = read('refine-defaults.js'), CORE = read('refine-core.js');
+const ref = c => c.repeat(32), OLD = '11111111-1111-4111-8111-111111111111';
+const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve)); };
+const response = (data, status = 200) => ({ok: status < 400, status, text: async () => JSON.stringify(data)});
+const TEMPLATE = 'Greetings · sub-session {N}-{letter} of Manager-Session-{N}.\n\nReason for this sub-session: ';
+
+test('one composition rule for both pages: nothing added is the opening exactly; a one-line reason after the colon; longer words after a blank line', () => {
+  const ctx = {}; vm.createContext(ctx); vm.runInContext(ORDER, ctx);
+  const {firstMessage} = ctx.opcManagerOrder, opening = 'Sub 219-a.\n\nReason for this sub-session: ';
+  assert.equal(firstMessage(opening, ''), opening);
+  assert.equal(firstMessage(opening, '  \n '), opening);
+  assert.equal(firstMessage(opening, ' check the run ', true), opening + 'check the run');
+  assert.equal(firstMessage('Reason:', 'check it', true), 'Reason: check it');
+  assert.equal(firstMessage(opening, 'One.\n\nTwo.', true), 'Sub 219-a.\n\nReason for this sub-session:\n\nOne.\n\nTwo.');
+  assert.equal(firstMessage(opening, '# Heading', true), 'Sub 219-a.\n\nReason for this sub-session:\n\n# Heading');
+  assert.equal(firstMessage('Hello, Manager-Session-293.', 'What I’d like to do is X.'), 'Hello, Manager-Session-293.\n\nWhat I’d like to do is X.');
+  assert.equal(firstMessage('', 'Only mine.'), 'Only mine.');
+});
+
+function desktop({fail = false} = {}) {
+  const f = pane({response: fail ? {error: {type: 'overloaded_error', message: 'fixture overloaded'}} : {content: [{type: 'text', text: 'Check the overnight test run.'}], stop_reason: 'end_turn'}});
+  vm.runInContext(ORDER, f.ctx);
+  vm.runInContext('Object.assign(this.api,{openNewSub,launchNewSub,refineAdded,refineAddedAndSend,swapAdded,launchNewManagerBox,wireNewManager})', f.ctx);
+  f.storage.set('pane_claude_no_context_v1', 'true');  // the explicit no-context choice: no host context read here
+  f.api.state.backend = 'claude';
+  f.api.state.claudeTarget = {schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),
+    uuid:OLD,leafUuid:null,scope:'main',source:'host',title:'Manager-Session-219',cwd:'/w',executionId:'cc-'+OLD,generation:3,role:'Manager',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
+  const server = {launches: [], sends: [], launched: null, name: null};
+  f.el('claude-sessions-frame').contentWindow = {postMessage() {}, opcManagerOrder: f.ctx.opcManagerOrder, opcSidebar: {managerNames: () => [['Manager-Session-219']]}};
+  const hostFetch = f.ctx.fetch;
+  f.ctx.fetch = async (url, options) => {
+    if (url.startsWith('https://')) return hostFetch(url, options);
+    const body = options?.body && JSON.parse(options.body);
+    const info = () => ({schemaVersion:1,backend:'claude',targetRef:ref('N'),storeRef:ref('s'),sessionRef:ref('a'),scopeRef:ref('b'),leafRef:ref('c'),fileEpoch:ref('d'),
+      uuid:server.launched,leafUuid:null,scope:'main',title:server.name,source:'host',executionId:'cc-'+server.launched,generation:1,role:'Manager',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}});
+    if (url === '/api/claude/first-messages') return response({schemaVersion:1,backend:'claude',manager:'Hello, Manager-Session-{N}.',subSession:TEMPLATE,defaults:{},custom:{}});
+    if (url === '/api/claude/launch-defaults') return response({schemaVersion:1,backend:'claude',name:'Manager-Session-220',model:'claude-opus-5-5',effort:'xhigh'});
+    if (url === '/api/claude/launch-manager') { server.launches.push(body); server.launched = body.nativeUuid; server.name = body.name;
+      return response({schemaVersion:1,backend:'claude',executionId:'cc-'+body.nativeUuid,uuid:body.nativeUuid,name:body.name,generation:1,state:'initializing',hostStarted:false,sent:false}); }
+    if (url.startsWith('/api/claude/sessions')) return response({schemaVersion:1,backend:'claude',hasMore:false,sessions:server.launched ? [{source:'host',uuid:server.launched,role:'Manager',
+      executionId:'cc-'+server.launched,generation:1,state:'ready',lifecycle:'live',capabilities:{nativeInput:true,controls:true},sessionRef:ref('a'),scopes:[{label:'main',scopeRef:ref('b')}]}] : []});
+    if (/^\/api\/claude\/(events|target)\?/.test(url)) { const t = info(); return response({schemaVersion:1,backend:'claude',targetRef:t.targetRef,status:'complete',sessionRef:t.sessionRef,
+      scopeRef:t.scopeRef,leafRef:t.leafRef,fileEpoch:t.fileEpoch,events:[],targetInfo:t}); }
+    if (url === '/api/claude/send') { server.sends.push(body); const t = info();
+      return response({schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:1,uuid:t.uuid,status:'accepted',
+        receipt:{execution_id:t.executionId,generation:1,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,durable:true,acknowledged:true}}); }
+    if (url.startsWith('/api/claude/state?')) return response({error:'not needed'}, 409);
+    return hostFetch(url, options);
+  };
+  return {f, server, provider: () => f.requests.filter(([u]) => u.startsWith('https://')).map(([, b]) => JSON.stringify(b))};
+}
+
+test('desktop ↳: the reason box refines alone (the first message never goes to Refine), and Send starts the sub-session with the opening then the refined reason', async () => {
+  const {f, server, provider} = desktop();
+  vm.runInContext('wireNewManager()', f.ctx);
+  await f.api.openNewSub();
+  assert.equal(f.el('claude-new-sub-text').value, 'Greetings · sub-session 219-a of Manager-Session-219.\n\nReason for this sub-session: ');
+  f.box.value = 'my unsent main draft';
+  f.el('claude-new-sub-added').value = 'uh so check the uh overnight test run';
+  assert.equal(await f.api.refineAdded('sub', 'refine'), 'applied');
+  const sent = provider();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /check the uh overnight test run/);
+  assert.doesNotMatch(sent[0], /Reason for this sub-session|Greetings · sub-session/);
+  assert.equal(f.el('claude-new-sub-added').value, 'Check the overnight test run.');
+  assert.equal(f.el('claude-new-sub-text').value, 'Greetings · sub-session 219-a of Manager-Session-219.\n\nReason for this sub-session: ');
+  assert.equal(f.box.value, 'my unsent main draft');
+  assert.match(f.el('claude-new-status').textContent, /Refined the reason/);
+  assert.equal(f.el('claude-new-sub-undo').hidden, false);
+  f.api.swapAdded('sub');                                        // ⋯ → Undo Refine, then Use Refine result
+  assert.equal(f.el('claude-new-sub-added').value, 'uh so check the uh overnight test run');
+  assert.equal(f.el('claude-new-sub-undo').textContent, '✨ Use Refine result');
+  f.api.swapAdded('sub');
+  assert.equal(f.el('claude-new-sub-added').value, 'Check the overnight test run.');
+  await f.api.launchNewSub(); await settle();
+  assert.equal(server.launches.length, 1);
+  assert.equal(server.launches[0].name, 'Manager-Session-219-a');
+  assert.equal(server.sends.length, 1);
+  assert.equal(server.sends[0].original, 'Greetings · sub-session 219-a of Manager-Session-219.\n\nReason for this sub-session: Check the overnight test run.');
+  assert.equal(f.el('claude-new-sub-added').value, '');          // an accepted launch empties both boxes
+  assert.equal(f.box.value, 'my unsent main draft');
+});
+
+test('desktop ↳ RA&S: Refine, then Send starts it only once its Refine applied; a failed Refine starts nothing and keeps the words', async () => {
+  const ok = desktop();
+  await ok.f.api.openNewSub();
+  ok.f.el('claude-new-sub-added').value = 'check the run';
+  await ok.f.api.refineAddedAndSend('sub', 'refine'); await settle();
+  assert.equal(ok.server.launches.length, 1);
+  assert.equal(ok.server.sends[0].original, 'Greetings · sub-session 219-a of Manager-Session-219.\n\nReason for this sub-session: Check the overnight test run.');
+  const bad = desktop({fail: true});
+  await bad.f.api.openNewSub();
+  bad.f.el('claude-new-sub-added').value = 'check the run';
+  await bad.f.api.refineAddedAndSend('sub', 'break'); await settle();
+  assert.equal(bad.server.launches.length, 0);
+  assert.equal(bad.f.el('claude-new-sub-added').value, 'check the run');
+  assert.match(bad.f.el('claude-new-status').textContent, /^Refine & Send stopped · Refine failed: .*Nothing started\.$/);
+  assert.equal(bad.f.el('claude-new-sub-send').disabled, false);
+});
+
+test('desktop: After --- refines only the text after the last --- line; an edit during Refine keeps the edit and parks the result', async () => {
+  const {f, provider} = desktop();
+  await f.api.openNewSub();
+  f.el('claude-new-sub-added').value = 'Kept above.\n\n---\n\nraw tail words';
+  const pending = f.api.refineAdded('sub', 'break');
+  assert.equal(f.el('claude-new-sub-send').disabled, true);      // its launch waits for its Refine
+  assert.equal(f.el('claude-new-sub-after').textContent, 'Cancel');
+  await pending;
+  assert.match(provider()[0], /raw tail words/);
+  assert.equal(f.el('claude-new-sub-added').value, 'Kept above.\n\n---\n\nCheck the overnight test run.');
+  f.el('claude-new-sub-added').value = 'fresh words';
+  const run = f.api.refineAdded('sub', 'refine');
+  f.el('claude-new-sub-added').value = 'fresh words, and more said meanwhile';
+  assert.equal(await run, 'discarded');
+  assert.equal(f.el('claude-new-sub-added').value, 'fresh words, and more said meanwhile');
+  assert.equal(f.el('claude-new-sub-undo').textContent, '✨ Use Refine result');
+});
+
+test('desktop ＋: paragraphs go after the first message and their box empties once launched; an empty box launches today’s first message exactly', async () => {
+  for (const words of ['What I’d like to do in this session is the Refine box.', '']) {
+    const {f, server} = desktop();
+    await f.api.openNewManager();
+    f.el('claude-new-manager-added').value = words;
+    await f.api.launchNewManagerBox(); await settle();
+    assert.equal(server.launches[0].name, 'Manager-Session-220');
+    assert.equal(server.sends[0].original, 'Hello, Manager-Session-220.' + (words ? '\n\n' + words : ''));
+    assert.equal(f.el('claude-new-manager-added').value, '');
+  }
+});
+
+function phone() {
+  const elements = new Map(), node = () => ({children:[],dataset:{},style:{setProperty(){},removeProperty(){}},hidden:false,textContent:'',value:'',disabled:false,selectionStart:0,selectionEnd:0,
+    classList:{add(){},remove(){},toggle(){},contains(){return false;}},append(...n){this.children.push(...n);},replaceChildren(...n){this.children=n;},remove(){},
+    setAttribute(){},getAttribute(){return null;},removeAttribute(){},addEventListener(){},removeEventListener(){},focus(){},blur(){},
+    setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;},scrollIntoView(){},closest(){return null;},querySelector(){return null;},querySelectorAll(){return [];},
+    getClientRects(){return [];},getBoundingClientRect(){return {top:0,bottom:0,height:0};}});
+  const el = id => { if (!elements.has(id)) elements.set(id, node()); return elements.get(id); };
+  const storage = new Map([['refine_anthropic_api_key','fixture-key'],['pane_m_v1:no_context','true']]);
+  const store = {get length(){return storage.size;},key:i=>[...storage.keys()][i]??null,getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)};
+  const calls = [], launches = [];
+  const ctx = {console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,Response,crypto:require('node:crypto').webcrypto,localStorage:store,
+    document:{hidden:false,body:node(),documentElement:node(),getElementById:id=>el(id),createElement:()=>node(),createTextNode:t=>({textContent:t}),addEventListener(){},removeEventListener(){}},
+    innerHeight:800,scrollY:0,scrollTo(){},requestAnimationFrame:()=>0,visualViewport:null,matchMedia:()=>({matches:false,addEventListener(){},addListener(){}}),performance:{now:()=>Date.now()},
+    navigator:{clipboard:{writeText:async()=>{}},sendBeacon(){return true;}},location:{protocol:'http:',href:'http://pane.test/m',search:'',origin:'http://pane.test'},
+    setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,clearInterval(){},
+    fetch:async(url,options)=>{ const body=options?.body&&JSON.parse(options.body);
+      if (url === '/api/claude/first-messages') return response({schemaVersion:1,backend:'claude',manager:'Hello, Manager-Session-{N}.',subSession:TEMPLATE});
+      if (url === '/api/claude/launch-manager') { launches.push(body); return response({schemaVersion:1,backend:'claude',uuid:body.nativeUuid,executionId:'cc-'+body.nativeUuid}); }
+      return response({schemaVersion:1,backend:'claude',status:'unavailable',error:'offline '+url},503); }};
+  vm.createContext(ctx); vm.runInContext('globalThis.window=globalThis;', ctx);
+  vm.runInContext(DEFAULTS + '\n' + CORE + '\n' + ORDER + '\n' + DRAFTS, ctx);
+  ctx.opcRefineCore = {...ctx.opcRefineCore, callWithRetry: async options => { calls.push(options); if (ctx.failNext) throw new Error('fixture provider down'); return {text:'Check the overnight test run.',cache:null}; }};
+  const source = read('m.js').replace(/\nphoneManager\.start\(\);\s*$/, '\n')
+    .replace('rules:{backendOf', 'test:{refineAdded:phoneRefineAdded,refineAddedAndSend:phoneRefineAddedAndSend,swapAdded,launchNewBox:phoneLaunchNewBox},rules:{backendOf');
+  vm.runInContext(source + '\nglobalThis.api=phoneManager;', ctx);
+  const api = ctx.api; api.drafts().load();
+  el('m-new-runtime').value = 'claude'; el('m-new-model').value = 'claude-opus-5-5'; el('m-new-effort').value = 'xhigh';
+  return {ctx, api, el, calls, launches};
+}
+
+test('phone ↳: the reason refines alone, RA&S starts the sub-session with the opening then the refined reason; a failed Refine starts nothing', async () => {
+  const p = phone();
+  p.el('m-sub-form').dataset.name = 'Manager-Session-219-a';
+  p.el('m-sub-text').value = 'Greetings · sub-session 219-a of Manager-Session-219.\n\nReason for this sub-session: ';
+  p.el('m-sub-added').value = 'uh so check the uh overnight test run';
+  p.el('m-draft').value = 'my phone draft';
+  assert.equal(await p.api.test.refineAdded('sub', 'refine'), 'applied');
+  assert.equal(p.calls.length, 1);
+  assert.match(p.calls[0].user, /check the uh overnight test run/);
+  assert.doesNotMatch(p.calls[0].user + p.calls[0].system, /Greetings · sub-session/);
+  assert.equal(p.el('m-sub-added').value, 'Check the overnight test run.');
+  p.api.test.swapAdded('sub');
+  assert.equal(p.el('m-sub-added').value, 'uh so check the uh overnight test run');
+  p.ctx.failNext = true;
+  await p.api.test.refineAddedAndSend('sub', 'break');
+  assert.equal(p.launches.length, 0);
+  assert.match(p.el('m-sub-status').textContent, /^Refine & Send stopped · Refine failed: fixture provider down.*Nothing started\.$/);
+  p.ctx.failNext = false;
+  await p.api.test.refineAddedAndSend('sub', 'refine'); await settle();
+  assert.equal(p.launches.length, 1);
+  assert.equal(p.launches[0].name, 'Manager-Session-219-a');
+  const saved = JSON.parse(p.ctx.localStorage.getItem([...Array(p.ctx.localStorage.length).keys()].map(i => p.ctx.localStorage.key(i)).find(k => /launch/.test(k) && !/opencode/.test(k))));
+  assert.equal(saved.opening, 'Greetings · sub-session 219-a of Manager-Session-219.\n\nReason for this sub-session: Check the overnight test run.');
+  assert.equal(p.el('m-draft').value, 'my phone draft');
+});
+
+test('phone ＋: paragraphs follow the first message; an empty box launches today’s first message exactly', async () => {
+  for (const words of ['What I’d like to do is try the box.', '']) {
+    const p = phone();
+    p.el('m-new-name').value = 'Manager-Session-220'; p.el('m-new-opening').checked = true; p.el('m-new-added').value = words;
+    await p.api.test.launchNewBox(); await settle();
+    const key = [...Array(p.ctx.localStorage.length).keys()].map(i => p.ctx.localStorage.key(i)).find(k => /launch/.test(k) && !/opencode/.test(k));
+    assert.equal(JSON.parse(p.ctx.localStorage.getItem(key)).opening, 'Hello, Manager-Session-220.' + (words ? '\n\n' + words : ''));
+    assert.equal(p.el('m-new-added').value, '');
+  }
+});

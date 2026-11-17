@@ -200,16 +200,16 @@ def kind_of(who: dict | None) -> str:
 def identity_of(caller: dict, record: dict | None) -> dict:
     """Pure. caller_of's answer plus the caller's own host record (Claude) or session (OpenCode) → the identity:
     caller_of's fields and {kind: manager | conductor | worker | lead seat | helper | session | unknown, program,
-    socket, conductor_n, lead, stamp, fork, label, reply}. `label` is the SENDER of the label grammar
+    socket, conductor_n, lead, stamp, fork, result, label, reply}. `label` is the SENDER of the label grammar
     (oc_steer.LABEL_HEAD): `Conductor -NNN of [ap:P]`, `worker|lead seat|helper on [ap:S]`, else `session ‹id›`; a
     Manager's comes from its stamp. `reply` is the oc.sh command line that reaches the caller (None: none). `fork`: a
     Manager's fork, the one `session` that relays Dan's ruling (as its Manager); `stamp` is its own Manager-Session
-    number. Unknown = no session id (a terminal). A session id whose own record cannot be read (no Claude host role,
+    number, `result` its own 🍴 Result / 🚜 Forklift AP when its launch recorded one. Unknown = no session id (a terminal). A session id whose own record cannot be read (no Claude host role,
     no OpenCode session) is `session ‹id›` with `unread`: known only by its id, it never carries a Manager's label or
     relays Dan's. Conductor is the host's role `conductor` (Claude), or OpenCode metadata kind
     `conductor`, or agent `conductor` with no parentID and no seat kind: a worker, lead seat or helper never is."""
     who = {**caller, "kind": "unknown", "program": None, "socket": None, "conductor_n": None, "lead": None,
-           "stamp": None, "fork": False, "label": None, "reply": None}
+           "stamp": None, "fork": False, "result": None, "label": None, "reply": None}
     cid = caller.get("conversation")
     if caller.get("manager"):
         return {**who, "kind": "manager"}
@@ -227,6 +227,7 @@ def identity_of(caller: dict, record: dict | None) -> dict:
             kind = "conductor"
         elif labels.get("kind") == "fork" or labels.get("fork_source") == "manager":
             kind, who["stamp"], who["fork"] = "session", norm(labels.get("manager_session")), True
+            who["result"] = _ap(labels.get("result"))
         elif role == "helper":
             kind, who["lead"] = "helper", rec.get("parent")
         elif role in ("worker", "base"):
@@ -252,6 +253,7 @@ def identity_of(caller: dict, record: dict | None) -> dict:
             kind = "lead seat"
         elif md.get("kind") == "fork" or md.get("fork_source") == "manager":
             kind, who["stamp"], who["fork"] = "session", norm(md.get("manager_session")), True
+            who["result"] = _ap(md.get("result"))
         elif md.get("kind") in ("seat", "warm") or rec.get("parentID"):
             kind = "worker"
         else:
@@ -289,7 +291,7 @@ def read_own(backend: str | None, cid: str):
 #   id=oc-managers@caller_identity,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Who is calling, from its own environment, never a flag: caller_of (its runtime by nearest ancestor, its id) and, unless the Manager inventory already names it, ONE read of its own host record or OpenCode session → manager · conductor · worker · lead seat · helper · session (a Manager's fork, flagged `fork`: its --rules relays Dan's ruling as its Manager; anything else known not to be a Manager, or an id whose own record cannot be read: never a Manager's label or Dan's relay) · unknown (no session id: a terminal, today's behaviour), with its program, socket, Conductor number, lead, its SENDER label and the reply command. The basis of every true label in oc_steer and oc_ask.,
+#   comment=Who is calling, from its own environment, never a flag: caller_of (its runtime by nearest ancestor, its id) and, unless the Manager inventory already names it, ONE read of its own host record or OpenCode session → manager · conductor · worker · lead seat · helper · session (a Manager's fork, flagged `fork`: its --rules relays Dan's ruling as its Manager; anything else known not to be a Manager, or an id whose own record cannot be read: never a Manager's label or Dan's relay) · unknown (no session id: a terminal, today's behaviour), with its program, socket, Conductor number, lead, a fork's own result AP, its SENDER label and the reply command. The basis of every true label in oc_steer and oc_ask.,
 # ]
 def caller_identity(env=None, *, runtime: str | None = "auto", convs: dict | None = None, ok: dict | None = None,
                     read=None) -> dict:

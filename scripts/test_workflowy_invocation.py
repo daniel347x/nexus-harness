@@ -458,6 +458,96 @@ def test_typed_retry_advice_waits_as_given_and_retains_one_identity(monkeypatch)
     assert waits == [30] and sent[0] == sent[1]
 
 
+def big_reader(*sizes):
+    """Replies of these note sizes in turn (the wire event is about twice that: text plus structuredContent)."""
+    sizes = list(sizes)
+    return lambda request: {'success': True, 'note': 'x' * (sizes.pop(0) if len(sizes) > 1 else sizes[0])}
+
+
+def test_reply_over_one_mib_reads_whole(adapter):
+    peer = Peer(sse=True)
+    peer.reader = big_reader(1 << 20)
+    with serving(peer) as url:
+        async def run():
+            async with adapter(url) as wf:
+                return json.loads(await wf.call('node', 'read', {'node_handle': 'big'}))
+        assert len(asyncio.run(asyncio.wait_for(run(), 60))['note']) == 1 << 20
+    assert len(peer.requests) == 1 and len(peer.initializes) == 1
+
+
+@pytest.mark.parametrize('verb', ['read', 'append_note'])
+def test_reply_over_the_limit_fails_at_once_and_the_session_stays_usable(adapter, monkeypatch, verb):
+    monkeypatch.setattr(oc_view, 'SSE_EVENT_LIMIT', 64 * 1024)
+    peer = Peer(sse=True)
+    peer.reader = big_reader(100 * 1024, 10)
+    with serving(peer) as url:
+        wf = adapter(url)
+        async def run():
+            async with wf:
+                if isinstance(wf, oc_common.WorkflowyHTTP):
+                    return await wf.call('node', verb, {'node_handle': 'big'})  # the stdlib client has no limit
+                with pytest.raises(I.ReplyTooLarge) as error:
+                    await wf.call('node', verb, {'node_handle': 'big'})
+                assert 'SSE event limit' in str(error.value) and 'stdlib client' in str(error.value)
+                assert error.value.error['code'] == I.REPLY_TOO_LARGE
+                return await wf.call('node', 'read', {'node_handle': 'small'})
+        asyncio.run(asyncio.wait_for(run(), 60))
+    assert len(peer.effects) == len(peer.requests) == (1 if isinstance(wf, oc_common.WorkflowyHTTP) else 2)
+    assert len(peer.initializes) == 1
+
+
+def test_sdk_without_the_lift_stops_after_repeated_stream_ends(adapter, monkeypatch):
+    """The original trap: the SDK's own 1 MiB parser reports a lost reply on every attempt; the cap ends it."""
+    peer = Peer(sse=True)
+    peer.reader = big_reader(600 * 1024)
+    with serving(peer) as url:
+        wf = adapter(url)
+        if isinstance(wf, oc_common.WorkflowyHTTP):
+            pytest.skip('the stdlib client has no SSE event limit')
+        import httpx2
+        from mcp.client import streamable_http
+        monkeypatch.setattr(streamable_http, 'EventSource', httpx2.EventSource)
+        monkeypatch.setattr(oc_view, '_lift_sse_limit', lambda: None)
+        async def run():
+            async with wf:
+                await wf.call('node', 'read', {'node_handle': 'big'})
+        with pytest.raises(I.ReplyTooLarge) as error:
+            asyncio.run(asyncio.wait_for(run(), 60))
+    assert f'lost {I.STREAM_ENDED_LIMIT} times in a row' in str(error.value)
+    assert len(peer.requests) == I.STREAM_ENDED_LIMIT and len(peer.effects) == 1
+
+
+@pytest.mark.parametrize('capable_peer,family,verb', [(False, 'node', 'read'), (True, 'node', 'append_note')])
+def test_stream_ended_cap_counts_consecutive_losses_only(monkeypatch, capable_peer, family, verb):
+    script = []
+    class Client:
+        _invocation_capable = capable_peer
+        _session_generation = 0
+        async def _wait_connected(self):
+            pass
+        async def _reopen(self, generation=None):
+            pass
+        async def _send_tool(self, family, args):
+            step = script.pop(0)
+            if step == 'ended':
+                raise RuntimeError('SSE stream ended without a response')
+            if step == 'refused':
+                raise ConnectionRefusedError('daemon restarting')
+            return result({'success': True})
+    async def sleep(delay):
+        pass
+    monkeypatch.setattr(I.asyncio, 'sleep', sleep)
+    script[:] = ['ended', 'ended', 'refused', 'ended', 'ended', 'ok']
+    asyncio.run(I.call_with_recovery(Client(), family, verb, {}))
+    assert script == []
+    script[:] = ['ended'] * 5
+    with pytest.raises(I.ReplyTooLarge) as error:
+        asyncio.run(I.call_with_recovery(Client(), family, verb, {}))
+    assert len(script) == 5 - I.STREAM_ENDED_LIMIT
+    assert ('read back before retry' in str(error.value)) is (verb != 'read')
+    assert not I.transport_loss(error.value) and not I.not_sent(error.value)  # final, whoever classifies it
+
+
 @pytest.mark.parametrize('lightweight', [False, True])
 def test_sdk_keeps_parallel_calls_parallel(monkeypatch, lightweight):
     monkeypatch.setattr(oc_view, '_token', lambda: 'synthetic-only')

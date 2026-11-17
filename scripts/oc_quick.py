@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 r"""oc_quick.py — launch a QUICK PROGRAM in one command (⚡ QUICK PROGRAM [ap:XUWU84], the whole procedure).
 
-    oc.sh quick --parent "‹session Dock›" --title "‹what›" --job FILE --route fork|fresh|scouted \
+    oc.sh quick --parent "‹session Dock›" --title "‹what›" --job FILE --route fork|fresh|scouted --row CODE \
                 --authority "Dan, Manager-Session-NNN, ‹date› — '‹his words›'" --purpose "‹for Dan›" [--owed "Dan: …"] \
                 [--map "[ap:MAP]" ... | --no-map] [--fork-from ses_…] [--before msg_…] \
                 [--worker-speed fast|standard] [--worker-thinking xhigh] [--worker quick-…] \
                 [--conductor-speed fast|standard | --model provider/model] [--variant xhigh] \
-                [--continuations 2] \
+                [--continuations 10] \
                 [--session NNN] [--dry-run]
 
 GPT speed has no default. At each launch and steer, choose Fast (priority tier, about 2.5 times
@@ -15,15 +15,16 @@ the week's program load and risk of running out before the next reset. Pass the 
 an omitted worker speed still uses the launcher's Fast fallback, not a policy choice.
 
 Everything is checked before the first write:
-  checks   the job file is non-empty · the route · --fork-from on the fork route · the worker's agent file · the parent,
+  checks   --row is a codebook row (refused, with every option, when missing or unknown; `oc.sh stamp --rows`) ·
+           the job file is non-empty · the route · --fork-from on the fork route · the worker's agent file · the parent,
             and every supplied Project Map resolve · Purpose/Owed pass the card limits · on the fork route the Manager session exists and the fork
            boundary is found: the first message after its latest user message (or --before), so the fork holds Dan's
            request and none of the turn in progress. --map is repeatable, accepts several values or comma lists,
            and collapses duplicate nodes. Omitted maps are inferred from repositories named in the job, using
            system.config.get's project_maps_location; missing/unreadable evidence never stops the launch. --no-map
            omits them. policy.maps records every map; policy.map keeps the first (null with no maps).
-           A Claude worker (--worker quick-opus55-‹level› or quick-fable51-‹level›, medium|high|xhigh|max: Claude Code on
-           Dan's Max subscription, id cc-…) is checked against the Claude host instead of OpenCode's catalog: its model and level, its composed
+           A Claude worker (--worker quick-opus55-‹level›, quick-fable51-‹level› or quick-fable52-‹level›, medium|high|xhigh|max:
+           Claude Code on Dan's Max subscription, id cc-…) is checked against the Claude host instead of OpenCode's catalog: its model and level, its composed
            prompt, a usable host and the Max quota guard and seat cap. A Claude Conductor (--model anthropic/claude-…
            --variant LEVEL: Claude Code on Max, id cc-…, bound as `execution:` in the registry) is checked the same way:
            its level, the composed Conductor prompt, the host and the quota guard.
@@ -40,7 +41,8 @@ Then, in order:
      support, then starts it;
   4. the root note: program_interface (seed accepted, first step: prepare and run the bounded job with its useful
      support; registry row 001 reserved for oc_launch to adopt), policy (this program's StageConfiguration instance,
-     profile quick) and quick_state (running with its worker, or seeded; no support runs or history summary yet);
+     profile quick; `row` the job's codebook row, which the Conductor passes to the workers it starts) and quick_state
+     (running with its worker, or seeded; no support runs or history summary yet);
   5. the Conductor: oc_launch.py --seeded, which adopts row 001, composes the quick ignition (page, root and job),
      verifies the session, ignites it and binds it. Not confirmed, it prints the one way to finish: the same launch
      again, which starts the Conductor if none was created, binds the Claude Conductor an earlier attempt created and
@@ -127,15 +129,16 @@ def yq(value) -> str:
 #   role=root_note_text,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=A quick program's root note: the job is its contract/prompt/result; program_interface reserves row 001; policy.maps carries every Project Map with scalar map kept as the first; quick_state holds its one state, support runs and history summary.,
+#   comment=A quick program's root note: the job is its contract/prompt/result; program_interface reserves row 001; policy.maps carries every Project Map with scalar map kept as the first; policy.row is the job's codebook row (--row), which the Conductor passes to the workers it starts; quick_state holds its one state, support runs and history summary.,
 # ]
 def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles: list[str], worker: str,
                    fork_from: str | None, before: str | None, continuations: int, authority: str, state: str,
-                   worker_sid: str | None, record: str | None, now: str, day: str) -> str:
+                   worker_sid: str | None, record: str | None, now: str, day: str, row: str | None = None) -> str:
     """The root note oc_quick writes. program_interface and policy sit in separate fences: oc_launch edits the first
     (registry), the Conductor the second (quick_state). quick_state starts with no support runs (`support: []`) and no
     history summary (`history_summary: null`); the Conductor fills both as it supplies support. policy.maps is the full
-    ordered map list; policy.map keeps its first entry (or null) for scalar-reader compatibility."""
+    ordered map list; policy.map keeps its first entry (or null) for scalar-reader compatibility. policy.row (when
+    given) is the job's codebook row, the --row the Conductor passes on."""
     fork = f"{{session: {yq(fork_from)}, before: {yq(before)}}}" if fork_from else "null"
     workers = f"[{yq(worker_sid)}]" if worker_sid else "[]"
     return (
@@ -170,7 +173,8 @@ def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles:
         f"  map: {yq(map_handles[0] if map_handles else None)}\n"
         f"  maps: {json.dumps(map_handles, ensure_ascii=False)}\n"
         f"  worker: {worker}\n"
-        f"  fork_from: {fork}\n"
+        + (f"  row: {yq(row)}\n" if row else "")
+        + f"  fork_from: {fork}\n"
         f"  continuations: {int(continuations)}\n"
         f"  authority: {yq(authority)}\n"
         "\n"
@@ -355,7 +359,7 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh quick`: document explicit GPT speed choice and existing launcher fallbacks; validate required inline Purpose/Owed before writes; resolve maps and admit runtimes (Claude weekly quota and existing cap), then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager. Its summary ends with the one wake line on the Conductor it started (oc_launch's own copy is not repeated).,
+#   comment=`oc.sh quick`: document explicit GPT speed choice and existing launcher fallbacks; refuse a missing or unknown --row (oc_seat.checked_row, every option printed) and validate required inline Purpose/Owed before writes; the row stamps the first worker and is recorded as policy.row; resolve maps and admit runtimes (Claude weekly quota and existing cap), then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager. Its summary ends with the one wake line on the Conductor it started (oc_launch's own copy is not repeated).,
 # ]
 def main() -> int:
     """Launch one quick program with a Purpose card and birth star, never a Board row.
@@ -385,6 +389,9 @@ def main() -> int:
                      "(no policy default; launcher fallback fast); "
                      "forks still inherit the Manager's model and thinking")
     ap.add_argument("--worker-thinking", choices=oc_seat.VARIANTS, help="fresh/scouted/fallback worker thinking (default xhigh)")
+    ap.add_argument("--row", help="REQUIRED: the job's codebook row, the first worker's launch row (fresh and fork "
+                                  "routes) and policy.row, which the Conductor passes to the workers it starts: "
+                                  + oc_seat.ROW_HELP)
     conductor = ap.add_mutually_exclusive_group()
     conductor.add_argument("--model", help=f"the Conductor's explicit provider/model (default {DEFAULT_MODEL})")
     conductor.add_argument("--conductor-speed", choices=tuple(SOL_MODELS),
@@ -394,7 +401,7 @@ def main() -> int:
                     help=f"the Conductor's thinking level (default {DEFAULT_VARIANT} for Claude, "
                          f"{SOL_CONDUCTOR_VARIANT} for a Sol Conductor)")
     thinking.add_argument("--conductor-thinking", dest="variant", choices=oc_seat.VARIANTS, help="alias for --variant")
-    ap.add_argument("--continuations", type=int, default=2, help="workers allowed after the first (default 2)")
+    ap.add_argument("--continuations", type=int, default=10, help="workers allowed after the first (default 10); a backstop against a runaway program, not a work limit")
     ap.add_argument("--board", help="accepted for older callers; quick programs no longer have Board rows")
     ap.add_argument("--session", help="the Manager session number for the workers' labels "
                                       "(default scripts/.oc_config.json)")
@@ -402,6 +409,8 @@ def main() -> int:
     a = ap.parse_args()
 
     # ---- local checks
+    a.row = oc_seat.checked_row(a.row, required=True, where="`oc.sh quick`, the quick program's worker",
+                                nothing="Nothing written.")
     try:
         card_plan = validate_birth(a.purpose, a.owed)
         a.worker, a.model, a.variant = select_models(worker=a.worker, worker_speed=a.worker_speed,
@@ -462,7 +471,7 @@ def main() -> int:
     print(RULE)
     print(f"QUICK PROGRAM · {a.title}")
     print(f"  route {a.route} · worker {a.worker if a.route != 'fork' else f'fork of {fork_from} before {before}'} · "
-          f"maps {', '.join(map_handles) or 'null'} · continuations {a.continuations}")
+          f"row {a.row} · maps {', '.join(map_handles) or 'null'} · continuations {a.continuations}")
     if a.route == "fork":
         print(f"  fork inherits the Manager's model/thinking; fresh fallback only: {a.worker}")
     print(f"  Conductor {a.model}#{a.variant} · parent {parent} · Manager-Session-{session}")
@@ -474,7 +483,8 @@ def main() -> int:
         print(root_note_text(root="[ap:‹ROOT›]", job="[ap:‹JOB›]", parent=parent, route=a.route, map_handles=map_handles,
                              worker=a.worker, fork_from=fork_from, before=before, continuations=a.continuations,
                              authority=a.authority, state="running" if a.route != "scouted" else "seeded",
-                             worker_sid="ses_‹worker›" if a.route != "scouted" else None, record=None, now=now, day=day))
+                             worker_sid="ses_‹worker›" if a.route != "scouted" else None, record=None, now=now, day=day,
+                             row=a.row))
         print("DRY RUN — nothing written, no session created.")
         print(RULE)
         return 0
@@ -490,10 +500,11 @@ def main() -> int:
             if a.route == "fork":
                 worker_sid = oc_seat.start_quick_fork(source=fork_from, before=before, socket=job, program=root,
                                                       title=a.title, map_handles=map_handles, lookup_conductor=False,
-                                                      conductor_n=1)
+                                                      conductor_n=1, launcher="oc_quick", row=a.row)
             else:
                 worker_sid = oc_seat.start_quick(agent=a.worker, socket=job, program=root, title=a.title,
-                                                 lookup_conductor=False, conductor_n=1, map_handles=map_handles)
+                                                 lookup_conductor=False, conductor_n=1, map_handles=map_handles,
+                                                 launcher="oc_quick", row=a.row)
             state = "running"
         except (SystemExit, oc_backend.SeatError) as e:
             record = f"worker start failed at launch: {str(e)[:300]}"
@@ -502,7 +513,7 @@ def main() -> int:
     # ---- 4. the root note (the card tracks the program; no Board row)
     note = root_note_text(root=root, job=job, parent=parent, route=a.route, map_handles=map_handles, worker=a.worker,
                           fork_from=fork_from, before=before, continuations=a.continuations, authority=a.authority,
-                          state=state, worker_sid=worker_sid, record=record, now=now, day=day)
+                          state=state, worker_sid=worker_sid, record=record, now=now, day=day, row=a.row)
     asyncio.run(write_root(root, note))
 
     # ---- 5. the Conductor

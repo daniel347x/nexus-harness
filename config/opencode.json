@@ -20,7 +20,7 @@
         "codemode": false,
         "command": [
           "/home/daniel347x/.local/bin/ssh-mcp",
-          "--host=198.51.100.245",
+          "--host=198.51.100.242",
           "--port=22",
           "--user=ubuntu",
           "--key=/mnt/e/__daniel347x/__Scratch/ssh/keys/example-ssh-key/example-0000-003-id",
@@ -98,6 +98,13 @@
     "zai-coding-plan": {
       "settings": {
         "baseURL": "http://127.0.0.1:4097/zai/api/coding/paas/v4",
+        "headerTimeout": 3600000,
+        "chunkTimeout": 3600000
+      }
+    },
+    "opencode-go": {
+      "settings": {
+        "baseURL": "http://127.0.0.1:4097/go/zen/go/v1",
         "headerTimeout": 3600000,
         "chunkTimeout": 3600000
       }

@@ -1,0 +1,98 @@
+{
+  "now": 1794850000,
+  "programs": {
+    "schema": "allocator-programs/1",
+    "compiled_at": 1794850000,
+    "statements_read_at": 1794850000,
+    "language": {
+      "classes": {
+        "critical": {"share": 1, "patience_hours": 12},
+        "important": {"share": 0.5, "patience_hours": 36},
+        "ordinary": {"share": 0.3333333333333333, "patience_hours": 72},
+        "background": {"share": 0.25, "patience_hours": 168}
+      },
+      "tiers": {
+        "preferred": {"q": 1},
+        "acceptable": {"q": 0.8},
+        "last_resort": {"q": 0.5}
+      },
+      "defaults": {
+        "aim": 0.95,
+        "hard_cap": 1,
+        "window_watch": 0.9,
+        "unfilled": 0.9,
+        "throttle_hours": 4,
+        "wait_hours": 3,
+        "credit_hours": 24,
+        "seat_stand_hours": 6,
+        "dwell_minutes": 45,
+        "kappa_line_hours": 0.25,
+        "max_lines": 3,
+        "look_minutes": 15,
+        "solve_seconds": 10,
+        "period_grid_hours": [6, 12, 18, 24, 36, 48, 72, 96, 120, 144, 168]
+      }
+    },
+    "rules": {"deciding_ladders": []},
+    "seat_caps": {"kimi": 4},
+    "programs": [
+      {
+        "key": "[ap:EXAMPLE]",
+        "program": "[ap:EXAMPLE]",
+        "words": "Dan's twelve line-hour example",
+        "queue_place": 1,
+        "queue_weight": 1,
+        "class": "ordinary",
+        "share": 0.3333333333333333,
+        "patience_hours": 72,
+        "care": "flexible",
+        "importance": 5,
+        "company_facing": false,
+        "hard": false,
+        "cap": null,
+        "hold": false,
+        "hold_lines": null,
+        "max_lines": 3,
+        "sensitive": [],
+        "start": ["launch", "[ap:EXAMPLE]", "--seeded", "--authority", "routine", "--model", "openai/gpt-6.1-sol", "--variant", "xhigh"],
+        "audit_levels": [{"level": "standard", "tier": "preferred", "q": 1}],
+        "audit_level_fixed": "standard",
+        "final_audit": false,
+        "ladders": {
+          "implementers": {
+            "roles": ["implementer", "quick worker"],
+            "strict": false,
+            "exposure": 1,
+            "seats": [
+              {"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh", "tier": "preferred", "rating": 1, "q": 1, "routes": [{"agent": "sol61-xhigh", "pool": "chatgpt"}], "source": "ladder"},
+              {"agent": "glm53sub-max", "seat": "glm-5.3@max", "tier": "acceptable", "rating": 4, "q": 0.8, "routes": [{"agent": "glm53sub-max", "pool": "zai"}], "source": "ladder"}
+            ]
+          }
+        },
+        "notes": []
+      }
+    ],
+    "unresolved": []
+  },
+  "windows": [
+    {"schema": "allocator-window/1", "id": "chatgpt:personal/weekly", "account": "chatgpt:personal", "pool": "chatgpt", "kind": "weekly", "scope": "account", "model": null, "unit": "points", "limit": 100, "used": 100, "resets_at": 1794914800, "seconds": 604800, "opens_at_first_use": false, "basis": "measured", "reserve_per_day": 0, "pace": {"projected_percent_at_reset": {"h1": 100, "h6": 100, "h24": 100}}},
+    {"schema": "allocator-window/1", "id": "zai:main/weekly", "account": "zai:main", "pool": "zai", "kind": "weekly", "scope": "account", "model": null, "unit": "credits", "limit": 1000, "used": 0, "resets_at": 1795454800, "seconds": 604800, "opens_at_first_use": false, "basis": "measured", "reserve_per_day": 0, "pace": {"projected_percent_at_reset": {"h1": 50, "h6": 50, "h24": 50}}}
+  ],
+  "prices": {
+    "programs": {
+      "[ap:EXAMPLE]": {
+        "backlog_line_hours": 12,
+        "options": [{"audit_level": "standard", "q": 1, "accepted_per_line_hour": 1, "label": "prior", "eta": {}}],
+        "prices": {
+          "gpt-6.1-sol@xhigh|implementers": {"chatgpt:personal/weekly": {"mean": 0.1, "p90": 0.1, "label": "measured"}},
+          "glm-5.3@max|implementers": {"zai:main/weekly": {"mean": 0.1, "p90": 0.1, "label": "measured"}}
+        },
+        "speed": {"gpt-6.1-sol@xhigh": 1, "glm-5.3@max": 1}
+      }
+    },
+    "spend": {},
+    "in_flight_p90": {},
+    "committed_p90": {}
+  },
+  "running": {"schemaVersion": 1, "status": "ok", "asOf": 1794850000000, "sessions": [], "notes": []}
+}

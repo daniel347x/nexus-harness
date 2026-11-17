@@ -1,0 +1,97 @@
+<!doctype html><meta charset="utf-8"><title>View page tables — columns follow their content, none collapses, the grips drag</title>
+<style>body{margin:0}iframe{display:block;width:960px;height:900px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="page" title="Actual View page"></iframe><pre id="results">running…</pre>
+<script>
+// The actual static/glimpse.html and its stylesheets with the extension's shared glimpse-md-render.css/.js (served at
+// /nexus-md/ from the configured NEXUS checkout), its controller left out: the shared renderer draws Markdown tables into
+// #g-doc and the checks measure the real columns at desktop View widths. The header grips are dragged with REAL mouse
+// input (run_sidebar_click_browser.cjs answers window.mouseRequest), as Dan drags them.
+(async()=>{
+  const checks=[],measurements=[],check=(name,ok)=>checks.push({name,passed:!!ok});
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  let token=0;
+  const mouse=async(action,x,y)=>{const t=++token;window.mouseRequest={action,x,y,token:t};
+    for(let i=0;i<500&&window.mouseApplied!==t;i++)await sleep(10);if(window.mouseApplied!==t)throw new Error('no mouse driver');await sleep(30);};
+  try{
+    const html=await (await fetch(new URL('../static/glimpse.html',location.href))).text();
+    const viewCss=await (await fetch(new URL('../static/glimpse.css',location.href))).text();
+    const scripts=['/nexus-md/marked.min.js','/nexus-md/katex/katex.min.js','/nexus-md/marked-katex-init.js','/nexus-md/glimpse-md-render.js'];
+    const frame=document.getElementById('page'),loaded=new Promise(r=>frame.onload=r);
+    frame.srcdoc=html.replace(/<script[\s\S]*?<\/script>/g,'').replace(/(href|src)="\/(?!nexus-md\/)/g,'$1="/transcription-pane/static/')
+      .replace('</body>',()=>scripts.map(s=>'<script src="'+s+'"><\/script>').join('')+'</body>');
+    await loaded;
+    const w=frame.contentWindow,d=w.document,doc=d.getElementById('g-doc'),scroll=d.getElementById('g-scroll');
+    d.getElementById('g-empty').hidden=true;
+    for(let p=doc;p&&p!==d.body;p=p.parentElement)p.hidden=false;
+    const render=md=>{doc.innerHTML=w.GlimpseMd.toHtml(md,{view:'rendered',contentFormat:'markdown',findRegex:null});return doc.querySelector('table');};
+    const px=n=>Math.round(n*10)/10,heads=t=>[...t.querySelectorAll('thead th')],cols=t=>heads(t).map(th=>px(th.getBoundingClientRect().width));
+    const floor=t=>parseFloat(w.getComputedStyle(t.querySelector('td')).minWidth);
+    const textWidth=(cell,text)=>{const s=d.createElement('span');s.textContent=text;s.style.cssText='position:absolute;white-space:pre;font:'+w.getComputedStyle(cell).font;
+      d.body.append(s);const width=s.getBoundingClientRect().width;s.remove();return width;};
+    const inner=cell=>{const s=w.getComputedStyle(cell);return cell.getBoundingClientRect().width-parseFloat(s.paddingLeft)-parseFloat(s.paddingRight)-parseFloat(s.borderLeftWidth);};
+    const prose='The explanation is long enough to need several lines, and it should get most of the room instead of an equal share beside short neighbours.';
+    const uneven='| ID | State | Owner | Findings |\n| --- | --- | --- | --- |\n'+
+      '| A | Ready | SynchronizationResponsibilities | '+prose+' '+prose+' |\n| B | Blocked | Reconciliation | '+prose+' |';
+    const path='| File | What it does |\n| --- | --- |\n| `/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/static/glimpse.css` | '+prose+' |';
+    const wide='| '+Array.from({length:13},(_,i)=>'Column '+i).join(' | ')+' |\n| '+Array(13).fill('---').join(' | ')+' |\n| '+
+      Array(13).fill('Reconciliation of synchronization responsibilities').join(' | ')+' |';
+
+    let t=render(uneven);
+    check('one rule: the shared render CSS lays the table out (automatic, 10ch floor, live grips); View\'s own sheet adds no table rule',
+      w.getComputedStyle(t.querySelector('th')).resize==='horizontal'&&w.getComputedStyle(t).tableLayout==='auto'&&floor(t)>0&&
+      !/table-layout|:is\(th, td\)/.test(viewCss));
+    d.getElementById('g-anc-doc').innerHTML=w.GlimpseMd.toHtml(uneven,{view:'rendered',contentFormat:'markdown',findRegex:null});
+    check('the ancestors reader shares the rule',w.getComputedStyle(d.querySelector('#g-anc-doc table')).tableLayout==='auto');
+
+    for(const width of [560,760,960]){
+      frame.style.width=width+'px';await sleep(30);
+      t=render(uneven);let c=cols(t);const owner=t.querySelector('tbody tr').cells[2];
+      measurements.push({width,table:'uneven',columns:c,height:px(t.getBoundingClientRect().height)});
+      // At 560 px the 31-letter identifier, kept whole, takes most of what the floors leave; the sharing shows from 760 px.
+      if(width>=760){
+        check(width+'px: the long prose column gets far more room than the short ID column',c[3]>c[0]*2.5);
+        check(width+'px: short columns shrink toward their content, not an equal share',c[0]<c[3]/3&&c[1]<c[3]/2);
+      }else check(width+'px: the prose column still gets more than a short column',c[3]>c[0]*1.5);
+      check(width+'px: no column is narrower than the readable floor',c.every(n=>n>=floor(t)-0.5));
+      check(width+'px: a long word stays whole (its column is at least as wide as the word)',inner(owner)>=textWidth(owner,'SynchronizationResponsibilities')-0.5);
+      check(width+'px: the four-column table fits without sideways scrolling',scroll.scrollWidth<=scroll.clientWidth+1);
+
+      t=render(path);c=cols(t);const file=t.querySelector('tbody tr').cells[0];
+      measurements.push({width,table:'path',columns:c});
+      check(width+'px: a long path in code breaks inside its cell, so it never claims the table or widens it',
+        scroll.scrollWidth<=scroll.clientWidth+1&&file.scrollWidth<=file.clientWidth+1&&c[1]>=textWidth(t.querySelector('td'),'0'.repeat(20)));
+
+      t=render(wide);c=cols(t);
+      measurements.push({width,table:'wide',columns:c,box:scroll.clientWidth,scroll:scroll.scrollWidth});
+      check(width+'px: a table too wide even at its minimum scrolls sideways inside the document box',scroll.scrollWidth>scroll.clientWidth+1);
+      check(width+'px: and never widens the page',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+      check(width+'px: every one of its columns keeps its whole longest word',c.every(n=>n>=textWidth(t.querySelector('td'),'synchronization')));
+    }
+
+    // The grip, dragged with real mouse input at 960 px: press its corner, move, release (Dan: "nothing happens").
+    frame.style.width='960px';await sleep(30);
+    const drag=async(table,index,dx)=>{
+      const th=heads(table)[index];th.scrollIntoView({block:'center',inline:'center'});await sleep(60);
+      const f=frame.getBoundingClientRect(),r=th.getBoundingClientRect(),x=f.left+r.right-3,y=f.top+r.bottom-3;
+      await mouse('move',x,y);await mouse('press',x,y);
+      for(let i=1;i<=4;i++)await mouse('drag',x+dx*i/4,y);
+      await mouse('release',x+dx,y);await sleep(30);
+      return cols(table);
+    };
+    const same=(a,b,skip)=>a.every((n,i)=>i===skip||Math.abs(n-b[i])<=1);
+    for(const [name,md,index] of [['the wide table (every column at its minimum: the Rate Card case)',wide,5],['the four-column table (spare room)',uneven,2]]){
+      t=render(md);const start=cols(t),fl=floor(t);
+      const wider=await drag(t,index,120),narrower=await drag(t,index,-80),floored=await drag(t,index,-400);
+      measurements.push({width:960,table:name+', column '+index+' dragged +120, -80, -400',start,wider,narrower,floored,floor:px(fl)});
+      check(name+': a drag widens that column',Math.abs(wider[index]-(start[index]+120))<=3);
+      check(name+': and leaves every other column as it was',same(wider,start,index)&&same(narrower,start,index)&&same(floored,start,index));
+      check(name+': a drag back narrows it',Math.abs(narrower[index]-(wider[index]-80))<=3);
+      // The floor is the cells' min-width; a column measures it plus up to ~2 px of collapsed borders.
+      check(name+': and never below the floor',floored[index]>=fl-0.5&&floored[index]<=fl+3);
+    }
+    t=render(wide);check('a new render starts from automatic layout again',w.getComputedStyle(t).tableLayout==='auto'&&!t.dataset.glimpseColumns);
+  }catch(e){checks.push({name:e.stack||e.message,passed:false});}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,measurements},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
+})();
+</script>

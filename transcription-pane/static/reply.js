@@ -14,7 +14,8 @@
  * RA&B (Refine, then the blocks) and ✍️ Short / Full from the instruction free the box for his reply while they run: the instruction waits above as a one-line stub with the chain's
  * Cancel, and the box becomes the holding box (r.holding, a target of its own), whose words go into the block they belong to (hold, pour).
  * Closing the view stops none of it: the writer is the reply's (writers), its blocks land in the stored reply (land; several wait on a stored
- * sheet, r.sheet), and RA&B's → Send choices go on through Send when every block has a draft of his words and he said nothing meanwhile.
+ * sheet, r.sheet), and RA&B's → Send choices go on through Send when every block has a draft of his words and he said nothing meanwhile
+ * (→ Send closes the view itself the moment its Refine starts).
  * Send sends the ticked pills (words in a pill tick it) as ONE ordinary draft through the page's ordinary Send (host.send: journal,
  * receipt, steer, reconnect), so a refused Send leaves the whole message on a draft chip; sent pills vanish, the rest stay. A draft he has
  * not yet had in the box (unread, ✎ on its chip) does not count as words until it has been shown there, so nothing he hasn't seen goes out.
@@ -271,7 +272,7 @@
   //   id=opc-pane@replyRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The standard Refine for the reply view's box, one per target in the background (the instruction, or each pill: jobs): opcRefineCore.passage (the selection on the box shown, else the whole text; After --- the part after the last --- line), the turn's own conversation (readTurn: note-context with the row's ref), buildRequest with this browser's saved parts and dictionary, the standard draft before/after and replyContext's THE TURN, CHAT AFTER and REPLY MODE (Phase 1: an instruction to the block writer; Phase 3: his words on that block's summary), then callWithRetry with the saved provider. A complete result lands in its target only if that text is unchanged, else the edits stay and the result waits as Undo's other side; as in the main box, a result in the middle of the text stays selected and one at the end leaves the caret there, remembered per target for a pill that refined in the background. A second tap cancels. Resolves applied, cancelled, discarded, failed or refused; a failure keeps the text and says so, over the page when the view has closed.,
+  //   comment=The standard Refine for the reply view's box, one per target in the background (the instruction, or each pill: jobs): opcRefineCore.passage (the selection on the box shown, else the whole text; After --- the part after the last --- line), the turn's own conversation (readTurn: note-context with the row's ref), buildRequest with this browser's saved parts and dictionary, the standard draft before/after and replyContext's THE TURN, CHAT AFTER and REPLY MODE (Phase 1: an instruction to the block writer; Phase 3: his words on that block's summary), then callWithRetry with the saved provider, each billed call's cost added once to the grand total under the editor's Refine tab (engine spent; RA&B's parallel pills each their own) and shown with its cache read/write on the completion line. A complete result lands in its target only if that text is unchanged, else the edits stay and the result waits as Undo's other side; as in the main box, a result in the middle of the text stays selected and one at the end leaves the caret there, remembered per target for a pill that refined in the background. A second tap cancels. Resolves applied, cancelled, discarded, failed or refused; a failure keeps the text and says so, over the page when the view has closed.,
   // ]
   async function refine(r, target, mode) {
     const id = targetId(r, target), running = jobs.get(id);
@@ -296,6 +297,7 @@
       const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey, thinking,
         ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
         system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: 'reply:' + r.key, signal });
+      const paid = E.spent(result);  // billed once it answered, whatever happens to its text
       if (signal.aborted) throw Object.assign(new Error('cancelled'), { userCanceled: true });
       const cleaned = String(result.text).replace(/\s+$/, ''), next = original.slice(0, start) + cleaned + original.slice(end);
       const live = view?.reply === r && shownTarget(r) === target, tail = end === original.length || passage.sinceBreak;
@@ -310,7 +312,7 @@
       carets.set(target, tail ? { start: next.length, end: next.length } : { start, end: start + cleaned.length });
       if (live) { view.box.value = next; place(target); }
       if (!save(r)) say(r, 'Refined, but this device would not keep it: it is on this page only.', true);
-      else say(r, 'Refined ' + (turn.said.startsWith('(') ? turn.said : '(' + turn.said + ')') + '.');
+      else say(r, 'Refined ' + (turn.said.startsWith('(') ? turn.said : '(' + turn.said + ')') + paid + '.');
       return 'applied';
     } catch (e) {
       if (signal.aborted || e.userCanceled) { say(r, 'Refine cancelled; your text is unchanged.'); return 'cancelled'; }
@@ -632,7 +634,7 @@
       chain: 'Refine and Blocks in one tap: choose Refine → Short blocks, Refine → Full blocks, After --- → Short blocks or After --- → Full blocks. Refine cleans the selection, else the whole instruction. After --- cleans the selection, else only after the last --- line outside code fences, else the whole instruction. Then Claude writes blocks exactly as ✍️ Short or ✍️ Full does, from the complete instruction with only that passage replaced. Your words asking for a full summary still win. → Send beside a choice goes on to Send: once the blocks come, if every block has a draft of your words and you said nothing meanwhile, they go to the Manager as one reply, as written, with no further tap; otherwise it stops at the pills and says why. While it runs, the box is free for what you want to say about a block (the instruction waits above it as one line, with Cancel): one block takes those words at once; with several, tap the pill they go to. You can also close this and go on: it carries on, and the reply\'s ↩ chip shows it working, then sent, or waiting for you. With an empty box there is nothing to clean up: use ✍️ Short or ✍️ Full.',
       rabRefine: 'Selection, else the whole instruction',
       rabBreak: 'Selection, else after the last ---; no --- means the whole instruction',
-      send: 'the same, then Send with no further tap: if every block comes back with a draft of your words, and you said nothing into the box meanwhile, the drafts go to the Manager as written, as one reply, even with this view closed. A block with no draft, or words of yours waiting for a block, stops it at the pills: nothing is sent, and the box opens on what still needs you.',
+      send: 'the same, then Send with no further tap, and this view closes at once: it all runs in the background. If every block comes back with a draft of your words, the drafts go to the Manager as written, as one reply. A block with no draft stops it at the pills: nothing is sent, the ↩ chip says so, and the reply opens on what still needs you.',
       go: () => 'Ask Claude to write one or more SHORT summary blocks of this turn (exactly one for a tool call), for you to choose from and reply to: each one the topic and the one fact that places it, about a quarter of what it summarizes (✍️ Full keeps the detail). Leave the box empty for one block per topic, or give a hint about which topics you want, or other instructions. Where you also say what you want to ask, Claude drafts your words for that block, for you to read and edit; where that isn’t clear, its box stays empty. Claude reads the turn and writes the blocks, on your subscription. From the tap, the holding box is free for what you want to say about a block; the instruction waits above with Stop Claude. One block takes your words at once; with several, choose where they go.',
       full: 'The same as ✍️ Short, with FULL summary blocks: each one keeps the detail, names, numbers and next steps, as long as its topic needs. Leave the box empty for one block per topic, or give a hint or other instructions; your words are drafted as ✍️ Short drafts them. On your subscription. The same holding box takes what you say while Claude writes, with Stop Claude on the instruction above it.',
     },
@@ -798,7 +800,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens one turn's reply from its stamped star key/ref without starring it: assistant user or call with its tool name; existing pills else an empty instruction. show keeps one textarea through all three phases with the real message beside it on desktop or above it on the phone. The phone uses note-editor textEntry's shared ⌨ at the box's lower right only while the keyboard is down with trusted-lift end-caret focus; desktop keeps its textarea. RA&B opens four Refine/After --- by Short/Full choices, each row ending in its → Send (the same chain, then Send when every block has a draft), and then shows the shared holding box under the instruction's one-line stub (hold); direct ✍️ Short or Full opens it at the writer's start, blank allowed. Phase 3 RA&S keeps its two choices for all ticked unrefined pills. Running Cancel acts without a menu. Reopened while its chain still runs, the stub and its control are back; blocks that came meanwhile wait on their stored sheet, and what the chain said is said. A holding box no chain on this page runs (a reload) pours back into the instruction, said, unless its blocks already wait on the sheet or as pills for his tap. Focus is inside the opening tap. Escape closes help, picker (cancelPicker) or menu before the view keeping words; desktop returns the main box its unchanged draft/caret. Send shortcuts belong to this view and keep starting Short, waiting while the holding box is up; Alt+R is its Refine.,
+  //   comment=Opens one turn's reply from its stamped star key/ref without starring it: assistant user or call with its tool name; existing pills else an empty instruction. show keeps one textarea through all three phases with the real message beside it on desktop or above it on the phone. The phone uses note-editor textEntry's shared ⌨ at the box's lower right only while the keyboard is down with trusted-lift end-caret focus; desktop keeps its textarea. RA&B opens four Refine/After --- by Short/Full choices, each row ending in its → Send (the same chain, then Send when every block has a draft; its tap closes the view at once once the Refine has started, the chain carrying on as after ✕), and then shows the shared holding box under the instruction's one-line stub (hold); direct ✍️ Short or Full opens it at the writer's start, blank allowed. Phase 3 RA&S keeps its two choices for all ticked unrefined pills. Running Cancel acts without a menu. Reopened while its chain still runs, the stub and its control are back; blocks that came meanwhile wait on their stored sheet, and what the chain said is said. A holding box no chain on this page runs (a reload) pours back into the instruction, said, unless its blocks already wait on the sheet or as pills for his tap. Focus is inside the opening tap. Escape closes help, picker (cancelPicker) or menu before the view keeping words; desktop returns the main box its unchanged draft/caret. Send shortcuts belong to this view and keep starting Short, waiting while the holding box is up; Alt+R is its Refine.,
   // ]
   function open({ star, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -848,7 +850,13 @@
       const through = button('→ Send', 'opc-reply-rab-send opc-reply-rab-' + passage + '-' + mode + '-send', name + ' → Send: ' + TIPS.instruction.send);
       through.setAttribute('role', 'menuitem'); through.setAttribute('aria-label', name + ', then Send');
       const row = el('div', 'opc-reply-rab-row'); row.append(item, through);
-      for (const [b, send] of [[item, false], [through, true]]) b.addEventListener('click', () => { state.menu(false); if (!chainButton.disabled) void refineAndBlocks(r, passage, mode, send); });
+      // → Send closes the view at once once its chain has started (its Refine is running): the chain, the blocks and the Send carry on
+      // without it, as they always did after ✕; a refusal before the Refine (nothing to refine, no key) leaves the view open saying why.
+      for (const [b, send] of [[item, false], [through, true]]) b.addEventListener('click', () => {
+        state.menu(false); if (chainButton.disabled) return;
+        void refineAndBlocks(r, passage, mode, send);
+        if (send && view === state && jobs.has('i:' + r.key)) close();
+      });
       rabChoices.push(item); rabSends.push(through); rabRows.push(row);
     }
     rasMenu.append(...rabRows, rasRefine, rasBreak); rasSlot.append(rasMenu, chainButton);
@@ -898,7 +906,7 @@
     state.onKey = event => {
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (state.help) closeHelp(); else if (state.picker) cancelPicker(r); else if (!rasMenu.hidden) state.menu(false); else close(); }
       else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); go.click(); }
-      else if (event.altKey && !event.ctrlKey && /^r$/i.test(event.key)) { event.preventDefault(); event.stopPropagation(); refineButton.click(); }
+      else if (engine().refineKey(event)) { event.preventDefault(); event.stopPropagation(); refineButton.click(); }  // Alt+R; the page's RA&S key too
     };
     window.addEventListener('keydown', state.onKey, true);
     paint();

@@ -40,7 +40,7 @@ def account(*, at=NOW - vc.HOUR, hint=None, mode="summary", configuration=None, 
 
 
 def save_account(cache, *, hint=None, mode="summary", **kwargs):
-    key = vc.account_key(cache.program_uuid, hint, mode)
+    key = vc.account_key(cache.program_uuid, hint)
     cache.save_entry(key, account(hint=hint, mode=mode, **kwargs))
     return key
 
@@ -76,20 +76,28 @@ def idle_program(cache):
 def test_exact_unicode_hint_identity_and_fixed_utf8_key():
     hint = '  Why\nNow: unchanged\u2028\u2029 café 雪 "quoted"  '
     assert vc.effective_hint(hint) == hint
-    expected = hashlib.sha256(json.dumps([PROGRAM, hint, "research"], ensure_ascii=False,
+    expected = hashlib.sha256(json.dumps([PROGRAM, hint], ensure_ascii=False,
                                          separators=(",", ":")).encode("utf-8")).hexdigest()
-    assert vc.account_key(PROGRAM, hint, "research") == expected
+    assert vc.account_key(PROGRAM, hint) == expected
     assert len(expected) == 64
-    assert vc.account_key(PROGRAM, hint, "research") != vc.account_key(PROGRAM, hint.strip(), "research")
-    assert vc.account_key(PROGRAM, hint, "research") != vc.account_key(PROGRAM, hint, "summary")
-    assert vc.account_key(PROGRAM, "Question", "summary") != vc.account_key(PROGRAM, "question", "summary")
-    assert vc.account_key(PROGRAM, "a b", "summary") != vc.account_key(PROGRAM, "a  b", "summary")
+    assert vc.account_key(PROGRAM, hint) != vc.account_key(PROGRAM, hint.strip())
+    assert vc.account_key(PROGRAM, "Question") != vc.account_key(PROGRAM, "question")
+    assert vc.account_key(PROGRAM, "a b") != vc.account_key(PROGRAM, "a  b")
+
+
+def test_hint_forms_normalize_to_one_key():
+    """--hint, --hint-file PATH and --hint-file - (a heredoc, possibly with Windows line endings) make one key."""
+    inline = "What needs my decision?\nAnd why?"
+    for variant in (inline + "\n", inline + "\r\n", inline + "\n\n", "What needs my decision?\r\nAnd why?\r\n"):
+        assert vc.normalize_hint(variant) == inline
+        assert vc.account_key(PROGRAM, variant) == vc.account_key(PROGRAM, inline)
+    assert vc.normalize_hint("  spaced  ") == "  spaced  "
 
 
 @pytest.mark.parametrize("hint", [None, "", " \t\n\r", "\u2028\u2029"])
 def test_effectively_unhinted_keys_share_identity(hint):
     assert vc.effective_hint(hint) is None
-    assert vc.account_key(PROGRAM, hint, "summary") == vc.account_key(PROGRAM, None, "summary")
+    assert vc.account_key(PROGRAM, hint) == vc.account_key(PROGRAM, None)
 
 
 def test_default_roots_and_account_path(monkeypatch, tmp_path):
@@ -113,13 +121,13 @@ def test_requested_account_beats_newer_fallback_and_keeps_writer_provenance(cach
     assert entry["account"]["at"] == NOW - 600
     assert vc.choose_action(entry, CONFIG, now=NOW)["kind"] == "focus"
     # Writer properties are compatibility/provenance, not logical key inputs.
-    assert requested == vc.account_key(PROGRAM, "My question", "research")
+    assert requested == vc.account_key(PROGRAM, "My question")
 
 
-def test_unhinted_ordinary_fallback_beats_newer_research_and_cold_failed_entry(cache):
+def test_unhinted_standing_fallback_beats_newer_question_and_cold_failed_entry(cache):
     ordinary = save_account(cache, at=NOW - 10_000)
     save_account(cache, hint="Another question", mode="research", at=NOW)
-    requested = vc.account_key(PROGRAM, "New question", "research")
+    requested = vc.account_key(PROGRAM, "New question")
     cache.save_entry(requested, {"hint": "New question", "mode": "research",
                                  "attempt": {"state": "failed", "at": NOW}})
     key, entry = cache.display(requested)
@@ -131,7 +139,7 @@ def test_unhinted_ordinary_fallback_beats_newer_research_and_cold_failed_entry(c
 def test_newest_usable_other_fallback_keeps_actual_focus_label(cache):
     save_account(cache, hint="Old question", mode="research", at=NOW - 100)
     newest = save_account(cache, hint="Newer question", mode="research", at=NOW)
-    empty = vc.account_key(PROGRAM, None, "summary")
+    empty = vc.account_key(PROGRAM, None)
     cache.save_entry(empty, {"hint": None, "mode": "summary", "account": {"status": "ready", "text": " \n"}})
     key, entry = cache.display("missing")
     assert key == newest and entry["hint"] == "Newer question" and entry["mode"] == "research"
@@ -379,22 +387,274 @@ def test_full_age_only_selects_full_for_due_new_program_material(last_full, kind
                             {"changed": True}, now=NOW)["kind"] is None
 
 
-@pytest.mark.parametrize("tokens,kind", [(500, "full"), (32_000, "full"), (32_001, "delta")])
-def test_small_due_full_can_reuse_and_supplement(tokens, kind):
-    result = vc.choose_action(account(), CONFIG, {"changed": True, "estimatedTokens": tokens}, now=NOW)
-    assert result["kind"] == kind and not result["regather"]
+def test_standing_fallback_takes_the_newest_unhinted_account_of_any_earlier_mode(cache):
+    # Earlier boom versions keyed the mode; their entries stay readable as fallbacks.
+    legacy = hashlib.sha256(json.dumps([PROGRAM, None, "research"], separators=(",", ":")).encode()).hexdigest()
+    cache.save_entry(legacy, account(mode="research", at=NOW - 10))
+    save_account(cache, at=NOW - 500)
+    save_account(cache, hint="A question", at=NOW)
+    key, entry = cache.display(vc.account_key(PROGRAM, "Another question"))
+    assert key == legacy and entry["hint"] is None and entry["mode"] == "research"
 
 
-def test_small_estimate_falls_back_to_entry_and_drift_still_regathers():
-    assert vc.choose_action(account(estimatedTokens=1000), CONFIG, {"changed": True}, now=NOW)["kind"] == "full"
-    result = vc.choose_action(account(deltaCount=3, estimatedTokens=1000), CONFIG, {"changed": True}, now=NOW)
+def test_an_earlier_boom_s_question_delta_follows_the_ordinary_rules():
+    # builtOnStanding no longer exempts a question: questions are never built on the standing account now.
+    entry = account(hint="A question", deltaCount=5, lastFullAt=NOW - 3 * vc.DAY, builtOnStanding=True)
+    result = vc.choose_action(entry, CONFIG, {"changed": True}, now=NOW)
     assert result["kind"] == "full" and result["regather"]
 
 
-@pytest.mark.parametrize("delta,kind", [(99_999, "delta"), (100_000, "full"), (150_000, "full")])
-def test_uneconomic_delta_uses_full_without_invented_ratio(delta, kind):
-    result = vc.choose_action(account(), CONFIG, {"changed": True, "deltaTokens": delta}, now=NOW)
-    assert result["kind"] == kind and not result["regather"]
+def test_a_question_with_no_base_over_budget_is_always_a_full_gathered_build():
+    for kind in ("focus", "delta"):
+        plan = vc.plan_build({"kind": kind}, estimated=vc.BUDGET_TOKENS * 5, base={}, configuration=CONFIG,
+                             changes_estimated=None, now=NOW)
+        assert (plan["route"], plan["kind"]) == ("gathered", "full") and "no base account" in plan["reason"]
+
+
+def test_follow_up_key_adds_the_earlier_questions_in_order_and_zero_is_today_s_key():
+    words = "Tell me more about that."
+    today = hashlib.sha256(json.dumps([PROGRAM, words], ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    assert vc.account_key(PROGRAM, words) == vc.account_key(PROGRAM, words, thread=[]) == today
+    assert vc.account_key(PROGRAM, words, thread=None) == today
+    one, two = vc.account_key(PROGRAM, words, thread=["k1"]), vc.account_key(PROGRAM, words, thread=["k2"])
+    assert len({today, one, two}) == 3  # the same words in two threads never share an answer
+    assert vc.account_key(PROGRAM, words, thread=["k1", "k2"]) != vc.account_key(PROGRAM, words, thread=["k2", "k1"])
+    assert vc.account_key(PROGRAM, None) == vc.account_key(PROGRAM, None, thread=[])
+
+
+def test_earlier_questions_are_the_newest_ten_answered_questions_oldest_first(cache):
+    save_account(cache, at=NOW - 50)  # the standing account is never a candidate
+    keys = [save_account(cache, hint=f"Question {n}", at=NOW - 1000 + n) for n in range(12)]
+    save_account(cache, hint="Same words", at=NOW - 10)
+    cache.save_entry(vc.account_key(PROGRAM, "Failed"), {"hint": "Failed", "attempt": {"state": "failed", "at": NOW}})
+    rows = vc.earlier_questions(cache.entries(), "Same words")
+    assert [row["key"] for row in rows] == keys[2:]
+    assert [row["hint"] for row in rows][:2] == ["Question 2", "Question 3"] and rows[-1]["at"] == NOW - 1000 + 11
+    assert len(vc.earlier_questions(cache.entries(), "Another")) == 10 and vc.earlier_questions({}, "Any") == []
+
+
+def test_a_standalone_question_is_never_an_earlier_question_until_claimed(cache):
+    dans = save_account(cache, hint="Dan's question", at=NOW - 20)
+    agents = save_account(cache, hint="An agent's question", at=NOW - 10, standalone=True)
+    assert [row["key"] for row in vc.earlier_questions(cache.entries(), "Next")] == [dans]
+    cache.touch(agents, now=NOW)  # an ordinary use keeps it standalone
+    assert cache.load_entry(agents)["standalone"] is True
+    cache.touch(agents, now=NOW, claim=True)  # the same words asked without --standalone
+    assert "standalone" not in cache.load_entry(agents)
+    assert [row["key"] for row in vc.earlier_questions(cache.entries(), "Next")] == [dans, agents]
+
+
+def test_follow_up_decisions_are_kept_per_words_and_pruned_after_a_week(cache):
+    cache.save_thread("old", {"candidates": ["a"], "related": []}, now=NOW - vc.IDLE_SECONDS - 1)
+    cache.save_thread("words", {"candidates": ["a", "b"], "related": ["b"]}, now=NOW)
+    assert cache.load_thread("words") == {"candidates": ["a", "b"], "related": ["b"], "at": NOW}
+    assert cache.load_thread("old") is None and cache.load_thread("missing") is None
+
+
+def test_idle_program_sweep_also_removes_follow_up_decisions(cache):
+    idle_program(cache)
+    cache.save_thread("words", {"candidates": ["a"], "related": ["a"]}, now=OLD)
+    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+    assert counts["threads"] == 1 and cache.load_thread("words") is None and counts["errors"] == 0
+
+
+def base(**extra):
+    return account(**{"at": NOW - 600, "lastFullAt": NOW - 600, "deltaCount": 0, **extra})
+
+
+@pytest.mark.parametrize("estimated", [1_000, 100_000, vc.BUDGET_TOKENS])
+def test_under_budget_every_build_is_a_full_direct_rebuild(estimated):
+    for kind in ("delta", "focus", "full"):
+        plan = vc.plan_build({"kind": kind}, estimated=estimated, base=base(), configuration=CONFIG,
+                             changes_estimated=10, now=NOW)
+        assert (plan["route"], plan["kind"], plan["overBudget"]) == ("direct", "full", False)
+
+
+def test_over_budget_due_update_is_a_gathered_delta_on_a_fresh_base():
+    plan = vc.plan_build({"kind": "delta"}, estimated=vc.BUDGET_TOKENS + 1, base=base(), configuration=CONFIG,
+                         changes_estimated=40_000, now=NOW)
+    assert (plan["route"], plan["kind"]) == ("gathered", "delta")
+
+
+@pytest.mark.parametrize("why,kwargs", [
+    ("no base", {"base": {}}),
+    ("three deltas", {"base": base(deltaCount=3)}),
+    ("a day", {"base": account(at=NOW - 600, lastFullAt=NOW - vc.DAY, deltaCount=1)}),
+    ("another writer", {"base": base(configuration={**CONFIG, "effort": "medium"})}),
+    ("changes over budget", {"changes_estimated": vc.BUDGET_TOKENS + 1}),
+    ("changes unmeasured", {"changes_estimated": None}),
+    ("owed full", {"action": {"kind": "full", "regather": True, "reason": "Explicit refresh."}}),
+])
+def test_over_budget_full_rebuild_is_owed(why, kwargs):
+    params = {"action": {"kind": "delta"}, "base": base(), "changes_estimated": 10_000, **kwargs}
+    plan = vc.plan_build(params.pop("action"), estimated=900_000, configuration=CONFIG, now=NOW, **params)
+    assert (plan["route"], plan["kind"]) == ("gathered", "full"), why
+
+
+def test_opus_estimate_is_characters_over_two_point_two():
+    assert vc.opus_tokens("x" * 2200) == 1000 and vc.opus_tokens(3_552_238) == 1_614_654
+
+
+# Tool mode: the sizes, the keys, the candidates and the route plan.
+
+SMALL = {"size": "small", "budget": 60_000, "selection": 48_000, "ceiling": 90_000, "target": 0.24}
+MEDIUM = {"size": "medium", "budget": 150_000, "selection": 120_000, "ceiling": 225_000, "target": 0.375}
+LARGE = {"size": "large", "budget": 250_000, "selection": 200_000, "ceiling": 375_000, "target": 0.525}
+
+
+def test_tool_mode_constants():
+    assert vc.TOOL_SIZES == {"small": 60_000, "medium": 150_000, "large": 250_000}
+    assert (vc.THREAD_GUARD_TOKENS, vc.ELIDE_CHARS, vc.ELIDE_HEAD, vc.ELIDE_TAIL) == (80_000, 4_000, 2_500, 1_000)
+
+
+@pytest.mark.parametrize("size,numbers", [("small", SMALL), ("medium", MEDIUM), ("large", LARGE),
+                                          (None, LARGE), (" Medium\n", MEDIUM), ("LARGE", LARGE)])
+def test_tool_numbers_for_the_three_words_and_the_default(size, numbers):
+    assert vc.tool_numbers(size) == numbers
+
+
+@pytest.mark.parametrize("size", ["180K", "180k", "180000", 180_000, " 180K "])
+def test_tool_numbers_for_a_token_count(size):
+    assert vc.tool_numbers(size) == {"size": "180K", "budget": 180_000, "selection": 144_000,
+                                     "ceiling": 270_000, "target": 0.42}
+
+
+@pytest.mark.parametrize("size,label,budget", [("30K", "30K", 30_000), ("30000", "30K", 30_000),
+                                               ("300K", "300K", 300_000), (300_000, "300K", 300_000),
+                                               ("123456", "123456", 123_456), ("250K", "250K", 250_000)])
+def test_tool_numbers_bounds_are_inclusive_and_a_count_keeps_its_own_label(size, label, budget):
+    numbers = vc.tool_numbers(size)
+    assert (numbers["size"], numbers["budget"]) == (label, budget)
+    assert numbers["target"] == (numbers["ceiling"] + 150_000) / 1_000_000
+
+
+@pytest.mark.parametrize("size", ["29999", "29K", "301K", "300001", "0", 29_999, 301_000, "huge", "", " ",
+                                  "180M", "1.5K", "-180K", "+180K", "180 K", "180_000", "[ap:TZ75CF]",
+                                  True, 180_000.0])
+def test_tool_numbers_refuses_anything_else_naming_the_valid_forms(size):
+    with pytest.raises(ValueError) as error:
+        vc.tool_numbers(size)
+    assert str(error.value) == (f"invalid size {size!r}: use small (60K), medium (150K), large (250K, the default), "
+                                "or a token count from 30K to 300K, written 180K, 180k or 180000")
+
+
+def _key(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def test_ordinary_keys_stay_byte_identical_beside_tool_mode():
+    # Digests computed on main before tool mode: every stored account keeps its key, and POLICY stays.
+    words = "Tell me more about that."
+    assert vc.account_key(PROGRAM, None) == "cd521bbc7d0ebc6bdf161ad0cbc5e3947e7ddc9b8ca6e61b78dcf60a26a99928"
+    assert vc.account_key(PROGRAM, words) == "744fac59f889ef71656fd88fefbac780a7dd97baf801ef87014889b27af87359"
+    assert (vc.account_key(PROGRAM, words, thread=["k1", "k2"]) == vc.account_key(PROGRAM, words, ("k1", "k2"))
+            == "892d37d9ce56cb27f2306d26451d41997b23f8d30e377ed276605cb7c3e68eef")
+    assert vc.account_key(PROGRAM, "Où en est-on ? 雪") == "10d8bd0c13d8444d1419e2c3318bdda1ba16b58b98e85696c4604c565c199198"
+    assert vc.account_key(PROGRAM, words, thread=["k1", "k2"], tools=False) == _key([PROGRAM, words, ["k1", "k2"]])
+    assert vc.account_key(PROGRAM, words, tools=None) == vc.account_key(PROGRAM, words, thread=[], tools=False)
+
+
+def test_tool_and_bypass_keys_are_distinct_from_ordinary_keys_and_from_each_other():
+    words, offered = "Tell me more about that.", ["k1", "k2", "k3"]
+    own = vc.account_key(PROGRAM, words, tools=True)
+    selected = vc.account_key(PROGRAM, words, thread=["k2"], tools=True)
+    bypass = vc.account_key(PROGRAM, words, thread={"all": offered}, tools=True)
+    assert own == _key([PROGRAM, words, "tools"])
+    assert selected == _key([PROGRAM, words, ["k2"], "tools"])
+    assert bypass == _key([PROGRAM, words, {"all": offered}, "tools"])
+    ordinary = {vc.account_key(PROGRAM, words), vc.account_key(PROGRAM, words, thread=["k2"]),
+                vc.account_key(PROGRAM, words, thread=offered)}
+    tool = {own, selected, bypass, vc.account_key(PROGRAM, words, thread=offered, tools=True)}
+    assert len(ordinary) == 3 and len(tool) == 4 and not ordinary & tool
+    # None attached, a combiner failure, an empty bypass: the question's own tool key.
+    assert (vc.account_key(PROGRAM, words, thread=[], tools=True) == vc.account_key(PROGRAM, words, thread=None, tools=True)
+            == vc.account_key(PROGRAM, words, thread={"all": []}, tools=True) == own)
+    # The size is a cost knob, never identity: the run's numbers mark tool mode as True does.
+    assert (vc.account_key(PROGRAM, words, tools=vc.tool_numbers("small"))
+            == vc.account_key(PROGRAM, words, tools=vc.tool_numbers("300K")) == own)
+    assert vc.account_key(PROGRAM, words, thread={"all": ("k1", "k2", "k3")}, tools=True) == bypass
+    with pytest.raises(ValueError, match="bypass thread"):
+        vc.account_key(PROGRAM, words, thread={"related": ["k2"]}, tools=True)
+
+
+def save_tool_answer(cache, hint, *, thread=None, **kwargs):
+    key = vc.account_key(cache.program_uuid, hint, thread=thread, tools=True)
+    cache.save_entry(key, account(hint=hint, mode="tools", **kwargs))
+    return key
+
+
+def test_earlier_questions_offer_one_candidate_per_words_the_newest_answer_of_either_mode(cache):
+    save_account(cache, hint="Why did unit 3 change its approach?", at=NOW - 900)
+    tool = save_tool_answer(cache, "Why did unit 3 change its approach?", at=NOW - 100)
+    save_tool_answer(cache, "What does the code do now?", at=NOW - 800)
+    ordinary = save_account(cache, hint="What does the code do now?", at=NOW - 200)
+    first = vc.account_key(PROGRAM, "Tell me more.", thread=["thread-a"])
+    cache.save_entry(first, account(hint="Tell me more.", at=NOW - 700))
+    second = vc.account_key(PROGRAM, "Tell me more.", thread=["thread-b"])
+    cache.save_entry(second, account(hint="Tell me more.", at=NOW - 300))
+    # A newer answer that is unusable, or an agent's standalone one, leaves the older usable answer.
+    tests = save_account(cache, hint="And the tests?", at=NOW - 600)
+    cache.save_entry(vc.account_key(PROGRAM, "And the tests?", tools=True),
+                     {"hint": "And the tests?", "mode": "tools", "attempt": {"state": "failed", "at": NOW - 50}})
+    decided = save_account(cache, hint="Who decided?", at=NOW - 650)
+    save_tool_answer(cache, "Who decided?", at=NOW - 40, standalone=True)
+    # These same words are never offered, whichever mode answered them.
+    save_tool_answer(cache, "Next question", at=NOW - 30)
+    save_account(cache, hint="Next question", at=NOW - 20)
+    rows = vc.earlier_questions(cache.entries(), "Next question")
+    assert [row["key"] for row in rows] == [decided, tests, second, ordinary, tool]
+    assert [row["hint"] for row in rows] == ["Who decided?", "And the tests?", "Tell me more.",
+                                             "What does the code do now?", "Why did unit 3 change its approach?"]
+    assert [row["at"] for row in rows] == [NOW - 650, NOW - 600, NOW - 300, NOW - 200, NOW - 100]
+    assert rows[-1]["entry"]["mode"] == "tools" and rows[-2]["entry"]["mode"] == "summary"
+
+
+def test_the_ten_earlier_questions_count_distinct_words(cache):
+    # Each words' two answers sit side by side in time: counted per answer, the ten would be five words.
+    newest = []
+    for n in range(12):
+        save_account(cache, hint=f"Question {n}", at=NOW - 1000 + 2 * n)
+        newest.append(save_tool_answer(cache, f"Question {n}", at=NOW - 1000 + 2 * n + 1))
+    rows = vc.earlier_questions(cache.entries(), "Another")
+    assert [row["key"] for row in rows] == newest[2:]
+    assert [row["hint"] for row in rows] == [f"Question {n}" for n in range(2, 12)]
+
+
+@pytest.mark.parametrize("size", ["small", "medium", "large", "30K", "300K"])
+def test_plan_build_with_a_tool_budget_always_gathers_and_names_its_job(size):
+    budget = vc.tool_numbers(size)["budget"]
+    for action in ({"kind": "focus"}, {"kind": "delta"}, {"kind": "full", "regather": True, "reason": "Explicit refresh."}):
+        for estimated, route, job in ((1_000, "direct", "outside"), (budget, "direct", "outside"),
+                                      (budget + 1, "gathered", "select"), (vc.CEILING_TOKENS * 2, "gathered", "select")):
+            # A fresh base and small changes would make the sealed boom's due update a delta: never in tool mode.
+            plan = vc.plan_build(action, estimated=estimated, base=base(), configuration=CONFIG,
+                                 changes_estimated=10, now=NOW, budget=budget)
+            assert (plan["kind"], plan["route"], plan["job"], plan["overBudget"]) == ("full", route, job, route == "gathered")
+            assert (plan["estimatedTokens"], plan["budgetTokens"], plan["changesEstimatedTokens"]) == (estimated, budget, 10)
+            assert plan["reason"].startswith("Tool mode: ") and ("over the budget" in plan["reason"]) == (route == "gathered")
+
+
+def test_plan_build_without_a_budget_is_today_s_plan_byte_for_byte():
+    # Pinned on main before tool mode: the sealed boom's plans gain no job and no budget.
+    cases = [
+        (dict(action={"kind": "focus"}, estimated=120_000, base={}, changes_estimated=None),
+         '{"kind": "full", "route": "direct", "reason": "The whole packet fits the budget; the writer reads all of it '
+         'with the question.", "overBudget": false, "estimatedTokens": 120000, "changesEstimatedTokens": null}'),
+        (dict(action={"kind": "delta"}, estimated=vc.BUDGET_TOKENS + 1, base=base(), changes_estimated=40_000),
+         '{"kind": "delta", "route": "gathered", "reason": "The packet is over the budget; the gatherer selects the '
+         'evidence. A delta: the base account plus what the gatherer selects from the changes since it.", '
+         '"overBudget": true, "estimatedTokens": 300001, "changesEstimatedTokens": 40000}'),
+        (dict(action={"kind": "focus"}, estimated=900_000, base={}, changes_estimated=None),
+         '{"kind": "full", "route": "gathered", "reason": "The packet is over the budget; the gatherer selects the '
+         'evidence. There is no base account to build on; this is a full build.", "overBudget": true, '
+         '"estimatedTokens": 900000, "changesEstimatedTokens": null}'),
+    ]
+    for params, expected in cases:
+        action = params.pop("action")
+        assert json.dumps(vc.plan_build(action, configuration=CONFIG, now=NOW, **params)) == expected
+        assert json.dumps(vc.plan_build(action, configuration=CONFIG, now=NOW, budget=None, **params)) == expected
+    with pytest.raises(TypeError):  # --research's forced gather is gone with it ([ap:GMOCN3] §12)
+        vc.plan_build({"kind": "focus"}, estimated=5_000, base={}, configuration=CONFIG, now=NOW, forced=True)
 
 
 def test_access_to_program_b_globally_cleans_abandoned_a_and_protects_fallback(cache):

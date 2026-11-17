@@ -95,7 +95,7 @@ def parse_zai(body: Any) -> dict:
 
 
 def render_zai(reading: dict) -> list[str]:
-    """Z.AI's human block, with exact counts and a truthful first-use reset unknown."""
+    """Z.AI's human block, with exact counts, a truthful first-use reset unknown, and the pool's pace."""
     from oc_usage import when
     level = (reading.get("provider_data") or {}).get("level")
     title = f"🔷 z.ai GLM Coding Plan ({level or 'plan unknown'})" + api.account_suffix(reading, include_plan=False)
@@ -106,7 +106,7 @@ def render_zai(reading: dict) -> list[str]:
         return lines
     if reading.get("stale"):
         title += "  ⚠️ STALE — historical reading, NOT current quota"
-    lines = [title, *api.source_lines(reading)]
+    lines = [title + api.peak_note(reading), *api.source_lines(reading)]
     account = reading.get("account") or {}
     lines.append(f"   account: {account.get('label') or 'main'} — {account.get('binding') or 'binding unknown'}")
     for window in reading.get("windows") or []:
@@ -119,6 +119,9 @@ def render_zai(reading: dict) -> list[str]:
             reset_text = "reset not reported yet" if window.get("kind") == "rolling_5h" else "reset not reported"
         lines.append(f"   {window.get('label') or 'window':<16}{used} / {api.fmt_count(window.get('limit'))} {measure} used "
                      f"({api.fmt_percent(window.get('percent_used'))}) · {remaining} left · {reset_text}")
+        pace = api.pace_line(window)
+        if pace:
+            lines.append(f"      {pace}")
     return lines
 
 

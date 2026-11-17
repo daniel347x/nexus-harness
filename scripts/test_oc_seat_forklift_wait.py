@@ -3,6 +3,7 @@
 watches the fork; the Conductor is found once, only by its `launched_by` label, and counts once it was ignited; phase 2
 watches that one Conductor under its own Bell only with --doorbell program; default is launch. Whole final messages,
 lookup-time handover and the remaining phase-2 budget. No registry is ever read. No host, no network."""
+import json
 import sys
 import uuid
 
@@ -81,19 +82,48 @@ class Waits:
         return self.codes[sid]
 
 
+class Notes:
+    """The light Workflowy client, faked: only read_note, on the root notes it is given; a read is logged."""
+
+    def __init__(self, notes, log):
+        self.notes, self.log = notes, log
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def read_note(self, handle):
+        self.log.append(handle)
+        if handle not in self.notes:
+            raise RuntimeError("unreadable")
+        return "root", self.notes[handle]
+
+
+def quick_note(state="done", result="[ap:LEG2]"):
+    """A quick program root's note: policy and quick_state in one fence, as oc_quick writes it."""
+    return ("```yaml\npolicy:\n  profile: quick\n  job: \"[ap:JOB1]\"\n\nquick_state:\n"
+            f"  state: {state}\n  result: {json.dumps(result) if result else 'null'}\n```\n")
+
+
 @pytest.fixture
 def world(monkeypatch):
-    """A fake host (no Conductors yet), an OpenCode with no sessions, a registry; Workflowy refuses every use."""
-    state = {"host": Host(), "sessions": [], "messages": {}, "inbox": {}, "registry": Registry()}
+    """A fake host (no Conductors yet), an OpenCode with no sessions, a registry; no registry read (the SDK client
+    refuses every use); the light client reads only the root notes in `notes` (quick_result's line)."""
+    state = {"host": Host(), "sessions": [], "messages": {}, "inbox": {}, "registry": Registry(), "notes": {},
+             "reads": [], "opencode": {}}
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: state["host"])
     monkeypatch.setattr(oc_seat, "oc_sessions", lambda: state["sessions"])
     monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: state["messages"].get(sid, []))
     monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: state["inbox"].get(sid, []))
+    monkeypatch.setattr(oc_seat, "oc_get", lambda path, **k: state["opencode"][path.rsplit("/", 1)[-1]])
     monkeypatch.setattr(oc_doorbell, "arm", lambda target, caller, **k: state["registry"].arm(target, caller, **k))
 
     def no_workflowy(*a, **k):
         raise AssertionError("a forklift's doorbell reads no registry (no Workflowy)")
     monkeypatch.setattr(oc_seat, "Workflowy", no_workflowy)
+    monkeypatch.setattr(oc_seat, "WorkflowyHTTP", lambda: Notes(state["notes"], state["reads"]))
     return state
 
 
@@ -207,7 +237,8 @@ def test_max_in_either_phase_is_2_with_the_exact_re_arm(world, monkeypatch, caps
         code, _ = run(world, monkeypatch, {FORK: 0, cid: phase2_code}, max_s=60, doorbell="program")
         assert code == phase2_code
         assert f"🛎️ No doorbell: nothing will wake you when {cid} stops" in (out := capsys.readouterr().out)
-        assert f"oc_seat.sh wait {cid} --max 60`" in out
+        assert f"oc_seat.sh wait {cid} --max 60 --tail 20000`" in out         # the re-arm keeps the whole message
+        assert "📌" not in out and world["reads"] == []                      # still running: no result line
     code, _ = run(world, monkeypatch, {FORK: 2}, max_s=60, doorbell="program")
     assert code == 2
     assert f"oc_seat.sh wait --forklift {FORK} --doorbell program --max 60`" in capsys.readouterr().out
@@ -223,7 +254,7 @@ def test_a_forklift_still_running_after_its_launch_names_its_program(world, monk
         out = capsys.readouterr().out
         assert f"oc_seat.sh wait --forklift {FORK} --max 60`" in out
         assert f"its program is already running: {cid} · [ap:ROOT15] · quick; its own re-arm: " \
-               f"`oc.sh seat wait {cid} --max 60`" in out
+               f"`oc.sh seat wait {cid} --max 60 --tail 20000`" in out
 
 
 def test_superseded_is_9_and_unknown_is_5(world, monkeypatch, capsys):
@@ -301,14 +332,65 @@ def test_wait_forklift_is_the_re_arm(world, monkeypatch, doorbell):
             oc_seat.main()
 
 
-@pytest.mark.parametrize("extra,tail", [([], 1500), (["--tail", "20000"], 20000)])
-def test_wait_passes_its_tail_to_claude_only(world, monkeypatch, extra, tail):
+@pytest.mark.parametrize("caller,extra,tail", [(None, [], 1500), (None, ["--tail", "20000"], 20000),
+                                               (CALLER, [], 20000), (CALLER, ["--tail", "1500"], 1500)])
+def test_wait_passes_its_tail_to_claude_only(world, monkeypatch, caller, extra, tail):
+    """A Manager's re-armed wait prints the whole final message, as its first (fork) bell did; others keep 1500."""
     calls = []
-    monkeypatch.setattr(oc_doorbell, "identify_caller", lambda label: (None, None))
-    monkeypatch.setattr(oc_claude, "wait", lambda sid, **kw: (calls.append((sid, kw)), 0)[1])
+    monkeypatch.setattr(oc_doorbell, "identify_caller", lambda label: (caller, None))
+    monkeypatch.setattr(oc_claude, "wait", lambda sid, **kw: (calls.append((sid, kw["tail"])), 0)[1])
     monkeypatch.setattr(sys, "argv", ["oc_seat.py", "wait", FORK, *extra])
     assert oc_seat.main() == 0
-    assert calls == [(FORK, {"max_s": 540, "superseded": None, "tail": tail})]
+    assert calls == [(FORK, tail)]
+
+
+@pytest.mark.parametrize("code", [0, 4])
+def test_a_stopped_quick_conductor_rings_with_its_programs_result_handle(world, monkeypatch, capsys, code):
+    """The program bell's last line names quick_state's result (a later leg's, not the job), read from the root."""
+    row, st = conductor(21)
+    add(world, (row, st))
+    cid = row["execution_id"]
+    world["notes"]["[ap:ROOT21]"] = quick_note("done" if code == 0 else "halted")
+    assert run(world, monkeypatch, {FORK: 0, cid: code}, doorbell="program")[0] == code
+    out = capsys.readouterr().out
+    state = "done" if code == 0 else "halted"
+    assert out.endswith(f"📌 result [ap:LEG2] · quick_state {state} · program [ap:ROOT21]\n")
+    assert world["reads"] == ["[ap:ROOT21]"]
+
+
+def test_the_result_line_is_a_courtesy_never_a_failure(world, monkeypatch, capsys):
+    """An unreadable root, or a quick_state with no result yet: the ring keeps its code, with no line or 'no result'."""
+    row, st = conductor(22)
+    add(world, (row, st))
+    cid = row["execution_id"]
+    assert run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program")[0] == 0
+    assert "📌" not in capsys.readouterr().out and world["reads"] == ["[ap:ROOT22]"]
+    world["notes"]["[ap:ROOT22]"] = quick_note("halted", None)
+    assert run(world, monkeypatch, {FORK: 0, cid: 4}, doorbell="program")[0] == 4
+    assert "📌 no result yet · quick_state halted · program [ap:ROOT22]\n" in capsys.readouterr().out
+
+
+def test_a_re_armed_wait_on_a_quick_conductor_names_its_result_and_no_one_else_reads(world, monkeypatch, capsys):
+    """`oc_seat wait cc-‹Conductor›` (the forklift's re-arm) and an OpenCode Conductor add the line from their own
+    records; a session that is not a quick Conductor reads nothing."""
+    row, st = conductor(23)
+    add(world, (row, st))
+    cid = row["execution_id"]
+    world["host"].states[cid].update(role="conductor", program=row["program"], labels=row["labels"])
+    world["notes"]["[ap:ROOT23]"] = quick_note()
+    monkeypatch.setattr(oc_doorbell, "identify_caller", lambda label: (CALLER, None))
+    monkeypatch.setattr(oc_claude, "wait", lambda sid, **kw: 0)
+    monkeypatch.setattr(oc_seat, "do_wait", lambda sid, max_s, **kw: 0)
+    monkeypatch.setattr(oc_seat, "resolve_sid", lambda sid: sid)
+    world["opencode"]["ses_sol3"] = {"metadata": {"kind": "conductor", "quick_program": True, "program": "[ap:ROOT23]"}}
+    world["opencode"]["ses_seat"] = {"metadata": {"kind": "seat"}}
+    for sid, line in ((cid, True), ("ses_sol3", True), (FORK, False), ("ses_seat", False)):
+        world["reads"].clear()
+        monkeypatch.setattr(sys, "argv", ["oc_seat.py", "wait", sid, "--max", "60"])
+        assert oc_seat.main() == 0
+        out = capsys.readouterr().out
+        assert ("📌 result [ap:LEG2] · quick_state done · program [ap:ROOT23]" in out) is line
+        assert world["reads"] == (["[ap:ROOT23]"] if line else [])
 
 
 def test_wait_any_passes_an_explicit_tail_to_either_backend(world, monkeypatch):

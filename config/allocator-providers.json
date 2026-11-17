@@ -1,0 +1,70 @@
+{
+  "schema": "allocator-providers/1",
+  "seat_caps": {
+    "kimi": 4
+  },
+  "rules": {
+    "no_chinese": [
+      "deepseek",
+      "glm",
+      "kimi",
+      "qwen",
+      "mimo",
+      "minimax",
+      "stepfun",
+      "hunyuan"
+    ]
+  },
+  "families": [
+    {"family": "claude", "keys": ["claude", "anthropic"]},
+    {"family": "gpt", "keys": ["gpt", "openai"]},
+    {"family": "deepseek", "keys": ["deepseek"]},
+    {"family": "glm", "keys": ["glm", "z-ai", "zai"]},
+    {"family": "kimi", "keys": ["kimi", "moonshot", "k3"]},
+    {"family": "qwen", "keys": ["qwen"]},
+    {"family": "grok", "keys": ["grok", "x-ai", "xai"]},
+    {"family": "gemini", "keys": ["gemini", "google"]},
+    {"family": "mimo", "keys": ["mimo", "xiaomi"]},
+    {"family": "minimax", "keys": ["minimax", "abab"]},
+    {"family": "stepfun", "keys": ["stepfun", "step-"]},
+    {"family": "hunyuan", "keys": ["hunyuan", "tencent"]}
+  ],
+  "peak_clocks": {
+    "zai": {
+      "tz": "Asia/Singapore",
+      "days": [0, 1, 2, 3, 4],
+      "windows": [[14, 18]],
+      "multiplier": 2,
+      "label": "weekdays 14:00-18:00 Asia/Singapore"
+    },
+    "opencode-go": {
+      "tz": "UTC",
+      "days": [0, 1, 2, 3, 4],
+      "windows": [[1, 4], [6, 10]],
+      "multiplier": 2,
+      "label": "weekdays 01:00-04:00 and 06:00-10:00 UTC"
+    }
+  },
+  "go_peak_models": [
+    "deepseek-v4.1-flash",
+    "deepseek-v4-pro"
+  ],
+  "defaults": {
+    "claude_reserve_points_a_day": 10,
+    "openrouter_dollars_a_day": 20,
+    "landing_aim": 0.95,
+    "hard_cap": 1.0
+  },
+  "conversions": {
+    "kimi": {
+      "five_hour_to_monthly": 16.3,
+      "basis": "estimate",
+      "source": "Paired meter readings, 2026-11-16; [ap:Q5YBZZ] section 1"
+    },
+    "claude": {
+      "fable_to_weekly": 2,
+      "basis": "representation",
+      "source": "Fable's own 100-point meter: 2 allowance points per weekly point; approved [ap:4HG4VE]"
+    }
+  }
+}

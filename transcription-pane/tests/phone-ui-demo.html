@@ -170,15 +170,16 @@
       seat(3,{role:'conductor',displayRole:'conductor',title:'[ap:UED2ON]-003 · ⚡ Phone page round 2',liveState:{primary_turn_open:true},
         lineage:{program:'UED2ON',kind:'conductor',conductorN:3,quickProgram:true,managerSession:'194',title:'[ap:UED2ON]-003 · ⚡ Phone page round 2'}}),
       seat(4,{displayRole:'quick-worker',title:'[ap:UED2ON]-003 ▸ ⚡ quick worker · tool and thinking views',liveState:{primary_turn_open:true},
+        launchRow:{code:'IMPL.primary',label:'builds something new',source:'stamp'},
         lineage:{program:'UED2ON',kind:'seat',quick:true,conductorN:3,parentSeat:'cc-'+id(3),title:'[ap:UED2ON]-003 ▸ ⚡ quick worker · tool and thinking views'}}),
-      seat(5,{role:'helper',displayRole:'helper',title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · browser checks',
+      seat(5,{role:'helper',displayRole:'helper',title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · browser checks',launchRow:{code:'HELPER.quick',label:'helper of a quick worker',source:'stamp'},
         lineage:{program:'UED2ON',kind:'seat',quick:true,conductorN:3,parentSeat:'cc-'+id(4),title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · browser checks'},
         liveState:{primary_turn_open:false,background_tasks:{'t-1':{task_type:'local_bash',tool_input:{command:'python3 run_browser_checks.py',description:'Run the browser suites'}}}}}),
       seat(6,{role:'conductor',displayRole:'conductor',lifecycle:'ended',createdAt:now-90000,title:'[ap:MCI012]-002 · MCI ledger audit',
         lineage:{program:'MCI012',kind:'conductor',conductorN:2,managerSession:'190',title:'[ap:MCI012]-002 · MCI ledger audit'}}),
       seat(7,{displayRole:'quick-worker',lifecycle:'ended',createdAt:now-80000,title:'[ap:FREE01]-001 ▸ ⚡ quick worker · README sweep',
         lineage:{program:null,kind:'seat',quick:true,title:'[ap:FREE01]-001 ▸ ⚡ quick worker · README sweep'}}),
-      seat(8,{displayRole:'quick-worker',lifecycle:'ended',title:'[ap:UED2ON]-003 ▸ ⚡ quick worker · colour audit (done)',
+      seat(8,{displayRole:'quick-worker',lifecycle:'ended',title:'[ap:UED2ON]-003 ▸ ⚡ quick worker · colour audit (done)',launchRow:{code:'RESEARCH.evaluate',label:'evaluates options',source:'read'},
         lineage:{program:'UED2ON',kind:'seat',quick:true,conductorN:3,parentSeat:'cc-'+id(3),title:'[ap:UED2ON]-003 ▸ ⚡ quick worker · colour audit (done)'}}),
       seat(9,{role:'helper',displayRole:'helper',lifecycle:'ended',title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · palette sweep (done)',
         lineage:{program:'UED2ON',kind:'seat',quick:true,conductorN:3,parentSeat:'cc-'+id(8),title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · palette sweep (done)'}}),
@@ -195,6 +196,7 @@
     const glanceCall={name:'Bash',status:'pending-or-missing',open:true,time:now-75,resultTime:null,
       previewData:preview([['command','python3 transcription-pane/tests/run_browser_checks.py --receipt-dir ../oc-scratch/opencode-companion/receipts/glare-receipt'],['description','Run the pane browser suites']])};
     const oc=[{id:'ses_phonehelp1',program:'UED2ON',kind:'helper',quick:true,parentSeat:'cc-'+id(4),conductorN:3,title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · screenshot sweep',
+      launchRow:{code:'HELPER.Implementer',label:'helpers of: Implementer',source:'stamp'},
       busy:true,outcome:null,agent:'build',model:'openrouter/deepseek/flash',cost:0.04,createdAt:now-500,updatedAt:now-5,idleAt:null,directory:'/mnt/e/repos/quick-worker'}];
     window.fetch=async url=>{const u=new URL(String(url),'http://phone.fixture/');let data;
       if(u.pathname==='/api/claude/sessions')data=env({sessions,hasMore:false,status:'complete',listWindowDays:14,diagnostics:[]});
@@ -331,6 +333,16 @@
       if(shot==='programs-running'){cycle.click();check('second tap shows only what is running',await until(()=>has('browser checks')&&has('screenshot sweep')&&!has('palette sweep')&&cycle.textContent==='Collapse'));}
     }
     const pd=programs.contentDocument;
+    if(shot==='programs-open'){
+      // The running program tapped open: its tree, each worker's role line (its launch row) and every entry framed.
+      pd.querySelector('#sessions-list .program-head').click();
+      check('the program opens on a tap',await until(()=>pd.querySelector('#sessions-list .session-open > .launch-row')));
+      const role=pd.querySelector('#sessions-list .session-open > .launch-row');
+      check('a worker\u2019s role line is the line under its name',role && role.previousElementSibling.classList.contains('session-name'));
+      check('the role line wraps whole on the phone',role && programs.contentWindow.getComputedStyle(role).whiteSpace==='normal');
+      check('every entry is framed',[...pd.querySelectorAll('#sessions-list .session-item')].every(n=>programs.contentWindow.getComputedStyle(n).outlineStyle==='solid'));
+      const scroller=pd.getElementById('sessions-scroll');if(role)scroller.scrollTop+=role.closest('.session-item').getBoundingClientRect().top-scroller.getBoundingClientRect().top-90;await sleep(60);
+    }
     if(glare)check('the Programs frame follows the page\u2019s glare mode',pd.documentElement.dataset.glare==='on');
     if(shot==='programs-glance'||shot==='glance-large'){
       // The busy quick worker's 💬: its newest messages and its running tool call, shown under its row.

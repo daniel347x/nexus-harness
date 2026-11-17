@@ -41,7 +41,7 @@ DEFAULT_MODEL, DEFAULT_EFFORT = 'claude-opus-5-5', 'xhigh'
 # Suggestions for the New Manager form only, never a gate: the form takes any model and the
 # host's own launch rule (claude_headless.launch._validated_model) decides, so a new release
 # launches from the pane without a code change.
-MODELS = ('claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5')
+MODELS = ('claude-opus-5-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5')
 # One launch runs the host's native auth/version preflight before it answers. This bounds only
 # this observer's wait; the host's launch is never cancelled by it.
 LAUNCH_OBSERVER_SECONDS = 120.0

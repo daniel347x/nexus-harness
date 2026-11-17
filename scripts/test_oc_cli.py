@@ -124,6 +124,33 @@ class Ignition(unittest.TestCase):
         s = oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [])
         self.assertTrue(s.endswith("human_present: false."))
 
+    def test_claude_model_stamps_family_and_harness(self):
+        s = oc_launch.compose_ignition("[ap:PROG]", True, 2, False, [],
+                                       "anthropic/claude-opus-5-5", "xhigh")
+        self.assertTrue(s.endswith(
+            " Your model: Claude (anthropic/claude-opus-5-5, xhigh); harness: Claude Code."))
+        self.assertIn("Resuming from [ap:PROG]. Registry session number 002. human_present: false.", s)
+
+    def test_gpt_model_stamps_family_and_opencode(self):
+        s = oc_launch.compose_ignition("[ap:PROG]", False, 1, False, ["[ap:X]"],
+                                       "openai/gpt-6.1-sol", "xhigh")
+        self.assertEqual(
+            s,
+            "You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. "
+            "Seeded program at [ap:PROG]. Registry session number 001. human_present: false. "
+            "Brief: [ap:X]. Your model: GPT (openai/gpt-6.1-sol, xhigh); harness: OpenCode.")
+
+    def test_unknown_model_stamps_nothing(self):
+        plain = oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [])
+        self.assertEqual(oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [], "acme/not-a-model", "high"), plain)
+        self.assertEqual(oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [], "", "high"), plain)
+        self.assertEqual(oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [], None, None), plain)
+
+    def test_no_variant_omits_the_level(self):
+        s = oc_launch.compose_ignition("[ap:PROG]", True, 12, False, [], "openai/gpt-6.1-sol", None)
+        self.assertTrue(s.endswith(" Your model: GPT (openai/gpt-6.1-sol); harness: OpenCode."))
+        self.assertNotIn(", );", s)
+
 
 class Steer(unittest.TestCase):
     def test_single_line(self):
@@ -458,6 +485,7 @@ class Common(unittest.TestCase):
     def test_parse_model_first_slash(self):
         self.assertEqual(oc_common.parse_model("openrouter/deepseek/deepseek-v4.1-flash"), ("openrouter", "deepseek/deepseek-v4.1-flash"))
         self.assertEqual(oc_common.parse_model("anthropic/claude-fable-5-1"), ("anthropic", "claude-fable-5-1"))
+        self.assertEqual(oc_common.parse_model("anthropic/claude-fable-5-2"), ("anthropic", "claude-fable-5-2"))
         with self.assertRaises(SystemExit):
             oc_common.parse_model("nomodel")
 
@@ -701,6 +729,7 @@ class SeatBaseIdentity(unittest.TestCase):
         self.S = oc_seat
         # Never touch live servers: fork titles now read the program header, not only socket_name.
         for name, fake in (("busy_seats_on_socket", lambda socket: (True, [])), ("resolve_sid", lambda h, *a, **k: h),
+                           ("resolve_session_id", lambda h, *a, **k: {"id": h, "metadata": {}}),
                            ("SocketRunNumber", lambda socket: None),
                            ("program_title_source", lambda socket: ("Implementer · fixture task", "", "")),
                            ("socket_name", lambda socket: "Implementer · fixture task")):
@@ -744,6 +773,32 @@ class SeatBaseIdentity(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, msg):
                 P.parse_manifest(bad, full=True)
         self.assertEqual(P.parse_manifest("symbol foo", full=True)["maps"], [])      # a RECON's proposed lines: no map
+
+    def test_a_bare_symbol_line_is_the_ordinary_guarded_snippet_and_its_flags_override_it(self):
+        """Manager-Session-291 (Dan): a bare `symbol NAME` is beacon.snippet's own ordinary call (its header, file line
+        numbers, head and tail past 64 lines); every flag passes through verbatim; the pre-291 shape is asked for."""
+        import oc_pack as P
+        self.assertEqual(P.symbol_params("foo"), {"source_handle": "foo"})
+        self.assertEqual(P.symbol_params("foo max_lines=0 numbering=none context=20"),
+                         {"source_handle": "foo", "max_lines": 0, "numbering": "none", "context": 20})
+        self.assertEqual(P.symbol_params("foo start_line=3 end_line=9 file_path=/mnt/e/r/a.py"),
+                         {"source_handle": "foo", "start_line": 3, "end_line": 9, "file_path": "/mnt/e/r/a.py"})
+        for bad in ("", "foo lines=3", "foo max_lines=x", "foo numbering"):
+            with self.assertRaises(SystemExit):
+                P.symbol_params(bad)
+
+        class WF:
+            def __init__(self):
+                self.calls = []
+
+            async def call(self, family, verb, params):
+                self.calls.append((family, verb, params))
+                return "[snippet: E:\\r\\a.py | lines 1-2 of 9 | 2 lines, 9 bytes, ~3 tokens]\n1 | def foo():\n2 |     pass"
+
+        wf = WF()
+        out = asyncio.run(P.render_items([("symbol", "foo", "")], wf=wf))
+        self.assertEqual(wf.calls, [("beacon", "snippet", {"source_handle": "foo"})])
+        self.assertTrue(out[0][2].startswith("[snippet: E:\\r\\a.py | lines 1-2"))
 
     def test_a_seat_base_requires_a_map(self):
         with self.assertRaisesRegex(SystemExit, "SNAPSHOT MAP"):

@@ -19,7 +19,7 @@ from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 
 VIEWS = ('chat', 'chat-new', 'chat-board', 'tool', 'tool-readable', 'tool-markdown', 'tool-nowrap', 'tool-diff', 'tool-diff-large', 'thinking', 'refined', 'draft-max', 'chat-max', 'more-menu',
          'refine-view', 'refine-view-prompt', 'first', 'new-manager', 'new-manager-options', 'new-manager-started', 'context', 'programs', 'programs-max',
-         'programs-collapsed', 'programs-running', 'viewer-conductor', 'viewer-worker', 'viewer-opencode', 'tune', 'programs-glance', 'glance-large',
+         'programs-collapsed', 'programs-running', 'programs-open', 'viewer-conductor', 'viewer-worker', 'viewer-opencode', 'tune', 'programs-glance', 'glance-large',
          'glimpse', 'glimpse-compact', 'glimpse-rows', 'glimpse-source', 'glimpse-large', 'glimpse-wide', 'glimpse-docks', 'glimpse-groups',
          'glimpse-history', 'glimpse-history-sheet', 'glimpse-root',
          # View's header row as it is, maximized and what ⋯ opens, Recent roots from the fixture's in-memory store (not in the

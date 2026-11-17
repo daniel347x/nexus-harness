@@ -298,7 +298,8 @@ class WorkflowyTransport(unittest.TestCase):
                 self.assertEqual(await wf.call("node", "read", {"node_handle": "test"}), "tool text")
                 self.assertEqual(wf.calls, 1)
                 self.assertEqual(wf._client.arguments, {"verb": "read", "params": {"node_handle": "test"}})
-        with patch.dict(sys.modules, modules), patch.object(V, "_token", return_value="fake-test-token"):
+        with patch.dict(sys.modules, modules), patch.object(V, "_token", return_value="fake-test-token"), \
+             patch.object(V, "_mcp_url", return_value="http://fake.invalid/mcp"):
             asyncio.run(read())
         self.assertEqual(events, ["enter http", "enter transport", "enter session", "initialize",
                                   "exit session", "exit transport", "exit http"])
@@ -311,7 +312,8 @@ class WorkflowyTransport(unittest.TestCase):
                 self.assertFalse(wf._lightweight)
                 self.assertIs(wf._client, client)
         with patch.dict(sys.modules, {"mcp.client.streamable_http": None, "fastmcp": SimpleNamespace(Client=factory)}), \
-             patch.object(V, "_token", return_value="fake-test-token"):
+             patch.object(V, "_token", return_value="fake-test-token"), \
+             patch.object(V, "_mcp_url", return_value="http://fake.invalid/mcp"):
             asyncio.run(read())
         client.__aenter__.assert_awaited_once()
         client.__aexit__.assert_awaited_once()

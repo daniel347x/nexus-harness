@@ -847,21 +847,43 @@ class WorkflowyHTTP(Workflowy):
         await asyncio.to_thread(close)
 
 
+def run_bounded(work: Any, seconds: float) -> Any:
+    """asyncio.run(work()) for at most `seconds` → its result, or TimeoutError. A WorkflowyHTTP socket read cannot be
+    cancelled (wait_for abandons only its waiter, and the client's exit waits for the read), so the work runs on a
+    daemon thread and a late reply finishes behind the caller."""
+    import threading
+    box: dict = {}
+
+    def run():
+        try:
+            box["value"] = asyncio.run(work())
+        except BaseException as e:  # noqa: BLE001 — re-raised in the caller's thread
+            box["error"] = e
+    thread = threading.Thread(target=run, daemon=True, name="workflowy-bounded")
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        raise TimeoutError(f"no reply within {seconds:.0f}s")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
 # @beacon[
 #   id=oc-common@cached_children,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Root name and uncompleted direct-child identities from a depth-capped raw cache render. No API, tab, Dock vocabulary or metrics; current daemon also renders unused notes because no names-only structured primitive exists.,
+#   comment=Root name and uncompleted direct-child identities from a depth-capped, headings-only raw cache render. No API, tab or Dock vocabulary; no notes, so the reply stays small (a notes render of the Manager Sessions Dock is over 1 MB).,
 # ]
 async def cached_children(wf: Workflowy, handle: str) -> tuple[str, list[dict]]:
     """Cache-only (root name, direct children), in document order; completed children are excluded.
 
-    include_rows preserves exact names/UUIDs without parsing a rendered outline. headings_only=False avoids
-    the daemon's whole-subtree size computation. The unused Markdown is the current API's unavoidable overhead.
-    allow_anchor_dock=True and descend_policy=all bypass both live Dock-vocabulary reads.
+    include_rows preserves exact names/UUIDs without parsing a rendered outline. headings_only=True leaves the notes
+    out, which keeps a large Dock's reply small and fast (the notes are never used). allow_anchor_dock=True and
+    descend_policy=all bypass both live Dock-vocabulary reads.
     """
     txt = await wf.call("glimpse", "run", {"root_handle": handle, "recursive": False, "descend_policy": "all",
-                                          "allow_anchor_dock": True, "headings_only": False, "include_rows": True})
+                                          "allow_anchor_dock": True, "headings_only": True, "include_rows": True})
     j = note_json(txt)
     if not j or j.get("error") or j.get("success") is False or not isinstance(j.get("rows"), list):
         raise RuntimeError(f"cache child inventory of {handle} failed: {txt[:200]}")

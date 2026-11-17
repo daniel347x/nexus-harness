@@ -213,7 +213,8 @@ def test_claude_conductor_launch_reserves_launches_verifies_ignites_and_binds(en
     assert labels["title"] == f"{PROG}-002 · scratch" and labels["kind"] == "conductor" and labels["registry_n"] == 2
     assert labels["model_ref"] == "anthropic/claude-opus-5-5#xhigh" and labels["quick_program"] is False
     assert env.host.system_prompt == sp.compose_conductor_prompt()["text"]            # the composed replace-mode prompt
-    assert env.host.sent == [oc_launch.compose_ignition(PROG, True, 2, False, [])]     # the same fixed ignition
+    assert env.host.sent == [oc_launch.compose_ignition(
+        PROG, True, 2, False, [], "anthropic/claude-opus-5-5", "xhigh")]     # the same ignition, stamp included
     rows = rows_of(env.wf.note)
     assert oc_binding.row_binding(rows[2]) == ("claude", eid)
     assert rows[2].get("opencode_session_id") is None and rows[2]["state"] == "registered"
@@ -487,7 +488,7 @@ def test_the_opencode_launch_still_binds_opencode_session_id(env, monkeypatch, l
     monkeypatch.setattr(oc_launch, "oc_request", lambda m, path: (200, {
         "id": "ses_new2", "title": calls[0]["title"], "agent": "conductor",
         "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"}}))
-    monkeypatch.setattr(oc_launch, "oc_prompt", lambda sid, text: (200, {"id": "msg_1"}))
+    monkeypatch.setattr(oc_launch, "oc_prompt", lambda sid, text, **k: (200, {"id": "msg_1"}))
     monkeypatch.setattr(oc_launch, "confirm_prompt", lambda sid, mid: ("delivered", "in the history"))
     code, out = launch(model="openai/gpt-6.1-sol", variant="high")
     assert code == 0, out
@@ -525,7 +526,7 @@ def birth_backend(env, monkeypatch, backend, before_start=lambda: None):
     monkeypatch.setattr(oc_launch, 'oc_create_session', create)
     monkeypatch.setattr(oc_launch, 'oc_request', lambda method, path: (200, next(
         (r for r in env.created if r['id'] == path.rsplit('/', 1)[-1]), {'id': 'ses_old1', 'metadata': {}})))
-    monkeypatch.setattr(oc_launch, 'oc_prompt', lambda *a: (200, {'id': 'msg_birth'}))
+    monkeypatch.setattr(oc_launch, 'oc_prompt', lambda *a, **k: (200, {'id': 'msg_birth'}))
     monkeypatch.setattr(oc_launch, 'confirm_prompt', lambda *a: ('delivered', 'in history'))
     return {'model': 'openai/gpt-6.1-sol', 'variant': 'high'}
 

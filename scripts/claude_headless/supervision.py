@@ -792,7 +792,8 @@ class Supervisor:
                     self.store.put('receipts', sid, receipt, mid)
                 session.pending.discard(mid)
             session.update(pending_message_uuids=sorted(session.pending))
-            receipt = await session.send(recovery['action_uuid'], recovery['submitted'], recovery['submitted'], recovery_id=rid)
+            receipt = await session.send(recovery['action_uuid'], recovery['submitted'], recovery['submitted'], recovery_id=rid,
+                                         stamp={'v': 1, 'kind': 'recovery', 'sender': 'host', 'sender_kind': 'host'})
             recovery.update(status='accepted', message_receipt=receipt['message_uuid'], generation=session.generation)
             self.store.put('recoveries', sid, recovery, rid)
             self.incident(session.record, 'recovery_continue', 'inspect_then_continue', receipt['intent_cursor'],

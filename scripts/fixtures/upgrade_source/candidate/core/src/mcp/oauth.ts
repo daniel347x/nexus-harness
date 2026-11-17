@@ -4,3 +4,5 @@
   const send: FetchLike = (url, init) => {
     const key = refreshKey(url, init)
     if (key === undefined) return base(url, init)
+// ── excerpt · packages/core/src/mcp/oauth.ts lines 74–74 · upstream v2.2.6 dc2ffcf ──
+          const response = yield* Effect.tryPromise({ try: () => send(url, init), catch: (error) => error })

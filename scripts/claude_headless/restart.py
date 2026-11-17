@@ -25,11 +25,13 @@ nothing on a guess and signals nothing on a guess:
 4. wait until the host's PID/start witness is observed gone;
 5. start a fresh host through ``claude_host.py start`` and health-confirm the exact new PID/start
    witness;
-6. optionally ``--resume <uuid>`` (the host's stored Manager snapshot) or ``--launch-manager
-   --model … --effort …`` (a freshly composed Manager prompt) through the existing manager
-   launcher. Neither sends a turn unless the Manager explicitly requests an account-switch
-   outcome notice with ``--account LABEL --resume UUID --notify-manager``. That one labelled
-   notice uses the host's existing quota-check delivery path, including post-stop failures.
+6. on a plain restart, optionally ``--resume <uuid>`` (the host's stored Manager snapshot) or
+   ``--launch-manager --model … --effort …`` (a freshly composed Manager prompt) through the
+   existing manager launcher; neither sends a turn. An account switch (``--account LABEL``)
+   always notifies the current Manager instead: one labelled outcome notice through the host's
+   existing quota-check delivery path, including post-stop failures. ``--resume`` is not used
+   there (a note says so), ``--launch-manager`` is refused, and ``--notify-manager`` is retired
+   (accepted with a note).
 
 Every request prints its operation ID and a claude-restart/1 envelope. --operations/--status
 are read-only; --recover ID continues the recorded recipe even without an old host. Verified
@@ -244,11 +246,6 @@ def settle_unknown_levels(client, unsettled, *, witness_fn, timeout, clock, slee
                   if reasons == [UNKNOWN_LEVEL] and not owner_proved_dead(record)]
     if not candidates:
         return []
-    implemented = (client.call("health") or {}).get("implemented") or []
-    if "settle_for_restart" not in implemented:
-        return [{"session": session_name(record), "outcome": "unavailable",
-                 "reason": "this host predates settle_for_restart (the next restart installs it)"}
-                for record in candidates]
     outcomes, stopped = [], []
     for record in candidates:
         row = {"session": session_name(record)}
@@ -453,7 +450,7 @@ def native_identity(record):
 #   id=opc@RestartLifecycle,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Canonical warm/guarded driver retains mode and exact actions across stop/start gaps; warm stops only the exact host and shares successor observation without native-absence checks or Manager input; guarded settlement/restoration stays unchanged.,
+#   comment=Canonical warm/guarded driver retains mode and exact actions across stop/start gaps; warm stops only the exact host and shares successor observation without native-absence checks or Manager input; guarded settlement/restoration stays unchanged; admitting an account switch always authorizes the one outcome notice to the current Manager.,
 # ]
 class RestartLifecycle:
     """One physical lifecycle driver; _guarded_restart remains the guarded native-stop owner.
@@ -637,8 +634,9 @@ class RestartLifecycle:
                 raise
             self.record = current
 
-        if (destination is not None and self.close_idle and
-                'prepare_observer_switch' in (initial.get('implemented') or [])):
+        if destination is not None:
+            # An account switch always notifies the current Manager. Only the transition carries
+            # it: the request keeps its own manager field, so same-ID replays still match.
             self.patch(fields={'manager': {'policy': 'current', 'state': 'pending'},
                                'notice_authorized': True})
 
@@ -1037,12 +1035,6 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
             f"claude_host.sh start ({type(error).__name__}: {error})") from error
 
     try:
-        recipient, target = None, None
-        if notify_manager:
-            recipient = 'cc-' + str(uuid.UUID(notify_manager.removeprefix('cc-')))
-            target = next((row for row in rows if row.get('execution_id') == recipient), None)
-            if account is None or target is None or target.get('role') != 'Manager':
-                raise RestartRefused('--notify-manager needs an account and a registered --resume Manager')
         initial = initial or client.call('health')
         if lifecycle.record is None:
             lifecycle.admit(initial, rows)
@@ -1518,7 +1510,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--account', metavar='LABEL', default=None,
                          help='select an enrolled native Max login only after the old host stops')
     parser.add_argument('--notify-manager', action='store_true',
-                         help='with --account and --resume: one labelled switch outcome message wakes the Manager')
+                         help='retired: an account switch always notifies the current Manager (accepted with a note)')
     parser.add_argument('--_control', type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument('--operation-id', '--_operation-id', dest='operation_id', default=None,
                         help='retained identity for this exact request (allocated when omitted)')
@@ -1531,11 +1523,12 @@ def build_parser() -> argparse.ArgumentParser:
                              "viable replacement startup has no elapsed failure deadline")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--resume", metavar="UUID", default=None,
-                       help="after a successful restart, resume the host-owned exact UUID with its stored "
-                             "Manager snapshot; nothing is sent unless --notify-manager is requested")
+                       help="after a successful plain restart, resume the host-owned exact UUID with its stored "
+                             "Manager snapshot; nothing is sent. Not used on an account switch, which notifies "
+                             "the current Manager")
     group.add_argument("--launch-manager", action="store_true",
-                       help="after a successful restart, compose and request one fresh Manager launch; "
-                            "nothing is sent")
+                       help="after a successful plain restart, compose and request one fresh Manager launch; "
+                            "nothing is sent. Refused with --account")
     parser.add_argument("--model", default=None,
                         help="with --launch-manager: explicit native model (e.g. claude-opus-5-5)")
     parser.add_argument("--effort", default=None,
@@ -1555,7 +1548,7 @@ def validate_warm_options(parser, args):
 #   id=opc@claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=One command family for warm/guarded restart and same-ID status/recover; validates warm grammar before effects and reports retained continuity or in-flight operation facts on refusal without claiming no earlier stop; guarded follow-up remains outside the physical lock.,
+#   comment=One command family for warm/guarded restart and same-ID status/recover; validates warm grammar before effects and reports retained continuity or in-flight operation facts on refusal without claiming no earlier stop. One Manager rule: an account switch always notifies the current Manager (--resume is noted and unused there, --launch-manager refused, --notify-manager retired with a note); --resume/--launch-manager are for plain restarts, whose follow-up stays outside the physical lock.,
 # ]
 def main(argv=None) -> int:
     parser = build_parser()
@@ -1565,8 +1558,13 @@ def main(argv=None) -> int:
             args.notify_manager, args.close_idle, args.model, args.effort, args.operation_id, args._control, args.strict,
             args.warm)):
         parser.error('status/operations/recover use the stored request; do not resupply transition/follow-up options')
-    if args.notify_manager and not (args.account and args.resume):
-        parser.error('--notify-manager requires --account and --resume')
+    if args.account and args.launch_manager:
+        parser.error('--launch-manager is for a plain restart: an account switch notifies the current Manager')
+    if args.notify_manager:
+        print('--notify-manager is retired: an account switch always notifies the current Manager', file=sys.stderr)
+        args.notify_manager = False
+    if args.account and args.resume:
+        print('--resume is not used on an account switch: the current Manager is notified', file=sys.stderr)
     if (args.model or args.effort) and not args.launch_manager:
         parser.error("--model/--effort require --launch-manager")
     if args.launch_manager and not (args.model and args.effort):
@@ -1682,7 +1680,6 @@ def main(argv=None) -> int:
         report = guarded_restart(client, close_idle=args.close_idle, timeout=args.timeout,
                                  state_root=root if args.recover else args.state_root,
                                  **({'account': args.account} if args.account else {}),
-                                 **({'notify_manager': args.resume} if args.notify_manager else {}),
                                  **({'control': RestartControl(args._control)} if args._control else {}),
                                  operation_id=operation_id, manager_policy=policy, recover=bool(args.recover),
                                  **({'mode': 'warm'} if warm else {}))

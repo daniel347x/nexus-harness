@@ -120,6 +120,30 @@ def test_block_shows_current_texts_tool_and_previous_three(stores, monkeypatch):
     assert "📇 Purpose" in text
 
 
+def test_verbose_lines_carry_the_newest_round_and_the_closing_turn_whole(monkeypatch):
+    """A round's replies written beside tool calls come with its final reply, past the newest five or last three."""
+    def round_of(start, label, steps):
+        return ([{"type": "user", "time": {"created": start}, "text": "go"}]
+                + [assistant(start + 1000 * (i + 1), f"{label} step {i}", tool="bash") for i in range(steps)]
+                + [assistant(start + 1000 * (steps + 1), f"{label} final")])
+    successor = NOW - HOUR
+    histories = {"ses_new": round_of(successor - 200_000, "older", 2) + round_of(successor + 5000, "current", 7),
+                 "ses_old": round_of(successor - 100_000, "earlier", 1) + round_of(successor - 50_000, "closing", 5)}
+
+    def newest(sid, *, types=("assistant",), limit=N.SCAN):
+        return [m for m in reversed(histories[sid]) if not types or m["type"] in types][:limit]
+    monkeypatch.setattr(N, "newest_messages", newest)
+    texts, tool = N.balloon("ses_new")
+    assert [N.msg_text(m) for m in texts] == [f"current step {i}" for i in range(7)] + ["current final"]
+    assert tool[0]["name"] == "bash"
+    texts, final, wakes = N.handoff_texts("ses_old", successor)
+    assert [N.msg_text(m) for m in texts] == [f"closing step {i}" for i in range(5)] + ["closing final"]
+    assert (final, wakes) == ("closing final", 0)
+    histories["ses_old"] = round_of(successor - 100_000, "earlier", 2) + round_of(successor - 50_000, "closing", 0)
+    texts, _, _ = N.handoff_texts("ses_old", successor)  # a short closing turn still shows the last three
+    assert [N.msg_text(m) for m in texts] == ["earlier step 1", "earlier final", "closing final"]
+
+
 def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypatch):
     """A running program whose Conductor is idle longer than the window, and a halted -v program whose previous
     Conductor is older than it, are rebuilt over their sessions of any age; a finished row is left alone."""
@@ -182,8 +206,9 @@ def test_database_unreadable_falls_back_to_the_api(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("argv,now", [([], True), (["--since", "6h"], True), (["-v"], True), (["[ap:AAAAAA]", "-v"], True),
-                                      (["-v", "--hint", "Question"], True), (["--hint", "Question"], True),
+                                      (["[ap:AAAAAA]", "-v", "--hint", "Question"], True), (["--hint", "Question"], True),
                                       (["[ap:AAAAAA]", "-v", "--hint", "Question", "--no-summary"], True),
+                                      (["-v", "--hint", "Question", "--no-summary"], True),
                                       (["--records"], True), (["--running"], False), (["[ap:AAAAAA]"], False),
                                       (["--recent", "5"], False), (["--verify-programs"], False)])
 def test_routing(monkeypatch, argv, now):
@@ -202,6 +227,28 @@ def test_routing(monkeypatch, argv, now):
     with pytest.raises(SystemExit):
         oc_view.main(argv)
     assert calls == (["now"] if now else ["classic"])
+
+
+@pytest.mark.parametrize("argv", [["-v", "--hint", "Question"], ["-v", "--json", "--hint-file", "-"],
+                                  ["[ap:AAAAAA]", "[ap:BBBBBB]", "-v", "--hint", "Question"],
+                                  ["[ap:AAAAAA]", "[ap:BBBBBB]", "--tools", "--hint", "Question"]])
+def test_a_question_goes_to_one_program_and_with_none_or_several_refuses_in_one_line(monkeypatch, capsys, argv):
+    """[ap:UZA2ED] §4: a question is a tool question about one program; with no program named, or several, it
+    refuses in one line and nothing runs (with no question, -v still shows every program's standing account)."""
+    import io
+    calls = []
+
+    async def fake_now(args):
+        calls.append(args)
+        return 0
+    monkeypatch.setattr(N, "run_now", fake_now)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("Question"))
+    with pytest.raises(SystemExit) as raised:
+        oc_view.main(argv)
+    err = capsys.readouterr().err
+    assert raised.value.code == 2 and not calls and err.count("error:") == 1
+    assert err.strip().splitlines()[-1].endswith(
+        "a question goes to one program: name it; with no question, -v shows every program's standing account")
 
 
 @pytest.mark.parametrize("argv", [["--recent", "5", "-v"], ["--running", "--since", "6h"], ["--full"], ["-v", "--detail"]])

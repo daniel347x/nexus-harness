@@ -147,6 +147,9 @@
             text,bytes:new TextEncoder().encode(text).length,turns:2,historyMode:mode,historyBoundaries:[]});
         }else if(u.pathname==='/api/usage')return json({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'},403);
         else if(u.pathname==='/api/opencode/programs'){
+          // fx.oldPrograms: a pane server from before role=Manager, which refuses any query but view.
+          if(fx.oldPrograms&&u.search&&!/^view=(week|month|all)$/.test(u.search.slice(1)))
+            return json({error:'programs takes at most view=week|month|all',status:'schema'},400);
           const rows=[fx.A,fx.B].filter(r=>!(fx.hideProgramsA&&r.id===SID_A)).concat([fx.W]);
           data=env({status:'complete',sessions:rows,observedAt:fx.now/1000});
         }else if(u.pathname==='/api/opencode/manager'){
@@ -251,6 +254,22 @@
     check('cold inventory mixes one Claude Manager and genuine OpenCode Managers, never the worker',el('managers').children.length===3&&
       [...el('managers').children].map(b=>b.textContent).join('|').includes('OpenCode A')&&!el('managers').textContent.includes('OpenCode worker')&&
       api.state.managers.filter(t=>t.backend==='opencode').length===2);
+    // The chips' OpenCode read (every few seconds on Chat) is the list's Manager rows alone, never the whole list.
+    const programReads=(from=0)=>fx.requests.slice(from).map(([u])=>u).filter(u=>u.startsWith('/api/opencode/programs'));
+    check('the chips read only the programs list\'s Manager rows (programs?role=Manager), never the whole list ['+programReads().join(', ')+']',
+      programReads().length>0&&programReads().every(u=>u==='/api/opencode/programs?role=Manager'));
+    // That small read keeps the chips current: a Manager renamed since shows its new name on the next read.
+    await until(()=>!api.state.listBusy,'list settle');
+    const titleB=fx.B.title;fx.B.title='OpenCode B renamed';await api.loadManagers();
+    check('the chips stay current from programs?role=Manager: a renamed OpenCode Manager\'s chip shows its new name',
+      [...el('managers').children].some(b=>b.textContent.includes('OpenCode B renamed'))&&programReads().every(u=>u==='/api/opencode/programs?role=Manager'));
+    fx.B.title=titleB;
+    // A pane server from before role=Manager answers 400: that read falls back to the whole list and keeps every Manager.
+    fx.oldPrograms=true;const oldFrom=fx.requests.length;await api.loadManagers();
+    check('an old server\'s 400 to role=Manager falls back to the whole list on that read, both OpenCode Managers kept ['+programReads(oldFrom).join(', ')+']',
+      programReads(oldFrom).join('|')==='/api/opencode/programs?role=Manager|/api/opencode/programs'&&
+      api.state.managers.filter(t=>t.backend==='opencode').length===2&&!/OpenCode Managers unavailable/.test(el('list-status').textContent));
+    fx.oldPrograms=false;await api.loadManagers();
 
     // A Claude inventory failure must not hide OpenCode Managers.
     fx.failClaudeInventory=true;await mount();box=el('draft');await sleep(500);

@@ -1,0 +1,190 @@
+"""Usage-ledger estimate: the meter for a plan whose provider publishes no usage endpoint.
+
+A registry account ``ledger:LABEL`` names the OpenCode provider ids whose calls it
+counts, the plan's per-period allowance in list-price dollars by model, and its
+windows. The reading sums ``api_proxy_usd`` from the usage database
+(``oc.sh usage_db``) over each window, so it is our own calls at list prices, never
+the provider's meter: use outside this machine is invisible, prices need rows in
+the ``prices`` table, and the data is as fresh as the last database build. It
+reads only the local SQLite file (read-only), makes no network call and holds no
+credential. Shape: contract [ap:LCTHYT] §3; the recipe [ap:TT2OT8], docs/subscription-providers.md.
+"""
+from __future__ import annotations
+
+import math
+import os
+import sqlite3
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import oc_usage_api as api
+
+DEFAULT_DB = Path.home() / ".local/state/opencode-companion/usage.sqlite"
+STALE_AFTER = 45 * 60          # the call loader runs every 15 minutes (oc.sh usage_db timers)
+KINDS = {18000: ("rolling_5h", "five-hour"), 86400: ("daily", "daily"), 604800: ("weekly", "weekly")}
+
+
+def db_path() -> Path:
+    return Path(os.environ.get("OC_USAGE_DB") or DEFAULT_DB).expanduser()
+
+
+def _anchor_start(anchor: str, now: float) -> tuple[float, float]:
+    """The current billing month's start and end for a plan bought on ``anchor``'s day and time."""
+    base = datetime.fromisoformat(anchor.replace("Z", "+00:00"))
+    if base.tzinfo is None:
+        base = base.astimezone()
+    current = datetime.fromtimestamp(now, base.tzinfo)
+
+    def at(year: int, month: int) -> datetime:
+        while month > 12:
+            year, month = year + 1, month - 12
+        while month < 1:
+            year, month = year - 1, month + 12
+        last = (datetime(year + month // 12, month % 12 + 1, 1) - datetime(year, month, 1)).days
+        return base.replace(year=year, month=month, day=min(base.day, last))
+
+    start = at(current.year, current.month)
+    if start.timestamp() > now:
+        start = at(current.year, current.month - 1)
+    end = at(start.year, start.month + 1)
+    return start.timestamp(), end.timestamp()
+
+
+def _spend(db: sqlite3.Connection, providers: list[str], since: float) -> dict[str, dict]:
+    marks = ",".join("?" for _ in providers)
+    rows = db.execute(
+        f"SELECT model, COALESCE(SUM(api_proxy_usd), 0), COUNT(*), "
+        f"SUM(CASE WHEN api_proxy_usd IS NULL AND usage_known = 1 THEN 1 ELSE 0 END) "
+        f"FROM calls WHERE provider IN ({marks}) AND timestamp >= ? GROUP BY model",
+        (*providers, since))
+    return {str(model): {"usd": float(usd or 0), "calls": int(calls or 0), "unpriced": int(unpriced or 0)}
+            for model, usd, calls, unpriced in rows}
+
+
+def _share_used(spend: dict[str, dict], limits: dict[str, float]) -> tuple[float, int, int]:
+    """Fraction of one period's allowance used, plus calls on models with no limit and unpriced calls."""
+    used, unlimited, unpriced = 0.0, 0, 0
+    for model, row in spend.items():
+        limit = limits.get(model, limits.get("*"))
+        unpriced += row["unpriced"]
+        if not limit:
+            unlimited += row["calls"]
+            continue
+        used += row["usd"] / limit
+    return used, unlimited, unpriced
+
+
+# @beacon[
+#   id=oc-usage-ledger@parse_ledger,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Turn the usage database's priced calls into estimated percent windows for one ledger account: rolling windows by seconds, the billing month by its anchor, per-model list-price allowances; unpriced or unlimited calls become notes, never silent zeros.,
+# ]
+def parse_ledger(db: sqlite3.Connection, settings: dict, now: float) -> dict:
+    providers = list(settings["providers"])
+    limits = {str(k): float(v) for k, v in settings["limits"].items()}
+    windows, notes, spent = [], [], {}
+    unlimited_calls = unpriced_calls = 0
+    for row in settings["windows"]:
+        share = float(row["share"])
+        if row.get("anchor"):
+            since, resets = _anchor_start(row["anchor"], now)
+            kind, label, seconds, semantics = "monthly", row.get("label") or "monthly", None, "timestamp"
+        else:
+            seconds = int(row["seconds"])
+            kind, label = KINDS.get(seconds, ("period", f"{seconds // 3600} h"))
+            label, since, resets, semantics = row.get("label") or label, now - seconds, None, "unknown"
+        spend = _spend(db, providers, since)
+        fraction, unlimited, unpriced = _share_used(spend, limits)
+        unlimited_calls, unpriced_calls = max(unlimited_calls, unlimited), max(unpriced_calls, unpriced)
+        percent = fraction / share * 100
+        if percent > 100:
+            notes.append(f"{label}: estimate is past the allowance ({percent:.0f}%); the provider decides when it refuses")
+        percent = round(min(percent, 100.0), 2)
+        spent[row["id"]] = {model: round(item["usd"], 4) for model, item in spend.items()}
+        windows.append({"id": row["id"], "label": label, "kind": kind, "seconds": seconds, "unit": "percent",
+                        "used": percent, "limit": 100, "remaining": round(100 - percent, 2),
+                        "percent_used": percent, "percent_resolution": None, "resets_at": resets,
+                        "reset_semantics": semantics, "scope": "account", "model": None})
+    if unpriced_calls:
+        notes.append(f"{unpriced_calls} call(s) have no price row, so they count as zero: add prices "
+                     f"(oc.sh provider_check {providers[0]})")
+    if unlimited_calls:
+        notes.append(f"{unlimited_calls} call(s) are on models with no allowance in settings.limits, so they are not counted")
+    notes.append("estimate from this machine's own calls at list prices, not the provider's meter")
+    return {"windows": windows, "balances": [], "plan": None, "notes": notes,
+            "provider_data": {"opencode_providers": providers, "spend_usd": spent,
+                              "unpriced_calls": unpriced_calls, "unlimited_calls": unlimited_calls}}
+
+
+# @beacon[
+#   id=oc-usage-ledger@ledger_usage,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Read one ledger account from the usage database read-only; as-of is the last database build, stale after 45 minutes; a missing database or bad settings is an unavailable reading.,
+# ]
+def ledger_usage(label: str = "main", settings: dict | None = None, *, now: float | None = None,
+                 path: Path | None = None, **_: Any) -> dict:
+    spec = api.PROVIDERS["ledger"]
+    account = api._account(label=label, identity=f"ledger:{label}", active=None,
+                           binding="usage-ledger estimate (no credential)")
+    if not settings or not settings.get("providers"):
+        return api._base_reading(spec, account, "a ledger reading needs a registry account with settings.providers")
+    current = time.time() if now is None else now
+    where = path or db_path()
+    if not where.exists():
+        return api._base_reading(spec, account, "usage database not found: run oc.sh usage_db timers --install")
+    try:
+        db = sqlite3.connect(f"file:{where}?mode=ro", uri=True, timeout=10)
+        try:
+            built = db.execute("SELECT MAX(completed_at) FROM builds").fetchone()[0]
+            parsed = parse_ledger(db, settings, current)
+        finally:
+            db.close()
+    except (sqlite3.Error, KeyError, TypeError, ValueError) as error:
+        return api._base_reading(spec, account, f"usage ledger read failed ({type(error).__name__})")
+    observed = float(built) if isinstance(built, (int, float)) and math.isfinite(built) else None
+    reading = api._success(spec, account, parsed, observed)   # as of the last build; unknown when none is recorded
+    reading["age_seconds"] = max(0.0, current - observed) if observed is not None else None
+    if observed is None or current - observed > STALE_AFTER:
+        reading.update(ok=False, status="stale", stale=True,
+                       error="the usage database has not loaded calls recently (oc.sh usage_db timers)")
+    return reading
+
+
+def render_ledger(reading: dict) -> list[str]:
+    from oc_usage import when
+    data = reading.get("provider_data") or {}
+    providers = ", ".join(data.get("opencode_providers") or []) or "no provider"
+    title = f"📒 Usage-ledger estimate · {providers}" + api.account_suffix(reading)
+    if not reading.get("ok") and not reading.get("stale"):
+        return [f"{title}: unavailable: {reading.get('error')}"]
+    if reading.get("stale"):
+        title += "  ⚠️ STALE — calls not loaded recently"
+    lines = [title + api.peak_note(reading), *api.source_lines(reading)]
+    for window in reading.get("windows") or []:
+        reset = window.get("resets_at")
+        reset_text = f"resets {when(reset)}" if reset else "rolling"
+        lines.append(f"   {window.get('label') or 'window':<16}{api.fmt_percent(window.get('percent_used'))} used · "
+                     f"{api.fmt_percent(window.get('remaining'))} left · {reset_text} (estimated)")
+        pace = api.pace_line(window)
+        if pace:
+            lines.append(f"      {pace}")
+    return lines
+
+
+api.register_provider({
+    "id": "ledger",
+    "registry_only": True,
+    "read": lambda **kwargs: ledger_usage(kwargs.get("account") or "main", None),
+    "render": render_ledger,
+    "source": "usage ledger estimate · this machine's calls at list prices",
+    "cache": "ledger-usage",
+    "capabilities": {
+        "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
+        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
+        "concurrency_limit": None, "model_families": [],
+    },
+})

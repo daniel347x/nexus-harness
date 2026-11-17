@@ -129,7 +129,7 @@ def nearest_runtime(env: dict, pid: int | None = None) -> str | None:
 
 SEAT = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh"
 """The doorbell command a wake line names: `oc_seat.sh wait` in the merged main checkout (oc_seat.SEAT_HINT)."""
-WAKE_MAX = 3000   # a background doorbell's --max: inside Claude's one-hour Bash ceiling; OpenCode's has no timeout
+WAKE_MAX = 3000   # a background doorbell's --max: inside the one-hour Bash timeout its wake line passes (timeout: 3600000); OpenCode's has no timeout
 WAIT_CODES = ("exit 0 done · 2 still running: start it again · 4 needs attention · 5 UNKNOWN: never done · "
               "9 handed over: stop")
 

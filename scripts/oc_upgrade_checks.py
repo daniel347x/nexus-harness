@@ -5,7 +5,7 @@
 
     python3 scripts/oc_upgrade_checks.py --packages <clone>/packages [--repo <companion repo>]
 
-It prints one ✅/❌ row per contract group (UP-02…UP-18 and WR-01) plus the group's evidence limit, and a final
+It prints one ✅/❌ row per contract group (UP-02…UP-18 and WR-01…WR-03) plus the group's evidence limit, and a final
 `__oc_upgrade_fails__=<n>` line the caller adds to its own failure count. Exit 0 means the checks ran; failures are
 reported by that count and the caller owns the existing exit 4 / `--force` policy. Exit 2 is a usage error.
 
@@ -282,6 +282,16 @@ class SourceTree:
             return
         for pattern in patterns:
             check.need(pattern in text, f"{rel}: missing `{pattern}`")
+
+    def need_either(self, check: Check, rel: str, shapes: tuple[tuple[str, ...], ...]) -> None:
+        """Like need_in, for a locus upstream has written more than one way: every pattern of ANY one shape."""
+        text = self.read(rel)
+        if text is None:
+            check.need(False, f"{rel}: file not found")
+            return
+        if not any(all(pattern in text for pattern in shape) for shape in shapes):
+            missing = " or ".join(" + ".join(f"`{p}`" for p in shape if p not in text) for shape in shapes)
+            check.need(False, f"{rel}: missing {missing}")
 
     def need_absent(self, check: Check, rel: str, pattern: str, root: str = "packages") -> None:
         text = self.read(rel, root)
@@ -787,17 +797,24 @@ def check_up08(rep: Report, src: SourceTree) -> None:
         "Instructions.renderInitial(instructions, dereference(state.initial_values, blobs))",
         "Instruction state not found during assembly",
     ))
-    src.need_block(c, "core/src/session/model-request.ts", "export const baseTranscript = (input: {", (
+    request = "core/src/session/model-request.ts"
+    transcript = src.need_block(c, request, "export const baseTranscript = (input: {", (
         "input.agent.system",
         "SessionSystemPrompt.make(input.tools.definitions.map((tool) => tool.name))",
         "Instructions.join(input.initial)",
-        "messages: toLLMMessages(input.messages, input.model.ref, providerMetadataKey)",
     ), body_marker="}) => {")
-    src.need_window(c, "core/src/session/model-request.ts",
-                    "const affinity = SessionAffinity.get(session)", "const request = {", (
-        "tools: Array.from(hooked, ([name, t]) => ({ ...t, name }))",
+    # 2.3 converts each stored message on its own so hooks can read its metadata; the conversion is the same.
+    need_match(c, transcript, request + ": baseTranscript messages",
+               r"messages: (?:toLLMMessages\(input\.messages, |input\.messages\.flatMap\(\(message\) =>\s*"
+               r"toLLMMessages\(\[message\], )input\.model\.ref, providerMetadataKey\)",
+               "the transcript's messages are no longer the stored messages through toLLMMessages")
+    assembly = src.need_window(c, request, "const affinity = SessionAffinity.get(session)", "const request = {", (
         'hooks.trigger("session", "model.request"',
     ))
+    # 2.3 writes the tool entry over several lines and drops a freeform format the model cannot take.
+    need_match(c, assembly, request + ": request tools",
+               r"tools: Array\.from\(hooked, \(\[name, t\]\) => \(\{\s*\.\.\.t,\s*name\b",
+               "the request's tools are no longer the hooked tool definitions")
 
 
 # ───────────────────────────── UP-09: cache affinity in the request path ─────────────────────────────
@@ -949,10 +966,16 @@ def check_up16(rep: Report, src: SourceTree) -> None:
     src.need_window(c, "core/src/bus.ts", "const makePayload = (definition: Event.Definition", "function publishAll<", (
         "id: options?.id ?? Event.ID.create(),", "created: yield* Clock.currentTimeMillis,", "data,",
         "const event = (yield* makePayload(definition, data, options))"))
-    src.need_window(c, "core/src/session/execution.ts", "settled: (sessionID, exit, reason) =>", "return Service.of({", (
-        "bus.publish(SessionEvent.Execution.Succeeded, { sessionID },", "SessionEvent.Execution.Interrupted,",
-        "{ sessionID, reason: outcome.reason }", "SessionEvent.Execution.Failed,", "sessionID,"))
-    src.need_window(c, "core/src/session/execution.ts", "SessionEvent.Execution.Failed,", "releaseOnCommit(sessionID)", ("sessionID,",))
+    execution = "core/src/session/execution.ts"
+    settled = src.need_window(c, execution, "settled: (sessionID, exit, reason) =>", "return Service.of({", ())
+    # 2.3 publishes the three endings through one helper that the settle hook calls with the settlement's commit.
+    if settled is not None and "publishTerminal(bus, sessionID, outcome," in settled:
+        settled += src.need_block(c, execution, "function publishTerminal(", (), body_marker=") {") or ""
+    for pattern in ("bus.publish(SessionEvent.Execution.Succeeded, { sessionID },", "SessionEvent.Execution.Interrupted,",
+                    "{ sessionID, reason: outcome.reason }", "SessionEvent.Execution.Failed,"):
+        c.need(settled is not None and pattern in settled, f"{execution}: execution endings: missing `{pattern}`")
+    need_match(c, settled, execution + ": execution endings", r"SessionEvent\.Execution\.Failed,\s*\{\s*sessionID,",
+               "Execution.Failed no longer carries its sessionID")
 
     publisher = "core/src/session/runner/publish-llm-event.ts"
     src.need_window(c, publisher, "const startAssistant =", "const currentAssistantMessageID =", (
@@ -973,7 +996,10 @@ def check_up16(rep: Report, src: SourceTree) -> None:
     need_match(c, boundary, step + ": provider/Streamed/tool order", r"Effect\.ensuring\(publisher\.flush\(\)\).*?"
                r"const stream = yield\* restore\(providerStream\)\.pipe\(Effect\.exit\).*?"
                r"publisher\.streamed\(\).*?Fiber\.awaitAll", "Streamed must follow provider/flush exit and precede tool join")
-    src.need_window(c, step, "if (record.finish && usage && !record.failure)", "return Outcome.Continue", ("bus.publish(SessionEvent.Step.Ended, {", "sessionID: input.sessionID,", "assistantMessageID: yield* publisher.startAssistant(),", "native: record.finish.native,"))
+    # The region ends at the stream-failure exit that follows the step's settlement (2.3 folded Outcome.Continue,
+    # which used to come first, into Retry with a fresh assistant: a new message and Step.Started, as before).
+    src.need_window(c, step, "if (record.finish && usage && !record.failure)",
+                    "if (Exit.isFailure(stream)) return yield* Effect.failCause(stream.cause)", ("bus.publish(SessionEvent.Step.Ended, {", "sessionID: input.sessionID,", "assistantMessageID: yield* publisher.startAssistant(),", "native: record.finish.native,"))
     src.need_window(c, "core/src/session/message-updater.ts", '"session.step.started":', '"session.step.ended":', ("draft.time.streamed = undefined", "draft.time.streamed = created"))
     src.need_block(c, "schema/src/session-message.ts", "export const Assistant = Schema.Struct({", ("streamed: DateTimeUtcFromMillis.pipe(optional),", "native: Native.pipe(optional),"))
     responses = "ai/src/protocols/open-responses.ts"
@@ -1274,7 +1300,8 @@ def check_up14(rep: Report, src: SourceTree) -> None:
         'status: "completed"',
     ))
     src.need_window(c, "core/src/mcp/client.ts", 'const { McpOAuth } =', "const url = new URL(config.url)", (
-        'Effect.promise(() => import("./oauth.js"))', "McpOAuth.loggedFetch({ server, directory: options.directory })",
+        # 2.2.7 adds an optional OAuth refresh-lock argument after the fields; the fetch path is unchanged.
+        'Effect.promise(() => import("./oauth.js"))', "McpOAuth.loggedFetch({ server, directory: options.directory }",
     ))
     src.need_window(c, "core/src/mcp/client.ts", "callTool: (input) =>", "onClose: (callback)", (
         "client.callTool(", "name: input.name", "arguments: input.args ?? {}", '"ai.opencode/sessionID": input.sessionID',
@@ -1283,9 +1310,13 @@ def check_up14(rep: Report, src: SourceTree) -> None:
     # MCP's fetch is FetchHttpClient.Fetch (read once when the MCP service starts and provided to every
     # connection), sent with Bun's timeout: false; whether that is our globalThis.fetch wrapper is a runtime fact.
     src.need_in(c, "core/src/mcp/oauth.ts", (
-        "const fetch = yield* FetchHttpClient.Fetch",
-        "const base: FetchLike = (url, init) => fetch(url, { ...init, timeout: false } as BunFetchRequestInit)",
-        "return base(url, init)"))
+        "const fetch = yield* FetchHttpClient.Fetch", "try: () => send(url, init)"))
+    # Every request `send`s through that fetch with timeout: false: directly (2.3), or through `base` beside
+    # 2.2's shared OAuth refresh.
+    unbounded = "(url, init) => fetch(url, { ...init, timeout: false } as BunFetchRequestInit)"
+    src.need_either(c, "core/src/mcp/oauth.ts", (
+        (f"const send: FetchLike = {unbounded}",),
+        (f"const base: FetchLike = {unbounded}", "return base(url, init)")))
     src.need_in(c, "core/src/mcp/index.ts", (
         "const fetch = yield* FetchHttpClient.Fetch", "Effect.provideService(FetchHttpClient.Fetch, fetch)"))
     src.need_window(c, "core/src/mcp/connection.ts", "const recovering = <A, E extends Error>(", "const watch =", (
@@ -1494,10 +1525,15 @@ def check_restart_continuity(rep: Report, src: SourceTree) -> None:
         'SessionEvent.Execution.Failed', 'store.release(sessionID)',
         'text: CONTINUE_AFTER_SERVER_RESTART', 'metadata: { notice: "restart" }',
     ))
+    # The sweep runs to the module's node; 2.3 also clears `suspended` in a finalizer before the resumes.
     resume, locus = src.window('core/src/session/execution/restart.ts',
-                               'resumeSuspendedSessions: Effect.gen(function*', 'suspended.clear()')
+                               'resumeSuspendedSessions: Effect.gen(function*', 'export const node = makeGlobalNode(')
+    # Each resume is gated by its own counted attempt (2.2), or only the suspended sessions prepareResume admits
+    # are resumed (2.3).
     need_match(c, resume, locus or 'core/src/session/execution/restart.ts',
-               r'store\.listSuspended\(\).*?execution\s*\.resume\(sessionID\).*?Effect\.when\(prepareResume\(sessionID\)\)',
+               r'store\.listSuspended\(\).*?execution\s*\.resume\(sessionID\).*?Effect\.when\(prepareResume\(sessionID\)\)'
+               r'|const (\w+) = yield\* Effect\.filter\(\s*\(yield\* store\.listSuspended\(\)\).*?,\s*prepareResume,?\s*\)'
+               r'.*?Effect\.forEach\(\s*\1,.*?execution\.resume\(sessionID\)',
                'suspended turns must reach execution.resume through the counted prepareResume consumer')
     src.need_block(c, 'server/src/process.ts', 'const installRestartContinuity = Effect.fnUntraced(function*', (
         'Effect.forkScoped(restart.resumeSuspendedSessions)',
@@ -1511,7 +1547,7 @@ def check_restart_continuity(rep: Report, src: SourceTree) -> None:
 #   id=opc@upgrade-strand-sources,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=WR-02 SOURCE guard for the strand sweep: the live job list still reports a reload-cancelled shell job settled while its row stays running, restart recovery still holds the shell notice with resume false in the inbox, and the notice text and inbox table keep the shape oc_strands parses.,
+#   comment=WR-02 SOURCE guard for the strand sweep: a cancelled job's settle still never persists its row (the live list says cancelled while the row stays running), restart recovery still holds the shell notice with resume false in the inbox, and the notice text and inbox table keep the shape oc_strands parses. OpenCode 2.3 delivers a reload's shell notices itself; a restart without a PTY handoff still holds them.,
 # ]
 def check_strand_sources(rep: Report, src: SourceTree) -> None:
     """Qualify the two records oc_strands reads and the gap it covers; static evidence, not a binary proof."""
@@ -1524,7 +1560,13 @@ def check_strand_sources(rep: Report, src: SourceTree) -> None:
     src.need_in(c, 'protocol/src/groups/job.ts', ('HttpApiEndpoint.get("job.list", "/api/experimental/job"',))
     src.need_in(c, 'core/src/job/list.ts', ('const status = sameGeneration ? live.info.status : row.status',
                                            'live.info.completed_at'))
-    src.need_in(c, 'core/src/job.ts', ('if (status !== "cancelled") yield* persistBackground(next)',))
+    # A cancelled settlement never persists, so its durable row stays `running` (2.3 adds two more conditions).
+    settle = src.need_block(c, 'core/src/job.ts', 'const settle = Effect.fnUntraced(function* (', (),
+                            body_marker='exit: Exit.Exit<string, unknown>) {')
+    need_match(c, settle, 'core/src/job.ts settle',
+               r'if \(status !== "cancelled"(?: && [^)\n]*)?\) yield\* persistBackground\(next\)',
+               'a cancelled job may now persist its row: `if (status !== "cancelled") yield* persistBackground(next)` '
+               'changed')
     src.need_in(c, 'core/src/shell/result.ts', (
         r'text: `<shell id="${input.jobID ?? input.shellID}" state="${input.state}" command="${input.command}">\n',))
     src.need_in(c, 'core/src/session/execution/restart.ts', ('"Command cancelled because the server restarted"',))
@@ -1533,6 +1575,68 @@ def check_strand_sources(rep: Report, src: SourceTree) -> None:
                r'sessions\s*\.synthetic\(\{.*?resume: false.*?jobs\.completeBackground\(background\.notificationID\)',
                'a restart notice for a tool job must still be held (resume: false) and its row consumed')
     src.need_in(c, 'core/src/session/sql.ts', ('"session_inbox"', 'payload: text({ mode: "json" })'))
+
+
+# @beacon[
+#   id=opc@upgrade-pty-handoff,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=WR-03 SOURCE guard for the PTY handoff restart_oc_server.sh --warm drives to keep running shells. Where the candidate runs local shells in its process daemon it pins the experimental handoff route and ticket, the sidecar opencode service start reads and passes as OPENCODE_PTY_HANDOFF, the new server's claim, the old server leaving handed shells running, the new one reattaching and notifying them, and our script's matching route and sidecar path. Shells outside the daemon pass with a limit line: --warm then takes today's cancel-and-sweep path.,
+# ]
+def check_pty_handoff(rep: Report, src: SourceTree) -> None:
+    """Qualify the shell-keeping handoff --warm drives; static evidence, not a binary proof."""
+    c = rep.check('WR-03', 'SOURCE', 'a warm restart hands running shells to the new server (PTY handoff)',
+                  'restart_oc_server.sh --warm keeps in-flight shells through the experimental PTY handoff',
+                  'protocol/src/groups/persistent-pty.ts; schema/src/persistent-pty.ts; client/src/pty-handoff.ts; '
+                  'client/src/effect/service.ts; cli/src/server-process.ts; core/src/shell.ts; '
+                  'core/src/tool/plugin/shell.ts; core/src/session/execution/restart.ts',
+                  'the handoff --warm drives moved or changed; review request_pty_handoff and publish_pty_handoff in '
+                  'scripts/opencode_server.py (a refused handoff falls back to cancelling shells, never fails the restart)',
+                  'source checks are not execution; prove it on the new binary with scripts/oc_warm_handoff_check.py')
+    shell = src.read('core/src/shell.ts')
+    if shell is None or 'PersistentPty.Service' not in shell:
+        c.limit = ("this version runs local shells outside its process daemon, so no handoff can keep them: --warm "
+                   "takes today's path (shells cancelled, the strand sweep wakes their owners)")
+        return
+    src.need_in(c, 'core/src/shell.ts', ('const pty = yield* PersistentPty.Service',))
+    # The route our script asks, and the ticket it returns.
+    src.need_in(c, 'protocol/src/groups/persistent-pty.ts', (
+        'HttpApiEndpoint.post("persistentPty.handoff", "/api/experimental/persistent-pty/handoff", {',
+        'success: Schema.Struct({ handoff: Schema.NullOr(PersistentPty.Handoff) }),'))
+    src.need_window(c, 'schema/src/persistent-pty.ts', 'export const Handoff = Schema.Struct({', '})', (
+        'directory: Schema.String', 'instanceID: Schema.String', 'ticket: Schema.String', 'expiresAt: Schema.Number'))
+    src.need_in(c, 'scripts/opencode_server.py', (
+        "PTY_HANDOFF_ROUTE = '/api/experimental/persistent-pty/handoff'",
+        "Path(str(service_registration()) + '.pty-handoff')", "/ 'opencode/service.json'"), root='repo')
+    # The sidecar beside the registration, which `opencode service start` (Service.ensure) passes to the new server.
+    src.need_in(c, 'client/src/pty-handoff.ts', (
+        'await rename(temporary, file + ".pty-handoff")', 'readFile(file + ".pty-handoff", "utf8")',
+        'source: { id: info.id, pid: info.pid, url: info.url },', 'expiresAt: handoff?.expiresAt ?? Date.now() + 30_000,',
+        'record !== undefined && record.expiresAt > Date.now() && (current === undefined || same(record.source, current))',
+        'OPENCODE_PTY_HANDOFF: handoff == null ? undefined : JSON.stringify(handoff)',
+        'return left.id === right.id && left.pid === right.pid && left.url === right.url'))
+    src.need_in(c, 'client/src/service-probe.ts', (
+        'join(process.env["XDG_STATE_HOME"] ?? join(homedir(), ".local", "state"), "opencode", "service.json")',))
+    src.need_in(c, 'client/src/effect/service.ts', (
+        'const env = yield* Effect.tryPromise(() => PtyHandoff.environment(options.file ?? fallback(), options.env))',
+        'return spawnServiceContender(command, args, env)'))
+    src.need_in(c, 'cli/src/commands/handlers/service/start.ts', ('yield* Service.ensure(yield* ServiceConfig.options())',))
+    src.need_in(c, 'cli/src/server-process.ts', (
+        'const inherited = process.env.OPENCODE_PTY_HANDOFF',
+        'Schema.decodeUnknownEffect(Schema.fromJsonString(PersistentPty.Handoff))(inherited)', 'pty: { handoff },'))
+    # The old server leaves handed shells running; the new one takes them back and notifies their owners.
+    src.need_in(c, 'core/src/persistent-pty/index.ts', ('handoffPrepared: () => Date.now() < handoffExpiresAt,',
+                                                       'if (prepared) handoffExpiresAt = prepared.expiresAt'))
+    src.need_in(c, 'core/src/tool/plugin/shell.ts', ('shell.handoffPrepared() ? Effect.void : shell.stop(info.id, "killed")',
+                                                    'shell.handoffPrepared() ? Effect.void : jobs.cancel(job.id)'))
+    src.need_window(c, 'core/src/session/runner/step.ts', 'input.handoffPrepared?.() === true',
+                    'return yield* Effect.interrupt', ())
+    src.need_window(c, 'core/src/session/execution/restart.ts', 'const recoverShellJob = Effect.fnUntraced(function* (',
+                    'const settleBackgroundedCalls', ('yield* shell.get(recovery.shellID)', 'yield* ShellTool.reattach({'))
+    src.need_window(c, 'core/src/session/execution/restart.ts',
+                    'const settleBackgroundedCalls = Effect.fnUntraced(function* (', 'const deliverSubagentSafe', (
+                        'ShellTool.backgroundToolResult(info)',
+                        'yield* ShellTool.reattach({ shell, jobs, sessions: notices, sessionID, info })'))
 
 
 def run(packages: Path, repo: Path) -> Report:
@@ -1562,6 +1666,7 @@ def run(packages: Path, repo: Path) -> Report:
     check_chatgpt_readiness(rep, src)
     check_restart_continuity(rep, src)
     check_strand_sources(rep, src)
+    check_pty_handoff(rep, src)
     return rep
 
 

@@ -245,7 +245,103 @@
     reply(M+'\nDan asked whether Friday is too soon.\n'+M+'\nSecond.');await sleep(20);
     check('…and its blocks come back as a message\'s do, several on the sheet',$$('.opc-note-block').length===2);
     tap($('.opc-note-picker-cancel'));E.close();context=()=>json(200,ctx);
-    globalThis.fetch=realFetch;localStorage.clear();
+    // The shared route's 502 subscription-witness errors leave the phone's exact note/accepted blocks recoverable.
+    // test_note_writer.py reaches the real Handler and writer for each init witness; here only HTTP is inert.
+    E.configure({sheet:true});context=()=>json(200,ctx);
+    for(const witness of ['missing','null','API key','unknown']){
+      openItem('Saved note before my edits');
+      const before='My exact words\n\nAccepted block A\n\n---\n\nAccepted block B',n=writes.length;type(before);tap($('.opc-note-write'));await writesReach(n+1);
+      reply(null,502,{schemaVersion:1,status:'route',error:'Claude Code did not prove the subscription login (apiKeySource must be none, never an API key); nothing was sent back'});await sleep(10);
+      check('phone '+witness+' route error: no output picker or save, exact note and accepted blocks stay editable and saved as a device draft',editor().dataset.layout==='sheet'&&box().value===before&&!box().readOnly&&
+        !$('.opc-note-picker')&&status().includes('did not prove the subscription login')&&JSON.parse(localStorage.getItem('opc_note_draft_v1:'+itemKey)||'{}').text===before);
+      E.close();
+    }
+    // ---- ✍️ Full (or Short), then Save: RA&S's one tap, Claude's blocks written in the background exactly as ✍️ reads them,
+    // every block kept and saved through the note's own save; the window closes at once, its text safe on this device.
+    {
+      E.configure({sheet:false});localStorage.clear();context=()=>json(200,ctx);
+      const M2=typeof NOTE_WRITER_BLOCK_MARK==='string'?NOTE_WRITER_BLOCK_MARK:'<<<NOTE-BLOCK>>>';
+      const landed=[],afterSaves=[],toasts=()=>[...document.querySelectorAll('.opc-note-toast')],clearToasts=()=>toasts().forEach(t=>t.remove());
+      const saverFor=key=>text=>{landed.push({key,text});return Promise.resolve(true);};
+      const openKeyed=(key,text='',extra={})=>{localStorage.removeItem('opc_note_draft_v1:'+key);
+        return E.open({title:'📝 Note · 💬 Answer',subtitle:'This conversation',text,key,context:{item:key},save:saverFor(key),afterSave:()=>afterSaves.push(key),...extra});};
+      const rasWrite=mode=>{tap($('.opc-note-ras'));tap($('.opc-note-ras-write-'+mode));};
+      const menuItems=()=>[...$('.opc-note-ras-menu').querySelectorAll('[role="menuitem"]')];
+      openKeyed(itemKey,'');
+      tap($('.opc-note-ras'));
+      const items=menuItems();
+      check('RA&S on a note with a subject adds ✍️ Full, then Save and ✍️ Short, then Save after its two Refine choices '+JSON.stringify(items.map(b=>b.firstChild.textContent)),
+        JSON.stringify(items.map(b=>b.firstChild.textContent))==='["Refine, then Save","After ---, then Save","✍️ Full, then Save","✍️ Short, then Save"]'&&
+        items[2].classList.contains('opc-note-ras-write')&&items[2].classList.contains('opc-note-ras-write-full')&&
+        items[2].querySelector('small').textContent==='Every block Claude writes, full, becomes the note: no picking'&&
+        items[3].classList.contains('opc-note-ras-write-short')&&items[3].querySelector('small').textContent==='The same, with short blocks');
+      tap($('.opc-note-ras'));  // the menu closed again; the write items act from their own tap below
+      // ✍️ Full, then Save with the note's own text: close at once, afterSave once, pending, one full request, both blocks saved joined.
+      const beforeFull=writes.length;type('my own hint');rasWrite('full');
+      check('✍️ Full, then Save: the window closes at once, afterSave ran once, the note is pending on its row and its text is kept on this device '+JSON.stringify({after:afterSaves,pending:E.pending()}),
+        !editor()&&JSON.stringify(afterSaves)==='["'+itemKey+'"]'&&E.status(itemKey)==='pending'&&JSON.stringify(E.pending())===JSON.stringify([itemKey])&&
+        JSON.parse(localStorage.getItem('opc_note_draft_v1:'+itemKey)||'null')?.text==='my own hint');
+      await writesReach(beforeFull+1);
+      const fullReq=writes.at(-1)?.body||{};
+      check('…and exactly one POST /api/note-writer carries the full request ✍️ Full sends, the note’s text as Dan’s existing text',
+        writes.length===beforeFull+1&&JSON.stringify({system:fullReq.system,user:fullReq.user})===JSON.stringify(E.engine.writerRequest({context:{item:itemKey}},ctx,'my own hint',{mode:'full'}))&&
+        fullReq.user.includes('<existing-note>\nmy own hint\n</existing-note>')&&!fullReq.system.includes('THIS TIME: SHORT SUMMARIES')&&
+        fullReq.model==='claude-opus-5-5'&&fullReq.effort==='medium');
+      const sameNote=E.open({title:'📝 Note · 💬 Answer',subtitle:'This conversation',text:'',key:itemKey,context:{item:itemKey},save:saverFor(itemKey)});
+      check('…the same note does not open while it is being written and saved: a note over the page says so, its text still on this device',
+        sameNote===false&&!editor()&&toasts().length===1&&toasts()[0].dataset.error==='false'&&
+        /📝 Note · 💬 Answer \(This conversation\) is still being written or refined and saved in the background \(RA&S\); open it again once it has saved\./.test(toasts()[0].textContent)&&
+        JSON.parse(localStorage.getItem('opc_note_draft_v1:'+itemKey)||'null')?.text==='my own hint');
+      clearToasts();
+      reply(M2+'\nFirst block.\n'+M2+'\nSecond block.');await sleep(20);
+      check('…every block comes back joined by --- lines and saved once with the note’s own key, then the row says done and the device copy goes',
+        JSON.stringify(landed)==='[{"key":"'+itemKey+'","text":"First block.\\n\\n---\\n\\nSecond block."}]'&&E.status(itemKey)==='done'&&!E.pending().length&&
+        !localStorage.getItem('opc_note_draft_v1:'+itemKey)&&!toasts().length);
+      // A blank note, short mode, and one block alone: the text exactly, no --- added.
+      const shortKey='item:opencode:ses_w1@msg_ras_short';openKeyed(shortKey,'');
+      const beforeShort=writes.length;rasWrite('short');await writesReach(beforeShort+1);
+      const shortReq=writes.at(-1)?.body||{};
+      check('a blank note: ✍️ Short, then Save sends the short request, no existing-text part, while the window is already gone',
+        !editor()&&E.status(shortKey)==='pending'&&writes.length===beforeShort+1&&!shortReq.user.includes('<existing-note>')&&
+        shortReq.system.endsWith(NOTE_WRITER_SHORT_ADDITION)&&
+        JSON.stringify({system:shortReq.system,user:shortReq.user})===JSON.stringify(E.engine.writerRequest({context:{item:shortKey}},ctx,'',{mode:'short'})));
+      reply(M2+'\nOnly block.');await sleep(20);
+      check('…one block alone becomes the note as it is, with no --- added',JSON.stringify(landed.at(-1))==='{"key":"'+shortKey+'","text":"Only block."}'&&E.status(shortKey)==='done');
+      // A failed writer call: an error note with Open, nothing saved, the text kept on this device.
+      const failKey='item:opencode:ses_w1@msg_ras_fail';clearToasts();openKeyed(failKey,'saved before');type('kept words');
+      const beforeFail=writes.length,landedBefore=landed.length;rasWrite('full');await writesReach(beforeFail+1);
+      reply(null,500,{schemaVersion:1,error:'boom'});await sleep(30);
+      const failed=toasts()[0];
+      check('a failed writer call: nothing is saved, an error note over the page names the note, with Open, and the text stays on this device '+(failed?.textContent||''),
+        landed.length===landedBefore&&failed?.dataset.error==='true'&&failed.getAttribute('role')==='alert'&&!!failed.querySelector('.opc-note-toast-open')&&
+        /Refine failed: Claude couldn’t write the note: boom\. Nothing was saved; your text is kept on this device\./.test(failed.textContent)&&
+        E.status(failKey)===''&&!E.pending().length&&JSON.parse(localStorage.getItem('opc_note_draft_v1:'+failKey)||'null')?.text==='kept words');
+      tap(failed.querySelector('.opc-note-toast-open'));
+      check('…its Open brings the note back with its text offered back from this device',!!editor()&&box().value==='kept words'&&!toasts().length&&
+        /Unsaved text from .* on this device · Cancel drops it\./.test($('.opc-note-restored')?.textContent||''));
+      tap($('.opc-note-cancel'));clearToasts();
+      // A session's note too (on the phone's whole-screen sheet): its whole conversation is the subject.
+      E.configure({sheet:true});context=()=>json(200,sessionCtx);landed.length=0;afterSaves.length=0;
+      const beforeSession=writes.length;
+      E.open({title:'📝 Note · picker build',text:'',key:sessionKey,context:{session:sessionKey,title:'picker build'},save:saverFor(sessionKey),afterSave:()=>afterSaves.push(sessionKey)});
+      rasWrite('short');await writesReach(beforeSession+1);
+      const sessionReq=writes.at(-1)?.body||{};
+      check('a session’s note too: ✍️ Short, then Save closes the sheet and posts the session request',
+        !editor()&&writes.length===beforeSession+1&&JSON.stringify(afterSaves)==='["'+sessionKey+'"]'&&
+        JSON.stringify({system:sessionReq.system,user:sessionReq.user})===JSON.stringify(E.engine.writerRequest({context:{session:sessionKey,title:'picker build'}},sessionCtx,'',{mode:'short'}))&&
+        sessionReq.user.startsWith('===== THE SUBJECT: a whole session “picker build” ====='));
+      reply(M2+'\nFirst session block.\n'+M2+'\nSecond session block.');await sleep(20);
+      check('…its blocks land joined for that session’s note',JSON.stringify(landed)==='[{"key":"'+sessionKey+'","text":"First session block.\\n\\n---\\n\\nSecond session block."}]'&&E.status(sessionKey)==='done');
+      // No key: it cannot close on a background run, so ✍️ itself runs in the window and its blocks come back on the picker.
+      E.configure({sheet:false});context=()=>json(200,ctx);landed.length=0;
+      E.open({title:'no key',text:'',context:{item:itemKey},save:text=>{landed.push({key:null,text});return Promise.resolve(true);}});
+      const beforeKeyless=writes.length;rasWrite('full');await writesReach(beforeKeyless+1);
+      check('a note with no key cannot close on a background run: ✍️ Full, then Save runs ✍️ itself in the window',!!editor()&&E.isOpen()&&!E.pending().length&&writes.length===beforeKeyless+1);
+      reply(M2+'\nKeyless block.');await sleep(20);
+      check('…and its block comes back on the picker, saved by nobody until Save',$$('.opc-note-block').length===1&&landed.length===0&&!!$('.opc-note-picker'));
+      tap($('.opc-note-picker-cancel'));tap($('.opc-note-cancel'));clearToasts();localStorage.clear();
+    }
+    E.configure({sheet:false});globalThis.fetch=realFetch;localStorage.clear();
     check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));
   } catch(e) { checks.push({name:'exception: '+(e.stack || e.message),passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

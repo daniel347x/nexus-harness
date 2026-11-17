@@ -28,7 +28,31 @@ const DEFAULT_MAX_ATTEMPTS = 10
         })
         return true
       })
-// ── excerpt · packages/core/src/session/execution/restart.ts lines 222–258 · upstream v2.2.6 dc2ffcf ──
+// ── excerpt · packages/core/src/session/execution/restart.ts lines 110–110 · upstream v2.2.6 dc2ffcf ──
+              ? "Command cancelled because the server restarted"
+// ── excerpt · packages/core/src/session/execution/restart.ts lines 147–167 · upstream v2.2.6 dc2ffcf ──
+      const recoverToolJob = Effect.fnUntraced(function* (
+        background: Job.Background,
+        recovery: Exclude<Job.Recovery, { kind: "subagent" }>,
+      ) {
+        yield* sessions
+          .synthetic({
+            id: background.notificationID,
+            sessionID: recovery.sessionID,
+            ...restartMessage(background, recovery),
+            // Restart notices must not revive idle owners of long-lived background tools.
+            // Interrupted executions resume separately after their notices are admitted.
+            resume: false,
+          })
+          .pipe(
+            Effect.catchTag("Session.NotFoundError", () => Effect.void),
+            Effect.orDie,
+          )
+        yield* jobs.completeBackground(background.notificationID)
+      })
+
+      const recoverSubagent = Effect.fnUntraced(function* (
+// ── excerpt · packages/core/src/session/execution/restart.ts lines 222–264 · upstream v2.2.6 dc2ffcf ──
         resumeSuspendedSessions: Effect.gen(function* () {
           const active = yield* execution.active
           const pending = yield* jobs.pendingBackground
@@ -66,29 +90,9 @@ const DEFAULT_MAX_ATTEMPTS = 10
           )
           // Async observers consult this set at delivery; later completions wake parents normally.
           suspended.clear()
-// ── excerpt · packages/core/src/session/execution/restart.ts lines 110–110 · upstream v2.2.6 dc2ffcf ──
-              ? "Command cancelled because the server restarted"
-// ── excerpt · packages/core/src/session/execution/restart.ts lines 146–168 · upstream v2.2.6 dc2ffcf ──
-
-      const recoverToolJob = Effect.fnUntraced(function* (
-        background: Job.Background,
-        recovery: Exclude<Job.Recovery, { kind: "subagent" }>,
-      ) {
-        yield* sessions
-          .synthetic({
-            id: background.notificationID,
-            sessionID: recovery.sessionID,
-            ...restartMessage(background, recovery),
-            // Restart notices must not revive idle owners of long-lived background tools.
-            // Interrupted executions resume separately after their notices are admitted.
-            resume: false,
-          })
-          .pipe(
-            Effect.catchTag("Session.NotFoundError", () => Effect.void),
-            Effect.orDie,
-          )
-        yield* jobs.completeBackground(background.notificationID)
+        }),
       })
+    }),
+  )
 
-      const recoverSubagent = Effect.fnUntraced(function* (
-        background: Job.Background,
+export const node = makeGlobalNode({

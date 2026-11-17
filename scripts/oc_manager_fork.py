@@ -186,9 +186,10 @@ def context_reading(session):
 #   id=oc-manager-fork@start,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=OpenCode backend of oc_seat start_manager_fork: native session env and Manager authority; exact calling-shell history proof; context-status room (oc_seat.check_fork_room: 65%, --allow-high-context passes it with one ⚠️ line); under one shared start lock cap and durable per-call claim then native fork before the next message, then the fork's result AP (oc_seat.fork_receipt; no refusal can leave one) on the announce line and in the first message. Preserve agent/model/location and shared opening doctrine; first-prompt failures retain the known fork id and claim. No Claude-host dependency.,
+#   comment=OpenCode backend of oc_seat start_manager_fork: native session env and Manager authority; exact calling-shell history proof; context-status room (oc_seat.check_fork_room: 65%, --allow-high-context passes it with one ⚠️ line); under one shared start lock cap and durable per-call claim then native fork before the next message, with every launch-stamp key in its metadata (oc_seat.manager_fork_stamp), then the fork's result AP (oc_seat.fork_receipt; no refusal can leave one) on the announce line, in the first message and in its metadata as `result` (where oc_ask files the fork's own Q&As). Preserve agent/model/location and shared opening doctrine; first-prompt failures retain the known fork id and claim. No Claude-host dependency.,
 # ]
-def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, seat=None, allow_high_context=False):
+def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, seat=None, allow_high_context=False,
+          row=None):
     import oc_running
     if seat is None:
         import oc_seat as seat
@@ -219,6 +220,8 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
                 "context_target": profile_target(context_profile(model.get("id") or ""), window, worker=True)}
     if forklift:
         metadata["forklift"] = True
+    # Every launch-stamp key explicitly (fork_session merges the Manager's copied metadata).
+    metadata = {**oc_seat.manager_fork_stamp(forklift=forklift, row=row), **metadata}
     with start_lock(me) as (claims, save):
         rows = oc_sessions()
         made = next((s["id"] for s in rows if (s.get("metadata") or {}).get("forked_from") == me and
@@ -256,14 +259,15 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
             prompt += (" OpenCode copied the completed history of this current turn before the creating foreground "
                        "step (the still-running shell itself is omitted); the creating call is identified above.")
         try:
-            mid = send(sid, prompt)
+            mid = send(sid, prompt, stamp=oc_seat.send_stamp_for("launch", leg=1))
         except BaseException:
             print(f"⚠️ fork {sid} exists; its first-input outcome is uncertain. Inspect `oc.sh seat info {sid}`; "
                   "never repeat the creating call.", flush=True)
             raise
         # Pending input remains live through the inbox even before OpenCode marks the fork active.
         code, reply = oc_request("PATCH", f"/api/session/{sid}", {"metadata": {**metadata, "fork_launch_pending": False,
-                                                                              "fork_prompt": mid}})
+                                                                              "fork_prompt": mid,
+                                                                              **({"result": receipt} if receipt else {})}})
         if code >= 400:
             print(f"⚠️ fork {sid} is started; clearing its launch-pending stamp failed ({code}). Inspect this id.", flush=True)
         claims[call].update(state="sent", message=mid)

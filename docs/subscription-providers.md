@@ -1,0 +1,193 @@
+# Adding a subscription provider
+
+The recipe for wiring a newly bought plan (or a second account) into the harness, so the hookup is a short
+mechanical job and its pool shows in `oc.sh usage`, in the normalized `subscriptions` snapshot and so to the
+quota watch and the seat allocator. The procedure in brief, with Dan's part and the decisions, is the Workflowy
+page [ap:TT2OT8]; this file is every file and line to touch.
+
+**Check first and last:** `bash scripts/oc.sh provider_check ‹OpenCode provider id›` reads the config, the proxy
+routes, the agent files, the context profiles, the local model catalog, the registry file and the usage database,
+and prints one row per piece below (`✅` in place, `⚠️` worth a look, `❌` missing). `--live` adds the saved
+credential (OpenCode's public integration list, never a credential value) and whether the proxy answers; `--all`
+checks every provider in the config or an agent file; `--json` for agents. Exit 1 when a required piece is missing.
+It changes nothing.
+
+## 0 · Before anything: the provider's shape
+
+Look the provider up in OpenCode's catalog (`~/.cache/opencode/models.json`, or `opencode models | grep ‹name›` on
+the live service): its id, `npm` package, `api` URL and models.
+
+| Shape | Examples | Config entry | Credential |
+|---|---|---|---|
+| Catalog provider, plan endpoint | `opencode-go` (`https://opencode.ai/zen/go/v1`), `ollama-cloud` (`https://ollama.com/v1`), `stepfun-ai-step-plan`, `synthetic`; today `kimi-code-plan-global`, `zai-coding-plan` | `settings` only | API key: `opencode auth login` → the provider |
+| Custom OpenAI/Anthropic-compatible | Command Code (`https://api.commandcode.ai/provider/v1`), CheapestInference (`https://api.cheapestinference.com/v1`) | `package` (`@ai-sdk/openai-compatible` or `@ai-sdk/anthropic`), `name`, `settings`, `models` (each with `limit`, `cost`, `capabilities`) | OpenCode adds a "Manually enter API Key" method for a configured id |
+| OAuth login | `github-copilot` (device code); today `openai` (ChatGPT plan), `xai` (Grok) | `settings` only | `/connect` or `opencode auth login`, Dan's browser |
+| CLI-only product | Command Code headless, Claude Code on StepFun's Anthropic endpoint | none: not an OpenCode provider | — |
+| Second account, used concurrently | a second GLM Max | `"‹id›-2": {"canonical": "‹id›", "models": {…}, "settings": {…}}` (OpenCode 2.2 `Config.Provider.Info`) | its own integration `‹id›-2` |
+
+A catalog provider that OpenCode serves through a provider plugin can discover its own models (the local Ollama
+plugin calls `/api/tags` and `/api/show` under the base URL); the cloud `ollama-cloud` id is a plain catalog entry.
+
+## 1 · Proxy route
+
+`ROUTES` in `proxy/oc_payload_proxy.py`: add `"‹prefix›": "https://‹upstream origin›"` (origin only; the path stays in
+the config's `baseURL`), and name the provider in the module docstring's wire-up paragraph. If the provider has a stop
+sign of its own (a risk-control 429, quota codes that must reach the fallback at once), add a classifier beside
+`kimi_429_kind` / `zai_429_kind`, register it in `ROUTE_429_KIND`, give it `route_max_retries` in `RETRY_DEFAULTS`, and
+test it in `scripts/test_oc_payload_proxy.py`. Every other route retries 408/429/5xx for about 25 minutes. A provider
+whose transient refusals arrive under another status registers in `ROUTE_ERROR_KIND` instead, whose classifier reads
+every error body: OpenCode Go's (`go_refusal_kind`) retries its "cell is at capacity" HTTP 400 like a 429, honouring
+its "retry shortly (after N s)", within `route_retry_budget_s` (150 s from the request's arrival), then passes the
+refusal with `x-should-retry: false` so the helper's fallback takes over; a used-up Go window (`GoUsageLimitError`)
+passes at once.
+
+The proxy runs from this repository: the new route takes effect at its next restart
+(`proxy/oc_payload_proxy.sh restart`, a warm handoff), which must come **before** the config goes live, because a
+path no route matches is forwarded to Anthropic with the provider's headers.
+
+## 2 · OpenCode config
+
+`config/opencode.json` → `providers.‹id›`:
+
+```json
+"opencode-go": {
+  "settings": {
+    "baseURL": "http://127.0.0.1:4097/go/zen/go/v1",
+    "headerTimeout": 3600000,
+    "chunkTimeout": 3600000
+  }
+}
+```
+
+`baseURL` is `http://127.0.0.1:4097/‹prefix›` + the plan's own path (z.ai's plan is `/api/coding/paas/v4`, not the
+metered `/api/paas/v4`). Both timeouts stay at one hour, above the proxy's backoff. Add `models.‹id›.limit` where the
+catalog's window is wrong for the plan (as for the ChatGPT plan's 872K), and per-model `body` options where a model
+needs them (OpenRouter's upstream order, GLM's pinned effort). Then:
+
+- `bash scripts/restart_oc_server.sh --check` loads the candidate config and every repo agent on a throwaway server.
+- Commit and push. Going live is the Manager's: proxy restart, then `restart_oc_server.sh --activate`. A changed
+  `opencode.json` reloads OpenCode, which ends every background shell in the rebuilt folders (the strand sweep wakes
+  their owners), so it waits for a quiet moment. Agent files alone hot-load.
+
+## 3 · Agent files, CAST and the helper order
+
+One file per model and level in `agents/agent/`, copied from the nearest sibling: `description` (model · route ·
+window · price · intended use · fallback · the company-facing exclusion for a Chinese model), `mode: subagent`,
+`model: ‹id›/‹model›#‹level›`, the same four-denial `permissions` block and body. A quick agent (`quick-…`) carries the
+quick-worker body. Name files for model and route (`ds41go-flash`, `quick-ds41go-flash`).
+
+- **Context profile:** `CONTEXT_PROFILES` in `plugins/context-status.ts` matches on the model name, so a model we
+  already run through another provider needs no row (`deepseek-v4\.1`, GLM-5.3 and Kimi rows match any provider);
+  `provider_check` fails a model that only reaches the fallback row, and so does `scripts/test_context_profiles.py`.
+- **CAST** [ap:DDXU5A]: its table, the count, and its ➕ recipe steps 4–7 (check, commit, restart, prove).
+- **Helper default and fallbacks:** changed only on Dan's word; then CAST's helper paragraph and
+  `quick-worker/AGENTS.md` §6 (the quick-worker repository), and the strings in `scripts/oc_seat.py` that name the
+  default (`grep -n quick-ds41go-flash scripts/oc_seat.py`).
+- **Company-facing programs** (rule:no_chinese): no Chinese model on any provider.
+
+## 4 · The `oc.sh usage` reader
+
+### a · Provider with a usage endpoint: a reader module
+
+1. `scripts/oc_usage_‹name›.py`, modelled on `oc_usage_zai.py`: `parse_‹name›(body)` → `{"windows", "balances",
+   "plan", "provider_data", "notes"}` (the window fields of `oc_usage_api._window`), `render_‹name›(reading)`, a
+   beaconed `‹name›_usage(**kwargs)` calling `api.read_provider("‹name›", **kwargs)`, and one `api.register_provider({...})`
+   with `id`, `integration_id` (the OpenCode integration), `url`, `headers(key)`, `parse`, `render`, `source`, `cache`
+   and `capabilities` (`quota_kind`, `at_limit`, `concurrency_limit`, `model_families: ["‹integration›/"]`). A composite
+   read uses `fetch`; an OAuth credential its own `read` (as `oc_usage_grok.py`).
+2. One import line in `scripts/oc_usage.py`.
+3. `scripts/oc_subscriptions.py`: the name in `PROVIDERS`, `SOURCE`, `ALLOWED_PROVIDER_DATA`; its family in
+   `_static_capabilities`; a branch in `_read_new_raw`; an `Adapter(...)` in `ADAPTERS` (credential kind `opencode`, the
+   integration id, its settings defaults); a reason in `UNSUPPORTED_SWITCH_REASONS`.
+4. `config/subscriptions.schema.json` (the provider enum and its credential definition) and
+   `config/subscriptions.example.json`; the pinned lists in `scripts/test_oc_subscriptions.py`; a test file of its own
+   with recorded (secret-free) response bodies.
+5. The account in Dan's `~/.config/opencode-companion/subscriptions.json` (credential reference only).
+
+The response shape is read live with the account, never written from documentation alone.
+
+### b · No usage endpoint: a `ledger` account, no code
+
+`scripts/oc_usage_ledger.py` estimates a plan's windows from the usage database: for each window it sums
+`api_proxy_usd` of this machine's calls on the named OpenCode providers and divides by the plan's allowance. Add one
+account to `~/.config/opencode-companion/subscriptions.json` (Dan's Go Plus, `ledger:go`, lists every model of Go's
+table; shortened here):
+
+```json
+{
+  "provider": "ledger",
+  "label": "go",
+  "plan": "Go Plus",
+  "credentials": [{"kind": "ledger"}],
+  "settings": {
+    "providers": ["opencode-go"],
+    "limits": {"deepseek-v4.1-flash": 200, "glm-5.3-flash": 180, "mimo-v2.6-flash": 120},
+    "windows": [
+      {"id": "5h", "seconds": 18000, "share": 0.2},
+      {"id": "weekly", "seconds": 604800, "share": 0.5},
+      {"id": "monthly", "anchor": "2026-11-10T00:00:00-05:00", "share": 1}
+    ]
+  }
+}
+```
+
+- `providers`: OpenCode provider ids (the database's `calls.provider`).
+- `limits`: list-price dollars of each model (`calls.model`) one billing period allows; `"*"` for every other model.
+  A one-pool dollar plan is `{"*": 300}` (Ollama Max's $300 of credits); a pool with per-model allowances lists each
+  (OpenCode Go, Command Code). Calls on a model with no limit are named in a note, not counted.
+- `windows`: `seconds` for a rolling window, or `anchor` (the purchase time) for the billing month, which restarts on
+  that day each month at that time and UTC offset; `share` is the fraction of a period's limits the window allows
+  (Go: 5 h 0.2, week 0.5). The billing window's reset is a timestamp; a rolling window has none.
+- `concurrency`: requests in flight, when the plan publishes it (it becomes `capabilities.concurrency_limit`).
+
+The reading is honest about what it is: its source says estimate; it is stale when the database has not loaded calls
+for 45 minutes (`oc.sh usage_db timers`); unpriced calls are counted as zero and named; it misses use outside this
+machine; a window past its allowance reads 100% with a note. The quota sampler never stores ledger readings as meter
+readings. `capabilities.model_families` is `["‹provider›/"]` for each provider named. When the provider later adds a
+usage endpoint, a reader module (4a) replaces the ledger account.
+
+## 5 · Usage-database prices
+
+`seed_prices` in `scripts/usage_db_prices.py` takes each observed `(provider, model)`'s price from the models.dev
+catalog; a subscription route the catalog prices at $0, or a model it lacks, gets no USD price, so its calls carry no
+`api_proxy_usd` and a ledger estimate counts them as zero. Add the plan's published list prices (USD per million;
+`input`, `cache_read`, `cache_write`, `output`) to `LIST_PRICES`, with the source URL. The next `oc.sh usage_db build`
+applies them. The table keeps one price per model: off-peak discounts (Ollama, Command Code) count at the full rate,
+so an estimate errs high. OpenCode Go's DeepSeek is the exception: its row is the off-peak price, and `price_calls`
+doubles each call made in DeepSeek's peak (01:00–04:00 and 06:00–10:00 UTC on weekdays, `is_go_peak`), as GLM's peak
+is applied. `provider_check` warns for every agent model without a price.
+
+The peak clocks, the models either peak doubles, and every other provider-policy value (the maker families and their
+real model spellings, the allocator's no-Chinese rule and standing seat caps, its daily reserves, landing aim, hard cap and
+documented conversions) are data, in `config/allocator-providers.json` (schema `allocator-providers/1`), read by
+`scripts/allocator_providers.py`. Change policy there, never in the scripts; `scripts/test_allocator_providers.py`
+holds the shape.
+
+## 6 · The Rate Card
+
+Add the row to 💱 THE RATE CARD [ap:I7KY90] from the research's proposed row, marked unmeasured; refit it from
+`quota_readings` (a reader) or the ledger and `call_details` once a few days of use exist.
+
+## 7 · A second account at a provider we already use
+
+- **One at a time.** Dan saves the second credential on the same integration. `oc.sh subscriptions list` prints a
+  ready registry entry for an unreferenced credential; add it (a second account with that credential's `id`), and both
+  readings appear. Running sessions follow the active credential; switch with `opencode auth switch ‹integration›
+  ‹label›` or the `/api/credential/‹id›/activate` route (CAST's Grok paragraph). `oc.sh subscriptions use` refuses these
+  providers until one `SWITCHES` entry is written and proved: one model call on the new login and a verified
+  switch-back on failure, as `_switch_chatgpt` does.
+- **Both at once.** A twin provider id with `canonical` (table in §0), listing its models, on the same proxy route
+  (the key travels in the header), with its own agent files. The registry accepts an `opencode` credential only on its
+  adapter's own integration, so a twin account needs a small change before it reads: in `oc_subscriptions.py`, accept
+  an integration that is the adapter's or a `canonical` twin of it in `_validate_file`, pass the account's integration
+  through `_read_new_raw`, derive `model_families` per account in `_static_capabilities`, and use the account's
+  integration in `_active_opencode` and `_unreferenced_credentials`; in the readers, an `integration_id` override on
+  `read_provider` / `active_api_key` (and Grok's `read`). Until then, read the twin with a ledger account.
+
+## 8 · Proof
+
+After the Manager's activation, before any program depends on it: one turn on the new agent (CAST's ➕ step 7) and
+the stored message's provider, model and variant; `bash proxy/oc_payload_proxy.sh log 5` shows the call on the new
+route with OpenCode's own user agent; a second turn in the same session shows cache reads (OpenCode's per-message
+counts, or `cache_read` after the next `oc.sh usage_db build`); `oc.sh usage --account ‹provider›:‹label›` moves. Delete
+the scratch session. A ledger account moves after the next database build.

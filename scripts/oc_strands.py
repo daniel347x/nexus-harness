@@ -5,12 +5,17 @@ that will never report.
 Why: OpenCode delivers a background shell's completion from inside its own process, so the processes that wake
 waiting sessions (a Conductor's `oc_seat wait`, an `oc.sh timer`, a worker's background test run) die with it:
   · a config reload (`--activate` when opencode.json changed: POST /api/location/reload) or any other location
-    teardown kills the location's shells together with the fiber that would have delivered their notice. The job
-    settles `cancelled` in OpenCode's live job list and no notice ever reaches the session;
-  · a process restart (`--warm`, the guarded restart, `oc_upgrade.sh`, a crash, a reboot) kills them too, and at boot
-    OpenCode admits "Command cancelled because the server restarted" with resume:false: it sits in the session's
-    inbox and never wakes an idle owner (session/execution/restart.ts: "Restart notices must not revive idle owners").
-Either way an idle Conductor sits with nothing to wake it (11-07 03:37, 11-08 18:45 and 19:55).
+    teardown kills the location's shells together with the fiber that would have delivered their notice (2.2.x).
+    The job settles `cancelled` in OpenCode's live job list and no notice ever reaches the session;
+  · a process restart (a crash, a reboot, or any restart when no PTY handoff ran: the guarded restart, `--warm`,
+    `oc_upgrade.sh`) kills them too, and at boot OpenCode admits "Command cancelled because the server restarted"
+    with resume:false: it sits in the session's inbox and never wakes an idle owner (session/execution/restart.ts:
+    "Restart notices must not revive idle owners").
+Either way an idle Conductor sits with nothing to wake it (11-07 03:37, 11-08 18:45 and 19:55). OpenCode 2.3 runs
+local shells in its process daemon and watches them from the server, so a reload keeps them running and delivers
+their notices, and both restarts (`--warm` and the guarded one) hand the daemon to the new server
+(opencode_server.replace_service), which keeps the shells and their notices; a crash, a reboot, and a restart whose
+handoff was unavailable still end them and hold the notice.
 
 One sweep finds both from OpenCode's own records and sends each owner one notice, as the lost completion would have
 woken it: the live job list (`GET /api/experimental/job`: a shell job settled but never notified, `cancelled` while
@@ -255,9 +260,12 @@ class OpenCode:
 
     def send(self, sid: str, text: str, mid: str) -> str:
         """delivered (durably admitted under our id: an idle session runs it, a busy one takes it at its next step;
-        the first admission of an id wins, so a resend is never a second input) · gone (no such session) · failed."""
+        the first admission of an id wins, so a resend is never a second input) · gone (no such session) · failed.
+        The notice carries its send stamp (kind restart, sender oc_strands) in the prompt's metadata."""
+        import oc_stamp
+        stamp, _ = oc_stamp.send_stamp(kind="restart", sender="oc_strands", sender_kind="script")
         try:
-            code, item = self._prompt(sid, text, delivery="steer", id=mid)
+            code, item = self._prompt(sid, text, delivery="steer", id=mid, metadata={"stamp": stamp})
         except (OSError, urllib.error.URLError, TimeoutError):
             return "failed"
         if code == 404:

@@ -98,10 +98,11 @@ class RecordingPrograms:
 
     def __init__(self):
         self.calls = []
+        self.rows = []
 
     def programs(self, **args):
         self.calls.append(args)
-        return {"schemaVersion": 1, "backend": "opencode", "status": "complete", "sessions": []}
+        return {"schemaVersion": 1, "backend": "opencode", "status": "complete", "sessions": self.rows}
 
 
 class Routes(unittest.TestCase):
@@ -309,10 +310,72 @@ class OpencodeView(Routes):
         self.assertEqual([call.get('view') for call in self.programs.calls], ['week', 'month', 'all'])
 
     def test_anything_else_is_still_a_400(self):
-        for query in ('x=1', 'view=day', 'view=', 'view', 'view=week&view=month', 'view=week&x=1'):
+        for query in ('x=1', 'view=day', 'view=', 'view', 'view=week&view=month', 'view=week&x=1',
+                      'role=manager', 'role=Conductor', 'role=', 'role=Manager&role=Manager', 'role=Manager&x=1'):
             status, reply = self.request(f'/api/opencode/programs?{query}')
             self.assertEqual((status, reply['status']), (400, 'schema'), query)
         self.assertEqual(self.programs.calls, [])
+
+    def test_role_manager_keeps_the_payload_with_only_its_manager_rows(self):
+        manager = {'id': 'ses_' + 'm' * 26, 'kind': 'manager', 'role': 'Manager', 'backend': 'opencode', 'manager': True}
+        worker = {'id': 'ses_' + 'w' * 26, 'kind': 'worker', 'program': 'ABC123'}
+        self.programs.rows = [worker, manager, {'id': 'ses_' + 's' * 26, 'kind': 'subagent', 'parentId': worker['id']}]
+        status, whole = self.request('/api/opencode/programs')
+        self.assertEqual((status, len(whole['sessions'])), (200, 3))
+        status, reply = self.request('/api/opencode/programs?role=Manager')
+        self.assertEqual(status, 200)
+        self.assertEqual(reply['sessions'], [manager])
+        self.assertEqual({k: v for k, v in reply.items() if k != 'sessions'}, {k: v for k, v in whole.items() if k != 'sessions'})
+        status, reply = self.request('/api/opencode/programs?view=week&role=Manager')
+        self.assertEqual((status, reply['sessions']), (200, [manager]))
+        # The reader is asked exactly as before: role is the route's own filter, never a reader argument.
+        self.assertEqual(self.programs.calls, [{}, {}, {'view': 'week'}])
+        self.assertEqual(len(self.programs.rows), 3)  # the reader's own list is never filtered in place
+
+
+class GzipAnswers(Routes):
+    def raw(self, route, headers=None):
+        connection = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=15)
+        connection.request('GET', route, headers=headers or {})
+        response = connection.getresponse()
+        body, found = response.read(), {k.lower(): v for k, v in response.getheaders()}
+        connection.close()
+        return response.status, found, body
+
+    def test_a_large_json_answer_is_gzipped_to_a_request_that_accepts_it_and_decodes_to_the_same_bytes(self):
+        import gzip
+        self.programs.rows = [{'id': 'ses_' + f'{n:026d}', 'kind': 'worker', 'title': 'a worker ' * 20} for n in range(200)]
+        status, plain_headers, plain = self.raw('/api/opencode/programs')
+        self.assertEqual(status, 200)
+        self.assertNotIn('content-encoding', plain_headers)
+        self.assertNotIn('vary', plain_headers)
+        self.assertEqual(plain_headers['content-length'], str(len(plain)))
+        status, headers, packed = self.raw('/api/opencode/programs', {'Accept-Encoding': 'gzip, deflate, br'})
+        self.assertEqual((status, headers['content-encoding'], headers['vary']), (200, 'gzip', 'Accept-Encoding'))
+        self.assertEqual(headers['content-length'], str(len(packed)))
+        self.assertEqual(gzip.decompress(packed), plain)
+        self.assertLess(len(packed), len(plain) // 4)
+        for refused in ('identity', 'gzip;q=0', 'br, deflate', 'gzip;q=0.0'):
+            status, headers, body = self.raw('/api/opencode/programs', {'Accept-Encoding': refused})
+            self.assertEqual((status, headers.get('content-encoding'), body), (200, None, plain), refused)
+
+    def test_only_ordinary_pane_json_qualifies(self):
+        handler = server.Handler.__new__(server.Handler)
+        handler.headers = {'Accept-Encoding': 'gzip'}
+        big, small = b'{"x":"' + b'a' * 4096 + b'"}', b'{"x":1}'
+        for path, ctype, body, expected in (
+                ('/api/opencode/programs?view=week', 'application/json', big, True),
+                ('/api/claude/sessions?role=Manager', 'application/json; charset=utf-8', big, True),
+                ('/api/claude/events?targetRef=t', 'application/json', big, False),     # an event stream page
+                ('/api/opencode/events?id=ses_x', 'application/json', big, False),
+                ('/api/history/events?key=k', 'application/json', big, False),
+                ('/oc/api/session', 'application/json', big, False),                   # the OpenCode relay
+                ('/sessions.js', 'text/javascript; charset=utf-8', big, False),
+                ('/api/opencode/programs', 'application/json', small, False)):
+            handler.path = path
+            self.assertIs(handler._gzip_accepted(ctype, body), expected, path)
+        handler.path, handler.headers = '/api/opencode/programs', {}
+        self.assertFalse(handler._gzip_accepted('application/json', big))
 
 
 if __name__ == '__main__':

@@ -1,6 +1,7 @@
 """Cache-only primitives used by Ledger curation and Manager stamp checks (no live daemon)."""
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -16,7 +17,8 @@ class WF:
         return json.dumps(self.reply)
 
 
-def test_direct_children_have_exact_names_and_no_metric_or_browser_requests():
+def test_direct_children_have_exact_names_and_no_note_or_browser_requests():
+    """Headings only: a notes render of the Manager Sessions Dock passed the SDK clients' 1 MiB SSE event limit."""
     wf = WF({"rows": [{"uuid": "root", "name": "[ap:ABC] Root #tag", "depth": 0},
                        {"uuid": "child", "name": "🟢 Child [literal] #tag", "depth": 1},
                        {"uuid": "deep", "name": "not direct", "depth": 2}]})
@@ -25,7 +27,25 @@ def test_direct_children_have_exact_names_and_no_metric_or_browser_requests():
     assert rows == [{"uuid": "child", "name": "🟢 Child [literal] #tag", "depth": 1}]
     assert wf.calls == [("glimpse", "run", {"root_handle": "[ap:ABC]", "recursive": False,
                                             "descend_policy": "all", "allow_anchor_dock": True,
-                                            "headings_only": False, "include_rows": True})]
+                                            "headings_only": True, "include_rows": True})]
+
+
+def test_a_bounded_run_returns_raises_or_times_out_without_waiting_for_the_work():
+    async def value():
+        return 7
+
+    async def fails():
+        raise LookupError("no Dock")
+
+    async def slow():
+        await asyncio.sleep(5)
+    assert C.run_bounded(value, 5) == 7
+    with pytest.raises(LookupError, match="no Dock"):
+        C.run_bounded(fails, 5)
+    t = time.monotonic()
+    with pytest.raises(TimeoutError, match="no reply within 0s"):
+        C.run_bounded(slow, 0.05)
+    assert time.monotonic() - t < 1
 
 
 @pytest.mark.parametrize("reply", [{}, {"error": "unreadable"}, {"success": False, "rows": []},

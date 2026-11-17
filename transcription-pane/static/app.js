@@ -373,8 +373,9 @@ function sameRefineTarget(frozen, draft = false) {
   return ['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope','source','executionId','generation'].every(k=>current[k] === original[k]);
 }
 
-async function revalidateRefineTarget(frozen, signal, context = null) {
-  if (!sameRefineTarget(frozen, true)) throw new Error('Refine target/draft changed; original retained');
+// draft false: a Refine of a box that is not the main draft (a session-start box, refineAdded) checks the target alone.
+async function revalidateRefineTarget(frozen, signal, context = null, draft = true) {
+  if (!sameRefineTarget(frozen, draft)) throw new Error('Refine target/draft changed; original retained');
   if (frozen.target?.backend === 'opencode' && !frozen.noContext) {
     const actual=await openCodeManagerApi().validate(frozen.target.sessionId,signal);
     if (!openCodeManagerApi().same(actual.target,frozen.target)) throw new Error('OpenCode Manager witness changed; original retained');
@@ -390,7 +391,7 @@ async function revalidateRefineTarget(frozen, signal, context = null) {
       throw new Error('Claude source/path/epoch changed; original retained');
     }
   }
-  if (!sameRefineTarget(frozen, true) || signal?.aborted) throw new Error('Refine canceled or target/draft changed; original retained');
+  if (!sameRefineTarget(frozen, draft) || signal?.aborted) throw new Error('Refine canceled or target/draft changed; original retained');
 }
 function setBackend(backend) {
   if (!['opencode', 'claude'].includes(backend)) return;
@@ -1010,7 +1011,7 @@ async function currentManagerSelected(info) {
 //   id=opc-pane@moveToCurrentManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The older-Manager banner's one tap: selects the current Manager through its row's own path (the sessions frame's openCurrentManager), revoking the older target at once so no Send lands there meanwhile, waits for the editor's validated target, then the ordinary send() of the box's draft, or of just-sent text staged as a draft of its own (the reply view's way), so a stopped Send keeps the words on a chip. It adds no Send route, journal or receipt; state.managerMove makes a second tap nothing, and any stop keeps the words and says so. It undoes nothing the older Manager already received.,
+//   comment=The older-Manager banner's one tap: selects the current Manager through its row's own path (the sessions frame's openCurrentManager), revoking the older target at once so no Send lands there meanwhile, waits for the editor's validated target, then the ordinary send() of the box's draft, or of just-sent text staged as a draft of its own (the reply view's way), so a stopped Send keeps the words on a chip. It adds no Send route, journal or receipt; state.managerMove makes a second tap nothing, and any stop keeps the words and says so. Completion leaves an open Reply or either note host and any newer focused control alone. It undoes nothing the older Manager already received.,
 // ]
 async function moveToCurrentManager() {
   const view = state.managerMove ? null : olderManagerView();
@@ -1018,6 +1019,7 @@ async function moveToCurrentManager() {
   const {choice, info, verdict} = view;
   let id = drafts ? drafts.activeId() : null, staged = null;
   state.managerMove = verdict; renderOlderManager();
+  const focused = document.activeElement; // after the moving button's own synchronous disable/blur
   try {
     if (choice.kind === 'sent') { staged = drafts.stage(choice.text); id = staged.id; olderMoved().add(choice.id); }
     const text = choice.kind === 'go' ? null : draftText(id);
@@ -1032,7 +1034,7 @@ async function moveToCurrentManager() {
     status('Not moved to Manager-Session-' + verdict.current + ': ' + e.message + ' · your words are kept', 'err');
   } finally {
     state.managerMove = null; renderOlderManager();
-    if (!globalThis.opcReply?.isOpen?.()) $('transcript').focus({preventScroll: true});
+    if (!windowOverBox() && document.activeElement === focused) $('transcript').focus({preventScroll: true});
   }
 }
 
@@ -1447,9 +1449,9 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
+//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Result focus leaves Reply, either note host and a newer focused control alone. When RA&S passes a holder, the focus captured after the synchronous button replacement is recorded there so the following Send does not recapture a newer field. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
 // ]
-async function refine(mode, passage) {
+async function refine(mode, passage, chainFocus) {
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
   const chained = mode === 'send', unsent = chained ? ' · Refine & Send: nothing sent' : '';
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return 'cancelled'; }
@@ -1479,6 +1481,8 @@ async function refine(mode, passage) {
     box.readOnly = true; $('send-btn').disabled = true;
     showRefineRunning(ctrl);
   }
+  const focused = document.activeElement; // replacing the Refine button may itself have blurred it
+  if (chainFocus) chainFocus.element = focused; // RA&S's later Send keeps this witness; a completion is not a new choice
   const t0 = Date.now();
   let doneLabel = null, outcome = 'failed';
   try {
@@ -1525,7 +1529,7 @@ async function refine(mode, passage) {
       let draftSaved = true;
       if (here()) {
         box.value = next; draftChanged();
-        if (!windowOverBox()) box.focus({ preventScroll: true });  // a reply view or Edit Note window over the box keeps its own focus, and the dictation
+        if (!windowOverBox() && document.activeElement === focused) box.focus({ preventScroll: true });
         box.setSelectionRange(a, a + cleaned.length);
         draftSaved = saveDraft();
       } else try { drafts.setText(id, next); } catch (_) { draftSaved = false; }
@@ -1558,20 +1562,32 @@ async function refine(mode, passage) {
 function refineCacheSummary(cache) {
   return typeof opcRefineCore.cacheSummary === 'function' ? (opcRefineCore.cacheSummary(cache) || '') : '';
 }
-function showCost(cost, estimated, ms, cache) {
+// The grand total under the Refine tab (K.totalCost, in #cost-info): every billed Refine call adds its cost once, the main
+// box's through showCost, the Reply view's and the note windows' through opcRefineTotal.add (note-editor.js spent; a
+// session note's window in the sessions frame reaches it as its parent's). The line keeps the main box's last call.
+let costLast = '';
+function addRefineTotal(cost) {
   let total = parseFloat(ls.get(K.totalCost, '0')) || 0;
   if (typeof cost === 'number' && !isNaN(cost)) { total += cost; ls.set(K.totalCost, String(total)); }
+  return total;
+}
+function paintCostInfo(total) {
+  if ($('cost-info')) $('cost-info').textContent = (costLast ? costLast + '   ' : '') + 'total: $' + total.toFixed(2);
+}
+function showCost(cost, estimated, ms, cache) {
+  const total = addRefineTotal(cost);
   const c = typeof cost === 'number' ? (estimated ? '~$' : '$') + (cost < 0.01 ? cost.toFixed(5) : cost.toFixed(4)) : '—';
   const cacheLine = refineCacheSummary(cache);
-  $('cost-info').textContent = 'last: ' + c + ' · ' + (ms / 1000).toFixed(1) + 's'
-    + (cacheLine ? ' · ' + cacheLine : '') + '   total: $' + total.toFixed(2);
+  costLast = 'last: ' + c + ' · ' + (ms / 1000).toFixed(1) + 's' + (cacheLine ? ' · ' + cacheLine : '');
+  paintCostInfo(total);
 }
+globalThis.opcRefineTotal = Object.freeze({ add(cost) { if (typeof cost === 'number' && !isNaN(cost)) paintCostInfo(addRefineTotal(cost)); } });
 
 // @beacon[
 //   id=opc-pane@showRefineView,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Read the current whole/budgeted context as Refine would (not an older cached selection), then show chat/draft surroundings or the exact Full prompt from refineRequest; open at the end and send nothing.,
+//   comment=Read the current whole/budgeted context as Refine would (not an older cached selection), then show chat/draft surroundings or the exact Full prompt from refineRequest; open at the end and send nothing. If Reply or either note host covers the page when that read finishes, the native modal is not published, so its implicit focus cannot take the newer editor. Uncovered View still opens, including a missing context.,
 // ]
 async function showRefineView() {
   const ctx = await refreshContext(false);
@@ -1579,6 +1595,8 @@ async function showRefineView() {
   const missing = state.backend === 'claude' ? (noContext ? 'Conversation context omitted by explicit choice' : 'Context unavailable; required-context Refine is blocked') : '(no session)';
   const { full, a, b, usingSel, target } = refineSelection($('transcript'));
   const request = refineRequest(full, a, b, usingSel, ctx), p = getProvider();
+  // showModal inerts the page and focuses the close button. An editor chosen while this read waited must keep the next words.
+  if (windowOverBox()) return;
   $('ctx-dialog').showModal(); // Escape closes a modal dialog natively.
   opcRefineView.render($('ctx-body'), {
     mode: state.refineViewMode, history: ctx ? ctx.text : null, historyNote: missing,
@@ -1844,13 +1862,13 @@ function nm(id) {
 //   id=opc-pane@wireNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Wires the existing New Manager form in the same-origin sessions frame, including native Claude or catalog-backed OpenCode runtime/model/persona choices, ↳ Sub-session, the default first messages and the conversation top row's compact ＋ and ↳ (the same openers, with the box under that row); launch and target adoption stay in the editor.,
+//   comment=Wires the existing New Manager form in the same-origin sessions frame, including native Claude or catalog-backed OpenCode runtime/model/persona choices, ↳ Sub-session, the default first messages, each form's own box for the words Dan adds (wireAdded: ↳'s reason, ＋'s paragraphs, with Refine, After ---, ⋯ and RA&S) and the conversation top row's compact ＋ and ↳ (the same openers, with the box under that row); launch and target adoption stay in the editor.,
 // ]
 function wireNewManager() {
   const button = nm('claude-new-manager'); if (!button || button.dataset?.wired === '1') return;
   if (button.dataset) button.dataset.wired = '1';
   button.onclick = () => void openNewManager();
-  if (nm('claude-new-launch')) nm('claude-new-launch').onclick = () => void launchNewManager();
+  if (nm('claude-new-launch')) nm('claude-new-launch').onclick = () => void launchNewManagerBox();
   if (nm('claude-new-cancel')) nm('claude-new-cancel').onclick = () => closeNewBox('claude-new-manager-form');
   if (nm('claude-new-sub')) nm('claude-new-sub').onclick = () => void openNewSub();
   if (nm('claude-new-sub-send')) nm('claude-new-sub-send').onclick = () => void launchNewSub();
@@ -1863,7 +1881,8 @@ function wireNewManager() {
   if (nm('manager-new-runtime')) nm('manager-new-runtime').onchange = () => void newManagerRuntime();
   if (nm('opencode-new-model')) nm('opencode-new-model').onchange = () => fillOpenCodeModels(nm('opencode-new-model'),nm('opencode-new-variant'),state.ocLaunchCatalog);
   for (const id of ['claude-new-model','claude-new-effort']) if (nm(id)) nm(id).onchange = nm(id).oninput = e => { if (e.target.dataset) e.target.dataset.chosen = '1'; };
-  if (nm('claude-new-name')) nm('claude-new-name').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.ctrlKey) { e.preventDefault(); e.stopPropagation?.(); void launchNewManager(); } });
+  if (nm('claude-new-name')) nm('claude-new-name').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.ctrlKey) { e.preventDefault(); e.stopPropagation?.(); void launchNewManagerBox(); } });
+  wireAdded();
   renderNewManager();
 }
 function newManagerStatus(text, error = false) {
@@ -1909,9 +1928,11 @@ function renderNewManager() {
   for (const id of ['history-new-manager','history-new-sub']) if (nm(id)) nm(id).disabled = state.claudeLaunch?.phase === 'launching';
   const launching = nm('manager-new-runtime')?.value === 'opencode' ? state.ocLaunching : state.claudeLaunch?.phase === 'launching';
   if (nm('claude-new-manager')) nm('claude-new-manager').disabled = state.claudeLaunch?.phase === 'launching';
-  if (nm('claude-new-launch')) nm('claude-new-launch').disabled = launching || !!state.sending || !!state.refineAbort;
+  // A form's launch (its Send) also waits while its own added box refines, as the main box's Send waits for its Refine.
+  if (nm('claude-new-launch')) nm('claude-new-launch').disabled = launching || !!state.sending || !!state.refineAbort || addedRuns.has('manager');
   if (nm('claude-new-sub')) nm('claude-new-sub').disabled = state.claudeLaunch?.phase === 'launching';
-  if (nm('claude-new-sub-send')) nm('claude-new-sub-send').disabled = launching || !!state.sending || !!state.refineAbort;
+  if (nm('claude-new-sub-send')) nm('claude-new-sub-send').disabled = launching || !!state.sending || !!state.refineAbort || addedRuns.has('sub');
+  for (const which of Object.keys(ADDED)) paintAdded(which);
 }
 // @beacon[
 //   id=opc-pane@placeNewBox,
@@ -1925,11 +1946,18 @@ function placeNewBox(choicesSlot, here = false) {
     if (node && typeof slot?.appendChild === 'function' && node.parentNode !== slot) slot.appendChild(node);
   }
 }
+// @beacon[
+//   id=opc-pane@openNewManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Opens the existing New Manager form and reads its suggested name and runtime defaults; late reads focus its name only while parent and form-document focus are unchanged and no Reply or note editor covers the page. The parallel default-first-message fill does not replace a destination edited during that read.,
+// ]
 async function openNewManager(here = false) {
   const form = nm('claude-new-manager-form'); if (!form || state.backend !== 'claude') return;
   if (nm('claude-new-sub-form')) nm('claude-new-sub-form').hidden = true;
   placeNewBox('claude-new-choices-slot', here);
   form.hidden = false;
+  const focused = document.activeElement, focusDocument = form.ownerDocument, formFocused = focusDocument.activeElement;
   const busy = isClaudeManager() && state.claudeManager?.liveState ? claudeBusy(state.claudeManager.liveState) : '';
   newManagerStatus(busy ? 'Note: '+state.claudeTarget.title+' is busy ('+busy+'). It keeps running; the new Manager is a separate conversation.' :
     'A fresh conversation with today’s Manager prompt; its first message goes out when it is ready. The current Manager keeps running untouched.');
@@ -1941,7 +1969,7 @@ async function openNewManager(here = false) {
     if (typeof d.effort === 'string' && !nm('claude-new-effort').dataset?.chosen) nm('claude-new-effort').value = d.effort;
   } catch (e) { if (!nm('claude-new-name').value) newManagerStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.'); }
   if (nm('manager-new-runtime')?.value === 'opencode') await newManagerRuntime();
-  nm('claude-new-name').focus?.();
+  if (!windowOverBox() && document.activeElement === focused && focusDocument.activeElement === formFocused) nm('claude-new-name').focus?.();
 }
 // @beacon[
 //   id=opc-pane@newManagerRuntime,
@@ -2095,13 +2123,16 @@ function managerOrder() {
 // Dan's default first messages (GET/POST /api/claude/first-messages): one saved copy for desktop and phone, read
 // fresh for every launch (the last good copy if that read fails); fill puts them in the form's editor.
 async function loadFirstMessages(fill = false) {
+  const managerBox = fill ? nm('claude-first-manager') : null, subBox = fill ? nm('claude-first-sub') : null;
+  const managerBefore = managerBox ? managerBox.value : undefined, subBefore = subBox ? subBox.value : undefined;
   let data;
   try { data = await claudeRequest('/api/claude/first-messages'); }
   catch (e) { if (state.firstMessages && !fill) return state.firstMessages; throw e; }
   if (typeof data?.manager !== 'string' || typeof data.subSession !== 'string') throw new Error('first-message reply schema invalid');
   state.firstMessages = data;
-  if (fill && nm('claude-first-manager')) nm('claude-first-manager').value = data.manager;
-  if (fill && nm('claude-first-sub')) nm('claude-first-sub').value = data.subSession;
+  // Untouched during this read, including a reopen, still receives the saved default. Words typed meanwhile stay, caret included.
+  if (managerBox && managerBox.value === managerBefore) managerBox.value = data.manager;
+  if (subBox && subBox.value === subBefore) subBox.value = data.subSession;
   return data;
 }
 async function saveFirstMessages(restore) {
@@ -2114,20 +2145,31 @@ async function saveFirstMessages(restore) {
   } catch (e) { newManagerStatus('Default first messages not saved: '+e.message, true); }
 }
 // A ＋ New Manager launch's first message: the saved default with its number filled in, unless the form's
-// checkbox is off. Unavailable: the launch goes ahead without one, and says so.
+// checkbox is off, then Dan's own paragraphs from the box under it (firstOpening; empty: the default alone, as
+// before; unticked or unavailable: the paragraphs alone). Unavailable: the launch goes ahead without one, and says so.
 async function newManagerOpening(name) {
-  if (nm('claude-new-opening')?.checked === false) return null;
-  try {
-    const order = managerOrder(); if (!order?.opening) throw new Error('manager-order.js is not loaded');
-    const text = order.opening((await loadFirstMessages()).manager, name);
-    return text.trim() ? text : null;
-  } catch (e) { newManagerStatus('First message unavailable ('+e.message+'); '+name+' starts without one.', true); return null; }
+  const added = nm('claude-new-manager-added')?.value || '';
+  let text = '';
+  if (nm('claude-new-opening')?.checked !== false) {
+    try {
+      const order = managerOrder(); if (!order?.opening) throw new Error('manager-order.js is not loaded');
+      text = order.opening((await loadFirstMessages()).manager, name);
+    } catch (e) { newManagerStatus('First message unavailable ('+e.message+'); '+name+' starts '+(added.trim() ? 'with your paragraphs alone.' : 'without one.'), true); }
+  }
+  const opening = firstOpening(text, added);
+  return opening.trim() ? opening : null;
+}
+// The first message with the words Dan added in the form's own box (manager-order.js firstMessage, one rule for both pages).
+function firstOpening(text, added, sub = false) {
+  const order = managerOrder();
+  if (order?.firstMessage) return order.firstMessage(text, added, sub);
+  return added.trim() ? (text.trim() ? text.replace(/\s+$/, '') + '\n\n' : '') + added.trim() : text;
 }
 // @beacon[
 //   id=opc-pane@openNewSub,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=↳ Sub-session: names the next sub-session of the newest primary in the sidebar's Manager Sessions (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in and room for the reason, under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Native Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); reopening keeps Dan's text and choices. here = opened from the conversation's top row, the box under that row (placeNewBox).,
+//   comment=↳ Sub-session: names the next sub-session of the newest primary in the sidebar's Manager Sessions (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in, and the reason's own box (focused, with Refine, After ---, ⋯ and RA&S: refineAdded), under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Native Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); reopening keeps Dan's text and choices. An empty or new-name check from before the first-message read does not replace words typed during that read, or move the caret that edit chose. Late defaults leave a newer parent or form-document focus and any open Reply/note editor alone. Untouched opening still fills as before; the focus goes to the reason's box (a page without it: the end of the opening). here = opened from the conversation's top row, the box under that row (placeNewBox).,
 // ]
 async function openNewSub(here = false) {
   const form = nm('claude-new-sub-form'); if (!form || state.backend !== 'claude') return;
@@ -2137,6 +2179,7 @@ async function openNewSub(here = false) {
   if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden = true;
   placeNewBox('claude-new-sub-choices-slot', here);
   form.hidden = false;
+  const focused = document.activeElement, focusDocument = form.ownerDocument, formFocused = focusDocument.activeElement;
   if (!next) {
     nm('claude-new-sub-title').textContent = 'New sub-session'; form.dataset.name = '';
     return newManagerStatus(names.some(n => managerOrder()?.parse?.(...n)) ? 'The newest Manager-Session has no letter left after z.' :
@@ -2144,27 +2187,212 @@ async function openNewSub(here = false) {
   }
   nm('claude-new-sub-title').textContent = 'Sub-session '+next.id+' of '+next.parent;
   const box = nm('claude-new-sub-text');
-  if (form.dataset.name !== next.name || !box.value.trim()) {
-    try { box.value = managerOrder().opening((await loadFirstMessages()).subSession, next.name); }
+  const fillOpening = form.dataset.name !== next.name || !box.value.trim();
+  let keptNewerOpening = false;
+  if (fillOpening) {
+    const before = box.value;
+    try {
+      const opening = managerOrder().opening((await loadFirstMessages()).subSession, next.name);
+      if (box.value === before) box.value = opening; else keptNewerOpening = true;
+    }
     catch (e) { return newManagerStatus('Sub-session first message unavailable: '+e.message, true); }
   }
   form.dataset.name = next.name;
-  box.focus?.(); try { box.setSelectionRange(box.value.length, box.value.length); } catch (_) { /* focus is enough */ }
+  if (!keptNewerOpening && !windowOverBox() && document.activeElement === focused && focusDocument.activeElement === formFocused) {
+    // Dan dictates the reason into its own box (a page without it: at the end of the first message, as before).
+    const words = nm('claude-new-sub-added') || box;
+    words.focus?.(); try { words.setSelectionRange(words.value.length, words.value.length); } catch (_) { /* focus is enough */ }
+  }
   // OpenCode already chosen (this page load): its catalog is read again; a failed read keeps its own status in view.
   if (nm('manager-new-runtime')?.value === 'opencode' && !await newManagerRuntime()) return;
-  newManagerStatus('Add the reason at the end, choose the runtime, model and thinking, then Send: it starts '+next.name+' and sends this as its first message.');
+  newManagerStatus('Say the reason in its own box (Refine, After --- and RA&S work there as in the main box), choose the runtime, model and thinking, then Send: it starts '+next.name+' with the first message and your reason after it.');
 }
 // @beacon[
 //   id=opc-pane@launchNewSub,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Launches the named sub-session through New Manager's selected runtime with this box as the synchronous close/refusal-reopen owner; the launch journal owns its edited opening while waiting, and every unsent exit hands it back to a Sendable draft without replacing Dan's other draft.,
+//   comment=Launches the named sub-session through New Manager's selected runtime with this box as the synchronous close/refusal-reopen owner; its first message is the (editable) opening with the reason from its own box after the colon (firstOpening; an empty reason box: the opening exactly as before). The launch journal owns that text while waiting, and every unsent exit hands it back to a Sendable draft without replacing Dan's other draft; an accepted launch empties both boxes, a refusal keeps them.,
 // ]
 async function launchNewSub() {
-  const form = nm('claude-new-sub-form'), name = form?.dataset?.name, text = nm('claude-new-sub-text')?.value || '';
+  const form = nm('claude-new-sub-form'), name = form?.dataset?.name, reason = nm('claude-new-sub-added');
+  const text = firstOpening(nm('claude-new-sub-text')?.value || '', reason?.value || '', true);
   if (!name) return newManagerStatus('Open ↳ Sub-session again: no sub-session is named yet.', true);
   if (!text.trim()) return newManagerStatus('The first message is empty; nothing was started.', true);
-  if (await launchNewManager({name, opening:text, form}) && form.hidden) { nm('claude-new-sub-text').value = ''; form.dataset.name = ''; }
+  if (await launchNewManager({name, opening:text, form}) && form.hidden) {
+    nm('claude-new-sub-text').value = ''; form.dataset.name = '';
+    if (reason) { reason.value = ''; addedAlt.delete('sub'); paintAdded('sub'); }
+  }
+}
+// ＋ New Manager's Launch & select (and Enter in its name): the ordinary launch; once accepted, Dan's paragraphs went with
+// its first message, so their box empties (a refusal reopens the form with them kept).
+async function launchNewManagerBox() {
+  const launched = await launchNewManager(), box = nm('claude-new-manager-added');
+  if (launched && nm('claude-new-manager-form')?.hidden && box) { box.value = ''; addedAlt.delete('manager'); paintAdded('manager'); }
+  return launched;
+}
+// ---- The words Dan adds when he starts a session: ↳'s reason and ＋'s paragraphs, each in its own box under the first
+// message, with the main box's Refine, After ---, ⋯ (📄 Paste MD, ↶ Undo Refine) and RA&S; the form's own launch is its
+// Send. One more ordinary host of the same Refine: the shared passage rule (passageOf), this editor's frozen target, its
+// context read and checks (buildContext, revalidateRefineTarget without the main draft), refineRequest and the page's
+// callWithRetry, as refine() uses them. The first message itself never goes to Refine. Ids: ‹prefix›-added, -refine, …
+const ADDED = Object.freeze({
+  sub: Object.freeze({prefix: 'claude-new-sub', send: 'claude-new-sub-send', what: 'the reason', start: 'Send', launch: () => launchNewSub()}),
+  manager: Object.freeze({prefix: 'claude-new-manager', send: 'claude-new-launch', what: 'your paragraphs', start: 'Launch', launch: () => launchNewManagerBox()}),
+});
+// Each box's running Refine ({ctrl, mode, chained}) and its one other version ({text, kind}: 'original' = before its last
+// applied Refine, ⋯ → Undo Refine; 'refined' = a result that came after an edit, or the refined text after Undo: Use Refine result).
+const addedRuns = new Map(), addedAlt = new Map();
+function addedNode(which, part) { return nm(ADDED[which].prefix + '-' + part); }
+function setAddedMenu(which, open = null) {
+  for (const name of ['more', 'ras']) {
+    const menu = addedNode(which, name + '-menu'); if (menu) menu.hidden = open !== name;
+    addedNode(which, name)?.setAttribute?.('aria-expanded', String(open === name));
+  }
+}
+// Its buttons follow its own run, as the main box's do: the pressed Refine or After --- reads Cancel, RA&S reads Cancel
+// while its chain refines, and otherwise RA&S shares the form's launch hold (renderNewManager) exactly as Send's.
+function paintAdded(which) {
+  if (!addedNode(which, 'added')) return;
+  const run = addedRuns.get(which), alt = addedAlt.get(which), held = !!nm(ADDED[which].send)?.disabled;
+  for (const [part, mode, label] of [['refine', 'refine', 'Refine'], ['after', 'break', 'After ---']]) {
+    const button = addedNode(which, part); if (!button) continue;
+    const mine = !!run && !run.chained && run.mode === mode;
+    button.textContent = mine ? 'Cancel' : label; button.disabled = !!run && !mine;
+  }
+  const ras = addedNode(which, 'ras');
+  if (ras) { ras.textContent = run?.chained ? 'Cancel' : 'RA&S'; ras.disabled = run ? !run.chained : held; }
+  const undo = addedNode(which, 'undo');
+  if (undo) { undo.hidden = !alt; undo.textContent = alt?.kind === 'refined' ? '✨ Use Refine result' : '↶ Undo Refine'; undo.disabled = !!run; }
+  if (run) setAddedMenu(which);
+}
+// The billed call's cost onto the editor's grand total and its words for the status line (note-editor.js spent, shared with
+// the note windows and Reply); without that module, the total alone.
+function addedSpent(res) {
+  const shared = globalThis.opcNoteEditor?.engine?.spent;
+  if (typeof shared === 'function') return shared(res);
+  globalThis.opcRefineTotal?.add(res?.cost);
+  return '';
+}
+// @beacon[
+//   id=opc-pane@refineAdded,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Refine of a session-start box (↳'s reason, ＋'s paragraphs; which = 'sub' | 'manager'), one more ordinary host of the main box's Refine: the shared passage rule (mode 'refine': the selection, else the whole box; 'break': After ---'s), this editor's frozen Send/Refine target and its context read (buildContext, the explicit no-context choice and the main box's refusals), revalidateRefineTarget without the main draft, refineRequest and the page's callWithRetry with a deadline of its own, the cost onto the grand total. The first message never goes to Refine; the main draft, its jobs and Send are never touched. Never read-only: a complete result applies only to an unchanged box (the words before it kept as ⋯ → Undo Refine, and in ↩ Originals), else it waits as ⋯ → Use Refine result. Its status goes to the form's own line; the pressed button reads Cancel (a second press cancels). chained = RA&S's Refine, its stops saying nothing was started. Resolves applied, cancelled, discarded, failed or refused.,
+// ]
+async function refineAdded(which, mode = 'refine', chained = false) {
+  const host = ADDED[which], box = addedNode(which, 'added'); if (!host || !box) return 'refused';
+  const running = addedRuns.get(which);
+  if (running) { running.ctrl.reason_ = 'user'; running.ctrl.abort(); return 'cancelled'; }
+  const stop = (text, error = true) => { newManagerStatus((chained ? 'Refine & ' + host.start + ' stopped · ' : '') + text + (chained ? ' Nothing started.' : ''), error); return 'refused'; };
+  if (state.backend === 'claude' && (state.targetValidationAbort || state.claudePendingSelection) && ls.get(K.nativeNoContext, 'false') !== 'true')
+    return stop('Connecting to the selected Manager; try again in a moment · your words are kept.', false);
+  const frozen = freezeRefineTarget();
+  if (frozen.backend === 'claude' && !frozen.target && !frozen.noContext)
+    return stop('Refine reads the selected Manager’s conversation as its context: select a Manager, or tick Refine without conversation context · your words are kept.');
+  const {full, a, b, usingSel, target, sinceBreak} = passageOf(box, mode === 'break');
+  if (!full.trim()) return stop('Nothing to Refine yet.', chained);
+  if (!target.trim()) return stop((sinceBreak ? 'Nothing after the last ---' : 'The selection is empty') + '; your words are kept.');
+  const p = getProvider(), model = getModel(p), apiKey = ensureKey(p);
+  if (!apiKey) return stop('Refine needs its key (⚙ Refine settings under the main box) · your words are kept.');
+  if (!retainOriginal(full, 'Refine of ' + host.what)) return stop('Your words could not be kept in ↩ Originals (browser storage), so Refine did not run · they stay in the box.');
+  const ctrl = new AbortController(), lead = chained ? 'Refine & ' + host.start + ' · ' : '', stopped = chained ? 'Refine & ' + host.start + ' stopped · ' : '';
+  ctrl.end = Date.now() + refineDeadlineMs();
+  addedRuns.set(which, {ctrl, mode, chained}); renderNewManager();
+  const what = sinceBreak ? 'the part after the last ---' : usingSel ? 'the selection' : host.what;
+  let outcome = 'failed';
+  try {
+    newManagerStatus(lead + 'Refining ' + what + '… reading its context');
+    const ctx = frozen.backend === 'claude' ? (frozen.noContext ? null : await buildContext(frozen, ctrl.signal)) :
+      (frozen.target ? (await refreshContext(false)) : null);
+    await revalidateRefineTarget(frozen, ctrl.signal, ctx, false);
+    if (ctrl.signal.aborted) throw Object.assign(new Error('Refine canceled.'), {userCanceled: true});
+    const request = refineRequest(full, a, b, usingSel, ctx);
+    newManagerStatus(lead + 'Refining ' + what + ' via ' + PROVIDERS[p].label + ' · ' + model +
+      (ctx ? ' · with ' + (frozen.target?.title ? frozen.target.title + '’s' : 'its') + ' conversation, ' + kb(ctx.bytes) : ' · without conversation context'));
+    const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, refineCacheKey(frozen)), think = getThink();
+    if (ctrl.signal.aborted) throw Object.assign(new Error('Refine canceled.'), {userCanceled: true});
+    await revalidateRefineTarget(frozen, ctrl.signal, ctx, false);
+    const cleaned = (res.text || '').replace(/\s+$/, '');
+    if (!cleaned.trim()) throw incompleteResponse('empty text');
+    const paid = addedSpent(res), next = full.substring(0, a) + cleaned + full.substring(b);
+    if (box.value !== full) {
+      // Edited while it ran: the edits stay, and the finished result waits in ⋯.
+      addedAlt.set(which, {text: next, kind: 'refined'});
+      newManagerStatus(stopped + 'Refined, but ' + host.what + ' changed meanwhile: your edits stay, and the result waits in ⋯ → Use Refine result' + paid + (chained ? '. Nothing started.' : '.'), true);
+      outcome = 'discarded';
+    } else {
+      box.value = next; addedAlt.set(which, {text: full, kind: 'original'});
+      try { if (b === full.length || sinceBreak) box.setSelectionRange(next.length, next.length); else box.setSelectionRange(a, a + cleaned.length); } catch (_) { /* not focusable */ }
+      newManagerStatus(lead + '✨ Refined ' + what + paid + (chained ? ' · starting…' : ' · ⋯ → Undo Refine puts back your words; ' + host.start + ' when ready.'));
+      outcome = 'applied';
+    }
+    const warn = opcRefineCore.thinkingReminder(think), line = nm('claude-new-status');
+    if (warn && typeof line?.ownerDocument?.createElement === 'function') { const note = line.ownerDocument.createElement('span'); note.className = 'think-warn'; note.textContent = warn; line.append(note); }
+  } catch (err) {
+    if (err.userCanceled || ctrl.signal.aborted) { newManagerStatus(lead + 'Refine cancelled · your words are kept' + (chained ? '. Nothing started.' : '.')); outcome = 'cancelled'; }
+    else if (err.status === 401 || err.status === 403) { ls.del(K.key[p]); newManagerStatus(stopped + 'API key rejected (' + err.status + '): cleared; Refine again to enter it · your words are kept' + (chained ? '. Nothing started.' : '.'), true); }
+    else newManagerStatus(stopped + 'Refine failed: ' + err.message + ' · your words are kept' + (chained ? '. Nothing started.' : '.'), true);
+  } finally {
+    addedRuns.delete(which); renderNewManager();
+  }
+  return outcome;
+}
+// @beacon[
+//   id=opc-pane@refineAddedAndSend,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=RA&S of a session-start box: its menu's Refine, then Send (passage 'refine') or After ---, then Send ('break') runs refineAdded chained and, only when that Refine applied its result, the form's own launch (↳: launchNewSub; ＋: launchNewManagerBox), which starts the new sub-session or Manager with the first message and the refined words; never the main box's Send or the composer's selected conversation. Refine's stops start nothing; a launch held meanwhile (another launch, a Send or the main box's Refine) starts nothing and says so. One pane-activity lease spans both steps.,
+// ]
+async function refineAddedAndSend(which, passage = 'refine') {
+  if (await refineAdded(which, passage, true) !== 'applied') return;
+  if (nm(ADDED[which].send)?.disabled) return newManagerStatus('Refined; nothing started: another launch, Send or Refine holds ' + ADDED[which].start + ' · press it once that is done.', true);
+  return ADDED[which].launch();
+}
+// ⋯ → Undo Refine or Use Refine result: the box and its other version change places, as a draft chip's menu swaps them.
+function swapAdded(which) {
+  const box = addedNode(which, 'added'), alt = addedAlt.get(which);
+  if (!box || !alt || addedRuns.has(which)) return;
+  addedAlt.set(which, {text: box.value, kind: alt.kind === 'original' ? 'refined' : 'original'});
+  box.value = alt.text; paintAdded(which);
+  newManagerStatus(alt.kind === 'original' ? 'Undo Refine: your words from before it are back; ⋯ → Use Refine result brings the refined text back.' : 'The refined text is back; ⋯ → Undo Refine puts back your words.');
+}
+// The main box's shortcuts, heard in this box (the sessions frame's own keys never reach the editor's): Alt+R Refine,
+// Ctrl+Alt+Shift+R RA&S's Refine, then Send, Ctrl+Enter / Ctrl+Alt+Shift+Enter / Shift+F11 / F4 the form's Send; Escape closes its pop-up.
+function addedKey(which, e) {
+  const sendKey = (e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey) || (e.key === 'Enter' && e.ctrlKey && e.altKey && e.shiftKey)
+    || (e.key === 'F11' && e.shiftKey) || (e.key === 'F4' && !e.ctrlKey && !e.altKey);
+  const rasKey = e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && (e.code === 'KeyR' || /^(r|R)$/.test(e.key));
+  const refineKey = e.altKey && !e.ctrlKey && /^(r|R)$/.test(e.key);
+  if (e.key === 'Escape' && [addedNode(which, 'more-menu'), addedNode(which, 'ras-menu')].some(m => m && !m.hidden)) { e.preventDefault(); e.stopPropagation?.(); return setAddedMenu(which); }
+  if (!sendKey && !rasKey && !refineKey) return;
+  e.preventDefault(); e.stopPropagation?.();
+  if (sendKey) { const send = nm(ADDED[which].send); if (send && !send.disabled) send.click(); }
+  else if (rasKey) { setAddedMenu(which); if (!addedNode(which, 'ras')?.disabled && !addedRuns.has(which)) void refineAddedAndSend(which, 'refine'); }
+  else void refineAdded(which, 'refine');
+}
+// The two boxes' buttons, menus and keys (wireNewManager, once per sessions-frame load). A press on them never takes the
+// focus from the box, so dictation keeps landing there.
+function wireAdded() {
+  for (const which of Object.keys(ADDED)) {
+    const node = part => addedNode(which, part), box = node('added'); if (!box) continue;
+    for (const part of ['refine', 'after', 'more', 'ras', 'ras-refine', 'ras-break', 'paste', 'undo']) node(part)?.addEventListener?.('pointerdown', e => e.preventDefault());
+    if (node('refine')) node('refine').onclick = () => void refineAdded(which, 'refine');
+    if (node('after')) node('after').onclick = () => void refineAdded(which, 'break');
+    if (node('more')) node('more').onclick = () => setAddedMenu(which, node('more-menu')?.hidden === false ? null : 'more');
+    if (node('ras')) node('ras').onclick = () => addedRuns.get(which)?.chained ? void refineAdded(which) : setAddedMenu(which, node('ras-menu')?.hidden === false ? null : 'ras');
+    for (const [part, passage] of [['ras-refine', 'refine'], ['ras-break', 'break']]) if (node(part)) node(part).onclick = () => {
+      setAddedMenu(which); if (!node('ras')?.disabled && !addedRuns.has(which)) void refineAddedAndSend(which, passage);
+    };
+    if (node('paste')) node('paste').onclick = () => { setAddedMenu(which);
+      return typeof opcPasteMarkdown === 'object' ? opcPasteMarkdown.paste(box, {status: (text, kind) => newManagerStatus(text, kind === 'err')}) : newManagerStatus('📄 Paste MD is unavailable: reload the page', true); };
+    if (node('undo')) node('undo').onclick = () => { setAddedMenu(which); swapAdded(which); };
+    box.addEventListener('keydown', e => addedKey(which, e));
+    // A press anywhere else in the frame closes this box's pop-up.
+    box.ownerDocument?.addEventListener?.('pointerdown', e => {
+      if ([node('more-menu'), node('ras-menu')].some(m => m && !m.hidden) && !e.target?.closest?.('#' + ADDED[which].prefix + '-more, #' + ADDED[which].prefix + '-more-menu, #' + ADDED[which].prefix + '-ras, #' + ADDED[which].prefix + '-ras-menu')) setAddedMenu(which);
+    }, true);
+    paintAdded(which);
+  }
 }
 // A first message that could not go out: a Sendable draft, never over Dan's existing words.
 function openingNotSent(text, why, kind='err', label='First message not sent') {
@@ -3076,9 +3304,11 @@ async function controlClaude(operation,value) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Target-discriminated ordinary Send of one draft by id: integrated OpenCode Managers journal one steer and exact receipts, Claude and legacy OpenCode retain their adapters. Reply automatic Sends alone wait on state.sending and the existing same-conversation pending predicate before this same path, woken by renderTarget and its existing receipt polling. The staged text/page and selected conversation/explicit target actions must stay unchanged while waiting; an earlier Send reconnecting that same Manager may advance its generation. Duplicate taps cannot send that waiting id twice. No new poll or persisted queue; reload keeps the staged chip. Manual Send and main-box RA&S keep their stops; Reply still chooses its destination at handoff not activation. Legacy completion returns focus unless a reply view covers the box.,
+//   comment=Target-discriminated ordinary Send of one draft by id: integrated OpenCode Managers journal one steer and exact receipts, Claude and legacy OpenCode retain their adapters. Reply automatic Sends alone wait on state.sending and the existing same-conversation pending predicate before this same path, woken by renderTarget and its existing receipt polling. The staged text/page and selected conversation/explicit target actions must stay unchanged while waiting; an earlier Send reconnecting that same Manager may advance its generation. Duplicate taps cannot send that waiting id twice. No new poll or persisted queue; reload keeps the staged chip. Manual Send and main-box RA&S keep their stops; Reply still chooses its destination at handoff not activation. Legacy completion returns focus only while unchanged and uncovered by Reply or either note host. A Refine & Send continuation passes the focus witness captured when Refine started and does not recapture a newer field as permission to return to the transcript. Native Claude and integrated OpenCode adapters still have no focus return.,
 // ]
-async function send(which, automatic = false) {
+async function send(which, automatic = false, chainFocus) {
+  const chained = chainFocus !== undefined;
+  let focused = chained ? chainFocus : document.activeElement;
   if (automatic && (!drafts || !drafts.get(which))) return; // never fall back to the main box for a removed staged reply
   // A click or a key passes its event: the draft is then the box's; RA&S passes the id of the draft it refined.
   const draftId = drafts ? (typeof which === 'string' && drafts.get(which) ? which : drafts.activeId()) : null;
@@ -3127,6 +3357,7 @@ async function send(which, automatic = false) {
   let draftSavedAtSend = true; if (!drafts || draftId === drafts.activeId()) { clearTimeout(draftTimer); draftSavedAtSend = saveDraft(); }
   state.sending = true;
   $('send-btn').disabled = true;
+  if (!automatic && !chained) focused = document.activeElement; // ordinary Send has not awaited yet; its disable may blur the button
   try {
     try {
       const active = (await oc('GET', '/api/session/active')).data || {};
@@ -3160,7 +3391,7 @@ async function send(which, automatic = false) {
     setTimeout(() => refreshContext(false), 1500);
   } catch (e) {
     status('send failed: ' + e.message + ' (the text is still in the box)', 'err');
-  } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; if (!windowOverBox()) box.focus(); }
+  } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; if (!windowOverBox() && document.activeElement === focused) box.focus(); }
   } finally { if (automatic) replySends.delete(draftId); }
 }
 
@@ -3168,18 +3399,33 @@ async function send(which, automatic = false) {
 //   id=opc-pane@refineAndSend,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): one refine('send', passage) of 'refine' (the selection or everything) or 'break' (After ---'s: the selection, else the text after the last --- line, else everything) and, only when it applied its result, the ordinary send() of THAT draft whole (by id, even after the box moved to another draft), dispatched as Send always is (native Claude, an OpenCode Manager, or the legacy adapter with its own existing prompts). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. One send lease spans both steps; the button follows Send's availability (renderTarget).,
+//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): one refine('send', passage) of 'refine' (the selection or everything) or 'break' (After ---'s: the selection, else the text after the last --- line, else everything) and, only when it applied its result, the ordinary send() of THAT draft whole (by id, even after the box moved to another draft), dispatched as Send always is (native Claude, an OpenCode Manager, or the legacy adapter with its own existing prompts). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. One send lease spans both steps; the button follows Send's availability (renderTarget). The following Send keeps the focus witness captured when Refine started, so a field chosen while Refine waited is not treated as Send's own unchanged permission.,
 // ]
 async function refineAndSend(passage) {
   // The draft it began on is the one it sends, even after the box moved to another draft meanwhile.
   const id = drafts ? drafts.activeId() : undefined;
-  if (await refine('send', passage) === 'applied') await send(id);
+  const chainFocus = {};
+  if (await refine('send', passage, chainFocus) === 'applied') await send(id, false, chainFocus.element);
 }
 // RA&S's pop-up, the phone's kind: a click on RA&S opens its two choices (while a Refine runs that click cancels it, as
 // before); a choice runs refineAndSend at once if RA&S is available, as the button itself would. A click outside, Escape
-// or RA&S again closes it.
+// or RA&S again closes it. One of the two menus under the box at a time.
 function setRasMenu(open) {
   $('ras-menu').hidden = !open; $('refine-send-btn').setAttribute?.('aria-expanded', String(open));
+  if (open && $('more-menu')) setMoreMenu(false);
+}
+// One RA&S choice, from its menu item or (Refine, then Send) Ctrl+Alt+Shift+R: the menu closes, and it runs only while RA&S is
+// available (Send's own hold), exactly as the item's click.
+function rasChoice(passage) {
+  setRasMenu(false);
+  if (!$('refine-send-btn').disabled) return refineAndSend(passage);
+}
+// ⋯ under the box, the same kind of pop-up (the phone's ⋯): 📄 Paste MD, 🗨 Teams break, ↩ last sent, ↩ originals and
+// ■ Interrupt, each its own button with its own handler and visibility rule. A choice, a click outside, Escape or ⋯ again
+// closes it.
+function setMoreMenu(open) {
+  $('more-menu').hidden = !open; $('more-btn').setAttribute?.('aria-expanded', String(open));
+  if (open && $('ras-menu')) setRasMenu(false);
 }
 
 // ---------------------------------------------------------------- settings UI
@@ -3360,7 +3606,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing editor's dictation/drafts and Reply host (including automatic-Send waits), backend-qualified Manager controls/recovery and global shortcuts; beside-Send held controls call each runtime's existing release owner through the shared explanation. Reply owns shortcuts while open. Dividers and storage revisions retain their existing behavior; tool reading/copy/resize never sends or refines.,
+//   comment=The existing editor's dictation/drafts and Reply host (including automatic-Send waits), backend-qualified Manager controls/recovery and global shortcuts (Send keys, Alt+R Refine, Ctrl+Alt+Shift+R RA&S's Refine then Send, not Alt+Shift+R, which a Chrome extension can hold before the page; Ctrl+M Teams break anywhere on the page); RA&S's menu and the ⋯ menu under the box (📄 Paste MD, Teams break, last sent, originals, Interrupt), one open at a time, closed by a choice, a click outside or Escape; beside-Send held controls call each runtime's existing release owner through the shared explanation. Reply owns shortcuts while open (the RA&S key is its Refine), and neither the RA&S key nor Ctrl+M reaches a box an Edit Note window covers. Dividers and storage revisions retain their existing behavior; tool reading/copy/resize never sends or refines.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -3389,7 +3635,10 @@ function wire() {
     },
     send(text, {automatic=false} = {}) {
       if (!drafts) throw new Error('drafts are unavailable on this page');
-      const d = drafts.stage(text); void send(d.id,automatic); return d.id;
+      const d = drafts.stage(text);
+      // Said once as its chip appears: it is its own draft, sent by id, so the box, ＋ and dictation cannot touch it (drafts.stage).
+      status('↩ Reply sending by itself from its ' + drafts.nameOf(d.id) + ' chip · the box is untouched: keep dictating, ＋ is safe', 'info');
+      void send(d.id,automatic); return d.id;
     },
     focus() { box.focus({ preventScroll: true }); } } });
   if (drafts) globalThis.opcReply?.shelf?.($('drafts'));
@@ -3399,10 +3648,19 @@ function wire() {
   if ($('older-manager-move')) $('older-manager-move').onclick = () => void moveToCurrentManager();
   if ($('refine-send-btn')) {
     $('refine-send-btn').onclick = () => state.refineAbort ? refineAndSend() : setRasMenu($('ras-menu').hidden);
-    for (const [id, passage] of [['ras-refine', 'refine'], ['ras-break', 'break']])
-      $(id).onclick = () => { setRasMenu(false); if (!$('refine-send-btn').disabled) return refineAndSend(passage); };
-    document.addEventListener('pointerdown', (e) => { if ($('ras-menu').hidden === false && !e.target?.closest?.('#ras-menu, #refine-send-btn')) setRasMenu(false); }, true);
+    for (const [id, passage] of [['ras-refine', 'refine'], ['ras-break', 'break']]) $(id).onclick = () => rasChoice(passage);
   }
+  if ($('more-btn')) {
+    $('more-btn').onclick = () => setMoreMenu($('more-menu').hidden);
+    $('more-menu').addEventListener('click', () => setMoreMenu(false), true);  // a choice closes it, then runs as its button always did
+    $('paste-md-btn').onclick = () => typeof opcPasteMarkdown === 'object' ? opcPasteMarkdown.paste(box, { status })
+      : status('📄 Paste MD is unavailable: reload the page', 'err');
+  }
+  document.addEventListener('pointerdown', (e) => {
+    const outside = (menu) => !e.target?.closest?.(menu);
+    if ($('ras-menu')?.hidden === false && outside('#ras-menu, #refine-send-btn')) setRasMenu(false);
+    if ($('more-menu')?.hidden === false && outside('#more-menu, #more-btn')) setMoreMenu(false);
+  }, true);
   $('restore-btn').onclick = () => {
     const last = ls.get(K.lastSent);
     if (drafts) {  // a draft of its own, so no draft (and no running Refine or Send) is touched
@@ -3461,19 +3719,33 @@ function wire() {
     const sendKey = (e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey)          // Ctrl+Enter
       || (e.key === 'Enter' && e.ctrlKey && e.altKey && e.shiftKey)                       // Ctrl+Alt+Shift+Enter (ULTIMATE ULTIMATE)
       || (e.key === 'F11' && e.shiftKey) || (e.key === 'F4' && !e.ctrlKey && !e.altKey);  // Shift+F11 (AHK) / F4
-    const refineKey = e.altKey && !e.ctrlKey && /^(r|R)$/.test(e.key);
+    const refineKey = e.altKey && !e.ctrlKey && /^(r|R)$/.test(e.key);  // Alt+R (Alt+Shift+R and Caps Lock's Alt+R too)
+    // Ctrl+Alt+Shift+R: RA&S's Refine, then Send. Not Alt+Shift+R: Chrome hands an extension's command its key before the
+    // page (Obsidian Web Clipper's reader holds Alt+Shift+R in Dan's profile), and no extension may take a Ctrl+Alt key.
+    const rasKey = e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && (e.code === 'KeyR' || /^(r|R)$/.test(e.key));
+    const teamsKey = e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && /^(m|M)$/.test(e.key);
     // The reply view owns the screen: this page's shortcuts are its, and nothing below this line, now or later, reaches the box it covers.
+    // The RA&S key is its ✨ Refine there, as Alt+R (its RA&B and its pills' RA&S each offer several choices).
     if (globalThis.opcReply?.isOpen?.()) {
-      if (sendKey || refineKey) { e.preventDefault(); globalThis.opcReply.shortcut(refineKey ? 'refine' : 'go'); }
+      if (sendKey || refineKey || rasKey) { e.preventDefault(); globalThis.opcReply.shortcut(refineKey || rasKey ? 'refine' : 'go'); }
       return;
     }
+    // An Edit Note window hears its own keys first (note-editor.js; the RA&S key is its ✨ Refine); none reaches the box it covers.
+    if (rasKey && windowOverBox()) { e.preventDefault(); return; }
     if (e.key === 'Escape' && $('view-sheet')?.hidden === false) { e.preventDefault(); closeViewSheet(); return; }
     if (e.key === 'Escape' && $('ras-menu')?.hidden === false) { e.preventDefault(); setRasMenu(false); return; }
+    if (e.key === 'Escape' && $('more-menu')?.hidden === false) { e.preventDefault(); setMoreMenu(false); return; }
+    // Ctrl+M anywhere on this page opens the Teams break for the box (in the box itself teams-break.js has already opened it),
+    // never for a box a Reply or Edit Note window covers.
+    if (teamsKey && !e.defaultPrevented && typeof opcTeamsBreak === 'object' && !windowOverBox()) {
+      e.preventDefault(); if ($('more-menu')) setMoreMenu(false); opcTeamsBreak.open($('transcript')); return;
+    }
     // Reading/copying/resizing a tool must never submit or refine dictation.
-    if ((sendKey || refineKey) && e.target?.closest?.('#tool-inspector, #inspector-outer-divider')) {
+    if ((sendKey || refineKey || rasKey) && e.target?.closest?.('#tool-inspector, #inspector-outer-divider')) {
       e.preventDefault(); return;
     }
     if (sendKey) { e.preventDefault(); send(); return; }
+    if (rasKey) { e.preventDefault(); rasChoice('refine'); return; }
     if (refineKey) { e.preventDefault(); refine(); }
   });
   wireSettings();
@@ -3505,12 +3777,21 @@ controlClaude = paneActivity('control', controlClaude);
 controlOpenCodeManager = paneActivity('control', controlOpenCodeManager);
 recheckClaudeSettings = paneActivity('control', recheckClaudeSettings);
 launchNewManager = paneActivity('launch', launchNewManager);
+refineAdded = paneActivity('refine', refineAdded);
+refineAddedAndSend = paneActivity('launch', refineAddedAndSend);  // one lease across its Refine and its launch
 sendOpening = paneActivity('send', sendOpening);
 sendOpeningOpenCode = paneActivity('send', sendOpeningOpenCode);
 moveToCurrentManager = paneActivity('send', moveToCurrentManager);
 resolveClaudeIncident = paneActivity('resolve', resolveClaudeIncident);
 
+// @beacon[
+//   id=opc-pane@main,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Starts the desktop editor and existing target recovery and polling. After saved-target validation, focuses the main draft only if no Reply or local/framed note covers it and focus has not moved since startup; no extra wait or focus owner.,
+// ]
 async function main() {
+  const focused = document.activeElement;
   wire();
   initializeClaudeJournal();
   await initializeTargetState();
@@ -3522,7 +3803,7 @@ async function main() {
   pollClaudeManager();
   setInterval(pollClaudeManager,2000);
   setInterval(() => { if (state.target && !state.refineAbort) refreshContext(false); }, 30000);
-  $('transcript').focus();
+  if (!windowOverBox() && document.activeElement === focused) $('transcript').focus();
   // Also allow a cold OpenCode page to switch to Claude while that service is
   // unavailable: all native timers are already running, and these are independent.
   if (state.backend !== 'claude') { void loadSessions(); void pollWatcher(); }

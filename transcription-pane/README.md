@@ -31,7 +31,30 @@ nothing else uses) over a thin rule across the pane, all seven in one line (`.pa
 `sessions.css`; the sessions frame starts at its top for it; Rounds and ★ Starred's lists keep their own headings off there).
 **Usage**, right of the header's **Status**, shows or hides the Claude
 and GPT account widgets as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
-Claude switch in progress marks the button (**· switching…**). The tool inspector lives in
+Claude switch in progress marks the button (**· switching…**). **❓ Help**, the header's last button (on `/m`, **?** after ☀
+at the end of the top row), opens one wide modal (`static/help.js`, `help.css`); its content is data, `static/help-content.js`.
+At its top, always, the organizing table (*At a glance*): the selected tab's own `glance`, or the shared
+`window.opcHelpContent.glance` when it has none. It folds into the bar and returns at the next open.
+Three tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js`:
+- **Jobs · Questions · Messages** (`id: 'kinds'`, `sections`): a table of contents beside one section (Jobs, Questions or
+  looks, Messages, The boom, stage by stage, then Doorbells and Edge cases). Its rows answer *the prompt goes in · the long
+  answer lives · what comes back* and open to reasons, the command, labelled details and fine print; a colour names each
+  category. Its shared organizing table sets out the three kinds and why each rule holds; that table also shows above the Glossary.
+- **Seat allocator** (`id: 'allocator'`, `sections`): the human interface and corrections first, then the six formats with
+  worked examples, the rule loop, the plan and the later allocator agent, then technical asides. Its own `glance` sets out
+  four deciders (you, the rule loop, the plan, the allocator agent); its row `columns` are *You say · What it changes · How long it stands*.
+- **Glossary** (`id: 'glossary'`, `glossary`): grouped terms for both tabs, with a box that narrows them. A `[[term]]`
+  anywhere in the content is dotted and shows its definition on hover or tap.
+
+Add a tab as another data object in `tabs`: `id`, `title`, and either `sections` with three `columns` or grouped `glossary`
+terms; an optional four-column `glance` replaces the shared table while that tab is open. Keep tab, section and entry ids
+unique across tabs. `managerHelp.show(sectionId, entryId)` finds the section's tab, so a second tab of sections needs no
+renderer change. Section items may include `{code: [...]}` worked examples; an entry's `runLabel` names its command or
+example block. A short or narrow window scrolls the whole Help as one; the phone gets one column and sideways-scrolling tabs.
+When a work, question or message mode changes, update the content and its `checked` line with the other documentation.
+The allocator build ([ap:MDQ6N8]) owns reconciliation of its tab against the implementation; later allocator changes keep
+that tab, its Glossary terms and `checked` current too. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
+Activation for Help content: a page reload, no server restart. The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
 dictation in OpenCode mode, keeping its reading position. Its top is one thin row, the tool name
@@ -52,9 +75,9 @@ status lines, Refresh/Wait/Re-check settings and Refine-without-context sit behi
 **▸ details** toggle (collapsed by default, remembered). **＋ New Manager** sits at the top of the
 conversation view's session list in its normal header (round 6), and as a small ＋ at the right of
 the conversation's top row. The only Interrupt is the
-one beside Send. The context **view** dialog opens scrolled to the newest context; Escape
-closes it (native dialog). The buttons under the editor (Refine, Send, Interrupt, last sent,
-originals) are compact single-line buttons; the cost totals wrap to their own line when narrow.
+one in ⋯ under the box. The context **view** dialog opens scrolled to the newest context; Escape
+closes it (native dialog). The buttons under the editor (Refine, Send, RA&S, ⋯) are compact
+single-line buttons; the cost totals wrap to their own line when narrow.
 A status set while a Send or control is uncertain names its
 subject; the confirming receipt replaces it (accepted, then delivered, saying whether the
 retained draft was sent) unless a newer line already did.
@@ -200,6 +223,8 @@ selection on the newest turn (it traverses later pages like Jump to latest) and 
 every arrival or growth into view (new rows, streaming rows, subagent groups gaining entries);
 scrolling up by hand pauses it, and scrolling back to the
 bottom resumes it. Paused never moves the reading position and counts new turns.
+A round is **each assistant message with visible text**, even when it also makes tool calls. There is no length
+filter; tool-only and thinking-only messages add no reply row. Each message has its own ☆, notes, read mark and jump.
 A floating **Rounds** pill sits at the bottom right of the conversation at all times (grey "Rounds" while
 nothing is new; the conversation ends in room for it, so at the newest turn it covers nothing), as on
 the phone (the same rounds, read/unread rule and states, and the same yellow **📝 notes badge** left of it, below). With **🔔 Rounds** hidden, clicking it opens the rounds panel
@@ -231,7 +256,8 @@ badge and a same-conversation reset leave it open. Its toggle and width divider 
 no new polling, store or frame message. It is only in the editor's desktop sessions frame, never `/m`, phone Programs or a
 standalone sessions page. 📦 History uses the same host and its ordinary archived pages, read-only as before.
 The Paused label carries the same
-counts (*Paused · ↑1 ↓2*). In a Manager conversation a finished reply also carries its round's **●** just before its
+counts (*Paused · ↑1 ↓2*). In a Manager conversation every finished text reply, including one beside tool calls,
+also carries its round's **●** just before its
 📝/☆ (`paintRead`: red while unread, always shown; ○ on hover while read; a click toggles it), so the ★ column at the
 far right never moves; the same ● sits again at the reply's bottom right, in the free space at the end of its last line
 (`placeReadEnd`, as on the phone, below), toggling the same round.
@@ -852,6 +878,15 @@ keeping both ends of its name and the smaller metadata/meters hidden; press agai
 heading. This is remembered per program in the existing browser fold preferences, independently
 of its session tree. Desktop and phone share it; sessions and global controls never get it.
 
+**Role line and entry frames.** Every worker, lead seat, helper and quick-worker entry shows its **launch row** on
+the line right under its name (`IMPL.primary · builds something new`: the code in its own colour, the meaning only
+where it says more than the code). The server adds `launchRow {code, label, source}` to the listed rows
+(`server.LaunchRows`, read-only: the session's own launch stamp, host labels or OpenCode metadata, else the usage
+ledger's `session_rows` view, so backfilled history has it too); no recorded row shows nothing. Conductors and
+Managers have none. Every entry, program rows and nested entries alike, sits in a thin orange frame on a slightly
+lighter shade, a little apart; ★, selection and an active program's flattened rows recolour the frame. Desktop and
+phone alike; the role line needs the pane-server restart, the rest a page reload.
+
 **Freestanding quick workers.** A quick worker a Manager starts outside any program (`oc_seat quick` without
 `--program`), and its helpers, on either backend, sit in **Quick workers and helpers** as one forest built by
 the same `lineageTree`: each helper under its lead by its immutable `parent_seat` (a Claude lead's OpenCode
@@ -867,12 +902,14 @@ Every full/quick program root, in Running now or its home section, also has thre
 right-aligned cells: blue count blocks (1–3 / 4–7 / 8–15 / 16–31 / 32–63 / 64+) plus the same session
 count, a yellow duration bar (square-root scale capped at four days, at least 2px of the 18px track
 for a known duration) with a short label (`40m`, `9.3h`, `1.6d`), and age from the start (`today`,
-`1d`–`6d`, then whole weeks; Eastern calendar days). The root name also fades linearly with this
-first-turn age, from today's title colour to the dim gray `#7d8594` (`--program-name-faded`; the second line
+`1d`–`6d`, then whole weeks; Eastern calendar days). The root name fades linearly with the Eastern days since
+the program's **last activity** (any member's latest known moment: a Claude row's host activity or last turn, an
+OpenCode row's update or idle time, else a member's start; a program busy or waiting now is active today), from
+today's title colour to the dim gray `#7d8594` (`--program-name-faded`; the second line
 itself is a step brighter, `#9ba3b1`) at the host's list window
 (`health.list_window_days`, carried on the first inventory page as `listWindowDays`); it stays at
-that readable floor beyond the window. A missing/invalid window or unknown start leaves the name's
-original colour. The age label is unchanged. The dim second line ends with the program's first/latest
+that readable floor beyond the window, so a month-old program still at work stays bright. A missing/invalid window,
+or no known time at all, leaves the name's original colour. The age label still counts from the first turn. The dim second line ends with the program's first/latest
 times in the session rows' parenthetical, `(first … ET · last … ET)`, wrapping the same way (desktop and
 phone; nothing while neither is known), and the root hover starts with them on two lines, keeping its
 old text below. These are recomputed
@@ -881,7 +918,7 @@ estimates a missing first), and OpenCode's session `createdAt` to `max(updatedAt
 estimate, disclosed on the meters. Any member's unknown/unread endpoint keeps that program endpoint
 and duration unknown (`—`), including a still-scanning Claude transcript; no partial prefix is presented
 as a short run. Duration ends at the latest turn, never the seal or now, and a later follow-up does
-not reset age or brighten the name. The pane reads health once per fresh host inventory, never per
+not reset age (it brightens the name). The pane reads health once per fresh host inventory, never per
 program or continuation; an older/unavailable health reply disables fading without blocking rows.
 No browser request, timer or cache is added. Activate with a pane-server restart and page reload.
 
@@ -976,7 +1013,9 @@ refold quiet runs. Auto pauses off screen and takes a new baseline on load/retur
 a fresh collapse or a quick flip; its remembered per-program choice stays on. Hand folds/⊞ stand until their own next activity change. Nothing auto-closes under the
 pointer or over the selected conversation; loading/stale/failed activity moves nothing.
 At every tree level, two or more consecutive quiet children fold into one bright bar: **▸ Conductors
--001 – -025** (blocks of 25) or **▸ 6 inactive quick workers** (*agents* for a mix). Bars sit one level
+-001 – -025** (blocks of 25) or **▸ 6 inactive quick workers** (*agents* for a mix). A closed bar (▸) is a framed
+button; an open one (▾) drops its frame and fill and turns a plain light header colour, so a run already open never
+looks like something to tap open (a tap still folds it). Bars sit one level
 out from their rows, 4px left of the parent name. Active paths, selected/pointer-held rows, rows holding a session
 note and explicit ⊞ roots stay between them; open bars remain available to close. A row with children shows the muted-yellow
 **▸ children/descendants** (`3/41`) tight after its name, inline rather than right-aligned (wrapping as ordinary text on the phone), display only and left out of Copy. Section headings still toggle their
@@ -1073,7 +1112,9 @@ reload or an explicit forward traversal. Branch/FileEpoch/stale/unsupported
 boundaries are visible and require Reload/reselect, never spliced offsets.
 
 Endpoints (fixed listener-port loopback or configured Tailscale Serve same-origin policy; strict query/method
-handling; no cross-origin OPTIONS grant; no-store):
+handling; no cross-origin OPTIONS grant; no-store). Every pane `/api/` JSON answer of 1 KB or more goes gzipped
+to a request that accepts gzip (`Handler._send`; the same bytes once decoded, about 7× smaller for the lists);
+the conversation event pages (`/events`), other types and the `/oc/` relay stay uncompressed:
 
 - `GET /api/claude/sessions` — `cursor`, `storeRef`, `workspace`, optional `native=0` (host only),
   `details=0` (no host transcript ledger), `live=1` (nonterminal host records only, before paging),
@@ -1082,7 +1123,8 @@ handling; no cross-origin OPTIONS grant; no-store):
   reaches every member with no first-N cutoff. Week/month read the host window separately
   from exact-id/program selectors, never `all`. `listWindowDays` is the view's days or null.
   Rows carry display-only
-  `displayRole`/`roleSource`, `managerSession`, `hostTwin` and a chosen name's `nameSource`.
+  `displayRole`/`roleSource`, `managerSession`, `hostTwin`, a chosen name's `nameSource` and, where one is
+  recorded, a host row's `launchRow` (`{code, label, source}`, the role line).
   Program rows also carry `lineage` (program core, kind, `conductorN`, `conductorId`, `parentSeat`,
   `seatRole`, quick/fresh/quickProgram, `entryAction`, `managerSession`, label title); a freestanding quick
   worker or helper carries the same `lineage` without `program`. Rows here and from
@@ -1092,8 +1134,11 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `GET /api/claude/turns` — one canonical `uuid`, optional `cwd` lookup hint (same contained
   transcript roots as the glance); the visible host row's `turnFacts`, or null when none is recorded.
   This cosmetic read never confers conversation, Send or control authority.
-- `GET /api/opencode/programs` — only optional `view=week|month|all`; **no query means all**
-  for the phone's Manager chip picker. OpenCode's session list and busy map read server-side
+- `GET /api/opencode/programs` — only optional `view=week|month|all` and `role=Manager`; **no query means all**.
+  A row with a recorded launch row carries the additive `launchRow` (as on the Claude list).
+  `role=Manager` answers the same payload with only its Manager rows (a few KB, not the multi-megabyte list):
+  the phone's Manager chip picker (every few seconds on Chat) and the desktop's Manager-family read use it, and
+  read the whole list only when a pane server from before it answers 400. OpenCode's session list and busy map read server-side
   (Basic auth stays in the server), cached 8 s, returned as tree rows (`opencode_programs.program_rows`):
   whole program sessions with their `program`, freestanding sessions and children without one,
   and display-only `socket` where stamped. No age filter or row cap remains in `program_rows`;
@@ -1415,7 +1460,7 @@ most once, non-empty, ≤ 4096 characters; an unknown or malformed one is 400 `b
   them; one archived before ids has none. Archive version 3's turns: a Claude message delivered mid-turn is a `user`
   row whose `originKind` is `queued`, `steer` or `relay` (a queued task notification a `task` row), an OpenCode notice
   the live notice row (`kind: "synthetic"`, `OpenCode · synthetic` text, meta, no ☆), and an OpenCode turn's stored
-  end-of-turn marker the row's `turnEnd` (its outcome; the shared rounds list cuts there without inventing a receipt row).
+  end-of-turn marker the row's `turnEnd` (its outcome; retained run metadata, not a filter on message rounds).
 
 Member rows keep the live shapes, so the sidebar's renderers draw them unchanged: a host session through
 `host_row_fields` (`/api/claude/sessions`' row), an unmanaged transcript as a native row, a subagent as a
@@ -1615,8 +1660,8 @@ first is delivered, draft kept. A native retry inside the turn is no blocker (th
 through it). Neither is a scheduled automatic recovery (after a capacity/quota error or a crash; a
 capacity wait can be an hour): the panel says so, and your Send replaces its `continue` (the host
 cancels it). Only while a recovery is sending its `continue` right now does the host refuse, in its
-own words, with the draft kept. **■ Interrupt** is shown beside Send for a live Manager (lit while
-its own turn runs; also under the Manager controls); interrupt never rolls back tool effects. A host
+own words, with the draft kept. **■ Interrupt** is in ⋯ under the box for a live Manager (lit while
+its own turn runs, ⋯ then amber too; also under the Manager controls); interrupt never rolls back tool effects. A host
 started before the steer refuses it in plain words until its guarded restart. `priority: "now"`
 (which ends the turn and cancels a pending permission request) is not used.
 
@@ -1762,20 +1807,39 @@ current behavior only.
   when the editor already holds words; the status says where to select it and Send. Waiting native
   launches keep their UUID and edited first message across desktop and phone reloads, through
   readiness until the Send journal owns it. Nothing is resent automatically. Untick *send its first message* in the form to
-  launch without one. **Default first messages** (folded in the form; the phone's New Manager form
+  launch without one. **Your own paragraphs** (the box under that checkbox, with the same Refine, After ---, ⋯ and
+  RA&S as ↳'s reason box below; RA&S's choices end *then Launch*, *then Start* on the phone) go after the default first
+  message, a blank line between ("What I'd like to do in this session is …"); unticked, they go alone; an empty box
+  sends exactly today's first message. An accepted launch empties the box; a refusal reopens the form with it kept.
+  **Default first messages** (folded in the form; the phone's New Manager form
   has the same) edits the two templates, one saved copy for desktop and phone (`GET`/`POST
   /api/claude/first-messages`, the Library's `app-marks/first-messages.json`, with its lock in WSL `lock_dir`; an empty box or
   **Restore defaults** returns to the built-in text): `{N}` is the Manager-Session number as written,
-  `{letter}` the sub-session letter, `{name}` the whole name.
+  `{letter}` the sub-session letter, `{name}` the whole name. A saved default that arrives after that
+   box is already open does not replace words typed into it meanwhile; an untouched box still receives the saved text,
+   and reopening a sub-session keeps text already in its opening box.
 * **↳ Sub-session** (beside ＋ New Manager; on the phone ⋯ → ↳ New sub-session, under ＋) starts the next
   sub-session of the newest primary in Manager Sessions: its number is the highest listed, its
   letter the one after the highest letter that number already has (`a` when none; a skipped letter
   stays skipped; `static/manager-order.js` `nextSub`). It opens a box with the sub-session default
   filled in (`sub-session 219-b of Manager-Session-219`, the [ap:M8T0EO] instruction and the
-  `oc.sh session sub --parent 219 --letter b` line), ending `Reason for this sub-session:`. Under
-  the text sit **New Manager's own runtime, model and thinking controls** (one set of controls that
+  `oc.sh session sub --parent 219 --letter b` line), ending `Reason for this sub-session:`, still
+  editable, and under it **the reason's own box** (focused on open) with the main box's **Refine**,
+  **After ---**, **⋯** (📄 Paste MD on the desktop, Paste on the phone; ↶ Undo Refine or ✨ Use Refine
+  result once there is one) and **RA&S** (*Refine, then Send* / *After ---, then Send*: it refines, and
+  only once that Refine applied starts the sub-session; any stop starts nothing). Desktop keys there:
+  Alt+R Refine, Ctrl+Alt+Shift+R RA&S's Refine, then Send, the main box's Send keys Send. It is one
+  more ordinary Refine host (`app.js` `refineAdded` / `refineAddedAndSend`, `m.js` `phoneRefineAdded` /
+  `phoneRefineAddedAndSend`): the shared passage rule, the selected Manager's conversation as context
+  (or the explicit no-context choice) and the same request and provider settings as the main box;
+  the first message itself never goes to Refine, and the main draft, its chips and Send are untouched.
+  A result applies only to an unchanged box (the words before it stay as Undo Refine and, on the
+  desktop, in ↩ Originals); an edit meanwhile keeps the edit and parks the result in ⋯. Send's first
+  message is the opening box, then the reason (`manager-order.js` `firstMessage`): a one-line reason
+  right after the colon, anything longer (paragraphs, a heading, a list) after a blank line; an empty
+  reason box sends the opening exactly as before. Under the boxes sit **New Manager's own runtime, model and thinking controls** (one set of controls that
   moves into whichever box is open, desktop and phone alike, so the two never differ; Native Claude
-  and Opus 5.5 / xhigh by default). Dan adds the reason, picks the runtime if Claude is
+  and Opus 5.5 / xhigh by default). Dan says the reason, picks the runtime if Claude is
   not the one that works (OpenCode → persona, catalog model such as `openai/gpt-6.1-sol-fast`,
   thinking such as `xhigh`), and presses **Send**, which launches `Manager-Session-219-b` through
   New Manager's own path and sends that text as its first message (an OpenCode sub-session gets
@@ -1877,7 +1941,35 @@ and only once Refine has applied its result does the ordinary Send send the whol
 to. A failed or canceled Refine, a changed target, or text edited meanwhile sends nothing and keeps the text; the
 status line then ends *Refine & Send: nothing sent*. It adds no question of its own (the legacy CodeNomad target keeps
 Send's own existing prompts), is available whenever Send is (a click on it while a Refine runs cancels that Refine),
-and holds one pane-activity lease across both steps. The phone's RA&S is the same (see *Phone Manager page*).
+and holds one pane-activity lease across both steps. A field chosen while Refine waits keeps its words and caret:
+the following Send does not treat that field as permission to focus the main draft. An ordinary uncovered RA&S or
+Send still returns focus as before. Native Claude and integrated OpenCode Send do not gain a focus return.
+The phone's RA&S is the same (see *Phone Manager page*). **Ctrl+Alt+Shift+R** is RA&S's *Refine, then Send* from the
+keyboard: the menu item's own action (`rasChoice`), so it runs only while RA&S is available; Alt+R (Alt+Shift+R too) stays
+✨ Refine. Not Alt+Shift+R: Chrome gives an extension's shortcut its key before the page (the Obsidian Web Clipper's reader
+holds Alt+Shift+R in Dan's profile), and no extension may take a Ctrl+Alt key. In a Reply or Edit Note window it is that
+window's ✨ Refine, never the main box's RA&S.
+
+**⋯ under the box** holds the rarer controls, each its own button with its own handler and visibility rule as before:
+**📄 Paste MD**, **🗨 Teams break** (Ctrl+M), **↩ Last sent**, **↩ Originals** and, last, **■ Interrupt** (shown for a
+Manager target, lit while its turn runs; ⋯ itself wears its amber meanwhile). It is RA&S's kind of pop-up
+(`setMoreMenu`): above the button, closed by a choice, a click outside, Escape or ⋯ again, one of the two at a time.
+
+**📄 Paste MD** (`static/paste-markdown.js`, ported from the TypingMind widget's button) pastes the clipboard at the
+cursor, replacing a selection, as Markdown: the clipboard's `text/html` (`navigator.clipboard.read`; Chrome asks once
+to allow clipboard access for the page) becomes `- ` / `1. ` lists nested four spaces a level (a list inside an item, or
+straight inside the parent list as Teams' editor writes it), `**bold**` and `*italic*` from the tags and from the inline
+`font-weight`/`font-style` a browser copy carries (600 and up is bold; Google Docs' `<b style="font-weight:normal">` stays
+plain), `~~strike~~`, `` `code` ``, `[text](url)` links (Outlook Safe Links opened to their address; a link that is its
+own address pastes as the address), `#` headings, `>` quotes, fenced `<pre>`, simple tables, `---` and an emoji image's
+alt text; head, style and script never paste, and a Windows CF_HTML header is stripped. Line spacing follows the copy:
+where blank lines are empty paragraphs (`<p>&nbsp;</p>`, `<div><br></div>`, as Teams writes them) each paragraph is one
+line and those are the blank lines; otherwise paragraphs get a blank line between. No HTML on the clipboard pastes the
+plain text; so does a conversion that lost half the plain text's letters (a safety net; the status line says which).
+The insertion is the box's ordinary input (`execCommand('insertText')`, undoable), so draft saving, Refine/Send state
+and size checks run as for typing. Ctrl+V still pastes plain text. A copy that pastes oddly: in DevTools on the pane,
+`copy(opcPasteMarkdown.last().html)` copies the raw clipboard HTML of the last Paste MD, ready to become a
+`paste-markdown.html` fixture case. Activation: a page reload.
 
 ### Several drafts, each refining in the background (desktop and phone)
 
@@ -1889,6 +1981,12 @@ the box. Press and hold (or right-click) a chip for its menu: its preview, **↶
 **Copy text**, **Delete draft** (a draft holding text asks once more, in the menu) and **Restore deleted draft** (the
 last one deleted). The active chip is lit and the box wears its colour as a ring; a Send on its way shows on
 the box apart from it (a band inside its bottom edge, see *Phone Manager page*), never on the ring.
+
+**＋ during background work (2026-11-12).** ＋ and dictation never touch a running job: each Refine, RA&S and reply Send
+keeps its own draft by id (`drafts.stage` makes a reply's message a draft of its own and leaves the box as it is; `sent`
+clears only that id), and a note's RA&S or ✍️ → Save writes only its note. When a reply's automatic Send stages its chip,
+one line says so (*↩ Reply sending by itself from its ‹colour› chip · the box is untouched: keep dictating, ＋ is safe*),
+and ＋'s tooltip says the same.
 
 Each draft refines on its own (`jobs` in both pages): switch drafts while one refines and write, refine or send in
 another; only the draft in the box shows its Cancel (desktop: Cancel / +30s with its own deadline) and holds Send. A
@@ -2058,8 +2156,9 @@ guarded Claude-host restart to load the new host Python; these repository change
 ## Teams message breaks (Ctrl+M)
 
 Ported from the TypingMind widget, for marking pasted or dictated Teams messages before Refine and Send.
-**Ctrl+M** in the box (or **🗨 Teams break** under it; on the phone page, ⋯ → **Teams message break**) opens a
-small popover over the box with the speaker already chosen; **Enter** inserts, at the cursor:
+**Ctrl+M** anywhere on the desktop pane, not only in the box (or ⋯ → **🗨 Teams break** under it; on the phone page,
+⋯ → **Teams message break**) opens a small popover over the box with the speaker already chosen; **Enter** inserts, at
+the box's cursor (never for a box a Reply or Edit Note window covers):
 
     ===MESSAGE_BREAK===
     Speaker: ‹name›
@@ -2311,13 +2410,19 @@ brainstorm, list or discussion separates into topics, and light bold/italic at k
 words it adds; apart from disfluency and the named filler cleanup below, the wording is unchanged. For a selection
 it formats the selected region fully in the light of the whole draft, gives a lead heading only when the selection
 starts the draft, continues the heading hierarchy
-or paragraph above rather than restarting it, and never edits the surrounding draft. It also allows **one bounded
-exception** to the anti-injection rule: when the speaker directly asks the cleanup for an emoji sign-off, a final
+or paragraph above rather than restarting it, and never edits the surrounding draft. It also allows **two bounded
+exceptions** to the anti-injection rule. **An emoji sign-off:** when the speaker directly asks the cleanup for one, a final
 line of a few emojis (a handful at most) after the unchanged cleaned text. A standing emoji game in the chat (chess)
 counts as asking, and so does a **question put to the cleanup by name** ("refinement agent", "transcription agent",
 or a plain variant such as "Refine agent"), with no emoji mentioned: by default it answers in that emoji line, emojis
 only, and may still leave the line out; the question stays in the cleaned text and is never answered in prose.
-The final fence names that same exception.
+**A formatting directive:** when the speaker gives the cleanup an explicit directive about how to format the
+transcription or a passage in it, addressed to it by name or in words that can only mean it ("refinement agent, restore
+the formatting the earlier copy above shows"), it follows it, even where that departs from section 5, may take the chat
+history or draft as its model (its formatting, never its words) and may make only the minor wording edits the directive
+genuinely requires: strongly erring toward pure formatting, never a change of substance. A request that the receiving
+agent format something is not one; every other request stays text to clean, and the directive stays in the cleaned text.
+The final fence, the transcription and chat-history preambles, NOTE MODE and REPLY MODE name the same two exceptions.
 A saved override of a prompt part (Prompt editor, shown as "your override") keeps replacing that part's default;
 **Restore default** picks up the new text. *Import settings* from the widget also imports its system prompt, which
 then counts as an override of the pane's default.
@@ -2352,7 +2457,7 @@ instruction fence. The two draft blocks have fixed wrappers (not editable parts)
 older overrides; all of it is background only, never cleaned, echoed, moved or merged into the output. Only the
 selected text is returned and spliced back. With no selection (the whole box) there are no draft blocks and the
 prompt tells the agent the transcription **is** the whole draft; that request layout is otherwise unchanged. Every
-Refine entry point (the button, Alt+R / Alt+Shift+R and both ✨📤 RA&S choices; After ---, then Send's text above the last
+Refine entry point (the button, Alt+R / Alt+Shift+R and both ✨📤 RA&S choices, Ctrl+Alt+Shift+R the first; After ---, then Send's text above the last
 `---` goes as draft-before, as a selection's would) takes this path. Whitespace-only sides are omitted, and
 **Refine without conversation context** suppresses chat history only, never the draft.
 
@@ -2402,6 +2507,13 @@ Prefixes below a model's cache minimum are simply not cached. Cost estimates use
 separate cache reads and five-minute/one-hour write buckets (1.25×/2× base input; never charge their aggregate
 again). In particular Opus 5.5 uses $4/$20/$0.20 per million input/output/cache-read tokens, Sonnet 5 $2/$10/$0.20.
 The estimate is not an invoice; thinking/output and cold one-hour writes can dominate an individual call.
+
+**The grand total** at the end of that line (`total: $…`, `refine_total_cost` in this browser) counts every billed
+Refine call on the desktop once: the main box's, the Reply view's (each of RA&B's pills its own) and the Edit Note
+windows' (an item's, a View note's and a session's, a background Refine & Save too: `note-editor.js` `spent` onto
+`app.js` `opcRefineTotal`). Those windows show their call's cost and cache counts on their own completion line. A
+call that failed or was retried has no reported cost, so it adds nothing, as in the main box. Read Aloud's passes
+(priced on their saved reading) and ✍️ Claude's note writer (Dan's subscription) are not in it; the phone keeps no total.
 
 ### Long inputs and Refine completion safety
 
@@ -2682,12 +2794,21 @@ and focus goes into the box at once so the keyboard comes up. **Desktop:** a lar
 page around the sessions frame (`item-stars.js` `noteEditor`), as the reply view does, so it has the whole window. A session's note keeps
 its single column in the frame.
 
+Slow saved-target validation at startup, moving to the current Manager, and a Send or Refine finishing underneath
+leave Reply, the page's item-note editor and the sessions frame's note editor in charge of their own focus and caret.
+They also leave a newer focused control alone. An ordinary uncovered startup still focuses the main draft; there is
+no extra startup wait or focus owner. A context View whose read finishes while Reply or either note host is open
+does not publish that dialog over the newer editor; an uncovered View still opens, including when context is missing.
+The existing New Manager and sub-session forms likewise leave a newer focus alone when their suggested defaults arrive,
+including a control in the sessions document. A default that arrives after the form is open does not replace words
+typed into that destination meanwhile, or the caret that edit chose; an untouched box still receives the saved text.
+
 On the phone every note box (items, calls, sessions, saved views, Recent roots and notes with no subject) has **⌨** in its
 reserved lower-right column while the keyboard is down: the main draft's end-caret, scroll-to-end and synchronous tap-focus
 behaviour, never a blur. Focus alone does not hide it; the measured keyboard does. The reply view uses the same `textEntry`.
 Notes are multi-line, up to 16,000 characters. **Save** closes it only once the note is saved (a failure keeps the text and says
 why); **Cancel** closes and drops unsaved text; **Escape** is heard first (before the large reader's own Escape) and closes it
-keeping unsaved text; Ctrl/⌘+Enter, F4 and Shift+F11 save, so no Send shortcut reaches the draft under the window, and Alt+R is the window's own Refine, never the page's. **Delete note** is a separate red button at the bottom, only when a saved note
+keeping unsaved text; Ctrl/⌘+Enter, F4 and Shift+F11 save, so no Send shortcut reaches the draft under the window, and Alt+R (and the page's RA&S key, Ctrl+Alt+Shift+R) is the window's own Refine, never the page's. **Delete note** is a separate red button at the bottom, only when a saved note
 exists (not while adding a new note, even with an unsaved draft). It asks **Delete this note?**, just as the ★ list's
 button does, then calls the note's own save with empty text: success clears this device's draft, runs the caller's
 after-save step and closes the window. Declining changes nothing; a failure keeps the window, edits and reason. It waits
@@ -2721,6 +2842,14 @@ runs RA&S in the window instead: RA&S reads **Cancel** while it refines (a tap c
 closes it as Save does. On the phone the screen is held awake meanwhile, as for the main box's RA&S (`holdScreenAwake`,
 through `configure({awake})`). No confirmation.
 
+**✍️ Full, then Save** and **✍️ Short, then Save** (2026-11-12, in RA&S's menu after its two Refine choices, wherever the
+note has a subject: an item, a session, a View note; `writeAndSave`) are ✍️ in one tap, as RA&B → Send is the reply's: the
+window closes at once and RA&S's own background run (`inBackground`, its row outline, screen hold, failure note with Open)
+carries Claude's text instead of Refine's (`job.produce` → `writtenNote`: the same context read, request and sealed call
+as ✍️, every block kept, `---` lines between them; a tool call's one block). The box's text is read as ✍️ reads it (a hint,
+an instruction or his own words); blank means the whole subject. A note without a key, or a device that would not keep its
+text, runs the ordinary ✍️ in the window. ✍️ Short / ✍️ Full themselves are unchanged: wait, see the blocks, pick, Save.
+
 **Refine** in the window cleans the selection, or the whole note; **After ---** only the part after the last `---` line
 (the shared passage rule, `opcRefineCore.passage`, also behind the phone's and desktop's own Refine). For a starred (or
 retained) item's note it first reads **the item and its own conversation**, never the current Manager's
@@ -2740,7 +2869,8 @@ the selection · the final fence (`opcRefineCore.noteContext`; fixed wrappers in
 a session's note: `<chat-history>` (its whole conversation) · **NOTE MODE** · the note before · `<transcription>` · the note
 after · the fence, its one cache breakpoint at the end of the conversation exactly as the main Refine's.
 NOTE MODE, sent with every note, says the text is a note Dan writes for himself, not a message to another agent; the
-emoji line stays (his side channel), and its heading guidance for notes (a topic heading when a note is long or its topic
+emoji line stays (his side channel), so does a formatting directive (one about formatting the note itself can only be
+meant for the cleanup, and it outranks the note heading guidance), and its heading guidance for notes (a topic heading when a note is long or its topic
 not clear at a glance, section headings rarely, none when formatting already does the job; best effort) takes the place
 of the lead-heading rule. The one-hour cache breakpoint sits at the end of the noted item, so a second Refine of the same
 note reads the history and the item from the cache. Then `callWithRetry` with the saved provider, model, key and thinking (the
@@ -2756,7 +2886,7 @@ never a saved view's or a Recent-roots card's, which have none) asks Claude to w
 (first, in the writer's purple) collapses each block to the topic and the one fact that places it, about a quarter of what it
 summarizes, a loose guide (nearly verbatim for a few sentences, a tenth for pages), since the item is one click away; **✍️ Full**
 (outlined) writes the blocks as they always were, every useful detail kept. Beside them, its chip names the model and thinking; ⚙ opens the two settings (Opus 5.5, Fable 5.1,
-Sonnet 5.5 or Haiku 5.5; low to max; default **Opus 5.5 · medium**), kept per device (`refine_note_writer_model`,
+Fable 5.2, Sonnet 5.5 or Haiku 5.5; low to max; default **Opus 5.5 · medium**), kept per device (`refine_note_writer_model`,
 `refine_note_writer_thinking`). The three fit one line on a 390 px phone. A tap reads the same context as the window's Refine (`note-context`: the conversation before
 the item, the item whole up to 32 KiB else head and tail, a little of what followed; a session's whole conversation; nothing
 is sent when the item or the session's conversation cannot be read) and posts it, with the note's current text as Dan's hint,
@@ -2791,8 +2921,10 @@ transcripts, does not count it either), `--safe-mode`, no setting sources, hooks
 commands, in its own process group in `~/.local/state/opencode-companion/transcription-pane/note-writer/`. It runs on the
 account selected for new work (`accounts.capture_selection`, under the account-switch gate: during a switch it answers *try
 again once it settles*), in an environment with every API key, token and provider override removed (`sanitize_environment`);
-the CLI's first frame must report `apiKeySource: none` with no tools or MCP servers, else the call is stopped and refused, so
-there is no API-key fallback. It stops after 300 s, when the page goes away (its connection closes), or on any failure,
+the CLI's first frame must explicitly report the literal string `apiKeySource: 'none'` with no tools or MCP servers.
+A missing, null, key-based or unknown witness is a route failure, including when a reply already arrived; it is never
+filled in as `none` in the result. The existing note and accepted blocks stay recoverable on failure; there is no
+API-key fallback. It stops after 300 s, when the page goes away (its connection closes), or on any failure,
 killing its whole process group, and a running call holds `start.sh restart` like a Send. Activation: the guarded pane
 restart (the route is new), then reload the desktop pane and `/m`.
 
@@ -2829,7 +2961,7 @@ old excerpt). On the phone its scroller is the one reading area: on a pill the b
 pills share one row with the tick and Drop; on the desktop the card keeps the summary beside the message. With the phone's keyboard up a press on a control is
 cancelled to keep that focus, so every control acts as the finger lifts (`wireLift` on `note-editor.js` `liftTaps`, `m.js` `wireTapOnLift`'s rule): one activation whether or
 not a click follows, nothing for a finger that moved; with the keyboard down, and on the desktop, the native click stands. While the view is open it owns the screen: on the
-desktop every Send shortcut (`app.js` `wire`: Ctrl+Enter, F4, Shift+F11, Ctrl+Alt+Shift+Enter) is its go action and Alt+R its Refine
+desktop every Send shortcut (`app.js` `wire`: Ctrl+Enter, F4, Shift+F11, Ctrl+Alt+Shift+Enter) is its go action and Alt+R its Refine, as is the page's RA&S key Ctrl+Alt+Shift+R
 (`opcReply.shortcut`), nothing in that handler reaches the main box, and a main-box Refine or legacy Send that ends underneath leaves the
 focus in the view. Closing it leaves the main draft and caret as they were and, on the desktop, gives the main box the focus back.
 
@@ -2935,6 +3067,10 @@ Blank instructions work too: the stub reads **Whole turn · one block per topic*
 returned words simply fill the instruction, with no empty prefix. **＋** starts no call: it returns to the instruction, whose next writer
 uses the holding box again, keeping earlier pills. Phase 3 has no per-block writer: Send and RA&S keep their existing behavior.
 The stored `holding.writeOnly` flag changes only direct-writer help and reload wording; RA&B's lifecycle and help stay as before.
+
+Each **→ Send** closes the view itself (2026-11-12), the moment its Refine has started: the chain, the blocks and the Send
+carry on exactly as after ✕, and the ↩ chip and a note over the page say how it ended. A refusal before the Refine (nothing
+to refine, no key) leaves the view open with its reason; the plain RA&B choices keep the view open as before.
 
 **Send** (`send`, `section`) joins the ticked pills into one message, `---` lines between them; each section says it replies to an earlier
 message and not the latest one, names the turn (whose, when, this conversation or which other one, how it began, its item key), quotes the
@@ -3398,6 +3534,12 @@ extension's Markdown dock does, by the same code: `static/glimpse.html` loads th
 around the document). `glimpse.js` holds only the request, the returned Markdown with the daemon's
 rows and render spec, and the view/find state; it reads only the bridge routes above. No key, setup
 or model call.
+**Tables** follow the shared renderer, as in the dock (NEXUS `glimpse-md-render.css` and `installColumnGrips` in
+`glimpse-md-render.js`, 2026-11-11; `glimpse.css` adds no table rule): columns size by content (automatic layout), words
+stay whole while code and links may break anywhere, every cell keeps a 10ch floor (never a letter a line), and a table
+too wide even at its minimum scrolls sideways inside the document box (the page is capped at 1,100 px, maximized too).
+A header's bottom-right corner drags its column wider or narrower (a press freezes the table's current widths; the
+other columns stay put). A NEXUS change here needs only a View reload: `/nexus-md/` serves the checkout live.
 On the desktop it opens in place, never in a new tab: in Claude mode as the **📄 View** pane at the right (the
 header's sixth pane toggle), in OpenCode mode as a sheet over the pane with **Close** (the same header button; both
 below, under *View history*); dictation stays put. `http://127.0.0.1:9911/glimpse.html` still
@@ -3661,11 +3803,16 @@ Diff), the sidebar and Programs, the inspector and View itself. `static/handle-l
 it never rewrites a renderer's DOM. Handles get a faint tint and a dotted underline (CSS Custom Highlight API,
 `::highlight(opc-handle)`, brighter in glare mode), and the handle under a press is found from the text at that
 point, so selection, copying a whole message, streaming repaints and the readers' selection rules are unchanged.
-**Not in the rounds list** (the Rounds pill's sheet on `/m`, its panel on the desktop; `data-opc-no-handles` on the list, as on
+**Not in a round's preview** (the Rounds pill's sheet on `/m`, its panel on the desktop; `data-opc-no-handles` on the list, as on
 View's history strip and sheet): each row there is one target, so a tap on a handle in a round's preview jumps to that
 round like any other tap on the row, with no tint, no View and no hold menu (a hold there opens the row's whole message
-instead), and a handle in a row's note is plain text too; a link in a note still opens. Round previews name Anchor Points
-often, and the same handle is one tap away in the conversation the jump lands on.
+instead). Round previews name Anchor Points often, and the same handle is one tap away in the conversation the jump lands on.
+**Notes are live everywhere:** a row's note in the rounds list, and a card's note in View's Recent roots and ★ Saved, carry
+`data-opc-handles`, which turns handles back on inside a `data-opc-no-handles` region (the nearer of the two decides), so a
+handle in a note is tinted, opens in View on a tap and has its hold menu, as everywhere else; the swallowed click never
+jumps to the round, picks the card or opens the saved view, and a tap on a note's plain words does what it did. In View
+a handle from a card's note opens as an entry of the root on screen, closing the list, as any handle tapped in View. The ★
+Starred notes needed nothing: they sit in no whole-target region.
 
 - **What counts:** `[ap:XXXXXX]` always; a standalone six-character uppercase-letter/digit AP core (`HV018A`,
   all-letter `QHUADA`, digits-only `123456`); a whole lowercase UUID; any standalone 8-character lowercase-hex token,
@@ -3721,14 +3868,23 @@ The **inner history**, browser-style:
   show the telling spec). Names and descriptions display up to **256 Unicode characters each**, with a middle ellipsis
   keeping both ends and cutting at a nearby word boundary where possible. The name may wrap; the smaller gray description
   (the first meaningful note line, or the group's description) is **one line**. Cards grow to contain their text and your
-  whole 📝 note, never shrink to fit the list; scroll for the rest. The note renders as Markdown like every other note
+  📝 note, never shrink to fit the list; scroll for the rest. A note longer than about three lines shows its first three
+  under a soft fade, with its own **▸ more** under it that opens the whole note in place (**▾ less** folds it again); a
+  shorter note shows whole, with none (`foldNotes`: display only, ★ Saved and Recent roots, phone and desktop; that card
+  only, kept through repaints until a reload; it never picks the card). The note renders as Markdown like every other note
   (`noteBody`: the shared `message-markdown.js` with its line breaks kept, the `.opc-note-md` styles of `note-editor.css`,
   which `glimpse.html` loads with DOMPurify for the notes only; the document keeps NEXUS's own renderer and its one
-  `marked`), the exact text without the renderer; a link in it opens in a new tab and never picks the card, and a tap that
+  `marked`), the exact text without the renderer; a link in it opens in a new tab and a handle in it opens in View
+  (`data-opc-handles`, above), neither picking the card, and a tap that
   ends a selection in it holds, so the text can be copied. The 📝 Note box still edits the exact source. The badge still shows how many entries its inner history
   holds (brighter from 5, brighter still from 10). Source (conversation/session/turn, pick kind, program position, handle),
   *↳ at 3/7 · ‹the entry›* (or where the digging went on to), when and device share **one truncated line beside the buttons**,
-  with its full text on hover; opening the root still gives its existing source/pop-up. The root on screen comes first. **📝 Note** edits the note in the card on desktop (Save,
+  with its full text on hover; opening the root still gives its existing source/pop-up. **The card's colour says how the
+  root was first opened** (its recorded `kind`; `glimpse.css` `.g-hroot[data-kind]`): **green**, a handle tapped in a
+  conversation turn (the Manager's chat, Chat, the inspector; this wins even for a program's page); **purple**, opened from
+  elsewhere (the sidebar's Programs or ★ Starred) and placed inside a program by the position lookup (a session's socket or
+  result, a program root); **dark blue-gray**, the default: any other node opened from elsewhere, and View's own picks.
+  Notes, age and forklifts play no part. The root on screen comes first. **📝 Note** edits the note in the card on desktop (Save,
   Cancel; Ctrl/Cmd+Enter, Escape); on the phone it opens the same whole-screen Edit Note window as a saved view, with **⌨**,
   Refine and unsaved-text recovery, and saves through this root's unchanged writer. Both editors accept **16,000 characters**;
   Save sends the whole text, and the card and reopened editor keep it whole. On desktop you can keep typing while Save
@@ -3787,6 +3943,15 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
 - Code: `starRoot`, `saveView`, `unstarSaved`, `openSaved`, `noteSaved`, `savedCards` (`view-history.js`); `marks.js`
   `opcMarks.kind` / `documentKind`; `marks.py` `ViewSavedKind`; `mark_document.py`. A pane server without the kind (404)
   shows no ★, no switch and no ⋯ item. Activation: the guarded pane restart, then a page reload.
+- **✍️ on a View note (2026-11-12):** a saved view's note (and a Recent root's on the phone, which opens the same window)
+  has ✍️ Short / ✍️ Full and RA&S's ✍️ → Save. The subject is that root's outer history: `noteSubject` (`view-history.js`)
+  lists one render request per trail entry as View asks for it (the root's pick, else its handle as Node, Subtree or Dock;
+  full rather than headings only; an estate each parcel's own read; a repeated entry once), and `viewRenders`
+  (`note-editor.js`) reads them through `POST /api/glimpse/render`, three at a time, fitted to 400,000 characters
+  (`fitRenders`: small renders whole, the rest cut head and tail around a marked line), under one `===== RENDER n of N`
+  line each, the cursor's marked *where Dan stopped*; `NOTE_WRITER_VIEW_ADDITION` / `_PREAMBLE` frame it. No gatherer:
+  one sealed writer call, a minute or two. Its Refine still reads nothing. The desktop's inline Recent-root note box is
+  unchanged (no ✍️).
 
 **The header row** (2026-11-01; it replaced the three-row strip and the Controls bar) sits at the very top of View whenever
 there is a root, and never folds: ‹ · the name of the entry on screen (a root's real name, however it was opened; under it,
@@ -3821,7 +3986,8 @@ dictation box and its keyboard shell stay as they are; the image lightbox still 
 asked again when the View tab is shown or the lightbox closes). The same button, in the same place, restores. Kept per
 device (`pane_view_max_v1:‹embed›`), applied while a document is shown.
 
-Strip and sheet cards are whole targets: handles inside them are not decorated (`[data-opc-no-handles]`).
+Strip and sheet cards are whole targets: handles inside them are not decorated (`[data-opc-no-handles]`), except in a
+Recent-roots or saved card's note (`[data-opc-handles]`).
 
 **The root** is named first, whatever route opened it (on the header row and on the inner-history sheet's root card, whose
 secondary lines keep the description then source):
@@ -4121,6 +4287,34 @@ the PC's CodeNomad page; they are not meeting-computer features. Generic static 
 existing policy; the remote switch is not an all-path firewall, and stopping the Serve mapping removes it entirely.
 Serve reference: <https://tailscale.com/kb/1242/tailscale-serve>.
 
+### A second remote door: Cloudflare Access (optional; OFF by default)
+
+For when Tailscale itself fails. The same `pane-remote.json` takes an optional `cloudflare` object beside (or
+instead of) the Tailscale `origin`/`login`; each door is validated on its own, so an invalid `cloudflare` object
+leaves only that door OFF, with one startup-log line, and the guarded restart above activates it:
+
+```json
+{"origin":"https://<pc>.<tailnet>.ts.net","login":"<your exact Tailscale login>",
+ "cloudflare":{"origin":"https://mgr.<your-domain>","team_domain":"<team>.cloudflareaccess.com",
+               "aud":"<the Access application's AUD tag>","email":"<the one email Access lets through>"}}
+```
+
+**Cloudflare must send it:** a Cloudflare Tunnel (`cloudflared`) whose public hostname is that origin's host and whose
+service is `http://127.0.0.1:9911`, keeping the public Host (never set an HTTP Host Header override such as
+`httpHostHeader`: a request Cloudflare forwards is refused on any other Host, loopback included), and a self-hosted
+Access application on exactly that hostname, with an Allow policy for only that email; its AUD tag is on the
+application's overview. Access then adds one `Cf-Access-Jwt-Assertion` to every request it lets through.
+
+On that host **every path**, static files included, needs exactly one such token, checked here (`cloudflare_access.py`):
+RS256 against the team's keys from `https://<team_domain>/cdn-cgi/access/certs` (fetched at startup, cached, refetched
+hourly or on an unknown key id at most every 30 s, 5 s timeout), `aud` containing the AUD tag, `iss` the team domain,
+`exp`/`nbf` within 60 s, and `email` equal to the configured one (case-insensitive). `Cf-Access-Authenticated-User-Email`
+alone grants nothing, and a `Tailscale-User-Login` on this host is refused, as a Cloudflare token is on the Tailscale host.
+Host, Origin and `Sec-Fetch-Site` follow the Serve rules above, with one addition: a GET top-level document navigation to a
+fixed page (`/`, `/m`, `/sessions`, `/glimpse.html` …) may arrive `cross-site`, which is how Access's login redirect lands.
+No preflight is granted. Unreachable keys refuse requests (one log line per outage) and leave Tailscale untouched. On the
+iPhone, open `https://mgr.<your-domain>/m`; a Home Screen copy keeps its own cookies and signs in to Access once itself.
+
 ### Phone Manager page `/m`
 
 **This update needs a guarded pane-server restart, then a phone page reload; neither was
@@ -4139,7 +4333,7 @@ and API* above), and keeps refreshing. Other sessions (Conductors,
 seats, workers, helpers and subagents on either backend) open read-only from **Programs** (see
 *Reading other sessions* below). It is one screen: **Chat · Programs · Context · View** at
 the top (on a phone the four shrink to their words, so all four are in view; wider, each keeps a thumb-sized
-minimum width and the row may slide sideways) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (the last week only: a chip whose last activity is older than seven days (`STRIP_DAYS`, `manager-order.js recent`) leaves the strip unless it is open, selected, or carries the newest Manager-Session number; a closed recent one stays, so selecting it and pressing Send reopens it. Right after the gauge each chip shows its Manager-Session index in bold (`219`, `219-a`; `manager-order.js index`), never elided, so on an iPhone the number survives and the name after it elides instead; a name without a number shows no index. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its weekly limit: the top half fades in crimson from 65% used to full at 95%; Claude Code chips use their actual generation's login reading, OpenCode `openai/*` chips use the ChatGPT plan's, any other model none. It takes the same cached `GET /api/usage` reading the Context view uses: Chat reads it itself once on load and then every 90 s while the page is visible (`STRIP_USAGE_MS`; Context reads it every 15 s), one request per read and never one per chip, and never `refresh=1`. That costs no provider calls of its own: the pane's one shared cache per login (`ReadingCache`) lets an ordinary read start a provider read only once its reading is 2 minutes old, one at a time, and none inside a 429 backoff, and `oc_usage.py`'s cross-process snapshot, shared with `oc.sh usage`, gates it again. The selected chip is the
+minimum width and the row may slide sideways) with the **☀** outdoor glare switch, then **?** (❓ Help, as on the desktop), at the row's end, a one-line strip of Manager chips (the last week only: a chip whose last activity is older than seven days (`STRIP_DAYS`, `manager-order.js recent`) leaves the strip unless it is open, selected, or carries the newest Manager-Session number; a closed recent one stays, so selecting it and pressing Send reopens it. Right after the gauge each chip shows its Manager-Session index in bold (`219`, `219-a`; `manager-order.js index`), never elided, so on an iPhone the number survives and the name after it elides instead; a name without a number shows no index. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its weekly limit: the top half fades in crimson from 65% used to full at 95%; Claude Code chips use their actual generation's login reading, OpenCode `openai/*` chips use the ChatGPT plan's, any other model none. It takes the same cached `GET /api/usage` reading the Context view uses: Chat reads it itself once on load and then every 90 s while the page is visible (`STRIP_USAGE_MS`; Context reads it every 15 s), one request per read and never one per chip, and never `refresh=1`. That costs no provider calls of its own: the pane's one shared cache per login (`ReadingCache`) lets an ordinary read start a provider read only once its reading is 2 minutes old, one at a time, and none inside a 429 backoff, and `oc_usage.py`'s cross-process snapshot, shared with `oc.sh usage`, gates it again. The selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
 conversation filling the middle, and the text box with its five buttons at the bottom, under every view
 (*The text box under every view* below). One scroll below, **Refine setup** and **Last original** share one
@@ -4220,16 +4414,19 @@ at every ★ store change; no request of its own). A tap shows the ★ Starred p
 where every one of them is listed with its note whole. Session notes (Programs) have no place in the conversation and are not counted.
 Starred-and-noted entries are not counted apart. Both are a little larger than before (desktop 15.5 px, phone 15 px,
 16 px in ☀ glare). Activation: a page reload.
-A live round is the run of rows that ends in its end-of-turn receipt (your message or a wake-up such as a
-doorbell, a timer or a finished worker; its tool calls; its final reply); `static/seen-latest.js` keeps
-each conversation's rounds in this page's memory by the closing row's uuid. In 📦 History,
-OpenCode's stored `turnEnd` makes the boundaries exact; a body without that marker uses the reply-without-tools
-heuristic. Claude History uses that heuristic too, closing an unfinished run at the next user or task turn;
-an occasional merged or split Claude round is fine for this map (a split can show one extra unread round: one tap).
+A round is **each assistant message with visible text**, whether or not it also makes tool calls, with no length
+filter. A long answer beside a tool and a short closing answer are separate entries, each with its own ☆, notes,
+read mark, whole-message reader and jump target. Tool-only, thinking-only and metadata rows add no reply entry;
+your own messages still appear once in order. `static/seen-latest.js` keeps rounds by the existing message item key
+(the row uuid when no key is stored), using that same key for stars, notes and reads. A settled message appears without waiting for the turn's
+closing receipt; a partial message stays under way. The same rule applies to both backends, live and 📦 History.
+Receipts and stored `turnEnd` markers retain run wake and settlement facts, never hide earlier text messages.
 **Read and unread are yours alone** (the marks layer's first kind, `static/marks.js` over `/api/marks/round-reads`,
 kept in the Manager Library's `app-marks/round-reads/`): a finished round arrives **unread** and becomes read only when
 you tap its dot (in the sheet, the ● after its reply's ☆ in the conversation, or that ●'s twin at the reply's bottom
-right), **Mark all read**, or Undo; another tap makes it unread again. **The twin at the reply's end** (2026-11-02) is
+right), **Mark all read**, or Undo; another tap makes it unread again. Both conversation circles follow the shared
+round read key, not the message's tool/final styling, beside the existing reply buttons. The phone shows that message's
+existing header without reclassifying its tool block. **The twin at the reply's end** (2026-11-02) is
 where a long reply is finished reading: the same round, state and toggle (both repaint together), in the free space at
 the end of the reply's last line (`m.js` / `sessions.js` `placeReadEnd`: an empty room as wide as its target ends the
 last line of text, in a paragraph, heading, list item or quote, and the dot sits out of the flow over it at the right
@@ -4342,8 +4539,14 @@ under way: its first reply row) in the middle of what is on screen of the conver
 that from its top, and flashes it, no read state changed; a maximized text box gives
 the conversation back first, and a round no longer loaded is read again from 20 rows before it, as
 View's Show in conversation does. The sheet's **↓ Latest** is the old jump to the newest, Following;
-**Mark all read** (a Manager conversation, once its outline is in) marks every unread round read, with **Undo** in a
-toast for about 10 s; **Close**, a tap outside the
+**Mark all read** (a Manager conversation, once its outline is in) captures the currently known unread round keys and
+marks them read in the existing chunks of at most 2,000 keys. Switching conversations does not cancel those writes or
+paint their replies into the new conversation. **Undo**, offered in a toast for about 10 s, restores the captured
+conversation's previous explicit values (including no entry), even from another conversation. A later chunk failure
+keeps confirmed chunks and the Undo values; partial or uncertain completion is labelled, not reported as all saved.
+A lost acknowledgement is checked against the captured shard; deliberate reconciliation resends the original setters,
+never a toggle. The in-memory receipt does not promise recovery after the browser page is destroyed, and this known-key
+operation does not discover an incomplete outline through the tap boundary. **Close**, a tap outside the
 sheet or Escape only close it, the conversation, the keyboard and the text box exactly as they were.
 Its taps keep the keyboard while it is up and hold the keyboard shell still, as the text box's own
 buttons do. With the text box maximized, where the conversation is not on screen, the same rounds show
@@ -4373,6 +4576,17 @@ conversation is open, back at the newest and Following included, so a round tapp
 place (another conversation, the same one chosen again or a reload starts afresh). Rows loaded this
 way count as seen. Opened views keep their state while polling. Neither tool bodies nor
 thinking enter Refine context. Task/result carrier rows are not duplicate replies.
+
+**⏱ Rounds timing, opt-in (2026-11-16, quick [ap:9G1UDD]).** For a device where the Rounds sheet is slow (Dan's iPad Pro:
+about 20 s for a first open, rows filling in 8–10 s after a scroll, 3–4 s to close; headless Chrome and WebKit open, fill and
+close the same conversation in 0.1–0.4 s at iPad and iPhone sizes), open `/m?timing=1` once: this browser remembers it
+(`pane_m_v1:rounds_timing`) and `/m?timing=0` turns it off. A one-line ⏱ readout at the top left then says the last open (with
+the page's busy time when it is over 0.25 s), when its rows finished filling, the last close and the stalls; taps pass through
+it except its **Copy**, which puts the whole report on the clipboard to paste to the Manager: each open and close split into
+finger, busy, work and paint, the rows as they filled, the conversation's reads, frame-clock stalls during it, in the 30 s
+before an open and while the sheet stayed open, viewport and mutation counts, the outline's state and the device's facts. It
+only watches (capture-phase listeners, observers, a frame clock, Resource Timing) and changes nothing the page does; off,
+nothing runs. Code: `static/rounds-timing.js` (`roundsTiming`), loaded after `m.js`. Activation: a page reload.
 
 The phone loads the existing **`/tool-preview-core.js`**, now served under the **same origin policy
 as `/m`**, including the configured Serve origin (no inline fork), the shared size helper
@@ -4424,8 +4638,9 @@ and its Send. The current Manager keeps running and the draft is untouched.
 The new Manager is selected in the chip row as soon as the host lists it, before it has any
 message, and its first message (the desktop's, above) goes out as soon as it is ready; if you chose
 another Manager meanwhile, your choice wins and nothing is sent. **↳** (⋯, under ＋) is the desktop's
-↳ Sub-session: the next letter of the newest primary chip, its first-message box with room for
-the reason, ＋'s own Runtime and *Model and thinking* under it (Claude by default), then **Send**.
+↳ Sub-session: the next letter of the newest primary chip, its first-message box, the reason's own box
+(focused, with Refine, After ---, ⋯ and RA&S, as on the desktop above), ＋'s own Runtime and *Model and
+thinking* under them (Claude by default), then **Send**. ＋'s form has the same box for your own paragraphs.
 A page loaded while the Claude host is down lists no Claude chip, so ↳ also counts the Claude
 Managers' names from this phone's last good Claude read (`pane_m_v1:claude_manager_names`, display
 names only) and says so. Its state line reads *Getting
@@ -4843,8 +5058,8 @@ later press of Send is a genuinely new message. Unreadable journal records are s
   gives the interruption time or the host's failure; an uncertain reply is checked by its saved
   control request ID, never repeated (also after reload). Its journal slot is separate from settings
   controls, so an uncertain setter does not hold the emergency action. No session is closed or
-  restarted, and background tasks are not stopped. Desktop already has **■ Interrupt** beside Send
-  (no equivalent ⋯ menu); its existing confirmation is unchanged. Non-Manager OpenCode sessions
+  restarted, and background tasks are not stopped. Desktop has **■ Interrupt** in its own ⋯ under the
+  box; its existing confirmation is unchanged. Non-Manager OpenCode sessions
   remain read-only; the finite Manager control route is not an abort proxy for arbitrary sessions.
 
 A phone Send appears in the PC's existing polled conversation about a second later while that
@@ -4945,6 +5160,10 @@ one request, cancellation, failure and the existing per-key note queue), retaine
 `test_item_stars.py` checks the combined request's single locked publication, retained entry/body preservation and failure.
 `phone-table-widths` measures real rendered three- and four-column Markdown tables with long identifiers beside prose
 at phone/tablet widths, plus a wide table's own horizontal scroll, in chat, tool, Starred/whole-message and note styles.
+`view-table-widths` measures the actual View page's tables (its stylesheets and the shared render CSS/JS) at 560/760/960 px:
+uneven sharing by content, the floor, whole words, a long code path wrapping, a too-wide table's contained scroll and, with
+real mouse drags (`run_sidebar_click_browser.cjs`), a header grip widening and narrowing one column to its floor, the others
+unmoved, in a table with spare room and in one already at its minimum; it fails on a NEXUS checkout without that change.
 
 `sidebar-pinned` exercises actual desktop and phone markup: 📌 round trips, the section order,
 home/favorite stubs (also in Pinned only), empty guidance, keyboard toggles and untouched stars.
@@ -5022,6 +5241,17 @@ cleared, cleared by a failed Refine or save, two notes independent, none for the
 dropped). `message-in-view` drives both windows at 390×844 in real touch on a simulated keyboard (`run_phone_device_browser.cjs`): a finger scrolling the view, a real tap on ⤢, a finger that starts on ⤢ and moves, the room each row leaves at 430 and 360 px, ✍️ Short and ✍️ Full on one line with the rest of their row in both windows; RA&B's four choices on screen above that unchanged row, trusted taps keeping the selection and keyboard-up focus, each chaining to the exact chosen writer, and immediate Cancel; the shared holding box at 430 and 360 px (RA&B and direct ✍️ Short / Full: the stub and the box on screen, a real tap on the stub's Cancel or Stop Claude, the sheet above the box, real taps on its ticks and OK, a real tap on a pulsing pill with the next words landing there, one block taking the words with no tap, and ⌨ in the holding box).
 `reply` checks the reply view with the real prompts, Refine core and note-editor engine (fetch and the page's host stubbed): the three phases, the exact Refine and block-writer requests, a pill refining in the background, an edit meanwhile, ticks, a refused Send, the message's exact format, this conversation and another, RA&S, ＋, the sheet skipped for one block, failures, the store and its collection, and the two modes (✍️ Full posting the reply's request as it always was, ✍️ Short and Ctrl/⌘+Enter the short one; RA&B's four choices across both layouts, with selection, multiple breaks, no break and fenced breaks, stops and menu closing; Stop Claude on the stub, every shortcut waiting while held, the mode said in the status, ✍️ Full giving way on a pill). Its holding checks cover RA&B unchanged and direct ✍️ in both modes/layouts: immediate hold before context arrives, the writer getting the instruction alone, one block taking the words with the caret's place kept, a draft staying first, the sheet above the box, the pulsing pick surviving a reopen, every stop, failure, close and reload pouring the words back into the instruction, blank instructions, another round through ＋, a tool call, the phone's tap rule and help.
 `reply-desktop` also checks RA&B on the actual editor page, every Send shortcut still starting Short after a Full RA&B choice, and each shortcut and ✍️ Full opening the same holding box, waiting during it, then giving its words and caret to a block without touching the hidden main draft; and RA&B → Send with the view closed mid-Refine going as one journalled POST.
+Its shared `startup-focus-browser.js` traces and `note-editor` execute the actual automatic `app.js` startup while
+validation is held, then open Reply, an item note or a framed session note and insert subsequent words through the
+actual active editing document. They record the parent/frame focus and exact carets, failed validation, changed
+generation, replacement pane, two independent editor pages and unrelated background RA&S, plus uncovered startup
+and newer deliberate focus controls. `u08-chain-focus` holds a context View, the actual sessions-form default reads
+and main-box Refine & Send, then checks that a newer editor's words and caret survive; uncovered View, untouched
+defaults and ordinary Send remain controls. It is isolated Chrome, not native iPhone/WebKit, Wispr or cold real data.
+`startup-focus.test.cjs` and `send.test.cjs` cover the existing async owners;
+`test_note_writer.py` drives missing/null/nonliteral/valid witnesses through both fake CLI timing paths and the real
+injectable HTTP route. `note-writer` keeps the phone's exact input and accepted blocks on those route errors.
+These are isolated Chrome/VM/server fixtures, not native iPhone/WebKit, Wispr or cold-real-data assurance.
 `reply-send-hosts` uses both actual page hosts and their ordinary Send, never a fake `host.send`: Claude and OpenCode Managers, an empty or nonempty main draft, one or two drafted blocks, and the reply view open or closed during Refine or the writer. It checks the empty holding box, verified staging into a separate draft, one journalled Send of both sections without another Refine or tap, and the main draft staying untouched. Only transport is inert; these checks do not establish which stop occurred on a physical iPhone.
 
 `reply-send-activity` adds carrying on after closing: an ordinary Send held in its POST, reconnect or readiness; accepted/unacknowledged input and a busy Manager's queued steer; another Manager's Send; selection versus a read-only Chat switch (the actual sessions viewer on desktop); typing/paste before and as blocks land; two Reply chains; visibility/pagehide/pageshow during the calls and Send; and edited/deleted waiting drafts and duplicate taps. Open-view twins keep the overlapping state comparable. The transport alone holds/releases requests; every reply still stages and uses real ordinary Send. It records the status, both kinds of chip, their notes, recovery and focus. Lifecycle events do not emulate iOS killing/discarding a page or prove physical Wispr input.
@@ -5124,7 +5354,18 @@ final Markdown, selection deferral, unchanged-body parse caching, narrow layout,
 and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
 the other twenty-six retained suites keep their existing virtual-time runner. `teams-break.html` drives
 the actual pane and phone pages with real keyboard events (Ctrl+M, Enter, Ctrl+Enter, 1–9, arrows, undo) and
-inert storage; `teams-break.test.cjs` pins the exact delimiter, the auto-toggle and Refine's verbatim rule. `phone-manager.html`
+inert storage; `teams-break.test.cjs` pins the exact delimiter, the auto-toggle and Refine's verbatim rule.
+`paste-markdown.html` runs the real converter on Chrome's own parser over representative clipboard HTML (a Teams-style
+copy with computed styles and `&nbsp;` blank lines, a CF_HTML header with fragment markers, list-in-list nesting,
+numbering, `<div>` lines, headings/quotes/code/rule/table, stored-message white space, style-based bold and Google Docs'
+plain `<b>`, links and Safe Links, skipped head/script), then drives the actual pane with an inert clipboard: ⋯ and its
+items, one menu at a time, Escape and outside presses, Paste MD replacing a selection as undoable input that saves the
+draft, plain-text, refused and empty clipboards, Ctrl+M from outside the box (once in it), Ctrl+Alt+Shift+R as RA&S's item, and
+Interrupt, last sent and originals from the menu. `dictation-menu.test.cjs` holds the same wiring in the offline VM
+(`node --test`): Ctrl+Alt+Shift+R refining then sending once, its Send hold, Alt+R and Alt+Shift+R plain Refine, a Reply
+owning the keys, nothing under an Edit Note window. `refine-total.test.cjs` checks the grand total: `opcRefineTotal` beside
+the main box's own line, `spent` on this page, a frame's parent or none (the phone), and the windows' Refine key;
+`note-editor`, `reply` and `reply-desktop` (the actual editor page) add the windows' billed calls end to end. `phone-manager.html`
 loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
 host/provider transports. It checks the cold Managers-only list and table, the desktop turn
 colours, tool bars (sizes, preview, Copy, live refresh; Readable/Pretty/Raw input, a JSON-then-Markdown
@@ -5165,7 +5406,17 @@ with the click delivered only if the tapped row is still the one under the finge
 frame, every message whole in large white type, no read of its own, following the glance's refresh at its newest end or
 at the place scrolled to, Close, closing with the glance) and the glance in glare mode (bright, larger, and back), with the
 frame storing nothing; and the pinned Manager family's one-line fold (folded by default, real touch taps showing and folding
-it, the kept choice, its busy count, sideways and iPad-sized frames). `phone-glare.html` loads the actual `/m` and `/m-programs.html` markup and styles with `glare.js`
+it, the kept choice, its busy count, sideways and iPad-sized frames). `help-modal.html` loads the actual desktop header and
+`/m` top row with `help.js`, `help-content.js` and `help.css`: the button last in each row with the existing order kept, the five
+phone views, ☀ and ? on one line at 390 and 375 px; the content's shape (the table's three kinds and their sections, the Jobs
+order, every entry's three cells and its two table-named fields, every `[[term]]` in the Glossary, no bare internal name in a
+closed row); the wide modal with the selected tab's organizing table on top, all three tabs, the contents beside one section, a colour to each
+category, rows under their column header, an opened entry (the reasons, the command, the labelled details, the fine print
+folded), a term's definition, the table's rows and the contents leading to sections and entries, Doorbells and Edge cases, the
+Glossary and its filter, the fold, the kept place, Escape, Close and the backdrop; the Seat allocator's sections, three columns,
+own organizing table, cross-tab section navigation, raw worked examples, six format schemas and key contract facts; and at
+phone width one scrolling column (the table as cards, the contents as chips, rows and fields stacked, glare) with the three
+tabs scrolling sideways. `phone-glare.html` loads the actual `/m` and `/m-programs.html` markup and styles with `glare.js`
 where they load it, in `<head>`: off at the first paint by default, the ☀ at the end of the views row with the views
 keeping their thumb width and sliding on 390 and 375 px phones, the normal colours and sizes untouched, one tap on (kept as `pane_m_v1:glare`,
 greys near white, small print larger), a Programs frame and a View frame opened then starting lit with no storage of their own, a tap off
@@ -5198,6 +5449,12 @@ fling reads one batch, never cascading toward the start: under a momentum that c
 way), one that keeps its own position (iOS's UI process; a mid-fling write is lost), slow flicks with pauses, the paging notice,
 trusted wheel events and, in Chrome, a real touch fling (`run_phone_device_browser.cjs` answers `wheelAt` / `gestureAt`).
 Desktop engines have no iOS momentum: the modelled flings are evidence for the mechanism, not iPhone acceptance.
+`phone-quiet-hold` (a device suite) loads the actual `/m` page at 428×926 with scroll anchoring off, `marks.js` and
+`item-stars.js`, on a quiet Claude Manager conversation full of text beside tool calls (each with its read circle), and
+records the line being read every 50 ms while the page's own poll keeps reading the empty delta: nothing moves at the cold
+load while the circles arrive, nor for ten seconds after a scroll up, the very bottom, ↓ Latest or a round tapped in the
+sheet; no quiet poll hides a head it shows again (`classify` keeps a head carrying its circle; `paintReads` holds the line
+across a first reveal); and a batch read in above lands with its circles, the line unmoved.
 `desktop-item-stars` loads the actual editor page with the actual conversation frame inside it (inert transport,
 headless): the ☆ after the date on settled messages and beside each tool bar with final input (a sibling, one column at
 the right; none while a row streams or a call's input is not final; transparent until hover, a lit ★ always), one click
@@ -5206,6 +5463,12 @@ never Inspecting or sending; the tool column's head-row ☆ for the held call, o
 gone on ✕ clear and for a call with no star; a failed save rolled back with a toast; a row that settles gains its ☆ in
 place. In 📦 History, a star saved at live row 443 lands on History row 230 (outside its newest page); an archived
 call in the already-open copy flashes its own bar, with no Send, Inspect or star write.
+`rounds-messages` checks both actual pages with both live backends: a long answer beside a tool, above the resident
+window, and its one-word closing message each have independent ☆, note saves, read dots, menus, whole-text reads and
+exact jumps; textless tools and thinking add none. Its conversation checks cover the header circle and bottom reply/read
+pair on the tool-call message: each circle and the Rounds circle repaint the same state and unread count; the bottom
+reply opens the same message as the header. Tool styling stays unchanged. `history-rounds.test.cjs` checks the same message rule in both
+History formats, outline joins, settlement and stable keys. The new message cases fail on the old one-reply model.
 `rounds-pill` loads the actual `/m` page and the actual desktop viewer, with the actual `marks.js`, against inert readers
 whose rounds each end in their receipt and an in-memory `/api/marks/round-reads` (rounds before its `since` read, later
 ones unread): finished rounds below while scrolled up read red ↓N (pulsing, said aloud, no layout shift); a wake-up
@@ -5222,7 +5485,13 @@ head then "●1"; at the end with "↑1" and the ★ filter left on, the unread 
 "Background task", your message); Close, Escape, a tap outside leave everything exactly as it was; a round finishing
 while it is open is listed unread and moves nothing in it; a round tapped lands at the top (a tall reply) and flashes a
 brighter red of its own, the rounds passed over staying unread; Mark all read (one write of every unread round, the
-sheet closed, a toast whose Undo writes back the previous explicit values, null where none); ↓ Latest; a round no longer
+sheet closed, a toast whose captured Undo writes back the previous explicit values, null where none); the CV-06 walks in
+`round-reads` switch between two actual Manager conversations both during a held post-commit ACK and after the toast is
+offered, with exact restoration, unchanged B paint and zero B writes on desktop and phone. `marks.test.cjs` covers
+multi-chunk completion, later failure, lost/reordered ACKs, original-setter reconciliation and true/false/absence.
+The targeted C13 `captured-read-operations` suite adds two same-origin desktop tabs, the actual phone shell, Manager
+generation renewal, pane remount and an unrelated inert background RA&S note save. These are fixture schedules, not
+native iPhone/WebKit, durable browser-process recovery or cold-data acceptance. ↓ Latest; a round no longer
 loaded is read around its position. The maximized text box's own pill: grey "Rounds" with nothing unread, ⋯ amber for a
 round under way, "2 unread" red in the editor's top right corner beside the thumb margin, its tap opening the sheet and
 a round tapped there giving the conversation back. The store answering 404 (an older pane server) leaves nothing unread,
@@ -5301,7 +5570,10 @@ or reply and never opens View; a hold or right-click on one opens no handle menu
 opens View. B: a starred reply's note under its row (Markdown, a link to a new tab, outside the jump, ✎), a starred message
 with no note its 📝 under its ★, an unstarred message's retained note; taps on a note or its link never jump; ✎ and 📝 open
 the Edit Note window over the list and Save repaints the row; a ☆ tap only stars (with its ref), its 📝 appearing and the
-★ unmoved; on the desktop a press in the Edit Note window never closes the panel. C: a press-and-hold (phone) or
+★ unmoved; on the desktop a press in the Edit Note window never closes the panel. H: a handle in a row's note is tinted, a
+tap or click opens View with no jump, a hold or right-click its menu, never the whole message, plain words unchanged; the
+same note in ★ Starred opens View without opening its entry (`view-saved` checks the same on Recent-roots and ★ Saved
+card notes: an entry of the root on screen, never a picked card or opened saved view). C: a press-and-hold (phone) or
 right-click and mouse hold (desktop) opens that whole message in the ★ list's reader over the list (full screen on the
 phone, a panel over 800 px wide on the desktop): Rendered · Source, Wrap, Copy of the exact text, no ⤢ Expand; the click
 ending the hold never jumps; a reply above the loaded window reads whole past the lean cut from one ordinary page at its
@@ -5324,8 +5596,8 @@ marks, live and History; the notes badge's counts (`noted`: rows above, across, 
 over rows counted once, a noted tool call, a row not laid out, the outline's rows, entries the ★ store alone knows placed by
 time, another conversation's notes never counted, no store no badge) and its label (`paintNotes`); and `placeOpening` (the
 earliest unread round's first row, else Dan's place).
-`history-rounds.test.cjs` checks the shared rules, marker-less older bodies,
-an earlier outline marker replacing provisional cuts, re-archiving, unchanged live receipts and exact item-star payloads.
+`history-rounds.test.cjs` also checks marker-less older bodies, an earlier outline marker retaining every message,
+re-archiving, receipt wake labels and exact item-star payloads.
 `test_lean_rows.py` checks the projection
 (fields kept, text cut with its end as textEnd, bodies gone, star copied as is, host extras dropped) and both routes
 (`lean=1` projected after the read and never passed to the reader; any other value 400).
@@ -5493,6 +5765,14 @@ late compatibility mousedown/blur and fresh click hit-test. A trusted CDP mouse 
 browser's real focus default too. The row stays under the first tap; a second attempt is never needed.
 `?app=PATH` loads another `m.js`: the code before this rule fails it (on opening the
 line lands near the bottom, on closing it jumps about 2,000 px up, and a second untouched cycle carries the stale hold).
+`phone-rounds-timing` (a device suite) loads the actual `/m` page with `rounds-timing.js` over an inert 60-round Manager
+conversation (about 360 rows, its outline read in the background) at 1024×1366, 1366×1024 and 390×844: with the flag a trusted
+touch opens the sheet, the list is scrolled to its top and a trusted touch on Close closes it; the readout measured all three,
+stays one line at the top that taps pass through, its Copy never covers Close and copies the whole report; the open and the
+close each finish within 2 s (a headless bound, not a native iPad timing). Without the flag there is no readout, style or API
+and the sheet opens and closes as before. `rounds-timing.test.cjs` (node) checks the switch: off by default, `?timing=0`
+forgets, `?timing=1` remembers, and while off the page is never touched.
+
 `phone-rotation` (a device suite that also runs unchanged in Playwright WebKit, where it sizes the frame) loads the actual `/m`
 page with real frames and a real ResizeObserver, a 70-turn conversation and scroll anchoring off on the whole page (one
 scenario on: no double correction): 390×844 → 844×390 → back reading the middle, the line at the top within 8 px and the same

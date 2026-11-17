@@ -3,6 +3,8 @@
 
 Run through oc.sh runon_alert --parent HANDLE; JSON arrives on stdin. No polling,
 throttle, retry queue, session launch, restart or automatic cleanup enablement.
+A payload whose flagged fields are all short joins (join path alone, no glue) is
+captured without the Manager notice; glue or any unclassified field notifies.
 """
 from __future__ import annotations
 
@@ -18,6 +20,20 @@ import uuid
 
 from claude_headless.client import Client, SOCKET_PATH, list_all
 from claude_headless.manager_notice import bounded_notice, notice_value
+
+SKIPPED_NOTICE = "notice skipped: short joins only"
+
+
+def short_joins_only(payload: dict) -> bool:
+    """True only when every flagged field triggered on the join path alone.
+
+    The detector emits ``glue`` beside each hit: a field is small exactly when
+    that class is False (the dense-prose path did not fire). A missing, unknown
+    or unparseable class, a non-dict hit, or an empty hit list counts as glue,
+    so such payloads still notify.
+    """
+    hits = payload.get("hits") or []
+    return bool(hits) and all(isinstance(hit, dict) and hit.get("glue") is False for hit in hits)
 
 
 def alert_text(payload: dict) -> str:
@@ -92,7 +108,7 @@ def notify_manager(text: str, client=None) -> dict:
 #   id=opc-runon@publish_alert,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Retains one compact detection receipt and immediately sends one exact-UUID steer to the current native Manager then captures an Anchor Point; failures stay visible without delaying the source write or adding a queue.,
+#   comment=Retains one compact detection receipt, sends one exact-UUID steer to the current native Manager only when a flagged field is glue or unclassified (short joins alone are captured silently), then captures an Anchor Point; failures stay visible without delaying the source write or adding a queue.,
 # ]
 async def publish_alert(payload: dict, parent: str, root: Path, capture_fn=capture, notify_fn=notify_manager) -> dict:
     root.mkdir(parents=True, exist_ok=True)
@@ -106,10 +122,15 @@ async def publish_alert(payload: dict, parent: str, root: Path, capture_fn=captu
         temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temporary.replace(path)
     save()
-    try:
-        record["notice"] = await asyncio.to_thread(notify_fn, bounded_notice(text, footer=f"Local alert receipt: {path}"))
-    except Exception as error:
-        record["notice"] = {"status": "notice failed", "error": str(error)[:300]}
+    if payload.get("label") == "TEST" or not short_joins_only(payload):
+        try:
+            record["notice"] = await asyncio.to_thread(notify_fn, bounded_notice(text, footer=f"Local alert receipt: {path}"))
+        except Exception as error:
+            record["notice"] = {"status": "notice failed", "error": str(error)[:300]}
+    else:
+        # Small category only: the Manager is not woken for trivialities; the
+        # capture below still lands, so the detection stays reviewable.
+        record["notice"] = {"status": SKIPPED_NOTICE}
     record["status"] = record["notice"]["status"]
     save()
     try:
@@ -127,7 +148,7 @@ def main(argv=None) -> int:
     root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "opencode-companion/runon-alerts"
     record = asyncio.run(publish_alert(json.load(sys.stdin), args.parent, root))
     print(json.dumps({key: record.get(key) for key in ("alert_id", "status", "anchor", "receipt_path", "notice")}))
-    if record["status"] != "notice accepted":
+    if record["status"] not in ("notice accepted", SKIPPED_NOTICE):
         print(f"Run-on tap notice was not confirmed; inspect {record['receipt_path']}", file=sys.stderr)
         return 1
     return 0

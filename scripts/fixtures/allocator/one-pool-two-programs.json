@@ -1,0 +1,35 @@
+{
+  "schema": "seat-allocation-problem/1",
+  "note": "Hand-checkable: claude:personal as read on 11-12 at 03:15 EST, one pool, two programs.",
+  "now": "2026-11-12T08:15:00Z",
+  "horizon_hours": 24,
+  "pools": [
+    {"id": "claude:personal", "group": "claude", "unit": "points", "limit": 100, "used": 19,
+     "resets_at": "2026-11-15T21:00:00Z"}
+  ],
+  "rates": [
+    {"agent": "opus55-xhigh", "seat": "conductor", "per_hour": {"low": 0.20, "mid": 0.27, "high": 0.35}},
+    {"agent": "quick-opus55-xhigh", "seat": "implementer", "per_hour": {"low": 0.30, "mid": 0.40, "high": 0.50}},
+    {"agent": "quick-haiku55-high", "seat": "implementer", "per_hour": {"low": 0.05, "mid": 0.08, "high": 0.12}, "speed": 0.6}
+  ],
+  "programs": [
+    {"id": "[ap:AAAAAA]", "name": "Alpha", "priority": 100, "must_run": true,
+     "levels": [
+       {"name": "serial", "value": 1.0, "seats": {"conductor": 1, "implementer": 1}},
+       {"name": "full", "value": 2.0, "seats": {"conductor": 1, "implementer": 3}}
+     ],
+     "seats": {
+       "conductor": {"options": [{"agent": "opus55-xhigh", "prefer": 1.0}]},
+       "implementer": {"options": [{"agent": "quick-opus55-xhigh", "prefer": 1.0}, {"agent": "quick-haiku55-high", "prefer": 0.5}]}
+     }},
+    {"id": "[ap:BBBBBB]", "name": "Beta", "priority": 40, "may_postpone": true,
+     "levels": [
+       {"name": "serial", "value": 1.0, "seats": {"conductor": 1, "implementer": 1}}
+     ],
+     "seats": {
+       "conductor": {"options": [{"agent": "opus55-xhigh", "prefer": 1.0}]},
+       "implementer": {"options": [{"agent": "quick-opus55-xhigh", "prefer": 1.0}, {"agent": "quick-haiku55-high", "prefer": 0.5}]}
+     }}
+  ],
+  "couplings": []
+}

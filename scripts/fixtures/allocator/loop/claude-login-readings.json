@@ -1,0 +1,10 @@
+{
+  "now": 1794863216.111827,
+  "readings": [
+    {"label": "third", "used": 7, "resets_at": 1795330800, "reserve_per_day": 0},
+    {"label": "personal", "used": 21, "resets_at": 1795381200, "reserve_per_day": 0},
+    {"label": "work", "used": 8, "resets_at": 1795449600, "reserve_per_day": 0}
+  ],
+  "expected": "third",
+  "basis": "The three readings named in the G1 login prompt, rounded to whole points; no reserve in this summary-only regression."
+}

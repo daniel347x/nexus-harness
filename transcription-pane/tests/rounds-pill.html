@@ -211,6 +211,12 @@
     toast().querySelector('.rounds-toast-undo').click();await until(()=>RR.posts.length===writes+2,'Undo');await sleep(20);
     check('phone: Undo writes back exactly what there was (no mark: null; Seventh\'s own unread mark: false), the three unread again, the toast gone '+say(),!toast()&&rounds().total===3&&pill.textContent==='↑2 ●1'&&
       JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Fifth')]:null,[P.keyOf('Sixth')]:null,[P.keyOf('Seventh')]:false}));
+    // Same-view receipt/legacy controls complement the real A -> B CV-06 walks in round-reads.html.
+    const phoneReads=w.opcMarks.kind('round-reads'),phoneReceipt=await phoneReads.setMany({[P.keyOf('Seventh')]:true});
+    record('phone U10: the shared client returns captured owner and exact previous false in its receipt',phoneReceipt?.session==='claude:cc-'+uuid&&
+      phoneReceipt.previousValues?.[P.keyOf('Seventh')]===false&&phoneReceipt.ok===true&&phoneReceipt.chunks?.[0].state==='confirmed');
+    await phoneReads.setMany(phoneReceipt);await sleep(20);
+    check('phone U10: legacy setMany(receipt) delegates to captured Undo with unchanged read meaning',state('Seventh')===false&&RR.posts.at(-1).set[P.keyOf('Seventh')]===false);
     // Between cases the fixture marks every unread round read through the store itself (the Mark all read button is
     // checked above and below; the page hears the store's notice exactly as from a tap).
     const clear=async()=>{const keys=rounds().rounds.filter(e=>e.read===false).map(e=>e.info.readKey);
@@ -235,7 +241,8 @@
     check('phone: an interrupted round with no reply finished below has no read key: not unread '+say(),rounds().total===0&&rounds().rounds.at(-1).read===null&&
       rounds().rounds.at(-1).info.outcome==='interrupted');
     pill.click();await sleep(20);
-    check('phone: its reply row ("⚠ interrupted") has an empty gutter, no dot',replies().at(-1).dataset.state==='read'&&gutter(replies().at(-1))?.tagName==='SPAN');
+    check('phone: an unanswered prompt keeps its own row, with no invented assistant reply or dot',
+      list.lastElementChild.dataset.wake==='you'&&list.lastElementChild.textContent.includes('Eighth')&&gutter(list.lastElementChild)?.tagName==='SPAN'&&!list.textContent.includes('⚠ interrupted'));
     el('rounds-close').click();await sleep(20);
 
     // The maximized text box (the conversation not displayed), Following included: the rounds arriving are unread, and
@@ -327,7 +334,7 @@
     // sheet keeps its height, so nothing in it moves.
     pill.click();await sleep(40);
     check('phone: at the bottom the pill\'s tap opens the sheet too: the unread round above ringed among all the others ['+items()+'] '+el('rounds-summary').textContent,
-      !sheet.hidden&&items().endsWith(',read:Coda,read:Eleventh,first:Twelfth,read:Thirteenth')&&replies().length===16&&rounds().rounds.length===16&&
+      !sheet.hidden&&items().endsWith(',read:Coda,read:Eleventh,first:Twelfth,read:Thirteenth')&&replies().length===15&&rounds().rounds.length===16&&
       el('rounds-summary').textContent==='●1');
     check('phone: the list agrees with the pill "↑1": exactly one red ● (its reply row), its message row marked with it, the one the store counts',
       pill.textContent==='↑1'&&rounds().total===1&&list.querySelectorAll('button.round-read[aria-pressed="false"]').length===1&&gutter(li('Twelfth')).textContent==='●'&&
@@ -374,7 +381,7 @@
     el('first').click();await until(()=>chat().start&&chat().loaded&&settled()&&!has('Sixteenth answer'),'First without the newest round');
     pill.click();await sleep(40);
     check('phone: after ⤒ First the sheet still lists every round, the newest included, read or not ['+items()+']',
-      items().endsWith(',read:Fourteenth,read:Fifteenth,read:Sixteenth')&&replies().length===rounds().rounds.length&&rounds().rounds.length===19);
+      items().endsWith(',read:Fourteenth,read:Fifteenth,read:Sixteenth')&&replies().length===rounds().rounds.length-1&&rounds().rounds.length===19);
     li('Sixteenth').querySelector('.round-jump').click();await until(()=>has('Sixteenth answer')&&settled(),'jump to a round not loaded');await sleep(60);
     check('phone: tapping a round not loaded reads the window from 20 rows before it and shows it flashed '+JSON.stringify({from:chat().from,seq:sixteenth.seq}),
       sheet.hidden&&chat().start&&chat().from===sixteenth.seq-20&&rowOf('Sixteenth answer').classList.contains('m-flash')&&!api.state.follow);
@@ -530,6 +537,11 @@
     dtoast().querySelector('.rounds-toast-undo').click();await until(()=>RR.posts.length===dwrites+2,'desktop Undo');await sleep(20);
     check('desktop: Undo writes back what there was (null), the three unread again: "↑2 ↓1" '+dsay(),!dtoast()&&drounds().total===3&&badge.textContent==='↑2 ↓1'&&
       JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[D.keyOf('Delta')]:null,[D.keyOf('Eta')]:null,[D.keyOf('Theta')]:null}));
+    const deskReads=dw.opcMarks.kind('round-reads'),deskReceipt=await deskReads.setMany({[D.keyOf('Delta')]:true});
+    record('desktop U10: the shared client returns captured owner and absence in its receipt',deskReceipt?.previousValues?.[D.keyOf('Delta')]===null&&
+      deskReceipt.session==='claude:cc-u1'&&deskReceipt.ok===true&&deskReceipt.disposition==='confirmed');
+    await deskReads.setMany(deskReceipt);await sleep(20);
+    check('desktop U10: legacy receipt Undo restores absence without changing the pill rule',drounds().total===3&&RR.posts.at(-1).set[D.keyOf('Delta')]===null);
     badge.click();await sleep(30);dwrites=RR.posts.length;de('history-rounds-seen').click();await until(()=>RR.posts.length===dwrites+1,'desktop Mark all read again');await sleep(20);
     dtoast()?.remove();
     check('desktop: Mark all read again clears them all '+dsay(),dpanel.hidden&&drounds().total===0&&!badge.dataset.unseen);

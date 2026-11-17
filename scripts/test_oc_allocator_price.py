@@ -1,0 +1,411 @@
+"""Price tags, common draws, native limits and the timing acceptance."""
+import copy
+import json
+from pathlib import Path
+import time
+
+import pytest
+
+import oc_allocator_price as price
+
+
+def selected(seat, pool, **extra):
+    return {"seat": seat, "agent": seat, "rating": 1, "routes": [{"agent": seat, "pool": pool}], **extra}
+
+
+@pytest.fixture
+def context():
+    path = Path(__file__).parent / "fixtures/allocator/price/context.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def plan(context):
+    return {"program": "[ap:P]", "lines": 2, "audit_level": "thorough", "final_audit": False,
+            "seats": {name: ladder["seats"][0] for name, ladder in context["program"]["ladders"].items()}}
+
+
+def test_figures_labelled_weakest_wins_and_bytes_repeat(plan, context):
+    before = copy.deepcopy((plan, context))
+    first = price.price(plan, context)
+    assert first == price.price(plan, context)
+    assert before == (plan, context)
+    figures = first["figures"]
+    for key, value in figures.items():
+        if key == "work":
+            assert all(row["label"] in price.LABEL_ORDER for row in value.values())
+        else:
+            assert value["label"] in price.LABEL_ORDER
+    assert figures["defects_left"]["label"] == "prior"
+    assert figures["accepted_line_hours_per_day"]["label"] == "prior"
+    assert all(row["spend"]["label"] == "prior" for row in first["windows"])
+    assert price.weakest("measured", "prior", "unmeasured") == "unmeasured"
+    # Duration and defect priors cannot become measured merely because prices are.
+    context["rates"]["rows"][0]["pool_units"]["pooled_mean"]["label"] = "unmeasured"
+    assert price.price(plan, context)["figures"]["work"]["done_line_hours"]["label"] == "unmeasured"
+
+
+def test_missing_seat_is_unmeasured_not_refused(plan, context):
+    context["rates"] = {"rows": []}
+    tag = price.price(plan, context)
+    assert tag["figures"]["accepted_line_hours_per_day"]["label"] == "unmeasured"
+    assert tag["fits_now"]["fits"]
+    assert tag["fallbacks"]
+    assert all(row["spend"]["mean"] is None for row in tag["windows"])
+
+
+def test_no_backlog_never_gets_an_invented_finish(plan, context):
+    del context["program"]["backlog_line_hours"]
+    tag = price.price(plan, context)
+    assert tag["figures"]["finish"] == {"median": None, "p90": None, "label": "unmeasured"}
+    assert tag["figures"]["backlog_line_hours"] == {"value": None, "label": "unmeasured"}
+    assert tag["figures"]["work"]["done_line_hours"]["value"] > 0
+
+
+def test_deferred_and_lost_are_distinct(plan, context):
+    context["horizon_hours"] = 24
+    context["program"]["backlog_line_hours"] = 100
+    for window in context["windows"]:
+        window.update(limit=1, used=1, resets_at=context["now"] + 12 * 3600, seconds=12 * 3600)
+    tag = price.price(plan, context)
+    work = tag["figures"]["work"]
+    assert work["deferred_line_hours"]["value"] > 0
+    assert work["lost_line_hours"]["value"] > 0
+    assert work["done_line_hours"]["value"] > 0
+    assert tag["fits_now"]["rule"] == "hard_cap"
+    assert tag["fits_now"]["short_by"]["amount"] > 0
+
+
+def kernel(window, profiles, program=None):
+    now = 0
+    return price.fits_now({}, {"now": now, "windows": [window], "profiles": {window["id"]: profiles},
+                              "program": program or {}})
+
+
+def window(**extra):
+    return {"id": "pool:main/weekly", "account": "pool:main", "pool": "pool", "unit": "points",
+            "scope": "account", "kind": "weekly", "limit": 100, "used": 50, "resets_at": 3600, "seconds": 3600,
+            **extra}
+
+
+def test_hard_cap_reserve_inflight_and_native_shortfall():
+    profile = [{"start": 0, "end": 1800, "mean": 20, "p90": 30}]
+    assert kernel(window(), profile)["fits"]
+    refused = kernel(window(in_flight_p90=25), profile)
+    assert refused == {"fits": False, "refused_by": "pool:main/weekly", "rule": "hard_cap",
+                       "until": 3600, "short_by": {"amount": 5.0, "unit": "points", "label": "prior"}}
+    assert not kernel(window(reserve_per_day=600), profile)["fits"]
+    assert kernel(window(used=49.9), [{"start": 0, "end": 3600, "mean": 50, "p90": 50}])["fits"]
+
+
+def test_reset_does_not_refund_same_period_or_charge_next():
+    profile = [{"start": 0, "end": 3600, "mean": 50, "p90": 50},
+               {"start": 3600, "end": 7200, "mean": 100, "p90": 100}]
+    assert kernel(window(), profile)["fits"]
+    profile[0]["p90"] = 51
+    assert kernel(window(), profile)["until"] == 3600
+
+
+def test_bucket_and_cap_use_own_native_allowance():
+    profile = [{"start": 0, "end": 3600, "mean": 20, "p90": 20}]
+    p = {"share": 1 / 3}
+    refused = kernel(window(), profile, p)
+    assert refused["rule"] == "bucket"
+    p["credit_hours"] = {"pool:main/weekly": 1}
+    assert kernel(window(), profile, p)["fits"]
+    p["cap"] = {"pool": "5%"}
+    assert kernel(window(), profile, p)["short_by"]["amount"] == 15
+
+
+@pytest.mark.parametrize("mean", [22.49, 22.5, 22.51])
+def test_bucket_compares_mean_spend_not_p90(mean):
+    # Half of the 45 points to the paced line is a 22.5-point bucket.
+    profile = [{"start": 0, "end": 3600, "mean": mean, "p90": 30}]
+    result = kernel(window(), profile, {"share": 0.5})
+    if mean <= 22.5:
+        assert result["fits"]
+        assert result["rule"] is None
+    else:
+        assert not result["fits"]
+        assert result["refused_by"] == "pool:main/weekly"
+        assert result["rule"] == "bucket"
+        assert result["until"] == 3600
+        assert result["short_by"] == {
+            "amount": pytest.approx(0.01), "unit": "points", "label": "prior",
+        }
+
+
+@pytest.mark.parametrize(("kind", "rule"), [("weekly", "hard_cap"), ("rolling_5h", "five_hour")])
+def test_p90_walls_still_refuse_when_mean_fits(kind, rule):
+    native = window()
+    if kind == "rolling_5h":
+        native.update(kind=kind, used=0, limit=50, resets_at=None, seconds=18000)
+    profile = [{"start": 0, "end": 3600, "mean": 22.5, "p90": 51}]
+    result = kernel(native, profile, {"share": 0.5})
+    assert not result["fits"]
+    assert result["rule"] == rule
+    assert result["short_by"] == {"amount": 1.0, "unit": "points", "label": "prior"}
+
+
+def test_rolling_breakpoints_catch_burst_and_aggregate_ages_evenly():
+    rolling = window(kind="rolling_5h", resets_at=None, seconds=18000, used=50)
+    # A burst between grid points. The maximum is at its endpoint, not 15 min.
+    profile = [{"start": 123, "end": 124, "mean": 60, "p90": 60}]
+    refused = kernel(rolling, profile)
+    assert refused["rule"] == "five_hour" and refused["short_by"]["amount"] > 9
+    profile = [{"start": 18000, "end": 18001, "mean": 60, "p90": 60}]
+    assert kernel(rolling, profile)["fits"]
+    rolling["opens_at_first_use"] = True
+    assert not kernel(rolling, profile)["fits"]
+
+
+def test_meter_replaces_older_estimated_ledger_calls():
+    rolling = window(kind="rolling_5h", resets_at=None, seconds=18000, used=20, meter_at=0,
+                     calls=[{"at": -1, "amount": 90, "estimated": True}])
+    assert kernel(rolling, [{"start": 1, "end": 2, "mean": 30, "p90": 30}])["fits"]
+    rolling["calls"] = [{"at": 1, "amount": 90, "estimated": True}]
+    assert not kernel(rolling, [{"start": 1, "end": 2, "mean": 1, "p90": 1}])["fits"]
+
+
+def test_window_watch_only_unpaced_and_first_use_not_rolling():
+    profile = [{"start": 0, "end": 30, "mean": 1, "p90": 1}]
+    assert kernel(window(used=95), profile)["fits"]
+    assert kernel(window(used=95, scope="model"), profile)["rule"] == "window_watch"
+    assert kernel(window(kind="rolling_5h", used=95, resets_at=None, seconds=18000), profile)["rule"] == "window_watch"
+
+
+def test_company_deciding_and_family_refusals(plan, context):
+    context["program"]["company_facing"] = True
+    plan["seats"]["implementers"] = selected("deepseek-test@max", "go")
+    assert price.price(plan, context)["fits_now"]["rule"] == "rule:company_facing"
+    context["program"]["company_facing"] = False
+    plan["seats"]["deciding"] = selected("gpt-test@max", "chatgpt")
+    assert price.price(plan, context)["fits_now"]["rule"] in ("care", "rule:deciding")
+    context["program"]["ladders"]["deciding"]["seats"].append(plan["seats"]["deciding"])
+    plan["seats"]["implementers"] = selected("gpt-test@max", "chatgpt")
+    assert price.price(plan, context)["fits_now"]["rule"] == "rule:families"
+
+
+def test_rate_rows_use_roles_not_provisional_block_registry(plan, context):
+    for row in context["rates"]["rows"]:
+        row["block"] = "the wrong provisional block"
+    tag = price.price(plan, context)
+    assert all(row["spend"]["mean"] is not None for row in tag["windows"])
+    own = context["rates"]["rows"][0]
+    own["seat_hours"] = 0.1
+    assert price._label(own) == "prior"
+
+
+@pytest.mark.parametrize(("ratio", "basis", "expected_label"), [(16.3, "estimate", "prior"), (2, "representation", "measured")])
+def test_parent_point_rates_multiply_into_child_allowances(context, ratio, basis, expected_label):
+    parent = context["windows"][0]
+    child = {**parent, "id": "chatgpt:main/child", "kind": "rolling_5h", "resets_at": None,
+             "conversion": {"to": parent["id"], "ratio": ratio, "basis": basis,
+                            "direction": "window_points_per_parent_point"}}
+    for row in context["rates"]["rows"]:
+        row["p90"] = 2.0
+    rate = price._rate("gpt-test@max", "implementer", "implementers", child, context["program"], context)
+    assert rate["mean"] == ratio
+    assert rate["p90"] == 2 * ratio
+    assert rate["label"] == expected_label
+    # A directly priced child window is already in that allowance's units.
+    direct = {**context["rates"]["rows"][0], "window": child["id"], "mean": 3.0, "p90": 4.0}
+    context["rates"]["rows"].append(direct)
+    rate = price._rate("gpt-test@max", "implementer", "implementers", child, context["program"], context)
+    assert rate["mean"] == 3 and rate["p90"] == 4
+
+
+def test_unknown_rolling_point_conversion_is_unmeasured_but_watch_still_applies(plan, context):
+    rolling = {**context["windows"][0], "id": "chatgpt:main/five_hour", "kind": "rolling_5h",
+               "seconds": 18000, "resets_at": None, "used": 95, "limit": 100}
+    context["windows"].append(rolling)
+    tag = price.price(plan, context)
+    native = next(w for w in tag["windows"] if w["window"] == rolling["id"])
+    assert native["spend"]["mean"] is None and native["spend"]["label"] == "unmeasured"
+    assert tag["fits_now"]["rule"] == "window_watch"
+    assert tag["fits_now"]["refused_by"] == rolling["id"]
+    assert native["profile_basis"] == "estimate"
+    assert all(w["spend"]["label"] == "unmeasured" for w in tag["windows"])
+
+
+def test_physical_credits_do_not_need_a_percentage_allowance_conversion(context):
+    rolling = {**context["windows"][0], "kind": "rolling_5h", "unit": "credits", "resets_at": None}
+    for row in context["rates"]["rows"]:
+        row["unit"] = "credits"
+    rate = price._rate("gpt-test@max", "implementer", "implementers", rolling, context["program"], context)
+    assert rate["mean"] == 1
+
+
+@pytest.mark.parametrize("missing", ["used", "limit"])
+def test_missing_meter_values_are_unmeasured_not_zero_or_an_error(plan, context, missing):
+    context["windows"][0][missing] = None
+    tag = price.price(plan, context)
+    assert tag["fits_now"]["fits"]
+    assert tag["windows"][0]["share_of_room"] is None
+    assert tag["windows"][0]["share_of_room_label"] == "unmeasured"
+    assert tag["figures"]["work"]["done_line_hours"]["label"] == "unmeasured"
+    assert tag["figures"]["repair_rounds"]["label"] == "unmeasured"
+    context["windows"][0].update(resets_at=context["now"], seconds=None)
+    assert price.price(plan, context)["windows"][0]["share_of_room"] is None
+    assert context["windows"][0][missing] is None
+
+
+def test_option_ratios_native_prices_and_matched_speed(context):
+    result = price.option_ratios(context["program"], context)
+    assert len(result["options"]) == 3
+    assert all(row["label"] == "prior" for row in result["options"])
+    assert result["options"][0]["eta"]["deciding"] > 0
+    assert result["prices"]["gpt-test@max|implementers"]["chatgpt:main/weekly"]["mean"] == 1
+    assert result["prices"]["gpt-test@max|implementers"]["claude:main/weekly"]["mean"] == 0
+    assert result["speed"]["gpt-test@max"] == {"value": 1.0, "label": "prior"}
+    context["speed"] = {"gpt-test@max": {"value": 1.3, "label": "measured"}}
+    assert price.option_ratios(context["program"], context)["speed"]["gpt-test@max"]["label"] == "measured"
+
+
+def test_common_draws_are_branch_independent_and_no_zero_repair_cost(plan, context):
+    shared = {"draws": price._Draws(context["seed"]), "simulations": {}}
+    thorough = price._simulation(plan, context["program"], context, shared)
+    standard = price._simulation({**plan, "audit_level": "standard"}, context["program"], context, shared)
+    assert thorough[0]["primary"] == standard[0]["primary"]
+    assert any(row["rounds"] > 0 and any(role == "repair leg" for role, _, _ in row["roles"]) for row in thorough)
+
+
+def test_p90_correlation():
+    rows = [{"mean": 10, "p90": 20}, {"mean": 10, "p90": 20}]
+    assert price.aggregate_p90(rows, 0) < price.aggregate_p90(rows, 0.5) < price.aggregate_p90(rows, 1)
+    profile = [{"start": 0, "end": 900, "mean": 10, "p90": 20},
+               {"start": 900, "end": 1800, "mean": 10, "p90": 20}]
+    assert kernel(window(limit=88), profile)["fits"]
+
+
+def test_sweep_efficiency_and_hundred_rows_within_five_seconds(plan, context):
+    # A realistic grid, not 100 copies of one plan: 5 line counts × 3 levels ×
+    # 2 final choices × 4 waits. Every row gets all 200 replications.
+    plans = [{**copy.deepcopy(plan), "lines": lines, "audit_level": level, "final_audit": final,
+              "wait_until": context["now"] + wait * 3600}
+             for lines, level, final, wait in __import__("itertools").product(
+                 [1, 2, 3, 4, 5], ["light", "standard", "thorough"], [False, True], [0, 1, 2, 3])][:100]
+    before = time.perf_counter()
+    result = price.sweep(plans, context)
+    elapsed = time.perf_counter() - before
+    print(f"100 rows × 200 runs: {elapsed:.6f} seconds")
+    assert elapsed <= 5
+    assert len(result["rows"]) == 100
+    assert any(row["efficient"] for row in result["rows"])
+    assert any(not row["efficient"] for row in result["rows"])
+    assert result["rows"][0]["efficient"]
+    assert all(row["runs"] == 200 for row in result["rows"])
+
+
+def test_main_and_text_mark_priors_and_unknowns(plan, context, tmp_path, capsys):
+    context_file, plan_file = tmp_path / "context.json", tmp_path / "plan.json"
+    context_file.write_text(json.dumps(context))
+    plan_file.write_text(json.dumps(plan))
+    assert price.main(["--program", "[ap:P]", "--context", str(context_file), "--plan", str(plan_file), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["schema"] == "allocator-price-tag/1"
+    tag = price.price(plan, context)
+    text = price._text(tag)
+    assert "~" in text and "defects left (estimate)" in text
+    assert "UTC" in text and "% of room" in text
+    assert "gpt-test@max" in text and "'routes':" not in text
+    del context["program"]["backlog_line_hours"]
+    assert "?unmeasured" in price._text(price.price(plan, context))
+
+
+def test_price_main_answers_help():
+    with pytest.raises(SystemExit) as result:
+        price.main(["--help"])
+    assert result.value.code == 0
+
+
+def test_saved_context_comes_from_the_look_record(plan, context, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    assert price.main(["--program", "[ap:P]"]) == 2
+    assert "No saved evaluator look" in capsys.readouterr().err
+    (tmp_path / "looks").mkdir()
+    (tmp_path / "looks/look.json").write_text(json.dumps({"evaluator_context": context}))
+    (tmp_path / "state.json").write_text(json.dumps({"last_allocation": "looks/look.json"}))
+    assert price.main(["--program", "[ap:P]", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["schema"] == "allocator-price-tag/1"
+    assert not (tmp_path / "context.json").exists()
+
+
+def test_one_login_and_model_window_only_charge_the_matching_seat(plan, context):
+    later = {**context["windows"][0], "id": "chatgpt:other/weekly", "account": "chatgpt:other",
+             "resets_at": context["now"] + 7 * 86400}
+    model_window = {**context["windows"][1], "id": "claude:main/model", "scope": "model", "model": "claude-other"}
+    context["windows"] += [later, model_window]
+    tag = price.price(plan, context)
+    by_id = {w["window"]: w for w in tag["windows"]}
+    assert by_id["chatgpt:other/weekly"]["spend"]["mean"] == 0
+    assert by_id["claude:main/model"]["spend"]["mean"] == 0
+
+
+def test_an_unrelated_exhausted_pool_cannot_refuse_the_plan(plan, context):
+    context["windows"].append({
+        "id": "other:main/five_hour", "account": "other:main", "pool": "other",
+        "unit": "points", "scope": "account", "kind": "rolling_5h",
+        "limit": 100, "used": 99, "resets_at": None, "seconds": 18000,
+    })
+    assert price.price(plan, context)["fits_now"]["fits"]
+    context["windows"][-1]["used"] = None
+    tag = price.price(plan, context)
+    assert tag["fits_now"]["fits"]
+    assert tag["figures"]["work"]["done_line_hours"]["label"] == "prior"
+
+
+def test_role_seats_are_not_unioned_with_the_ladder(plan, context):
+    context["program"]["role_overrides"] = {
+        "adjudicator": {"ladder": "deciding", "roles": ["adjudicator"],
+                        "seats": [selected("claude-test@max", "claude")], "strict": True},
+    }
+    plan["role_seats"] = {"adjudicator": selected("gpt-test@max", "chatgpt")}
+    assert price.price(plan, context)["fits_now"]["rule"] == "rule:deciding"
+
+
+def test_omitting_role_seats_does_not_waive_a_role_exception(plan, context):
+    context["program"]["role_overrides"] = {
+        "implementer": {"ladder": "implementers", "roles": ["implementer"],
+                        "seats": [selected("glm-test@max", "zai")]},
+    }
+    assert price.fits_now(plan, context)["rule"] == "care"
+
+
+def test_unused_ladder_default_does_not_join_effective_maker_families(plan, context):
+    maker = selected("glm-test@max", "zai")
+    context["program"]["role_overrides"] = {
+        role: {"ladder": "implementers", "roles": [role], "seats": [maker]}
+        for role in ("implementer", "repair leg")
+    }
+    plan["role_seats"] = {role: maker for role in ("implementer", "repair leg")}
+    judge = selected("gpt-test@max", "chatgpt")
+    context["program"]["ladders"]["deciding"]["seats"] = [judge]
+    plan["seats"]["deciding"] = judge
+    assert price.fits_now(plan, context)["fits"]
+
+
+def test_empty_backlog_finishes_now_and_has_no_repairs(plan, context):
+    context["program"]["backlog_line_hours"] = 0
+    tag = price.price(plan, context)
+    assert tag["figures"]["finish"]["median"] == context["now"]
+    assert tag["figures"]["repair_rounds"]["value"] == 0
+
+
+def test_explicit_conductor_overhead_is_priced(plan, context):
+    original = price.price(plan, context)["windows"][1]["spend"]["mean"]
+    context["program"]["ladders"]["conductor"] = {"roles": ["Conductor"], "seats": [selected("claude-test@max", "claude")]}
+    context["program"]["overhead_seat_hours_per_hour"] = {"Conductor": 1}
+    context["rates"]["rows"].append({
+        "role": "Conductor", "seat": "claude-test@max", "pool": "claude:main", "unit": "points",
+        "seat_hours": 2, "pool_units": {"pooled_mean": {"value": 1.0, "label": "measured"}},
+    })
+    assert price.price(plan, context)["windows"][1]["spend"]["mean"] > original
+
+
+def test_import_paths():
+    import oc_allocator_compile
+    import oc_allocator_statements
+    root = Path(__file__).resolve().parent
+    for module in (oc_allocator_compile, oc_allocator_statements, price):
+        print(module.__file__)
+        assert Path(module.__file__).resolve().parent == root

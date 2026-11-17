@@ -6,6 +6,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -47,7 +48,7 @@ def window():
 
 
 def requested(cache, **kw):
-    key = C.account_key(PROGRAM, kw.get("hint"), kw.get("mode", "summary"))
+    key = C.account_key(PROGRAM, kw.get("hint"))
     return R.request(cache, key=key, configuration=CONFIG, row=row_data(), now=10000,
                      start=lambda *a: (os.getpid(), R.process_start(os.getpid())), **kw)
 
@@ -58,7 +59,7 @@ def account(at=9000, text="FOR: Useful.\n\nTHE STORY SO FAR: Built the first par
 
 
 def seed(cache, *, at=9000, mode="summary", hint=None, **kw):
-    key = C.account_key(PROGRAM, hint, mode)
+    key = C.account_key(PROGRAM, hint)
     entry = {"program": PROGRAM, "mode": mode, "hint": hint, "account": account(at), "configuration": CONFIG,
              "cut": {"nodes": {"one": {"hash": "old"}}}, "deltaCount": 0, "lastFullAt": at,
              "estimatedTokens": 100000, "purposeFingerprint": "same", "cardPurpose": R._purpose(row().card), **kw}
@@ -133,6 +134,8 @@ def test_complete_large_sse_inventory_uses_existing_http_transport(cache, monkey
         return original_post(client, body)
 
     monkeypatch.setattr(oc_common.WorkflowyHTTP, "_post", fresh_post)
+    # This is a transport check: keep the large packet on the direct route.
+    monkeypatch.setattr(C, "BUDGET_TOKENS", 10 ** 9)
     with serving(peer) as url:
         monkeypatch.setattr(oc_common, "_mcp_url", lambda: url)
         monkeypatch.setattr(oc_view, "_mcp_url", lambda: url)
@@ -143,7 +146,7 @@ def test_complete_large_sse_inventory_uses_existing_http_transport(cache, monkey
             run = requested(cache, json_mode=True)
             result = await R.owner(cache, run["runId"], writer=lambda *a, **k: account(11000),
                                    quota=lambda: (None, "Fixture quota"), clock=lambda: 11000)
-            assert result["state"] == "ready"
+            assert result["state"] == "ready", result.get("error")
             assert result["localPublished"]
             return cache.load_gathering()
 
@@ -175,12 +178,12 @@ def test_cache_display_precedes_quota_gather_and_writer(cache, monkeypatch):
 def test_cross_focus_fallback_and_cold_response_are_truthful(cache):
     seed(cache)
     live = {"asOf": 10000, "since": 6400, "text": "Live words", "messages": []}
-    result = R.observe(row(), window(), model=CONFIG["model"], effort="high", hint="A question", mode="research",
+    result = R.observe(row(), window(), model=CONFIG["model"], effort="high", hint="A question",
                        cache=cache, now=10000, json_mode=True, live_reader=lambda *a, **k: live,
                        start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
-    assert result["status"] == "ready" and "not yet the requested research answer" in result["text"]
+    assert result["status"] == "ready" and "Showing the standing account; the tool answer to this question is not ready yet." in result["text"]
     assert result["cache"]["displayed"] == {"mode": "summary", "hint": None} and not result["cache"]["focusMatched"]
-    assert result["at"] == 9000 and result["update"]["kind"] == "focus"
+    assert result["at"] == 9000 and result["update"]["kind"] == "focus" and result["update"]["mode"] == "tools"
     other = C.Cache("87654321-1234-1234-1234-123456789abc", root=cache.root, scratch=cache.scratch)
     cold = R.observe(row(), window(), model=CONFIG["model"], effort="high", cache=other, now=10000, json_mode=True,
                      live_reader=lambda *a, **k: live, start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
@@ -255,68 +258,22 @@ def test_failed_and_quota_attempts_preserve_success_and_wait_an_hour(cache, cold
     assert not wf.calls
 
 
-def test_research_acknowledged_answer_precedes_cache_and_exact_lf_file(cache, monkeypatch):
-    run = requested(cache, mode="research", hint="Question", json_mode=True)
-    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
-    wf = WF()
-    events = []
-    original = cache.save_entry
-    def save(key, value):
-        assert any(v == "append_note" and "text_file" in p for _, v, p, _ in wf.calls)
-        events.append("cache")
-        original(key, value)
-    monkeypatch.setattr(cache, "save_entry", save)
-    async def research(run, bundle, **kw):
-        assert run["result"] == "[ap:ANSWER]"
-        return {"text": "Selected research source bodies", "items": [], "coverage": bundle["coverage"],
-                "usage": {"gatherer": {"sessionId": "ses_research", "tokens": {"input": 20}}}, "sessionId": "ses_research"}
-    result = run_owner(cache, run, wf=wf, researcher=research)
-    assert result["state"] == "ready" and result["answerAcknowledged"] and events == ["cache"]
-    assert result["usage"]["gatherer"]["sessionId"] == "ses_research" and "sealed" in result["usage"]
-    note = wf.notes["[ap:ANSWER]"]
-    assert account()["text"] in note and "\r" not in note
-    assert note.index(account()["text"]) < note.index("## Boom update ready")
-    assert R.update_wire(result, json_mode=True)["doorbell"]["target"] == "[ap:ANSWER]"
-
-
-def test_lost_append_reply_is_read_back_not_appended_twice(cache):
-    run = requested(cache, mode="research", json_mode=True)
-    run.update(scratch=str(cache.scratch / run["runId"]), result="[ap:ANSWER]")
-    Path(run["scratch"]).mkdir(parents=True)
-    cache.save_run(run["runId"], run)
-    class Lost(WF):
-        async def call(self, *a, **kw):
-            await super().call(*a, **kw)
-            raise RuntimeError("Reply lost after effect")
-    wf = Lost()
-    with pytest.raises(RuntimeError, match="Reply lost"):
-        asyncio.run(R.publish_answer(cache, run, account(), wf=wf))
-    assert run["appendStarted"] and not run.get("answerAcknowledged")
-    asyncio.run(R.publish_answer(cache, run, account(), wf=wf))
-    assert run["answerAcknowledged"] and len(wf.calls) == 1
-
-
-def test_research_answer_survives_cache_publication_failure(cache, monkeypatch):
-    run = requested(cache, mode="research", json_mode=True)
-    run.update(result="[ap:ANSWER]")
-    cache.save_run(run["runId"], run)
-    async def research(run, bundle, **kw):
-        return {"text": bundle["text"], "coverage": bundle["coverage"]}
+def test_a_generated_answer_survives_cache_publication_failure(cache, monkeypatch):
+    run = requested(cache, json_mode=True)
     save_entry = cache.save_entry
     monkeypatch.setattr(cache, "save_entry", lambda *a: (_ for _ in ()).throw(OSError("Fixture storage failure")))
     wf = WF()
-    result = run_owner(cache, run, wf=wf, researcher=research)
-    assert result["state"] == "failed" and result["answerAcknowledged"]
-    assert account()["text"] in wf.notes["[ap:ANSWER]"]
+    result = run_owner(cache, run, wf=wf)
+    assert result["state"] == "failed"
     assert (cache.scratch / run["runId"] / "generation.json").exists()
     monkeypatch.setattr(cache, "save_entry", save_entry)
-    recovering = R.request(cache, key=run["key"], configuration=CONFIG, row=row_data(), mode="research", now=11001,
+    recovering = R.request(cache, key=run["key"], configuration=CONFIG, row=row_data(), now=11001,
                            start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
     assert recovering["runId"] == run["runId"] and recovering["state"] == "publishing"
     recovered = asyncio.run(R.owner(cache, run["runId"], wf=wf,
                              writer=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No new sealed call during local reconciliation")), clock=lambda: 11002))
     assert recovered["state"] == "ready" and recovered["localPublished"]
-    assert sum("text_file" in p for _, _, p, _ in wf.calls) == 1
+    assert cache.load_entry(run["key"])["account"]["text"] == account()["text"] and not wf.calls
 
 
 def test_unknown_probe_is_metadata_only_and_never_spends_on_unchanged_records(cache, monkeypatch):
@@ -337,26 +294,573 @@ def test_unknown_probe_is_metadata_only_and_never_spends_on_unchanged_records(ca
     assert cache.load_entry(key)["account"] == before["account"]
 
 
-def test_new_research_focus_receives_packet_and_identity_inventory_without_body_regather(cache, monkeypatch):
-    seed(cache)
-    cache.store_gathering({**bundle(), "text": "Old selected history", "hint": None, "policy": T.POLICY})
-    run = requested(cache, mode="research", hint="New question", json_mode=True)
-    async def no_bodies(*a, **kw):
-        raise AssertionError("Changed-focus research must correspond the packet first")
-    no_bodies.__module__ = "oc_view_story"
-    async def metadata(*a, **kw):
-        return {"program": PROGRAM, "handle": HANDLE, "inventory": [{"id": "missing-for-old-focus", "ranges": None}],
-                "changed": None, "purposeChanged": None, "cut": {"nodes": {}}, "coverage": {"status": "complete"}}
-    async def research(run, sources, *, packet, **kw):
-        assert packet["text"] == "Old selected history" and packet["hint"] is None
-        assert sources["inventory"] == [{"id": "missing-for-old-focus", "ranges": None}]
-        assert "Fresh source identities" in sources["text"] and run["hint"] == "New question"
-        return {"text": "Old history and a useful outside supplement.", "items": [], "coverage": {"status": "complete"}, "gatheringAction": "supplement"}
-    monkeypatch.setattr(T, "probe_program", metadata)
+def sized_bundle(characters, **extra):
+    value = bundle()
+    value.update(text="Whole report. " + "x" * characters, **extra)
+    return value
+
+
+def selection(sections, size):
+    """A rendered gatherer selection shaped like render_manifest's result."""
+    rows, parts = [], []
+    for order in range(1, sections + 1):
+        body = f"Section {order} " + "y" * size
+        rows.append({"order": order, "kind": "ap", "locator": f"[ap:SRC{order:03d}]", "status": "rendered",
+                     "characters": len(body), **({"orientation": True} if order == 1 else {})})
+        parts.append(["ap", f"[ap:SRC{order:03d}]", body, ""])
+    import oc_pack
+    return {"text": oc_pack.compose("Boom research", parts, "Selected."), "items": rows, "sections": parts,
+            "name": "Boom research", "opening": "Selected.", "coverage": {"status": "complete"},
+            "sessionId": "ses_gatherer", "usage": {}}
+
+
+def test_small_packet_goes_direct_with_the_whole_packet(cache):
+    run = requested(cache, json_mode=True)
+    prompts = []
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=lambda *a, **k: asyncio.sleep(0, result=sized_bundle(220_000)),
+                                 researcher=lambda *a, **k: (_ for _ in ()).throw(AssertionError("No gatherer under the budget")),
+                                 writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
+                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready" and (result["route"], result["kind"]) == ("direct", "full")
+    assert "x" * 220_000 in prompts[0] and result["plan"]["estimatedTokens"] <= C.BUDGET_TOKENS
+    entry = cache.load_entry(run["key"])
+    assert entry["build"]["route"] == "direct" and entry["build"]["actualTokens"] == 10
+    assert entry["build"]["estimatedTokens"] == result["plan"]["estimatedTokens"]
+
+
+@pytest.mark.parametrize("trimmed", [False, True], ids=["trim-fails-drops", "trim-turn-fits"])
+def test_huge_packet_routes_to_the_gatherer_and_the_writer_never_exceeds_the_ceiling(cache, monkeypatch, trimmed):
+    import oc_view_research
     monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
-    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=no_bodies, researcher=research,
-                                writer=lambda *a, **kw: account(11000), quota=lambda: (None, "quota"), clock=lambda: 11000))
-    assert result["state"] == "ready" and result["answerAcknowledged"]
+    trims = []
+    async def trim(run, bundle, *, target_characters, **kw):
+        trims.append(target_characters)
+        if not trimmed:
+            raise RuntimeError("Fixture: the gatherer could not take the trim turn")
+        return selection(4, 200_000)
+    monkeypatch.setattr(oc_view_research, "trim_research", trim)
+    run = requested(cache, json_mode=True)
+    prompts, gathered = [], []
+    async def gatherer(run, packet, *, base=None, **kw):
+        gathered.append((run["kind"], base))
+        return selection(10, 200_000)  # about 909K Opus tokens: over the ceiling
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=lambda *a, **k: asyncio.sleep(0, result=sized_bundle(3_500_000)),
+                                 researcher=gatherer, writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
+                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready", result.get("error")
+    assert (result["route"], result["kind"]) == ("gathered", "full") and gathered == [("full", None)]
+    assert result["plan"]["estimatedTokens"] > C.BUDGET_TOKENS and len(trims) == 1
+    assert len(prompts) == 1 and C.opus_tokens(prompts[0]) <= C.CEILING_TOKENS
+    assert "x" * 10_000 not in prompts[0]  # the deterministic packet never reaches the writer whole
+    ceiling = result["ceiling"]
+    if trimmed:
+        assert ceiling["trim"]["characters"] and not ceiling["dropped"]
+    else:
+        assert "error" in ceiling["trim"] and ceiling["dropped"]
+        assert "Section 1 " in prompts[0]  # orientation is never dropped
+        assert "Dropped to fit the writer's ceiling" in prompts[0]
+    stored = cache.load_gathering()
+    assert stored["mode"] == "deterministic" and "x" * 3_500_000 in stored["text"]
+
+
+def legacy_question_receipt(cache, hint, **extra):
+    """A sealed question's receipt as request wrote it before every question became a tool question."""
+    key = C.account_key(PROGRAM, hint)
+    run = {"schema_version": 1, "runId": "f" * 32, "program": PROGRAM, "target": HANDLE, "title": "Meaningful program",
+           "key": key, "hint": hint, "mode": "summary", "configuration": CONFIG, "kind": "focus", "regather": False,
+           "reason": "The requested account is missing.", "refresh": False, "state": "launching", "row": row_data(),
+           "startedAt": 10000, "finishedAt": None, "result": None, "markers": [], "sessionId": None, "usage": {},
+           "error": None, "nextAutomaticAt": None, "json": True, "researchAgent": None, "previousAt": None, **extra}
+    cache.save_run(run["runId"], run)
+    return run
+
+
+def test_a_sealed_question_is_never_requested_and_a_receipt_left_from_before_is_never_generated(cache):
+    """[ap:UZA2ED] §4: request and _execute never start a sealed build for a question; an answer such a build had
+    already generated is still published (old ordinary answers stay readable)."""
+    standing_key, standing = seed(cache)
+    hint = "What happened in the program's first week?"
+    with pytest.raises(ValueError, match="tool mode"):
+        requested(cache, hint=hint, json_mode=True)
+    assert not cache.runs()
+    run = legacy_question_receipt(cache, hint)
+    writes, gathers = [], []
+
+    async def gather(*a, **kw):
+        gathers.append(kw)
+        return bundle()
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, writer=lambda *a, **k: writes.append(a)
+                                 or account(11000), quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "failed" and "tool mode" in result["error"] and not writes and not gathers
+    assert cache.load_entry(run["key"])["attempt"]["state"] == "failed" and not cache.load_entry(run["key"]).get("account")
+    assert cache.load_entry(standing_key)["account"] == standing["account"]
+    # Its answer already generated before the owner stopped: published, never asked again.
+    scratch = cache.scratch / ("e" * 32)
+    scratch.mkdir(parents=True)
+    R.write_json(scratch / "generation.json", {"account": {**account(10500, text="THE SEALED ANSWER."), "runId": "e" * 32},
+                                               "bundle": bundle(), "packet": None, "base": None})
+    old = legacy_question_receipt(cache, "Another question?", runId="e" * 32, scratch=str(scratch), state="summarizing")
+    result = asyncio.run(R.owner(cache, old["runId"], wf=WF(), gather=gather, writer=lambda *a, **k: writes.append(a)
+                                 or account(11000), quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready" and not writes and not gathers
+    assert cache.load_entry(old["key"])["account"]["text"] == "THE SEALED ANSWER."
+
+
+def test_the_standing_account_s_due_update_over_budget_is_still_a_delta_on_its_previous_account(cache, monkeypatch):
+    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
+    standing_key, standing = seed(cache, at=5000, lastFullAt=5000)
+    run = requested(cache, json_mode=True, probe={"changed": True})
+    assert (run["key"], run["kind"]) == (standing_key, "delta")
+    seen, bases, prompts = [], [], []
+    async def gather(*a, changes_cut=None, **kw):
+        seen.append(changes_cut)
+        return sized_bundle(900_000, changes={"text": "Only the new report.", "items": [{"id": "one"}],
+                                              "cut": {"nodes": {}}, "coverage": {"status": "complete"}})
+    async def gatherer(run, packet, *, base=None, **kw):
+        bases.append(base)
+        assert packet["changes"]["text"] == "Only the new report."
+        return selection(3, 1_000)
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, researcher=gatherer,
+                                 writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
+                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready", result.get("error")
+    assert (result["route"], result["kind"], result["baseKey"]) == ("gathered", "delta", standing_key)
+    assert seen == [standing["cut"]] and bases[0]["account"] == standing["account"]
+    assert standing["account"]["text"] in prompts[0] and "Prior model-written base account" in prompts[0]
+    entry = cache.load_entry(standing_key)
+    assert entry["deltaCount"] == 1 and entry["lastFullAt"] == 5000
+    assert entry["build"]["base"] == {"key": standing_key, "at": 5000}
+
+
+@pytest.mark.parametrize("size, route", [(40_000, "direct"), (60_000, "gathered")])
+def test_every_leg_result_is_in_the_one_measured_total_and_a_direct_writer_reads_them_all(cache, monkeypatch, size, route):
+    """Twelve leg Results pass the old soft target (about 400K characters here): each is in the packet whole and
+    counted in the measured direct prompt, which routes past the 300K budget only because of them."""
+    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
+    rows, _ = program(3)
+    for number in range(12):
+        rows.append(node(300 + number, f"LEG{number:03d}", f"RESULT · Leg {number + 1} · conductor -{number // 4 + 1:03d}",
+                         f"Prompt {number}.\n\n## Result\nLEG RESULT {number} " + "r" * size + f" END {number}\n",
+                         tags=["prog-result"], created=NOW - 4000 + number))
+
+    async def gather(target, *, wf, **kw):
+        return await T.gather_program(target, wf=FakeWF(rows), **kw)
+    packets, prompts = [], []
+
+    async def gatherer(run, packet, *, base=None, **kw):
+        packets.append(packet)
+        return selection(3, 1_000)
+    run = requested(cache, json_mode=True)
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, researcher=gatherer,
+                                 writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
+                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready", result.get("error")
+    assert result["route"] == route and result["plan"]["estimatedTokens"] > C.opus_tokens(12 * size)
+    stored = cache.load_gathering()
+    assert [leg["status"] for leg in stored["legs"]] == ["result"] * 12
+    assert all(f"LEG RESULT {number} " + "r" * size + f" END {number}\n" in stored["text"] for number in range(12))
+    if route == "direct":
+        assert all(f"LEG RESULT {number} " + "r" * size + f" END {number}\n" in prompts[0] for number in range(12))
+        assert not packets
+    else:
+        assert result["plan"]["estimatedTokens"] > C.BUDGET_TOKENS and len(packets[0]["legs"]) == 12
+
+
+@pytest.mark.parametrize("size, route", [(40_000, "direct"), (60_000, "gathered")])
+def test_every_final_is_in_the_one_measured_total_and_a_direct_writer_reads_them_all(cache, monkeypatch, size, route):
+    """Twelve consolidators' FINALs (untagged, their titles naming no "Unit N") pass the old soft target: each is in
+    the packet whole and counted in the measured direct prompt, which routes past the 300K budget only because of them;
+    over it the gatherer's packet lists every one."""
+    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
+    rows, _ = program(3)
+    for number in range(12):
+        rows.append(node(300 + number, f"FIN{number:03d}", f"⚖️ CONSOLIDATION · accepted · FINAL · covers U{number:02d} · "
+                         "rev 1 · SYNTHESIZE", f"FINAL {number} " + "f" * size + f" END {number}\n", created=NOW - 4000 + number))
+
+    async def gather(target, *, wf, **kw):
+        return await T.gather_program(target, wf=FakeWF(rows), **kw)
+    packets, prompts = [], []
+
+    async def gatherer(run, packet, *, base=None, **kw):
+        packets.append(packet)
+        return selection(3, 1_000)
+    run = requested(cache, json_mode=True)
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, researcher=gatherer,
+                                 writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
+                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready", result.get("error")
+    assert result["route"] == route and result["plan"]["estimatedTokens"] > C.opus_tokens(12 * size)
+    stored = cache.load_gathering()
+    assert [final["kind"] for final in stored["consolidations"]] == ["FINAL"] * 12
+    assert all(f"FINAL {number} " + "f" * size + f" END {number}\n" in stored["text"] for number in range(12))
+    if route == "direct":
+        assert all(f"FINAL {number} " + "f" * size + f" END {number}\n" in prompts[0] for number in range(12))
+        assert not packets
+    else:
+        assert result["plan"]["estimatedTokens"] > C.BUDGET_TOKENS and len(packets[0]["consolidations"]) == 12
+
+
+def observe_question(cache, hint, *, combiner, now=10000):
+    """A question as the command asks it now: no `tools` given, and still a tool question ([ap:UZA2ED] §4)."""
+    return R.observe(row(), window(), model=CONFIG["model"], effort="high", hint=hint, cache=cache, now=now,
+                     json_mode=True, live_reader=lambda *a, **k: {"text": "", "messages": []},
+                     start=lambda *a: (os.getpid(), R.process_start(os.getpid())), combiner=combiner)
+
+
+def build_question(cache, observed, *, packet=None):
+    """One tool build of an observed question, with fake gatherer, index and answering agent (tools_env)."""
+    build = ToolBuild(packet or tool_packet(500), handoff_render(()))
+    result = build.owner(cache, observed["update"])
+    assert result["state"] == "ready", result.get("error")
+    assert not build.writes  # the sealed writer never sees a question
+    return result, build.prompts[0]
+
+
+def test_zero_related_gives_the_question_its_own_tool_key_and_the_decision_rides_on_the_run(cache):
+    hint = "What is the program's status?"
+    seed(cache)
+    seed(cache, hint="What happened in leg 2?", at=9100)
+    calls = []
+    observed = observe_question(cache, hint, combiner=lambda *a, **k: calls.append(a) or [])
+    run = observed["update"]
+    assert len(calls) == 1 and run["key"] == C.account_key(PROGRAM, hint, tools=True) != C.account_key(PROGRAM, hint)
+    assert (run["mode"], run["configuration"], run["tools"]) == ("tools", TOOL_CONFIG, C.tool_numbers(None))
+    # Nothing picked, but the tool decision rides on the run: its safety net is the gatherer's.
+    assert run["thread"]["selected"] == [] and run["thread"]["selectedBy"] == "combiner"
+    # The decision is kept: asking again over the same earlier questions makes no call.
+    again = observe_question(cache, hint, combiner=lambda *a, **k: pytest.fail("decision reused"), now=10001)
+    assert again["update"]["runId"] == run["runId"]
+
+
+def test_related_selection_attaches_earlier_questions_and_answers_verbatim_in_order_and_changes_the_key(tools_env):
+    cache = tools_env.cache
+    seed(cache)
+    seed(cache, hint="Unrelated: what did the proxy cost?", at=8800, account=account(8800, text="UNRELATED ANSWER."))
+    one, _ = seed(cache, hint="What happened in leg 2?", at=9000, account=account(9000, text="Leg 2 failed its audit.\n\nDetails A."))
+    two, _ = seed(cache, hint="Why did the audit fail?", at=9100, account=account(9100, text="The audit found a missing lock.\n\nDetails B."))
+    seen = []
+    def combiner(hint, candidates, model, **kw):
+        seen.append([row["key"] for row in candidates])
+        return [two, one]  # any order: attached oldest first
+    hint = "Following up on that: who fixed the lock?"
+    observed = observe_question(cache, hint, combiner=combiner)
+    key = observed["update"]["key"]
+    assert key == C.account_key(PROGRAM, hint, thread=[one, two], tools=True) != C.account_key(PROGRAM, hint, tools=True)
+    assert observed["update"]["thread"]["related"] == [one, two] and len(seen[0]) == 3
+    assert any("follows up on 2 earlier question(s)" in note for note in observed["notes"])
+    result, prompt = build_question(cache, observed)
+    block = prompt.index(S.THREAD_HEAD)
+    first, second = prompt.index('"What happened in leg 2?"'), prompt.index('"Why did the audit fail?"')
+    assert block < first < second < prompt.index("## Dan's summary focus")
+    assert "Leg 2 failed its audit.\n\nDetails A." in prompt and "The audit found a missing lock.\n\nDetails B." in prompt
+    assert "UNRELATED ANSWER." not in prompt
+    entry = cache.load_entry(key)
+    assert [row["key"] for row in entry["thread"]["attached"]] == [one, two] and entry["thread"]["dropped"] == []
+    # The displayed follow-up carries its thread, additively, in the JSON projection.
+    shown = observe_question(cache, hint, combiner=lambda *a, **k: pytest.fail("decision reused"), now=11001)
+    wire = S.summary_wire(shown)
+    assert shown["cache"]["focusMatched"] and wire["thread"]["dropped"] == []
+    assert [row["question"] for row in wire["thread"]["attached"]] == ["What happened in leg 2?", "Why did the audit fail?"]
+    assert wire["thread"]["attached"][0] == {"key": one, "question": "What happened in leg 2?", "answeredAt": 9_000_000}
+    assert {"status", "text", "at", "cached", "model", "effort", "seconds", "usage", "error", "build"} <= set(wire)
+    assert any("follow-up, built with 2 earlier" in line for line in S.summary_lines(shown))
+
+
+def test_the_same_follow_up_words_in_two_threads_get_two_keys(cache):
+    seed(cache)
+    first, _ = seed(cache, hint="What happened in leg 2?", at=9000)
+    words = "Tell me more about that."
+    thread_a = observe_question(cache, words, combiner=lambda hint, rows, *a, **k: [rows[-1]["key"]])
+    second, _ = seed(cache, hint="What is the proxy's backoff?", at=9500)
+    thread_b = observe_question(cache, words, combiner=lambda hint, rows, *a, **k: [rows[-1]["key"]], now=10100)
+    a, b = thread_a["update"]["key"], thread_b["update"]["key"]
+    assert a == C.account_key(PROGRAM, words, thread=[first], tools=True)
+    assert b == C.account_key(PROGRAM, words, thread=[second], tools=True)
+    assert len({a, b, C.account_key(PROGRAM, words, tools=True)}) == 3
+
+
+def test_an_unavailable_selector_answers_the_question_on_its_own(cache):
+    seed(cache)
+    seed(cache, hint="What happened in leg 2?", at=9000)
+    def broken(*a, **k):
+        raise RuntimeError("Max quota exhausted")
+    observed = observe_question(cache, "And why?", combiner=broken)
+    assert observed["update"]["key"] == C.account_key(PROGRAM, "And why?", tools=True) and "thread" not in observed["update"]
+    assert any("selector was unavailable (Max quota exhausted)" in note for note in observed["notes"])
+    assert cache.load_thread(C.account_key(PROGRAM, "And why?") + "|tools") is None  # a failure is never kept
+
+
+def observe_standalone(cache, hint, *, now=10000):
+    return R.observe(row(), window(), model=CONFIG["model"], effort="high", hint=hint, cache=cache, now=now,
+                     json_mode=True, live_reader=lambda *a, **k: {"text": "", "messages": []},
+                     start=lambda *a: (os.getpid(), R.process_start(os.getpid())), standalone=True,
+                     combiner=lambda *a, **k: pytest.fail("--standalone makes no selector call"))
+
+
+def test_a_standalone_question_makes_no_selector_call_and_no_later_follow_up_attaches_it(tools_env):
+    cache = tools_env.cache
+    seed(cache)
+    dans, _ = seed(cache, hint="What happened in leg 2?", at=9000)
+    hint = "Since the cutoff: every accepted result, each with its record."
+    observed = observe_standalone(cache, hint)
+    key = observed["update"]["key"]
+    assert key == C.account_key(PROGRAM, hint, tools=True) and observed["update"]["standalone"] is True
+    assert observed["update"]["mode"] == "tools"  # an agent's --standalone question is a tool question too
+    assert "thread" not in observed["update"] and cache.load_thread(C.account_key(PROGRAM, hint) + "|tools") is None
+    result, prompt = build_question(cache, observed)
+    assert "Earlier questions" not in prompt and cache.load_entry(key)["standalone"] is True
+    assert observe_standalone(cache, hint, now=11001)["cache"]["focusMatched"]  # a re-ask is a hit, still standalone
+    assert cache.load_entry(key)["standalone"] is True
+    offered = []
+    def combiner(new, candidates, model, **kw):
+        offered.append([row["key"] for row in candidates])
+        return [row["key"] for row in candidates]  # attach everything it is offered
+    later = observe_question(cache, "Following up on that: why?", combiner=combiner, now=11002)
+    assert offered == [[dans]] and later["update"]["thread"]["related"] == [dans]
+
+
+def test_a_standalone_account_stays_standalone_only_while_every_ask_was():
+    run = {"runId": "r", "program": PROGRAM, "kind": "full", "hint": "Q", "mode": "summary",
+           "configuration": CONFIG, "standalone": True}
+    assert R._entry_after(run, None, account(), {})["standalone"] is True
+    assert R._entry_after(run, {"account": account(), "standalone": True}, account(), {})["standalone"] is True
+    assert "standalone" not in R._entry_after(run, {"account": account()}, account(), {})  # Dan's answer stays his
+    assert "standalone" not in R._entry_after({**run, "standalone": False}, {"account": account(), "standalone": True},
+                                              account(), {})
+
+
+def test_the_same_words_asked_without_standalone_claim_the_account_for_dans_thread(cache):
+    seed(cache)
+    hint = "What changed since Friday?"
+    key, _ = seed_tool(cache, hint=hint, standalone=True)
+    shown = observe_question(cache, hint, combiner=lambda *a, **k: pytest.fail("no earlier questions: no call"),
+                             now=10000)
+    assert shown["cache"]["focusMatched"] and "standalone" not in cache.load_entry(key)
+    assert [row["key"] for row in C.earlier_questions(cache.entries(), "Another question?")] == [key]
+
+
+def tool_follow_up(cache, hint, *, combiner=None, now=10000, combiner_model=None):
+    return R.follow_up(cache, hint, title="Meaningful program", now=now, combiner=combiner,
+                       combiner_model=combiner_model)
+
+
+def test_follow_up_keeps_only_its_tool_branch(cache):
+    """[ap:UZA2ED] §4: no sealed combiner (1.5K previews on the writer's model) is left: every decision is the tool
+    form, read whole on the combiner's own model and level, and kept under the words' tool key only."""
+    import inspect
+    assert not {"model", "tools"} & set(inspect.signature(R.follow_up).parameters)
+    seed(cache)
+    one, _ = seed(cache, hint="What happened in leg 2?", at=9000)
+    calls = []
+    decision = R.follow_up(cache, "And then?", title="T", now=10000,
+                           combiner=lambda *a, **k: calls.append((a[2], k)) or [one])
+    assert calls == [("claude-opus-5-5", {"title": "T", "effort": "xhigh"})]  # its own model and level, whole answers
+    assert decision["tools"] is True and (decision["selected"], decision["selectedBy"]) == ([one], "combiner")
+    words = C.account_key(PROGRAM, "And then?")
+    assert cache.load_thread(words) is None and cache.load_thread(words + "|tools") == {**decision, "at": 10000}
+    assert R.follow_up_key(PROGRAM, "And then?", decision) == C.account_key(PROGRAM, "And then?", thread=[one], tools=True)
+
+
+def test_a_tool_follow_up_sends_whole_answers_to_its_combiner_and_records_the_offer(cache, monkeypatch):
+    seed(cache)  # the standing account is never a candidate
+    long = "Leg 2 failed its audit. " + "d" * 6_000 + " THE END"
+    one, _ = seed(cache, hint="What happened in leg 2?", at=9000, account=account(9000, text=long))
+    two, _ = seed(cache, hint="Why did the audit fail?", at=9100, account=account(9100, text="A missing lock."))
+    calls = []
+
+    def combiner(hint, candidates, model, **kw):
+        calls.append({"hint": hint, "keys": [row["key"] for row in candidates], "model": model, **kw})
+        return [two]
+    thread = tool_follow_up(cache, "Who fixed that lock?", combiner=combiner)
+    assert calls == [{"hint": "Who fixed that lock?", "keys": [one, two], "model": "claude-opus-5-5",
+                      "title": "Meaningful program", "effort": "xhigh"}]
+    assert thread["offered"] == [
+        {"n": 1, "key": one, "question": "What happened in leg 2?", "at": 9000, "characters": len(long), "path": None},
+        {"n": 2, "key": two, "question": "Why did the audit fail?", "at": 9100, "characters": 15, "path": None}]
+    assert (thread["selected"], thread["related"], thread["selectedBy"], thread["bypass"], thread["block"]) == \
+        ([two], [two], "combiner", False, None)
+    assert thread["questions"] == ["Why did the audit fail?"] and thread["combinerModel"] == "claude-opus-5-5:xhigh"
+    assert thread["guardTokens"] == C.opus_tokens(len("What happened in leg 2?") + len(long)
+                                                  + len("Why did the audit fail?") + len("A missing lock."))
+    # End to end through the real combiner: the whole answer reaches the sealed call, on the requested model.
+    prompts = []
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda system, prompt, model, effort, limit:
+                                                              prompts.append((prompt, model, effort, limit))
+                                                              or {"text": '{"related": [1]}'}))
+    again = R.follow_up(cache, "And who reviewed the fix?", now=10000, combiner_model="claude-opus-5-5:high")
+    prompt, model, effort, limit = prompts[0]
+    assert long in prompt and (model, effort, limit) == ("claude-opus-5-5", "high", S.call_limit(prompt, "high"))
+    assert again["selected"] == [one] and again["combinerModel"] == "claude-opus-5-5:high"
+
+
+@pytest.mark.parametrize("extra, bypass", [(0, False), (1, True)])
+def test_the_tool_guard_is_80k_tokens_over_the_ten_questions_and_whole_answers(cache, extra, bypass):
+    total = 176_000  # characters: exactly the guard's 80K estimated tokens
+    assert C.opus_tokens(total) == C.THREAD_GUARD_TOKENS < C.opus_tokens(total + 1)
+    seed(cache)
+    hints = [f"Earlier question {n:02d}?" for n in range(10)]
+    room = total + extra - sum(map(len, hints))
+    sizes = [room // 10] * 9 + [room - 9 * (room // 10)]
+    keys = [seed(cache, hint=hint, at=9000 + n, account=account(9000 + n, text="a" * size))[0]
+            for n, (hint, size) in enumerate(zip(hints, sizes))]
+    calls = []
+    thread = tool_follow_up(cache, "And the eleventh?", combiner=lambda *a, **k: calls.append(a) or [keys[-1]])
+    assert thread["guardTokens"] == C.THREAD_GUARD_TOKENS + extra
+    assert thread["bypass"] is bypass and len(calls) == (0 if bypass else 1)
+    assert [row["key"] for row in thread["offered"]] == keys and [row["n"] for row in thread["offered"]] == list(range(1, 11))
+    if bypass:
+        assert (thread["selected"], thread["related"], thread["selectedBy"]) == ([], [], "gatherer")
+        assert "combinerModel" not in thread
+        assert R.follow_up_key(PROGRAM, "And the eleventh?", thread, tools=True) == \
+            C.account_key(PROGRAM, "And the eleventh?", thread={"all": keys}, tools=True)
+    else:
+        assert (thread["selected"], thread["selectedBy"]) == ([keys[-1]], "combiner")
+    # Kept: a re-ask, a poll or a --wait-on makes no second call and no second measurement.
+    kept = tool_follow_up(cache, "And the eleventh?", combiner=lambda *a, **k: pytest.fail("decision reused"), now=10001)
+    assert kept == {**thread, "at": 10000}
+
+
+def test_a_tool_decision_is_kept_per_words(cache):
+    seed(cache)
+    one, _ = seed(cache, hint="What happened in leg 2?", at=9000)
+    hint = "Following up on that: who fixed it?"
+    calls = []
+
+    def combiner(new, candidates, model, **kw):
+        calls.append(kw["effort"])
+        return [one]
+    words = C.account_key(PROGRAM, hint)
+    tools = tool_follow_up(cache, hint, combiner=combiner)
+    assert calls == ["xhigh"] and cache.load_thread(words + "|tools") == {**tools, "at": 10000}
+    assert cache.load_thread(words) is None
+    assert tool_follow_up(cache, hint, combiner=lambda *a, **k: pytest.fail("decision reused"), now=10001) == \
+        {**tools, "at": 10000}
+    assert tool_follow_up(cache, hint, combiner=lambda *a, **k: pytest.fail("still kept"), now=10003)["tools"] is True
+    # Another earlier question answered: the candidates changed, so the combiner is asked again.
+    two, _ = seed(cache, hint="Why did the audit fail?", at=9500)
+    tool_follow_up(cache, hint, combiner=combiner, now=10004)
+    assert calls == ["xhigh", "xhigh"]
+
+
+def test_a_failed_tool_combiner_stands_alone_and_is_never_kept(cache):
+    seed(cache)
+    one, _ = seed(cache, hint="What happened in leg 2?", at=9000)
+
+    def broken(*a, **k):
+        raise RuntimeError("Max quota exhausted")
+    thread = tool_follow_up(cache, "And why?", combiner=broken)
+    assert thread == {"candidates": [one], "related": [], "error": "Max quota exhausted", "tools": True}
+    assert cache.load_thread(C.account_key(PROGRAM, "And why?") + "|tools") is None
+    assert R.follow_up_key(PROGRAM, "And why?", thread, tools=True) == C.account_key(PROGRAM, "And why?", tools=True)
+    bad = tool_follow_up(cache, "And why?", combiner=lambda *a, **k: pytest.fail("no call"), combiner_model="gpt-6.1:high")
+    assert "invalid combiner model" in bad["error"] and bad["related"] == [] and bad["tools"] is True
+
+
+def test_follow_up_key_gives_each_tool_shape_its_own_key():
+    hint = "Who fixed it?"
+    ten = [f"k{n}" for n in range(1, 11)]
+    selected = {"tools": True, "related": ["k1", "k2"], "selected": ["k1", "k2"], "bypass": False,
+                "offered": [{"key": key} for key in ten]}
+    bypass = {**selected, "related": [], "selected": [], "bypass": True}
+    picked, offered = R.follow_up_key(PROGRAM, hint, selected, tools=True), R.follow_up_key(PROGRAM, hint, bypass, tools=True)
+    alone = C.account_key(PROGRAM, hint, tools=True)
+    assert picked == C.account_key(PROGRAM, hint, thread=["k1", "k2"], tools=True)
+    assert offered == C.account_key(PROGRAM, hint, thread={"all": ten}, tools=True)
+    assert R.follow_up_key(PROGRAM, hint, None, tools=True) == alone
+    assert R.follow_up_key(PROGRAM, hint, {"related": [], "error": "x", "tools": True}, tools=True) == alone
+    assert R.follow_up_key(PROGRAM, hint, {**selected, "related": [], "selected": []}, tools=True) == alone
+    assert R.follow_up_key(PROGRAM, hint, selected) == picked  # a tool decision never yields an ordinary key
+    ordinary = R.follow_up_key(PROGRAM, hint, {"candidates": ["k1"], "related": ["k1"], "questions": ["Q"]})
+    plain = C.account_key(PROGRAM, hint)
+    assert ordinary == C.account_key(PROGRAM, hint, thread=["k1"])
+    assert R.follow_up_key(PROGRAM, hint, None) == R.follow_up_key(PROGRAM, hint, {"related": [], "error": "x"}) == plain
+    assert len({plain, ordinary, alone, picked, offered}) == 5
+
+
+def offered_run(cache, hint, thread):
+    run = R.request(cache, key=R.follow_up_key(PROGRAM, hint, thread, tools=True), configuration=TOOL_CONFIG,
+                    row=row_data(), hint=hint, mode="tools", tools=C.tool_numbers(None), thread=thread, now=10000,
+                    start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    R._save_run(cache, run, scratch=str(cache.scratch / run["runId"]))
+    return run, cache.scratch / run["runId"] / "earlier"
+
+
+def test_offer_thread_writes_the_bypass_s_ten_files_and_its_elided_block(cache):
+    seed(cache)
+    texts = [f"ANSWER {n} " + ("e" * 36_000 if n % 2 else "s" * 100) + f" END {n}" for n in range(10)]
+    keys = [seed(cache, hint=f"Question {n}?", at=9000 + n, account=account(9000 + n, text=text))[0]
+            for n, text in enumerate(texts)]
+    hint = "And the next one?"
+    thread = tool_follow_up(cache, hint, combiner=lambda *a, **k: pytest.fail("over the guard: no call"))
+    assert thread["bypass"] and thread["block"] is None and all(row["path"] is None for row in thread["offered"])
+    run, folder = offered_run(cache, hint, thread)
+    offer = R.offer_thread(cache, run)
+    assert sorted(path.name for path in folder.iterdir()) == [f"{n:02d}.md" for n in range(1, 11)]
+    for n, (key, text) in enumerate(zip(keys, texts), 1):
+        path = folder / f"{n:02d}.md"
+        body = path.read_text(encoding="utf-8")
+        assert body.startswith(f"### Earlier question {n} · answered ") and f'"Question {n - 1}?"' in body
+        assert body.endswith("Answer (verbatim):\n" + text + "\n")
+        assert offer["offered"][n - 1] == {"n": n, "key": key, "question": f"Question {n - 1}?", "at": 9000 + n - 1,
+                                           "characters": len(text), "path": str(path)}
+    block = offer["block"]
+    assert block.startswith("## Earlier questions in Dan's thread: yours to choose")
+    for n, text in enumerate(texts, 1):
+        if len(text) > C.ELIDE_CHARS:
+            assert (text[:C.ELIDE_HEAD] + f"\n… [{len(text) - C.ELIDE_HEAD - C.ELIDE_TAIL:,} characters elided: the whole "
+                    f"answer is at {folder / f'{n:02d}.md'}] …\n" + text[-C.ELIDE_TAIL:]) in block
+        else:
+            assert "Answer (verbatim):\n" + text in block
+    assert (offer["selected"], offer["selectedBy"], offer["bypass"]) == ([], "gatherer", True)
+    assert cache.load_run(run["runId"])["thread"] == offer  # the receipt carries it, for the brief and `earlier N`
+    # Offered once: an owner restarting while the gatherer may be reading the files leaves them as they are.
+    (folder / "01.md").write_text("being read", encoding="utf-8")
+    assert R.offer_thread(cache, run) == offer and (folder / "01.md").read_text(encoding="utf-8") == "being read"
+
+
+def test_offer_thread_gives_the_combiner_s_choice_a_safety_net_of_the_others(cache):
+    seed(cache)
+    keys = [seed(cache, hint=f"Question {n}?", at=9000 + n, account=account(9000 + n, text=f"Answer {n}."))[0]
+            for n in range(4)]
+    hint = "Following up on question 2?"
+    thread = tool_follow_up(cache, hint, combiner=lambda *a, **k: [keys[2]])
+    run, folder = offered_run(cache, hint, thread)
+    shutil.rmtree(cache.account_path(keys[0]).parent)  # swept before the owner offered it
+    offer = R.offer_thread(cache, run)
+    assert offer["offered"][0]["path"] is None and not (folder / "01.md").exists()
+    assert all(Path(row["path"]).read_text(encoding="utf-8").endswith(f"Answer {row['n'] - 1}.\n")
+               for row in offer["offered"][1:])
+    assert offer["block"].startswith(S.SAFETY_NET_HEAD)
+    lines = [line for line in offer["block"].split("\n") if line.startswith("- `earlier ")]
+    assert [line.split("`")[1] for line in lines] == ["earlier 2", "earlier 4"]  # neither the pick nor the swept one
+    assert lines[0].endswith(" · 9 characters · " + str(folder / "02.md")) and '"Question 1?"' in lines[0]
+    assert (offer["selected"], offer["selectedBy"], offer["bypass"]) == ([keys[2]], "combiner", False)
+    # Nothing to offer: a run without a tool thread is left as it is.
+    assert R.offer_thread(cache, {"thread": {"candidates": keys, "related": [keys[2]]}}) == \
+        {"candidates": keys, "related": [keys[2]]}
+    assert R.offer_thread(cache, {}) is None
+
+
+def test_research_cut_reoffers_a_skipped_change_until_incorporated():
+    packet = {"cut": {"nodes": {"kept": {"fingerprint": "a", "incorporated": True},
+                                "new": {"fingerprint": "n2", "handle": "[ap:NEWREC]"}}}}
+    base = {"cut": {"nodes": {"kept": {"fingerprint": "a", "incorporated": True}, "new": {"fingerprint": "n1", "incorporated": True}}}}
+    changes = {"items": [{"id": "new"}]}
+    skipped = R._research_cut(packet, {"items": []}, base, changes=changes)
+    assert skipped["nodes"]["new"]["pendingChange"] and not skipped["nodes"]["new"]["incorporated"]
+    assert skipped["nodes"]["kept"]["incorporated"] and "pendingChange" not in skipped["nodes"]["kept"]
+    read = {"items": [{"status": "rendered", "calls": [{"family": "node", "verb": "read", "params": {"node_handle": "[ap:NEWREC]"}}]}]}
+    taken = R._research_cut(packet, read, {"cut": skipped}, changes=changes)
+    assert taken["nodes"]["new"]["incorporated"] and "pendingChange" not in taken["nodes"]["new"]
+
+
+def test_wait_runs_returns_unfinished_and_stops_when_ready(cache):
+    run = requested(cache, json_mode=True)
+    ticks = iter(range(100))
+    pending = R.wait_runs([(PROGRAM, run["runId"])], 3, root=cache.root, sleep=lambda s: None, clock=lambda: next(ticks))
+    assert pending == [(PROGRAM, run["runId"])]
+    R._save_run(cache, run, state="ready")
+    assert R.wait_runs([(PROGRAM, run["runId"])], 3, root=cache.root, sleep=lambda s: None) == []
 
 
 class TriggerWF(FakeWF):
@@ -405,7 +909,7 @@ def trigger_case(tmp_path, monkeypatch, *, mode="summary", packet=True, uuid_ref
     first = asyncio.run(T.gather_program("[ap:PROG01]", wf=TriggerWF(rows, external),
                                         current={"text": "", "messages": [], "errors": []}))
     cache = C.Cache(uid(1), root=tmp_path / "cache", scratch=tmp_path / "scratch")
-    key = C.account_key(uid(1), None, mode)
+    key = C.account_key(uid(1), None)
     before = {"hint": None, "mode": mode, "account": account(NOW - age), "configuration": CONFIG,
               "cut": first["cut"], "purposeFingerprint": first["purposeFingerprint"],
               "purposeSources": first["purposeSources"], "reportVersions": first["reportVersions"],
@@ -440,14 +944,13 @@ def observe_trigger(case, *, now=NOW, hint=None, refresh=False, effort="high", m
         case.calls["quota"].append(True)
         return None, "Fake quota; no live admission"
 
-    async def research(run, sources, *, packet, **kwargs):
-        case.calls["research"].append({"sources": sources, "packet": packet})
-        # A fake gatherer can still follow real outside source reads. Its actual
-        # rendered witnesses, not the identities-only list, become incorporated.
-        actual = await T.gather_program(run["target"], wf=wf, previous_cut=case.before["cut"],
-                                        packet=packet, delta=run["kind"] == "delta", current=case.current)
-        return {"text": actual["text"], "coverage": actual["coverage"], "sessionId": "ses_fake_research",
-                "items": [{"status": "rendered", "file": {"provenance": {"cut": actual["cut"]}}}]}
+    async def research(run, sources, *, base=None, **kwargs):
+        case.calls["research"].append({"sources": sources, "base": base, "kind": run["kind"]})
+        # A fake gatherer approves the whole deterministic changes file (a delta) or
+        # packet (a full build); its rendered witnesses become incorporated.
+        chosen = sources["changes"] if run["kind"] == "delta" else sources
+        return {"text": chosen["text"], "coverage": chosen["coverage"], "sessionId": "ses_fake_research",
+                "items": [{"status": "rendered", "file": {"provenance": {"cut": chosen["cut"]}}}]}
 
     run = observed.get("update")
     result = (asyncio.run(R.owner(case.cache, run["runId"], wf=wf, researcher=research, writer=write,
@@ -455,10 +958,10 @@ def observe_trigger(case, *, now=NOW, hint=None, refresh=False, effort="high", m
     return observed, result, wf
 
 
-@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+@pytest.mark.parametrize("packet", [True, False])
 @pytest.mark.parametrize("missing_metadata", [False, True], ids=["discovery-gap", "unknown-outside-metadata"])
-def test_outside_only_collector_owner_preserves_success_without_writer(tmp_path, monkeypatch, mode, packet, missing_metadata):
-    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, uuid_reference=missing_metadata)
+def test_outside_only_collector_owner_preserves_success_without_writer(tmp_path, monkeypatch, packet, missing_metadata):
+    case = trigger_case(tmp_path, monkeypatch, packet=packet, uuid_reference=missing_metadata)
     case.external[0].update(note="Revised outside context, with no program record change.", modified_at=NOW)
     unavailable = [uid(90)] if missing_metadata else []
     observed, result, wf = observe_trigger(case, missing_metadata=unavailable)
@@ -468,61 +971,51 @@ def test_outside_only_collector_owner_preserves_success_without_writer(tmp_path,
     after = case.cache.load_entry(case.key)
     assert after == {**case.before, "lastUseAt": NOW}
     assert not wf.effects.calls
-    # Even the research/packet probe must settle unknown program freshness by
-    # body gathering, rather than treating it as an already authorized new focus.
-    assert any(verb == "scry" and params.get("size_limit") == 0 for _, verb, params in wf.calls)
+    # The outside account is never in the cut (the packet renders the program's own material only), so the
+    # metadata probe settles freshness alone: no body gathering, with or without a stored packet.
+    assert not any(verb == "scry" and params.get("size_limit") == 0 for _, verb, params in wf.calls)
     direct = asyncio.run(T.gather_program("[ap:PROG01]", wf=wf, previous_cut=case.before["cut"],
                                          delta=True, current=case.current))
     changed = [identifier for identifier, version in direct["cut"]["nodes"].items()
                if T._different(case.before["cut"]["nodes"].get(identifier), version)]
-    assert changed == [uid(90)] and direct["changed"] is False
-    version = direct["cut"]["nodes"][uid(90)]
-    assert version["inProgram"] is False and version["incorporated"]
-    assert case.external[0]["note"] in direct["text"]
-    if missing_metadata:
-        assert version["modifiedAt"] is None and version["parent"] is None
-    else:
-        assert version["modifiedAt"] == NOW and version["parent"] == uid(999)
+    # The packet renders the program's own material only (Dan, 2026-11-16): the account its note merely names is
+    # never read, so its change is no change at all.
+    assert changed == [] and direct["changed"] is False and uid(90) not in direct["cut"]["nodes"]
+    assert case.external[0]["note"] not in direct["text"]
     packet_after = case.cache.load_gathering()
     assert (packet_after["cut"] == case.first["cut"]) if packet else packet_after is None
 
 
-@pytest.mark.parametrize("mode", ["summary", "research"])
-def test_program_update_after_outside_only_probe_keeps_accumulated_context(tmp_path, monkeypatch, mode):
-    case = trigger_case(tmp_path, monkeypatch, mode=mode)
+def test_program_update_after_outside_only_probe_keeps_accumulated_context(tmp_path, monkeypatch):
+    case = trigger_case(tmp_path, monkeypatch)
     case.external[0].update(note="Useful revised outside context.", modified_at=NOW)
     _, quiet, _ = observe_trigger(case)
     assert quiet.get("noGeneration") and not case.calls["writer"]
     # Metadata misses the changed reports as well as the outside handle. The
-    # common owner must resolve that uncertainty, in either mode, from bodies.
+    # common owner must resolve that uncertainty from bodies.
     for source in case.rows[-2:]:
         source["note"] += "\nAccumulated program continuation.\n"
         source["modified_at"] = NOW + 10
     omitted = [source["id"] for source in case.rows[-2:]]
     _, result, wf = observe_trigger(case, now=NOW + 20, metadata_omitted=omitted)
-    assert result["state"] == "ready" and result["localPublished"] and result["kind"] == "delta"
+    assert result["state"] == "ready" and result["localPublished"]
     assert len(case.calls["writer"]) == len(case.calls["quota"]) == 1
     prompt = case.calls["writer"][0]
     assert prompt.count("Accumulated program continuation.") == 2
-    assert "Useful revised outside context." in prompt and case.current["text"] in prompt
+    assert "Useful revised outside context." not in prompt and case.current["text"] in prompt  # never read
     after = case.cache.load_entry(case.key)
-    assert after["deltaCount"] == 2 and after["lastFullAt"] == case.before["lastFullAt"]
     assert after["account"]["at"] == NOW + 20
-    assert after["cut"]["nodes"][uid(90)]["inProgram"] is False
-    assert after["cut"]["nodes"][uid(90)]["fingerprint"] != case.before["cut"]["nodes"][uid(90)]["fingerprint"]
+    assert uid(90) not in after["cut"]["nodes"]
     assert after["cut"]["messages"]["msg_new"]["incorporated"]
-    if mode == "research":
-        assert len(case.calls["research"]) == 1 and result["answerAcknowledged"]
-        assert any(item["id"] == uid(90) and item["inProgram"] is False
-                   for item in case.calls["research"][0]["sources"]["inventory"])
-        assert "Useful revised outside context." not in case.calls["research"][0]["packet"]["text"]
-    else:
-        assert not case.calls["research"] and not wf.effects.calls
+    # Under the budget every due update is a full rebuild from the whole packet.
+    assert (result["route"], result["kind"]) == ("direct", "full")
+    assert after["deltaCount"] == 0 and after["lastFullAt"] == NOW + 20
+    assert "Prior model-written base account" not in prompt and "Earlier program history." in prompt
+    assert not case.calls["research"] and not wf.effects.calls
 
 
 @pytest.mark.parametrize("kind", ["skyview", "brief", "assignment"])
-@pytest.mark.parametrize("mode", ["summary", "research"])
-def test_external_orientation_contract_uses_real_purpose_probe_inside_hour(tmp_path, monkeypatch, kind, mode):
+def test_external_orientation_contract_uses_real_purpose_probe_inside_hour(tmp_path, monkeypatch, kind):
     if kind == "assignment":
         rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"})]
         external = node(90, "JOB001", "Original job", "Original contract.\n\n## Result\nEarlier work.\n",
@@ -531,7 +1024,7 @@ def test_external_orientation_contract_uses_real_purpose_probe_inside_hour(tmp_p
         rows, _ = program(1)
         external = rows.pop(1 if kind == "skyview" else 3)
         external["parent_id"] = uid(999)
-    case = trigger_case(tmp_path, monkeypatch, mode=mode, rows=rows, external=[external], age=100)
+    case = trigger_case(tmp_path, monkeypatch, rows=rows, external=[external], age=100)
     external["note"] = external["note"].replace("Original contract.", "Changed assignment contract.") if kind == "assignment" else external["note"] + "\nChanged orientation contract.\n"
     external["modified_at"] = NOW
     _, result, wf = observe_trigger(case)
@@ -544,19 +1037,17 @@ def test_external_orientation_contract_uses_real_purpose_probe_inside_hour(tmp_p
     assert any(verb == "read" and params["node_handle"] == external["name"].split()[0] for _, verb, params in wf.calls)
 
 
-@pytest.mark.parametrize("exception", ["new-focus", "writer-change", "refresh"])
-@pytest.mark.parametrize("mode", ["summary", "research"])
-def test_authorized_builds_can_use_changed_outside_context(tmp_path, monkeypatch, exception, mode):
-    case = trigger_case(tmp_path, monkeypatch, mode=mode, age=100)
-    case.external[0].update(note="Outside material useful to this authorized build.", modified_at=NOW)
-    hint = "A new question" if exception == "new-focus" else None
+@pytest.mark.parametrize("exception", ["writer-change", "refresh"])  # a new question is a tool question now
+def test_authorized_builds_never_read_outside_context_into_the_packet(tmp_path, monkeypatch, exception):
+    case = trigger_case(tmp_path, monkeypatch, age=100)
+    case.external[0].update(note="Outside material a program note only names.", modified_at=NOW)
     effort = "medium" if exception == "writer-change" else "high"
-    _, result, _ = observe_trigger(case, hint=hint, effort=effort, refresh=exception == "refresh")
+    _, result, _ = observe_trigger(case, effort=effort, refresh=exception == "refresh")
     assert result["state"] == "ready" and result["localPublished"] and len(case.calls["writer"]) == 1
-    assert "Outside material useful to this authorized build." in case.calls["writer"][0]
-    after = case.cache.load_entry(C.account_key(uid(1), hint, mode))
-    assert after["cut"]["nodes"][uid(90)]["inProgram"] is False
-    assert after["account"]["effort"] == effort and after["hint"] == hint
+    assert "Outside material a program note only names." not in case.calls["writer"][0]
+    after = case.cache.load_entry(C.account_key(uid(1), None))
+    assert uid(90) not in after["cut"]["nodes"]
+    assert after["account"]["effort"] == effort and after["hint"] is None
     assert result["regather"] is (exception == "refresh")
 
 
@@ -577,9 +1068,9 @@ def test_external_purpose_change_does_not_bypass_failed_attempt_hour(tmp_path, m
     assert refreshed["state"] == "ready" and refreshed["regather"] and len(case.calls["writer"]) == 1
 
 
-@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+@pytest.mark.parametrize("packet", [True, False])
 @pytest.mark.parametrize("record_kind", ["registry-report", "actual-quick-job-result", "actual-quick-job-partial"])
-def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypatch, mode, packet, record_kind):
+def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypatch, packet, record_kind):
     continuation = "The implementation is integrated and ready for Dan to try."
     if record_kind == "registry-report":
         rows, _ = program(2)
@@ -590,7 +1081,7 @@ def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypat
         record = node(90, "JOB001", "Actual quick job", "Assignment contract.\n\n## Result\nEarlier work.\n",
                       parent=999, tags=["prog-result"])
         external = [record]
-    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, rows=rows, external=external, age=100)
+    case = trigger_case(tmp_path, monkeypatch, packet=packet, rows=rows, external=external, age=100)
     heading = "PARTIAL" if record_kind.endswith("partial") else "Result" if record_kind.endswith("result") else "Dated continuation"
     # Meaningful work happens after the successful cut, while the report is
     # live. Archival follows it; no immutable archive is edited by this fixture.
@@ -615,12 +1106,12 @@ def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypat
     assert len(case.calls["writer"]) == normal_counts["writer"] + 1
     assert continuation in case.calls["writer"][-1]
     print("DIRECT_PRIMARY_WITNESS " + json.dumps({
-        "record_kind": record_kind, "mode": mode, "packet": packet,
+        "record_kind": record_kind, "packet": packet,
         "normal_counts": normal_counts, "normal_no_generation": normal.get("noGeneration", False),
         "normal_cut_preserved": normal_entry["cut"] == case.before["cut"],
         "explicit_refresh_includes_record": continuation in case.calls["writer"][-1]}, sort_keys=True))
     assert normal_counts["writer"] == normal_counts["quota"] == 1
-    assert normal_counts["research"] == int(mode == "research")
+    assert normal_counts["research"] == 0
     assert normal["state"] == "ready" and normal["localPublished"]
     assert continuation in case.calls["writer"][0]
     assert normal_entry["purposeFingerprint"] == case.before["purposeFingerprint"]
@@ -630,19 +1121,16 @@ def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypat
     assert version["incorporated"] and version["fingerprint"] != case.before["cut"]["nodes"][record["id"]]["fingerprint"]
     assert version["modifiedAt"] == NOW - 50
     assert any(verb == "read" and params["node_handle"] == record["name"].split()[0] for _, verb, params in wf.calls)
+    assert (normal["route"], normal["kind"]) == ("direct", "full") and not normal["regather"]
+    assert normal_entry["deltaCount"] == 0 and normal_entry["lastFullAt"] == due_at
     if record_kind == "registry-report":
-        assert normal["kind"] == "delta" and normal_entry["deltaCount"] == 2
-        assert normal_entry["lastFullAt"] == case.before["lastFullAt"]
         assert "(archived)" in case.calls["writer"][0]
-    else:
-        assert normal["kind"] == "full" and not normal["regather"]
-        assert normal_entry["deltaCount"] == 0 and normal_entry["lastFullAt"] == due_at
 
 
-@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
-def test_unchanged_registry_report_recovered_from_archive_is_not_progress(tmp_path, monkeypatch, mode, packet):
+@pytest.mark.parametrize("packet", [True, False])
+def test_unchanged_registry_report_recovered_from_archive_is_not_progress(tmp_path, monkeypatch, packet):
     rows, _ = program(2)
-    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, rows=rows)
+    case = trigger_case(tmp_path, monkeypatch, packet=packet, rows=rows)
     record = case.rows.pop()
     record.update(parent_id=uid(888), archived=True, archive_file="fixture-only.json", modified_at=NOW)
     case.external.append(record)
@@ -656,23 +1144,22 @@ def test_unchanged_registry_report_recovered_from_archive_is_not_progress(tmp_pa
     assert recovered["cut"]["nodes"][record["id"]]["inProgram"] is False
 
 
-@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+@pytest.mark.parametrize("packet", [True, False])
 @pytest.mark.parametrize("tag", ["prog-report", "prog-result"])
-def test_unrelated_direct_reference_class_does_not_grant_primary_ownership(tmp_path, monkeypatch, mode, packet, tag):
+def test_unrelated_direct_reference_class_does_not_grant_primary_ownership(tmp_path, monkeypatch, packet, tag):
     rows, _ = program(1)
     rows[-1]["note"] += "\nNavigator account: [ap:EXTERN]\n"
     external = node(90, "EXTERN", "Another program's record", "Useful outside context, not this program's work.",
                     parent=999, tags=[tag])
-    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, rows=rows, external=[external])
+    case = trigger_case(tmp_path, monkeypatch, packet=packet, rows=rows, external=[external])
     external.update(note="Changed unrelated record, still useful outside context.", modified_at=NOW)
     _, result, wf = observe_trigger(case)
     assert result.get("noGeneration") and case.calls == {"writer": [], "research": [], "quota": []}
     assert case.cache.load_entry(case.key) == {**case.before, "lastUseAt": NOW}
     gathered = asyncio.run(T.gather_program("[ap:PROG01]", wf=wf, previous_cut=case.before["cut"],
                                            delta=True, current=case.current))
-    assert gathered["changed"] is False and external["note"] in gathered["text"]
-    assert gathered["cut"]["nodes"][uid(90)]["programRecord"] is False
-    assert gathered["cut"]["nodes"][uid(90)]["inProgram"] is False
+    assert gathered["changed"] is False and external["note"] not in gathered["text"]
+    assert uid(90) not in gathered["cut"]["nodes"]  # only named, so never read: not the program's own
 
 
 def test_full_refresh_owed_runs_after_useful_delta_and_resets_count(cache):
@@ -709,24 +1196,6 @@ def test_owner_loss_during_sealed_call_is_not_a_duplicate_launch(cache):
                                 writer=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No duplicate writer")), clock=lambda: 11000))
     assert result["state"] == "failed" and "not replayed" in result["error"]
     assert cache.load_entry(key)["account"] == before["account"]
-
-
-def test_answer_capture_owner_loss_recovers_original_invocation_not_another_ap(cache, monkeypatch):
-    run = requested(cache, mode="research", json_mode=True)
-    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
-    class CaptureLost(WF):
-        async def call(self, family, verb, params, **kw):
-            await super().call(family, verb, params, **kw)
-            raise RuntimeError("Capture reply lost")
-        async def _send_tool(self, family, arguments):
-            assert family == "anchor" and arguments["params"]["_nexus"]["intent"] == "recover"
-            return {"content": [{"type": "text", "text": '{"success": true, "detail": {"ap_id": "[ap:ANSWER]"}}'}]}
-    wf = CaptureLost()
-    with pytest.raises(RuntimeError, match="Capture reply lost"):
-        asyncio.run(R._capture(wf, run, ordinary=False, cache=cache))
-    assert run["answerCapture"]["key"].startswith("nxi1-")
-    assert asyncio.run(R._capture(wf, run, ordinary=False, cache=cache)) == "[ap:ANSWER]"
-    assert len(wf.calls) == 1
 
 
 def test_detachment_real_pipe_draining_parent_does_not_wait_for_child(tmp_path):
@@ -779,3 +1248,647 @@ def test_writer_slots_are_six_across_processes_not_six_per_owner(tmp_path):
         active += 1 if event == "start" else -1
         peak = max(peak, active)
     assert peak <= 6 and peak > 1 and active == 0
+
+
+def test_a_no_chinese_request_never_joins_a_build_started_without_the_rule(cache):
+    starts = lambda *a: (os.getpid(), R.process_start(os.getpid()))
+    plain = requested(cache)
+    assert "noChinese" not in plain
+    guarded = R.request(cache, key=plain["key"], configuration=CONFIG, row=row_data(), now=10001, start=starts,
+                        no_chinese=True)
+    assert guarded["runId"] != plain["runId"] and guarded["noChinese"] is True
+    # A plain request may join the guarded build: it is stricter, never looser.
+    joined = R.request(cache, key=plain["key"], configuration=CONFIG, row=row_data(), now=10002,
+                       start=lambda *a: (_ for _ in ()).throw(AssertionError("No duplicate owner")))
+    assert joined["runId"] == guarded["runId"]
+    again = R.request(cache, key=plain["key"], configuration=CONFIG, row=row_data(), now=10003, no_chinese=True,
+                      start=lambda *a: (_ for _ in ()).throw(AssertionError("No duplicate owner")))
+    assert again["runId"] == guarded["runId"]
+
+
+def observe_with(cache, **kw):
+    return R.observe(row(), window(), model=CONFIG["model"], effort="high", cache=cache, now=10000, json_mode=True,
+                     live_reader=lambda *a, **k: {"text": "", "messages": []},
+                     start=lambda *a: (os.getpid(), R.process_start(os.getpid())), **kw)
+
+
+def test_a_company_facing_program_puts_every_build_under_the_rule_whoever_asks(cache, tmp_path, capsys):
+    from oc_view_research import DEFAULT_RESEARCH_AGENT, NO_CHINESE_PROGRAMS
+    swarm = C.Cache(NO_CHINESE_PROGRAMS["SWSMP1"], root=tmp_path / "v2", scratch=tmp_path / "scratch")
+    update = observe_with(swarm, research_agent="quick-glm53sub-high")["update"]  # no flag, a Chinese investigator
+    assert update["noChinese"] is True and update["researchAgent"] == DEFAULT_RESEARCH_AGENT
+    assert "not allowed under the no-Chinese rule" in capsys.readouterr().err
+    ordinary = observe_with(cache, research_agent="quick-glm53sub-high")["update"]
+    assert "noChinese" not in ordinary and ordinary["researchAgent"] == "quick-glm53sub-high"
+
+
+def test_the_flag_reaches_the_run_record_through_summarize_rows(cache, monkeypatch):
+    seen = []
+    monkeypatch.setattr(R, "observe", lambda row, window, **kw: seen.append(kw) or {"status": "skipped"})
+    monkeypatch.delenv("OC_VIEW_NO_CHINESE", raising=False)
+    S.summarize_rows([row()], window(), structured=True, research_agent="quick-ds41-flash", no_chinese=True)
+    S.summarize_rows([row()], window(), structured=True)
+    monkeypatch.setenv("OC_VIEW_NO_CHINESE", "1")
+    S.summarize_rows([row()], window(), structured=True)
+    assert [kw["no_chinese"] for kw in seen] == [True, False, True]
+    assert seen[0]["research_agent"] == "quick-grok47sub-high"
+
+
+SEALED_OBSERVE = {"model", "effort", "hint", "mode", "refresh", "json_mode", "research_agent", "standalone", "no_chinese"}
+
+
+def test_summarize_rows_resolves_the_tool_agents_and_the_size_once_and_leaves_the_sealed_call_as_it_was(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(R, "observe", lambda row, window, **kw: seen.append(kw) or {"status": "skipped"})
+    for twin in ("OC_VIEW_NO_CHINESE", "OC_VIEW_ANSWER_AGENT", "OC_VIEW_RESEARCH_AGENT", "OC_VIEW_HELPER_AGENT"):
+        monkeypatch.delenv(twin, raising=False)
+    S.summarize_rows([row(), row()], window(), structured=True)
+    assert set(seen[0]) == SEALED_OBSERVE and seen[0]["mode"] == "summary"  # the standing account's call, unchanged
+    assert seen[0]["research_agent"] == "quick-grok47sub-high" and seen[0]["hint"] is None
+    seen.clear()
+    # A question without --tools is a tool question at the default size ([ap:UZA2ED] §4).
+    S.summarize_rows([row()], window(), structured=True, hint="Q")
+    assert set(seen[0]) == SEALED_OBSERVE | {"tools", "answer_agent", "helper_agent", "check_model", "combiner_model"}
+    assert (seen[0]["mode"], seen[0]["tools"], seen[0]["research_agent"]) == (
+        "tools", C.tool_numbers(None), "quick-grok47sub-xhigh")
+    seen.clear()
+    S.summarize_rows([row()], window(), structured=True, hint=" \n\t")  # blank is no question
+    assert seen[0]["mode"] == "summary" and set(seen[0]) == SEALED_OBSERVE
+    seen.clear()
+    S.summarize_rows([row(), row()], window(), structured=True, hint="Q", tools="medium", answer_agent="quick-nonesuch",
+                     check_model="claude-haiku-5-5:max", combiner_model="claude-opus-5-5:low")
+    assert "'quick-nonesuch' is not a registered quick agent" in capsys.readouterr().err  # warned once, not per row
+    assert len(seen) == 2 and seen[0] == seen[1] and set(seen[0]) == SEALED_OBSERVE | {
+        "tools", "answer_agent", "helper_agent", "check_model", "combiner_model"}
+    assert (seen[0]["mode"], seen[0]["tools"]) == ("tools", C.tool_numbers("medium"))
+    assert (seen[0]["answer_agent"], seen[0]["helper_agent"], seen[0]["research_agent"]) == (
+        "quick-opus55-xhigh", "quick-ds41go-flash", "quick-grok47sub-xhigh")
+    assert (seen[0]["check_model"], seen[0]["combiner_model"]) == ("claude-haiku-5-5:max", "claude-opus-5-5:low")
+    seen.clear()
+    S.summarize_rows([row()], window(), structured=True, hint="Q", tools=True, no_chinese=True,
+                     answer_agent="quick-glm53sub-max", helper_agent="quick-ds41go-flash")
+    assert seen[0]["tools"] == C.tool_numbers(None) and seen[0]["no_chinese"] is True
+    assert (seen[0]["answer_agent"], seen[0]["helper_agent"]) == ("quick-opus55-xhigh", "quick-haiku55-high")
+
+
+def test_observe_reads_any_other_mode_as_summary_and_a_company_facing_tool_run_checks_every_agent(cache, tmp_path, capsys):
+    from oc_view_research import NO_CHINESE_PROGRAMS
+    assert observe_with(cache, mode="research")["update"]["mode"] == "summary"  # --research is gone
+    assert observe_with(cache, hint="Q", mode="research")["update"]["mode"] == "tools"  # a question: tool mode
+    swarm = C.Cache(NO_CHINESE_PROGRAMS["SWSMP1"], root=tmp_path / "v2", scratch=tmp_path / "scratch")
+    update = observe_with(swarm, hint="Q", tools=C.tool_numbers("small"), answer_agent="quick-glm53sub-max",
+                          helper_agent="quick-ds41go-flash", research_agent="quick-glm53sub-high")["update"]
+    assert update["noChinese"] is True and update["mode"] == "tools"
+    assert (update["answerAgent"], update["helperAgent"], update["researchAgent"]) == (
+        "quick-opus55-xhigh", "quick-haiku55-high", "quick-grok47sub-xhigh")
+    assert "not allowed under the no-Chinese rule" in capsys.readouterr().err
+
+
+def test_an_old_research_receipt_and_entry_stay_readable(cache):
+    """[ap:GMOCN3] §12: --research is gone; what it left (receipts, entries with mode research) still displays."""
+    old = {"runId": "r" * 32, "mode": "research", "kind": "full", "state": "ready", "result": "[ap:ANSWER]",
+           "markers": [], "usage": {}}
+    assert R.update_wire(old)["result"] is None and R.update_wire(old)["doorbell"] is None  # never its answer AP
+    assert R.update_wire({**old, "markers": ["[ap:WAITAP]"]})["result"] == "[ap:WAITAP]"
+    seed(cache, mode="research")
+    shown = observe_with(cache, probe={"changed": False})
+    assert shown["status"] == "ready" and shown["text"].startswith(account()["text"])
+    assert shown["cache"]["displayed"] == {"mode": "research", "hint": None} and shown["cache"]["focusMatched"]
+    assert R._entry_after({"runId": "x", "program": PROGRAM, "mode": "summary", "kind": "full", "configuration": CONFIG},
+                          {}, account(), {})["build"]["route"] == "direct"
+
+
+# ------------------------------------------------------------------------- tool mode: the owner (piece 9)
+
+TOOLS = C.tool_numbers(30_000)  # D 30K, S 24K, C 45K tokens: small enough to route a fixture either way
+TOOL_CONFIG = {"mode": "tools", "policy": C.POLICY}
+QUESTION = "Why did unit 3 change its approach, and what does the code do now?"
+INDEX = ("### Other sources\n#### A · What its StageConfiguration names · [ap:STAGE1]\n"
+         "- [ap:SKYVW1] · in this program's records · standing_inputs")
+OUTSIDE = "OUTSIDE BODY: the code does X now; the Conductor said why (its word)."
+
+
+def record(n, size, created):
+    return {"id": f"{n:08x}-0000-4000-8000-000000000000", "handle": f"[ap:REC{n:03d}]", "class": "report",
+            "title": f"Report {n}", "section": "history", "provenance": {"kind": "live"}, "ranges": [[1, 1]],
+            "full": True, "lineCount": 1, "createdAt": created, "modifiedAt": created, "completed": None,
+            "text": f"RECORD {n} " + "h" * size, "order": n}
+
+
+def tool_packet(size=2_000, created=(1001, 1002, 1003)):
+    """A deterministic packet as gather_program shapes it: orientation, history from its items (by UUID), overlays."""
+    items = [record(n, size, at) for n, at in enumerate(created, 1)]
+    history = "\n\n".join(T._render(item) for item in items)
+    return {"program": PROGRAM, "handle": HANDLE, "title": "Meaningful program",
+            "orientation": "### Card Purpose\nA useful result.", "history": history, "overlays": "",
+            "text": "### Card Purpose\nA useful result.\n\n" + history, "items": items,
+            "inventory": [{"id": item["id"]} for item in items],
+            "cut": {"nodes": {item["id"]: {"fingerprint": "f", "incorporated": True, "handle": item["handle"]}
+                              for item in items}},
+            "coverage": {"status": "complete", "missing": [], "omissions": [], "gaps": []}, "registry": [],
+            "purposeFingerprint": "same", "changed": True}
+
+
+def handoff_render(packet_rows=(), outside_rows=((OUTSIDE,),), earlier=()):
+    """A gatherer's tool-mode render shaped like render_handoff's: packet rows (by UUID) and outside rows aligned with
+    their sections, text and outsideText composed by handoff_texts."""
+    from oc_view_research import handoff_texts
+    items, sections = [], []
+    for item in packet_rows:
+        body = item["text"]
+        items.append({"order": len(items) + 1, "kind": "ap", "locator": item["handle"], "status": "rendered",
+                      "characters": len(body), "packet": True, "uuid": item["id"]})
+        sections.append(["ap", item["handle"], body, ""])
+    for (body,) in outside_rows:
+        items.append({"order": len(items) + 1, "kind": "file", "locator": "/scratch/dossier.md", "status": "rendered",
+                      "characters": len(body), "packet": False})
+        sections.append(["file", "/scratch/dossier.md", body, ""])
+    rendered = {"items": items, "sections": sections, "name": "Meaningful program", "opening": "Selected.",
+                "earlier": list(earlier), "gaps": [], "coverage": {"status": "complete", "missing": [], "gaps": []},
+                "usage": {"gatherer": {"sessionId": "ses_gatherer"}}, "sessionId": "ses_gatherer",
+                "gathererSocket": "[ap:GATHER]",
+                "investigator": {"agent": "quick-grok47sub-xhigh", "model": "xai/grok-4.7", "effort": "xhigh",
+                                 "requested": "quick-grok47sub-xhigh", "fallback": False}}
+    rendered["text"], rendered["outsideText"] = handoff_texts(rendered)
+    return rendered
+
+
+ANSWERER = {"agent": "quick-opus55-xhigh", "model": "claude-opus-5-5", "effort": "xhigh", "sessionId": "cc-answer",
+            "socket": "[ap:ANSWR1]", "toolCalls": 9, "asks": 2, "messages": 3, "completionTurn": False, "seconds": 660,
+            "usage": {"input": 2_000_000, "cacheRead": 100_000, "cacheWrite": 0, "output": 9_000}, "noChinese": False}
+
+
+class ToolBuild:
+    """Fake gatherer, answering agent and index for one tool run, recording what each saw."""
+
+    def __init__(self, packet, rendered=None, *, answer_text="THE ANSWER: unit 3 changed approach because of X.",
+                 answer_status="ready"):
+        self.packet, self.rendered = packet, rendered if rendered is not None else handoff_render()
+        self.answer_text, self.answer_status = answer_text, answer_status
+        self.gathers, self.gatherers, self.prompts, self.answer_runs, self.indexes, self.writes = [], [], [], [], [], []
+
+    async def gather(self, *a, **kw):
+        self.gathers.append(kw)
+        return copy.deepcopy(self.packet)
+
+    async def sources(self, packet, *, wf, members, **kwargs):
+        self.indexes.append({"members": members, "orientation": packet.get("orientation")})
+        return {"text": INDEX, "entries": [{"part": "A", "kind": "handle", "locator": "[ap:SKYVW1]"}],
+                "measure": {"characters": len(INDEX)}}
+
+    async def research(self, run, packet, *, base=None, wf=None, progress=None):
+        scratch = Path(run["scratch"])
+        self.gatherers.append({"route": run.get("route"), "job": run.get("job"), "base": base,
+                               "frozen": json.loads((scratch / "research-input.json").read_text(encoding="utf-8")),
+                               "index": (scratch / "other-sources.md").read_text(encoding="utf-8"),
+                               "thread": copy.deepcopy(run.get("thread")), "plan": run.get("plan"),
+                               "threadFile": run.get("threadFile"), "resume": run.get("resumeGatherer")})
+        await progress(phase="gathering", sessionId="ses_gatherer", gathererSocket="[ap:GATHER]",
+                       manifestPath=str(scratch / "research-manifest.txt"),
+                       gathererInputs={"packetPath": str(scratch / "deterministic-packet.txt"), "job": run.get("job")})
+        return copy.deepcopy(self.rendered)
+
+    async def answer(self, run, prompt, *, wf=None, progress=None):
+        self.prompts.append(prompt)
+        self.answer_runs.append(copy.deepcopy(run))
+        await progress(phase="summarizing", answerAgent="quick-opus55-xhigh")
+        await progress(answerSocket="[ap:ANSWR1]", answerSessionId="cc-answer")
+        if self.answer_status != "ready":
+            return {**S.summary_result("unavailable", model="claude-opus-5-5", effort="xhigh",
+                                       error="Fixture: the answering agent failed"), "answerer": ANSWERER}
+        return {"status": "ready", "error": None, "text": self.answer_text, "seconds": 660,
+                "usage": {"input": 2_000_000, "cacheRead": 100_000, "cacheWrite": 0, "output": 9_000},
+                "model": "claude-opus-5-5", "effort": "xhigh", "account": "personal",
+                "route": {"backend": "claude", "seat": "cc-answer", "launcher": "oc_view.answer"}, "cached": False,
+                "at": 11000, "answerer": ANSWERER}
+
+    def writer(self, *a, **kw):
+        self.writes.append(a)
+        raise AssertionError("the sealed writer is never called in tool mode")
+
+    def owner(self, cache, run, *, quota=None, trim=None):
+        return asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=self.gather, researcher=self.research,
+                                   answerer=self.answer, sources=self.sources, writer=self.writer,
+                                   quota=quota or (lambda: (None, "Fixture quota")), clock=lambda: 11000))
+
+
+@pytest.fixture
+def tools_env(cache, monkeypatch):
+    import oc_view_research
+    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
+    monkeypatch.setattr(R, "_members_now", lambda members: [dict(m, status="idle") for m in members or []])
+    monkeypatch.setattr(R, "_gatherer_asks", lambda sid: 2)
+    trims = []
+
+    async def trim(run, rendered, *, target_characters, **kw):
+        trims.append(target_characters)
+        raise RuntimeError("Fixture: the gatherer could not take the trim turn")
+    monkeypatch.setattr(oc_view_research, "trim_research", trim)
+    return SimpleNamespace(cache=cache, trims=trims)
+
+
+def tool_observe(cache, hint=QUESTION, *, now=10000, start=None, refresh=False, probe=None, combiner=None, **kw):
+    return R.observe(row(), window(), model=CONFIG["model"], effort="high", hint=hint, cache=cache, now=now,
+                     json_mode=True, live_reader=lambda *a, **k: {"text": "", "messages": []}, refresh=refresh,
+                     probe=probe, combiner=combiner or (lambda *a, **k: []),
+                     start=start or (lambda *a: (os.getpid(), R.process_start(os.getpid()))),
+                     tools=kw.pop("tools", TOOLS), **kw)
+
+
+def seed_tool(cache, hint=QUESTION, *, at=9000, text="THE STORED TOOL ANSWER.", **kw):
+    key = C.account_key(PROGRAM, hint, tools=True)
+    entry = {"program": PROGRAM, "mode": "tools", "hint": hint, "configuration": TOOL_CONFIG,
+             "account": {**account(at, text=text), "model": "claude-opus-5-5", "effort": "xhigh", "answerer": ANSWERER},
+             "investigator": {"agent": "quick-grok47sub-xhigh", "model": "xai/grok-4.7", "effort": "xhigh",
+                              "job": "outside", "asks": 2, "handoffTokens": 31},
+             "build": {"route": "direct", "request": "tools", "tools": {**{k: TOOLS[k] for k in ("size", "budget", "selection", "ceiling")}, "handoff": 31}},
+             "cut": {"nodes": {}}, "deltaCount": 0, "lastFullAt": at, "cardPurpose": R._purpose(row().card), **kw}
+    cache.save_entry(key, entry)
+    return key, entry
+
+
+@pytest.mark.parametrize("size, route, job", [(2_000, "direct", "outside"), (30_000, "gathered", "select")])
+def test_a_tool_run_always_gathers_on_its_route_and_never_calls_the_sealed_writer(tools_env, size, route, job):
+    cache = tools_env.cache
+    seed(cache)  # the standing account: shown meanwhile, never a question's base
+    observed = tool_observe(cache)
+    run = observed["update"]
+    assert (run["mode"], run["configuration"], run["tools"]) == ("tools", TOOL_CONFIG, TOOLS)
+    assert run["key"] == C.account_key(PROGRAM, QUESTION, tools=True) != C.account_key(PROGRAM, QUESTION)
+    packet = tool_packet(size)
+    selected = [] if route == "direct" else packet["items"][:1]
+    build = ToolBuild(packet, handoff_render(selected))
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    assert (result["route"], result["job"], result["kind"]) == (route, job, "full")
+    assert result["plan"]["budgetTokens"] == TOOLS["budget"]
+    assert (result["plan"]["estimatedTokens"] <= TOOLS["budget"]) is (route == "direct")
+    assert build.gathers[0]["earlier_records"] is True and build.gathers[0]["changes_cut"] is None
+    # The gatherer always runs, after the index joined orientation and the packet was frozen for --measure.
+    assert len(build.gatherers) == 1 and build.gatherers[0]["route"] == route and build.gatherers[0]["job"] == job
+    assert build.gatherers[0]["base"] is None and build.gatherers[0]["index"] == INDEX
+    assert build.gatherers[0]["frozen"]["packet"]["orientation"].endswith(INDEX)
+    assert build.indexes[0]["members"] == [] and build.writes == []
+    prompt = build.prompts[0]
+    assert prompt.count(INDEX) == 1 and prompt.index(INDEX) < prompt.index(S.GATHERED_HEAD)
+    assert S.GATHERED_HEAD + "\n" + S.GATHERED_FIRST_LINE in prompt and OUTSIDE in prompt
+    assert prompt.rstrip().endswith(json.dumps(QUESTION, ensure_ascii=True))
+    if route == "direct":
+        assert all(item["text"] in prompt for item in packet["items"])  # the whole packet reaches the answering agent
+    else:
+        assert packet["items"][0]["text"] in prompt and packet["items"][2]["text"] not in prompt
+        assert build.answer_runs[0]["packetPath"].endswith("deterministic-packet.txt")
+    entry = cache.load_entry(run["key"])
+    assert entry["mode"] == "tools" and entry["account"]["text"] == build.answer_text
+    assert entry["build"]["request"] == "tools" and entry["build"]["route"] == route
+    handed = C.opus_tokens(len(build.rendered["text"]) + len(build.rendered["outsideText"]))
+    assert entry["build"]["tools"] == {"size": "30K", "budget": 30_000, "selection": 24_000, "ceiling": 45_000,
+                                       "handoff": handed}
+    assert entry["build"]["answerer"] == ANSWERER and entry["account"]["answerer"] == ANSWERER
+    assert entry["investigator"] == {**build.rendered["investigator"], "job": job, "asks": 2, "handoffTokens": handed}
+    assert result["usage"]["answerer"]["model"] == "claude-opus-5-5" and "sealed" not in result["usage"]
+    # Shown afterwards with its provenance, in text and JSON.
+    shown = tool_observe(cache, now=11001, start=lambda *a: pytest.fail("a stored tool answer starts no build"))
+    lines = S.summary_lines(shown)
+    assert lines[0].startswith("🧰 Answer · claude-opus-5-5:xhigh (quick-opus55-xhigh) on Max · 9 tool calls · 2 asks")
+    assert "cached from" in lines[0] and lines[1].startswith("   Investigated by xai/grok-4.7:xhigh (quick-grok47sub-xhigh)")
+    assert lines[1].endswith(" · gathered outside the packet · 2 asks" if job == "outside" else
+                             " · selected from the packet and gathered outside it · 2 asks")
+    wire = S.summary_wire(shown)
+    assert wire["mode"] == "tools" and wire["build"]["request"] == "tools" and wire["build"]["route"] == route
+    assert wire["build"]["tools"]["ceiling"] == 45_000 and wire["answerer"] == ANSWERER
+    assert wire["investigator"]["job"] == job and wire["investigator"]["asks"] == 2
+    assert wire["update"]["state"] == "ready"
+
+
+def orientation_item(n, kind, size, created, title):
+    return {**record(n, size, created), "class": kind, "section": "orientation", "title": title, "conductor": 4,
+            "handle": f"[ap:ORI{n:03d}]", "text": f"{kind.upper()} {n} " + "o" * size}
+
+
+def test_a_tool_run_fits_an_extraordinarily_long_frame_to_half_its_ceiling_before_the_index_joins_it(tools_env):
+    """§4 in the owner (_fit_frame): a frame over C / 2 sends the older current Brief by reference before the index is
+    appended, so the index, the card and the newest Brief reach the gatherer and the answering agent; the receipt and
+    the coverage record it."""
+    cache = tools_env.cache
+    run = tool_observe(cache)["update"]
+    packet = tool_packet()
+    frame = [orientation_item(51, "skyview", 9_000, 900, "SkyView"),
+             orientation_item(52, "brief", 25_000, 901, "Older current Brief · rev 4"),
+             orientation_item(53, "brief", 20_000, 902, "Newest current Brief")]
+    packet["items"] = frame + packet["items"]
+    packet["orientation"] = T.frame_text(row().card, frame)
+    assert len(packet["orientation"]) > int(TOOLS["ceiling"] / 2 * C.CHARS_PER_TOKEN)
+    build = ToolBuild(packet)
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    assert result["frameFit"]["byReference"] == ["[ap:ORI052]"] and result["frameFit"]["cropped"] == []
+    shaped = build.gatherers[0]["frozen"]["packet"]["orientation"]
+    assert shaped.endswith("\n\n" + INDEX) and build.indexes[0]["orientation"] + "\n\n" + INDEX == shaped
+    assert shaped.startswith("### Card Purpose\n\n") and "- [ap:ORI052] · for -004 · rev 4 · " in shaped
+    assert "BRIEF 52 " not in shaped and "BRIEF 53 " + "o" * 20_000 in shaped and "SKYVIEW 51 " + "o" * 9_000 in shaped
+    prompt = build.prompts[0]
+    assert prompt.count(INDEX) == 1 and "BRIEF 52 " not in prompt and "A current Brief by reference in the frame" in prompt
+
+
+OC_SH = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh"
+
+
+def shell_calls(tool, commands):
+    """A gatherer's transcript as its backend's reader returns it: one assistant message per shell call."""
+    return [{"id": f"msg_{n}", "type": "assistant", "time": {"created": n}, "content": [
+        {"type": "tool", "name": tool, "state": {"status": "completed", "input": {"command": command, "timeout": 20000}}}]}
+        for n, command in enumerate(commands)]
+
+
+def test_the_gatherers_asks_are_counted_from_a_claude_transcript(monkeypatch):
+    """The investigator's ask count (piece 13's D1, [ap:H2DCKG]), Claude: a Bash call running `oc.sh ask` is one ask;
+    a look at its --help (alone or in a chained command, as the live gatherers did), a --wait-on that collects an
+    earlier ask and a read of oc_ask.py's code ask nothing."""
+    sid = "cc-15d18cca-9b5c-4ec7-9092-b1a60c330450"
+    transcript = shell_calls("Bash", [
+        f"git -C /tmp/w status -sb && echo \"==== ASK HELP ====\" && {OC_SH} ask --help 2>&1 | head -100",
+        f"{OC_SH} ask \"[ap:PROGRM]\" --max 540 --when-idle 300 --check-answer <<'EOF'\nWhy did unit 3 change?\nEOF",
+        f"{OC_SH} ask --wait-on 5f1c0e2a-1111-2222-3333-444444444444 --max 540",
+        "rg -n 'def ask' /tmp/w/scripts/oc_ask.py"])
+    monkeypatch.setattr("oc_claude_view.messages", lambda eid: transcript if eid == sid else [])
+    assert R._gatherer_asks(sid) == 1
+
+
+def test_the_gatherers_asks_are_counted_from_an_opencode_history(monkeypatch):
+    """The same count on OpenCode, whose shell tool is `shell`, not Bash (it read 0 for every OpenCode gatherer): a
+    question that mentions --wait-on or --help in its heredoc is still an ask; only the ask's own arguments decide."""
+    sid = "ses_e20b28abeffeZmIobLKg2HV1Bc"
+    history = shell_calls("shell", [
+        f"{OC_SH} ask --help 2>&1 | head -100",
+        f"{OC_SH} ask \"[ap:PROGRM]\" --max 540 --when-idle 300 --check-answer --check-model claude-haiku-5-5:xhigh "
+        "<<'EOF'\nI am the boom's gatherer for Dan's question about this program; I only read.\nEOF",
+        f"{OC_SH} ask cc-1 --max 540 --when-idle 300 --check-answer <<'EOF'\nWhat did its --wait-on and --help "
+        "lines print?\nEOF",
+        f"{OC_SH} ask --wait-on msg_1df531e66001BvJJLIp880c0Ex --max 540"])
+    monkeypatch.setattr("oc_common.oc_messages", lambda session: history if session == sid else [])
+    assert R._gatherer_asks(sid) == 2
+
+
+def test_a_tool_ceiling_drops_selected_packet_evidence_oldest_record_first_never_the_index_or_outside(tools_env):
+    cache = tools_env.cache
+    run = tool_observe(cache)["update"]
+    # Three selected records of 40K characters (the manifest lists the newest first) and the outside hand-off:
+    # far over C (45K tokens, about 99K characters) with the frame.
+    packet = tool_packet(40_000, created=(3000, 2000, 1000))
+    build = ToolBuild(packet, handoff_render(packet["items"], ((OUTSIDE + " " + "o" * 20_000,),)))
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    ceiling = result["ceiling"]
+    assert tools_env.trims and "error" in ceiling["trim"]  # 1 · the trim turn first; it failed here
+    assert [row["locator"] for row in ceiling["dropped"]] == ["[ap:REC003]", "[ap:REC002]"]  # 2 · oldest record first
+    assert ceiling["currentCropped"] == 0 and ceiling["earlierDropped"] == [] and ceiling["ceiling"] == 45_000
+    prompt = build.prompts[0]
+    assert C.opus_tokens(prompt) <= TOOLS["ceiling"] == ceiling["ceiling"] and ceiling["after"] <= 45_000
+    assert INDEX in prompt and OUTSIDE + " " + "o" * 20_000 in prompt  # never the index or the outside hand-off
+    assert packet["items"][0]["text"] in prompt and packet["items"][2]["text"] not in prompt
+    assert "were dropped oldest-first to fit the answering agent's ceiling" in prompt
+    assert "Dropped to fit the writer's ceiling: 2" in prompt  # recorded in coverage
+    assert cache.load_entry(run["key"])["build"]["ceiling"]["dropped"] == ceiling["dropped"]
+
+
+def test_a_direct_tool_ceiling_drops_the_packet_s_oldest_history_and_keeps_the_outside_hand_off(tools_env):
+    cache = tools_env.cache
+    run = tool_observe(cache)["update"]
+    packet = tool_packet(20_000)  # about 28K tokens: under D, so direct
+    outside = OUTSIDE + " " + "q" * 45_000
+    build = ToolBuild(packet, handoff_render((), ((outside,),)))
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    assert result["route"] == "direct" and [row["handle"] for row in result["ceiling"]["dropped"]] == ["[ap:REC001]"]
+    prompt = build.prompts[0]
+    assert C.opus_tokens(prompt) <= TOOLS["ceiling"] and outside in prompt and INDEX in prompt
+    assert packet["items"][0]["text"] not in prompt and packet["items"][2]["text"] in prompt
+
+
+def test_the_tool_ceiling_s_last_resort_drops_the_oldest_earlier_answer_and_keeps_the_newest(tools_env):
+    cache = tools_env.cache
+    seed(cache)
+    keys = [seed(cache, hint=f"Earlier question {n}?", at=9000 + n,
+                 account=account(9000 + n, text=f"EARLIER ANSWER {n} " + "e" * 40_000))[0] for n in range(3)]
+    observed = tool_observe(cache, "Following up on all three: and then?", combiner=lambda *a, **k: list(keys))
+    run = observed["update"]
+    assert run["thread"]["selected"] == keys and run["thread"]["selectedBy"] == "combiner"
+    build = ToolBuild(tool_packet(500), handoff_render(()))
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    assert result["route"] == "gathered"  # the picks count against the budget
+    assert build.gatherers[0]["threadFile"] and build.gatherers[0]["thread"]["block"] == ""  # all three attached
+    ceiling = result["ceiling"]
+    assert ceiling["dropped"] == [] and ceiling["earlierDropped"] == [keys[0]]  # 4 · the oldest earlier answer
+    prompt = build.prompts[0]
+    assert "EARLIER ANSWER 0 " not in prompt and "EARLIER ANSWER 1 " in prompt and "EARLIER ANSWER 2 " in prompt
+    thread = cache.load_entry(run["key"])["thread"]
+    assert thread["related"] == keys[1:] and [row["key"] for row in thread["attached"]] == keys[1:]
+    assert [row["key"] for row in thread["dropped"]] == [keys[0]] and thread["selectedBy"] == "combiner"
+    assert [row["n"] for row in thread["offered"]] == [1, 2, 3] and all("path" not in row for row in thread["offered"])
+    shown = tool_observe(cache, "Following up on all three: and then?", now=11001,
+                         start=lambda *a: pytest.fail("a stored tool answer starts no build"))
+    assert any("built with 2 earlier question(s)" in line and "(1 older dropped for size)" in line
+               for line in S.summary_lines(shown))
+    wire = S.summary_wire(shown)
+    assert wire["thread"]["selectedBy"] == "combiner" and [row["n"] for row in wire["thread"]["offered"]] == [1, 2, 3]
+
+
+def test_the_gatherer_s_earlier_n_lines_attach_offered_answers_whole(tools_env):
+    cache = tools_env.cache
+    seed(cache)
+    keys = [seed(cache, hint=f"Earlier question {n}?", at=9000 + n,
+                 account=account(9000 + n, text=f"EARLIER ANSWER {n} " + "e" * 60_000))[0] for n in range(3)]
+    run = tool_observe(cache, "And then?", combiner=lambda *a, **k: pytest.fail("past the guard: no call"))["update"]
+    assert run["thread"]["bypass"] is True and run["thread"]["selectedBy"] == "gatherer"
+    build = ToolBuild(tool_packet(500), handoff_render((), earlier=[3]))
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    offered = build.gatherers[0]["thread"]
+    assert offered["block"].startswith("## Earlier questions in Dan's thread: yours to choose")
+    assert all(Path(row["path"]).name == f"{row['n']:02d}.md" for row in offered["offered"])
+    prompt = build.prompts[0]
+    assert ("EARLIER ANSWER 2 " + "e" * 60_000) in prompt and "EARLIER ANSWER 0 " not in prompt
+    thread = cache.load_entry(run["key"])["thread"]
+    assert thread["related"] == [keys[2]] and thread["earlier"] == [3]
+
+
+def test_a_stored_tool_answer_is_never_rebuilt_on_its_own_and_refresh_rebuilds_it(cache):
+    key, entry = seed_tool(cache, at=1000)
+    never = lambda *a: pytest.fail("a stored tool answer starts no build on its own")  # noqa: E731
+    for probe in ({"changed": True}, {"changed": None}, {"changed": True, "purposeChanged": True}):
+        shown = tool_observe(cache, now=100_000, probe=probe, start=never)  # 27.5 hours later, records changed
+        assert shown["cache"]["focusMatched"] and shown["cache"]["action"] == "hit" and shown["update"] is None
+        assert shown["text"].startswith("THE STORED TOOL ANSWER.")
+        assert shown["cache"]["reason"] == "A stored tool answer is never rebuilt on its own; --refresh asks again."
+    cache.save_entry(key, {**entry, "configuration": {**TOOL_CONFIG, "policy": "an-older-policy"}})
+    assert tool_observe(cache, now=100_000, start=never)["update"] is None  # not even for a new collection policy
+    lines = S.summary_lines(tool_observe(cache, now=100_000, start=never))
+    assert "   Answered 27 hours ago; a tool answer is not rebuilt on its own: add --refresh to ask again." in lines
+    assert not any("Answered" in line for line in S.summary_lines(tool_observe(cache, now=4000, start=never)))
+    started = []
+    rebuilt = tool_observe(cache, now=100_000, refresh=True, start=lambda *a: started.append(a) or (os.getpid(), R.process_start(os.getpid())))
+    assert len(started) == 1 and rebuilt["update"]["kind"] == "full" and rebuilt["update"]["refresh"] is True
+    assert rebuilt["text"].startswith("THE STORED TOOL ANSWER.")  # shown meanwhile
+
+
+def test_a_failed_tool_key_waits_its_hour_then_builds(cache):
+    key = C.account_key(PROGRAM, QUESTION, tools=True)
+    cache.save_entry(key, {"program": PROGRAM, "mode": "tools", "hint": QUESTION, "configuration": TOOL_CONFIG,
+                           "attempt": {"state": "failed", "at": 9000, "nextAutomaticAt": 12600, "error": "x"}})
+    assert tool_observe(cache, now=10000, start=lambda *a: pytest.fail("inside the hour"))["update"] is None
+    assert tool_observe(cache, now=12700)["update"]["kind"] == "focus"
+
+
+def test_while_a_tool_answer_builds_the_same_words_ordinary_answer_is_shown_else_the_standing_account(cache):
+    seed(cache)
+    seed(cache, hint="Another question?", at=9500, account=account(9500, text="ANOTHER QUESTION'S ANSWER."))
+    standing = tool_observe(cache)
+    assert standing["cache"]["action"] == "fallback" and standing["cache"]["displayed"] == {"mode": "summary", "hint": None}
+    assert standing["text"].startswith("Showing the standing account; the tool answer to this question is not ready yet.")
+    seed(cache, hint=QUESTION, at=8000, account=account(8000, text="THE SEALED ANSWER TO THESE WORDS."))
+    same = tool_observe(cache, now=10001)
+    assert same["cache"]["displayed"] == {"mode": "summary", "hint": QUESTION} and not same["cache"]["focusMatched"]
+    assert same["text"].startswith("Showing the ordinary answer to these same words (the sealed writer's); the tool "
+                                   "answer to this question is not ready yet.\n\nTHE SEALED ANSWER TO THESE WORDS.")
+    assert same["update"]["runId"] == standing["update"]["runId"]  # the one build is joined, not doubled
+    assert S.summary_lines(same)[0].startswith("🧭 Summary ·")  # the fallback keeps its own provenance
+
+
+def test_with_no_standing_account_a_tool_question_shows_no_stand_in_never_another_question_s_answer(cache):
+    """Piece 13's D5 ([ap:H2DCKG]): while a tool answer builds on a program with no standing account, nothing stands
+    in (only the building line), never the newest answer to another question ([ap:GMOCN3] §2.3, the Help)."""
+    seed(cache, hint="Another question?", at=9500, account=account(9500, text="ANOTHER QUESTION'S ANSWER."))
+    seed_tool(cache, hint="A third question?", at=9600, text="ANOTHER TOOL ANSWER.")
+    shown = tool_observe(cache)
+    assert shown["status"] == "skipped" and shown["text"] is None and shown["cache"]["displayed"] is None
+    assert shown["cache"]["action"] == "pending" and shown["update"]["state"] == "launching"
+    assert "no standing account to show meanwhile" in shown["error"]
+    assert not any("ANOTHER" in line for line in S.summary_lines(shown))
+    # The same words' ordinary answer still stands in.
+    seed(cache, hint=QUESTION, at=8000, account=account(8000, text="THE SEALED ANSWER TO THESE WORDS."))
+    assert tool_observe(cache, now=10001)["text"].startswith("Showing the ordinary answer to these same words")
+    # With no question, the standing account's own request keeps its fallback exactly as before.
+    standing = observe_with(cache)
+    assert standing["text"].startswith("Showing the answer to another question; the current standing account is not "
+                                       "ready yet.\n\nANOTHER TOOL ANSWER.")
+
+
+def test_a_tool_request_carries_its_choices_outside_the_configuration_so_none_splits_a_key(cache):
+    first = tool_observe(cache, answer_agent="quick-sol61-low", helper_agent="quick-ds41go-flash",
+                         check_model="claude-haiku-5-5:high", combiner_model="claude-opus-5-5:low",
+                         research_agent="quick-grok47sub-xhigh")["update"]
+    assert first["configuration"] == TOOL_CONFIG and first["mode"] == "tools"
+    assert (first["tools"], first["answerAgent"], first["helperAgent"], first["checkModel"], first["combinerModel"],
+            first["researchAgent"]) == (TOOLS, "quick-sol61-low", "quick-ds41go-flash", "claude-haiku-5-5:high",
+                                        "claude-opus-5-5:low", "quick-grok47sub-xhigh")
+    joined = tool_observe(cache, now=10001, tools=C.tool_numbers("large"), answer_agent="quick-opus55-xhigh",
+                          start=lambda *a: pytest.fail("the same key joins the one build"))["update"]
+    assert joined["runId"] == first["runId"]
+    assert R.typed_marker(first).count('"mode": "tools"') == 1
+    assert R.update_wire({**first, "markers": ["[ap:WAITAP]"]})["doorbell"]["target"] == "[ap:WAITAP]"
+    assert tool_observe(cache, "Another question?", mode="tools", tools=None)["update"]["tools"] == C.tool_numbers(None)
+
+
+def test_a_text_caller_of_a_tool_run_gets_a_wait_marker_like_an_ordinary_one(cache):
+    marked = []
+    shown = R.observe(row(), window(), model=CONFIG["model"], effort="high", hint=QUESTION, cache=cache, now=10000,
+                      live_reader=lambda *a, **k: {"text": "", "messages": []}, combiner=lambda *a, **k: [],
+                      start=lambda *a: (os.getpid(), R.process_start(os.getpid())), tools=TOOLS,
+                      marker=lambda cache, run: marked.append(run["mode"]) or {**run, "markers": ["[ap:WAITAP]"]})
+    assert marked == ["tools"] and shown["update"]["markers"] == ["[ap:WAITAP]"]
+
+
+def test_an_owner_restarted_mid_answer_collects_its_gatherer_and_answering_seat(tools_env):
+    cache = tools_env.cache
+    run = tool_observe(cache)["update"]
+    scratch = cache.scratch / run["runId"]
+    scratch.mkdir(parents=True)
+    packet = {**tool_packet(), "orientation": "### Card Purpose\nA useful result.\n\n" + INDEX}
+    (scratch / "research-input.json").write_text(json.dumps({"packet": packet}), encoding="utf-8")
+    (scratch / "other-sources.md").write_text(INDEX, encoding="utf-8")
+    R._save_run(cache, run, scratch=str(scratch), state="summarizing", route="direct", job="outside",
+                plan={"estimatedTokens": 900}, sessionId="ses_gatherer", gathererSocket="[ap:GATHER]",
+                manifestPath=str(scratch / "research-manifest.txt"), answerSocket="[ap:ANSWR1]",
+                answerSessionId="cc-answer")
+    build = ToolBuild(tool_packet())
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    assert build.gathers == [] and build.indexes == [] and build.gatherers[0]["resume"] is True
+    assert build.answer_runs[0]["answerSessionId"] == "cc-answer" and build.prompts[0].count(INDEX) == 1
+
+
+def test_the_max_quota_is_checked_only_for_a_claude_answering_agent(tools_env):
+    cache = tools_env.cache
+    refused = []
+    claude = tool_observe(cache)["update"]
+    result = ToolBuild(tool_packet()).owner(cache, claude, quota=lambda: refused.append(1) or ("the Max quota is exhausted", "q"))
+    assert result["state"] == "failed" and result["quotaRefused"] and refused == [1]
+    assert cache.load_entry(claude["key"])["attempt"]["quotaRefused"] is True
+    other = tool_observe(cache, "Another question?", answer_agent="quick-grok47sub-xhigh")["update"]
+    build = ToolBuild(tool_packet())
+    result = build.owner(cache, other, quota=lambda: pytest.fail("no Max quota check for an OpenCode answering agent"))
+    assert result["state"] == "ready", result.get("error")
+    assert "not a Claude seat" in (build.answer_runs[0].get("quota") or "")
+
+
+def test_a_failed_answering_agent_fails_the_build_and_waits_its_hour(tools_env):
+    cache = tools_env.cache
+    run = tool_observe(cache)["update"]
+    result = ToolBuild(tool_packet(), answer_status="failed").owner(cache, run)
+    assert result["state"] == "failed" and "the answering agent failed" in result["error"]
+    assert result["nextAutomaticAt"] == 11000 + 3600 and result["answerSessionId"] == "cc-answer"
+    assert tool_observe(cache, now=11500, start=lambda *a: pytest.fail("inside the hour"))["update"]["state"] == "failed"
+
+
+def test_the_sealed_boom_reads_its_earlier_records_and_never_starts_tool_agents(cache):
+    seen = []
+
+    async def gather(*a, **kw):
+        seen.append(kw)
+        return bundle()
+    run = requested(cache, json_mode=True)
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, writer=lambda *a, **k: account(11000),
+                                 quota=lambda: (None, "q"), clock=lambda: 11000,
+                                 answerer=lambda *a, **k: pytest.fail("no answering agent for the sealed boom"),
+                                 sources=lambda *a, **k: pytest.fail("no other-sources index for the sealed boom")))
+    assert result["state"] == "ready" and seen[0]["earlier_records"] is True  # Dan's ruling 1 ([ap:FAALZ9])
+    entry = cache.load_entry(run["key"])
+    assert "tools" not in entry["build"] and "answerer" not in entry["build"] and "investigator" not in entry
+    assert not {"tools", "answerAgent", "helperAgent", "checkModel", "combinerModel"} & set(cache.load_run(run["runId"]))
+
+
+def test_members_get_their_liveness_at_build_time(monkeypatch):
+    import oc_claude_view
+    import oc_client
+    monkeypatch.setattr(oc_client, "oc_status", lambda: (True, {"ses_busy": "busy"}))
+    monkeypatch.setattr(oc_claude_view, "inventory", lambda: {"ok": True, "status": {"cc-busy": "busy"}})
+    members = [{"id": "ses_busy"}, {"id": "ses_idle"}, {"id": "cc-busy"}, {"id": "cc-idle"}]
+    assert [m["status"] for m in R._members_now(members)] == ["busy", "idle", "busy", "idle"]
+    assert "status" not in members[0]  # the request's row is left as it was
+    monkeypatch.setattr(oc_client, "oc_status", lambda: (False, {}))
+    monkeypatch.setattr(oc_claude_view, "inventory", lambda: (_ for _ in ()).throw(RuntimeError("no host")))
+    assert all("status" not in m for m in R._members_now(members))  # unknown stays unknown, never idle
+
+
+def test_tool_mode_s_ceiling_never_drops_a_decision_and_the_sealed_writer_s_drops_stay_as_they_were():
+    """Dan's open call 2: tool mode's oldest-first drop at the ceiling C never takes a DECISION (the direct route by
+    its class, the gathered route by the packet's DECISION uuids); the standing account's drop is unchanged."""
+    def item(number, kind):
+        row = {"id": f"{number}{number}{number}{number}{number}{number}{number}{number}-0000-4000-8000-000000000000",
+               "name": f"[ap:N{number:05d}] {kind} {number}", "title": f"{kind} {number}", "parent_id": None,
+               "note": "x" * 1000, "created_at": number, "modified_at": number, "completed": False, "order": number}
+        return T._item(row, kind, "history")
+    items = [item(1, "decision"), item(2, "report"), item(3, "report")]
+    tool = R._drop_oldest({"items": list(items), "cut": {"nodes": {}}}, 1500, direct=True, tools=True)
+    assert [row["class"] for row in tool] == ["report", "report"]
+    sealed = R._drop_oldest({"items": list(items), "cut": {"nodes": {}}}, 1500, direct=True)
+    assert [row["class"] for row in sealed] == ["decision", "report"]
+    rendered = {"sections": [("ap", "[ap:A]", "a" * 1000, ""), ("ap", "[ap:B]", "b" * 1000, "")], "name": "Boom",
+                "opening": "Selected.", "items": [{"packet": True, "uuid": "u1", "status": "rendered", "locator": "[ap:A]",
+                                                   "kind": "ap"},
+                                                  {"packet": True, "uuid": "u2", "status": "rendered", "locator": "[ap:B]",
+                                                   "kind": "ap"}]}
+    dropped = R._drop_oldest(rendered, 500, direct=False, tools=True, created={"u1": 1, "u2": 2}, keep={"u1"})
+    assert [row["locator"] for row in dropped] == ["[ap:B]"]

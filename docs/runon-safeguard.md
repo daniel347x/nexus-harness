@@ -7,7 +7,9 @@
 over DeepSeek, 11-08). These are the only two switches, beside one another at
 the top of that file:
 
-- `TAP_ENABLED = true`: detect and alert the Manager; never rewrite or refuse.
+- `TAP_ENABLED = true`: detect on every write; notify the Manager only when a
+  flagged field is glue. Short joins alone are captured but stay silent. Never
+  rewrite or refuse.
 - `CLEANUP_ENABLED = true`: on a detection, ask ordinary GPT-6.1 Sol (xhigh, the
   active ChatGPT-plan login) to return each detected field whole with its missing
   spaces, gate the answer, and send the gated text; set it to `false` to disable
@@ -173,6 +175,17 @@ A detection starts `oc.sh runon_alert` asynchronously, immediately, without wait
 for a model or holding the source write. One alert covers all flagged fields in
 that tool call. It includes session, actual model, tool/operation, target, call and
 message IDs, and short verbatim excerpts.
+
+Each flagged field carries its trigger class from the detector's own two paths:
+**glue** (low space-per-letter density with at least two segmented runs — the
+monsters this safeguard exists for) or **short join** (a join alone: one word
+glued to a number or handle, such as `--from0`, `at3`, `main2fad9b4` or
+`word[ap:ABC123]` — the trivialities Dan does not want messaged). When every
+flagged field is a short join, the Manager notice is skipped: the local receipt
+records `notice skipped: short joins only`, the script exits 0, and the Anchor
+Point capture still lands beneath `[ap:ELHX6D]`. Any glue field, any missing or
+unknown class, and every `TEST` label notify exactly as before (Dan's rule,
+11-09: a class it cannot determine alerts rather than staying silent).
 
 Doorbells only wake the conversation that armed them; they are not an unsolicited
 notice channel. The alert script instead uses the existing Claude host's current

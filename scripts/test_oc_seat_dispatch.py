@@ -21,7 +21,8 @@ from oc_backend import SeatError
 from oc_sessions import socket_of
 from test_oc_claude import FakeHost, done_receipt, eid_of, live
 
-CLAUDE_CAST = ("opus55", "opus55-xhigh", "opus55-max", "opus5", "fable51", "fable51-xhigh", "fable51-max")
+CLAUDE_CAST = ("opus55", "opus55-xhigh", "opus55-max", "opus5", "fable51", "fable51-xhigh", "fable51-max",
+               "fable52", "fable52-xhigh", "fable52-max")
 
 
 @pytest.fixture(autouse=True)
@@ -74,7 +75,10 @@ def opencode(monkeypatch):
         seen["created"].append(k)
         return 200, {"id": f"ses_fresh{len(seen['created'])}"}
     monkeypatch.setattr(oc_seat, "oc_create_session", create)
-    monkeypatch.setattr(oc_seat, "send", lambda sid, text: seen["sent"].append((sid, text)))
+    def send(sid, text, stamp=None):
+        seen["sent"].append((sid, text))
+        seen.setdefault("stamps", []).append(stamp)
+    monkeypatch.setattr(oc_seat, "send", send)
     return seen
 
 
@@ -124,7 +128,11 @@ def test_an_opencode_fresh_worker(host, opencode):
     assert c["metadata"] == {"kind": "seat", "fresh": True, "seat_role": "worker", "program": "[ap:PROG]",
                              "socket": "[ap:SOCK]", "agent": "sol61-xhigh", "model": "openai/gpt-6.1-sol",
                              "manager_session": "183", "variant": "xhigh", "conductor_sid": "cc-cond", "conductor_n": 3,
-                             "context_target": 0.4}
+                             "context_target": 0.4,
+                             # the launch stamp: the socket's declared IMPLEMENTER → IMPL.primary by role
+                             "stamp_v": 1, "row": "IMPL.primary", "row_by": "role", "leg": 1,
+                             "launcher": "oc_seat.dispatch"}
+    assert "⚠️" not in out                                               # a normal launch prints nothing new
     assert opencode["validated"] == [({"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"}, {})]
     assert opencode["sent"] == [("ses_fresh1", oc_seat.dispatch_prompt(sid="ses_fresh1", socket="[ap:SOCK]",
                                                                          program="[ap:PROG]", lead=False))]
@@ -219,6 +227,14 @@ def test_a_claude_fresh_lead_seat_at_its_level(host):
     assert f"🚀 LEAD SEAT {sid}" in out
     run(oc_seat.start_dispatch, agent="opus5", socket="[ap:L2]", program="[ap:PROG]", variant="max")
     assert (host.launched["model"], host.launched["effort"]) == ("claude-opus-5", "max")
+
+
+def test_fable_52_runs_on_max_at_each_cast_level(host, opencode):
+    for agent, level in (("fable52", "high"), ("fable52-xhigh", "xhigh"), ("fable52-max", "max")):
+        sid, out = run(oc_seat.start_dispatch, agent=agent, socket=f"[ap:G{level}]", program="[ap:P]")
+        assert sid.startswith("cc-") and (host.launched["model"], host.launched["effort"]) == ("claude-fable-5-2", level)
+        assert host.launched["system_prompt"] == seat_prompt.compose_cast_worker_prompt(agent)["text"]
+    assert [m for m in host.methods() if m == "launch"] == ["launch"] * 3
 
 
 def test_fable_runs_on_max_and_the_switch_refuses_claude_only_files(host, opencode, monkeypatch):
@@ -332,7 +348,7 @@ def test_wait_on_a_fresh_opencode_seat_makes_no_cache_claim(monkeypatch):
 
 
 def test_opencode_pre_pass_pins_fast_and_announces_before_send(host, opencode, monkeypatch, capsys):
-    def send(sid, text):
+    def send(sid, text, **k):
         announced = capsys.readouterr().out
         assert sid in announced and "PRE-PASS" in announced and "openai/gpt-6.1-sol-fast" in announced
         opencode["sent"].append((sid, text))
@@ -383,7 +399,7 @@ def test_fork_refuses_a_base_whose_model_is_anthropic_unless_the_switch_says_ope
     monkeypatch.setattr(oc_seat, "conductor_of", lambda p: None)
     monkeypatch.setattr(oc_seat, "manager_session", lambda: "183")
     monkeypatch.setattr(oc_seat, "fork_session", lambda *a, **k: forked.append(a) or "ses_seat")
-    monkeypatch.setattr(oc_seat, "send", lambda sid, text: None)
+    monkeypatch.setattr(oc_seat, "send", lambda sid, text, **k: None)
     a = SimpleNamespace(base="sb-x", socket="[ap:S]", parent_seat=None, title=None, no_wait=True, timeout=5,
                         force=False, variant=None, target=None)
     with pytest.raises(SystemExit, match="Start a Claude lead seat fresh"):

@@ -29,25 +29,57 @@ Usage:
                                                 #   each: running, then halted/stuck (needs you), then the newest finished
     oc.sh view --since 6h                       # NOW over another window (90m, 6h, 2d)
     oc.sh view -v                               # NOW, rich: per running/needs-you program the 📇 card, the current
-                                                #   Conductor's newest five messages + latest tool call, the previous
-                                                #   Conductor's last three, busy sessions and an LLM summary (oc_view_now,
-                                                #   oc_view_summary; --no-summary, --summary-model MODEL[:EFFORT], --research-agent AGENT, --all)
-    oc.sh view "[ap:PROG]" -v                   # the same rich block for one program, whatever its age
-    oc.sh view "[ap:PROG]" -v --hint "What needs my decision?"  # focus its summary on a question
-    oc.sh view "[ap:PROG]" -v --hint-file hint.txt  # same focus from UTF-8 text; - reads stdin
+                                                #   Conductor's newest five messages (its newest round whole) + latest
+                                                #   tool call, the previous Conductor's closing turn, busy sessions and
+                                                #   the standing account (oc_view_now, oc_view_summary; --summary-model
+                                                #   MODEL[:EFFORT], --research-agent AGENT, --all)
+    oc.sh view -v --since 1h --no-summary       # the check-in: the same blocks for every program active in the last
+                                                #   hour without the account: no model call, no agent, nothing written
+    oc.sh view "[ap:PROG]" -v                   # the same rich block for one program, whatever its age: its
+                                                #   standing account (one verbose boom: under ~300K tokens the writer
+                                                #   reads the whole program; over it a gatherer selects; deltas keep
+                                                #   big programs cheap; no writer prompt ever exceeds 700K)
+    oc.sh view "[ap:PROG]" -v --hint-file - --wait 3000 <<'EOF'  # a question about one program, on stdin (quoted
+    Why did unit 3 change its approach, and what does the code do now?  #   heredoc): every question is answered in
+    EOF                                         #   tool mode by agents with tools, about 15 minutes (more with
+                                                #   asks): a gatherer (--research-agent, default quick-grok47sub-xhigh)
+                                                #   always first, then one answering agent (--answer-agent, default
+                                                #   quick-opus55-xhigh) that may look things up and ask the program's
+                                                #   own agents; one call returns the finished answer, exit 2 prints one
+                                                #   --wait-on line to run again (never resend the question); a Manager
+                                                #   runs every -v, question, --find or --wait boom in the background
+                                                #   (its own foreground wait stops at 30 s); a fork boom may wait in its
+                                                #   own foreground (--wait 540); a follow-up ("following up on that …")
+                                                #   gets the earlier questions it refers to attached with their answers
+    oc.sh view "[ap:PROG]" -v --tools medium --hint-file - --wait 3000 <<'EOF'  # --tools SIZE (implies -v) sets the
+    What does the code do now?                  #   question's size: small 60K, medium 150K, large 250K (the
+    EOF                                         #   default) or 30K-300K; one program, a question; --helper-agent,
+                                                #   --combiner-model, --check-model; a stored answer is never
+                                                #   rebuilt on its own (--refresh asks again)
+    oc.sh view "[ap:PROG]" -v --standalone --hint-file - --wait 540   # an agent's question, kept out of Dan's
+                                                #   follow-up thread: no selector call, never an earlier question
+    oc.sh view --wait-on RUN --wait 540         # keep waiting on that build, then show its account
     oc.sh view "[ap:PROG]" -v --refresh           # deliberate detached full-source rebuild; old account now
-    oc.sh view "[ap:PROG]" --research             # visible research behind the same immediate account view
-                                                 #   investigator: --research-agent AGENT, else OC_VIEW_RESEARCH_AGENT,
+                                                 #   gatherer over the budget: --research-agent AGENT, else OC_VIEW_RESEARCH_AGENT,
                                                  #   else quick-grok47sub-high (Grok 4.7); an unknown name warns and uses the default
-                                                #   A Manager's FORK BOOM runs this from a fork of its conversation:
-                                                #   the hint is Dan's or implied by the discussion, inline or a file,
-                                                #   one boom or several; wait on a pending socket, rerun without
-                                                #   --refresh, then append final output once byte-exact to its Result
+    oc.sh view "[ap:PROG]" -v --no-chinese         # no Chinese-provider model anywhere in the build (OC_VIEW_NO_CHINESE=1):
+                                                 #   Grok gathers, a Grok refusal falls back to Haiku, never GLM; automatic
+                                                 #   for company-facing programs (e.g. programs carrying rule:no_chinese)
+    oc.sh view --find "the program about …"      # find a program, live, trimmed or archived: zero, one or a few
+                                                 #   matches with the commands to look closer (oc_view_find; '-' reads
+                                                 #   the question from stdin; --find-agent AGENT, default quick-ds41go-flash;
+                                                 #   --since narrows; waits --wait, default 540 s)
     oc.sh view --json                            # structured NOW list, same selection and no model call
     oc.sh view --json -v "[ap:PROG]"             # structured detail and truthful summary/cache provenance
     oc.sh view --records                        # NOW + one cache-only records pointer line under each program
     oc.sh view --running                        # server-wide running sessions, one line each; no histories or modal
                                                 #   (--verify-programs optionally verifies small program roots)
+    oc.sh view --running --json                 # the allocator's envelope: every active session with its pool
+                                                #   (claude:‹login›, chatgpt:‹active› marked follows_active, kimi/zai/
+                                                #   grok/go/openrouter), seat_role/agent/started_at/last_call_at/
+                                                #   context_tokens where the usage database has them, a top-level
+                                                #   accounts block by seat role, Manager conversations included and
+                                                #   counted; no model call
     oc.sh view --running --records              # + one cache-only records line under each program header
     oc.sh view --recent 30 --records            # same, under each recent program header
     oc.sh view "[ap:PROG]"                      # state + last three conductors/reports + newest finished/live workers + modal
@@ -83,11 +115,33 @@ Running/recent share lean headers and session rows; recent shows active sessions
     entered either when --records is given (records replaces its live enrichment); alone it is unchanged.
     Default running makes no Workflowy call.
 
-NOW summaries display known purpose/story/status and native last-hour messages immediately. Eligible ordinary
-and research replacements use one detached owner, shared exact-focus accounts and one full gathering per program.
-Ordinary JSON publishes locally with no AP and polls; ordinary text waits use only a completed marker AP;
-research retains its byte-exact answer AP. Failed/quota-refused keys wait an hour before automatic retry, including
-cold keys; --refresh deliberately regathers and retries immediately. --no-summary disables all requested work.
+NOW summaries display the known account (program x question; the empty question is the standing account, the
+fallback for everything) and native last-hour messages immediately; a due build runs in one detached owner. One
+boom, look or ask: with no question, -v shows the standing account, written by the sealed writer from the program's
+records alone and kept current; a question goes to tool mode (below). The standing account's build measures the whole
+program packet (characters / 2.2 = Opus tokens): at or under 300K the sealed writer reads all of it; over it a Grok
+gatherer selects the evidence (about 450K tokens, the consolidators' FINALs first). Its due update over 300K is a
+delta (its previous account plus what the gatherer selects from the deterministic changes since it); a full rebuild
+follows a cold key, three deltas, 24 hours, a purpose or policy change, --refresh, or changes over the budget. No
+writer prompt exceeds 700K. Failed/quota-refused keys wait an hour before automatic retry, including cold keys;
+--refresh deliberately regathers and retries immediately. --no-summary disables all requested work.
+
+Every question (--hint, --hint-file; tool mode, specification [ap:GMOCN3]; --tools [SIZE] sets its size) asks one
+named program, with agents that use tools: the gatherer always runs (the whole packet goes to the answering agent at
+or under the size's budget D, and the gatherer brings what lies outside it; over D it also selects), then one fresh
+answering agent reads that material, may look further and ask the program's own agents, and answers. Every
+gatherer, in both modes, reads the packet file (the program's own records, its earlier-record Docks included) with the
+frame inline, then the references block (what the StageConfiguration and the DECISIONs name; never the standing
+writer's) and the packet's table of contents (whole in packet-toc.md); at or under D a packet of at most 264,000
+characters is inline too. A question with several programs, or none, is refused; with no question, -v shows every program's standing account. A question
+first passes one small sealed call that picks, from the program's last 10 stored questions, those it follows up on,
+reading their whole answers (past 80K tokens across those ten no call is made: the gatherer picks from all of them);
+they are attached verbatim with their answers and join its cache key; a --standalone
+question skips that call and is never offered to it. Its answer has its own key (the question plus the "tools"
+marker), is shown at once when stored and never rebuilt on its own; --refresh asks again. Questions unused for 7 days
+are swept, so a follow-up sees only that week's. The agents and models: --research-agent, --answer-agent,
+--helper-agent, --combiner-model, --check-model, each beating its OC_VIEW_* twin. A boom seat itself (the answering
+agent, the gatherer) only looks: any summary build it asks for is refused.
 
 Options:
     --running        server-wide active sessions (also the bare-command default); no histories or modal
@@ -163,7 +217,15 @@ from oc_binding import row_session_id  # noqa: E402  — a registry row's bindin
 from oc_claude_view import is_claude_id, phase_note  # noqa: E402  — Claude Code sessions in OpenCode's shapes
 from oc_claude_view import messages as claude_messages  # noqa: E402
 from oc_ledger import counts as ledger_counts  # noqa: E402  — the one Ledger reader, shared with `session ledgers`
-from workflowy_invocation import TransportFailure, call_with_recovery, capable, connect_with_retry, result_text  # noqa: E402
+from workflowy_invocation import (  # noqa: E402
+    REPLY_TOO_LARGE,
+    TransportFailure,
+    call_with_recovery,
+    capable,
+    connect_with_retry,
+    reply_too_large_message,
+    result_text,
+)
 
 AP_RE = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
 RULE = "=" * 96
@@ -312,12 +374,58 @@ def _is_forbidden_parameter(txt: str) -> bool:
     return isinstance(err, dict) and err.get("code") == "forbidden_parameter"
 
 
+# Per-event limit for the SDK clients' SSE replies; httpx2's own default is 1 MiB.
+SSE_EVENT_LIMIT = 16 * 1024 * 1024
+
+
+# @beacon[
+#   id=oc-view@_lift_sse_limit,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Rebinds the SDK transport's EventSource (no venv edit): replies up to SSE_EVENT_LIMIT read, and one past it becomes a reply_too_large JSON-RPC error that call_with_recovery raises at once, instead of the SDK's lost reply that retried forever.,
+# ]
+def _lift_sse_limit() -> None:
+    """Give the SDK's Streamable-HTTP reply parser SSE_EVENT_LIMIT and a definite over-limit error.
+
+    mcp.client.streamable_http parses each POST reply with httpx2.EventSource(response) at the 1 MiB default and
+    reports an event past it as "SSE stream ended without a response", a lost reply to call_with_recovery. Both SDK
+    adapters (FastMCP's and the lightweight one) use that module, so rebinding its EventSource covers both. An SDK
+    without this seam keeps its parser; call_with_recovery's stream-ended cap still stops the retries.
+    """
+    try:
+        import importlib
+        import httpx2
+        transport = importlib.import_module("mcp.client.streamable_http")
+    except ImportError:
+        return
+    if getattr(transport, "EventSource", None) is not httpx2.EventSource:
+        return  # already lifted, or an SDK without this seam
+
+    class EventSource(httpx2.EventSource):
+        def __init__(self, response, max_event_size=None):
+            super().__init__(response, max_event_size=max_event_size or SSE_EVENT_LIMIT)
+
+        async def __aiter__(self):
+            try:
+                async for event in super().__aiter__():
+                    yield event
+            except httpx2.SSEError as error:
+                if "byte limit" not in str(error):
+                    raise
+                # The SDK gives a reply its request's id, so this ends the call as an MCP error, not a lost reply.
+                message = reply_too_large_message(self._max_event_size)
+                failure = {"code": -32603, "message": message, "data": {"code": REPLY_TOO_LARGE, "message": message}}
+                yield httpx2.ServerSentEvent(data=json.dumps({"jsonrpc": "2.0", "id": 0, "error": failure}))
+
+    transport.EventSource = EventSource
+
+
 # @beacon[
 #   id=auto-beacon@Workflowy-f9wv,
 #   role=Workflowy,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared SDK Workflowy client; capability-negotiated invocation keys recover lost answers across fresh sessions without repeating writes; exact whole-note reads keep live and archive name/body handling.,
+#   comment=Shared SDK Workflowy client; capability-negotiated invocation keys recover lost answers across fresh sessions without repeating writes; exact whole-note reads keep live and archive name/body handling. Replies read up to SSE_EVENT_LIMIT (16 MiB); a larger one raises ReplyTooLarge at once.,
 # ]
 class Workflowy:
     def __init__(self, lightweight: bool = False) -> None:
@@ -341,6 +449,7 @@ class Workflowy:
     async def _open_once(self) -> None:
         # The SDK's read-only client avoids importing FastMCP's server/tool machinery on every boom.
         # Keep dependencies lazy: running and --no-workflowy still need only the standard library.
+        _lift_sse_limit()
         if not self._lightweight:
             import inspect
             from fastmcp import Client
@@ -1104,6 +1213,9 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
 async def run(args: argparse.Namespace) -> int:
     if getattr(args, "running", False):
         from oc_running import run_running
+        if getattr(args, "json", False):
+            from oc_running import run_running_json
+            return await run_running_json(no_workflowy=args.no_workflowy, verify_programs=getattr(args, "verify_programs", False))
         if not getattr(args, "records", False):
             return await run_running(no_workflowy=args.no_workflowy, verify_programs=getattr(args, "verify_programs", False))
         return await run_running_records(args)
@@ -1461,41 +1573,210 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
     return 0 if status_ok else 2
 
 
+FIND_FLAGS = {"--find", "--find-agent", "--since", "--wait", "--wait-on", "--refresh", "--no-chinese"}
+
+
+def route_find(ap: argparse.ArgumentParser, args: argparse.Namespace, argv: list[str], finds: list[str]) -> None:
+    """--find QUESTION, or --wait-on find-…: the program search (oc_view_find.run_find), beside its own flags only."""
+    if finds and len(finds) != len(args.wait_on or []):
+        ap.error("--wait-on mixes program searches (find-…) and boom builds: wait on each separately")
+    if finds and args.find is not None:
+        ap.error("--wait-on resumes an earlier search's wait: give no new --find question")
+    stray = [arg.split("=", 1)[0] for arg in argv if arg.startswith("-") and arg != "-" and arg != args.find
+             and arg.split("=", 1)[0] not in FIND_FLAGS]
+    if stray:
+        ap.error(f"{stray[0]} does not combine with --find; it takes only " + ", ".join(sorted(FIND_FLAGS - {'--find'})))
+    if args.program:
+        ap.error("--find takes one question: quote it, or pass - and give it on stdin (a quoted heredoc)")
+    if args.wait is not None and args.wait < 0:
+        ap.error("--wait expects a nonnegative number of seconds")
+    if args.since:
+        from oc_view_now import window_seconds
+        try:
+            window_seconds(args.since)
+        except ValueError as error:
+            ap.error(str(error))
+    if args.find is not None:
+        from oc_view_cache import normalize_hint
+        question = sys.stdin.read() if args.find == "-" else args.find
+        args.find = normalize_hint(question)
+        if not (args.find or "").strip():
+            ap.error("--find needs a question: what Dan remembers about the program")
+    from oc_view_find import run_find
+    sys.exit(run_find(args))
+
+
+BOOM_SEAT_LAUNCHERS = ("oc_view.answer", "oc_view.research")   # the boom's own seats: the answering agent, the gatherer
+
+
+def boom_seat_caller(env=None, *, read=None, runtime=None) -> str | None:
+    """The boom launcher (oc_view.answer, the answering agent; oc_view.research, the gatherer) that the calling
+    conversation's own launch stamp names, or None: no session id (a terminal), another launcher, an unstamped or
+    unreadable record. One read of the caller's own host record or OpenCode session (oc_managers.read_own), never a
+    guess, so a boom seat's slip into a summary build cannot recurse ([ap:GMOCN3] §7.3). `runtime` (claude,
+    opencode) replaces the nearest-ancestor reading."""
+    env = os.environ if env is None else env
+    try:
+        import oc_doorbell
+        import oc_managers
+        import oc_stamp
+        caller = oc_managers.caller_of({}, {}, env, runtime or oc_doorbell.nearest_runtime(env))
+        if not caller["conversation"]:
+            return None
+        record = (read or oc_managers.read_own)(caller["backend"], caller["conversation"])
+        launcher = (oc_stamp.read_launch_stamp(record) or {}).get("launcher")
+    except Exception:  # noqa: BLE001 — an unreadable identity never stops a look
+        return None
+    return launcher if launcher in BOOM_SEAT_LAUNCHERS else None
+
+
+def _tool_size(value):
+    """--tools SIZE → oc_view_cache.tool_numbers' dict; its ValueError is the flag's argparse error, so a handle
+    written after --tools is refused as an invalid size, never swallowed."""
+    from oc_view_cache import tool_numbers
+    try:
+        return tool_numbers(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def _combiner_model(value):
+    """--combiner-model MODEL[:EFFORT] → "model:effort" by oc_view_summary.combiner_choice (a Claude model id, xhigh
+    when unsuffixed); anything else is the flag's argparse error."""
+    from oc_view_summary import combiner_choice
+    try:
+        if not str(value or "").strip():
+            raise ValueError("a Claude model id is required, e.g. claude-opus-5-5:xhigh")
+        return ":".join(combiner_choice(value))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def _check_model(value):
+    """--check-model MODEL[:EFFORT] → "model:effort" by oc_ask.check_choice, the rule the agents' own oc.sh ask calls
+    apply (a Claude model id, xhigh when unsuffixed); anything else is the flag's argparse error."""
+    import oc_ask
+    if not str(value or "").strip():
+        raise argparse.ArgumentTypeError(f"a Claude model id is required, e.g. {oc_ask.CHECK_MODEL}")
+    try:
+        return ":".join(oc_ask.check_choice(value))
+    except oc_ask.Refused as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def _sealed_model(ap, value, twin, parse, default):
+    """A tool-mode sealed call's model: the flag's value (already parsed), else its environment twin (`twin`, parsed
+    the same way: a bad value refuses), else `default`; returned as the "model:effort" the run records."""
+    if value is not None:
+        return value
+    raw = (os.environ.get(twin) or "").strip()
+    try:
+        return parse(raw or default)
+    except argparse.ArgumentTypeError as error:
+        ap.error(f"{twin}={raw!r}: {error}")
+
+
 # @beacon[
 #   id=oc-view@main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Routes existing selectors and hints plus NOW research and deliberate background rebuild; research implies verbose while no-summary wins, --research-agent chooses the investigator, and named plain JSON retains its existing refusal.,
+#   comment=Routes existing selectors plus the one verbose boom, look or ask: with no question -v is the standing account (the sealed writer, --summary-model); one hint normalization for --hint / --hint-file PATH / --hint-file -, and a nonblank question on the verbose path is always a tool question (--tools implied at its default size; --tools [SIZE], implying -v, sets it: a gatherer then one answering agent with tools; SIZE by tool_numbers, a handle after the flag an invalid size), --json -v included; one-line refusals: --tools with no question, a question with no program or several (a question goes to one program), --summary-model beside a question (it names the standing account's writer); --no-summary wins, nothing runs; --standalone (an agent's question kept out of Dan's follow-up thread); the overrides --answer-agent, --research-agent (the gatherer in both modes), --helper-agent, --combiner-model and --check-model (Claude ids only; each flag beats its OC_VIEW_* twin, and the run records what was used), --no-chinese, --refresh, and --wait / --wait-on (a build receipt's program, question, standalone flag, no-Chinese rule, size and overrides, never resent); --research is gone, an ordinary argparse error; a boom seat (launch stamp oc_view.answer or oc_view.research) never starts a summary build, -v --no-summary still allowed; --find QUESTION (or --wait-on find-…) goes to the program search (route_find); named plain JSON retains its existing refusal.,
 # ]
 def main(argv: list[str] | None = None) -> None:
-    """Route old modes and additive instant account/research options without changing classic selectors."""
-    from oc_view_summary import DEFAULT_MODEL
+    """Route old modes and additive instant account and tool-mode options without changing classic selectors."""
+    from oc_view_cache import TOOL_DEFAULT_SIZE, TOOL_MAX_TOKENS, TOOL_MIN_TOKENS, TOOL_SIZES, tool_numbers
+    from oc_view_summary import DEFAULT_MODEL, TOOL_COMBINER_MODEL
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description="one boom: bare = NOW (every program and Manager job active in the last 48 h, one line each; "
                                              "-v rich per program); --running per session; --recent N; named-program conductors/reports + modal")
     ap.add_argument("--since", metavar="SPAN", help="NOW view: the activity window, e.g. 6h, 2d, 90m (default 48h)")
-    ap.add_argument("--json", action="store_true", help="NOW only: one structured Boom v1 JSON object; named programs require -v; no modal")
+    ap.add_argument("--json", action="store_true", help="NOW or --running: one structured JSON object "
+                    "(Boom v1 NOW envelope; the running pool/accounts envelope for --running); named programs require -v; no modal")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="NOW view, rich: per running or needs-you program (or each named program, any age) the 📇 card "
                          "(Purpose | Result | Owed), records pointers, the current Conductor's newest five assistant "
-                         "messages and latest tool call, the previous Conductor's last three, busy sessions, and an "
-                          "known purpose/story/status account and last-hour messages immediately; eligible replacements run in the background")
+                         "messages (and every one of its newest round) and latest tool call, the previous Conductor's "
+                         "closing turn (at least its last three messages, ending with its handoff final), busy sessions, "
+                         "and the known account (with no question, the standing account) with last-hour messages "
+                         "immediately; eligible replacements run in the background (--no-summary: all but the account)")
     ap.add_argument("--all", action="store_true", help="NOW view: every finished program and idle Manager job too; with -v, a block for each program")
-    ap.add_argument("--no-summary", dest="summary", action="store_false", help="disable account display and generation, including --research; other summary options do not override this")
+    ap.add_argument("--no-summary", dest="summary", action="store_false",
+                    help="leave the account out: none shown or built, and no model or agent runs (a question and --tools "
+                         "included; other summary options do not override this); -v still shows the rest of each block, "
+                         "at once (the check-in: -v --since 1h --no-summary)")
     ap.add_argument("--refresh", action="store_true",
-                    help="NOW summaries only: deliberate background full-source rebuild, bypassing answer/gathering reuse and the one-hour failed-attempt retry wait; return the old account immediately; no hidden work without a summary")
-    ap.add_argument("--research", action="store_true",
-                    help="imply verbose NOW: investigate with a visible programless research seat, then the same sealed writer; known account now, researched replacement later; a hit starts no agent")
+                    help="NOW summaries only: deliberate background full-source rebuild, bypassing answer/gathering reuse and the one-hour failed-attempt retry wait; return the old account immediately; no hidden work without a summary; with --tools, the only way a stored tool answer is rebuilt")
+    sizes = ", ".join(f"{name} ({tokens // 1000}K{', the default' if name == TOOL_DEFAULT_SIZE else ''})"
+                      for name, tokens in TOOL_SIZES.items())
+    ap.add_argument("--tools", metavar="SIZE", nargs="?", type=_tool_size, const=tool_numbers(None), default=None,
+                    help="the size of a question's tool mode, implying -v (every question is answered in tool mode, "
+                         "this flag or not: by agents that use tools, about 15 minutes, so run it in the background: "
+                         "a gatherer always runs first (it may ask the program's own agents), then one fresh "
+                         f"answering agent that may look things up and ask too). SIZE is {sizes}, or a token count "
+                         f"from {TOOL_MIN_TOKENS // 1000}K to {TOOL_MAX_TOKENS // 1000}K (180K, 180k or 180000): the "
+                         "direct budget D (at or under it the answering agent reads the program's whole packet; over "
+                         "it the gatherer selects, aiming at 0.8 D), the answering agent's first message never over "
+                         "1.5 D; a cost knob, never part of the question's identity. Needs exactly one named program, "
+                         "given before the flag, and a question (--hint, --hint-file PATH or --hint-file -); not with "
+                         "--summary-model. A stored tool answer is shown at once whatever its size and never rebuilt "
+                         "on its own: --refresh asks again. --no-summary wins: nothing runs")
+    ap.add_argument("--answer-agent", metavar="AGENT", default=None,
+                    help="a question (tool mode): the answering agent, any registered quick agent (default: "
+                         "OC_VIEW_ANSWER_AGENT, else quick-opus55-xhigh); an unknown name warns and uses the default")
     ap.add_argument("--research-agent", metavar="AGENT", default=None,
-                    help="--research: the investigating quick agent (default: OC_VIEW_RESEARCH_AGENT, else quick-grok47sub-high); an unknown name warns and uses the default")
+                    help="the gatherer, in both modes: standing-account builds over the budget, and every question "
+                         "(default: OC_VIEW_RESEARCH_AGENT, else quick-grok47sub-xhigh for a question, "
+                         "quick-grok47sub-high for the standing account); an unknown name warns and uses the default. "
+                         "It reads the packet file (the program's own records, its earlier-record Docks included) "
+                         "with the frame inline, then the references block (what the StageConfiguration and the "
+                         "DECISIONs name; never the standing writer's) and the packet's table of contents (whole in "
+                         "packet-toc.md); on a question at or under D a packet of at most 264,000 characters is inline "
+                         "too")
+    ap.add_argument("--helper-agent", metavar="AGENT", default=None,
+                    help="a question (tool mode): the agent for the legwork helpers the gatherer may start (default: "
+                         "OC_VIEW_HELPER_AGENT, else quick-ds41go-flash); an unknown name warns and uses the default; "
+                         "under the no-Chinese rule always quick-haiku55-high")
+    ap.add_argument("--combiner-model", metavar="MODEL[:EFFORT]", type=_combiner_model, default=None,
+                    help="a question (tool mode): the follow-up combiner, one sealed call on Max that picks the "
+                         "earlier questions a question follows up on (from the program's last 10; past 80K tokens "
+                         "across them and their answers no call is made and the gatherer picks): a Claude model id "
+                         "with an optional level "
+                         f"(default: OC_VIEW_COMBINER_MODEL, else {TOOL_COMBINER_MODEL}; an unsuffixed model takes "
+                         "xhigh); anything else refuses")
+    ap.add_argument("--check-model", metavar="MODEL[:EFFORT]", type=_check_model, default=None,
+                    help="a question (tool mode): the answer checker the agents' oc.sh ask calls name (their "
+                         "--check-model): a Claude model id with an optional level (default: OC_VIEW_CHECK_MODEL, else "
+                         "claude-haiku-5-5:xhigh; an unsuffixed model takes xhigh); anything else refuses")
+    ap.add_argument("--no-chinese", action="store_true",
+                    help="no Chinese-provider model anywhere in the build (also OC_VIEW_NO_CHINESE=1; automatic for "
+                         "restricted/company-facing programs, e.g. rule:no_chinese): the gatherer stays Grok, a Grok start refusal "
+                         "falls back to Haiku (quick-haiku55-high; with --tools quick-haiku55-xhigh), a Chinese "
+                         "--research-agent or --answer-agent warns and uses the default, the gatherer's helpers are "
+                         "Haiku only, and the request never joins a build started without the rule")
+    ap.add_argument("--wait", metavar="SECONDS", type=int, default=None,
+                    help="NOW: when the requested account is not ready (or with --refresh), wait up to SECONDS for its build in this call, then show it; past the wait, exit 2 with one --wait-on line. A Manager runs it in the background (Claude Code: Bash run_in_background: true, timeout: 3600000; OpenCode: the shell tool's background: true); a Manager's own foreground wait stops at 30 s")
+    ap.add_argument("--wait-on", metavar="RUN", action="append", default=None,
+                    help="keep waiting on a build a previous --wait named, then show its program's account for the same question (never resend the question); default wait 540 s")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,
-                    help=f"-v: the summary model (default: OC_VIEW_SUMMARY_MODEL, else {DEFAULT_MODEL})")
+                    help=f"-v: the standing account's writer (default: OC_VIEW_SUMMARY_MODEL, else {DEFAULT_MODEL}); "
+                         "not with a question, which never calls it (the combiner has --combiner-model)")
+    ap.add_argument("--find", metavar="QUESTION", default=None,
+                    help="find a program (full or quick; live, trimmed or archived) from Dan's description: zero, one or "
+                         "a few matches, each a NOW-like row with the commands to look closer; '-' reads the question "
+                         "from stdin; a finder seat reads an index of every program and digs only when it must; waits "
+                         "--wait seconds (default 540), else exit 2 with one --wait-on line; the same question within the "
+                         "hour shows its answer again (--refresh searches anew); --since narrows the index")
+    ap.add_argument("--find-agent", metavar="AGENT", default=None,
+                    help="--find: the finder, any registered quick agent (default: OC_VIEW_FIND_AGENT, else "
+                         "quick-ds41go-flash, DeepSeek on OpenCode Go; a frontier one, e.g. quick-opus55-high); an "
+                         "unknown name warns and uses the default; --no-chinese makes it quick-haiku55-high")
     hints = ap.add_mutually_exclusive_group()
     hints.add_argument("--hint", metavar="TEXT", default=None,
-                       help="focus coverage and length; ordinary gathering is hint-independent and reuses shared context, not a forced refresh; also --json -v/--research; no effect without a summary; alternatively --hint-file PATH")
+                       help="a question about one named program, answered in tool mode (as --tools at its default size: agents with tools, about 15 minutes, so run it in the background; with no question -v shows the standing account): one cached answer per program x question, never rebuilt on its own (--refresh asks again); a follow-up attaches the earlier questions it refers to (and their keys join its own); also --json -v; no effect without a summary")
     hints.add_argument("--hint-file", metavar="PATH",
-                       help="same as --hint, read from a UTF-8 file (- for stdin); strips trailing newlines like shell substitution; "
-                            "how a Manager's fork boom passes a long hint")
+                       help="the same question from a UTF-8 file, or - for stdin (agents: a quoted heredoc); every form drops CR line endings and trailing newlines, so the same words make one key")
+    ap.add_argument("--standalone", action="store_true",
+                    help="agents: a question outside Dan's follow-up thread: no follow-up selector call, the plain question's key, and never offered to a later follow-up as an earlier question; no effect without a question")
     ap.add_argument("--running", action="store_true", help="server-wide one-line-per-session active inventory; identified Manager conversations omitted; no histories or modal")
     ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification; with --records it is NOT entered (the cache-only records read replaces its live enrichment)")
     ap.add_argument("--records", action="store_true",
@@ -1526,11 +1807,22 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--no-modal", action="store_true")
     ap.add_argument("--no-workflowy", action="store_true")
     ap.add_argument("--show-tools", action="store_true")
-    ap.epilog = ("Ordinary JSON updates publish locally with no Workflowy AP; poll the same request. Ordinary text waits use only a marker AP "
-                 "and seat wait --socket, then rerun without --refresh. Research retains an answer AP. Failed/quota-refused keys wait one hour "
-                 "before automatic retry, including a first build; --refresh retries immediately. Provider/account provenance stays with the displayed account.")
+    ap.epilog = ("Accounts publish locally; JSON callers poll the same request, text callers pass --wait (or rerun). Without --wait a text build "
+                 "may leave a marker AP for seat wait --socket. Failed/quota-refused keys wait one hour "
+                 "before automatic retry, including a first build; --refresh retries immediately. Provider/account provenance stays with the displayed account. "
+                 "A question's answer (tool mode) names its answering agent and its gatherer; while it builds, an older ordinary answer to the same words, "
+                 "else the standing account, is shown, labelled (nothing when neither exists).")
+    # --research is gone ([ap:GMOCN3] §12), an ordinary argparse error: argparse would otherwise read it as an
+    # abbreviation of --research-agent and take the next argument (often the program) as an agent name.
+    if any(arg == "--research" for arg in argv):
+        ap.error("unrecognized arguments: --research")
     args = ap.parse_args(argv)
-    if args.research:
+    finds = [run_id for run_id in args.wait_on or [] if str(run_id).startswith("find-")]
+    if args.find is not None or finds:
+        route_find(ap, args, argv, finds)
+    if args.find_agent is not None:
+        ap.error("--find-agent belongs to --find")
+    if args.tools is not None:
         args.verbose = True
     if args.hint_file is not None:
         try:
@@ -1541,7 +1833,58 @@ def main(argv: list[str] | None = None) -> None:
                     args.hint = source.read()
         except (OSError, UnicodeError) as error:
             ap.exit(2, f"{ap.prog}: error: --hint-file {args.hint_file!r}: {error}\n")
-        args.hint = args.hint.rstrip("\n")
+    from oc_view_cache import normalize_hint
+    args.hint = normalize_hint(args.hint)
+    if args.wait is not None and args.wait < 0:
+        ap.error("--wait expects a nonnegative number of seconds")
+    args.wait_on_runs = []
+    if args.wait_on:
+        if args.program or args.hint is not None or args.refresh:
+            ap.error("--wait-on resumes an earlier build's wait: give no program, question or --refresh")
+        from oc_view_run import find_run
+        runs = [find_run(run_id) for run_id in args.wait_on]
+        missing = [run_id for run_id, run in zip(args.wait_on, runs) if not run]
+        if missing:
+            ap.error(f"--wait-on {missing[0]}: no such boom build receipt")
+        if len({(run.get("hint"), bool(run.get("standalone")), isinstance(run.get("tools"), dict)) for run in runs}) > 1:
+            ap.error("--wait-on builds for different questions: wait on each separately")
+        args.program = list(dict.fromkeys(run["target"] for run in runs))
+        args.hint, args.verbose = runs[0].get("hint"), True
+        args.standalone = bool(runs[0].get("standalone"))  # the receipt's, so the second look keeps its key
+        args.no_chinese = args.no_chinese or any(run.get("noChinese") for run in runs)  # and its rule
+        # A tool build's receipt keeps its size and every override, so the second look keeps its key and choices.
+        args.tools = runs[0]["tools"] if isinstance(runs[0].get("tools"), dict) else None
+        if args.tools:
+            args.research_agent = runs[0].get("researchAgent")
+            args.answer_agent, args.helper_agent = runs[0].get("answerAgent"), runs[0].get("helperAgent")
+            args.check_model, args.combiner_model = runs[0].get("checkModel"), runs[0].get("combinerModel")
+        args.wait = 540 if args.wait is None else args.wait
+        args.wait_on_runs = [(run["program"], run["runId"]) for run in runs]
+    from oc_view_cache import effective_hint
+    question = effective_hint(args.hint) is not None
+    if question and args.verbose and args.summary and not args.wait_on and args.tools is None:
+        # One boom, look or ask ([ap:UZA2ED] §4): a question is a tool question, at the default size unless --tools
+        # sets one (the receipt decides on --wait-on).
+        args.tools = tool_numbers(None)
+    overrides = [flag for flag, given in (("--answer-agent", args.answer_agent), ("--helper-agent", args.helper_agent),
+                                          ("--combiner-model", args.combiner_model),
+                                          ("--check-model", args.check_model)) if given is not None]
+    if overrides and args.tools is None:
+        ap.error(f"{overrides[0]} belongs to a question (tool mode)")
+    if args.tools is not None and args.summary and not args.wait_on:
+        # [ap:GMOCN3] §2.1: one named program and a question; the standing account's writer has no place here.
+        if not question:
+            ap.error("--tools answers a question: the standing account needs no tools")
+        if len(args.program) != 1:
+            ap.error("a question goes to one program: name it; with no question, -v shows every program's standing account")
+        if args.summary_model is not None:
+            ap.error("--summary-model names the standing account's writer, which a question never calls: the combiner "
+                     "has --combiner-model")
+        from oc_ask import CHECK_MODEL
+        # Each sealed call's model: the flag, else its OC_VIEW_* twin, else the default; the run records what was used.
+        args.combiner_model = _sealed_model(ap, args.combiner_model, "OC_VIEW_COMBINER_MODEL", _combiner_model,
+                                            TOOL_COMBINER_MODEL)
+        args.check_model = _sealed_model(ap, args.check_model, "OC_VIEW_CHECK_MODEL", _check_model, CHECK_MODEL)
     args.lines_explicit = any(a == "--lines" or a.startswith("--lines=") for a in argv)
     if args.recent < 0 or args.lines < 1 or args.conductors < 1 or args.finished < 0:
         ap.error("--recent/--finished must be nonnegative and --lines/--conductors must be positive")
@@ -1549,19 +1892,23 @@ def main(argv: list[str] | None = None) -> None:
         ap.error("--workers expects current | all | nonnegative N")
     if args.tags and args.modal in ("navigator", "human"):
         args.modal = "tags"
-    now_flags = [flag for flag, given in (("--since", args.since), ("-v", args.verbose), ("--all", args.all),
+    now_flags = [flag for flag, given in (("--since", args.since), ("--tools", args.tools is not None),
+                                          ("-v", args.verbose), ("--all", args.all),
                                          ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
-                                          ("--research-agent", args.research_agent),
+                                          ("--research-agent", args.research_agent), ("--no-chinese", args.no_chinese),
                                           ("--hint-file" if args.hint_file is not None else "--hint", args.hint),
-                                          ("--research", args.research), ("--refresh", args.refresh)) if given]
+                                          ("--standalone", args.standalone), ("--refresh", args.refresh),
+                                          ("--wait", args.wait is not None), ("--wait-on", args.wait_on)) if given]
     now = not args.running and not (args.title or args.sid or args.recent) and (not args.program or args.verbose) \
         and not args.verify_programs
     if args.json:
         if args.program and not args.verbose:
             ap.error("--json with a named program requires -v")
-        selectors = {"--running", "--recent", "--r", "--title", "--sid", "--verify-programs"}
-        if not now or any(arg.split("=", 1)[0] in selectors for arg in argv):
-            ap.error("--json is NOW-only; it cannot be combined with running/recent/title/sid/verify-programs selectors")
+        if not args.running:
+            selectors = {"--running", "--recent", "--r", "--title", "--sid", "--verify-programs"}
+            if not now or any(arg.split("=", 1)[0] in selectors for arg in argv):
+                ap.error("--json is NOW-only unless --running; it cannot be combined with "
+                         "recent/title/sid/verify-programs selectors")
         from oc_view_now import WINDOW, window_seconds
         try:
             window_seconds(args.since or WINDOW)
@@ -1573,9 +1920,17 @@ def main(argv: list[str] | None = None) -> None:
             "--workers", "--show-tools")]
         if classic:
             ap.error(f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
-                     "--json, --records, --no-summary, --summary-model, --research-agent, --hint, --hint-file, --research, --refresh and --no-workflowy")
+                     "--json, --records, --no-summary, --summary-model, --tools, --answer-agent, --research-agent, "
+                     "--helper-agent, --combiner-model, --check-model, --no-chinese, --hint, --hint-file, --standalone, "
+                     "--refresh, --wait, --wait-on and --no-workflowy")
         if args.records and args.no_workflowy:
             ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
+        if args.verbose and args.summary:
+            # [ap:GMOCN3] §7.3: the boom's own seats only look (-v --no-summary); a summary build of theirs would recurse.
+            seat = boom_seat_caller()
+            if seat:
+                ap.error(f"this session is the boom's own seat ({seat}): it never starts a summary build (-v without "
+                         "--no-summary, --hint, --tools, --refresh); look with -v --no-summary")
         from oc_view_now import run_now
         sys.exit(asyncio.run(run_now(args)))
     if now_flags:
@@ -1591,8 +1946,10 @@ def main(argv: list[str] | None = None) -> None:
             ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
         if not (args.running or args.recent):
             ap.error("--records applies to --running or --recent N")
+        if args.json and args.running:
+            ap.error("--records is a text-view decoration; the running JSON has no records block")
     if args.running:
-        allowed_flags = {"--running", "--verify-programs", "--no-workflowy", "--no-modal", "--records"}
+        allowed_flags = {"--running", "--verify-programs", "--no-workflowy", "--no-modal", "--records", "--json"}
         if any(arg not in allowed_flags for arg in argv):
             ap.error("running mode has no detail/modal options; give an explicit program/title/sid/recent selector for those")
     sys.exit(asyncio.run(run(args)))

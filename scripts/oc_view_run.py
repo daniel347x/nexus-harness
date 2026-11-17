@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
-"""One detached boom run owner: deterministic ordinary updates and visible research.
+"""One detached boom run owner: measures the program packet, routes and builds one account.
 
 Foreground requests claim or join a small local receipt. Preparation and the
 sealed writer run here, with a new process session, DEVNULL stdio and no inherited
-descriptors. Ordinary publication is local; text callers may attach marker-only
-APs. Research publishes its exact LF answer file before its compatible cache.
+descriptors. The sealed writer builds the standing account only: under the budget it reads
+the whole packet (direct); over it a gatherer selects (gathered), a delta on its previous
+account when its update is due. Every question is a tool run (one boom, look or ask:
+[ap:UZA2ED] §4). A follow-up question (follow_up, in the foreground) carries its earlier
+questions and their answers, attached verbatim: the combiner reads whole answers, or past the
+guard the gatherer chooses (offer_thread).
+Tool mode (a run with ``tools``, mode ``tools``; specification [ap:GMOCN3] §3, §7.7) always runs the
+gatherer on its route (direct, job outside, at or under the size's budget D; gathered, job select,
+over it), after the packet with its earlier records and the other-sources index, then one answering
+agent (oc_view_answer.answer) in place of the sealed writer, its first message never over the
+ceiling C; a stored tool answer is never rebuilt on its own, only by --refresh ([ap:UZA2ED] tweak 2).
+Publication is local; text callers may attach marker-only APs. Old receipts and entries
+with mode ``research`` (the removed --research) stay readable until the sweep takes them.
 The existing ``seat wait --socket`` surface reads these same receipts.
 """
 from __future__ import annotations
@@ -131,9 +142,11 @@ def _row(data):
     return SimpleNamespace(**{k: data.get(k) for k in ("handle", "title", "card", "lead", "number")}, entry=entry)
 
 
-def _active(cache, key, configuration):
+def _active(cache, key, configuration, *, no_chinese=False):
+    # A no-Chinese request never joins a build started without the rule: that build may run a Chinese gatherer.
     return sorted((r for r in cache.runs() if r.get("key") == key and r.get("configuration") == configuration
-                   and r.get("state") not in TERMINAL), key=lambda r: r.get("startedAt") or 0, reverse=True)
+                   and r.get("state") not in TERMINAL and (r.get("noChinese") or not no_chinese)),
+                  key=lambda r: r.get("startedAt") or 0, reverse=True)
 
 
 def spawn_owner(cache, run, *, popen=None):
@@ -159,17 +172,30 @@ def _failed_entry(cache, run, error, *, quota=False, now=None):
 
 # @beacon[
 #   id=oc-view-run@request,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Claims or joins one local detached run per requested account and writer configuration; the research investigator is stored on the run and does not split that configuration; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work.,
+#   comment=Claims or joins one local detached run per requested account and writer configuration; the gatherer (the research agent) is stored on the run and does not split that configuration; a no-Chinese request is stored on the run and never joins a build started without the rule; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work. A question is always a tool run (one asked without tool mode is refused, never a sealed build). A tool run (configuration {mode: tools, policy}) also carries its size's numbers, the answering agent, the helper agent, the check model and the combiner model outside the configuration, so none splits a key; a usable stored tool answer starts no build at all (no hourly probe or update, whatever changed) unless --refresh.,
 # ]
 def request(cache, *, key, configuration, row, hint=None, mode="summary", refresh=False, probe=None,
-            json_mode=False, now=None, start=None, check_unknown=False, research_agent=None):
-    """Only claims and small receipts here; expensive observation and admission belong to the owner."""
-    from oc_view_cache import choose_action
+            json_mode=False, now=None, start=None, check_unknown=False, research_agent=None, thread=None,
+            standalone=False, no_chinese=False, tools=None, answer_agent=None, helper_agent=None, check_model=None,
+            combiner_model=None):
+    """Only claims and small receipts here; expensive observation and admission belong to the owner.
+    `thread` is a follow-up's selection (follow_up), carried on the receipt for the owner to attach;
+    `standalone` (an agent's --standalone question) is carried for the stored entry and --wait-on;
+    `no_chinese` (the no-Chinese rule) is carried for the owner's gatherer and --wait-on.
+
+    Tool mode (`tools`: the size's tool_numbers; mode "tools"): the run also carries "tools", "answerAgent",
+    "helperAgent", "checkModel" and "combinerModel" (each as requested, None for its default), none of them in
+    `configuration`. A usable tool answer under `key` is never rebuilt on its own ([ap:UZA2ED] tweak 2): without
+    `refresh` no run is started for it, however old it is and whatever changed (a failed key still waits its hour).
+    A question is always a tool run: one without tool mode is a ValueError, never a sealed build."""
+    from oc_view_cache import _usable, choose_action, effective_hint
     now = time.time() if now is None else now
+    if effective_hint(hint) is not None and not (tools or mode == "tools"):
+        raise ValueError("a question is answered in tool mode: request it with tools (observe does)")
     with cache.lock():
-        active = _active(cache, key, configuration)
+        active = _active(cache, key, configuration, no_chinese=no_chinese)
         if active:
             run = active[0]
             if refresh:
@@ -195,14 +221,19 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
                      key=lambda r: r.get("startedAt") or 0, default=None)
         retained = Path((latest or {}).get("scratch") or cache.directory / ".absent") / "generation.json"
         if latest and latest.get("state") == "failed" and not latest.get("localPublished") and retained.is_file():
-            # Reconcile an already generated/published answer locally. This is
-            # not another generation attempt and does not spend quota in the
-            # failed-attempt hour or repeat a research append.
+            # Reconcile an already generated answer locally. This is not
+            # another generation attempt and does not spend quota in the
+            # failed-attempt hour.
             latest.update(state="publishing", error=None, fullOwed=bool(refresh))
             cache.save_run(latest["runId"], latest)
             pid, witness = (start or spawn_owner)(cache, latest)
             latest.update(ownerPid=pid, ownerStart=witness)
             cache.save_run(latest["runId"], latest)
+            return latest
+        tool = bool(tools) or mode == "tools"
+        if tool and not refresh and _usable(entry):
+            # [ap:UZA2ED] tweak 2: a tool answer also rests on code, session histories and agents' answers that no
+            # record change tracks, so the hourly update rule (choose_action) does not apply: only --refresh rebuilds it.
             return latest
         if latest and latest.get("state") == "failed" and latest.get("nextAutomaticAt", 0) > now:
             entry = {**(entry or {}), "attempt": {"state": "failed", "at": latest.get("finishedAt"),
@@ -224,7 +255,13 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
                "startedAt": now, "finishedAt": None, "result": None, "markers": [], "sessionId": None,
                "usage": {}, "error": None, "nextAutomaticAt": None, "json": json_mode,
                "researchAgent": research_agent,
-               "previousAt": ((entry or {}).get("account") or {}).get("at")}
+               "previousAt": ((entry or {}).get("account") or {}).get("at"),
+               **({"thread": thread} if thread else {}), **({"standalone": True} if standalone else {}),
+               **({"noChinese": True} if no_chinese else {})}
+        if tool:
+            from oc_view_cache import tool_numbers
+            run.update(mode="tools", tools=tools if isinstance(tools, dict) else tool_numbers(None), answerAgent=answer_agent,
+                       helperAgent=helper_agent, checkModel=check_model, combinerModel=combiner_model)
         from oc_doorbell import nearest_runtime
         run["callerRuntime"] = nearest_runtime(os.environ)
         run["callerSession"] = os.environ.get("CC_CONTEXT_EXECUTION_ID" if run["callerRuntime"] == "claude" else "OPENCODE_SESSION_ID")
@@ -242,13 +279,11 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
 
 
 def update_wire(run, *, json_mode=False):
-    """One receipt projection; ordinary JSON never exposes a text caller's marker AP."""
+    """One receipt projection; JSON never exposes a text caller's marker AP."""
     if not run:
         return None
     from oc_view_now import wire_time
-    result = run.get("result")
-    if run.get("mode") == "summary":
-        result = None if json_mode else next(iter(run.get("markers") or []), None)
+    result = None if json_mode else next(iter(run.get("markers") or []), None)
     doorbell = ({"kind": "socket", "target": result,
                  "argv": ["seat", "wait", "--socket", result, "--max", "3000"], "requiresCallerWait": True}
                 if result else None)
@@ -266,24 +301,202 @@ def _packet_metadata(cache):
 
 
 # @beacon[
-#   id=oc-view-run@observe,
-#   slice_labels=opc-basic,
+#   id=oc-view-run@follow_up,
+#   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Serves the requested or labelled program fallback account and response-time native messages before quota, copying a stored investigator onto that displayed account; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display.,
+#   comment=The question combiner's entry point, run in the foreground before the key (every question is a tool question): the program's last ten stored questions (one per distinct words, never these same words) go to one sealed selector call (combine_questions) only when they changed since these words were last matched; it sees whole answers on its combiner model (default claude-opus-5-5:xhigh) while the ten questions and answers stay within THREAD_GUARD_TOKENS, and past it no call is made and the gatherer chooses from all ten (offer_thread writes them); the decision is kept per words (threads.json, words|tools) and follow_up_key turns it into the answer's key; a failed call answers the question on its own.,
+# ]
+def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_model=None):
+    """Which earlier questions this question follows up on: the tool decision, or None (no question, or no
+    earlier question with a usable answer).
+
+    The decision is kept per question's words with the candidates it saw (Cache.save_thread, key `words|tools`),
+    so a re-ask, a --wait's second look or a --wait-on reuses it without a call until another question is
+    answered. It is the record the run carries as run["thread"] (contract [ap:547BDB] §6): "candidates",
+    "offered" (each candidate's n, key, question, at and answer characters; "path" None until offer_thread
+    writes it in the run's scratch), "selected" (the keys attached, also as "related", with their "questions"),
+    "selectedBy" and "bypass", and "block" (None until offer_thread). Within THREAD_GUARD_TOKENS (the candidates'
+    questions and whole answers) the combiner reads whole answers on `combiner_model` (MODEL[:EFFORT], default
+    TOOL_COMBINER_MODEL): "selectedBy" "combiner". Past it no call is made: "bypass" True, "selectedBy"
+    "gatherer". A selector failure is {"related": [], "error": ..., "tools": True}, never kept: the question
+    stands alone.
+    """
+    from oc_view_cache import THREAD_GUARD_TOKENS, account_key, earlier_questions, effective_hint, opus_tokens
+    hint = effective_hint(hint)
+    if hint is None:
+        return None
+    candidates = earlier_questions(cache.entries(), hint)
+    if not candidates:
+        return None
+    words, seen = account_key(cache.directory.name, hint) + "|tools", [row["key"] for row in candidates]
+    saved = cache.load_thread(words)
+    if saved and saved.get("candidates") == seen and isinstance(saved.get("related"), list):
+        return saved
+    if combiner is None:
+        from oc_view_summary import combine_questions as combiner
+    answers = [row["entry"]["account"]["text"] for row in candidates]
+    offer = {"tools": True, "guardTokens": opus_tokens(sum(len(row["hint"]) + len(text)
+                                                           for row, text in zip(candidates, answers))),
+             "offered": [{"n": number, "key": row["key"], "question": row["hint"], "at": row["at"],
+                          "characters": len(text), "path": None}
+                         for number, (row, text) in enumerate(zip(candidates, answers), 1)], "block": None}
+    if offer["guardTokens"] > THREAD_GUARD_TOKENS:
+        # Too long for one combiner call: the gatherer chooses from all of them, under the same bar.
+        decision = {"candidates": seen, "related": [], "questions": [], **offer, "selected": [],
+                    "selectedBy": "gatherer", "bypass": True}
+    else:
+        try:
+            from oc_view_summary import combiner_choice
+            name, effort = combiner_choice(combiner_model)
+            with writer_slot(cache.directory.parent):
+                chosen = set(combiner(hint, candidates, name, title=title, effort=effort) or [])
+        except Exception as error:
+            return {"candidates": seen, "related": [], "error": (str(error) or type(error).__name__)[:300], "tools": True}
+        related = [row for row in candidates if row["key"] in chosen]  # oldest first, candidates only
+        decision = {"candidates": seen, "related": [row["key"] for row in related],
+                    "questions": [row["hint"] for row in related]}
+        decision.update(offer, selected=decision["related"], selectedBy="combiner", bypass=False,
+                        combinerModel=f"{name}:{effort}")
+    try:
+        cache.save_thread(words, decision, now=now)
+    except OSError:
+        pass  # an unsaved decision only costs the next call its selector
+    return decision
+
+
+def follow_up_key(program, hint, thread, *, tools=False):
+    """The answer's key from follow_up's decision (None: no earlier questions, or a --standalone question).
+
+    Ordinary: the combiner's picks join the question's key, as always. Tool mode ([ap:GMOCN3] §11): the picks
+    with the "tools" marker; on the bypass every offered key ({"all": keys}), so the key never depends on what
+    the gatherer later picks; a failed or absent decision is the question's own tool key."""
+    from oc_view_cache import account_key
+    thread = thread or {}
+    if not (tools or thread.get("tools")):
+        return account_key(program, hint, thread=list(thread.get("related") or []))
+    if thread.get("bypass"):
+        return account_key(program, hint, thread={"all": [row["key"] for row in thread.get("offered") or []]}, tools=True)
+    return account_key(program, hint, thread=None if thread.get("error") else list(thread.get("selected") or []),
+                       tools=True)
+
+
+# @beacon[
+#   id=oc-view-run@offer_thread,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Tool mode's earlier questions, offered in the run's scratch before the gatherer starts: every candidate follow_up offered is written whole (its question and stored answer) to earlier/01.md … 10.md and given that path, and run["thread"]["block"] becomes what the gatherer is shown: on the bypass all of them, an answer over 4,000 characters elided to its first 2,500 and last 1,000 around its path (elided_block), otherwise one line for each candidate the combiner did not attach (safety_net_lines); saved on the receipt; a run without a tool thread is left as it is.,
+# ]
+def offer_thread(cache, run):
+    """Fill run["thread"]'s "path"s and "block" in the run's scratch (contract [ap:547BDB] §6) and return it.
+
+    Each offered candidate is written whole to ‹scratch›/earlier/NN.md from the stored entries; one no longer
+    stored keeps "path" None and is left out of the block. Already offered (a block, and every file still there:
+    an owner restarting while the gatherer may be reading them) is returned as it is."""
+    from oc_view_cache import _usable
+    from oc_view_summary import _earlier_section, elided_block, safety_net_lines
+    thread = run.get("thread")
+    if not isinstance(thread, dict) or not isinstance(thread.get("offered"), list):
+        return thread
+    if isinstance(thread.get("block"), str) and all(row.get("path") is None or Path(row["path"]).is_file()
+                                                    for row in thread["offered"]):
+        return thread
+    folder = Path(run["scratch"]) / "earlier"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    entries, offered, rows = cache.entries(), [], []
+    for row in thread["offered"]:
+        entry = entries.get(row["key"])
+        if not _usable(entry):
+            offered.append({**row, "path": None})
+            continue
+        text, path = entry["account"]["text"], folder / f"{row['n']:02d}.md"
+        path.write_text(_earlier_section(row["n"], row["question"], row["at"], text) + "\n", encoding="utf-8", newline="\n")
+        offered.append({**row, "characters": len(text), "path": str(path)})
+        rows.append({**offered[-1], "text": text})
+    selected = set(thread.get("selected") or [])
+    block = elided_block(rows) if thread.get("bypass") else safety_net_lines([row for row in rows if row["key"] not in selected])
+    _save_run(cache, run, thread={**thread, "offered": offered, "block": block})
+    return run["thread"]
+
+
+def _same_words(entries, hint):
+    """(key, entry) of the newest usable ordinary answer (the sealed writer's, in any thread) to exactly these words,
+    or None: what a tool question shows while its own answer builds ([ap:GMOCN3] §2.3)."""
+    from oc_view_cache import _usable, effective_hint
+    found = [(key, entry) for key, entry in (entries or {}).items()
+             if hint is not None and _usable(entry) and entry.get("mode") != "tools"
+             and effective_hint(entry.get("hint")) == hint]
+    return max(found, key=lambda pair: (pair[1]["account"].get("at") or 0, pair[0]), default=None)
+
+
+# @beacon[
+#   id=oc-view-run@observe,
+#   slice_labels=opc-basic,opc-boom,
+#   kind=ast,
+#   comment=Serves the requested account (the standing account, or a question's tool answer under a key including the earlier questions follow_up matched) or a labelled stand-in and response-time native messages before quota, copying a stored investigator, build and thread record onto that displayed account; with no question it is the standing account on the sealed writer, its fallback unchanged; every question is a tool question (one boom, look or ask): keyed by follow_up's tool decision (follow_up_key: the picks, the bypass's all ten, or the question alone, with the tools marker), run as mode tools under {mode: tools, policy}, a stored tool answer shown without any rebuild, and while one builds the ordinary answer to the same words, else the standing account, else no stand-in (never another question's answer); a --standalone question skips the selector and keeps the plain question's key, and the same words asked without it claim that account for Dan's thread; the no-Chinese rule (--no-chinese or a company-facing program) makes the investigator, the answering agent and the helpers non-Chinese and rides on the run; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display.,
 # ]
 def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
-            cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None):
-    """Foreground account observation. No gathering, research agent or writer is called here."""
-    from oc_view_cache import Cache, POLICY, account_key, cache_sweep, effective_hint
+            cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None,
+            combiner=None, standalone=False, no_chinese=False, tools=None, answer_agent=None, helper_agent=None,
+            check_model=None, combiner_model=None):
+    """Foreground account observation. No gathering, research agent or account writer is called here; a
+    question may make one small follow-up selector call (follow_up) when earlier questions changed.
+    `mode` is the request, "summary" or "tools" (anything else reads as "summary"); it is recorded, never keyed.
+    `standalone` (an agent's question, --standalone) makes no selector call and is stored apart from
+    Dan's thread: earlier_questions never offers it. `no_chinese` (--no-chinese), or a company-facing
+    program (oc_view_research.NO_CHINESE_PROGRAMS), puts the build under the no-Chinese rule, which every
+    agent choice on the run (the gatherer; in tool mode the answering agent and the helpers) is checked against.
+
+    With no question this is the standing account: the sealed writer's configuration and its fallback, as always.
+    A question is always a tool question (`tools`: the size's oc_view_cache.tool_numbers, the default size when
+    absent; mode "tools" alone means the same): follow_up makes the tool decision (whole answers on
+    `combiner_model`; past the guard the gatherer chooses), the key is follow_up_key's tool key, and the run is
+    mode "tools" with configuration {mode: tools, policy}, carrying `answer_agent`, `helper_agent`, `check_model`
+    and `combiner_model` beside it (request). A stored tool answer is shown and never rebuilt on its own; while
+    one builds, the ordinary answer to the same words is shown, else the standing account, else nothing but the
+    building line, never another question's answer. `model` and `effort` (the sealed writer's) play no part in a
+    tool run."""
+    from oc_view_cache import Cache, POLICY, account_key, cache_sweep, effective_hint, newest_standing, tool_numbers
+    from oc_view_research import company_facing, research_agent_choice
     from oc_view_story import recent_messages
     from oc_view_summary import summary_result
     now = time.time() if now is None else now
     hint = effective_hint(hint)
+    standalone = bool(standalone) and hint is not None  # without a question the flag does nothing
     cache = cache or Cache(canonical_program(row.handle))
-    key = account_key(cache.directory.name, hint, mode)
-    configuration = {"model": model, "effort": effort, "policy": POLICY}
+    no_chinese = bool(no_chinese) or company_facing(cache.directory.name, row.handle)
+    tool = bool(tools) or mode == "tools" or hint is not None  # a question is a tool question ([ap:UZA2ED] §4)
+    mode = "tools" if tool else "summary"
+    if tool:
+        tools = tools if isinstance(tools, dict) else tool_numbers(None)
+    if no_chinese:
+        research_agent = research_agent_choice(research_agent, no_chinese=True, tools=tool)
+        if tool:  # the run's other agents too, so its receipt records what runs (§10.3)
+            from oc_view_answer import answer_agent_choice
+            from oc_view_research import helper_agent_choice
+            answer_agent = answer_agent_choice(answer_agent, no_chinese=True)
+            helper_agent = helper_agent_choice(helper_agent, no_chinese=True)
+    if tool:
+        thread = (follow_up(cache, hint, title=getattr(row, "title", None), now=now, combiner=combiner,
+                            combiner_model=combiner_model)
+                  if hint is not None and not standalone else None)
+        related = list((thread or {}).get("related") or [])
+        key = follow_up_key(cache.directory.name, hint, thread, tools=True)
+        configuration = {"mode": "tools", "policy": POLICY}
+        # A tool decision rides on the run even with nothing picked: its offer (the safety net, the bypass) is the gatherer's.
+        carried = thread if thread and not thread.get("error") and (related or thread.get("tools")) else None
+    else:
+        # The standing account (no question): the sealed writer's own key and configuration.
+        thread, related, carried = None, [], None
+        key = account_key(cache.directory.name, None)
+        configuration = {"model": model, "effort": effort, "policy": POLICY}
     requested = cache.load_entry(key)
     displayed_key, displayed = cache.display(key)
+    if tool and displayed_key != key:
+        # While the tool answer builds: the ordinary answer to these same words, else the standing account, else no
+        # stand-in at all (only the building line): never another question's answer (§2.3).
+        entries = cache.entries()
+        stand_in = newest_standing(entries)
+        displayed_key, displayed = _same_words(entries, hint) or ((stand_in, entries[stand_in]) if stand_in else (None, None))
     meta = cache.load_program() or {}
     live = (live_reader or recent_messages)(row, registry=meta.get("registry"), now=now,
                                            since_account=((displayed or {}).get("account") or {}).get("at"))
@@ -293,9 +506,12 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
              "purposeChanged": purpose_changed or (probe or {}).get("purposeChanged", False)}
     run = request(cache, key=key, configuration=configuration, row=_row_data(row, window), hint=hint, mode=mode,
                   refresh=refresh, probe=probe, json_mode=json_mode, now=now, start=start,
-                  check_unknown=probe.get("changed") is None, research_agent=research_agent)
+                  check_unknown=probe.get("changed") is None, research_agent=research_agent,
+                  thread=carried, standalone=standalone, no_chinese=no_chinese,
+                  **({"tools": tools, "answer_agent": answer_agent, "helper_agent": helper_agent,
+                      "check_model": check_model, "combiner_model": combiner_model} if tool else {}))
     # Start ordinary work first. Optional text notification is never its dependency.
-    if not json_mode and mode == "summary" and run and run.get("kind") != "probe" and run.get("state") not in TERMINAL and not run.get("markers"):
+    if not json_mode and run and run.get("kind") != "probe" and run.get("state") not in TERMINAL and not run.get("markers"):
         try:
             run = (marker or attach_marker)(cache, run)
         except Exception as error:
@@ -306,9 +522,16 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     if account:
         result = {**account, "status": "ready", "error": None, "cached": True}
         label = ""
-        if not own:
-            focus = "unhinted" if displayed.get("hint") is None else "another focus"
-            label = f"Earlier {focus} {displayed.get('mode') or 'summary'} account; this is not yet the requested {mode} answer."
+        if not own and tool and hint is not None and effective_hint(displayed.get("hint")) == hint:
+            label = ("Showing the ordinary answer to these same words (the sealed writer's); the tool answer to this "
+                     "question is not ready yet.")
+            notes.append(label)
+        elif not own:
+            shown = ("the standing account" if displayed.get("hint") is None else "the answer to another question")
+            if (displayed.get("configuration") or {}).get("policy") != POLICY:
+                shown = "an earlier boom's " + ("standing account" if displayed.get("hint") is None else "answer to another question")
+            wanted = "the tool answer to this question" if tool else "the current standing account"
+            label = f"Showing {shown}; {wanted} is not ready yet."
             notes.append(label)
         result["text"] = (label + "\n\n" if label else "") + account["text"]
         if live.get("text"):
@@ -318,18 +541,33 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     else:
         failed = run and run.get("state") == "failed"
         quota = bool(((requested or {}).get("attempt") or {}).get("quotaRefused"))
+        waiting = ("The tool answer to this question is being prepared in the background; there is no standing "
+                   "account to show meanwhile." if tool else "The first account is being prepared in the background.")
         result = summary_result("skipped" if not failed or quota else "unavailable", model=model, effort=effort,
-                                error=(run.get("error") if failed else "The first account is being prepared in the background."))
+                                error=(run.get("error") if failed else waiting))
+    if (thread or {}).get("error"):
+        notes.append(f"The follow-up selector was unavailable ({thread['error']}); this question is answered on its own.")
+    elif related and not own:
+        notes.append(f"This question follows up on {len(related)} earlier question(s), attached with their answers: "
+                     + "; ".join(json.dumps(q[:120] + ("…" if len(q) > 120 else ""), ensure_ascii=False)
+                                 for q in thread.get("questions") or []) + ".")
+    elif tool and (thread or {}).get("bypass") and not own:
+        notes.append(f"Its {len(thread.get('offered') or [])} earlier questions are too long together for the follow-up "
+                     "combiner; the gatherer chooses which of them this question follows up on.")
     if run and run.get("warning"):
         notes.append(run["warning"])
     if run and run.get("error"):
         notes.append("The requested update failed; the displayed account, if any, retains its original provenance.")
     packet = _packet_metadata(cache)
     at = (account or {}).get("at")
+    if account and isinstance((displayed or {}).get("thread"), dict):
+        result["thread"] = displayed["thread"]  # the earlier questions this displayed account was built with
     result.update(mode=mode, live=live, update=run, notes=notes, _json=json_mode,
-                  coverage=(displayed or {}).get("coverage"),
+                  coverage=(displayed or {}).get("coverage"), build=(displayed or {}).get("build"),
                   cache={"action": "fallback" if account and not own else "pending" if run and run.get("state") not in TERMINAL else "hit" if account else "none",
-                         "reason": (run or {}).get("reason") or "Known account; no eligible replacement requested.",
+                         "reason": ("A stored tool answer is never rebuilt on its own; --refresh asks again."
+                                    if tool and account and own and not (run and run.get("state") not in TERMINAL) else
+                                    (run or {}).get("reason") or "Known account; no eligible replacement requested."),
                          "focusMatched": own if account else None,
                          "displayed": {"mode": displayed.get("mode"), "hint": displayed.get("hint")} if account else None,
                          "watermark": (displayed or {}).get("watermark"), "ageSeconds": max(0, now - at) if at else None,
@@ -337,7 +575,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
                          "freshness": "observed" if probe.get("changed") is not None else "unknown",
                          "pendingChanges": None if probe.get("changed") is None else bool(probe["changed"]),
                          "gatheringAt": packet.get("gatheredAt"), "gatheringAction": (run or {}).get("gatheringAction")})
-    cache.touch(displayed_key, now=now)
+    cache.touch(displayed_key, now=now, claim=own and hint is not None and not standalone)
     return result
 
 
@@ -394,30 +632,15 @@ async def result_parent(wf, run):
 #   id=oc-view-run@capture,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Captures the wait marker or research answer AP; persists the shared canonical invocation key before research capture and recovers only that original effect after owner loss.,
+#   comment=Captures a text caller's wait marker in the caller's Manager Session receipt Dock: a typed boom_view_run marker for seat wait --socket, never the account.,
 # ]
-async def _capture(wf, run, *, ordinary, cache=None):
-    """Persist a canonical invocation identity before the research capture."""
-    saved = run.get("answerCapture") if not ordinary else None
-    parent = await result_parent(wf, run) if not saved else saved["params"]["parent_handle"]
+async def _capture(wf, run):
+    """The wait marker AP: a stub with the typed marker (typed_marker), never an account copy."""
     params = {
-        "parent_handle": parent, "name": ("⏳ Boom wait" if ordinary else "🔬 Boom research") + " · " + (run.get("title") or run["target"]),
-        "content": ("Pending local account update. This marker never contains the account; rerun view after waiting."
-                    if ordinary else "Research account is being prepared. The acknowledged answer will be appended below.")
+        "parent_handle": await result_parent(wf, run), "name": "⏳ Boom wait · " + (run.get("title") or run["target"]),
+        "content": "Pending local account update. This marker never contains the account; rerun view after waiting."
                    + "\n\n" + typed_marker(run), "ap_id": "auto"}
-    if cache is not None and not ordinary:
-        if saved:
-            if not getattr(wf, "_invocation_capable", False):
-                raise RuntimeError("Research answer capture is unconfirmed and receipt recovery is unavailable; it was not repeated.")
-            from workflowy_invocation import arguments, result_text
-            reply = _reply(result_text(await wf._send_tool("anchor", arguments("point.capture", saved["params"], saved["key"], "recover"))))
-        else:
-            from workflowy_invocation import mint_invocation_id
-            saved = {"key": mint_invocation_id(), "params": params}
-            _save_run(cache, run, answerCapture=saved)
-            reply = _reply(await wf.call("anchor", "point.capture", params, invocation_id=saved["key"]))
-    else:
-        reply = _reply(await wf.call("anchor", "point.capture", params))
+    reply = _reply(await wf.call("anchor", "point.capture", params))
     handle = (reply.get("detail") or {}).get("ap_id") or reply.get("ap_id")
     if not handle:
         raise RuntimeError("Capture returned no AP-ID.")
@@ -434,7 +657,7 @@ def attach_marker(cache, run, *, capture=None):
         async def attach():
             from oc_view import Workflowy
             async with Workflowy(lightweight=True) as wf:
-                handle = await _capture(wf, run, ordinary=True)
+                handle = await _capture(wf, run)
                 return handle
         try:
             handle = (capture or (lambda: asyncio.run(attach())))()
@@ -511,73 +734,72 @@ def _save_run(cache, run, **changes):
     run.update(latest)
 
 
-# @beacon[
-#   id=oc-view-run@publish_answer,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Publishes exact LF answer bytes under a persisted canonical invocation key, naming the investigator's actual model when research recorded one; re-entry confirms by readback or recovers the original append without a duplicate write.,
-# ]
-async def publish_answer(cache, run, account, *, wf):
-    """Exact append with a canonical key; re-entry reads back or recovers, never duplicates."""
-    from workflowy_invocation import mint_invocation_id
-    scratch = Path(run["scratch"])
-    output = scratch / "answer.txt"
-    from oc_view_research import investigator_line
-    investigated = investigator_line(run.get("investigator"))
-    header = (f"Written by {account.get('model')}:{account.get('effort')} · generated at {account.get('at')} · "
-              f"account {account.get('account') or 'unknown'}")
-    if investigated:
-        header += "\n" + investigated
-    payload = f"## Boom account · {run['runId']}\n\n{header}\n\n" + account["text"] + "\n"
-    output.write_text(payload.replace("\r\n", "\n").replace("\r", "\n"), encoding="utf-8", newline="\n")
-    expected = output.read_text(encoding="utf-8")
-    if run.get("answerAcknowledged"):
-        return
-    params = {"node_handle": run["result"], "text_file": str(output), "separator": "\n\n"}
-    key = run.get("appendInvocation") or mint_invocation_id()
-    if run.get("appendStarted"):
-        note = await wf.read_note_text(run["result"])
-        if expected in note:
-            _save_run(cache, run, answerAcknowledged=True, publication="readback")
-            return
-        # Query-only recovery is the existing invocation protocol. Missing or
-        # unkeyed evidence is uncertainty, never permission for another append.
-        if not getattr(wf, "_invocation_capable", False):
-            raise RuntimeError("The research append's outcome is unknown; readback did not confirm it and keyed recovery is unavailable.")
-        from workflowy_invocation import arguments, result_text
-        recovered = result_text(await wf._send_tool("node", arguments("append_note", params, key, "recover")))
-        _reply(recovered)
-    else:
-        _save_run(cache, run, appendStarted=True, appendInvocation=key, answerFile=str(output))
-        _reply(await wf.call("node", "append_note", params, invocation_id=key))
-    _save_run(cache, run, answerAcknowledged=True, publication="acknowledged")
+def _actual_tokens(account):
+    usage = (account or {}).get("usage") or {}
+    values = [usage.get(k) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")]
+    return sum(v for v in values if isinstance(v, int)) if any(isinstance(v, int) for v in values) else None
 
 
-def _entry_after(run, previous, account, bundle):
+def _entry_after(run, previous, account, bundle, base=None):
+    """The stored account. Only the standing account carries deltas; a question's account is always a full
+    build, recording the earlier questions attached when it is a follow-up. A tool answer's build also records
+    "tools" (its size's numbers and the hand-off that reached the answering agent, in tokens) and "answerer"; its
+    gatherer (investigator: its job, asks and hand-off) is kept on both routes, since it always runs (§2.4)."""
+    previous, base = previous or {}, base or {}
     delta = run["kind"] == "delta"
-    return {**(previous or {}), "program": run["program"], "hint": run.get("hint"), "mode": run["mode"],
-            "account": account, "configuration": run["configuration"], "cut": bundle.get("cut"),
-            "purposeFingerprint": bundle.get("purposeFingerprint"), "watermark": bundle.get("watermark"),
-            "purposeSources": bundle.get("purposeSources") or (previous or {}).get("purposeSources"),
-            "reportVersions": bundle.get("reportVersions"), "coverage": bundle.get("coverage"),
-            "manifest": [{k: v for k, v in x.items() if k != "text"} for x in bundle.get("items") or []],
-            "dependencies": bundle.get("dependencies") or [], "estimatedTokens": bundle.get("fullEstimatedTokens") or bundle.get("estimatedTokens"),
-            "lastFullAt": previous.get("lastFullAt") if delta and previous else account["at"],
-            "deltaCount": int((previous or {}).get("deltaCount") or 0) + 1 if delta else 0,
-            "cardPurpose": _purpose((run.get("row") or {}).get("card")),
-            **({"investigator": run["investigator"]} if isinstance(run.get("investigator"), dict) else {}),
-            "attempt": {"state": "ready", "at": account["at"], "runId": run["runId"], "nextAutomaticAt": None, "error": None},
-            "lastUse": time.time(), **({"compactText": (previous or {}).get("compactText")} if run["mode"] == "summary" and run.get("hint") is None else {})}
+    plan = run.get("plan") or {}
+    numbers = run.get("tools") if isinstance(run.get("tools"), dict) else None
+    build = {"route": run.get("route") or "direct",
+             "kind": run["kind"], "request": run.get("mode"), "reason": run.get("reason"),
+             "estimatedTokens": plan.get("estimatedTokens"), "changesEstimatedTokens": plan.get("changesEstimatedTokens"),
+             "promptEstimatedTokens": run.get("estimatedTokens"), "actualTokens": _actual_tokens(account),
+             "base": {"key": run.get("baseKey"), "at": (base.get("account") or {}).get("at")} if delta else None,
+             "ceiling": run.get("ceiling"), "runId": run["runId"],
+             **({"investigator": run["investigator"]} if isinstance(run.get("investigator"), dict) else {})}
+    if numbers:
+        build["tools"] = {**{name: numbers.get(name) for name in ("size", "budget", "selection", "ceiling")},
+                          "handoff": run.get("handoffTokens")}
+        if isinstance(account.get("answerer"), dict):
+            build["answerer"] = account["answerer"]
+    entry = {**previous, "program": run["program"], "hint": run.get("hint"), "mode": run["mode"],
+             "account": account, "configuration": run["configuration"], "cut": bundle.get("cut"),
+             "purposeFingerprint": bundle.get("purposeFingerprint"), "watermark": bundle.get("watermark"),
+             "purposeSources": bundle.get("purposeSources") or previous.get("purposeSources"),
+             "reportVersions": bundle.get("reportVersions"), "coverage": bundle.get("coverage"),
+             "manifest": [{k: v for k, v in x.items() if k != "text"} for x in bundle.get("items") or []],
+             "dependencies": bundle.get("dependencies") or [], "estimatedTokens": plan.get("estimatedTokens"),
+             "lastFullAt": previous.get("lastFullAt") if delta and previous else None if delta else account["at"],
+             "deltaCount": int(previous.get("deltaCount") or 0) + 1 if delta else 0, "build": build,
+             "cardPurpose": _purpose((run.get("row") or {}).get("card")),
+             **({"investigator": run["investigator"]} if isinstance(run.get("investigator"), dict) else {}),
+             "attempt": {"state": "ready", "at": account["at"], "runId": run["runId"], "nextAutomaticAt": None, "error": None},
+             "lastUse": time.time(), **({"compactText": previous.get("compactText")} if run.get("hint") is None else {})}
+    if not isinstance(run.get("investigator"), dict) or (run.get("route") == "direct" and not numbers):
+        entry.pop("investigator", None)
+    entry.pop("builtOnStanding", None)  # an earlier boom's question delta; questions now always build fresh
+    if run.get("threadRecord"):
+        entry["thread"] = run["threadRecord"]
+    else:
+        entry.pop("thread", None)
+    # Standalone only while every ask was standalone: an answer Dan already holds stays in his thread.
+    if run.get("standalone") and (previous.get("standalone") or not isinstance(previous.get("account"), dict)):
+        entry["standalone"] = True
+    else:
+        entry.pop("standalone", None)
+    return entry
 
 
 # @beacon[
 #   id=oc-view-run@owner,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The recoverable detached owner uses the existing fresh-socket large-response HTTP client across gathering research and writer waits; freshness ownership and local or byte-exact research publication remain unchanged.,
+#   comment=The recoverable detached owner uses the existing fresh-socket large-response HTTP client across gathering and writer waits (in tool mode the other-sources index, the gatherer and the answering agent's wait); freshness ownership and local publication remain unchanged; a failed build records its one-hour retry and completes the text caller's wait marker.,
 # ]
-async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=None, quota=None, clock=time.time):
+async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=None, quota=None, clock=time.time,
+                answerer=None, sources=None):
     """The same lifecycle in both phases, with uncapped source-response transport.
+    Tool mode's answering agent (`answerer`, default oc_view_answer.answer) and other-sources index (`sources`,
+    default oc_view_sources.other_sources) are the owner's too; the sealed `writer` is never called for a tool run.
 
     The SDK's SSE event limit rejects large complete program inventories and
     disguises that local parse failure as a lost reply. The existing stdlib
@@ -604,9 +826,11 @@ async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=
                     from oc_seal import SealClient
                     async with SealClient() as client:
                         return await _execute(cache, run, client, gather or gather_program, researcher, writer or summarize_one,
-                                              quota or quota_check, current_material, build_prompt, clock)
+                                              quota or quota_check, current_material, build_prompt, clock,
+                                              answerer=answerer, sources=sources)
                 return await _execute(cache, run, wf, gather or gather_program, researcher, writer or summarize_one,
-                                      quota or quota_check, current_material, build_prompt, clock)
+                                      quota or quota_check, current_material, build_prompt, clock,
+                                      answerer=answerer, sources=sources)
     except BlockingIOError:
         return cache.load_run(run_id)  # Another incarnation already owns this same receipt.
     except Exception as error:
@@ -616,14 +840,7 @@ async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=
                 _failed_entry(cache, run, str(error), now=clock())
         except OSError as storage:
             _save_run(cache, run, warning=f"Account failure receipt could not be saved: {storage}")
-        if run.get("mode") == "summary":
-            await complete_markers(cache, run, wf=wf)
-        elif run.get("result") and wf is not None and not run.get("answerAcknowledged"):
-            try:
-                _reply(await wf.call("node", "append_note", {"node_handle": run["result"],
-                      "text": "## Boom update failed\n\n" + str(error) + "\n\n" + typed_marker(run, state="failed")}))
-            except Exception:
-                pass  # The local failure remains authoritative and the answer AP is preserved.
+        await complete_markers(cache, run, wf=wf)
         return run
     finally:
         cache_sweep(root=cache.directory.parent, scratch=getattr(cache, "scratch", None), now=clock())
@@ -662,8 +879,9 @@ async def _purpose_probe(wf, run, previous, metadata):
             row = await _read_reference(wf, source.get("handle") or source["id"], 0)
             note = row.get("note") or ""
             if source.get("class") == "assignment":
+                # The same contract text select_sources fingerprints (_contract_text).
                 match = RESULT.search(note)
-                note = note[:match.start()] if match else note
+                note = (note[:match.start()] if match else note).rstrip()
             if _hash(note) != source.get("contractFingerprint"):
                 return True
         return False
@@ -671,18 +889,30 @@ async def _purpose_probe(wf, run, previous, metadata):
         return metadata.get("purposeChanged")  # Unknown remains qualified, not invented unchanged evidence.
 
 
-def _research_cut(bundle, selected, previous):
-    """Metadata seen is not research evidence incorporated; carry only actual rendered source witnesses."""
+def _research_cut(bundle, selected, previous, *, changes=None):
+    """Metadata seen is not research evidence incorporated; carry only actual rendered source witnesses.
+
+    On a delta (`changes` = the deterministic changes bundle offered to the gatherer), an
+    unchanged record keeps the base's own incorporation, and an offered change the
+    gatherer did not render becomes `pendingChange`: offered again by the next delta."""
     import copy
     cut = copy.deepcopy(bundle.get("cut") or {"nodes": {}, "messages": {}})
     old = (previous.get("cut") or {}).get("nodes") or {}
+    offered = {item.get("id") for item in (changes or {}).get("items") or []}
     for identifier, version in cut.get("nodes", {}).items():
         before = old.get(identifier) or {}
-        if not (before.get("incorporated") and before.get("fingerprint") is not None and
-                before.get("fingerprint") == version.get("fingerprint")):
-            version.update(incorporated=False, ranges=[], deliberatelyOmitted=["Not selected for this research focus."])
+        same = before.get("fingerprint") is not None and before.get("fingerprint") == version.get("fingerprint")
+        if changes is not None and same and identifier not in offered:
+            for field in ("incorporated", "pending", "ranges", "omissions", "deliberatelyOmitted", "pendingChange"):
+                if field in before:
+                    version[field] = before[field]
+            continue
+        if not (before.get("incorporated") and same and not before.get("pendingChange")):
+            version.update(incorporated=False, ranges=[], deliberatelyOmitted=["Not selected by the gatherer."])
+            if changes is not None and identifier in offered:
+                version["pendingChange"] = True
     for item in selected.get("items") or []:
-        if item.get("status") == "missing":
+        if item.get("status") in ("missing", "dropped"):
             continue
         provenance = (item.get("file") or {}).get("provenance") or {}
         for identifier, version in (provenance.get("cut") or {}).get("nodes", {}).items():
@@ -693,23 +923,522 @@ def _research_cut(bundle, selected, previous):
         for identifier, version in cut.get("nodes", {}).items():
             if identifier in handles or version.get("handle") in handles:
                 version.update(incorporated=True, pending=False)
+                version.pop("pendingChange", None)
+                version.pop("deliberatelyOmitted", None)
     return cut
 
 
-async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock):
-    """Resolve program-record triggers before preparing or publishing either mode's account."""
-    from oc_view_cache import choose_action
+def _no_generation(cache, run, scratch, reason, clock, **extra):
+    _save_run(cache, run, state="ready", finishedAt=clock(), noGeneration=True, reason=reason, **extra)
+    shutil.rmtree(scratch)
+    return run
+
+
+def _drop_oldest(bundle, excess, *, direct, tools=False, created=None, keep=()):
+    """Drop selected evidence oldest-first (never orientation) until `excess` characters are gone; recorded.
+
+    `tools` (tool mode's gathered route; `bundle` is the gatherer's tool-mode render, render_handoff's): only the packet
+    evidence it selected (rows marked packet) is dropped, its oldest record first (`created`: {uuid: createdAt} from
+    the packet), never its outside material (rows not marked packet, outsideText) or orientation; text and outsideText
+    are recomposed (handoff_texts). In tool mode a DECISION is never dropped (Dan's open call 2): on the direct route
+    by its class, on the gathered route by `keep` (the packet's DECISION uuids)."""
+    from oc_view_story import _render
+    dropped, freed = [], 0
+    if tools and not direct:
+        from oc_view_research import handoff_texts
+        sections, items = list(bundle.get("sections") or []), [dict(row) for row in bundle.get("items") or []]
+        created = created or {}
+        candidates = sorted((position for position, row in enumerate(items)
+                             if position < len(sections) and row.get("packet") and not row.get("orientation")
+                             and row.get("status") in ("rendered", "partial") and row.get("uuid") not in keep),
+                            key=lambda position: (created.get(items[position].get("uuid")) or 0, position))
+        for position in candidates:
+            if freed >= excess:
+                break
+            size = len(str(sections[position][2] or "")) + 64
+            items[position]["status"] = "dropped"
+            dropped.append({"locator": items[position].get("locator"), "kind": items[position].get("kind"),
+                            "characters": size, "reason": "Dropped (oldest first) to fit the answering agent's ceiling"})
+            freed += size
+        text, outside = handoff_texts({**bundle, "sections": sections, "items": items})
+        if dropped:
+            note = (f"{len(dropped)} selected packet record(s), about {freed} characters, were dropped oldest-first to fit "
+                    "the answering agent's ceiling: " + ", ".join(str(row["locator"]) for row in dropped))
+            text = text + "\n\n" + note if text else note
+        bundle.update(items=items, sections=sections, text=text, outsideText=outside)
+        return dropped
+    if direct:
+        items = list(bundle.get("items") or [])
+        for item in sorted((i for i in items if i.get("section") == "history" and not (tools and i.get("class") == "decision")),
+                           key=lambda i: (i.get("createdAt") if i.get("createdAt") is not None else 0, i.get("order", 0))):
+            if freed >= excess:
+                break
+            size = len(_render(item)) + 2
+            dropped.append({"handle": item["handle"], "id": item["id"], "class": item["class"], "characters": size,
+                            "reason": "Dropped (oldest first) to fit the writer's ceiling"})
+            freed += size
+        gone = {row["id"] for row in dropped}
+        bundle["items"] = [i for i in items if i["id"] not in gone]
+        bundle["history"] = "\n\n".join(_render(i) for i in bundle["items"] if i.get("section") == "history")
+        for identifier in gone:
+            version = ((bundle.get("cut") or {}).get("nodes") or {}).get(identifier)
+            if version is not None:
+                version.update(incorporated=False, ranges=[], deliberatelyOmitted=["Dropped to fit the writer's ceiling."])
+        return dropped
+    import oc_pack as pack
+    sections, items = list(bundle.get("sections") or []), [dict(row) for row in bundle.get("items") or []]
+    for position, row in enumerate(items):
+        if freed >= excess:
+            break
+        if row.get("orientation") or row.get("status") in ("missing", "dropped") or position >= len(sections):
+            continue
+        size = len(str(sections[position][2] or "")) + 64
+        row["status"] = "dropped"
+        dropped.append({"locator": row.get("locator"), "kind": row.get("kind"), "characters": size,
+                        "reason": "Dropped (oldest first) to fit the writer's ceiling"})
+        freed += size
+    kept = [section for section, row in zip(sections, items) if row.get("status") != "dropped"]
+    if dropped:
+        kept.append(("text", "ceiling", f"{len(dropped)} selected source(s), about {freed} characters, were dropped "
+                     "oldest-first to fit the writer's ceiling: " + ", ".join(str(r["locator"]) for r in dropped), ""))
+    bundle.update(items=items, sections=kept, text=pack.compose(bundle.get("name") or "Boom research", kept,
+                                                                 bundle.get("opening") or "Selected research evidence."))
+    return dropped
+
+
+async def _standing_references(packet, wf, scratch):
+    """The standing account's gatherer's references block (oc_view_sources.references), or an empty block with the
+    reason when it cannot be built: it never fails a build."""
+    try:
+        from oc_view_sources import references
+        block = await references(packet, wf=wf, packet_path=str(scratch / "deterministic-packet.txt"))
+        (scratch / "references.md").write_text(block["text"], encoding="utf-8", newline="\n")
+        return {key: block[key] for key in ("text", "decisions", "measure")}
+    except Exception as error:  # noqa: BLE001 - the gatherer still has the packet and its table
+        return {"text": "", "decisions": [], "error": str(error) or type(error).__name__}
+
+
+def _fit_frame(cache, run, packet, ceiling):
+    """Specification [ap:GMOCN3] §4 on a packet the owner just gathered: a frame over half of `ceiling` (estimated
+    tokens: tool mode's C, or the sealed writer's CEILING_TOKENS) is shaped by oc_view_story.fit_frame; what it did is
+    on the receipt (`frameFit`) and in the packet's coverage. Within the limit nothing changes; returns the record."""
+    from oc_view_cache import CHARS_PER_TOKEN
+    from oc_view_story import fit_frame
+    if not packet.get("orientation"):
+        return None
+    packet["orientation"], record = fit_frame(packet, run["row"].get("card"), int(ceiling / 2 * CHARS_PER_TOKEN))
+    if record:
+        why = "the frame was over half this build's ceiling, so the packet's file alone carries it whole"
+        coverage = packet.setdefault("coverage", {})
+        coverage["trimmed"] = True
+        coverage.setdefault("omissions", []).extend(
+            [{"handle": handle, "class": "brief", "reason": f"A current Brief by reference in the frame: {why}"}
+             for handle in record["byReference"]]
+            + [{"handle": row["handle"], "class": row["class"], "reason": f"Cropped head and tail in the frame "
+                f"({row['elidedCharacters']:,} characters elided): {why}"} for row in record["cropped"]])
+        _save_run(cache, run, frameFit=record)
+    return record
+
+
+# @beacon[
+#   id=oc-view-run@within_ceiling,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The ceiling guard before every writer or answering-agent call (the sealed writer's 700K, or a tool size's C): one trim-to-N turn for the gatherer, then oldest-first drops of selected evidence (never orientation), then a middle crop of current messages; in tool mode the trim covers the whole hand-off, the drops take only selected packet evidence (gathered) or the packet's oldest history (direct), never a DECISION (Dan's open call 2), the references block, the other-sources index or the outside hand-off, and the last resort drops the oldest attached earlier answer, the newest always kept; every omission recorded in coverage and on the receipt; never calls the writer or the answering agent over the ceiling.,
+# ]
+async def _within_ceiling(cache, run, bundle, current, build, *, trim=None, wf=None, progress=None, ceiling=None,
+                          handoff=None):
+    """Never call the writer over the ceiling: one "trim to N" turn for the gatherer, then oldest-first drops,
+    then a middle crop of the current messages. Every omission is recorded in coverage and on the receipt.
+
+    `ceiling` is the limit in estimated tokens (None: the sealed writer's CEILING_TOKENS). Tool mode (`handoff`:
+    {"packet", "rendered"}, the packet the answering agent starts from and the gatherer's render_handoff result;
+    `build(bundle, current, thread=, gathered=)`) composes the answering agent's material afresh at each step
+    (tool_material) in §3.4's order: the trim turn over the gatherer's whole hand-off, oldest-first drops of its
+    selected packet evidence (gathered) or of the packet's oldest history items (direct), the middle crop of the
+    current messages, then the oldest attached earlier answer, the newest always kept; never orientation, the index
+    or the outside hand-off. `handoff` then holds the final "rendered", "packet", "chosen" and "material"."""
+    if handoff is not None:
+        return await _tool_ceiling(cache, run, current, build, handoff, ceiling=ceiling, trim=trim, wf=wf,
+                                   progress=progress)
+    from oc_view_cache import CEILING_TOKENS, CHARS_PER_TOKEN, opus_tokens
+    from oc_view_story import _crop_message
+    CEILING_TOKENS = CEILING_TOKENS if ceiling is None else ceiling
+    prompt = build(bundle, current)
+    if opus_tokens(prompt) <= CEILING_TOKENS:
+        return prompt, bundle, current
+    limit = int(CEILING_TOKENS * CHARS_PER_TOKEN) - 4096
+    record = {"before": opus_tokens(prompt), "trim": None, "dropped": [], "currentCropped": 0}
+    direct = run.get("route") == "direct"
+    if not direct and trim is not None and run.get("sessionId"):
+        target = max(0, len(bundle.get("text") or "") - (len(prompt) - limit))
+        try:
+            selected = await trim(run, bundle, target_characters=target, wf=wf, progress=progress)
+            bundle = {**bundle, **selected}
+            record["trim"] = {"targetCharacters": target, "characters": len(selected.get("text") or "")}
+        except Exception as error:  # the drops below still guarantee the ceiling
+            record["trim"] = {"targetCharacters": target, "error": str(error) or type(error).__name__}
+        prompt = build(bundle, current)
+    if opus_tokens(prompt) > CEILING_TOKENS:
+        bundle = {**bundle, "coverage": dict(bundle.get("coverage") or {})}
+        record["dropped"] = _drop_oldest(bundle, len(prompt) - limit, direct=direct)
+        bundle["coverage"]["ceiling"] = record["dropped"]
+        prompt = build(bundle, current)
+    if opus_tokens(prompt) > CEILING_TOKENS and isinstance(current, dict) and current.get("text"):
+        room = max(0, len(current["text"].encode("utf-8")) - (len(prompt) - limit) * 4)
+        text, removed = _crop_message(current["text"], room)
+        current = {**current, "text": text}
+        record["currentCropped"] = removed
+        prompt = build(bundle, current)
+    record["after"] = opus_tokens(prompt)
+    _save_run(cache, run, ceiling=record)
+    if opus_tokens(prompt) > CEILING_TOKENS:
+        raise RuntimeError(f"The writer prompt is still {record['after']} estimated tokens after trimming; "
+                           f"no writer call is made over the {CEILING_TOKENS} ceiling.")
+    return prompt, bundle, current
+
+
+async def _tool_ceiling(cache, run, current, build, handoff, *, ceiling, trim, wf, progress):
+    """_within_ceiling's tool-mode order ([ap:GMOCN3] §3.4) on the answering agent's first message: see there."""
+    from oc_view_cache import CHARS_PER_TOKEN, opus_tokens
+    from oc_view_story import _crop_message
+    ceiling = int(ceiling or (run.get("tools") or {}).get("ceiling"))
+    created = {str(item.get("id") or "").lower(): item.get("createdAt") for item in handoff["packet"].get("items") or []}
+    decisions = {str(item.get("id") or "").lower() for item in handoff["packet"].get("items") or []
+                 if item.get("class") == "decision"}  # never dropped in tool mode (Dan's open call 2)
+    omitted = {"evidence": [], "earlier": []}
+
+    def compose():
+        material = tool_material(cache, run, handoff["packet"], handoff["rendered"], chosen=handoff.get("chosen"))
+        bundle = material["bundle"]
+        if omitted["evidence"] or omitted["earlier"]:
+            bundle = {**bundle, "coverage": {**(bundle.get("coverage") or {}),
+                                             "ceiling": omitted["evidence"] + omitted["earlier"]}}
+        handoff.update(material=material, chosen=material["chosen"])
+        return build(bundle, current, thread=material["thread"] or None, gathered=material["gathered"] or None), bundle
+
+    prompt, bundle = compose()
+    if opus_tokens(prompt) <= ceiling:
+        return prompt, bundle, current
+    limit = int(ceiling * CHARS_PER_TOKEN) - 4096
+    record = {"before": opus_tokens(prompt), "ceiling": ceiling, "trim": None, "dropped": [], "currentCropped": 0,
+              "earlierDropped": []}
+    if trim is not None and run.get("sessionId"):
+        # 1 · one trim turn over the gatherer's whole hand-off: its packet selection and its outside material together.
+        rendered = handoff["rendered"]
+        target = max(0, len(rendered.get("text") or "") + len(rendered.get("outsideText") or "") - (len(prompt) - limit))
+        try:
+            trimmed = await trim(run, rendered, target_characters=target, wf=wf, progress=progress)
+            handoff.update(rendered={**rendered, **trimmed}, chosen=None)  # its `earlier N` lines may have changed too
+            record["trim"] = {"targetCharacters": target,
+                              "characters": len(trimmed.get("text") or "") + len(trimmed.get("outsideText") or "")}
+        except Exception as error:  # the drops below still guarantee the ceiling
+            record["trim"] = {"targetCharacters": target, "error": str(error) or type(error).__name__}
+        prompt, bundle = compose()
+    if opus_tokens(prompt) > ceiling:
+        # 2 · oldest first: the gatherer's selected packet evidence (gathered), or the packet's oldest history (direct).
+        if run.get("route") == "direct":
+            packet = {**handoff["packet"]}
+            record["dropped"] = _drop_oldest(packet, len(prompt) - limit, direct=True, tools=True)
+            handoff["packet"] = packet
+        else:
+            rendered = {**handoff["rendered"]}
+            record["dropped"] = _drop_oldest(rendered, len(prompt) - limit, direct=False, tools=True, created=created,
+                                             keep=decisions)
+            handoff["rendered"] = rendered
+        omitted["evidence"] = record["dropped"]
+        prompt, bundle = compose()
+    if opus_tokens(prompt) > ceiling and isinstance(current, dict) and current.get("text"):
+        # 3 · the middle crop of the current messages.
+        room = max(0, len(current["text"].encode("utf-8")) - (len(prompt) - limit) * 4)
+        text, removed = _crop_message(current["text"], room)
+        current = {**current, "text": text}
+        record["currentCropped"] = removed
+        prompt, bundle = compose()
+    while opus_tokens(prompt) > ceiling and len(handoff.get("chosen") or []) > 1:
+        # 4 · the oldest attached earlier answer; the newest is always kept.
+        key, handoff["chosen"] = handoff["chosen"][0], handoff["chosen"][1:]
+        record["earlierDropped"].append(key)
+        omitted["earlier"].append({"kind": "earlier", "locator": key, "reason": "Dropped (oldest first) to fit the "
+                                   "answering agent's ceiling; the newest earlier answer is always kept"})
+        prompt, bundle = compose()
+    record["after"] = opus_tokens(prompt)
+    _save_run(cache, run, ceiling=record)
+    if record["after"] > ceiling:
+        frame = opus_tokens(str(handoff["packet"].get("orientation") or ""))
+        if frame > ceiling:
+            raise RuntimeError(f"the frame alone is {frame:,} tokens, over this size's ceiling of {ceiling:,}: "
+                               "ask with a larger size")
+        raise RuntimeError(f"The answering agent's first message is still {record['after']:,} estimated tokens after "
+                           f"trimming; no answering agent starts over this size's {ceiling:,}-token ceiling.")
+    return prompt, bundle, current
+
+
+def _members_now(members):
+    """The program's sessions as the request's row holds them (other_sources' Part B), each given its liveness read
+    now, at build time, since the row is minutes old: OpenCode's from /api/session/active (absent is idle), Claude's
+    from the host's inventory (absent is idle). A backend that does not answer leaves its sessions without a status
+    (the index then says live, or reads a Claude session's phase)."""
+    members = [dict(member) for member in members or [] if isinstance(member, dict)]
+    claude = [member for member in members if str(member.get("id") or "").startswith("cc-")]
+    states = {}
+    if len(claude) < len(members):
+        try:
+            from oc_client import oc_status
+            ok, busy = oc_status()
+            states["opencode"] = busy if ok else None
+        except Exception:  # noqa: BLE001 - liveness is a hint for the agents, never a build failure
+            states["opencode"] = None
+    if claude:
+        try:
+            from oc_claude_view import inventory
+            listed = inventory()
+            states["claude"] = dict(listed.get("status") or {}) if listed.get("ok") else None
+        except Exception:  # noqa: BLE001
+            states["claude"] = None
+    for member in members:
+        known = states.get("claude" if str(member.get("id") or "").startswith("cc-") else "opencode")
+        if known is not None:
+            member["status"] = known.get(member.get("id")) or "idle"
+    return members
+
+
+def _gatherer_asks(sid):
+    """How many times the gatherer asked one of the program's agents (its transcript's `oc.sh ask` calls, as the
+    answering agent's are counted), or None when its transcript cannot be read."""
+    try:
+        from oc_view_answer import read_conversation, seat_usage
+        return seat_usage(read_conversation(sid))["asks"]
+    except Exception:  # noqa: BLE001 - provenance only
+        return None
+
+
+def _claude_answerer(run) -> bool:
+    """Whether the run's answering agent is a Claude seat (the Max quota is checked only then); unsure is True."""
+    try:
+        from oc_view_answer import answer_agent_choice, answer_launch
+        from oc_view_research import run_no_chinese
+        return answer_launch(answer_agent_choice(run.get("answerAgent"), no_chinese=run_no_chinese(run)))["backend"] == "claude"
+    except Exception:  # noqa: BLE001
+        return True
+
+
+async def _generation_marker(cache, run, wf):
+    """A text caller's optional wait marker, attached only once actual generation is selected (an ordinary or a tool
+    run): a metadata-only check creates no notification garbage."""
+    if not run.get("json") and not run.get("markers"):
+        try:
+            with cache.lock("marker-" + run["runId"]):
+                latest = cache.load_run(run["runId"]) or run
+                if not latest.get("markers"):
+                    handle = await _capture(wf, run)
+                    _save_run(cache, run, markers=[handle])
+        except Exception as error:
+            _save_run(cache, run, warning=f"Text wait marker unavailable ({error}); rerun view to poll locally.")
+
+
+# @beacon[
+#   id=oc-view-run@tool_generation,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=One tool-mode generation in the owner: the packet with its earlier-record Docks (earlier_records=True), its frame (the card whole, SkyView, current Briefs) fitted to C/2 by §4's fallback (_fit_frame), then the references block (Part A and the curated DECISIONs) and the other-sources index (Part B) appended to orientation (other_sources, both kept in the scratch), the earlier questions offered (offer_thread) and the combiner's picks attached whole, P measured and routed by the size's budget D (direct, job outside; gathered, job select), the Max quota checked only for a Claude answering agent, research-input.json frozen on both routes, then always the gatherer (its asks and hand-off on the investigator), the answering agent's material composed (tool_material) and kept under the ceiling C (_within_ceiling's tool order), and the answering agent (oc_view_answer.answer) in place of the sealed writer; an owner restarted mid-build recollects the same gatherer and the same answering seat.,
+# ]
+async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sources, quota, current_reader,
+                           prompt_builder, clock, previous):
+    """One tool run's generation (specification [ap:GMOCN3] §3.1 steps 4-9; contract [ap:547BDB] §1-§3, §7.2) →
+    (account, bundle, packet) for _execute's publication tail, or None when the run ended here (the Max quota refused,
+    recorded as the sealed writer's refusal is). The sealed writer is never called."""
+    from oc_view_cache import opus_tokens, plan_build
+    from oc_view_research import gather_research, trim_research
+    from oc_view_summary import thread_block
+    scratch, numbers = Path(run["scratch"]), run["tools"]
+    _save_run(cache, run, state="gathering")
+    current = current_reader(_row(run["row"]))
+    if asyncio.iscoroutine(current):
+        current = await current
+    frozen = load_json(scratch / "research-input.json")
+    resuming = bool(run.get("sessionId") and run.get("manifestPath") and run.get("gathererSocket") and frozen)
+    if resuming:
+        packet = frozen["packet"]  # the index is in it already: an owner restarted mid-build recollects its gatherer
+        _save_run(cache, run, resumeGatherer=True)
+    else:
+        # The packet, now with its earlier-record Docks (contract §7.2); a question never takes a base.
+        packet = await gather(run["target"], wf=wf, card=run["row"].get("card"), sessions=run["row"].get("members"),
+                              previous_cut=previous.get("cut"), packet=None, regather=run.get("regather", False),
+                              delta=False, current=current, changes_cut=None, earlier_records=True)
+        packet.pop("changes", None)
+        # §4: a frame (the card, SkyView, current Briefs) over C / 2 sends the other Briefs by reference and crops the
+        # newest, then the SkyView; the packet's file keeps them whole, and the index below is never cropped.
+        _fit_frame(cache, run, packet, numbers["ceiling"])
+        # The other-sources index joins orientation before P is measured, and stays in the scratch (contract §3).
+        if sources is None:
+            from oc_view_sources import other_sources as sources
+        index = await sources(packet, wf=wf, members=_members_now(run["row"].get("members")),
+                              packet_path=str(scratch / "deterministic-packet.txt"))
+        block = index.get("references") if isinstance(index.get("references"), dict) else {}
+        if block.get("text"):
+            packet["references"] = {key: block.get(key) for key in ("text", "decisions", "measure")}
+            (scratch / "references.md").write_text(block["text"], encoding="utf-8", newline="\n")
+        (scratch / "other-sources.md").write_text(index["text"], encoding="utf-8", newline="\n")
+        write_json(scratch / "other-sources.json", {"entries": index.get("entries") or [], "measure": index.get("measure") or {}})
+        # The frame, then the references block (Part A and the curated DECISIONs), then the index (Part B): the
+        # gatherer and the answering agent read them inline, never cropped (fit_frame ran before).
+        packet["orientation"] = "\n\n".join(part for part in (packet.get("orientation"), block.get("text"), index["text"])
+                                            if part)
+        # The earlier questions, before the gatherer: every offered one in the scratch with its block, the combiner's
+        # picks whole (both agents read them; the route budget counts them).
+        thread = offer_thread(cache, run) if isinstance(run.get("thread"), dict) else None
+        picks = thread_block(cache.entries(), thread.get("selected") or [])["text"] if thread else ""
+        path = scratch / "earlier-questions.md"
+        if picks:
+            path.write_text(picks, encoding="utf-8", newline="\n")
+        _save_run(cache, run, threadFile=str(path) if picks else None)
+        # P: the whole packet with its frame (the index, the picks, the current messages, the question), routed by D.
+        direct = prompt_builder(packet, card=run["row"].get("card"), prior=None, current=current, hint=run.get("hint"),
+                                now=clock(), state=run["row"].get("state"), **({"thread": picks} if picks else {}))
+        plan = plan_build({"kind": run["kind"], "regather": run.get("regather"), "reason": run.get("reason")},
+                          estimated=opus_tokens(direct), base={}, configuration=run["configuration"], now=clock(),
+                          budget=numbers["budget"])
+        _save_run(cache, run, route=plan["route"], job=plan["job"], kind=plan["kind"], reason=plan["reason"], plan=plan,
+                  baseKey=None)
+    _save_run(cache, run, observedCut=packet.get("cut"), gatheringAction=run.get("job"))
+    await _generation_marker(cache, run, wf)
+    if _claude_answerer(run):
+        refusal, quota_line = await asyncio.to_thread(quota)
+    else:
+        refusal, quota_line = None, "Max quota not checked: the answering agent is not a Claude seat."
+    _save_run(cache, run, quota=quota_line)
+    if refusal:
+        with cache.lock():
+            _failed_entry(cache, run, refusal, quota=True, now=clock())
+        _save_run(cache, run, state="failed", finishedAt=clock(), error=refusal, quotaRefused=True,
+                  nextAutomaticAt=clock() + 3600)
+        await complete_markers(cache, run, wf=wf)
+        shutil.rmtree(scratch)
+        return None
+    if not run.get("gathererParent"):
+        _save_run(cache, run, gathererParent=await result_parent(wf, run))
+    if not resuming:
+        # view_run --measure reads it on both routes (piece 8): the packet as the answering agent's material starts.
+        write_json(scratch / "research-input.json", {"packet": packet, "previous": previous, "base": None})
+
+    async def progress(**changes):
+        state = changes.pop("phase", None)
+        _save_run(cache, run, **({"state": state} if state else {}), **changes)
+    rendered = await (researcher or gather_research)(run, packet, base=None, wf=wf, progress=progress)
+    sid = rendered.get("sessionId") or run.get("sessionId")
+    handed = opus_tokens(len(rendered.get("text") or "") + len(rendered.get("outsideText") or ""))
+    asks = await asyncio.to_thread(_gatherer_asks, sid) if sid else None
+    _save_run(cache, run, usage=rendered.get("usage") or {}, sessionId=sid,
+              packetPath=(run.get("gathererInputs") or {}).get("packetPath") or str(scratch / "deterministic-packet.txt"),
+              investigator={**(rendered.get("investigator") or run.get("investigator") or {}), "job": run.get("job"),
+                            "asks": asks, "handoffTokens": handed})
+    # Native messages are current context, not a generation trigger: read again after the gatherer.
+    latest_row = _row(run["row"])
+    latest_row.registry = packet.get("registry") or []
+    latest_row.quick = packet.get("quick")
+    current = current_reader(latest_row)
+    if asyncio.iscoroutine(current):
+        current = await current
+    if run.get("route") == "direct" and "measurements" in packet:
+        from oc_view_story import _finalize
+        packet.setdefault("cut", {})["messages"] = {}
+        packet = _finalize(packet, current)
+    elif isinstance(current, dict):
+        from oc_view_story import _hash
+        packet.setdefault("cut", {})["messages"] = {
+            m.get("id") or _hash([m.get("sessionId"), m.get("at"), m.get("text")]):
+                {"sessionId": m.get("sessionId"), "at": m.get("at"), "fingerprint": _hash(m.get("text") or ""), "incorporated": True}
+            for m in current.get("messages") or []}
+    _save_run(cache, run, state="rendering")
+
+    def build(source, material, *, thread=None, gathered=None):
+        return prompt_builder(source, card=run["row"].get("card"), prior=None, current=material, hint=run.get("hint"),
+                              now=clock(), state=run["row"].get("state"), thread=thread, gathered=gathered)
+    handoff = {"packet": packet, "rendered": rendered}
+    prompt, bundle, current = await _within_ceiling(cache, run, None, current, build, trim=trim_research, wf=wf,
+                                                    progress=progress, ceiling=numbers["ceiling"], handoff=handoff)
+    packet, rendered, material = handoff["packet"], handoff["rendered"], handoff["material"]
+    thread = run.get("thread") if isinstance(run.get("thread"), dict) else {}
+    record = None
+    if thread.get("offered") or material["chosen"]:
+        entries = cache.entries()
+        dropped = [{"key": key, "hint": (entries.get(key) or {}).get("hint"),
+                    "at": ((entries.get(key) or {}).get("account") or {}).get("at"),
+                    "reason": "Dropped (oldest first) to fit the answering agent's ceiling"}
+                   for key in (run.get("ceiling") or {}).get("earlierDropped") or []]
+        # The entry's thread: what was attached (related = the chosen keys, so the combiner's "it followed up on N"
+        # stays true), what was offered and who selected (§2.4); the offered answers' scratch paths die with the run.
+        record = {"attached": [], "dropped": [], "missing": [], **material["threadRecord"], "related": material["chosen"]}
+        record["dropped"] = [*(record.get("dropped") or []), *dropped]
+        if thread.get("offered"):
+            record.update(offered=[{name: row.get(name) for name in ("n", "key", "question", "at", "characters")}
+                                   for row in thread["offered"]],
+                          selectedBy=thread.get("selectedBy"), selected=list(thread.get("selected") or []),
+                          bypass=bool(thread.get("bypass")), earlier=list(rendered.get("earlier") or []))
+    _save_run(cache, run, threadRecord=record,
+              handoffTokens=opus_tokens(len(rendered.get("text") or "") + len(rendered.get("outsideText") or "")))
+    if run.get("route") == "gathered":
+        # The renderer's actual selected bodies (after any trim or drop) are the evidence.
+        messages = (bundle.get("cut") or {}).get("messages") or {}
+        bundle["cut"] = _research_cut(packet, bundle, previous)
+        bundle["cut"]["messages"] = messages
+    (scratch / "prompt.txt").write_text(prompt, encoding="utf-8", newline="\n")
+    _save_run(cache, run, state="summarizing", promptCharacters=len(prompt), promptBytes=len(prompt.encode("utf-8")),
+              estimatedTokens=opus_tokens(prompt))
+    if answerer is None:
+        from oc_view_answer import answer as answerer
+    account = await answerer(run, prompt, wf=wf, progress=progress)
+    if account.get("status") != "ready" or not str(account.get("text") or "").strip():
+        raise RuntimeError(account.get("error") or "The answering agent returned no useful text.")
+    account["runId"] = run["runId"]
+    # This recovery file prevents asking again after publication/storage loss.
+    write_json(scratch / "generation.json", {"account": account, "bundle": bundle, "packet": packet, "base": None})
+    return account, bundle, packet
+
+
+# @beacon[
+#   id=oc-view-run@execute,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=One build. The standing account on the sealed writer: metadata probe, the deterministic packet with its earlier-record Docks (Dan's ruling 1) and the changes since the delta base (its frame, the card whole with the SkyView and current Briefs, fitted to half the 700K ceiling by §4's fallback, _fit_frame), the measured direct prompt routed by plan_build (whole packet under the 300K budget; gatherer selection over it, a delta when its update is due, its gatherer alone given the references block, _standing_references), the ceiling guard, the sealed writer, and publication with the deterministic packet as the shared gathering. A question is always a tool run, built through _tool_generation (the packet with its earlier records, the other-sources index, a follow-up's earlier questions whole, the gatherer on its route, the ceiling C, the answering agent; the sealed writer never called) and sharing the publication tail; a sealed question run left from before (no tools) is never generated, only an answer it already generated is published.,
+# ]
+async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock, *,
+                   answerer=None, sources=None):
+    """Measure, route and build one account. The standing account: the whole packet under the budget, a gatherer's
+    selection over it (a delta on its previous account when one is due), never a writer prompt over the ceiling.
+    A question is a tool run (run["tools"]), generated by _tool_generation (`answerer`, `sources`) and published
+    by the same tail; a question never reaches the sealed writer."""
+    from oc_view_cache import CEILING_TOKENS, account_key, choose_action, effective_hint, opus_tokens, plan_build, _usable
     scratch = Path(run["scratch"])
-    if run.get("state") == "summarizing" and not load_json(scratch / "generation.json"):
+    tool = isinstance(run.get("tools"), dict)
+    if run.get("state") == "summarizing" and not load_json(scratch / "generation.json") and not tool:
         # The one-shot writer owns its process/pipes. After owner loss its
         # unobserved result is not permission to launch a duplicate model call.
+        # (A tool run's answering seat is on its receipt: answer collects it, never starting a second one.)
         raise RuntimeError("The owner stopped during the sealed call and no result was retained. The original call was not replayed; its outcome is unobservable.")
+    standing_key = account_key(run["program"], None)
     while True:
         previous = cache.load_entry(run["key"]) or {}
-        packet = None if run.get("regather") else cache.load_gathering()
+        # Only the standing account builds on a base (its own previous account). A question never
+        # does: it is always a fresh tool build from the program's records.
+        base = previous if run["key"] == standing_key else {}
         recovered = load_json(scratch / "generation.json")
         if recovered and recovered.get("account", {}).get("text"):
             account, bundle = recovered["account"], recovered["bundle"]
+            packet, base = recovered.get("packet") or bundle, recovered.get("base") or base
+        elif tool:
+            generated = await _tool_generation(cache, run, wf, gather=gather, researcher=researcher, answerer=answerer,
+                                               sources=sources, quota=quota, current_reader=current_reader,
+                                               prompt_builder=prompt_builder, clock=clock, previous=previous)
+            if generated is None:
+                return run  # refused before anything ran (the Max quota), recorded like the sealed writer's refusal
+            account, bundle, packet = generated
+        elif effective_hint(run.get("hint")) is not None:
+            # A sealed question receipt left from before every question became a tool question ([ap:UZA2ED] §4):
+            # an answer it already generated was published above; a new one is never generated on the sealed writer.
+            raise RuntimeError("A question is answered in tool mode now; this sealed question build was not started. "
+                               "Ask it again: the same command makes it a tool question.")
         else:
             _save_run(cache, run, state="gathering")
             row = _row(run["row"])
@@ -717,79 +1446,54 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
             if asyncio.iscoroutine(current):
                 current = await current
             frozen = load_json(scratch / "research-input.json")
-            resuming = bool(run["mode"] == "research" and run.get("sessionId") and run.get("manifestPath") and
+            resuming = bool(run.get("route") == "gathered" and run.get("sessionId") and run.get("manifestPath") and
                             run.get("gathererSocket") and frozen)
             if resuming:
-                bundle, packet, previous = frozen["bundle"], frozen.get("packet"), frozen.get("previous") or previous
+                packet, previous, base = frozen["packet"], frozen.get("previous") or previous, frozen.get("base") or {}
                 _save_run(cache, run, resumeGatherer=True)
-            elif gather.__module__ == "oc_view_story" and (run["kind"] == "probe" or
-                    run["mode"] == "research" and packet and run["kind"] != "delta" and not run.get("regather")):
-                from oc_view_story import probe_program
-                metadata = await probe_program(run["target"], wf=wf,
-                                               previous_cut=previous.get("cut") or (packet or {}).get("cut"),
-                                               purpose_sources=previous.get("purposeSources") or (packet or {}).get("purposeSources"))
-                purpose = await _purpose_probe(wf, run, previous, metadata) if previous else metadata.get("purposeChanged")
-                action = choose_action(previous, run["configuration"], probe={"changed": metadata.get("changed"),
-                                       "purposeChanged": purpose, "estimatedTokens": previous.get("estimatedTokens")},
-                                       refresh=run.get("refresh", False), now=clock())
-                if run["kind"] == "probe" and not action.get("kind"):
-                    _save_run(cache, run, state="ready", finishedAt=clock(), noGeneration=True,
-                              reason=action.get("reason"), freshness="metadata-only")
-                    await complete_markers(cache, run, wf=wf)
-                    shutil.rmtree(scratch)
-                    return run
-                if (run["mode"] == "research" and packet and run["kind"] != "delta" and
-                        action.get("kind") != "probe" and not action.get("regather")):
-                    # New research focus: previous actual packet, a fresh
-                    # identities-only list, and current context, not all AP bodies.
-                    # Unknown due-ness is not a new focus: it still needs the
-                    # collector below to distinguish program progress from context.
-                    bundle = {**metadata, "text": "Fresh source identities are in the supplied inventory. Select from the previous full gathering and supplement missing/stale/partial sources.",
-                              "items": [], "purposeFingerprint": previous.get("purposeFingerprint") or packet.get("purposeFingerprint"),
-                              "purposeSources": packet.get("purposeSources") or [],
-                              "watermark": previous.get("watermark"), "registry": (cache.load_program() or {}).get("registry") or [],
-                              "current": current, "gatheringAction": "supplement", "estimatedTokens": previous.get("estimatedTokens"),
-                              "fullEstimatedTokens": previous.get("estimatedTokens"), "policy": packet.get("policy")}
-                    _save_run(cache, run, kind=action.get("kind") or "focus", regather=False)
-                else:
-                    if action.get("kind") and action["kind"] != "probe":
-                        _save_run(cache, run, kind=action["kind"], regather=action.get("regather", False))
-                    bundle = await gather(run["target"], wf=wf, card=run["row"].get("card"), sessions=run["row"].get("members"),
-                                          previous_cut=previous.get("cut"), packet=packet, regather=run.get("regather", False),
-                                          delta=run["kind"] in ("delta", "probe"), current=current)
             else:
-                bundle = await gather(run["target"], wf=wf, card=run["row"].get("card"), sessions=run["row"].get("members"),
-                                      previous_cut=previous.get("cut"), packet=packet, regather=run.get("regather", False),
-                                      delta=run["kind"] in ("delta", "probe"), current=current)
-            purpose_changed = bool(previous.get("purposeFingerprint") and bundle.get("purposeFingerprint") != previous["purposeFingerprint"])
-            probe = {"changed": bundle.get("changed"), "purposeChanged": purpose_changed,
-                     "estimatedTokens": bundle.get("fullEstimatedTokens") or previous.get("estimatedTokens") or bundle.get("estimatedTokens"),
-                     "deltaTokens": bundle.get("estimatedTokens")}
-            if not resuming and (run["kind"] in ("probe", "delta") or purpose_changed and not run.get("regather")):
-                action = choose_action(previous, run["configuration"], probe=probe, refresh=run.get("refresh", False), now=clock())
-                if not action.get("kind") or action["kind"] == "probe":
-                    _save_run(cache, run, state="ready", finishedAt=clock(), noGeneration=True,
-                              reason=action.get("reason") or "No eligible new program records; the known account was reused.")
-                    await complete_markers(cache, run, wf=wf)
-                    shutil.rmtree(scratch)
-                    return run
-                _save_run(cache, run, kind=action["kind"], regather=action.get("regather", False), reason=action.get("reason"))
-                if run["kind"] != "delta":
-                    bundle = await gather(run["target"], wf=wf, card=run["row"].get("card"), sessions=run["row"].get("members"),
-                                          previous_cut=previous.get("cut"), packet=packet, regather=run.get("regather", False),
-                                          delta=False, current=current)
-            _save_run(cache, run, observedCut=bundle.get("cut"), gatheringAction=bundle.get("gatheringAction"))
-            if run["mode"] == "summary" and not run.get("json") and not run.get("markers"):
-                # A metadata-only check creates no notification garbage. Attach
-                # the optional marker only once actual generation is selected.
-                try:
-                    with cache.lock("marker-" + run["runId"]):
-                        latest = cache.load_run(run["runId"]) or run
-                        if not latest.get("markers"):
-                            handle = await _capture(wf, run, ordinary=True)
-                            _save_run(cache, run, markers=[handle])
-                except Exception as error:
-                    _save_run(cache, run, warning=f"Text wait marker unavailable ({error}); rerun view to poll locally.")
+                if run["kind"] == "probe" and gather.__module__ == "oc_view_story":
+                    # Cheap metadata first: an unchanged program spends no body read and no model call.
+                    from oc_view_story import probe_program
+                    metadata = await probe_program(run["target"], wf=wf, previous_cut=previous.get("cut"),
+                                                   purpose_sources=previous.get("purposeSources"))
+                    purpose = await _purpose_probe(wf, run, previous, metadata) if previous else metadata.get("purposeChanged")
+                    action = choose_action(previous, run["configuration"], probe={"changed": metadata.get("changed"),
+                                           "purposeChanged": purpose}, refresh=run.get("refresh", False), now=clock())
+                    if not action.get("kind"):
+                        await complete_markers(cache, run, wf=wf)
+                        return _no_generation(cache, run, scratch, action.get("reason"), clock, freshness="metadata-only")
+                    if action["kind"] != "probe":
+                        _save_run(cache, run, kind=action["kind"], regather=action.get("regather", False), reason=action.get("reason"))
+                # The deterministic packet: one cached scry, the whole program, plus the
+                # changes since the delta base's cut from the same rows.
+                packet = await gather(run["target"], wf=wf, card=run["row"].get("card"), sessions=run["row"].get("members"),
+                                      previous_cut=previous.get("cut"), packet=None, regather=run.get("regather", False),
+                                      delta=False, current=current, changes_cut=base.get("cut") if _usable(base) else None,
+                                      earlier_records=True)  # Dan's ruling 1 ([ap:FAALZ9]): the earlier-record Docks too
+                # §4, as tool mode has it: a frame over half the writer's ceiling sends the other Briefs by reference.
+                _fit_frame(cache, run, packet, CEILING_TOKENS)
+                purpose_changed = bool(previous.get("purposeFingerprint") and packet.get("purposeFingerprint") != previous["purposeFingerprint"])
+                if run["kind"] in ("probe", "delta") or purpose_changed and not run.get("regather"):
+                    action = choose_action(previous, run["configuration"], probe={"changed": packet.get("changed"),
+                                           "purposeChanged": purpose_changed}, refresh=run.get("refresh", False), now=clock())
+                    if not action.get("kind") or action["kind"] == "probe":
+                        await complete_markers(cache, run, wf=wf)
+                        return _no_generation(cache, run, scratch, action.get("reason") or
+                                              "No eligible new program records; the known account was reused.", clock)
+                    _save_run(cache, run, kind=action["kind"], regather=action.get("regather", False), reason=action.get("reason"))
+                # Measure the direct route (the whole packet) and route by size.
+                direct = prompt_builder(packet, card=run["row"].get("card"), prior=None, current=current,
+                                        hint=run.get("hint"), now=clock(), state=run["row"].get("state"))
+                changes = packet.get("changes")
+                plan = plan_build({"kind": run["kind"], "regather": run.get("regather"), "reason": run.get("reason")},
+                                  estimated=opus_tokens(direct), base=base, configuration=run["configuration"],
+                                  now=clock(),
+                                  changes_estimated=opus_tokens(changes.get("text") or "") if changes else None)
+                _save_run(cache, run, route=plan["route"], kind=plan["kind"], reason=plan["reason"], plan=plan,
+                          baseKey=(standing_key if plan["kind"] == "delta" else None))
+            _save_run(cache, run, observedCut=packet.get("cut"), gatheringAction=run.get("route"))
+            await _generation_marker(cache, run, wf)
             refusal, quota_line = await asyncio.to_thread(quota)
             _save_run(cache, run, quota=quota_line)
             if refusal:
@@ -800,39 +1504,44 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                 await complete_markers(cache, run, wf=wf)
                 shutil.rmtree(scratch)
                 return run
-            if run["mode"] == "research":
-                if not run.get("result"):
-                    _save_run(cache, run, result=await _capture(wf, run, ordinary=False, cache=cache))
-                if researcher is None:
-                    from oc_view_research import gather_research
-                    researcher = gather_research
-                _save_run(cache, run, previous=previous)
+            delta = run["kind"] == "delta"
+            bundle, trim = packet, None
+            if run["route"] == "direct":
+                packet.pop("changes", None)
+            if run["route"] == "gathered":
+                from oc_view_research import gather_research, trim_research
+                if not run.get("gathererParent"):
+                    _save_run(cache, run, gathererParent=await result_parent(wf, run))
+                researcher = researcher or gather_research
                 if not resuming:
-                    write_json(scratch / "research-input.json", {"bundle": bundle, "packet": packet, "previous": previous})
+                    # The references block for the gatherer alone (Part A and the curated DECISIONs, Dan 2026-11-15/16):
+                    # on the packet as data, never in its orientation, so the writer's input stays byte for byte.
+                    packet["references"] = await _standing_references(packet, wf, scratch)
+                    write_json(scratch / "research-input.json", {"packet": packet, "previous": previous,
+                                                                 "base": base if delta else None})
                 async def progress(**changes):
                     state = changes.pop("phase", None)
                     _save_run(cache, run, **({"state": state} if state else {}), **changes)
-                selected = await researcher(run, bundle, packet=packet, wf=wf, progress=progress)
-                # The renderer's actual selected bodies are the research evidence;
-                # deterministic framing/current material still belongs to this owner.
-                cut = _research_cut(bundle, selected, previous)
-                orientation = bundle.get("orientation") or ""
+                selected = await researcher(run, packet, base=base if delta else None, wf=wf, progress=progress)
+                orientation = packet.get("orientation") or ""
                 if orientation and orientation in selected.get("text", ""):
                     orientation = ""
-                bundle = {**bundle, **selected, "cut": cut, "orientation": orientation, "history": "", "overlays": ""}
+                bundle = {key: value for key, value in packet.items() if key != "changes"}
+                bundle.update(selected, orientation=orientation, history="", overlays="")
                 _save_run(cache, run, usage=selected.get("usage") or {},
                           sessionId=selected.get("sessionId") or run.get("sessionId"),
                           investigator=selected.get("investigator") or run.get("investigator"))
+                trim = trim_research
             # Native messages are current context, not a generation trigger.
             # Refresh them after preparation/research using the gathered registry,
             # without rewriting files an active gatherer may still be reading.
             latest_row = _row(run["row"])
-            latest_row.registry = bundle.get("registry") or []
-            latest_row.quick = bundle.get("quick")
+            latest_row.registry = packet.get("registry") or []
+            latest_row.quick = packet.get("quick")
             current = current_reader(latest_row)
             if asyncio.iscoroutine(current):
                 current = await current
-            if run["mode"] == "summary" and "measurements" in bundle:
+            if run["route"] == "direct" and "measurements" in bundle:
                 from oc_view_story import _finalize
                 bundle.setdefault("cut", {})["messages"] = {}
                 bundle = _finalize(bundle, current)
@@ -843,40 +1552,48 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                         {"sessionId": m.get("sessionId"), "at": m.get("at"), "fingerprint": _hash(m.get("text") or ""), "incorporated": True}
                     for m in current.get("messages") or []}
             _save_run(cache, run, state="rendering")
-            prompt = prompt_builder(bundle, card=run["row"].get("card"),
-                                    prior=previous.get("account") if run["kind"] == "delta" else None,
-                                    current=current, hint=run.get("hint"), now=clock(), state=run["row"].get("state"))
+            prior = base.get("account") if delta else None
+
+            def build(source, material):
+                return prompt_builder(source, card=run["row"].get("card"), prior=prior, current=material,
+                                      hint=run.get("hint"), now=clock(), state=run["row"].get("state"))
+
+            prompt, bundle, current = await _within_ceiling(cache, run, bundle, current, build, trim=trim, wf=wf)
+            if run["route"] == "gathered":
+                # The renderer's actual selected bodies (after any trim or drop) are the evidence.
+                messages = (bundle.get("cut") or {}).get("messages") or {}
+                bundle["cut"] = _research_cut(packet, bundle, base if delta else previous,
+                                              changes=packet.get("changes") if delta else None)
+                bundle["cut"]["messages"] = messages
             (scratch / "prompt.txt").write_text(prompt, encoding="utf-8", newline="\n")
             _save_run(cache, run, state="summarizing", promptCharacters=len(prompt), promptBytes=len(prompt.encode("utf-8")),
-                      estimatedTokens=(len(prompt) + 3) // 4)
+                      estimatedTokens=opus_tokens(prompt))
             def call():
                 with writer_slot(cache.directory.parent):
-                    return writer(prompt, run["configuration"]["model"], run["configuration"]["effort"], hint=run.get("hint"))
+                    return writer(prompt, run["configuration"]["model"], run["configuration"]["effort"])
             account = await asyncio.to_thread(call)
             if account.get("status") != "ready" or not str(account.get("text") or "").strip():
                 raise RuntimeError(account.get("error") or "The account writer returned no useful text.")
             account["runId"] = run["runId"]
             # This recovery file prevents regenerating after publication/storage loss.
-            write_json(scratch / "generation.json", {"account": account, "bundle": bundle})
-        _save_run(cache, run, state="publishing", usage={**(run.get("usage") or {}), "sealed": {
+            write_json(scratch / "generation.json", {"account": account, "bundle": bundle,
+                                                     "packet": None if bundle is packet else
+                                                     {key: value for key, value in packet.items() if key != "changes"},
+                                                     "base": base if delta else None})
+        _save_run(cache, run, state="publishing", usage={**(run.get("usage") or {}), ("answerer" if tool else "sealed"): {
                   "usage": account.get("usage") or {}, "model": account.get("model"), "effort": account.get("effort"),
                   "account": account.get("account"), "seconds": account.get("seconds")}})
-        if run["mode"] == "research":
-            await publish_answer(cache, run, account, wf=wf)
-            if not run.get("terminalMarkerAcknowledged"):
-                _reply(await wf.call("node", "append_note", {"node_handle": run["result"],
-                      "text": "## Boom update ready\n\n" + typed_marker(run, state="ready")}))
-                _save_run(cache, run, terminalMarkerAcknowledged=True)
         with cache.lock():
             current_entry = cache.load_entry(run["key"]) or {}
             old_at = (current_entry.get("account") or {}).get("at") or 0
             if old_at > (account.get("at") or 0) and (current_entry.get("account") or {}).get("runId") != run["runId"]:
                 raise RuntimeError("A newer account generation already exists; this late result was retained, not overwritten.")
-            if run["kind"] != "delta":
-                cache.store_gathering({**bundle, "text": bundle.get("text") or "", "gatheredAt": clock(),
-                                       "hint": run.get("hint"), "mode": run["mode"], "policy": bundle.get("policy") or run["configuration"]["policy"],
-                                       "accountPolicy": run["configuration"]["policy"]})
-            entry = _entry_after(run, previous, account, bundle)
+            # The shared gathering is always the deterministic packet, whichever route wrote the account.
+            stored = {key: value for key, value in packet.items() if key not in ("changes", "sections")}
+            cache.store_gathering({**stored, "text": stored.get("text") or "", "gatheredAt": clock(),
+                                   "hint": None, "mode": "deterministic", "policy": stored.get("policy") or run["configuration"]["policy"],
+                                   "accountPolicy": run["configuration"]["policy"]})
+            entry = _entry_after(run, previous, account, bundle, base=base)
             cache.save_entry(run["key"], entry)
             meta = cache.load_program() or {}
             meta.update(handle=run["target"], registry=bundle.get("registry"), lastUse=clock(),
@@ -888,10 +1605,14 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
             (scratch / "generation.json").unlink(missing_ok=True)
             (scratch / "research-input.json").unlink(missing_ok=True)
             _save_run(cache, run, kind="full", regather=True, refresh=True, fullOwed=False, previousAt=account["at"],
-                      state="gathering", answerAcknowledged=False, appendStarted=False, appendInvocation=None,
-                      terminalMarkerAcknowledged=False, resumeGatherer=False, sessionId=None, gathererSocket=None,
-                      manifestPath=None, gathererInputs=None,
-                      priorCycles=[*(run.get("priorCycles") or []), {"usage": run.get("usage"), "finishedAt": clock()}])
+                      state="gathering", resumeGatherer=False, sessionId=None, gathererSocket=None,
+                      manifestPath=None, gathererInputs=None, route=None, plan=None, baseKey=None, ceiling=None,
+                      threadRecord=None, threadFile=None, priorCycles=[*(run.get("priorCycles") or []), {"usage": run.get("usage"), "finishedAt": clock()}],
+                      # A tool run's next cycle starts its own answering seat: the old one is never collected again
+                      # (answerAgent, the request's choice once resolved, stays).
+                      **({"job": None, "handoffTokens": None, "packetPath": None, "answerSocket": None,
+                          "answerSessionId": None, "answerNote": None, "answerCompletionSocket": None,
+                          "trimSocket": None} if tool else {}))
             continue
         _save_run(cache, run, state="ready", finishedAt=clock(), error=None, nextAutomaticAt=None)
         await complete_markers(cache, run, wf=wf)
@@ -911,15 +1632,170 @@ def find_run(run_id, *, root=None, program=None):
     return None
 
 
+# @beacon[
+#   id=oc-view-run@wait_runs,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The --wait / --wait-on poll: reads the local run receipts every two seconds until each build is ready or failed or the wait ends; returns the unfinished (program, run) pairs; no Workflowy marker or socket is involved.,
+# ]
+def wait_runs(pending, seconds, *, root=None, sleep=time.sleep, clock=time.monotonic):
+    """Wait on local build receipts; returns the (program, runId) pairs still running at the deadline."""
+    deadline = clock() + max(0, seconds)
+    pending = list(dict.fromkeys(pending))
+    while True:
+        # A receipt that no longer exists is not waited on: the next view shows what the cache holds.
+        pending = [(program, run_id) for program, run_id in pending
+                   if (find_run(run_id, root=root, program=program) or {"state": "ready"}).get("state") not in TERMINAL]
+        if not pending or clock() >= deadline:
+            return pending
+        sleep(min(2.0, max(0.0, deadline - clock())))
+
+
+def earlier_keys(thread, numbers) -> list:
+    """The earlier questions a tool answer attaches: the combiner's picks (thread["selected"]) plus the gatherer's
+    `earlier N` lines (render_manifest's "earlier", numbers into thread["offered"]), in offered order, oldest first."""
+    thread = thread if isinstance(thread, dict) else {}
+    offered = [row for row in thread.get("offered") or [] if isinstance(row, dict) and row.get("key")]
+    numbers = set(numbers or [])
+    wanted = set(thread.get("selected") or []) | {row["key"] for row in offered if row.get("n") in numbers}
+    keys = [row["key"] for row in offered if row["key"] in wanted]
+    return keys + [key for key in thread.get("selected") or [] if key not in keys]
+
+
+def tool_material(cache, run, packet, rendered, *, chosen=None) -> dict:
+    """The answering agent's material for a tool run, from the packet and the gatherer's render (render_handoff),
+    as `view_run --measure` composes it for the gatherer and the owner after it: {"bundle", "thread", "gathered",
+    "chosen", "threadRecord"} for build_prompt(bundle, …, thread=, gathered=). Direct: the whole packet; gathered:
+    the packet's frame with the gatherer's packet selection in place of its history, as the sealed gathered route
+    has it. The thread is every chosen earlier question whole (earlier_keys, thread_block); `chosen`
+    (the owner's ceiling, past its other steps) replaces that choice with the keys still attached."""
+    from oc_view_summary import thread_block
+    whole = {key: value for key, value in (packet or {}).items() if key != "changes"}
+    if run.get("route") == "gathered":
+        orientation = whole.get("orientation") or ""
+        if orientation and orientation in (rendered.get("text") or ""):
+            orientation = ""
+        bundle = {**whole, **rendered, "orientation": orientation, "history": "", "overlays": ""}
+    else:
+        bundle = whole
+    chosen = earlier_keys(run.get("thread"), rendered.get("earlier")) if chosen is None else list(chosen)
+    thread = thread_block(cache.entries(), chosen) if chosen else {"text": ""}
+    return {"bundle": bundle, "thread": thread["text"], "gathered": rendered.get("outsideText") or "",
+            "chosen": chosen, "threadRecord": {key: value for key, value in thread.items() if key != "text"}}
+
+
+async def _answer_overhead(run, prompt, wf):
+    """The answering seat's fixed overhead around the material (piece 7's brief and the three clauses, read live),
+    in tokens, for --measure's informational line; None when it cannot be had. The brief is composed in a throwaway
+    folder, so the run's own scratch is never written (Conductor -001's ruling: not counted against C)."""
+    import tempfile
+    from oc_view_cache import opus_tokens
+    try:
+        from oc_view_answer import prepare_answer, read_clauses
+        clauses = await read_clauses(wf)
+        with tempfile.TemporaryDirectory(prefix="boom-measure-") as folder:
+            made = prepare_answer({**run, "scratch": folder}, prompt, clauses=clauses)
+        return opus_tokens(max(0, len(made["attachment"]) - len(prompt)))
+    except Exception:  # noqa: BLE001 - an informational line only
+        return None
+
+
+# @beacon[
+#   id=oc-view-run@measure,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=oc.sh view_run --measure RUN, the tool-mode gatherer's check before it finishes: reads the run receipt, the packet the owner froze (research-input.json) and the gatherer's manifest, renders it exactly as the owner will (render_handoff), composes the answering agent's first message (tool_material, build_prompt with thread and gathered) and prints the hand-off's size, the whole first message against C, the room left and every gap, one line each; exit 0 fits, 1 over (the last line says by how much), 2 the run, its packet or its manifest missing or unparseable.,
+# ]
+async def measure(run_id, *, root=None, wf=None, now=None) -> tuple[int, list[str]]:
+    """(exit code, lines) for `oc.sh view_run --measure RUN` (contract [ap:547BDB] §2). It reads what the owner leaves
+    for a tool run: ‹cache›/‹program›/runs/RUN/run.json (scratch, tools, route, thread, hint, row, manifestPath),
+    ‹scratch›/research-input.json {"packet": …} and the manifest (manifestPath, else ‹scratch›/research-manifest.txt)."""
+    from oc_view_cache import CHARS_PER_TOKEN, Cache, ROOT, opus_tokens
+    from oc_view_research import ResearchError, render_handoff
+    from oc_view_summary import build_prompt
+    root = Path(root or ROOT)
+    run = find_run(run_id, root=root)
+    if not run:
+        return 2, [f"❌ No boom run {run_id} under {root}: nothing to measure."]
+    numbers = run.get("tools") if isinstance(run.get("tools"), dict) else {}
+    if not numbers.get("ceiling") or not run.get("scratch"):
+        return 2, [f"❌ Run {run_id} is not a tool-mode run with a scratch folder: nothing to measure."]
+    scratch = Path(run["scratch"])
+    packet = (load_json(scratch / "research-input.json") or {}).get("packet")
+    if not isinstance(packet, dict):
+        return 2, [f"❌ Run {run_id}'s packet is not on disk ({scratch / 'research-input.json'}): nothing to measure."]
+    path = Path(str(run.get("manifestPath") or scratch / "research-manifest.txt"))
+    try:
+        manifest = path.read_text(encoding="utf-8")
+    except OSError:
+        manifest = ""
+    if not manifest.strip():
+        return 2, [f"❌ The manifest {path} is missing or empty: write it, then measure again."]
+    try:
+        rendered = await render_handoff(run, manifest, packet, wf=wf)
+    except ResearchError as error:
+        return 2, [f"❌ {error}"]
+    material = tool_material(Cache(run["program"], root=root), run, packet, rendered)
+    row = run.get("row") or {}
+    prompt = build_prompt(material["bundle"], card=row.get("card"), prior=None, current=None, hint=run.get("hint"),
+                          now=time.time() if now is None else now, state=row.get("state"),
+                          thread=material["thread"] or None, gathered=material["gathered"] or None)
+    ceiling, tokens = int(numbers["ceiling"]), opus_tokens(prompt)
+    rows = rendered.get("items") or []
+    handoff = len(rendered.get("text") or "") + len(rendered.get("outsideText") or "")
+    counts = [f"{sum(not r.get('packet') and r['status'] != 'missing' for r in rows)} from outside the packet",
+              f"{sum(bool(r.get('packet')) and r['status'] not in ('missing', 'omitted') for r in rows)} from the packet",
+              f"{sum(r['status'] == 'omitted' for r in rows)} left out as already in the packet"]
+    earlier = rendered.get("earlier") or []
+    lines = [f"Hand-off: {handoff:,} characters rendered, about {opus_tokens(handoff):,} tokens ({', '.join(counts)}"
+             + (f"; earlier {', '.join(map(str, earlier))}" if earlier else "") + ").",
+             f"First message: about {tokens:,} of {ceiling:,} tokens (C, this size's ceiling; {len(prompt):,} characters).",
+             f"Room left: about {ceiling - tokens:,} tokens ({int((ceiling - tokens) * CHARS_PER_TOKEN):,} characters)."
+             if tokens <= ceiling else "Room left: none."]
+    overhead = await _answer_overhead(run, prompt, wf) if wf is not None else None
+    if overhead is not None:
+        lines.append(f"Answering brief and clauses: about {overhead:,} tokens, not counted against the ceiling.")
+    gaps = rendered.get("gaps") or []
+    lines += [f"Gap: {gap.get('kind')} {gap.get('locator')}: {gap.get('reason')}" for gap in gaps] or ["Gaps: none."]
+    if tokens > ceiling:
+        over = tokens - ceiling
+        lines.append(f"Over by about {over:,} tokens ({int(over * CHARS_PER_TOKEN):,} characters): trim or summarize "
+                     "your hand-off, then measure again.")
+        return 1, lines
+    return 0, lines
+
+
 def main(argv=None):
-    """Internal launcher route, not another public boom/research command."""
+    """Internal launcher route, not another public boom/research command; `--measure RUN` is the tool-mode
+    gatherer's own check of its hand-off (measure)."""
+    import sys
     from oc_view_cache import Cache, ROOT, SCRATCH
-    parser = argparse.ArgumentParser(description="Internal detached boom owner")
-    parser.add_argument("--program", required=True)
-    parser.add_argument("--run", required=True)
+    parser = argparse.ArgumentParser(description="Internal detached boom owner; --measure RUN measures a tool-mode "
+                                                 "gatherer's hand-off against the answering agent's ceiling")
+    parser.add_argument("--program")
+    parser.add_argument("--run")
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--scratch", type=Path, default=SCRATCH)
+    parser.add_argument("--measure", metavar="RUN", help="render RUN's gatherer manifest as the owner will and print "
+                        "its size against the ceiling C (exit 0 fits, 1 over, 2 missing or unparseable)")
     args = parser.parse_args(argv)
+    if args.measure:
+        async def measured():
+            try:
+                from oc_seal import SealClient
+                client = SealClient()
+                wf = await client.__aenter__()
+            except Exception:  # noqa: BLE001 - no daemon: the items that need Workflowy become gaps
+                return await measure(args.measure, root=args.root)
+            try:
+                return await measure(args.measure, root=args.root, wf=wf)
+            finally:
+                await client.__aexit__(None, None, None)
+        code, lines = asyncio.run(measured())
+        print("\n".join(lines), file=sys.stderr if code == 2 else sys.stdout)
+        return code
+    if not (args.program and args.run):
+        parser.error("the following arguments are required: --program, --run")
     cache = Cache(args.program, root=args.root, scratch=args.scratch)
     result = asyncio.run(owner(cache, args.run))
     return 0 if result and result.get("state") == "ready" else 1

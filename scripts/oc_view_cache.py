@@ -1,4 +1,4 @@
-"""Boom accounts, one reusable gathering, and the shared automatic-update policy.
+"""Boom accounts, one reusable gathering, the shared automatic-update policy, and the tool mode's numbers.
 
 All clocks in this module are epoch seconds. Writer/run state transitions belong
 to oc_view_run, not to this store. Cache.touch records a real cache request and
@@ -15,33 +15,151 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import time
 
 import mark_files
 
 
-POLICY = "boom-story-r3"
+POLICY = "boom-one-r7"
 ROOT = Path.home() / ".local/state/opencode-companion/view-summaries/v2"
 SCRATCH = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/boom-research")
 HOUR = 3600
 DAY = 24 * HOUR
 IDLE_SECONDS = 7 * DAY
 SWEEP_SECONDS = 6 * HOUR
-SMALL_TOKENS = 32_000
 TERMINAL = {"ready", "failed", "cancelled"}
+# Real Opus tokens run about 1.7x characters/4 on program evidence (the boom's own
+# receipts): characters / 2.2 is the estimate. At or under the budget the writer
+# reads the whole packet; over it the gatherer selects, aiming at the selection
+# target (less only what the writer's frame leaves under the ceiling). No writer
+# prompt is ever sent over the ceiling.
+CHARS_PER_TOKEN = 2.2
+BUDGET_TOKENS = 300_000
+SELECTION_TOKENS = 450_000
+CEILING_TOKENS = 700_000
+MAX_DELTAS = 3
+# A follow-up: the combiner sees the newest stored questions (one per distinct words) with their whole answers;
+# the related ones it picks are attached verbatim.
+THREAD_WINDOW = 10
+# Tool mode (every question; --tools SIZE sets its size): the size is the direct budget D; the gatherer's selection aim is 0.8·D and the
+# answering agent's first message never exceeds the ceiling 1.5·D. The answering seat's context target is the
+# ceiling plus about 150K of working room (some 18 lookups), over its window. A cost knob, never part of a key.
+TOOL_SIZES = {"small": 60_000, "medium": 150_000, "large": 250_000}
+TOOL_DEFAULT_SIZE = "large"
+TOOL_MIN_TOKENS, TOOL_MAX_TOKENS = 30_000, 300_000
+ANSWER_ROOM_TOKENS = 150_000
+ANSWER_WINDOW_TOKENS = 1_000_000
+# A tool-mode follow-up: under the guard (the ten candidates' questions and whole answers) the combiner selects;
+# over it all ten go to the gatherer, each answer over ELIDE_CHARS shown as its head and tail around its path.
+THREAD_GUARD_TOKENS = 80_000
+ELIDE_CHARS = 4_000
+ELIDE_HEAD = 2_500
+ELIDE_TAIL = 1_000
+
+
+def opus_tokens(value):
+    """Estimated Opus tokens for a text (or a character count)."""
+    count = value if isinstance(value, int) else len(value or "")
+    return math.ceil(count / CHARS_PER_TOKEN)
+
+
+# @beacon[
+#   id=oc-view-cache@tool_numbers,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The tool mode's numbers for one --tools SIZE (small 60K, medium 150K, large 250K the default, or a token count from 30K to 300K such as 180K): the direct budget D, the selection aim 0.8·D and the ceiling 1.5·D in tokens, and the answering seat's context target (the ceiling plus 150K of working room over a 1M window); anything else raises ValueError naming the valid forms.,
+# ]
+def tool_numbers(size=None):
+    """{"size", "budget", "selection", "ceiling", "target"} for one --tools SIZE.
+
+    SIZE is small, medium or large (None, the flag without a value, is large), or a token count from 30K to
+    300K: 180K, 180k, 180000 (an int is a count). `size` is the normalized label (large, 180K); the budget D,
+    the selection aim 0.8·D and the ceiling 1.5·D are tokens; `target` is the answering seat's context fraction,
+    (ceiling + ANSWER_ROOM_TOKENS) / ANSWER_WINDOW_TOKENS (for another window, divide by that one instead).
+    Anything else raises ValueError naming the valid forms (an argparse type turns it into the flag's error)."""
+    if size is None:
+        size = TOOL_DEFAULT_SIZE
+    word = size.strip().lower() if isinstance(size, str) else None
+    if word in TOOL_SIZES:
+        label, budget = word, TOOL_SIZES[word]
+    else:
+        if isinstance(size, int) and not isinstance(size, bool):
+            budget = size
+        else:
+            match = re.fullmatch(r"([0-9]+)(k?)", word or "")
+            budget = int(match.group(1)) * (1000 if match.group(2) else 1) if match else None
+        if budget is None or not TOOL_MIN_TOKENS <= budget <= TOOL_MAX_TOKENS:
+            words = ", ".join(f"{name} ({tokens // 1000}K{', the default' if name == TOOL_DEFAULT_SIZE else ''})"
+                              for name, tokens in TOOL_SIZES.items())
+            raise ValueError(f"invalid size {size!r}: use {words}, or a token count from {TOOL_MIN_TOKENS // 1000}K "
+                             f"to {TOOL_MAX_TOKENS // 1000}K, written 180K, 180k or 180000")
+        label = f"{budget // 1000}K" if budget % 1000 == 0 else str(budget)
+    ceiling = budget * 3 // 2
+    return {"size": label, "budget": budget, "selection": budget * 4 // 5, "ceiling": ceiling,
+            "target": (ceiling + ANSWER_ROOM_TOKENS) / ANSWER_WINDOW_TOKENS}
+
+
+def normalize_hint(text):
+    """One normalization for --hint, --hint-file PATH and --hint-file -: line endings become LF and
+    trailing newlines go, so the same words make one key whichever way they arrived."""
+    if text is None:
+        return None
+    return str(text).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
 
 
 def effective_hint(text):
-    """Whitespace-only is absent; every character of a nonblank hint is identity."""
+    """Whitespace-only is absent (the standing account); otherwise the normalized question is identity."""
+    text = normalize_hint(text)
     return text if text is not None and text.strip() else None
 
 
-def account_key(program_uuid, hint, mode):
-    """Full SHA-256 of compact, unescaped UTF-8 JSON, independent of the writer."""
-    value = json.dumps([program_uuid, effective_hint(hint), mode],
-                       ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+# @beacon[
+#   id=oc-view-cache@account_key,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The one identity of a boom answer: SHA-256 of program and question, plus a follow-up's attached earlier-question keys in order; a tool-mode answer ends with the tools marker (so the ordinary answer to the same words is never a tool question's hit, and the size never splits a key) and its thread may be the bypass's all-offered keys; ordinary keys are byte-identical to before tool mode.,
+# ]
+def account_key(program_uuid, hint, thread=None, tools=False):
+    """One account per program x question: full SHA-256 of compact UTF-8 JSON, independent of the
+    writer and of how the account is built (direct or gathered). The empty question is the standing key.
+    A follow-up's key adds the keys of the earlier questions attached to it, in order, so the same words
+    in another thread never share an answer; with none attached it is the question's own key.
+
+    A tool-mode answer (`tools` truthy: True or the run's tool_numbers) ends with the "tools" marker:
+    [program, question, "tools"] (none attached, or the combiner failed), [program, question, keys, "tools"]
+    (selected), [program, question, {"all": keys}, "tools"] (the bypass: every candidate offered, so the key
+    never depends on what the gatherer later picks). Without it the ordinary answer to the same words would be
+    a hit for a tool question. The size is not part of any key; ordinary keys are unchanged."""
+    if isinstance(thread, dict):
+        if set(thread) != {"all"}:
+            raise ValueError("a bypass thread is {'all': [the offered keys]}")
+        keys = list(thread["all"] or [])
+        attached = [{"all": keys}] if keys else []
+    else:
+        attached = [list(thread)] if thread else []
+    value = [program_uuid, effective_hint(hint)] + attached + (["tools"] if tools else [])
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def earlier_questions(entries, hint, limit=THREAD_WINDOW):
+    """The program's newest stored questions with a usable answer, oldest first, one per distinct words: the
+    newest usable answer to them, whichever mode wrote it (an ordinary answer, a tool answer, the same words in
+    another thread). Never this question's own words (the same words asked again are the same question, not an
+    earlier one in its thread) and never a standalone question (an agent's `--standalone`, kept out of Dan's
+    thread); the limit counts distinct words."""
+    hint = effective_hint(hint)
+    newest = {}
+    for key, entry in entries.items():
+        words = effective_hint(entry.get("hint"))
+        if not _usable(entry) or entry.get("standalone") or words in (None, hint):
+            continue
+        row = {"key": key, "hint": words, "at": _generation(entry), "entry": entry}
+        if words not in newest or (row["at"], row["key"]) > (newest[words]["at"], newest[words]["key"]):
+            newest[words] = row
+    rows = sorted(newest.values(), key=lambda row: (row["at"], row["key"]))
+    return rows[-limit:] if limit else []
 
 
 def _number(value):
@@ -81,11 +199,21 @@ def _generation(entry):
     return _number((entry.get("account") or {}).get("at")) or 0
 
 
-def _fallback(entries):
-    ordinary = {key: entry for key, entry in entries.items()
-                if _usable(entry) and entry.get("mode") == "summary" and effective_hint(entry.get("hint")) is None}
-    candidates = ordinary or {key: entry for key, entry in entries.items() if _usable(entry)}
+def _newest(candidates):
     return max(candidates, key=lambda key: (_generation(candidates[key]), key), default=None)
+
+
+def newest_standing(entries):
+    """The key of the newest usable standing (unhinted) account of any build or earlier mode, or None: what a tool
+    question shows while its answer builds when its words have no ordinary answer ([ap:GMOCN3] §2.3)."""
+    return _newest({key: entry for key, entry in entries.items()
+                    if _usable(entry) and effective_hint(entry.get("hint")) is None})
+
+
+def _fallback(entries):
+    """The newest standing (unhinted) account of any build or earlier mode, else the newest of any kind (what the
+    standing account's own request shows while its first build runs)."""
+    return newest_standing(entries) or _newest({key: entry for key, entry in entries.items() if _usable(entry)})
 
 
 # @beacon[
@@ -203,8 +331,27 @@ class Cache:
             mark_files.publish(self.directory / "gathering.md", data)
             _publish_json(self.directory / "gathering.json", metadata)
 
-    def touch(self, key=None, now=None):
-        """Record program/packet/display use, then offer one global idle sweep."""
+    def load_thread(self, key):
+        """The follow-up selector's last decision for one question's words (its own key), or None."""
+        try:
+            with self._storage():
+                value = (_json(self.directory / "threads.json") or {}).get(key)
+                return value if isinstance(value, dict) else None
+        except OSError:
+            return None
+
+    def save_thread(self, key, decision, now=None):
+        """Keep one decision per question's words; decisions idle seven days are dropped on each write."""
+        now = time.time() if now is None else now
+        with self._storage():
+            threads = {name: value for name, value in (_json(self.directory / "threads.json") or {}).items()
+                       if isinstance(value, dict) and now - (_number(value.get("at")) or 0) < IDLE_SECONDS}
+            threads[key] = {**decision, "at": now}
+            _publish_json(self.directory / "threads.json", threads)
+
+    def touch(self, key=None, now=None, claim=False):
+        """Record program/packet/display use, then offer one global idle sweep. `claim` (the same words
+        asked without --standalone) makes a standalone question's account an ordinary one in Dan's thread."""
         now = time.time() if now is None else now
         with self._storage():
             program = _json(self.directory / "program.json") or {}
@@ -214,7 +361,10 @@ class Cache:
                 _publish_json(self.directory / "gathering.json", {**packet, "lastUseAt": now})
             entry = self._entry(key) if key is not None else None
             if entry is not None:
-                _publish_json(self.account_path(key), {**entry, "lastUseAt": now})
+                entry = {**entry, "lastUseAt": now}
+                if claim:
+                    entry.pop("standalone", None)
+                _publish_json(self.account_path(key), entry)
         cache_sweep(self.root, self.scratch, now=now)
 
     def run_path(self, run_id):
@@ -243,9 +393,9 @@ class Cache:
 
 # @beacon[
 #   id=oc-view-cache@choose_action,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Pure shared cadence policy gives refresh and failed-attempt hour their precedence then distinguishes focused builds cheap unknown probes hourly deltas and source-regathering drift recovery; age or messages alone never spend a call.,
+#   comment=Pure cadence policy, the standing account's: refresh and the failed-attempt hour first, then purpose/policy rebuilds, cold or changed-writer builds, the successful-generation hour, cheap unknown probes, and due updates (a full after three deltas or a day); plan_build then applies the measured budget. A question (always a tool question) is never updated on its own: request consults this for it only when its answer is missing or failed, or on --refresh, and its build is always a fresh full one. Age or messages alone never spend a call.,
 # ]
 def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     """Choose work without mutating account, cut, attempt, or successful counters.
@@ -254,6 +404,11 @@ def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     outside dependencies are current context/provenance, not change triggers.
     A `probe` action asks the background owner to establish cheap freshness; it
     is not permission to invent a changed result or start a model full build.
+    A `delta` here means "an update is due"; the owner measures the packet and
+    plan_build decides whether it really runs as a delta or as a full rebuild.
+    A question is always a tool question: request never asks this about a usable
+    tool answer (only --refresh rebuilds one), so for a question it decides only a
+    missing answer's first build, a failed key's hour, and --refresh.
     """
     now = time.time() if now is None else now
     entry, probe = entry or {}, probe or {}
@@ -294,22 +449,74 @@ def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     if probe.get("changed") is not True:
         return action("probe", "Program freshness is unknown; establish changes in the background without a speculative model call.")
 
-    # Drift recovery takes precedence over the small-bundle reuse path: the
-    # next due update after three deltas or a day must refresh source coverage.
-    if (_number(entry.get("deltaCount")) or 0) >= 3:
-        return action("full", "Three successful deltas have accumulated; regather for the next due update.", True)
+    # Drift recovery: the next due update after three deltas or a day is a full rebuild.
+    if (_number(entry.get("deltaCount")) or 0) >= MAX_DELTAS:
+        return action("full", "Three successful deltas have accumulated; the next due update is a full rebuild.", True)
     last_full_at = _number(entry.get("lastFullAt"))
     if last_full_at is not None and now >= last_full_at + DAY:
         return action("full", "The last full account is at least 24 hours old and program records changed.", True)
-    estimated = _number(probe.get("estimatedTokens"))
-    if estimated is None:
-        estimated = _number(entry.get("estimatedTokens"))
-    delta = _number(probe.get("deltaTokens"))
-    if estimated is not None and estimated <= SMALL_TOKENS:
-        return action("full", "The changed program fits a small full account; reuse and supplement source material.")
-    if estimated is not None and delta is not None and delta >= estimated:
-        return action("full", "The due delta is as large as a full selection; build a full account instead.")
-    return action("delta", "At least one hour has passed and program records changed; merge all unincorporated evidence.")
+    return action("delta", "At least one hour has passed and program records changed; an update is due.")
+
+
+def full_owed(base, configuration, now=None):
+    """Why a delta cannot build on this base account (None when it can)."""
+    now = time.time() if now is None else now
+    if not _usable(base):
+        return "There is no base account to build on; this is a full build."
+    previous = base.get("configuration") or {}
+    if any(previous.get(key) != configuration.get(key) for key in ("model", "effort", "policy")):
+        return "The base account was written under another writer or policy; this is a full build."
+    if (_number(base.get("deltaCount")) or 0) >= MAX_DELTAS:
+        return "The base account already carries three deltas; this is a full rebuild."
+    last_full_at = _number(base.get("lastFullAt"))
+    if last_full_at is None or now >= last_full_at + DAY:
+        return "The base account's last full build is a day old or unknown; this is a full rebuild."
+    return None
+
+
+# @beacon[
+#   id=oc-view-cache@plan_build,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Turns a due build into the one actually run from the measured direct prompt. Without a budget (the sealed writer: the standing account only) at or under 300K always a full direct build from the whole packet, over it a gathered delta on its previous account unless a full is owed. With a tool-mode budget (every question: the size's D) the gatherer always runs and the build is always full, never on a base: route direct with job outside at or under D (the whole packet reaches the answering agent; the gatherer brings what lies outside it), route gathered with job select over it.,
+# ]
+def plan_build(action, *, estimated, base, configuration, changes_estimated=None, now=None, budget=None):
+    """Route and kind for one build. `estimated` is the direct prompt in Opus tokens;
+    `base` is the standing account's previous account;
+    `changes_estimated` measures the deterministic changes file since the base's cut.
+
+    `budget` is tool mode's direct budget D (tool_numbers' "budget"; every question is a tool question; None: the
+    sealed writer's standing account, unchanged). The gatherer always runs and names its job: route "direct" with
+    job "outside" at or under D (the answering agent gets the whole packet; the gatherer brings what lies outside
+    it), route "gathered" with job "select" over it. A question's build is always full and never on a base."""
+    if budget is not None:
+        over = estimated is not None and estimated > budget
+        route, job = ("gathered", "select") if over else ("direct", "outside")
+        reason = ("Tool mode: the packet is over the budget; the gatherer selects its evidence for the answering "
+                  "agent and brings what lies outside it." if over else
+                  "Tool mode: the whole packet fits the budget; the answering agent reads all of it, and the "
+                  "gatherer brings what lies outside it.")
+        return {"kind": "full", "route": route, "job": job, "reason": reason, "overBudget": over,
+                "estimatedTokens": estimated, "budgetTokens": budget, "changesEstimatedTokens": changes_estimated}
+    over = estimated is not None and estimated > BUDGET_TOKENS
+
+    def plan(kind, route, reason):
+        return {"kind": kind, "route": route, "reason": reason, "overBudget": over,
+                "estimatedTokens": estimated, "changesEstimatedTokens": changes_estimated}
+
+    if not over:
+        return plan("full", "direct", "The whole packet fits the budget; the writer reads all of it with the question.")
+    why = "The packet is over the budget; the gatherer selects the evidence."
+    if (action or {}).get("kind") == "full" or (action or {}).get("regather"):
+        return plan("full", "gathered", why + " " + ((action or {}).get("reason") or "A full rebuild is owed."))
+    owed = full_owed(base, configuration, now)
+    if owed:
+        return plan("full", "gathered", why + " " + owed)
+    if changes_estimated is None:
+        return plan("full", "gathered", why + " The changes since the base could not be measured; this is a full build.")
+    if changes_estimated > BUDGET_TOKENS:
+        return plan("full", "gathered", why + " The changes since the base are themselves over the budget; this is a full rebuild.")
+    return plan("delta", "gathered", why + " A delta: the base account plus what the gatherer selects from the changes since it.")
 
 
 def _mtime(path):
@@ -361,20 +568,20 @@ def _remove(path, counts, kind):
 #   id=oc-view-cache@cache_sweep,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Silent six-hour flock-and-stamp sweep covers every owned program cache and run scratch after seven idle days; checks stable run locks one at a time and preserves actual fallback active owner or waiter files and their gathering.,
+#   comment=Silent six-hour flock-and-stamp sweep covers every owned program cache and run scratch after seven idle days (accounts by their own last use, so the follow-up selector sees only questions used within a week); checks stable run locks one at a time and preserves actual fallback active owner or waiter files and their gathering.,
 # ]
 def cache_sweep(root=None, scratch=None, now=None, force=False):
     """Collect only regenerable files in these two owned roots, never History/APs.
 
-    Program request clocks govern packets and terminal/abandoned runs. Other
-    account entries use their own request clocks. A held lifetime run lock or
+    Program request clocks govern packets, follow-up decisions and terminal/abandoned
+    runs. Other account entries use their own request clocks. A held lifetime run lock or
     an exact live owner/waiter witness protects active files and the packet.
     Stable lock inodes are retained and inspected one at a time so cleanup
     neither splits an owner's flock nor holds all historical descriptors.
     """
     root, scratch = Path(ROOT if root is None else root), Path(SCRATCH if scratch is None else scratch)
     now = time.time() if now is None else now
-    counts = {"gatherings": 0, "accounts": 0, "runs": 0, "scratch": 0, "errors": 0}
+    counts = {"gatherings": 0, "accounts": 0, "threads": 0, "runs": 0, "scratch": 0, "errors": 0}
     try:
         with _flock(root / ".sweep.lock", blocking=False) as fd:
             with os.fdopen(os.dup(fd), "r+b") as stamp:
@@ -442,6 +649,8 @@ def cache_sweep(root=None, scratch=None, now=None, force=False):
                             # Count packets, including a damaged single-file
                             # packet, rather than its component files.
                             counts["gatherings"] = before + int(counts["gatherings"] > before)
+                            if (directory / "threads.json").exists():
+                                _remove(directory / "threads.json", counts, "threads")
                         if not active:
                             for path in (directory / "accounts").glob("*"):
                                 entry = entries.get(path.name)

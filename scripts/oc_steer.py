@@ -3,7 +3,7 @@
 labelled with its true sender: Dan's ruling relayed by the Manager, the Manager's own words, a Conductor's, a worker's.
 
     oc.sh steer "[ap:PROG]" --file steer.md (--rules [--under "[ap:X]"] | --asks)
-                               [--sid SID] [--session NNN [--remember]] [--record] [--dry-run]
+                               [--allocator] [--sid SID] [--session NNN [--remember]] [--record] [--dry-run]
                                [--model anthropic/M] [--variant LEVEL]   (Claude Code targets: switch first)
     oc.sh steer --manager [NNN | NNN-x | cc-… | ses_… | current | primary] --file steer.md (--asks | --rules [--under …])
                                [--session NNN[-x]] [--record] [--queue] [--dry-run]
@@ -15,7 +15,7 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
      prefix is accepted)
   3. prints its status: busy → 'read at the worker's return' · idle → 'read now'
   4. composes the message in the label grammar (LABEL_HEAD … LABEL_TAIL; the sender from the caller's own session,
-     oc_managers.caller_identity, never from a flag). `rules` carries authority; `writes` (--asks) is any other
+     oc_managers.caller_identity, except --allocator's fixed identity). `rules` carries authority; `writes` (--asks) is any other
      message, assuming nothing about it (a question, information, an answer, an acknowledgement):
        a Manager --rules             `Dan rules: ‹text› (relayed by Manager-Session-NNN)`  (an actual ruling of Dan's)
        a Manager --rules --under X   `Manager-Session-NNN rules, under [ap:X]: ‹text› (from Manager-Session-NNN, not
@@ -27,7 +27,9 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
                                      steer "[ap:P]" --sid cc-…)`  (--rules: only into its own helper)
        a Manager's fork              `session ‹id› writes: …`; its --rules relays Dan's ruling as its Manager does
        any other session             `session ‹id› writes: …`; its --rules is refused (only a Manager relays Dan's)
-       no session id (a terminal)    `Dan rules|writes: … (relayed by Manager-Session-NNN)`
+        no session id (a terminal)    `Dan rules|writes: … (relayed by Manager-Session-NNN)`
+        --allocator (any caller)     `Seat allocator writes: … (from Seat allocator, not Dan)` (no reply route;
+                                      --rules refused; send stamp sender `allocator`, sender_kind `allocator`)
      The parse also reads the older non-ruling verb `asks` (histories and records written before `writes`).
      NNN from --session, else scripts/.oc_config.json → manager_session, else a prompt (never a guess). A worker
      target's message gets no reply clause from a Manager (a worker reaches no Manager). A conversation known not to
@@ -163,12 +165,13 @@ OWNER_REMINDER = (   # a steer from the owner of the worker's contract (its Cond
 )
 
 # The label grammar, one parse for every reader (the Manager App, oc_history.queued_origin): a message opens with
-# LABEL_HEAD and ends with LABEL_TAIL (compose). `sender` is one of oc_managers.identity_of's labels. The verb is
+# LABEL_HEAD and ends with LABEL_TAIL (compose). `sender` is one of oc_managers.identity_of's labels or Seat allocator. The verb is
 # `rules` (authority) or WRITES (any other message: it assumes nothing about what the message is); the parse also
 # reads `asks`, the older spelling of the same non-ruling verb, so earlier histories and records still read.
 WRITES = "writes"
+ALLOCATOR_SENDER = "Seat allocator"
 SENDER_PATTERN = (r"Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
-                  r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+")
+                  r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+|Seat allocator")
 LABEL_HEAD = re.compile(rf"^(?:(?P<sender>{SENDER_PATTERN}) (?P<kind>writes|asks|rules)"
                         r"(?:, under (?P<under>\[ap:[A-Z0-9]+\]))?|Dan (?P<dan>writes|asks|rules)): ")
 LABEL_TAIL = re.compile(r"\((?:from (?P<from>.+?), not Dan|relayed by (?P<relay>Manager-Session-\d{3,4}(?:-[a-z])?))"
@@ -223,13 +226,14 @@ def manager_session_and_source(args: argparse.Namespace) -> tuple[str, str]:
 #   id=oc_steer@compose,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one composer of the label grammar (LABEL_HEAD … LABEL_TAIL): sender None → a relay of Dan's, `Dan rules|writes: ‹text› (relayed by Manager-Session-NNN[; reply with …])`; else the sender speaking for itself, `SENDER writes|rules[, under [ap:X]]: ‹text› (from SENDER, not Dan[; reply with …])`. `rules` is a ruling; `writes` is any other message and assumes nothing about it. One space before the suffix for a one-line body, a blank line for a multi-line one; a worker target's reminder line sits just before the suffix.,
+#   comment=The one composer of LABEL_HEAD … LABEL_TAIL: sender None relays Dan; otherwise SENDER speaks for itself. Seat allocator writes: has the fixed suffix (from Seat allocator, not Dan) with no reply route; voice selects it for --allocator and run refuses --rules. Existing sender and ruling labels keep their bytes. One space before a one-line suffix or a blank line for a multi-line body; a worker reminder sits just before the suffix.,
 # ]
 def compose(text: str, rules: bool, nnn: str | None, worker_reminder: bool = False, *, sender: str | None = None,
             under: str | None = None, reply: str | None = None, reminder: str | None = None) -> str:
     """One message in the label grammar. `sender` None: Dan's word relayed by Manager-Session-`nnn`; else that sender's
     own (`under`: the delegation a Manager rules under). `rules` False: WRITES, a message of any kind (a question,
-    information, an answer), never a ruling. `reply`: the oc.sh line that reaches the sender."""
+    information, an answer), never a ruling. Seat allocator is its own sender with no reply route.
+    `reply`: the oc.sh line that reaches any other sender."""
     verb = "rules" if rules else WRITES
     route = f"; reply with {reply}" if reply else ""
     if sender is None:
@@ -265,12 +269,44 @@ def identify() -> dict:
     return oc_managers.caller_identity()
 
 
-def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = None, *, to_worker: bool = False) -> dict:
+STEER_KINDS = {"rules": "relay", "writes": "steer", "asks": "question"}
+"""A composed label's verb → the send kind (contract [ap:CLOD2S] §1c), read off the message this script composed."""
+
+
+# @beacon[
+#   id=oc_steer@steer_stamp,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The send stamp of one steer: LABEL_HEAD rules → relay, writes → steer, asks → question; no label → null. Seat allocator's composed label stamps sender allocator and sender_kind allocator independently of the calling session; every other sender keeps its caller identity. Carried in OpenCode metadata and capable Claude receipts; a stamp problem warns once and never stops the steer.,
+# ]
+def steer_stamp(message: str, who: dict | None) -> dict:
+    import oc_stamp
+    m = LABEL_HEAD.match(message or "")
+    kind = STEER_KINDS.get((m.group("kind") or m.group("dan")) if m else None)
+    if m and m.group("sender") == ALLOCATOR_SENDER:
+        sender, sender_kind = "allocator", "allocator"
+    else:
+        try:
+            sender, sender_kind = oc_stamp.sender_of(who if who is not None else identify())
+        except Exception:  # noqa: BLE001 — who sent it is telemetry; it never stops a steer
+            sender, sender_kind = "terminal", "unknown"
+    stamp, warnings = oc_stamp.send_stamp(kind=kind, sender=sender, sender_kind=sender_kind)
+    if line := oc_stamp.warning_line(warnings, "send stamp"):
+        print(line, flush=True)
+    return stamp
+
+
+def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = None, *, to_worker: bool = False,
+          allocator: bool = False) -> dict:
     """How a program steer from this caller is labelled → {sender, under, reply, reminder, kind} for compose. A Manager
     (or a caller with no session id, or a Manager's fork) relays Dan's ruling with --rules alone; a Manager's --asks and
     --rules --under are its own; any other known sender speaks for itself. A worker target gets no reply route to a
     Manager (a worker reaches no Manager), and an owner's reminder line from its Conductor or lead. Any other session
-    (one known only by its id included) speaks for itself and never relays Dan's ruling."""
+    (one known only by its id included) speaks for itself and never relays Dan's ruling.
+    --allocator always speaks as Seat allocator, with no delegation or reply route, regardless of caller."""
+    if allocator:
+        return {"sender": ALLOCATOR_SENDER, "under": None, "reply": None, "reminder": WORKER_REMINDER,
+                "kind": f"{ALLOCATOR_SENDER} {WRITES} · its own, not Dan's"}
     kind = oc_managers.kind_of(who)
     fork = kind == "session" and bool((who or {}).get("fork"))   # a Manager's fork acts as its Manager
     relays = (kind in ("manager", "unknown") or fork) and rules and not under
@@ -670,20 +706,22 @@ def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | No
 #   id=oc_steer@claude_send,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Delivers one steer to a Claude session whose gate is open: host resume first when its process ended, a planned --model/--variant switch (verified by readback), then one exact Send confirmed by Claude's echo (oc_claude.deliver; a lost reply reads the receipt, never resends).,
+#   comment=Delivers one steer to a Claude session whose gate is open: host resume first when its process ended, a planned --model/--variant switch (verified by readback), then one exact Send confirmed by Claude's echo (oc_claude.deliver, with the caller's send stamp when the host takes it, and the caller's only_if_idle passed through: oc_ask's question; a lost reply reads the receipt, never resends).,
 # ]
 def claude_send(host, eid: str, verdict: str, record: dict, message: str, *, changes: dict | None = None,
-                out=print) -> dict:
+                out=print, stamp: dict | None = None, only_if_idle: bool = False) -> dict:
     """One delivery: `resume` → host resume (same conversation, same id) and wait until ready; `changes` (a planned
     model/effort switch) → oc_claude.apply_switch, verified by readback; then oc_claude.deliver (one host Send with a
-    fresh message UUID, observed until Claude echoes it). Raises oc_backend.SeatError."""
+    fresh message UUID, observed until Claude echoes it; `only_if_idle` as oc_claude.deliver takes it). Raises
+    oc_backend.SeatError (oc_backend.SeatBusy when an only-if-idle Send is refused)."""
     if verdict == "resume":
         out(f"↻ {eid}: its process had ended; the host resumes the same conversation (same id) …")
         host.call("resume", execution_id=eid)
         record = oc_claude.wait_ready(host, eid, out=out)
     if changes:
         record = oc_claude.apply_switch(host, eid, record, changes, why="oc_steer", out=out)
-    return oc_claude.deliver(host, eid, record["generation"], message, out=out)
+    return oc_claude.deliver(host, eid, record["generation"], message, out=out, stamp=stamp,
+                             **({"only_if_idle": True} if only_if_idle else {}))
 
 
 def _host_refused_busy(e: oc_backend.SeatError) -> bool:
@@ -707,7 +745,7 @@ def claude_quota(host, record) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with the target generation's account quota and exact receipts; only confirmed Conductor delivery supersedes a halted card. The message is labelled by voice (the caller's true sender) and a --rules the caller may not give here is refused before anything is sent. A queue watch ending during a host gap reports UNKNOWN (exit 5), nothing sent, never a false worker failure. A sent steer prints the one wake line. `manager` (run_manager, its rules already applied) carries a Manager target's message, header and record home.,
+#   comment=Steer with the target generation's account quota and exact receipts; only confirmed Conductor delivery supersedes a halted card. voice selects the caller or --allocator's fixed sender; forbidden --rules is refused before sending. A queue watch ending during a host gap reports UNKNOWN (exit 5), nothing sent, never a false worker failure. A sent steer prints the one wake line. manager carries its already-checked message header and record home.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
@@ -716,7 +754,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     role = str(record.get("role") or "?")
     is_worker = not manager and (role in oc_backend.SEAT_ROLES
                                  or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS)
-    v = voice(who, args.rules, nnn, getattr(args, "under", None), to_worker=is_worker)
+    v = voice(who, args.rules, nnn, getattr(args, "under", None), to_worker=is_worker,
+              allocator=getattr(args, "allocator", False))
     message = manager["message"] if manager else compose(text, args.rules, nnn,
                                                          worker_reminder=is_worker and not args.no_reminder,
                                                          sender=v["sender"], under=v["under"], reply=v["reply"],
@@ -825,6 +864,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
 
     deadline = time.monotonic() + args.max
     waited_from = time.monotonic()
+    send_stamp = steer_stamp(message, who) if oc_claude.host_send_stamps(host) else None
     if verdict == "wait":
         print(f"⏳ --queue: held HERE (never in a hidden host queue) until its own turn ends; watching up to "
               f"{args.max:.0f}s. Ctrl-C = nothing sent.")
@@ -843,7 +883,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             verdict, reason, record = got
             status = f"mid-turn → sent when its turn ended (--queue, {time.monotonic() - waited_from:.0f}s)"
         try:
-            receipt = claude_send(host, eid, verdict, record, message, changes=changes)
+            receipt = claude_send(host, eid, verdict, record, message, changes=changes, stamp=send_stamp)
             break
         except oc_backend.SeatError as e:
             if _host_refused_busy(e) and args.queue:
@@ -866,7 +906,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
 
     if verdict == "steer":
         try:
-            receipt = oc_claude.steer(host, eid, record["generation"], message, budget=args.deliver_wait)
+            receipt = oc_claude.steer(host, eid, record["generation"], message, budget=args.deliver_wait,
+                                      stamp=send_stamp)
         except oc_backend.SeatError as e:
             print(f"❌ {e}")
             print("NOT confirmed. Inspect `oc.sh seat info " + eid + "` before retrying; do not send twice blindly.")
@@ -984,10 +1025,15 @@ async def record_steer(program: str | None, short: str, row: dict | None, sid: s
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve and send a steer on either backend, labelled with the caller's true sender (identify): a Manager or a caller with no session id is stamped as before (--session, else the config, verified); any other known session speaks for itself, its --session ignored, its --rules checked (rules_refusal: only a Manager, its fork or a caller with no session id relays Dan's ruling; any other session's --rules is refused). A Manager target (--manager, bare = the Manager on duty, or a --sid that is one) goes to run_manager and its rules. Record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed delivery to its Conductor; a confirmed delivery prints the one wake line.,
+#   comment=Resolve and send on either backend: --allocator speaks as Seat allocator without a Manager stamp and refuses --rules in one line before I/O. Without it caller labels and ruling rights stay unchanged. Manager targets use run_manager's existing routing rules. Record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed Conductor delivery; confirmed delivery prints the one wake line.,
 # ]
 async def run(args: argparse.Namespace) -> int:
-    """Relay/confirm on either backend; record failures never redeliver, and only confirmed Conductors stamp a resume."""
+    """Relay/confirm on either backend; --allocator never relays Dan or needs a Manager stamp.
+    Record failures never redeliver, and only confirmed Conductors stamp a resume."""
+    allocator = getattr(args, "allocator", False)
+    if allocator and args.rules:
+        print("REFUSED: --allocator cannot use --rules; the Seat allocator never speaks for Dan. Nothing sent.")
+        return 1
     switching = bool(getattr(args, "model", None) or getattr(args, "variant", None))
     if switching and args.sid and not is_claude_handle(args.sid):
         print("❌ --model/--variant are not implemented yet for OpenCode sessions; nothing sent.")
@@ -1007,7 +1053,9 @@ async def run(args: argparse.Namespace) -> int:
         if refusal:
             print(f"REFUSED: {refusal}. Nothing sent.")
             return 1
-    if kind in ("manager", "unknown") or (kind == "session" and args.rules and who.get("fork")):
+    if allocator:
+        nnn = None
+    elif kind in ("manager", "unknown") or (kind == "session" and args.rules and who.get("fork")):
         if kind == "session" and args.session is None and who.get("stamp"):
             args.session = who["stamp"]   # a Manager's fork relays Dan's ruling as its own Manager
         nnn, source = manager_session_and_source(args)
@@ -1041,15 +1089,21 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=A Manager conversation as the target (--manager NNN | NNN-x | cc-… | ses_…, bare --manager or `current` = the Manager on duty through oc_managers.current_target, its warnings (several inboxes) in the header, `primary` = the current primary itself, never the inbox, or a --sid that is one): Dan's rules through oc_managers.steer_rule on the state `oc.sh managers` prints, a refusal naming the command to steer the current Manager instead. A Manager sender is its verified stamp; any known non-Manager (a Conductor, a worker, lead seat or helper, a Manager's fork, a session known only by its id) speaks for itself with a sub-session's rights, never rules (`SENDER writes:`), at most MANAGER_CAP characters, never with a borrowed --session, and is always recorded (a worker, lead seat or helper under its own socket; a Conductor in its program's 📁 Working notes; else its socket, else the target's Dock). The message labelled as the sender's (never Dan's), a closed target told to reopen first; then the ordinary delivery on either backend, --record in the target session's Dock.,
+#   comment=Manager targets retain shared current/inbox/primary routing and delivery; --allocator uses non-Manager automation rights without borrowing a caller stamp while retaining the caller's record home and its fixed Seat allocator label.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None) -> int:
     """One session steering a Manager: rules first (nothing sent on a refusal), then run_claude / run_opencode.
-    `who`: the caller's identity when already read; `stamp`: a Manager sender's verified (number, source)."""
+    `who`: the caller's identity when already read; `stamp`: a Manager sender's verified (number, source).
+    --allocator is automation, not the calling Manager: use the existing
+    non-Manager target rights without a Manager sender stamp. Keep the actual
+    caller for record placement; all other callers retain their old policy.
+    """
     state = await oc_managers.manager_state(who=who)
     who = state["caller"]
-    non = oc_managers.kind_of(who) in oc_managers.NON_MANAGER
+    allocator = getattr(args, "allocator", False)
+    non = allocator or oc_managers.kind_of(who) in oc_managers.NON_MANAGER
+    caller_label = ALLOCATOR_SENDER if allocator else who.get("label", "the caller")
     under = getattr(args, "under", None)
 
     def refused(line: str, target: str | None = None, instead: str | None = None, sender: str | None = None) -> int:
@@ -1057,7 +1111,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         to = (f"Manager-Session-{target}" if target else "the current primary" if primary
               else "the Manager on duty" if current else handle)
         print(f"STEER → {to}"
-              + (f"   from Manager-Session-{sender}" if sender else f"   from {who['label']}" if non else ""))
+              + (f"   from Manager-Session-{sender}" if sender else f"   from {caller_label}" if non else ""))
         print(f"REFUSED: {line}. Nothing sent.")
         if instead:
             print(f"Steer the current Manager (Manager-Session-{instead}) instead:\n  "
@@ -1069,10 +1123,10 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     sender = note = None
     warnings: list[str] = []
     if non:
-        if args.session is not None:
+        if args.session is not None and not allocator:
             return refused(oc_managers.sender_identity(state, args.session, "--session")[1])
         if under:
-            return refused(f"--under is a Manager's own ruling under a recorded delegation; {who['label']} is not "
+            return refused(f"--under is a Manager's own ruling under a recorded delegation; {caller_label} is not "
                            "a Manager")
     else:
         nnn, source = stamp or manager_session_and_source(args)
@@ -1088,15 +1142,16 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         warnings = duty.get("warnings") or []
     else:
         tid, conv, why = oc_managers.resolve_target(state, handle)
-    rule = oc_managers.steer_rule(state, sender, tid, who=who if non else None) if tid and (sender or non) else None
+    policy_who = {"kind": "session"} if allocator else who
+    rule = oc_managers.steer_rule(state, sender, tid, who=policy_who if non else None) if tid and (sender or non) else None
     if rule is None or not rule["allowed"]:
         return refused(why if not tid else note if rule is None else rule["why"], tid,
                        rule and rule["instead"], sender)
     if non and args.rules:
-        return refused(f"{who['label']} never rules a Manager, so send it as a message (--asks): rulings come from "
+        return refused(f"{caller_label} never rules a Manager, so send it as a message (--asks): rulings come from "
                        "Dan, through a Manager", tid)
     if non and len(text) > MANAGER_CAP:
-        return refused(f"the message is {len(text):,} characters, and one from {who['label']} to a Manager is at most "
+        return refused(f"the message is {len(text):,} characters, and one from {caller_label} to a Manager is at most "
                        f"{MANAGER_CAP:,}: put the detail in a node and pass its handle", tid)
     if note:
         print(note)
@@ -1108,7 +1163,8 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     reopen = (f"You are sub-session {tid}, and your page {t['page']['page']} is 🔚 closed. Reopen it first (its "
               "leading 🔚 back to 🟢 with node.update_emoji, as SUB-SESSIONS [ap:M8T0EO] says), then proceed."
               if rule["reopen"] else None)
-    origin = (f"{who['label']} ({who['kind']}, not a Manager)" if non
+    origin = (f"{ALLOCATOR_SENDER} (automation, not Dan)" if allocator else
+              f"{who['label']} ({who['kind']}, not a Manager)" if non
               else f"Manager-Session-{sender} ({oc_managers.role_of(oc_managers.classify(state, sender))})")
     header = [f"Manager: Manager-Session-{tid} ({oc_managers.role_of(t)}) ← {origin}",
               f"rule: {rule['why']}"] + ([f"conversation: {why}"] if why else []) + [f"⚠️  {w}" for w in warnings]
@@ -1126,7 +1182,12 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         else:
             record_parent, record_where = await manager_record_home(state, t)
         header.append(f"record: in {record_where}" + (" (always, from a non-Manager sender)" if non else ""))
-    if non:
+    if allocator:
+        v = voice(who, False, None, allocator=True)
+        message = compose(f"{reopen}\n\n{text}" if reopen else text, False, None, sender=v["sender"])
+        kind = v["kind"]
+        record_name = f"📨 Steer · for Manager-Session-{tid} · from {ALLOCATOR_SENDER} · {today()}"
+    elif non:
         message = compose_manager(text, False, None, label=who["label"], reply=who.get("reply"))
         kind, record_name = (f"{who['label']} {WRITES} · its own, not Dan's",
                              f"📨 Steer · for the Manager (Manager-Session-{tid}) · from {who['label']} · {today()}")
@@ -1174,7 +1235,7 @@ async def manager_record_home(state: dict, target: dict) -> tuple[str | None, st
 #   id=oc_steer@run_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One OpenCode delivery: status and when it will be read, the message labelled by voice (a --rules the caller may not give here refused), worker rules (idle refused unless --force, reminder, record under its socket; a Conductor steer's record in 📁 Working notes), POST prompt (steer, or --queue) confirmed by its msg_ id; a delivered Conductor steer stamps a halted card. `manager` as in run_claude.,
+#   comment=One OpenCode delivery: status and when it will be read, voice's caller label or fixed Seat allocator sender, existing ruling and worker rules, and the same record homes. POST prompt carries the matching send stamp and is confirmed by its own msg_ id; a delivered Conductor steer stamps a halted card. manager is as in run_claude.,
 # ]
 async def run_opencode(args: argparse.Namespace, session: dict, short: str, row: dict | None, text: str,
                        nnn: str | None, manager: dict | None = None, who: dict | None = None) -> int:
@@ -1182,7 +1243,8 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
     sid = session["id"]
     is_worker = not manager and is_worker_session(session)
     md = session.get("metadata") or {}
-    v = voice(who, args.rules, nnn, getattr(args, "under", None), to_worker=is_worker)
+    v = voice(who, args.rules, nnn, getattr(args, "under", None), to_worker=is_worker,
+              allocator=getattr(args, "allocator", False))
     message = manager["message"] if manager else compose(text, args.rules, nnn,
                                                          worker_reminder=is_worker and not args.no_reminder,
                                                          sender=v["sender"], under=v["under"], reply=v["reply"],
@@ -1259,7 +1321,7 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
         print("DRY RUN — nothing sent, nothing written.")
         return 0
 
-    code, item = oc_prompt(sid, message, delivery=delivery)
+    code, item = oc_prompt(sid, message, delivery=delivery, metadata={"stamp": steer_stamp(message, who)})
     mid = item.get("id") if isinstance(item, dict) else None
     print(f"POST /api/session/{sid[:12]}…/prompt ({delivery}) → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
     if code != 200 or not mid:
@@ -1301,7 +1363,9 @@ def main() -> None:
     kind.add_argument("--asks", "--writes", action="store_true",
                       help="a message that is not a ruling (a question, information, an answer, an acknowledgement), "
                            "labelled as the sender's and assuming nothing about it: 'Manager-Session-‹yours› writes:', "
-                           "'Conductor -NNN of [ap:P] writes:', 'worker on [ap:S] writes:'")
+                            "'Conductor -NNN of [ap:P] writes:', 'worker on [ap:S] writes:'")
+    ap.add_argument("--allocator", action="store_true",
+                    help="speak as Seat allocator, not Dan, from any caller; no reply route; never with --rules")
     ap.add_argument("--under", metavar="[ap:X]", help="with --rules, from a Manager: its own ruling under the "
                                                       "delegation X names, 'Manager-Session-‹yours› rules, under "
                                                       "[ap:X]:' (never Dan's)")

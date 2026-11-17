@@ -492,6 +492,217 @@
       !O.d.querySelector('.g-rcard-star')&&O.g('roots-show').hidden&&O.g('menu-save').hidden&&O.g('roots-title').textContent.startsWith('Recent roots')&&!O.saved.available&&
       ['saved-open','menu-saved','empty-saved'].every(id=>O.g(id).hidden));
     O.g('menu-open').click();fx.saved.status=200;
+    // --- a saved view's note window: ✍️ from the view's frozen trail (every render, root first, the cursor marked) and
+    // RA&S's ✍️ Full, then Save. The Edit Note window is this page's (note-editor.js), so its own two calls are stubbed here;
+    // the frames' fake server never sees them.
+    {
+      const NE=globalThis.opcNoteEditor,VKEY='view:'+R1,M=typeof NOTE_WRITER_BLOCK_MARK==='string'?NOTE_WRITER_BLOCK_MARK:'<<<NOTE-BLOCK>>>';
+      const answer=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
+      const calls={renders:[],writes:[]},realFetch=globalThis.fetch,beforeNote=fx.saved.entries[VKEY]?.note||'';
+      globalThis.fetch=(url,options={})=>{
+        const u=new URL(String(url),location.href),body=options.body?JSON.parse(options.body):null;
+        if(u.pathname==='/api/glimpse/render'){calls.renders.push(body);const markdown=fx.md(body);
+          return Promise.resolve(answer(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-11-02T00:00:00Z',request:body}));}
+        if(u.pathname==='/api/note-writer')return new Promise((resolve,reject)=>{calls.writes.push({body,resolve,reject});
+          options.signal?.addEventListener('abort',()=>reject(new DOMException('The operation was aborted.','AbortError')),{once:true});});
+        return realFetch(url,options);
+      };
+      // This view's trail is ROOT01, then LINKA1 opened from it, at its second entry: each read as a whole parcel, full.
+      // The fixture's rendered heading is each entry's own name (view-history.js nameFrom), so the labels carry it.
+      const requests=[{kind:'parcel',value:{node:'[ap:ROOT01]'},options:{headings_only:false}},
+        {kind:'parcel',value:{node:'[ap:LINKA1]'},options:{headings_only:false}}];
+      const rootName='[ap:ROOT01] 📋 The node called [ap:ROOT01]',linkName='[ap:LINKA1] 📋 The node called [ap:LINKA1]';
+      const item=()=>'===== RENDER 1 of 2 · the root · '+rootName+' =====\n'+fx.md(requests[0])+
+        '\n\n===== RENDER 2 of 2 · opened from it · '+linkName+' · where Dan stopped =====\n'+fx.md(requests[1]);
+      const expected=(mode,existing)=>NE.engine.writerRequest({context:{view:{title:rootName}}},{item:item()},existing,{mode});
+      const reach=async n=>{for(let i=0;i<600&&calls.writes.length<n;i++)await sleep(5);return calls.writes.at(-1);};
+      const answered=(call,text,code=200)=>call.resolve(answer(code,code===200?{schemaVersion:1,text,model:'claude-opus-5-5',effort:'medium',account:'work',seconds:2}:text));
+      const win=()=>document.querySelector('.opc-note-editor'),box=()=>win()?.querySelector('textarea');
+      const openSavedNote=async(v,what)=>{v.hist.saved.show('saved');v.hist.openRoots();
+        await until(()=>!v.g('roots-panel').hidden&&cardOf(v,R1),what+' saved card');
+        act(cardOf(v,R1),'note').click();
+        await until(()=>document.querySelector('.opc-note-editor'),what+' View note window');};
+      const closeWindow=()=>document.querySelector('.opc-note-cancel')?.click();
+      let P2=null;
+      try{
+        // The desktop frame's View page: the window has ✍️ Short / ✍️ Full and RA&S's two new items, and ✍️ Short reads the trail.
+        const D2=await load('desktop');await openSavedNote(D2,'desktop');
+        check('desktop saved view: its note window offers ✍️ Short and ✍️ Full, and RA&S lists them after the two Refine choices',
+          win()?.querySelector('.opc-note-title')?.textContent.startsWith('📝 Note · [ap:ROOT01]')&&win().querySelector('.opc-note-where').textContent.startsWith('Saved view · ')&&
+          win().querySelector('.opc-note-write')?.textContent==='✍️ Short'&&win().querySelector('.opc-note-write-full')?.textContent==='✍️ Full'&&
+          (()=>{const ras=win().querySelector('.opc-note-ras');ras.click();const its=[...win().querySelectorAll('.opc-note-ras-menu [role="menuitem"]')].map(b=>b.firstChild.textContent);ras.click();
+            return JSON.stringify(its)==='["Refine, then Save","After ---, then Save","✍️ Full, then Save","✍️ Short, then Save"]';})()&&
+          calls.renders.length===0);
+        const d0=calls.writes.length,r0=calls.renders.length;
+        win().querySelector('.opc-note-write').click();
+        const shortCall=await reach(d0+1),shortBody=shortCall?.body||{};
+        check('desktop saved view: ✍️ Short posts the two renders of the frozen trail, root first, in trail order, as whole parcels',
+          JSON.stringify(calls.renders.slice(r0))===JSON.stringify(requests));
+        const shortWant=expected('short',''),shortDiff=(a,b)=>{const n=Math.max(a.length,b.length);let at=0;while(at<n&&a[at]===b[at])at++;return at>=n?'same':at+': '+JSON.stringify([a.slice(Math.max(0,at-20),at+60),b.slice(Math.max(0,at-20),at+60)]);};
+        check('…and one POST /api/note-writer with the short View request, the View addition in its system prompt '+JSON.stringify({system:shortDiff(shortBody.system,shortWant.system),user:shortDiff(shortBody.user,shortWant.user)}),
+          JSON.stringify({system:shortBody.system,user:shortBody.user})===JSON.stringify(shortWant)&&
+          shortBody.system.includes(NOTE_WRITER_VIEW_ADDITION)&&shortBody.system.endsWith(NOTE_WRITER_SHORT_ADDITION));
+        check('…its user part carries the View preamble and the two RENDER lines in trail order, the one Dan stopped at marked',
+          shortBody.user.startsWith('===== THE SUBJECT: a View history “'+rootName+'” =====')&&shortBody.user.includes('<subject>\n===== RENDER 1 of 2')&&
+          (()=>{const a=shortBody.user.indexOf('===== RENDER 1 of 2 · the root · '+rootName+' ====='),
+            b=shortBody.user.indexOf('===== RENDER 2 of 2 · opened from it · '+linkName+' · where Dan stopped =====');
+            return a>0&&b>a&&!shortBody.user.includes('<conversation>')&&!shortBody.user.includes('<after>');})());
+        answered(shortCall,M+'\nDesktop block one.\n'+M+'\nDesktop block two.');await sleep(30);
+        const desktopBlocks=[...win().querySelectorAll('.opc-note-block')];
+        check('…its picker shows both blocks, drawn as notes',desktopBlocks.length===2&&desktopBlocks[0].textContent.includes('Desktop block one.')&&desktopBlocks[1].textContent.includes('Desktop block two.'));
+        win().querySelector('.opc-note-picker-cancel').click();closeWindow();await until(()=>!document.querySelector('.opc-note-editor'),'desktop View note closed');
+        // The phone frame's View page: ✍️ Full with the note's own text, then RA&S's ✍️ Full, then Save.
+        const P2x=await load('phone');await openSavedNote(P2x,'phone');P2=P2x;
+        check('phone saved view: its note window offers ✍️ Short and ✍️ Full too',win()?.querySelector('.opc-note-write')?.textContent==='✍️ Short'&&
+          win().querySelector('.opc-note-write-full')?.textContent==='✍️ Full');
+        const p0=calls.writes.length,r1=calls.renders.length;
+        box().value='my own words';box().dispatchEvent(new Event('input',{bubbles:true}));
+        win().querySelector('.opc-note-write-full').click();
+        const fullCall=await reach(p0+1),fullBody=fullCall?.body||{};
+        check('phone saved view: ✍️ Full posts the full View request, the note’s text as Dan’s existing text, and the same trail renders',
+          JSON.stringify({system:fullBody.system,user:fullBody.user})===JSON.stringify(expected('full','my own words'))&&
+          fullBody.user.includes('<existing-note>\nmy own words\n</existing-note>')&&!fullBody.system.includes('THIS TIME: SHORT SUMMARIES')&&
+          JSON.stringify(calls.renders.slice(r1))===JSON.stringify(requests));
+        answered(fullCall,M+'\nPhone block one.\n'+M+'\nPhone block two.');await sleep(30);
+        check('…its picker shows the blocks',[...win().querySelectorAll('.opc-note-block')].length===2);
+        win().querySelector('.opc-note-picker-cancel').click();
+        // RA&S's ✍️ Full, then Save: the window closes at once and the joined blocks become the saved view's note.
+        const seen=[],off=NE.subscribe((key,status)=>{if(key===VKEY)seen.push(status);});
+        const w0=calls.writes.length;
+        win().querySelector('.opc-note-ras').click();
+        const writeItem=win().querySelector('.opc-note-ras-write-full');
+        check('the saved view’s RA&S menu lists ✍️ Full, then Save',!!writeItem);
+        writeItem.click();
+        check('✍️ Full, then Save closes the saved view’s window at once and marks its card pending '+JSON.stringify({status:NE.status(VKEY),pending:NE.pending()}),
+          !document.querySelector('.opc-note-editor')&&NE.status(VKEY)==='pending'&&JSON.stringify(NE.pending())===JSON.stringify([VKEY])&&
+          JSON.parse(localStorage.getItem('opc_note_draft_v1:'+VKEY)||'null')?.text==='my own words');
+        const rasCall=await reach(w0+1);answered(rasCall,M+'\nSaved block one.\n'+M+'\nSaved block two.');
+        await until(()=>fx.saved.entries[VKEY]?.note==='Saved block one.\n\n---\n\nSaved block two.','the saved view’s note written');
+        off();
+        const posted=fx.saved.log.filter(r=>r.method==='POST').at(-1)?.body?.set?.[VKEY];
+        check('…and every block is saved as the saved view’s own note, joined by --- lines, through the view-saved kind '+(seen.join('|')||'no status'),
+          seen.join('|')==='pending|done'&&JSON.stringify(posted)==='{"text":"Saved block one.\\n\\n---\\n\\nSaved block two."}'&&!localStorage.getItem('opc_note_draft_v1:'+VKEY));
+        // Refine on a View note reads nothing: no render request, today's no-context NOTE MODE request.
+        const realCore=globalThis.opcRefineCore,held=[];
+        localStorage.setItem('refine_anthropic_api_key','sk-test');
+        globalThis.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>held.push({options,resolve,reject}))};
+        try{
+          P2.hist.closeRoots();await openSavedNote(P2,'phone refine');
+          const r2=calls.renders.length,w2=calls.writes.length;
+          box().value='refine this note';box().dispatchEvent(new Event('input',{bubbles:true}));
+          win().querySelector('.opc-note-refine').click();
+          await until(()=>held.length,'the View note’s Refine');
+          const want=realCore.buildRequest({transcription:'refine this note',history:'',dictionaryTerms:[],draftBefore:'',draftAfter:'',
+            parts:{system:REFINE_DEFAULT_SYSTEM_PROMPT,context:REFINE_DEFAULT_CONTEXT_PREAMBLE,transcription:REFINE_DEFAULT_TRANSCRIPTION_PREAMBLE,finalfence:REFINE_DEFAULT_FINAL_FENCE},
+            ...realCore.noteContext({kind:'session'})}).user;
+          check('Refine on a saved view’s note sends no render request: its renders are ✍️’s subject, and its request is today’s no-context NOTE MODE one',
+            calls.renders.length===r2&&calls.writes.length===w2&&held[0].options.user===want&&held[0].options.user.includes('===== NOTE MODE')&&
+            /no conversation context/.test(win().querySelector('.opc-note-status').textContent));
+          held[0].resolve({text:'Refined saved note.'});await sleep(20);
+          check('…and its result replaces the note as any Refine does',box().value==='Refined saved note.');
+        }finally{globalThis.opcRefineCore=realCore;localStorage.removeItem('refine_anthropic_api_key');}
+        closeWindow();await until(()=>!document.querySelector('.opc-note-editor'),'refine window closed');
+      }finally{globalThis.fetch=realFetch;}
+      await P2?.saved?.set?.(VKEY,{text:beforeNote});
+      await until(()=>fx.saved.entries[VKEY]?.note===beforeNote,'the saved view’s note put back');
+    }
+    // --- a long note folds to about three lines with its own ▸ more / ▾ less; a note of three lines shows whole with none
+    // (phone and desktop, Recent roots and ★ Saved). The expander opens only its own card, never picks it or starts a note
+    // edit, stays open through a repaint, and changes nothing stored.
+    {
+      const L1='node:ap:FOLDL1',L2='node:ap:FOLDL2',S1='node:ap:FOLDS1';
+      const longText=n=>'## Why view '+n+' matters\n\n'+Array.from({length:10},(_,i)=>'- point '+(i+1)+' of a long summary').join('\n')+'\n\nFOLDEND '+n;
+      const notes={[L1]:longText(1),[L2]:longText(2),[S1]:'one line\ntwo lines\nthree lines'};
+      for(const [key,note] of Object.entries(notes)){
+        fx.roots.handle('POST',{op:'visit',key,root:{handle:'[ap:'+key.slice(8)+']',how:'node'}});
+        fx.roots.handle('POST',{op:'note',key,note});
+      }
+      const fold=(v,key)=>{
+        const c=cardOf(v,key),note=c?.querySelector('.g-rcard-note'),text=note?.querySelector('.g-rcard-note-text'),more=c?.querySelector(':scope > .g-rcard-more');
+        return {state:note?.dataset.fold||'',more:more?.textContent||'',expanded:more?.getAttribute('aria-expanded')||'',after:!!more&&more.previousElementSibling===note,
+          clipped:!!text&&text.scrollHeight>text.clientHeight+1,lines:text?Math.round(text.clientHeight/parseFloat(v.w.getComputedStyle(text).lineHeight)*100)/100:0,
+          words:!!text?.textContent.includes('FOLDEND')};
+      };
+      for(const embed of ['phone','desktop']){
+        const v=await load(embed);v.hist.saved.show('all');await v.hist.readOuter();v.hist.openRoots();
+        await until(()=>cardOf(v,L1)&&cardOf(v,L2)&&cardOf(v,S1),embed+' fold cards');
+        const l1=fold(v,L1),s1=fold(v,S1);
+        check(embed+': a long Recent-root note shows about three lines, faded, with ▸ more under it '+JSON.stringify(l1),
+          l1.state==='closed'&&l1.more==='▸ more'&&l1.expanded==='false'&&l1.after&&l1.clipped&&l1.lines>2.5&&l1.lines<=3.2&&l1.words&&
+          (s=>String(s.maskImage||s.webkitMaskImage||'').includes('gradient'))(v.w.getComputedStyle(cardOf(v,L1).querySelector('.g-rcard-note-text'))));
+        check(embed+': a note of three lines shows whole as before, with no expander '+JSON.stringify(s1),s1.state===''&&!s1.more&&!s1.clipped&&s1.lines>2.5);
+        const renders=fx.renders.length,trail=handles(v);
+        cardOf(v,L1).querySelector('.g-rcard-more').click();
+        const open1=fold(v,L1),closed2=fold(v,L2);
+        check(embed+': ▸ more opens that note whole in place (▾ less) and only that card; the card is not picked and no note edit starts '+JSON.stringify({open1,closed2}),
+          open1.state==='open'&&open1.more==='▾ less'&&open1.expanded==='true'&&!open1.clipped&&open1.lines>8&&closed2.state==='closed'&&closed2.clipped&&
+          !v.g('roots-panel').hidden&&fx.renders.length===renders&&handles(v)===trail&&!document.querySelector('.opc-note-editor')&&!v.g('roots-list').querySelector('textarea'));
+        v.g('roots-filter').dispatchEvent(new v.w.Event('input'));
+        check(embed+': a repaint of the list keeps that card open and the other folded',fold(v,L1).state==='open'&&fold(v,L2).state==='closed');
+        cardOf(v,L1).querySelector('.g-rcard-more').click();
+        check(embed+': ▾ less folds it again; the stored note is unchanged',fold(v,L1).state==='closed'&&fold(v,L1).more==='▸ more'&&
+          fx.roots.db.roots.find(r=>r.key===L1).note===notes[L1]);
+        if(embed==='phone')await v.hist.saved.star(L1);
+        await until(()=>fx.saved.entries['view:'+L1],'fold view saved');
+        v.hist.saved.show('saved');await until(()=>cardOf(v,L1)?.dataset.saved==='true',embed+' saved fold card');
+        const sv=fold(v,L1);
+        check(embed+': its ★ Saved card folds the same way '+JSON.stringify(sv),sv.state==='closed'&&sv.more==='▸ more'&&sv.clipped&&sv.words);
+        cardOf(v,L1).querySelector('.g-rcard-more').click();
+        check(embed+': ▸ more on a saved card opens its note without opening the saved view',fold(v,L1).state==='open'&&!v.g('roots-panel').hidden&&handles(v)===trail&&fx.renders.length===renders);
+        v.hist.saved.show('all');v.hist.closeRoots();
+      }
+      delete fx.saved.entries['view:'+L1];fx.saved.rev++;
+    }
+    // --- a handle in a card's note is live (data-opc-handles inside the panel's data-opc-no-handles), as everywhere else in
+    // View: tinted; a tap opens it in View as an entry of the root on screen (the panel closed, as any handle tapped in View)
+    // and never picks the card or opens the saved view; a hold or right-click opens its menu; a tap on the note's plain words
+    // still picks the card. Recent roots and ★ Saved, phone and desktop.
+    {
+      const N1='node:ap:NOTEH1',R0='[ap:HROOT1]',H2='[ap:HNOTE2]';
+      fx.roots.handle('POST',{op:'visit',key:N1,root:{id:1,handle:'[ap:NOTEH1]',how:'node'}});  // an id: a pick reads it back
+      fx.roots.handle('POST',{op:'note',key:N1,note:'Next: '+H2+' and 1edcc8a7.'});
+      const tint=(v,node)=>{v.w.opcHandleLinks.flush();return [...v.w.CSS.highlights.get('opc-handle')].filter(r=>node.contains(r.startContainer)).length;};
+      const at=(v,node,token)=>{const walker=v.d.createTreeWalker(node,v.w.NodeFilter.SHOW_TEXT);
+        for(let n=walker.nextNode();n;n=walker.nextNode()){const i=n.data.indexOf(token);if(i<0)continue;
+          const r=v.d.createRange();r.setStart(n,i);r.setEnd(n,i+token.length);const b=r.getClientRects()[0];return {x:b.left+b.width/2,y:b.top+b.height/2};}
+        return null;};
+      const fire=(v,p,type,kind)=>{const init={bubbles:true,cancelable:true,composed:true,clientX:p.x,clientY:p.y,pointerId:1,isPrimary:true,pointerType:kind,button:type==='contextmenu'?2:0,buttons:type==='pointerdown'?1:0};
+        v.d.elementFromPoint(p.x,p.y).dispatchEvent(type==='click'||type==='contextmenu'?new v.w.MouseEvent(type,init):new v.w.PointerEvent(type,init));};
+      const tap=(v,p,kind)=>{fire(v,p,'pointerdown',kind);fire(v,p,'pointerup',kind);fire(v,p,'click',kind);};
+      const now=v=>v.hist.state.entries[v.hist.state.cursor]?.handle,rootOf=v=>v.hist.state.entries[0]?.handle;
+      for(const embed of ['phone','desktop']){
+        const v=await load(embed),kind=embed==='phone'?'touch':'mouse';
+        const fresh=async(show)=>{await v.api.openHandle(R0);await settled(v);await flushed(v);v.hist.saved.show(show);await v.hist.readOuter();v.hist.openRoots();
+          await until(()=>cardOf(v,N1)&&(show==='all'||cardOf(v,N1).dataset.saved==='true'),embed+' '+show+' note-handle card');await sleep(80);};
+        await fresh('all');
+        const note=()=>cardOf(v,N1).querySelector('.g-rcard-note-text');
+        check(embed+': a Recent-root card note\'s two handles are tinted, nothing else on its card',note().hasAttribute('data-opc-handles')&&tint(v,note())===2&&tint(v,cardOf(v,N1))===2);
+        tap(v,at(v,note(),H2),kind);await sleep(60);await settled(v);
+        check(embed+': a tap on a handle in the note opens it in View as an entry of the root on screen, the panel closed, the card never picked '+JSON.stringify({root:rootOf(v),now:now(v)}),
+          now(v)===H2&&rootOf(v)===R0&&v.g('roots-panel').hidden);
+        await fresh('all');
+        if(kind==='touch'){const p=at(v,note(),H2);fire(v,p,'pointerdown',kind);await sleep(520);fire(v,p,'pointerup',kind);fire(v,p,'click',kind);}
+        else fire(v,at(v,note(),H2),'contextmenu',kind);
+        await sleep(30);const menu=v.d.querySelector('.opc-handle-menu');
+        check(embed+': a '+(kind==='touch'?'press-and-hold':'right-click')+' on it opens its handle menu, the panel still open, the card not picked',
+          menu?.dataset.handle===H2&&!v.g('roots-panel').hidden&&rootOf(v)===R0&&now(v)===R0);
+        v.w.opcHandleLinks.closeMenu();
+        tap(v,at(v,note(),'Next:'),kind);
+        await sleep(30);await v.hist.settled();  // the pick reads its trail first, after the queued writes
+        for(let i=0;i<400&&rootOf(v)!=='[ap:NOTEH1]';i++)await sleep(5);await settled(v);
+        check(embed+': a tap on the note\'s plain words still picks the card, as before '+JSON.stringify({root:rootOf(v),last:fx.roots.log.at(-1)?.op}),
+          rootOf(v)==='[ap:NOTEH1]'&&v.g('roots-panel').hidden);
+        if(embed==='phone')await v.hist.saved.star(N1);
+        await until(()=>fx.saved.entries['view:'+N1],'note-handle view saved');
+        await fresh('saved');
+        check(embed+': its ★ Saved card\'s note is live the same way',tint(v,note())===2);
+        tap(v,at(v,note(),'1edcc8a7'),kind);await sleep(60);await settled(v);
+        check(embed+': a tap on a handle in a saved card\'s note opens it in View and never opens the saved view '+JSON.stringify({root:rootOf(v),now:now(v)}),
+          now(v)==='1edcc8a7'&&rootOf(v)===R0&&v.g('roots-panel').hidden);
+        v.hist.saved.show('all');
+      }
+      delete fx.saved.entries['view:'+N1];fx.saved.rev++;
+    }
     check('no page error ['+fx.errors.join('; ')+']',!fx.errors.length);
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,

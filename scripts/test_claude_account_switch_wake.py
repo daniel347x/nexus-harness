@@ -18,7 +18,9 @@ from claude_headless.restart_state import read_operations
 
 ACCOUNT = {'label': 'work', 'identity': 'work-id', 'epoch': 2, 'config_dir': None}
 QUOTA = {'ok': True, 'windows': [{'label': 'weekly', 'percent': 12, 'resets_at': '2026-11-01'}]}
-ARGS = ['--account', 'work', '--close-idle', '--resume', CANONICAL, '--notify-manager']
+ARGS = ['--account', 'work', '--close-idle']
+PANE_ARGS = [*ARGS, '--resume', CANONICAL]  # the Manager App's switch adds the Manager it last saw
+PLAIN_RESUME = ['--close-idle', '--resume', CANONICAL]  # a plain restart's exact follow-up
 
 
 @pytest.fixture
@@ -46,14 +48,28 @@ def read_notice(root):
         store.db.close()
 
 
-def test_notify_option_requires_account_and_exact_resume_before_host_contact(monkeypatch):
+def test_switch_grammar_refuses_before_host_contact(monkeypatch):
+    """A switch notifies the current Manager, so it cannot also launch one; a malformed UUID still refuses."""
     monkeypatch.setattr(restart, 'open_client', lambda args: pytest.fail('no host contact'))
-    for args in (['--notify-manager'], ['--account', 'work', '--notify-manager'],
-                 ['--resume', CANONICAL, '--notify-manager'],
-                 ['--account', 'work', '--resume', 'short', '--notify-manager']):
+    for args in (['--account', 'work', '--launch-manager', '--model', 'claude-opus-5-5', '--effort', 'high'],
+                 ['--account', 'work', '--resume', 'short'], ['--warm', '--notify-manager']):
         with pytest.raises(SystemExit) as error:
             restart.main(args)
         assert error.value.code == 2
+
+
+def test_retired_notify_option_and_a_switch_resume_are_accepted_with_a_note(isolated, monkeypatch, capsys):
+    import oc_claude_restart as queue
+    def no_host(args):
+        raise ConnectionRefusedError('no host in this test')
+    monkeypatch.setattr(restart, 'open_client', no_host)
+    assert restart.main([*PANE_ARGS, '--notify-manager']) == 1
+    captured = capsys.readouterr()
+    assert '--notify-manager is retired' in captured.err
+    assert '--resume is not used on an account switch' in captured.err
+    receipt = queue.restart_envelope(captured.out)
+    assert receipt is not None  # the queue and the pane still read it: `notify` stays, false
+    assert receipt['request']['notify'] is False and receipt['request']['manager']['resume'] == CANONICAL
 
 
 def test_restart_stages_before_signal_finalizes_after_resume(isolated, tmp_path, monkeypatch, capsys):
@@ -66,17 +82,32 @@ def test_restart_stages_before_signal_finalizes_after_resume(isolated, tmp_path,
         assert episode['status'] == 'pending_switch' and episode['due_at'] is None
         kill(pid)
     monkeypatch.setattr(restart, '_sigterm', staged_before_signal)
-    assert restart.main(ARGS) == 0
+    assert restart.main(PANE_ARGS) == 0
     report = json.loads(capsys.readouterr().out)
     episode = read_notice(root)
     assert report['followup']['sent'] is False
     assert episode['status'] == 'scheduled'
     lifecycle = read_operations(root, report['operation_id'])['transition']
     assert lifecycle['requested_transition'] == 'succeeded' and lifecycle['service']['account']['label'] == 'work'
-    assert lifecycle['request']['manager']['resume'] == CANONICAL
+    assert lifecycle['request']['manager']['resume'] == CANONICAL  # the request is kept; the transition decides
+    assert lifecycle['manager']['policy'] == 'current' and lifecycle['notice_authorized'] is True
     assert lifecycle['old_host_exit_observed'] and lifecycle['service']['state'] == 'ready'
     assert report['notice']['message_uuid'] == episode['message_uuid'] and episode['recipient'] is None
     assert 'send' not in h.client.methods and 'steer' not in h.client.methods
+    assert 'reconnect' not in h.client.methods and 'launch' not in h.client.methods  # no direct follow-up
+
+
+def test_a_switch_without_close_idle_notifies_the_current_manager_too(isolated, tmp_path, monkeypatch, capsys):
+    root = tmp_path / 'state'
+    h = Harness([rec(9001)], state_root=str(root))
+    install(monkeypatch, h)
+    assert restart.main(['--account', 'work']) == 0
+    report = json.loads(capsys.readouterr().out)
+    lifecycle = read_operations(root, report['operation_id'])['transition']
+    assert lifecycle['manager']['policy'] == 'current' and lifecycle['notice_authorized'] is True
+    assert lifecycle['request']['manager']['policy'] == 'none' and lifecycle['request']['notify'] is False
+    assert read_notice(root)['status'] == 'scheduled' and h.kills == [HOST_PID]
+    assert not {'reconnect', 'launch', 'send'} & set(h.client.methods)
 
 
 @pytest.mark.parametrize('failure', ['start', 'followup', 'commit'])
@@ -92,7 +123,8 @@ def test_post_stop_failure_is_durable_even_with_no_host(isolated, tmp_path, monk
         monkeypatch.setattr(accounts, 'commit_selection', broken)
     else:
         monkeypatch.setattr(restart, 'run_followup', broken)
-    assert restart.main(ARGS) == 1
+    # A switch has no direct follow-up (it notifies the current Manager), so a follow-up failure is a plain restart's.
+    assert restart.main(PLAIN_RESUME if failure == 'followup' else ARGS) == 1
     report = json.loads(capsys.readouterr().out)
     episode = read_notice(root)
     assert h.kills == [HOST_PID]
@@ -111,16 +143,6 @@ def test_pre_stop_refusal_queues_nothing(isolated, tmp_path, monkeypatch, capsys
     assert read_notice(root)['due_at'] is None  # retained before-stop recipe is not a scheduled wake
 
 
-def test_non_manager_notify_target_refuses_without_signal(isolated, tmp_path, monkeypatch, capsys):
-    other = str(uuid.uuid4())
-    h = Harness([rec(9001, role='worker'),
-                 rec(9002, execution_id='cc-' + other, native_uuid=other, state='ready', owner='host')],
-                state_root=str(tmp_path / 'state'))
-    install(monkeypatch, h)
-    assert restart.main(ARGS) == 3
-    assert not h.kills and 'close_input' not in h.client.methods and 'settle_for_restart' not in h.client.methods
-
-
 def test_lost_resume_reply_is_reconciled_without_second_launch(isolated, tmp_path, monkeypatch, capsys):
     root = tmp_path / 'state'
     h = Harness([rec(9001)], state_root=str(root), state_record=stored_manager_record(tmp_path))
@@ -131,11 +153,11 @@ def test_lost_resume_reply_is_reconciled_without_second_launch(isolated, tmp_pat
         h.dispatch('reconnect', {'execution_id': 'cc-' + CANONICAL, 'generation': 2})
         raise RuntimeError('IPC response lost after accepted launch')
     monkeypatch.setattr(restart, 'run_followup', lost)
-    assert restart.main(ARGS) == 0
+    assert restart.main(PLAIN_RESUME) == 0
     report = json.loads(capsys.readouterr().out)
     assert calls == ['launch'] and report['followup']['status'] == 'ready'
     assert any('IPC response lost' in e['message'] for e in report['errors'])
-    assert read_notice(root)['status'] == 'scheduled'
+    assert read_notice(root)['status'] == 'pending_switch'  # a plain restart sends no notice
 
 
 @pytest.mark.parametrize('outcome', ['complete', 'failed'])
@@ -413,7 +435,7 @@ def test_current_manager_unavailable_and_episode_controls_survive_recovery(tmp_p
 
 
 @pytest.mark.parametrize('cause,exit_code,retry_count', [
-    ('own_turn', 3, 2), ('settlement', 3, 2), ('transition_lock', 3, 2),
+    ('settlement', 3, 2), ('transition_lock', 3, 2),
     ('permanent', 3, 1), ('unknown', 3, 1), ('malformed', 3, 1), ('incomplete', 3, 1),
     ('post_stop', 3, 1), ('lost_post_stop', 1, 1), ('restored_old', 1, 1), ('real_observer', 3, 2)])
 def test_wrapper_retries_only_typed_pre_stop_transients(isolated, tmp_path, monkeypatch, cause, exit_code, retry_count):
@@ -448,7 +470,8 @@ def test_wrapper_retries_only_typed_pre_stop_transients(isolated, tmp_path, monk
         receipt = {'schema': 'claude-restart/1', 'operation_id': operation,
             'admitted': True, 'request': {'kind': 'restart', 'account': None, 'close_idle': True,
                 'namespace': {}, 'manager': {'policy': 'none'}, 'notify': False},
-            'publication': {}, 'errors': [], 'requested_transition': 'refused' if code == 3 else 'succeeded',
+            'publication': {}, 'errors': [{'message': 'synthetic earlier attempt error'}],
+            'requested_transition': 'refused' if code == 3 else 'succeeded',
             'phase': 'host_stop_intended' if cause == 'post_stop' else 'waiting',
             'retry': {'classification': 'settlement' if cause == 'post_stop' else cause, 'safe_pre_stop_retry': True}, 'effects': [],
             'service': {'state': 'ready' if code == 0 or cause == 'restored_old' else 'unchecked',
@@ -473,6 +496,16 @@ def test_wrapper_retries_only_typed_pre_stop_transients(isolated, tmp_path, monk
     if cause == 'restored_old':
         assert 'Switch failed; personal service restored' in popups[-1][1]
     assert all('Manager was resumed' not in text for _, text in popups)
+    # A clean success never shows an earlier attempt's refusal; any other outcome shows its last error.
+    title, text = popups[-1]
+    if cause == 'real_observer':
+        stored = read_operations(h.state_root, operation)['transition']['errors']
+        assert title == 'Claude host restart: DONE' and stored
+        assert not any(error['message'] in text for error in stored)
+    elif retry_count == 2:
+        assert title == 'Claude host restart: DONE' and 'synthetic earlier attempt error' not in text
+    elif cause in ('permanent', 'unknown', 'post_stop', 'restored_old'):
+        assert 'synthetic earlier attempt error' in text
 
 
 @pytest.mark.parametrize('args', [[], ['--account=work'], ['--operation-id=explicit-public'],

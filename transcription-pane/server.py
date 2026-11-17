@@ -114,6 +114,7 @@ import datetime
 from email.header import decode_header, make_header
 from email.utils import formatdate, parsedate_to_datetime
 import glob
+import gzip
 import ipaddress
 import json
 import math
@@ -176,6 +177,7 @@ import note_writer  # noqa: E402  (Claude writes the note: one sealed one-shot C
 import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for every declared mark kind)
 from view_writer import resolve_writer, WriterSources  # noqa: E402  (read-only View attribution, request-local)
 import boom_bridge  # noqa: E402  (💥 Boom: oc.sh view --json children off the request thread)
+from cloudflare_access import AccessDenied, AccessVerifier  # noqa: E402  (the Cloudflare door's own JWT check)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
@@ -198,9 +200,17 @@ _send_lock = threading.Lock()  # serialize pane sends, never block incoming watc
 _observation = (0, None, 0)
 FRESH_SECONDS = 45
 CODENOMAD_ORIGINS = ("http://127.0.0.1:9899", "http://localhost:9899")
+# Headers Cloudflare's edge adds to what it forwards: such a request is admitted only by the Cloudflare door.
+CLOUDFLARE_EDGE_HEADERS = ("Cf-Access-Jwt-Assertion", "Cf-Connecting-Ip", "Cf-Ray", "Cf-Warp-Tag-Id")
+# Fixed pages a Cloudflare login's cross-site redirect may land on as a top-level document navigation.
+NAVIGATION_PAGES = frozenset(("", "index.html", "m", "m/", "m.html", "m-programs.html", "sessions",
+                              "sessions.html", "glimpse.html"))
 TOOL_SELECTION_LIMIT = 32 * 1024
 TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
+# The pane's own JSON answers from this size go gzipped to a request that accepts gzip (the program and
+# session lists are megabytes, read over a phone's cellular link); never a conversation's event pages.
+GZIP_MIN_BYTES = 1024
 _opencode_programs = OpenCodePrograms(universe_state=_session_universe)  # the sidebar's read-only OpenCode program rows and glances
 _opencode_conversation = OpenCodeConversation()  # the same viewer's GET-only OpenCode row source
 _opencode_managers = OpenCodeManagers()  # lazy durable intents; never opens storage until requested
@@ -789,6 +799,131 @@ _claude_reader = configured_claude_reader()
 _claude_glance = ClaudeGlance(_claude_reader.history)  # expanded sidebar rows' glances: transcript tails only
 
 
+# @beacon[
+#   id=opc-pane@LaunchRows,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The programs pane's role line: each listed session's launch row, read-only and display only, as the listing's additive launchRow {code, label (oc_stamp.ROWS), source stamp|read}. The session's own launch stamp first (a Claude host record's labels in host.sqlite3, an OpenCode session's metadata in opencode.db, both through oc_stamp.read_launch_stamp), else the usage ledger's session_rows view (a stamped or backfilled read row). Never a title or a guess; every source mode=ro with a short busy bound; a missing file, a failed read or an unknown session adds nothing. Known rows are kept, misses read again after MISS_SECONDS. Writes nothing anywhere.,
+# ]
+class LaunchRows:
+    """Launch rows for listed sessions (``cc-…`` host executions, ``ses_…`` OpenCode sessions), from what the
+    launch-stamp program recorded: the session's own stamp, else the usage ledger. Never raises into a listing."""
+    MISS_SECONDS = 300   # an unknown session is looked up again after five minutes
+    BUSY_MS = 400        # each source's SQLite busy bound
+    KEEP = 20000         # remembered sessions, oldest dropped first
+    IDS = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[A-Za-z0-9]{8,64}")
+
+    def __init__(self, host_db=None, opencode_db=None, usage_db=None, clock=time.monotonic):
+        self.paths = {"host": host_db, "opencode": opencode_db, "usage": usage_db}
+        self.clock, self.lock = clock, threading.Lock()
+        self.known, self.missed = {}, {}
+
+    def _path(self, name):
+        given = self.paths[name]
+        if given is not None:
+            return pathlib.Path(given)
+        if name == "host":
+            return pathlib.Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
+        if name == "opencode":
+            return pathlib.Path.home() / ".local/share/opencode/opencode.db"
+        from oc_usage_ledger import db_path  # the ledger's one path (OC_USAGE_DB, else its default)
+        return db_path()
+
+    def _read(self, name, sql, ids):
+        """Rows of one read-only SELECT over ``ids`` (in chunks), or [] when the file is absent."""
+        path = self._path(name)
+        if not ids or not path.is_file():
+            return []
+        db = sqlite3.connect("file:" + quote(str(path)) + "?mode=ro", uri=True, timeout=self.BUSY_MS / 1000)
+        try:
+            db.execute(f"PRAGMA busy_timeout = {self.BUSY_MS}")
+            rows = []
+            for start in range(0, len(ids), 500):
+                part = ids[start:start + 500]
+                rows += db.execute(sql.format(marks=",".join("?" * len(part))), part).fetchall()
+            return rows
+        finally:
+            db.close()
+
+    @staticmethod
+    def answer(code, source):
+        import oc_stamp
+        code = code.strip()
+        return {"code": code, "label": oc_stamp.ROWS.get(code), "source": source}
+
+    def _stamped(self, found, sid, text):
+        """The row of one stored launch stamp (labels or metadata JSON), when it has one."""
+        import oc_stamp
+        try:
+            stamp = oc_stamp.read_launch_stamp(json.loads(text) if isinstance(text, str) else None)
+        except ValueError:
+            return
+        row = stamp.get("row") if isinstance(stamp, dict) else None
+        if isinstance(row, str) and row.strip():
+            found[sid] = self.answer(row, "stamp")
+
+    def _lookup(self, ids):
+        """{id: answer} from the sources, and whether every source answered (a failure caches no miss)."""
+        found, complete = {}, True
+        reads = (("host", "SELECT sid, json_extract(record, '$.labels') FROM sessions WHERE sid IN ({marks})",
+                  [i[3:] for i in ids if i.startswith("cc-")], "cc-"),
+                 ("opencode", "SELECT id, metadata FROM session_v2 WHERE id IN ({marks})",
+                  [i for i in ids if i.startswith("ses_")], ""))
+        for name, sql, keys, prefix in reads:
+            try:
+                for sid, text in self._read(name, sql, keys):
+                    self._stamped(found, prefix + sid, text)
+            except (sqlite3.Error, OSError):
+                complete = False
+        rest = [i for i in ids if i not in found]
+        try:
+            for sid, code, source in self._read("usage", "SELECT session_id, row_code, row_source FROM session_rows "
+                                                         "WHERE session_id IN ({marks}) AND row_code IS NOT NULL", rest):
+                if sid not in found and isinstance(code, str) and code.strip():
+                    found[sid] = self.answer(code, "stamp" if source == "stamp" else "read")
+        except (sqlite3.Error, OSError):
+            complete = False
+        return found, complete
+
+    def rows(self, ids):
+        """{id: answer} for the listed ids that have a launch row."""
+        now = self.clock()
+        wanted = [i for i in dict.fromkeys(ids) if isinstance(i, str) and self.IDS.fullmatch(i)]
+        with self.lock:
+            out = {i: self.known[i] for i in wanted if i in self.known}
+            todo = [i for i in wanted if i not in out and now - self.missed.get(i, -math.inf) >= self.MISS_SECONDS]
+        if not todo:
+            return out
+        found, complete = self._lookup(todo)
+        with self.lock:
+            for i in todo:
+                if i in found:
+                    self.known[i] = found[i]
+                    self.missed.pop(i, None)
+                elif complete:
+                    self.missed[i] = now
+            for kept in (self.known, self.missed):
+                for old in list(kept)[:max(0, len(kept) - self.KEEP)]:
+                    del kept[old]
+        out.update(found)
+        return out
+
+    def attach(self, rows, key):
+        """``rows`` with ``launchRow`` added to each row that has one (a new dict; rows without one are unchanged).
+        Additive only: every existing key stays as it was; a failure returns ``rows`` as given."""
+        try:
+            if not isinstance(rows, list):
+                return rows
+            found = self.rows([row.get(key) for row in rows if isinstance(row, dict)])
+            return [{**row, "launchRow": dict(found[row[key]])} if isinstance(row, dict) and row.get(key) in found else row
+                    for row in rows]
+        except Exception:  # noqa: BLE001 — a role line is cosmetic: never fail the listing for it
+            return rows
+
+
+_launch_rows = LaunchRows()  # the programs pane's role line: launch rows read from the stamp and the usage ledger
+
+
 class ToolError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
@@ -810,17 +945,60 @@ def strict_json(raw):
     return json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant)
 
 
-class RemoteOriginPolicy(NamedTuple):
+class CloudflareDoor(NamedTuple):
     origin: str
     authority: str
-    login: str
+    verifier: AccessVerifier
+
+
+class RemoteOriginPolicy(NamedTuple):
+    origin: str | None  # the Tailscale Serve door; all three None when only the Cloudflare door is configured
+    authority: str | None
+    login: str | None
+    cloudflare: CloudflareDoor | None = None
+
+
+def _https_origin(origin):
+    """One configured HTTPS origin's serialized form and Host authority, or ValueError."""
+    if any(c.isspace() or ord(c) < 32 for c in origin) or any(c in origin for c in "\\?#"):
+        raise ValueError("origin must be an HTTPS origin, without whitespace, query or fragment")
+    parsed = urlsplit(origin)
+    host, port = parsed.hostname, parsed.port
+    if (parsed.scheme != "https" or not host or parsed.username is not None or parsed.password is not None or
+            parsed.path not in ("", "/") or parsed.netloc.endswith(":")):
+        raise ValueError("origin must be HTTPS with a hostname and optional port, not credentials or a path")
+    if ":" in host:
+        ipaddress.IPv6Address(host)
+        if not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", parsed.netloc):
+            raise ValueError("origin has an invalid IPv6 authority")
+        authority = "[" + host + "]"
+    else:
+        if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.?", host):
+            raise ValueError("origin has an invalid hostname")
+        authority = host
+    if port is not None and port != 443:
+        authority += ":" + str(port)
+    return "https://" + authority, authority
+
+
+def _load_cloudflare_door(config, tailscale_authority):
+    keys = ("origin", "team_domain", "aud", "email")
+    if not isinstance(config, dict) or any(not isinstance(config.get(k), str) or not config[k].strip() for k in keys):
+        raise ValueError("expected an object with nonempty origin, team_domain, aud and email strings")
+    origin, authority = _https_origin(config["origin"])
+    if authority == tailscale_authority:
+        raise ValueError("its origin must differ from the Tailscale origin")
+    team = config["team_domain"].strip().lower().removeprefix("https://").rstrip("/")
+    if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", team):
+        raise ValueError("team_domain must be a hostname such as <team>.cloudflareaccess.com")
+    return CloudflareDoor(origin, authority, AccessVerifier(team, config["aud"].strip(), config["email"].strip()))
 
 
 # @beacon[
 #   id=opc-pane@load_remote_policy,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Startup-only opt-in for one HTTPS Serve origin and exact Tailscale login; absent or empty configuration is OFF, and invalid configuration diagnoses once without preventing loopback startup.,
+#   comment=Startup-only opt-in for two independent remote doors: one HTTPS Serve origin with an exact Tailscale login (origin/login), and an optional Cloudflare Access door (cloudflare: origin/team_domain/aud/email); absent or empty configuration is OFF, and each invalid door diagnoses once and stays OFF without disabling the other or loopback startup.,
 # ]
 def load_remote_policy(path=None):
     """Resolve the WSL pane account's optional remote policy, never write configuration."""
@@ -829,34 +1007,31 @@ def load_remote_policy(path=None):
         config = strict_json(path.read_text(encoding="utf-8").strip() or "{}")
         if config == {}:
             return None
-        if (not isinstance(config, dict) or not isinstance(config.get("origin"), str) or
-                not isinstance(config.get("login"), str) or not config["origin"] or not config["login"]):
+        if not isinstance(config, dict):
             raise ValueError("expected an object with nonempty origin and login strings")
-        origin = config["origin"]
-        if any(c.isspace() or ord(c) < 32 for c in origin) or any(c in origin for c in "\\?#"):
-            raise ValueError("origin must be an HTTPS origin, without whitespace, query or fragment")
-        parsed = urlsplit(origin)
-        host, port = parsed.hostname, parsed.port
-        if (parsed.scheme != "https" or not host or parsed.username is not None or parsed.password is not None or
-                parsed.path not in ("", "/") or parsed.netloc.endswith(":")):
-            raise ValueError("origin must be HTTPS with a hostname and optional port, not credentials or a path")
-        if ":" in host:
-            ipaddress.IPv6Address(host)
-            if not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", parsed.netloc):
-                raise ValueError("origin has an invalid IPv6 authority")
-            authority = "[" + host + "]"
-        else:
-            if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.?", host):
-                raise ValueError("origin has an invalid hostname")
-            authority = host
-        if port is not None and port != 443:
-            authority += ":" + str(port)
-        return RemoteOriginPolicy("https://" + authority, authority, config["login"])
     except FileNotFoundError:
         return None
     except (OSError, UnicodeError, ValueError) as error:
         print(f"pane remote access OFF: {path}: {error}", file=sys.stderr, flush=True)
         return None
+    tailscale, cloudflare = (None, None, None), None
+    if "cloudflare" not in config or "origin" in config or "login" in config:
+        try:
+            if (not isinstance(config.get("origin"), str) or not isinstance(config.get("login"), str) or
+                    not config["origin"] or not config["login"]):
+                raise ValueError("expected an object with nonempty origin and login strings")
+            tailscale = (*_https_origin(config["origin"]), config["login"])
+        except ValueError as error:
+            door = "Tailscale door" if "cloudflare" in config else "remote access"
+            print(f"pane {door} OFF: {path}: {error}", file=sys.stderr, flush=True)
+    if "cloudflare" in config:
+        try:
+            cloudflare = _load_cloudflare_door(config["cloudflare"], tailscale[1])
+        except (ValueError, ImportError) as error:
+            print(f"pane Cloudflare door OFF: {path}: {error}", file=sys.stderr, flush=True)
+    if tailscale[0] is None and cloudflare is None:
+        return None
+    return RemoteOriginPolicy(*tailscale, cloudflare)
 
 
 DEFAULT_NEXUS_CHECKOUT = pathlib.Path("/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools")
@@ -1853,18 +2028,47 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # ---- helpers
+    # @beacon[
+    #   id=opc-pane@Handler._send,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The one response writer. A pane /api/ JSON answer of GZIP_MIN_BYTES or more goes gzipped (Content-Encoding gzip, Vary Accept-Encoding) when the request accepts gzip; the decoded bytes are exactly the body. Conversation event pages (any /events route), other types, the /oc/ relay and a request without gzip keep today's identity bytes and headers.,
+    # ]
     def _send(self, code: int, body: bytes, ctype: str = "application/json", cors: bool | str = False):
+        gzipped = self._gzip_accepted(ctype, body)
+        if gzipped:
+            body = gzip.compress(body, compresslevel=6, mtime=0)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        if gzipped:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         if cors:
             self.send_header("Access-Control-Allow-Origin", cors if isinstance(cors, str) else "*")
-            if isinstance(cors, str):
-                self.send_header("Vary", "Origin")
+        vary = ", ".join(name for name, on in (("Origin", bool(cors) and isinstance(cors, str)), ("Accept-Encoding", gzipped)) if on)
+        if vary:
+            self.send_header("Vary", vary)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def _gzip_accepted(self, ctype: str, body: bytes) -> bool:
+        """An ordinary pane JSON answer worth compressing, to a request whose Accept-Encoding takes gzip."""
+        route = urlsplit(getattr(self, "path", "") or "").path
+        if (len(body) < GZIP_MIN_BYTES or ctype.split(";")[0].strip().lower() != "application/json"
+                or not route.startswith("/api/") or route.endswith("/events")):
+            return False
+        headers = getattr(self, "headers", None)
+        for item in ((headers.get("Accept-Encoding") if headers is not None else None) or "").split(","):
+            name, _, params = item.partition(";")
+            if name.strip().lower() in ("gzip", "x-gzip"):
+                q = re.search(r"\bq\s*=\s*([0-9.]+)", params)
+                try:
+                    return q is None or float(q.group(1)) > 0
+                except ValueError:
+                    return False
+        return False
 
     # @beacon[
     #   id=opc-pane@Handler._json,
@@ -1974,14 +2178,17 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_origin,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The shared guarded-route decision: unchanged actual-port loopback rules, or exactly one configured HTTPS authority/origin with one exact Serve login and the same fetch-site/header rules; forwarded headers grant nothing.,
+    #   comment=The shared guarded-route decision: unchanged actual-port loopback rules, the Cloudflare door's host (_cloudflare_door), or exactly one configured HTTPS Serve authority/origin with one exact Serve login and the same fetch-site/header rules; forwarded headers grant nothing, and a request carrying Cloudflare edge headers passes only the Cloudflare door.,
     # ]
-    def _claude_origin(self):
+    def _claude_origin(self, page=False):
         port = self.server.server_address[1]
         hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
         host = self.headers.get("Host")
         origin = self.headers.get("Origin")
+        edge = any(self.headers.get(name) is not None for name in CLOUDFLARE_EDGE_HEADERS)
         if host in hosts:
+            if edge:  # a tunnel that rewrites Host to loopback must not inherit loopback trust
+                raise ReaderError(403, "origin", "a Cloudflare-forwarded request must keep the configured Cloudflare Host")
             if (len(self.headers.get_all("Host", [])) != 1 or
                     origin not in (None, "http://" + host) or
                     len(self.headers.get_all("Origin", [])) > 1 or
@@ -1989,6 +2196,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(403, "origin", "fixed loopback same-origin pane only")
             return
         policy = getattr(self.server, "remote_origin_policy", None)
+        door = getattr(policy, "cloudflare", None)
+        if door is not None and host == door.authority:
+            return self._cloudflare_door(door, page)
         login = self.headers.get("Tailscale-User-Login")
         if login is not None:
             try:
@@ -1996,12 +2206,43 @@ class Handler(BaseHTTPRequestHandler):
                 login = str(make_header(decode_header(login)))
             except (LookupError, UnicodeError, ValueError):
                 login = None
-        if (policy is None or host != policy.authority or len(self.headers.get_all("Host", [])) != 1 or
+        if (policy is None or edge or policy.authority is None or host != policy.authority or
+                len(self.headers.get_all("Host", [])) != 1 or
                 origin not in (None, policy.origin) or
                 len(self.headers.get_all("Origin", [])) > 1 or
                 self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none") or
                 len(self.headers.get_all("Tailscale-User-Login", [])) != 1 or login != policy.login):
             raise ReaderError(403, "origin", "configured same-origin pane only")
+
+    # @beacon[
+    #   id=opc-pane@Handler._cloudflare_door,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The Cloudflare Access door's admission: one Host, Origin absent or its own, the same fetch-site rule (a GET top-level document navigation to a fixed page may arrive cross-site, as after the Access login redirect), no Tailscale-User-Login, and exactly one Cf-Access-Jwt-Assertion that AccessVerifier accepts.,
+    # ]
+    def _cloudflare_door(self, door, page):
+        origin = self.headers.get("Origin")
+        site = self.headers.get("Sec-Fetch-Site")
+        tokens = self.headers.get_all("Cf-Access-Jwt-Assertion", [])
+        navigation = (page and self.command in ("GET", "HEAD") and origin is None and
+                      self.headers.get("Sec-Fetch-Mode") == "navigate" and
+                      self.headers.get("Sec-Fetch-Dest") == "document")
+        if (len(self.headers.get_all("Host", [])) != 1 or
+                origin not in (None, door.origin) or
+                len(self.headers.get_all("Origin", [])) > 1 or
+                (site not in (None, "same-origin", "none") and not (navigation and site in ("same-site", "cross-site"))) or
+                self.headers.get_all("Tailscale-User-Login", []) or len(tokens) != 1):
+            raise ReaderError(403, "origin", "configured same-origin pane with one Cloudflare Access token only")
+        try:
+            door.verifier.verify(tokens[0])
+        except AccessDenied as error:
+            raise ReaderError(403, "origin", str(error)) from error
+
+    def _cloudflare_bound(self):
+        """True for a request on the Cloudflare door's Host or carrying any Cloudflare edge header."""
+        door = getattr(getattr(self.server, "remote_origin_policy", None), "cloudflare", None)
+        return ((door is not None and door.authority in self.headers.get_all("Host", [])) or
+                any(self.headers.get(name) is not None for name in CLOUDFLARE_EDGE_HEADERS))
 
     def _claude_summary_updates(self, reader, args, result):
         """Append may complete an older visible call. Echo reader-owned metadata only.
@@ -2081,7 +2322,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded Claude funnel routes independent default-only selection beside Manager controls and viewer reads; departed queued readers skip their history start without cancelling native work, and inventory/target authority remain independent. Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read; summary updates and targetInfo skipped).,
+    #   comment=Guarded Claude funnel routes independent default-only selection beside Manager controls and viewer reads; departed queued readers skip their history start without cancelling native work, and inventory/target authority remain independent. The session inventory's host rows gain an additive launchRow (LaunchRows: the programs pane's role line). Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read; summary updates and targetInfo skipped).,
     # ]
     def _claude_route(self, path, query):
         """Route independent default choice, Manager controls and viewer reads; skip only departed observation."""
@@ -2222,6 +2463,9 @@ class Handler(BaseHTTPRequestHandler):
                                 if details != "0" or r.get("source") != "host"])
                     except Exception:  # noqa: BLE001
                         pass
+                    if path == "/api/claude/sessions":
+                        # The programs pane's role line: each host row's launch row (LaunchRows), additive and read-only.
+                        result["sessions"] = getattr(self.server, "launch_rows", _launch_rows).attach(result["sessions"], "executionId")
                 if path == "/api/claude/events" and not lean:
                     self._claude_summary_updates(reader, args, result)
                 if path == "/api/claude/events" and result.get("targetRef") and not lean:
@@ -3267,7 +3511,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and returns stored session titles without Workflowy reads. Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials. Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read).,
+    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and an additive role=Manager that answers the same payload with only its Manager rows (the Manager pickers' small read), and returns stored session titles without Workflowy reads; each row gains an additive launchRow (LaunchRows: the programs pane's role line). Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials. Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read).,
     # ]
     def _opencode_route(self, path, query):
         """One guarded OpenCode funnel with stored-label inventory, no Workflowy reads or legacy Manager Send bridge."""
@@ -3374,14 +3618,24 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/opencode/programs":
                 # The inventory's one selector value. No view (the phone's Manager chip strip,
                 # a Manager picker) keeps the reader's own default, all, so the picker is unchanged.
+                # role=Manager (additive) answers the same payload with only its Manager rows, so a
+                # Manager picker no longer carries the whole list.
                 try:
                     q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True, max_num_fields=2)
-                    if (set(q) - {"view"} or any(len(v) != 1 or v[0] not in ("week", "month", "all")
-                                                 for v in q.values())):
+                    if (set(q) - {"view", "role"} or any(len(v) != 1 for v in q.values())
+                            or q.get("view", ["all"])[0] not in ("week", "month", "all")
+                            or q.get("role", ["Manager"])[0] != "Manager"):
                         raise ValueError()
                 except ValueError:
-                    raise ReaderError(400, "schema", "programs takes at most view=week|month|all") from None
-                return self._json(200, programs.programs(**({"view": q["view"][0]} if q else {})))
+                    raise ReaderError(400, "schema", "programs takes at most view=week|month|all and role=Manager") from None
+                result = programs.programs(**({"view": q["view"][0]} if "view" in q else {}))
+                if "role" in q and isinstance(result.get("sessions"), list):
+                    result = {**result, "sessions": [row for row in result["sessions"] if isinstance(row, dict) and (
+                        row.get("kind") == "manager" or row.get("manager") is True or row.get("role") == "Manager")]}
+                if isinstance(result.get("sessions"), list):
+                    # The programs pane's role line: each row's launch row (LaunchRows), additive and read-only.
+                    result = {**result, "sessions": getattr(self.server, "launch_rows", _launch_rows).attach(result["sessions"], "id")}
+                return self._json(200, result)
             if path == "/api/opencode/activity":
                 if query:
                     raise ReaderError(400, "schema", "activity takes no query")
@@ -3551,6 +3805,13 @@ class Handler(BaseHTTPRequestHandler):
     # ---- routes
     def _route(self):
         path = urlsplit(self.path).path
+        if self._cloudflare_bound():
+            # The Cloudflare door is an all-path gate: nothing on its Host, generic static files
+            # included, is served without a verified Access token, whatever Cloudflare's own setup.
+            try:
+                self._claude_origin(page=path.lstrip("/") in NAVIGATION_PAGES)
+            except ReaderError as e:
+                return self._json(e.code, envelope(status=e.status, error=str(e)))
         counted = self.command == "POST" and (path in MUTATION_PATHS or path.startswith("/oc/"))
         if counted:
             _activity.begin(path)
@@ -4157,7 +4418,7 @@ class Handler(BaseHTTPRequestHandler):
         rel = self.path.split("?", 1)[0].lstrip("/") or "index.html"
         if rel in ("sessions", "sessions.html", "sessions.js", "sessions.css", "m", "m/", "m.html", "m-programs.html", *GLIMPSE_PAGES):
             try:
-                self._claude_origin()
+                self._claude_origin(page=rel in NAVIGATION_PAGES)
             except ReaderError as e:
                 return self._json(e.code, envelope(status=e.status, error=str(e)))
             if rel == "sessions":
@@ -4185,6 +4446,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         path = urlsplit(self.path).path
+        if self._cloudflare_bound():
+            return self._json(403, envelope(status="origin", error="the Cloudflare door grants no cross-origin preflight"))
         if path.startswith(("/api/glimpse/", "/nexus-md/")) or path.lstrip("/") in GLIMPSE_PAGES:
             return self._json(403, {"schemaVersion": 1, "status": "origin", "error": "glimpse grants no cross-origin preflight"})
         if path.startswith(("/files/", "/api/files/")):
@@ -4271,6 +4534,9 @@ def main() -> int:
         nexus_checkout_error = str(error)
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     httpd.remote_origin_policy = load_remote_policy()
+    door = getattr(httpd.remote_origin_policy, "cloudflare", None)
+    if door is not None:  # fetch the Access keys now, off the request path; a failure prints one line
+        threading.Thread(target=door.verifier.warm, name="cloudflare-access-keys", daemon=True).start()
     httpd.nexus_checkout = nexus_checkout
     httpd.nexus_checkout_error = nexus_checkout_error
     HistorySweep().start()  # the daily history sweep: waits sweep_start_delay_minutes, then checks every sweep_check_minutes

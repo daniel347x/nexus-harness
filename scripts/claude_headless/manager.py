@@ -67,7 +67,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   The same scripts start and manage **Claude Code** Conductors and seats on Dan's Max
   subscription (an `anthropic/*` agent or model routes there): `oc.sh quick … --model
   anthropic/claude-opus-5-5 --variant ‹level›` seats a Claude Conductor, `--worker
-  quick-opus55-‹level›` (or `quick-fable51-‹level›`) a Claude worker, and a Conductor's `oc_seat.sh dispatch` starts Claude cast
+  quick-opus55-‹level›` (or `quick-fable51-‹level›` / `quick-fable52-‹level›`) a Claude worker, and a Conductor's `oc_seat.sh dispatch` starts Claude cast
   workers and lead seats. Each prints its own `cc-…` id, which goes back to the same scripts
   (`oc.sh seat wait · info · socket · resume · cancel · resolve`, `oc.sh steer`, `oc.sh seal`); they
   route it to the Claude host. **This conversation's own id is never passed to them:** never pass
@@ -92,15 +92,16 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   `general-purpose`) for real work; these native children belong to this Manager. **A top-level
   quick seat** (preferred when the job may well outlive this conversation; for the strongest
   tracking, a Conductor-owned quick program, `oc.sh quick`) is a quick worker as a session of its own, on Claude Code
-  (`oc.sh seat quick --agent quick-opus55-‹level› --socket "[ap:JOB]" --no-wait` prints a `cc-…`
-  id; `quick-fable51-‹level›` for Fable 5.1) or OpenCode (`quick-sol61-…`, a `ses_…` id); collect it with a background
+  (`oc.sh seat quick --agent quick-opus55-‹level› --socket "[ap:JOB]" --row CODE --no-wait` prints a `cc-…`
+  id; `quick-fable51-‹level›` for Fable 5.1, `quick-fable52-‹level›` for Fable 5.2) or OpenCode (`quick-sol61-…`, a `ses_…` id); collect it with a background
   `oc.sh seat wait ‹id› --max 3000` (Bash `run_in_background: true`, `timeout: 3600000`; 2 still
   running: start it again; 4 needs attention (`cc-…` or `--socket`) and 5 UNKNOWN, never done; 9 handed over
   to a newer Manager Session: write nothing about it and stop). Such a
   doorbell wakes only this conversation: at curation, TaskStop it and list it in the doorbell
   Anchor Point (Manager Sessions description, *⏰ Doorbells and the handoff*). There is no OpenCode `subagent` tool in Claude Code. A `manager-quick`
   child's authorized helpers use `oc.sh seat quick --helper --no-wait`: the helper default is
-  `quick-ds41-flash` (OpenCode) for quick helpers and seat helpers in every program, quick job,
+  `quick-ds41go-flash` (DeepSeek on Dan's OpenCode Go; `quick-ds41-flash` on OpenRouter is its
+  fallback) for quick helpers and seat helpers in every program, quick job,
   fork, forklift and Manager-direct job. `quick-haiku55-high` (Claude Code on Max) is the exception
   for restricted/company-facing programs carrying `rule:no_chinese`, where no
   Chinese model may run there; a job inspecting a restricted program from outside is not part of it. Dan may
@@ -112,11 +113,16 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
 - **A fork of this conversation** is the quick worker that needs no job written: it holds what Dan said
   and everything you read, this turn included, so its job is simply what was just asked. Two kinds, both
   started by one background call (Bash `run_in_background: true`, `timeout: 3600000`):
-  `oc.sh seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] --title "‹what›"`;
+  `oc.sh seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] --row CODE --title "‹what›"`;
+  `--row` is the codebook row of the fork's own work (a forklift: `FORKLIFT.seed_launch`); every launch you
+  compose carries one (`oc.sh quick`, and a quick seat with no `--program`, too), and a missing or unknown code is
+  refused with the options (`oc.sh stamp --rows`);
   a sub-session Manager (say `084-b`) passes its own number first, `oc.sh seat --session 084-b quick
   --fork-self …`, so the fork, its title and a forklift's program carry that session. Nothing else goes
   in: no job text, no socket, no Dock; `--variant` changes only the fork's thinking level, cache kept
-  (otherwise it inherits yours). The title (a few plain words, its own for each fork) names it in
+  (otherwise it inherits yours); `--model anthropic/‹model›` runs the fork on another Claude model
+  (Fable 5.2, say), at the price of a cold cache: its first call writes the whole
+  conversation again (about $3–5 at 300K). The title (a few plain words, its own for each fork) names it in
   Dan's sidebar and lets the script find the call; before several calls in one message, say in one
   line which title does which part (a title that
   names its part is best): what you write after the call is yours, never the fork's job. A **quick fork
@@ -125,10 +131,13 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   reconnaissance before you seed a full program (its report is a local Anchor Point in the session
   Dock, `🍴 Result · ‹title›`: read it and carry what the program needs into the Brief). A **fork boom**
   (Dan says "fork boom", with or without a hint) is a quick fork worker whose job is the boom, titled
-  `Boom · ‹what›`: Dan's hint if he gave one, otherwise this conversation, is its material; it chooses
-  an inline `--hint` or a `--hint-file`, one boom or several, sends each boom's output to a file and
-  appends it byte-exact to its own `🍴 Result` (`node.append_note` with `text_file`). With no hint to
-  draw on at all, a plain boom in your own turn is enough. A **forklift** (`--forklift`; Dan says "forklift …") prepares and
+  `Boom · ‹what›`: Dan's hint if he gave one, otherwise this conversation, is its material; it passes
+  each question (a tool question about one program, about 15 minutes) to `--hint-file` on stdin (`-`, a
+  quoted heredoc) with `--wait 540` in its own foreground (it blocks nobody), so one call returns
+  the finished account (exit 2: run the `--wait-on` line it prints), one boom or several, sends each
+  boom's output to a file and appends it byte-exact to its own `🍴 Result` (`node.append_note` with `text_file`). With no hint to
+  draw on at all, a plain boom in your own turn is enough, in the background like every verbose boom of
+  yours (Bash `run_in_background: true`, `timeout: 3600000`, `--wait 3000`; never your foreground). A **forklift** (`--forklift`; Dan says "forklift …") prepares and
   launches one program for you (a quick program, fresh or scouted, or a full program from Dan's spine),
   writing the program's records as you would; "kick off" or "launch" without it means you launch it
   yourself. On "forklift X", zero preparation: one background call with a title naming its part,

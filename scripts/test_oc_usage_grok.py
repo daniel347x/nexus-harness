@@ -2,6 +2,7 @@
 import copy
 import json
 import stat
+import time
 
 import pytest
 
@@ -40,7 +41,14 @@ DETAIL = {"product_usage", "unified_billing", "period_start", "period_end", "pre
           "top_up_method", "token_expires_at"}
 
 
-def oauth(credential_id="cred_active", token=ACCESS, expires=NOW + 10800):
+def fresh_expiry(seconds=10800):
+    """A valid expiry on both the fixture clock and the real one the CLI path reads (never time-of-day bound)."""
+    return max(NOW, time.time()) + seconds
+
+
+def oauth(credential_id="cred_active", token=ACCESS, expires=None):
+    if expires is None:
+        expires = fresh_expiry()
     return {"id": credential_id, "integrationID": "xai", "label": "Fixture subscription",
             "value": {"type": "oauth", "access": token, "refresh": REFRESH,
                       "expires": expires * 1000, "methodID": "device"}}
@@ -355,7 +363,7 @@ def test_default_cli_adds_grok_without_changing_legacy_readings(monkeypatch, cap
     assert oc_usage.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert ({"claude", "chatgpt", "claude_frame_line", "claude_accounts", "kimi", "zai", "grok", "subscriptions"}
-            | set(api.PROVIDERS)) == set(data)
+            | set(api.active_providers())) == set(data)
     assert data["claude"] == claude and data["chatgpt"] == chatgpt and data["claude_frame_line"] is None
     assert data["grok"]["ok"] and data["grok"]["capabilities"]["at_limit"] == "stop"
     assert oc_usage.main([]) == 0

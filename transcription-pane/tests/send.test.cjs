@@ -14,6 +14,7 @@ function pane({ error, busy = false, confirm = () => true, mode = 'follow', sour
   const state = { draftRevision: 0, target: { id: 'ses_fixture', title: 'fixture', agent: 'manager' }, targetSource: source, watcher: { revision: 3 } };
   let draftClears = 0;
   const ctx = {
+    document: {activeElement: box},
     state, $: id => id === 'transcript' ? box : button,
     status: (s, kind) => statuses.push([s, kind]),
     confirm: s => { confirmations.push(s); return confirm(s); },
@@ -111,4 +112,14 @@ test('Send hands the focus back to the box unless a reply view or an Edit Note w
   await framed.ctx.send(); assert.equal(framed.box.focuses, 0, 'the sessions frame\'s Edit Note window keeps the focus too');
   const closed = pane(); closed.ctx.opcReply = { isOpen: () => false }; await closed.ctx.send();
   assert.equal(closed.box.focuses, 1, 'a closed reply view is not over the box');
+});
+test('Send completion leaves a newer deliberate focus choice alone', async () => {
+  let release;
+  const p = pane({sendHook: () => new Promise(resolve => { release = resolve; })});
+  const done = p.ctx.send();
+  while (!release) await new Promise(resolve => setImmediate(resolve));
+  const chosen = {id: 'settings input'}; p.ctx.document.activeElement = chosen;
+  release(); await done;
+  assert.equal(p.box.focuses, 0); assert.equal(p.ctx.document.activeElement, chosen);
+  assert.equal(p.writes.length, 1, 'the ordinary Send still completed');
 });

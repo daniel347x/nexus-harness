@@ -9,8 +9,8 @@ Max subscription with no terminal, no hidden prompt and no API fallback:
   body and every configuration live in private per-run files, never on the command line;
 - the permission mode is explicit host/manual with no allow-list: every ``can_use_tool`` request
   reaches the host; intrinsically allowed tools or managed policy may resolve natively;
-- the environment is sanitized (:func:`sanitize_environment`): inherited parent Claude session
-  identity/messaging context, API keys, auth tokens, provider switches, base URLs, minimal/bare mode,
+- the environment is sanitized (:func:`sanitize_environment`): the inherited session identity and
+  messaging context of whoever started the host (a Claude or an OpenCode shell), API keys, auth tokens, provider switches, base URLs, minimal/bare mode,
   helper credentials and any inherited capacity/turn/budget cap are dropped, so the child owns its
   own conversation and can only take the verified Max login;
 - the maintained settings profile (:data:`PROFILE_PATH`) carries the one-hour deadline profile and
@@ -130,6 +130,21 @@ ignored folders such as a repository's ``tmp/`` for minutes). It lives in code, 
 so it arrives together with its envelope review: a running host keeps an older review list in memory and
 marks a launch carrying an unreviewed name uncollectable."""
 
+UNRECOGNIZED_MODEL_ENV = {
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1000000",
+    "DISABLE_COMPACT": "1",
+}
+"""A stopgap: the real 1M window for a model the installed Claude Code does not recognize.
+
+Claude Code 2.1.300 does not know ``claude-fable-5-2``: it runs it by its full id and applies and reads back
+every effort level, but assumes a 200K window and refuses a turn past it ("Prompt is too long") before any
+API call. It honours ``CLAUDE_CODE_MAX_CONTEXT_TOKENS`` only for a model it does not recognize, and for a
+``claude-*`` id only with ``DISABLE_COMPACT=1``; recognized models keep their own windows, compaction is
+already off (``autoCompactEnabled``/``DISABLE_AUTO_COMPACT``) and nothing sends ``/compact``, and neither
+variable changes a request byte. Applied as :data:`FORCED_LAUNCH_ENV` is (a fresh launch's profile; a
+resume's or fork's child environment, where the stored profile is silent). It can go once the installed
+Claude Code recognizes every model the host launches."""
+
 FORCED_PROFILE_SETTINGS = {
     "cleanupPeriodDays": 3650,
 }
@@ -163,7 +178,7 @@ recorded (``request_env`` in ``launch.json``), and the fork's first call still r
 # Environment sanitization
 # ---------------------------------------------------------------------------------------------
 
-_PARENT_SESSION_ENV_NAMES = (
+_CLAUDE_PARENT_ENV_NAMES = (
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -186,6 +201,26 @@ An explicit profile value is still applied as configured (and the envelope refus
 not a new profile/resume refusal: this fixes inherited context, not deliberate configuration.
 Native Claude supplies its own runtime context to its tools; our bound context is injected by the
 host separately. No inherited values belong in launch records or configuration snapshots.
+"""
+
+_OPENCODE_PARENT_ENV_NAMES = (
+    "AGENT",                 # OpenCode 2.3.0's shell tool marks each agent shell with these three
+    "OPENCODE",              # (core/src/tool/plugin/shell.ts); Claude Code sets none of them
+    "OPENCODE_SESSION_ID",
+    "OPENCODE_TERMINAL",     # every OpenCode shell and terminal (core/src/shell.ts, pty.ts)
+    "OPENCODE_PTY_HANDOFF",  # a restart's ticket, for the one server it was issued to (cli/src/server-process.ts)
+)
+"""Context of the OpenCode shell that started the host, when one did: never a Claude session's.
+
+A host started from an OpenCode shell would otherwise hand every conversation, and every Bash shell
+in it, that OpenCode session's id, OpenCode's agent and terminal markers and a stale PTY handoff
+ticket; a host started anywhere else passes none of them. ``AI_AGENT`` and ``TERM`` are kept: Claude
+Code sets its own in its shells.
+"""
+
+_PARENT_SESSION_ENV_NAMES = _CLAUDE_PARENT_ENV_NAMES + _OPENCODE_PARENT_ENV_NAMES
+"""Everything a host-owned conversation must not inherit from whoever started the host, Claude or
+OpenCode: removed by :func:`sanitize_environment` and recorded by name only (``removed_env_names``).
 """
 
 _REMOVED_ENV_NAMES = (
@@ -244,14 +279,15 @@ def _is_removed_env(name: str) -> bool:
 #   id=claude-headless@sanitize_environment,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Copies a Max-only child's environment without parent session/auth or secure-storage directory overrides, so the admitted account folder owns its credentials; removed names only are recorded, explicit policy and unknown feature gates stay unchanged.,
+#   comment=Copies a Max-only child's environment without the session context of whoever started the host (a Claude or an OpenCode caller's) and without auth or secure-storage directory overrides, so the admitted account folder owns its credentials; removed names only are recorded, explicit policy and unknown feature gates stay unchanged.,
 # ]
 def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], list[str]]:
     """Copy an independent subscription-only child's environment, not the caller's session context.
 
     Returns ``(sanitized, removed_names)``: the copy to build the child environment from, and the
     sorted names that were dropped — names only, never values, so the pair is safe to record and
-    report. Unknown variables are kept; only the named parent-session context,
+    report. Unknown variables are kept; only the named parent-session context (a Claude or an
+    OpenCode caller's, :data:`_PARENT_SESSION_ENV_NAMES`),
     auth/credential-directory/provider/baseURL/minimal-mode/helper and inherited capacity/turn/budget variables are
     removed. Parent-context removal is inheritance-only: explicit profile values remain configured
     and collector-ineligible, not newly forbidden by profile/resume validation. ``environ`` defaults
@@ -384,6 +420,8 @@ ENVELOPE_REVIEWED_PROFILE_ENV = frozenset({
     # The Manager's pinned-off native fork subagent: '0' removes a feature, it starts no hidden work.
     *MANAGER_REQUEST_ENV,
     *FORCED_LAUNCH_ENV,
+    # The window of a model Claude Code does not recognize, and compaction off (already off): no hidden work.
+    *UNRECOGNIZED_MODEL_ENV,
     *ENVELOPE_REVIEWED_INERT_TELEMETRY_ENV,
 })
 """Environment names the envelope has reviewed: deadlines, gates and display, not features."""
@@ -859,7 +897,8 @@ _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+\-\[\]]{0,127}")
 
 MAX_MODEL_FAMILIES = ('haiku', 'sonnet', 'opus', 'fable')
 """Claude Code's family aliases on Dan's Max subscription (2.1.299 offers `fable` → claude-fable-5-1, effort
-low..max); an explicit name must be `claude-‹family›-N…`."""
+low..max); an explicit name must be `claude-‹family›-N…`. A newer release the CLI does not know yet (2.1.300 and
+claude-fable-5-2) runs by its full id, never by the alias: see :data:`UNRECOGNIZED_MODEL_ENV`."""
 
 
 def _validated_model(model: str) -> str:
@@ -908,7 +947,7 @@ def _sha256(data: bytes) -> str:
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds repository role tools and snapshots independently of cwd/account; injects the deliberately selected native login folder after sanitization and records its identity/epoch; resumes and forks preserve snapshot bytes with URL-only MCP migration. A Manager gets MANAGER_REQUEST_ENV; a fork of a Manager (and its resumes) carries the base's stored agents.json and recorded request env byte-identically.,
+#   comment=Builds repository role tools and snapshots independently of cwd/account; injects the deliberately selected native login folder after sanitization and records its identity/epoch; resumes and forks preserve snapshot bytes with URL-only MCP migration. Every launch carries UNRECOGNIZED_MODEL_ENV (the 1M window of a model Claude Code does not know yet) where the profile is silent. A Manager gets MANAGER_REQUEST_ENV; a fork of a Manager (and its resumes) carries the base's stored agents.json and recorded request env byte-identically.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -963,8 +1002,8 @@ def build_launch(
       maintained profile plus the forced collector gates and retention on a fresh launch; the
       stored profile byte-identical on a resume.
 
-    A fresh launch materializes :data:`FORCED_LAUNCH_ENV` and :data:`FORCED_PROFILE_SETTINGS` in
-    the generated profile where the maintained profile is silent. A resume keeps the stored ``prompt.md``/``settings.json`` bytes
+    A fresh launch materializes :data:`FORCED_LAUNCH_ENV`, :data:`UNRECOGNIZED_MODEL_ENV` and
+    :data:`FORCED_PROFILE_SETTINGS` in the generated profile where the maintained profile is silent. A resume keeps the stored ``prompt.md``/``settings.json`` bytes
     exactly and writes ``mcp.json`` as the stored bytes with only the
     ``mcpServers.workflowy.url`` span migrated to the endpoint resolved now
     (:func:`migrate_mcp_endpoint`): an explicit resume-time ``workflowy_url`` wins; otherwise an
@@ -1015,7 +1054,7 @@ def build_launch(
                             warnings=profile_warnings)
     for name, value in profile["env"].items():
         child_env[name] = value
-    for name, value in FORCED_LAUNCH_ENV.items():
+    for name, value in {**FORCED_LAUNCH_ENV, **UNRECOGNIZED_MODEL_ENV}.items():
         if name not in profile["env"]:
             # The settings env block outranks the child environment: inject the gate only while
             # the profile is silent about it. A deliberate profile value (e.g. DISABLE_CRON=0)
@@ -1038,7 +1077,7 @@ def build_launch(
         # profile is silent; a resume keeps the stored settings bytes and carries the gates in the
         # child environment only, and only where the stored profile is silent.
         profile = {**FORCED_PROFILE_SETTINGS, **profile,
-                   "env": {**FORCED_LAUNCH_ENV, **FORCED_PROFILE_ENV, **profile["env"]}}
+                   "env": {**FORCED_LAUNCH_ENV, **UNRECOGNIZED_MODEL_ENV, **FORCED_PROFILE_ENV, **profile["env"]}}
         resolution = resolve_workflowy_endpoint(workflowy_url, base_environ)
         previous_url = None
         mcp_bytes = None  # built from the resolved endpoint below

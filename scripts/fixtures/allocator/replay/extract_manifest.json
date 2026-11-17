@@ -1,0 +1,50 @@
+{
+  "extracted_utc": "2026-11-16T18:49:34Z",
+  "ledger": "/home/daniel347x/.local/state/opencode-companion/usage.sqlite",
+  "ledger_mtime_utc": "2026-11-16T18:48:29Z",
+  "ledger_opened": "sqlite3 URI file:...?mode=ro, PRAGMA query_only=ON",
+  "ledger_size_bytes": 1907462144,
+  "outputs": {
+    "hourly.json": {
+      "bytes": 220956,
+      "columns": [
+        "hr",
+        "prog",
+        "provider",
+        "usd",
+        "calls"
+      ],
+      "hours_covered": 512,
+      "max_hr": 498559,
+      "max_hr_utc": "2026-11-16 07:00 UTC",
+      "min_hr": 498048,
+      "min_hr_utc": "2026-10-26 00:00 UTC",
+      "rows": 2738,
+      "sha256": "6dc3b5910a3779a3f9940e70e24e34eb9ffeb03f31a000a5ca2c99d648a551c1",
+      "source_sql_path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/pace-buckets-UUHIBX/hourly.sql",
+      "source_sql_sha256": "6e5e9c4d7f74e8848c120c8d4ce994ed4641e49db014ee25964320ef0e97d05d",
+      "source_sql_text": "SELECT CAST(c.timestamp / 3600 AS INTEGER) AS hr,\n       CASE WHEN c.program_kind = 'program' THEN c.program_root ELSE '_outside' END AS prog,\n       c.provider AS provider,\n       round(sum(c.api_proxy_usd), 4) AS usd,\n       count(*) AS calls\nFROM call_details c\nWHERE c.provider IN ('anthropic', 'openai')\n  AND c.timestamp >= unixepoch('2026-10-25') AND c.timestamp < unixepoch('2026-11-16 08:00:00')\n  AND c.api_proxy_usd IS NOT NULL\nGROUP BY 1, 2, 3 ORDER BY 1;\n"
+    },
+    "hourly_roles.json": {
+      "bytes": 534282,
+      "columns": [
+        "hr",
+        "prog",
+        "provider",
+        "role",
+        "usd",
+        "calls"
+      ],
+      "hours_covered": 512,
+      "max_hr": 498559,
+      "max_hr_utc": "2026-11-16 07:00 UTC",
+      "min_hr": 498048,
+      "min_hr_utc": "2026-10-26 00:00 UTC",
+      "rows": 5434,
+      "sha256": "57ad824e725bb50ad4588e8dfac97a21c7bca7e7ac6e240b0dc4f63e8682c003",
+      "source_sql_path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/seat-allocator-F6IHSX/hourly_roles.sql",
+      "source_sql_sha256": "80cd6852a3119f9e12823e896b06ad5cf23d60b50351d42e7d70c43135f9c663",
+      "source_sql_text": "SELECT CAST(c.timestamp / 3600 AS INTEGER) AS hr,\n       CASE WHEN c.program_kind = 'program' THEN c.program_root ELSE '_outside' END AS prog,\n       c.provider AS provider,\n       CASE WHEN c.seat_role = 'Conductor' THEN 'conductor'\n            WHEN c.seat_role IN ('adjudicator','strictness pass','prompt author','planner','focused auditor','consolidation auditor','navigator') THEN 'deciding'\n            WHEN c.seat_role IN ('spec author','findings auditor') THEN 'exhaustive'\n            WHEN c.seat_role IN ('implementer','prose worker') THEN 'implementer'\n            WHEN c.seat_role IN ('helper','test analyst','consolidator','RECON','pre-pass / base','pre-pass fork') THEN 'support'\n            ELSE 'other' END AS role,\n       round(sum(c.api_proxy_usd), 4) AS usd,\n       count(*) AS calls\nFROM call_details c\nWHERE c.timestamp >= unixepoch('2026-10-26') AND c.timestamp < unixepoch('2026-11-16 08:00:00')\n  AND c.api_proxy_usd IS NOT NULL\nGROUP BY 1, 2, 3, 4 ORDER BY 1;\n"
+    }
+  }
+}

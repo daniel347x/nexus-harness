@@ -46,7 +46,7 @@ from claude_headless.client import list_all
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_backend import (_CANONICAL, EXIT_ATTENTION, EXIT_CONTEXT, EXIT_DONE, EXIT_ERROR, EXIT_NO_HOST,  # noqa: E402
-                        EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatError, backend_for,
+                        EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatBusy, SeatError, backend_for,
                         claude_launch_choice, account_text, selected_account,
                         connect, cursor_seq, host_socket, hhmm, is_claude_handle, load_settings, quota_guard, quota_line,
                         quota_snapshot, report, resolve_claude_id, same_socket, seat_busy, start_lock)
@@ -388,20 +388,23 @@ def _fork_input_failure(host: HostConnection, eid: str) -> Path:
 #   id=oc-claude@deliver,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Waits for Workflowy tools and a pre-send host gap, then one exact Send UUID; a lost reply queries only that receipt. The existing ack watch keeps its last accepted receipt through fast UNKNOWN laps, never resending or discarding acceptance.,
+#   comment=Waits for Workflowy tools and a pre-send host gap, then one exact Send UUID carrying the caller's send stamp when the host advertises send_stamp (an older host never sees the parameter), and only_if_idle when the caller asks for it and the host advertises send_only_if_idle (its SendBusy refusal raises SeatBusy, nothing delivered); a lost reply queries only that receipt. The existing ack watch keeps its last accepted receipt through fast UNKNOWN laps, never resending or discarding acceptance.,
 # ]
 def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budget: float = 120.0,
             out: Callable = print, poll: float = 0.5, sleep: Callable = time.sleep,
-             clock: Callable = time.monotonic) -> dict:
+             clock: Callable = time.monotonic, stamp: dict | None = None, only_if_idle: bool = False) -> dict:
     # The host repeats the mandatory readiness wait at its own send boundary (pane callers too).
     # Observe first here so callers retain the existing ready budget rather than an opaque IPC wait.
     if (getattr(host, 'health', None) or {}).get('workflowy_readiness'):
         wait_ready(host, eid, out=out, poll=poll, sleep=sleep, clock=clock)
     mid = str(uuid.uuid4())
+    idle_only = {"only_if_idle": True} if only_if_idle and host_sends_only_if_idle(host) else {}
     try:
         receipt = host.call("send", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text,
-                            wait=True)
+                            wait=True, **stamp_params(host, stamp), **idle_only)
     except SeatError as e:
+        if isinstance(e, SeatBusy):
+            raise SeatBusy(f"{e}\n   ({eid}: nothing was delivered)", e.reason) from None
         if not e.lost:
             raise SeatError(f"{e}\n   ({eid}: nothing was delivered)", e.exit_code) from None
         try:
@@ -427,6 +430,25 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
             out(f"   … {eid}: receipt {mid} retained; Claude host observation UNKNOWN "
                 f"({str(error).splitlines()[0][:160]}); nothing resent")
     return receipt
+
+
+def host_send_stamps(host: HostConnection | None) -> bool:
+    """The host stores a send stamp on the receipt (health `send_stamp`, from the warm restart after the launch-stamp
+    build). A host without it would refuse the unknown parameter (its dispatch passes **params), so nothing sends one."""
+    return bool(host is not None and (getattr(host, "health", None) or {}).get("send_stamp"))
+
+
+def host_sends_only_if_idle(host: HostConnection | None) -> bool:
+    """The host's Send takes only_if_idle (health `send_only_if_idle`, from the host build of the boom's tool mode): a
+    typed SendBusy before any write, priority "later", the receipt's opened_turn. An older host would refuse the
+    unknown parameter, so nothing sends it there; oc_ask gates on the client side until the host's restart."""
+    return bool(host is not None and (getattr(host, "health", None) or {}).get("send_only_if_idle"))
+
+
+def stamp_params(host: HostConnection | None, stamp: dict | None) -> dict:
+    """The `stamp` parameter of one host send or steer: present only when there is a stamp and the host takes it; an
+    older host is sent exactly today's call (the readers fall back to the message's wording)."""
+    return {"stamp": stamp} if stamp and host_send_stamps(host) else {}
 
 
 def host_steers(host: HostConnection) -> bool:
@@ -665,18 +687,18 @@ def apply_switch(host: HostConnection, eid: str, record: dict, changes: dict, *,
 #   id=oc-claude@steer,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One steer UUID after a connect-only host wait; queued and delivered stay receipt facts. A lost reply queries the same receipt, and fast UNKNOWN ack laps retain acceptance inside the original watch budget; never resends.,
+#   comment=One steer UUID (with the caller's send stamp when the host advertises send_stamp) after a connect-only host wait; queued and delivered stay receipt facts. A lost reply queries the same receipt, and fast UNKNOWN ack laps retain acceptance inside the original watch budget; never resends.,
 # ]
 def steer(host: HostConnection, eid: str, generation: int, text: str, *, budget: float = 120.0,
           out: Callable = print, poll: float = 0.5, sleep: Callable = time.sleep,
-          clock: Callable = time.monotonic) -> dict:
+          clock: Callable = time.monotonic, stamp: dict | None = None) -> dict:
     """→ the receipt as last observed: `delivered` true once Claude echoed it, else still queued after `budget`
     seconds of watching (it lands when the command in flight finishes). Raises SeatError when the host refused it,
     or when it became uncertain (its process ended) or was cancelled (an interrupt dropped it) before delivery."""
     mid = str(uuid.uuid4())
     try:
         receipt = host.call("steer", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text,
-                            wait=True)
+                            wait=True, **stamp_params(host, stamp))
     except SeatError as e:
         if not e.lost:
             raise SeatError(f"{e}\n   ({eid}: nothing was delivered)", e.exit_code) from None
@@ -728,7 +750,7 @@ def new_execution_id() -> str:
 # ]
 def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, ready_budget: float,
                               ack_budget: float, out: Callable, poll: float, sleep: Callable,
-                              clock: Callable) -> tuple[dict, dict]:
+                              clock: Callable, stamp: dict | None = None) -> tuple[dict, dict]:
     """Scoped startup delivery, not a general Send retry. A lost/uncertain Send keeps deliver's exact receipt rule.
     Only host-confirmed pre-admission own_turn_busy refusals can be sent once more; no receipt existed for them.
     Readiness and any post-refusal wait share READY_BUDGET, with no fixed delay. A definite unsent failure writes
@@ -747,7 +769,7 @@ def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, re
         may_have_delivered = True
         try:
             return deliver(host, eid, record["generation"], prompt, budget=ack_budget, out=out, poll=poll,
-                           sleep=sleep, clock=clock)
+                           sleep=sleep, clock=clock, stamp=stamp)
         except SeatError as error:
             # These are pre-admission RuntimeError refusals in NativeSession.send, before a receipt or stdin write.
             # Other errors (including journal/transport errors after acceptance) do not prove non-delivery.
@@ -862,7 +884,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
           enforce_quota: bool = True, on_id: Callable[[str, dict], None] | None = None, out: Callable = print,
           ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
           sleep: Callable = time.sleep, clock: Callable = time.monotonic, fork_from: str | None = None,
-          fork_self_binding: str | None = None, precheck: Callable[[HostConnection], None] | None = None) -> dict:
+          fork_self_binding: str | None = None, precheck: Callable[[HostConnection], None] | None = None,
+          stamp: dict | None = None) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "receipt"}. Raises SeatError (exit codes in
     oc_backend). `execution_id` (from new_execution_id) preallocates the id when the system prompt or the first
     message must name it; omitted, one is allocated here. The id is announced (on_id, else one 🚀 line) as soon as
@@ -879,7 +902,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     this exact fork's live-count slot. An accepted or uncertain Send never takes that path.
     A capable host captures one account before quota admission and consumes it at launch.
     Only a proved pre-spawn expired-ticket refusal can complete once after querying this
-    UUID, with fresh admission/quota on the post-gap default; ambiguous losses never re-admit."""
+    UUID, with fresh admission/quota on the post-gap default; ambiguous losses never re-admit.
+    `stamp` (the caller's send stamp, kind `launch`) rides on the first message when the host takes it."""
     labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd, prompt=prompt,
                               system_prompt=system_prompt, context_target=context_target, labels=labels,
                               fork=fork_from is not None)
@@ -942,11 +966,12 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
         out(line)
     if fork_self_binding is not None:
         ready, receipt = _start_manager_fork_input(host, eid, prompt, ready_budget=ready_budget,
-                                                  ack_budget=ack_budget, out=out, poll=poll, sleep=sleep, clock=clock)
+                                                  ack_budget=ack_budget, out=out, poll=poll, sleep=sleep, clock=clock,
+                                                  stamp=stamp)
     else:
         ready = wait_ready(host, eid, budget=ready_budget, out=out, poll=poll, sleep=sleep, clock=clock)
         receipt = deliver(host, eid, ready["generation"], prompt, budget=ack_budget, out=out, poll=poll, sleep=sleep,
-                          clock=clock)
+                          clock=clock, stamp=stamp)
     return {"execution_id": eid, "generation": ready["generation"], "message_uuid": receipt["message_uuid"],
             "acknowledged": bool(receipt.get("acknowledged") or receipt.get("completed")), "receipt": receipt}
 
@@ -1229,12 +1254,13 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Follow-up preserves the live account and exact input/recovery/context policy. An ended resume can complete one proved expired-ticket refusal after observing no new generation, with fresh admission/quota; ambiguous replies query only. Reports the actual login and sends once.,
+#   comment=Follow-up preserves the live account and exact input/recovery/context policy. An ended resume can complete one proved expired-ticket refusal after observing no new generation, with fresh admission/quota; ambiguous replies query only. Reports the actual login and sends once, with the caller's follow-up send stamp when the host takes it, and the caller's only_if_idle passed through to deliver (SeatBusy when the host refuses it).,
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,
               switch: dict | None = None, switch_why: str = "oc_seat resume", out: Callable = print, ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
-              sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> dict:
+              sleep: Callable = time.sleep, clock: Callable = time.monotonic, stamp: dict | None = None,
+              only_if_idle: bool = False) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "resumed", "context", "superseded_recovery"}.
     A still-scheduled automatic recovery is superseded (the follow-up replaces its `continue`); one that is claimed or
     accepted is sending right now, so the follow-up waits for it (exit 2). Open escalations never refuse it: the
@@ -1356,7 +1382,7 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
     if changes:
         ready = apply_switch(host, eid, ready, changes, why=switch_why, out=out)
     receipt = deliver(host, eid, ready["generation"], prompt, budget=ack_budget, out=out, poll=poll, sleep=sleep,
-                      clock=clock)
+                      clock=clock, stamp=stamp, **({"only_if_idle": True} if only_if_idle else {}))
     out(f"📨 FOLLOW-UP sent to {eid} (generation {ready['generation']}{', resumed' if resumed else ''}"
         f"{', on ' + str(ready.get('requested_model')) + ' · ' + str(ready.get('requested_effort')) if changes else ''})"
         f" · process login: {account_text(process_account(ready))}")

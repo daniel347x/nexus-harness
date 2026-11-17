@@ -10,6 +10,7 @@
 // screen on the phone, a large panel on the desktop, Rendered · Source, Wrap, Copy, the item's ☆, 📝 and note; read by
 // position when its row is above the loaded window; Close, Escape or a press outside return to the list as it was.
 // G · each row's ⋯ (item-stars.js itemMenu), the ★ list's own entry menu for the row's item (reviewRowMenus, below).
+// H · a handle in a row's note is live as everywhere else (data-opc-handles): a tap opens View, never a jump.
 (async()=>{
   const checks=[],progress=()=>{document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,running:true,checks},null,2);},record=(name,ok)=>{checks.push({name,passed:!!ok});progress();},check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -440,6 +441,43 @@
       s36.getBoundingClientRect().top===x36.top&&s36.getBoundingClientRect().left===x36.left&&!editor()&&!sheet.hidden&&flashes()===0);
 
     });
+    // ---- H · a handle in a row's note is live (data-opc-handles inside the list's data-opc-no-handles), as everywhere
+    // else: tinted, a tap opens View and never jumps, a hold opens its menu, never the whole message; the previews stay
+    // one target with their row (A).
+    await piece('phone H',async()=>{
+    editor()?.querySelector('.opc-note-cancel')?.click();
+    for(const n of el('messages').querySelectorAll('.m-flash'))n.classList.remove('m-flash');
+    if(sheet.hidden)pill.click();await until(()=>!sheet.hidden&&li('P39')&&replies().length===40,'the sheet for note handles');
+    await w.opcItemStars.note(PR[39].reply.star.key,'Picks up [ap:NOTE01], then QHUADB and 1edcc8a5.');
+    await until(()=>noteText(li('P39')?.querySelector(':scope > .round-note'))?.startsWith('Picks up'),'the note with handles');await sleep(120);
+    const n39=show(list,li('P39')).querySelector(':scope > .round-note'),jumps=()=>[...list.querySelectorAll('.round-jump')].reduce((s,b)=>s+tinted(w,b),0);await sleep(20);
+    check('phone H: the note\'s three handles are tinted, the rows\' previews still none '+JSON.stringify({note:tinted(w,n39),previews:jumps()}),
+      n39.hasAttribute('data-opc-handles')&&tinted(w,n39)===3&&jumps()===0);
+    phoneFixture.opened.length=0;
+    for(const token of ['[ap:NOTE01]','QHUADB','1edcc8a5']){tap(at(w,n39,token),'touch');await sleep(60);}
+    check('phone H: a tap on each handle in the note opens it in View (a bare core as [ap:…]) and never jumps or opens the note '+JSON.stringify(phoneFixture.opened),
+      JSON.stringify(phoneFixture.opened)==='["[ap:NOTE01]","[ap:QHUADB]","1edcc8a5"]'&&!sheet.hidden&&flashes()===0&&!editor());
+    phoneFixture.opened.length=0;
+    const hp=at(w,n39,'[ap:NOTE01]');fire(hp,'pointerdown','touch');await sleep(520);
+    const menu=d.querySelector('.opc-handle-menu'),said=menu?.dataset.handle;fire(hp,'pointerup','touch');fire(hp,'click','touch');await sleep(40);
+    check('phone H: a press-and-hold on it opens its handle menu (Open in View · Copy), never the whole message, no jump '+JSON.stringify({said,opened:phoneFixture.opened}),
+      said==='[ap:NOTE01]'&&!!menu?.querySelector('[data-act="view"]')&&!!menu?.querySelector('[data-act="copy"]')&&phoneFixture.opened.length===0&&
+      el('stars').hidden&&!sheet.hidden&&flashes()===0);
+    w.opcHandleLinks.closeMenu();await sleep(20);
+    const words=at(w,n39,'Picks up');tap(words,'touch');await sleep(40);
+    check('phone H: a tap on the note\'s plain words is unchanged: no View, no jump',phoneFixture.opened.length===0&&!sheet.hidden&&flashes()===0);
+    // ★ Starred (no whole-target region): the same note on its entry is live, and a handle tap never opens the entry.
+    el('rounds-close').click();el('notes').click();
+    const entry=()=>el('starred').querySelector('.opc-stars-item[data-key="'+PR[39].reply.star.key+'"]');
+    await until(()=>!el('starred').hidden&&entry()?.querySelector('.opc-stars-note-text'),'the ★ entry with handles');await sleep(120);
+    const sn=entry().querySelector('.opc-stars-note-text');
+    tap(at(w,sn,'[ap:NOTE01]'),'touch');await sleep(60);
+    check('phone H: in ★ Starred the entry\'s note handles are tinted and a tap opens View, never opening the entry '+JSON.stringify(phoneFixture.opened),
+      tinted(w,sn)===3&&JSON.stringify(phoneFixture.opened)==='["[ap:NOTE01]"]'&&entry().dataset.open!=='true');
+    tap(at(w,entry().querySelector('.opc-stars-note-text'),'Picks up'),'touch');await sleep(60);
+    check('phone H: in ★ Starred a tap on the note\'s plain words still opens the entry',entry()?.dataset.open==='true'&&phoneFixture.opened.length===1);
+    entry().querySelector('.opc-stars-head').click();el('view-chat').click();await sleep(30);phoneFixture.opened.length=0;
+    });
     // ---- C · press-and-hold: that whole message full screen, in the ★ list's reader, back to the list as it was
     await piece('phone C',async()=>{
     for(const n of el('messages').querySelectorAll('.m-flash'))n.classList.remove('m-flash');
@@ -614,6 +652,36 @@
     deditor().querySelector('textarea').value='desktop edit';deditor().querySelector('textarea').dispatchEvent(new dw.Event('input',{bubbles:true}));
     deditor().querySelector('.opc-note-save').click();await until(()=>!deditor(),'desktop saved');await sleep(40);
     check('desktop B: Save repaints the row\'s note; the panel still open',DS.posts.at(-1).key===DR[39].reply.star.key&&dnoteText(dli('D39').querySelector(':scope > .round-note'))==='desktop edit'&&!dpanel.hidden);
+    });
+    // ---- H · a handle in a row's note is live, as on the phone: a click opens View and never jumps, a right-click its menu.
+    await piece('desktop H',async()=>{
+    deditor()?.querySelector('.opc-note-cancel')?.click();
+    if(dpanel.hidden)badge.click();await until(()=>!dpanel.hidden&&dli('D39')&&dreplies().length===40,'desktop panel for note handles');
+    await dw.opcItemStars.note(DR[39].reply.star.key,'Picks up [ap:NOTE01], then 1edcc8a5.');
+    await until(()=>dnoteText(dli('D39')?.querySelector(':scope > .round-note'))?.startsWith('Picks up'),'the desktop note with handles');await sleep(120);
+    const dn39=show(dlist,dli('D39')).querySelector(':scope > .round-note'),flashed=()=>de('history-events').querySelectorAll('.reveal-flash').length;await sleep(20);
+    for(const n of de('history-events').querySelectorAll('.reveal-flash'))n.classList.remove('reveal-flash');
+    check('desktop H: the note\'s handles are tinted, the rows\' previews still none',tinted(dw,dn39)===2&&[...dlist.querySelectorAll('.round-jump')].every(b=>tinted(dw,b)===0));
+    deskFixture.opened.length=0;
+    dp.tap(at(dw,dn39,'[ap:NOTE01]'),'mouse');await sleep(60);dp.tap(at(dw,dn39,'1edcc8a5'),'mouse');await sleep(60);
+    check('desktop H: a click on each handle in the note opens it in View and never jumps or opens the note '+JSON.stringify(deskFixture.opened),
+      JSON.stringify(deskFixture.opened)==='["[ap:NOTE01]","1edcc8a5"]'&&!dpanel.hidden&&flashed()===0&&!deditor());
+    deskFixture.opened.length=0;
+    dp.fire(at(dw,dn39,'[ap:NOTE01]'),'contextmenu','mouse');await sleep(30);
+    const menu=dd.querySelector('.opc-handle-menu');
+    check('desktop H: a right-click on it opens its handle menu, never the whole message',menu?.dataset.handle==='[ap:NOTE01]'&&!dbig()&&de('item-stars').hidden&&!dpanel.hidden);
+    dw.opcHandleLinks.closeMenu();await sleep(20);
+    // ★ Starred pane: the same note on its entry is live, and a handle click never opens the entry.
+    de('history-rounds-close').click();de('history-notes-badge').click();
+    const entry=()=>de('stars-pane').querySelector('.opc-stars-item[data-key="'+DR[39].reply.star.key+'"]');
+    await until(()=>dd.documentElement.classList.contains('stars-on')&&entry()?.querySelector('.opc-stars-note-text'),'the desktop ★ entry with handles');await sleep(120);
+    const sn=entry().querySelector('.opc-stars-note-text');
+    dp.tap(at(dw,sn,'[ap:NOTE01]'),'mouse');await sleep(60);
+    check('desktop H: in ★ Starred the entry\'s note handles are tinted and a click opens View, never opening the entry '+JSON.stringify(deskFixture.opened),
+      tinted(dw,sn)===2&&JSON.stringify(deskFixture.opened)==='["[ap:NOTE01]"]'&&entry().dataset.open!=='true');
+    dp.tap(at(dw,entry().querySelector('.opc-stars-note-text'),'Picks up'),'mouse');await sleep(60);
+    check('desktop H: in ★ Starred a click on the note\'s plain words still opens the entry',entry()?.dataset.open==='true'&&deskFixture.opened.length===1);
+    entry().querySelector('.opc-stars-head').click();de('pane-stars').click();await sleep(30);deskFixture.opened.length=0;
     });
     await piece('desktop C',async()=>{
     dd.querySelector('.opc-note-editor .opc-note-cancel')?.click();

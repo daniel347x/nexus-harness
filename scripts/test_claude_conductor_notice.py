@@ -220,8 +220,9 @@ class FakeOpenCode:
     def __init__(self, replies):
         self.replies, self.prompts, self.lookups = list(replies), [], []
 
-    def prompt(self, sid, text, delivery=None, id=None):
+    def prompt(self, sid, text, delivery=None, id=None, metadata=None):
         self.prompts.append((sid, delivery, id))
+        self.metadata = metadata                    # the notice's send stamp (kind restart, from the host)
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply

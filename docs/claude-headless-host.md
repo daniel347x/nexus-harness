@@ -12,17 +12,13 @@ by the oc_* scripts through `scripts/oc_claude.py` ([Seats](#seats-through-the-o
 
 ## Choose the operation
 
-**The channel transport and warm continuity described below apply after the installation restart.**
-That one guarded restart ends pre-channel processes at a settled point and installs the reader and
-hour-long hook wait. Until then, native sessions use the old pipe path; a restart can interrupt them.
-
 | What changed | What to do |
 |---|---|
-| Host Python code | After installation, `bash scripts/oc.sh claude_restart --warm`; no quiet window or Manager end-turn wait. |
+| Host Python code | `bash scripts/oc.sh claude_restart --warm`; no quiet window or Manager end-turn wait. |
 | Claude Code binary | No host restart. Future processes use the selected binary; the automatic stdio probe selects channels or pipe fallback. Running processes keep theirs. |
 | Prompt, settings, role or MCP launch snapshot | Use a new process. Warm adoption preserves existing snapshots; same-UUID resume also preserves its stored snapshot. A fresh conversation takes today's prompt/profile. |
-| Move every process to one account or launch snapshot | The default guarded restart, usually with `--close-idle` and the intended `--account`/Manager options. |
-| Install the channel reader, or roll back to code without it | Guarded restart while the working host can still close its native processes. |
+| Move every process to one account or launch snapshot | The default guarded restart with `--close-idle`: with `--account LABEL` for another login (the current Manager is notified), or plain with `--resume UUID` / `--launch-manager …`. |
+| Roll back to code without the channel reader | Guarded restart while the working host can still close its native processes. |
 
 Every host start, including after a crash, attempts adoption automatically. A passing credential-free
 per-binary probe enables future channel launches; a failed check warns and launches on pipes, never
@@ -314,12 +310,12 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 
 | Method | Exact params / result |
 |---|---|
-| `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host), `unattended_roles_enabled` (true under D2), `root_search_hook` (the root-search hook's witness by Claude Code version, flagged generations, the guard's extra roots), `warm` (`{adopted, ended, pipe, uncertain}` lists of `cc-` IDs from this start; Adoption above), the unchanged five-key `rows_backfill`, and additive `load` observations (row debt, loop lag, startup and disk facts; Durable conversation rows below). |
+| `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`; `send_only_if_idle`: `send` takes `only_if_idle`), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host), `unattended_roles_enabled` (true under D2), `root_search_hook` (the root-search hook's witness by Claude Code version, flagged generations, the guard's extra roots), `warm` (`{adopted, ended, pipe, uncertain}` lists of `cc-` IDs from this start; Adoption above), the unchanged five-key `rows_backfill`, and additive `load` observations (row debt, loop lag, startup and disk facts; Durable conversation rows below). |
 | `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`, `context_target` (finite fraction in (0,1], immutable on resume), `labels` (seat provenance: at most 32 lowercase identifier keys with string/number/boolean/null values, e.g. title, kind, quick, manager_session, conductor id/n, seat_base; immutable: resume keeps them and refuses different ones). Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record; records also carry `first_launched_at` (kept across resumes) and `last_input_uuid`/`last_input_at` (the newest accepted Send, a recovery `continue` included). Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. |
 | `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/settings/role/MCP apart from the re-resolved Workflowy URL token, whose change is journaled; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
 | `launch` with `fork_from` | A **fork** of the base `fork_from` (`cc-` id): a new session holding the base's whole conversation (`--resume BASE --fork-session --session-id NEW`; the base is untouched), built from the base's stored snapshot (prompt, settings and role policy byte-identical, MCP with only the Workflowy URL migrated; a fork of a Manager also carries the base's stored `agents.json` and recorded `request_env` byte-identically), so its first call reads the base from the prompt cache. The base must be host-owned, have a completed turn and its own turn closed now (`fork_blockers`: not starting, no input awaiting its result, no open turn, no pending recovery, ownership known; an idle live base or an ended one is fine) — except a **Manager base**, admitted only by that Manager's own self-fork: `fork_self_binding` is the context binding of the Manager's live generation (which only its own process tree holds), the call must ask for `role: worker` (a fork is never a second Manager), and the Manager's open turn is the conversation being copied, its transcript on disk standing for a completed turn; a self-fork of any other role refuses (`a fork never forks`). The fork has the base's role and cwd (Claude Code finds the base's transcript by cwd); `system_prompt` may be omitted (the base's is used), given it must equal it; model and effort are the caller's (a level change keeps the cache, a model change writes the base again). Records carry `forked_from`, `fork_base_call` (the base's last completed call when forked) and `fork_first_call` (the fork's own first completed call, the evidence for `oc_seat info`'s HIT/MISS line). A fork has no transcript before its first message: resuming one whose process ended first forks it from its base again (`resume_strategy: re-fork`), never an empty `--session-id` history; after its first turn it resumes its own conversation. A fork's process alone carries the source-alive boundary, frozen at its creation, while the current binary passes `fork_notice.probe` (`docs/claude-headless-manager.md`, *The false "tasks stopped" notice*; health `fork_notice_proof`). Health `seat_fork: 1`; a Manager self-fork also needs `manager_fork: 1`. |
 | `reconnect` | Registered Manager only: exact `execution_id`, expected integer `generation`. Per-conversation serialized; reuse a live owner or resume the stored conversation only after the old witness/drains/lock are proved gone. Ten concurrent old-generation requests return one new process/generation. Returns current record, not readiness or a Send; never a message replay. One rule with the pane, `settlement.reconnect_blockers` (plain-words reasons naming the way out): refuses only a live/unknown/unproved owner, an unknown PID identity, a still-alive witness or a recovery already claimed. Once the owner is proved gone, the dead generation's `protocol_attention`, `settings_mismatch`/pending settings and infrastructure markers are released, uncertain inputs are marked `released_by_reconnect` (still uncertain, never replayed, no longer gating Send) and a still-scheduled recovery is cancelled as superseded, all in one `dead_generation_holds_released` incident. Every `state`/`list` record carries `reconnect_policy` so a reader applies exactly this host's rule. |
-| `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. |
+| `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. Optional `only_if_idle: true` (a question, `oc_ask`; never with `steer`): under the session's command lock and before any write, the typed refusal `SendBusy` (`busy: ‹reason›: …`: `own_turn`, `pending_input`, `wake_due` or `retry`; registered background tasks alone never refuse it); accepted, the line carries `priority: "later"` (Claude Code holds it until a running turn ends, then starts it as a turn of its own) and the receipt `only_if_idle`, `priority` and `opened_turn` (null until the input's `started`/`init`/echo frame order shows whether it opened its own turn). Scripts pass it only to a host whose health has `send_only_if_idle`. |
 | `steer` | Same params and idempotency as `send`, accepted **while the session's own turn runs**: the ordinary user line (no `priority`, the native default `"next"`), which Claude Code queues and hands to the model at its next tool step in the same turn (if the turn ends first, it starts the next turn). A steer reaches a busy Claude session at its next tool step; one long-running command delays it until that command ends. Only the open-turn refusal is waived, and with it a native API retry inside that turn (Claude Code holds the queued line through the retry; the turn's `last_retry`/`last_rate_limit_info` evidence is kept): generation, ready, stdout EOF, settings and recovery gates all hold (an open escalation is recorded on the receipt, never a refusal), and an ordinary `send` still waits out a retry; a pending permission request is not a blocker. Receipt `kind:"steer"`, `turn_open_at_send`, and two moments: `queued` (native `command_lifecycle queued`) and `delivered` (its exact replay echo, which arrives only when the model receives it; `acknowledged` too). One result may name it beside the input whose turn it joined (`completed`). An interrupt's `cancel_queued` before delivery makes it `cancelled` and releases it; a process that ends first makes it `uncertain`. Never resent: a lost reply is answered from this receipt. `priority:"now"` is deliberately not used (it ends the turn and cancels a pending permission request). |
 | `receipt` | `execution_id`, `message_uuid` → exact durable receipt or null. `written`, `acknowledged`, `started`, `completed`, status and result records are separate. Native replay must have both matching UUID and **exact submitted content** to acknowledge. |
 | `quota_checks` | `{}` → durable restart/account-switch notice episodes and their exact notification UUID, recipient, deadline and delivery status; read-only inspection, no Send/replay. |
@@ -402,7 +398,7 @@ Health advertises `forget` in `implemented` and reports exactly
 Further calls join the worker, never wait for it. Reconstruction skips tombstones
 without probes, incidents or record writes; after the socket binds it resumes
 any `forget_pending` work. Shutdown cancels the worker, never waits for deletion
-or refuses a restart. Host-code activation uses `--warm` after the installation restart; guarded
+or refuses a restart. Host-code activation uses `--warm`; guarded
 mode is needed when the native processes themselves must be replaced.
 
 ### U04 controls (exact `execution_id` + current integer `generation` required)
@@ -830,13 +826,11 @@ Notices stay at most 4,096 UTF-8 bytes, without per-session lists. Selecting add
 or quota-check gate; a default change is not a restart receipt or session migration.
 
 Ordinary `prepare_shared_directory` skips all `.claude.json` preference rewrites; enrollment/full
-stopped maintenance may mirror. Install with ONE ordinary guarded host restart, then guarded
-pane-server restart and reload, arranged by the Manager at a quiet moment, never by a worker.
-Recurring selection needs no restart; existing processes continue honestly labelled.
+stopped maintenance may mirror. Selection needs no restart; existing processes continue honestly labelled.
 
 ### Warm host restart: keep work running
 
-After the installation restart installs the channel reader and hour-long hook wait, use:
+Use:
 
 ```bash
 bash scripts/oc.sh claude_restart --warm
@@ -882,6 +876,13 @@ A recover or second warm refused during an unfinished operation reports that rec
 effects, service state and status/recover commands. Its own empty effects do not mean the old host
 was never signalled or replaced.
 
+A queued warm restart can be refused for minutes as **Claude account/host transition in
+progress** (`transition_lock`: a launch or an account step holds the host's transition lock). That
+refusal comes before any stop and is safe to retry, so the queued job retries every 15 s
+(`--interval`) for up to an hour (`--timeout`) and goes through by itself once the lock settles:
+once, right after a `claude install`, it took about ten minutes. Poll `--status`; never queue
+another.
+
 Host-code changes normally use `--warm`. A Claude Code binary update alone needs no host
 restart: future processes use it and the automatic binary probe chooses channels or pipes.
 Prompts, settings, role and MCP changes reach a generation only through a new process, not
@@ -890,16 +891,19 @@ through adoption of its existing process.
 ### Move everything now (restart): Manager-requested maintenance outcome
 
 The default remains **guarded**. Use it to move every process to one account or launch
-snapshot, for the one installation restart, or before rolling back to a host without the
-channel reader. Unlike warm mode it ends native processes after settlement. For example:
+snapshot, or before rolling back to a host without the channel reader. Unlike warm mode it ends
+native processes after settlement. For example:
 
 ```bash
-bash scripts/oc.sh claude_restart --account LABEL --close-idle --resume MANAGER_UUID --notify-manager
+bash scripts/oc.sh claude_restart --account LABEL --close-idle
 ```
 
-`--account`, `--close-idle`, `--resume`, `--launch-manager` and `--notify-manager` belong to
-guarded mode. Combining any of them with `--warm` is an argument error before queue detachment
-or host effects. Ordinary **Use LABEL for new work** remains immediate and restarts nothing.
+An account switch always notifies the current Manager. `--resume UUID` and `--launch-manager …`
+are for a plain restart: with `--account`, `--resume` is noted and not used and `--launch-manager`
+is refused; `--notify-manager` is retired (accepted with a note). `--account`, `--close-idle`,
+`--resume`, `--launch-manager` and `--notify-manager` belong to guarded mode. Combining any of
+them with `--warm` is an argument error before queue detachment or host effects. Ordinary
+**Use LABEL for new work** remains immediate and restarts nothing.
 
 #### Observation-only full restart maintenance
 
@@ -993,7 +997,12 @@ accounts or resume all watched work.
 
 Launch/control models are `haiku`, `sonnet`, `opus`, `fable` or explicit
 `claude-{haiku,sonnet,opus,fable}-VERSION` names (Claude Code 2.1.299 offers Fable 5.1 on Max as
-`fable` → `claude-fable-5-1`, effort low…max). Provider aliases and special paid-context/entitlement routes such as `[1m]` refuse until
+`fable` → `claude-fable-5-1`, effort low…max). Fable 5.2 runs by its full id `claude-fable-5-2` only (on
+2.1.300 the `fable` alias still means 5.1); every effort applies and reads back, but the CLI does not know
+the model, so it prints `[claude-code:unrecognized_model]` on stderr (kept raw, harmless) and assumes a 200K
+window that refuses a longer turn: every launch carries `UNRECOGNIZED_MODEL_ENV`
+(`CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000`, `DISABLE_COMPACT=1`), which gives it its real 1M until Claude Code
+knows it. Provider aliases and special paid-context/entitlement routes such as `[1m]` refuse until
 separately qualified; this is no automatic billing/fallback promise. Context uses the live native window.
 
 Crash = accepted unfinished input + proved PID exit, **even exit0**. Drain buffered results before
@@ -1033,10 +1042,10 @@ the description cap16384, eager tool setting and empty attribution/no-git-instru
 The single inventory, rationale and rollback switches are in
 [Repository-owned Claude Code customizations](claude-headless-manager.md#repository-owned-claude-code-customizations).
 Resume retains the original role policy from `launch.json` (pre-policy runs use append/default),
-as well as immutable prompt/settings/MCP except the audited Workflowy URL token migration. After the installation restart,
+as well as immutable prompt/settings/MCP except the audited Workflowy URL token migration.
 Python host-code changes normally use `oc.sh claude_restart --warm`, keeping existing processes and snapshots;
-use the guarded path above to replace those processes. Warm sends no turn. Guarded sends no turn unless its
-explicit account-switch `--notify-manager` option requests the labelled outcome notice above.
+use the guarded path above to replace those processes. Warm sends no turn. A guarded plain restart sends no turn;
+an account switch always sends the current Manager the labelled outcome notice above.
 
 Every Manager launch/resume also generates `agents.json` from `quick-worker/AGENTS.md` via
 `claude_headless.quick_agent.manager_quick_definition`, supplying its file with native `--agents`.
@@ -1064,6 +1073,10 @@ Capacity retries stay unbounded; a usage-limit lockout's retry is ended by the h
 ([halt](#usage-limit-lockout-halted-never-resumed-automatically)).
 Sanitization also removes all `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, injected OAuth/helper/simple/bare/
 fast-mode/provider/model-remap/alternate-config-dir settings and inherited turn/budget caps.
+It also removes the session context of whoever started the host: a Claude Code session's (`CLAUDECODE`,
+`CLAUDE_CODE_SESSION_ID`, `CLAUDE_PID`, its messaging socket and token …) or an OpenCode shell's
+(`OPENCODE_SESSION_ID`, `AGENT`, `OPENCODE`, `OPENCODE_TERMINAL`, a stale `OPENCODE_PTY_HANDOFF`), so a host started
+from any agent's shell launches clean sessions; `removed_env_names` in the launch record names them.
 Native model, artifact, transport and managed-policy limits still exist.
 
 Workflowy URL: explicit operator override → `WORKFLOWY_MCP_URL` → dynamic WSL default gateway,
@@ -1200,6 +1213,19 @@ an old or partially indexed generation back-fills lazily in one batch on its fir
 startup. An unindexed append (including an older host's) invalidates coverage; an unavailable index
 uses the original scan. Raw-input deduplication, first-frame cursors and all task-proof reasons stay
 unchanged. `forget` removes both the frame pointers and coverage with the session's other rows.
+
+### Call timings for the usage ledger
+
+For each primary model call `CallTimings` (`call_timing.py`) keeps the read arrival times of three frames
+the host already parses: the CLI's `system/status` `requesting` (request start), the first
+`content_block_start` (first output) and `message_stop` (stream end), plus `message_start`'s native
+`ttft_ms`, keyed by `api_message_id`. At `message_stop` it appends one JSON line to
+`<state>/call-timings/<UTC date>.jsonl` (0600; outside `host.sqlite3` and its transactions, never
+fsynced); `usage_db build` loads it ([Counting and rates](usage-db.md#counting-and-rates)). It changes
+nothing a session sends or receives and never raises: a line that cannot be written is dropped, and so is
+a call with any frame a channel reader found already written when it started or rewound (adoption,
+`clear_infrastructure_error`), because that read time is not the frame's. Native Agent child frames are not
+timed. Old days' files stay; removing one loses only clocks not yet loaded.
 
 ### Durable conversation rows (prepared; operator activation remains gated)
 
@@ -1345,6 +1371,18 @@ Plan and decisions: [ap:0OP1FK]. A seat is one host conversation with role `cond
 `helper` or `base`, started by a script through `claude_headless.client`; nothing Claude-specific
 lives in `oc_client.py`. Two modules:
 
+**Launch and send stamps** (`scripts/oc_stamp.py`; contract [ap:CLOD2S]). Every launcher writes the
+launch stamp (`stamp_v`, `row`, `row_by`, `leg`, `socket`, `launcher`, `program`) into the launch
+`labels` (only the known keys) and into an OpenCode session's `metadata` (every key, so a fork
+overwrites its base's); `--row` overrides the row. Every script sender and the host's own senders
+(recovery, restart and watch notices) put a send stamp `{v, kind, sender, sender_kind, leg?,
+socket?, row?}` on the message: OpenCode in the prompt's `metadata.stamp`, Claude as
+`receipt["stamp"]` (`send`/`steer` take an optional `stamp`, checked by `validate_stamp`; a bad
+one is kept as `{"invalid": …}`, never a refusal). Scripts send it only to a host whose health has
+`send_stamp`, since an older host refuses an unknown parameter. **Activation:** launch stamps,
+`--row` and OpenCode send stamps work from disk at once; Claude send stamps need the warm host
+restart (`oc.sh claude_restart --warm`).
+
 * `scripts/oc_backend.py`: **routing** `backend_for(agent | model ref)`: `anthropic/*` → Claude
   Code on Max, everything else (also `openrouter/anthropic/*`) → OpenCode; one loud global switch,
   `.oc_config.json` `"claude_backend": "opencode"` or env `OC_CLAUDE_BACKEND=opencode` (env wins); an
@@ -1375,11 +1413,13 @@ lives in `oc_client.py`. Two modules:
   fixed, with no forced replacement.
 
 **`oc_seat` and `oc_quick` on top (callers unchanged).** `oc_seat quick --agent quick-opus55-‹level›`
-or `quick-fable51-‹level›` (medium · high · xhigh · max), or any quick agent with `--model anthropic/…`, starts a Claude quick
+or `quick-fable51-‹level›` / `quick-fable52-‹level›` (medium · high · xhigh · max),
+or any quick agent with `--model anthropic/…`, starts a Claude quick
 worker or helper: role `worker`/`helper`, cwd the quick-worker folder, labels mirroring OpenCode's
 metadata (`title`, `kind`, `quick`, `manager_session`, `parent_seat`, `conductor_id`/`_n`,
 `variant`), and it prints `⚡ QUICK WORKER cc-…` the moment the host registers it. A helper's agent
-follows the helper default: `quick-ds41-flash` on OpenCode everywhere, `quick-haiku55-high` only for
+follows the helper default: `quick-ds41go-flash` (DeepSeek on OpenCode Go; `quick-ds41-flash` on OpenRouter
+its fallback) everywhere, `quick-haiku55-high` only for
 a company-facing program Dan identifies — restricted programs carrying `rule:no_chinese`, because no
 Chinese model may run there — unless Dan names a different helper. On both backends,
 program worker/lead starts (quick, dispatch and forks) keep the existing ownership prefix, then
@@ -1402,7 +1442,7 @@ takes `ses_…` or `cc-…` on either backend (a helper never starts helpers). `
 `resume` (`--model anthropic/M`/`--variant V` switch the same conversation first, verified by readback;
 `--window`/`--land-by` refuse: the target is the host's), `cancel` and `resolve` take `cc-` ids; the one-session-per-socket guard and `socket` list
 both backends (a Claude host that does not answer is said loudly and never blocks an OpenCode start).
-`oc_quick --worker quick-opus55-‹level›` (or `quick-fable51-‹level›`) admits the worker against the host and the quota guard
+`oc_quick --worker quick-opus55-‹level›` (or `quick-fable51-‹level›` / `quick-fable52-‹level›`) admits the worker against the host and the quota guard
 before any write, and an `anthropic/*` Conductor `--model` likewise (level, composed prompt, host,
 quota). `create` and `quick --fork-from` stay OpenCode: a `cc-` fork-from source refuses, and so does an
 `anthropic/*` agent or model for `create` and for a `fork --base sb-…` (parked and forked in OpenCode it would bill
@@ -1431,7 +1471,7 @@ prompt and configuration, with the base's model and level unless `--variant` (on
 kept) or `--model` (warned: the cache is per model, so the first call writes the base again). Its one message
 names its own id, its job socket and that the base's socket is not its to write; the base's own socket refuses,
 and so does a Conductor or Manager base (a Manager's only fork is its own `oc_seat quick --fork-self`,
-below). Labels `kind: fork`, `seat_base: cc-…`. `dispatch --lead --pre-pass`
+below, which takes the same `--model`). Labels `kind: fork`, `seat_base: cc-…`. `dispatch --lead --pre-pass`
 labels a Claude lead seat `pre_pass: true` (an OpenCode agent refuses); `resume` refuses a pre-pass unless
 `--extend`. Author jobs fork the completed pre-pass; resume --extend deliberately extends its reading.
 `info` and `wait`'s done line print `🍴 forked from cc-… · first-turn cache HIT|MISS: read X KT of the
@@ -1441,11 +1481,14 @@ occupancy (input + cache read + cache write of the base's last completed call wh
 (exit 8) until Dan's guarded host restart.
 
 **A Claude Manager forks itself (`oc_seat quick --fork-self`).** `quick --fork-self [--forklift]
-[--doorbell none|launch|program] [--variant V] --title T`, one background call by a Claude Manager, forks that
+[--doorbell none|launch|program] [--variant V] [--model anthropic/M] --title T`, one background call by a Claude Manager, forks that
 Manager's whole conversation — this turn's reading included, no cut, a full prompt-cache hit — into a
 top-level quick fork worker: an ordinary `cc-…` seat (role `worker`, the Manager's cwd, model and level
 unless `--variant` changes the fork's launch effort, cache kept,
-its stored system prompt and agent definitions) with no socket, whose job is the conversation. A quick
+its stored system prompt and agent definitions) with no socket, whose job is the conversation.
+`--model anthropic/M[#V]` (Claude only; an OpenCode Manager's fork refuses it) runs the fork on another Claude
+model through the same native fork, Opus → Fable 5.2 say, at the Manager's level unless `#V` or `--variant`;
+the launch prints one cold-cache line, since its first call writes the whole conversation again (MISS). A quick
 fork worker writes its result to a local session-Dock AP (`🍴 Result · ‹title›`) and names that AP-ID first
 in its final message; the doorbell prints it for the Manager to read and report. The call pre-creates that AP
 (`oc_seat.fork_receipt`: one stub line naming the fork, in the session Dock the cache shows for certain) and
@@ -1582,8 +1625,8 @@ the context binding. The seat's own id is only in its first message, so seats of
 system prompt. **D6:** agent files marked `backend: claude-code` are never installed into OpenCode
 (`opencode_server.claude_code_only`; an installed copy is removed) and the config check does not
 expect them: every `anthropic/*` agent file carries it (the cast's `opus55`, `opus55-xhigh`,
-`opus55-max`, `opus5`, `fable51`, `fable51-xhigh`, `fable51-max` and the quick `quick-opus55-*` and
-`quick-fable51-*`; not the `-or` twins), so a stray `subagent(opus55)` in OpenCode fails ("agent not
+`opus55-max`, `opus5`, `fable51`, `fable51-xhigh`, `fable51-max`, `fable52`, `fable52-xhigh`, `fable52-max`
+and the quick `quick-opus55-*`, `quick-fable51-*` and `quick-fable52-*`; not the `-or` twins), so a stray `subagent(opus55)` in OpenCode fails ("agent not
 found") instead of billing the Anthropic API; per-token Claude through OpenCode is the `-or` twin. The `conductor`
 agent itself denies `subagent` (one permission line in `agents/agent/conductor.md`, removable), so an
 OpenCode Conductor cannot start any subagent at all: every program worker starts by `oc_seat.sh`.
@@ -1632,8 +1675,8 @@ read (or an OpenCode server that cannot be, while an OpenCode child is possible)
 `seat_busy` counts a scheduled recovery and unknown ownership as busy. The observation budgets in
 `start`/`follow-up` (ready 3600 s, echo 120 s) bound only how long the script watches; nothing is
 killed or resent. **Activation:** the host fields above (`labels`, `last_input_uuid`,
-`seat_interface`, D2 health, `seat_fork`, `manager_fork`, `MANAGER_REQUEST_ENV` and the fork fields) need Dan's
-installation restart. Later host-code changes use `--warm`; role-policy JSON applies to the next
+`seat_interface`, D2 health, `seat_fork`, `manager_fork`, `MANAGER_REQUEST_ENV` and the fork fields) are
+host code, so `--warm` activates a change to them; role-policy JSON applies to the next
 fresh launch of each seat role, never to an adopted process.
 
 ## Verification and activation

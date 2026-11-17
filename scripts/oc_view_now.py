@@ -3,24 +3,29 @@
 `oc.sh view` (bare) lists every program and Manager job with activity inside the window (default 48 hours):
 the running first, then the programs that need Dan (their 📇 card says halted, stuck or kept), then the newest
 finished (a card's Owed follow-ups on the row). `-v` adds, per running or needs-you program, the card's Purpose | Result | Owed, the records pointers,
-the current Conductor's newest assistant messages and latest tool call, the previous Conductor's final message,
-the busy workers and an LLM summary (oc_view_summary; `--no-summary` skips it). `oc.sh view "[ap:PROG]" -v` is
+the current Conductor's newest assistant messages and latest tool call, the previous Conductor's closing turn ending
+with its final message, the busy workers and the program's account (oc_view_summary; `--no-summary` skips it, so no
+model or agent runs: the Manager's check-in, `-v --since 1h --no-summary`). `oc.sh view "[ap:PROG]" -v` is
 the same block for one program, whatever its age.
 
 Sources, all read-only: OpenCode's own database for the session window and the messages (the API when the
 database cannot be read), the Claude host's inventory and transcripts, the local 📇 card store (ProgramCards),
-the seal ledger and the star store. A program whose Conductors are shown (running, or expanded by `-v`) also
-gets its sessions of any age, as a named program does, so an idle Conductor older than the window and its
-predecessors still appear. The compact view makes no Workflowy call; verbose and `--records` read each program
+the seal ledger, the star store, and History's program units through `--find`'s index (history_rows): a program
+whose conversations were all trimmed keeps its row, marked 📦 trimmed, under its real name. A program whose
+Conductors are shown (running, or expanded by `-v`) also gets its sessions of any age, as a named program does,
+so an idle Conductor older than the window and its predecessors still appear. The compact view makes no Workflowy call; verbose and `--records` read each program
 root note once, cache-only (oc_view.read_program_records_bounded). Text and --json project the same built
 snapshot, including selections, omissions and verbose material; JSON never renders or pushes a modal.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import math
+import os
 import re
+import shlex
 import sqlite3
 import sys
 import time
@@ -43,6 +48,7 @@ SCAN = 400                   # newest assistant messages scanned for text and th
 API_SECONDS = 20.0           # the API listing's deadline when the database cannot be read
 EASTERN = ZoneInfo("America/New_York")
 GLYPH = {"running": "▶", "needs_you": "⏸", "finished": "✓"}
+TRIMMED = "📦 trimmed (in History)"   # a program whose conversations History says were all trimmed
 WINDOW_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([mhd]?)\Z", re.I)
 
 
@@ -253,6 +259,7 @@ class Row:
     owed: list = field(default_factory=list)
     sealed: str | None = None
     markers: list = field(default_factory=list)
+    trimmed: bool = False     # History holds its conversations only (history_rows)
 
 
 def _busy(state) -> bool:
@@ -368,12 +375,14 @@ def row_line(row: Row, status: dict, now_ms: float) -> str:
             if row.markers:
                 parts.append(row.markers[0] + (f" (+{len(row.markers) - 1} more sessions)" if len(row.markers) > 1 else ""))
         elif row.group == "needs_you":
-            parts += [row.reason.split(" · ")[0], lead_text(row, status, now_ms)]
+            parts += [row.reason.split(" · ")[0], TRIMMED if row.trimmed and not row.lead else lead_text(row, status, now_ms)]
+            if row.trimmed and row.lead:
+                parts.append(TRIMMED)
             if row.owed:
                 parts.append(brief(row.owed[0], 120) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         else:
             state = ("done" if ((row.card or {}).get("result") or {}).get("state") == "done" else row.reason)
-            parts += [state, f"last active {age(row.updated, now_ms)}"]
+            parts += [state, f"last active {age(row.updated, now_ms)}"] + ([TRIMMED] if row.trimmed else [])
             if row.owed:
                 parts.append("owed: " + brief(row.owed[0], 80) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         return " · ".join(parts)
@@ -529,34 +538,44 @@ def tool_brief(tool: dict) -> str:
     return f"{name} · {tool.get('status') or '?'} · {brief(what, 200)}"
 
 
+def _round_of(msgs: list[dict], position: int) -> set[int]:
+    """The positions of the round (oc_view_reports.rounds) that holds one message of an oldest-first list."""
+    from oc_view_reports import rounds
+    return next((set(group["positions"]) for group in rounds(msgs) if position in group["positions"]), {position})
+
+
 def balloon(sid: str, n=CURRENT_TEXTS):
-    """(newest n assistant messages with text, oldest first; the newest tool call with its message clock or None)."""
-    texts, tool = [], None
-    for m in newest_messages(sid):
-        if tool is None:
-            calls = msg_tools(m)
-            if calls:
-                tool = (calls[-1], msg_created(m))
-        if msg_text(m).strip():
-            texts.append(m)
-            if len(texts) >= n:
-                break
-    return list(reversed(texts)), tool
+    """(newest n assistant messages with text, and every text of its newest round with text, so a reply written
+    beside a tool call is never lost to a short final, oldest first; the newest tool call with its message clock
+    or None). Rounds are read in the newest SCAN messages."""
+    msgs = list(reversed(newest_messages(sid, types=None)))
+    tool = None
+    for m in reversed(msgs):
+        calls = msg_tools(m)
+        if calls:
+            tool = (calls[-1], msg_created(m))
+            break
+    texts = [position for position, m in enumerate(msgs) if msg_type(m) == "assistant" and msg_text(m).strip()]
+    whole = _round_of(msgs, texts[-1]) if texts else set()
+    return [msgs[position] for position in texts if position in whole or position in texts[-n:]], tool
 
 
 def handoff_texts(sid: str, successor_created, n=3) -> tuple[list[dict], str, int]:
-    """The previous Conductor's last n assistant texts ending with its final message (the last text of the turn
-    spanning its successor's creation, oc_view_reports.final_of_handoff_turn): (messages oldest first, the final's
-    text or its UNKNOWN reason, later wake-up texts). A handoff final alone is often just "state saved"."""
+    """The previous Conductor's closing turn ending with its final message (the last text of the turn spanning its
+    successor's creation, oc_view_reports.final_of_handoff_turn): every assistant text of that round, and at least
+    its last n texts, oldest first; (messages, the final's text or its UNKNOWN reason, later wake-up texts). A
+    handoff final alone is often just "state saved"."""
     from oc_view_reports import final_of_handoff_turn
     msgs = list(reversed(newest_messages(sid, types=None)))
     final, wakes = final_of_handoff_turn(msgs, successor_created)
-    texts = [m for m in msgs if msg_type(m) == "assistant" and msg_text(m).strip()]
-    end = next((i for i in range(len(texts) - 1, -1, -1) if msg_text(texts[i]) == final), None)
+    texts = [position for position, m in enumerate(msgs) if msg_type(m) == "assistant" and msg_text(m).strip()]
+    end = next((i for i in range(len(texts) - 1, -1, -1) if msg_text(msgs[texts[i]]) == final), None)
     if end is None:
-        before = [m for m in texts if msg_created(m) <= (successor_created or 0)]
+        before = [msgs[position] for position in texts if msg_created(msgs[position]) <= (successor_created or 0)]
         return before[-n:], final, wakes
-    return texts[max(0, end - n + 1):end + 1], final, wakes
+    whole = _round_of(msgs, texts[end])
+    start = min([i for i in range(end + 1) if texts[i] in whole] + [max(0, end - n + 1)])
+    return [msgs[position] for position in texts[start:end + 1]], final, wakes
 
 
 def first_line(text: str, width=140) -> str:
@@ -647,7 +666,7 @@ class ProgramDetail:
 #   id=oc-view-now@program_detail,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The shared verbose-material builder extends program_block's existing selection: current and previous Conductors with the original message crops handoff final and latest tool plus the original busy-session order and WORKER_LINES rule; errors remain data and neither projection fetches histories independently.,
+#   comment=The shared verbose-material builder extends program_block's existing selection: the current Conductor's newest five texts plus its newest round whole (balloon) and latest tool, the previous Conductor's closing turn whole, at least its last three texts, ending with its handoff final (handoff_texts), with the original message crops, plus the original busy-session order and WORKER_LINES rule; errors remain data and neither projection fetches histories independently.,
 # ]
 def program_detail(row: Row, window: Window, *, records=None, summary=None) -> ProgramDetail:
     """Collect the existing verbose block's material once, without rendering text or classifying another status."""
@@ -771,6 +790,68 @@ def _named_row(handle: str, cards) -> Row:
                list(((card or {}).get("owed") or {}).get("items") or []))
 
 
+def history_sources() -> tuple[dict, dict, str | None]:
+    """History's program units and --find's cached root titles (oc_view_find), both local: no Workflowy call."""
+    from oc_view_find import cached_roots, read_history
+    history, problem = read_history()
+    return history, cached_roots(), problem
+
+
+# @beacon[
+#   id=oc-view-now@history_rows,
+#   slice_labels=opc-basic,opc-boom,
+#   kind=ast,
+#   comment=History's programs in the NOW list through --find's index (oc_view_find.program_index over History's units, the cards and the cached root titles; no Workflowy call): a listed program its sessions leave unnamed gets its real name; one whose conversations History says were all trimmed is marked 📦 trimmed unless it is busy or has a session started after History's last activity (a resumed program); with a window, each program active in it whose conversations were all trimmed and that no live source lists gets its own row; an unreadable History is one note.,
+# ]
+def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards=None) -> list[Row]:
+    """The rows with History's names, marks and (cut_ms given) trimmed programs added, re-sorted in NOW order."""
+    from oc_pins import SessionPins
+    from oc_view_find import program_index
+    from program_cards import ProgramCards, core_of
+    import oc_seal_ledger
+    history, roots, problem = history_sources()
+    if problem:
+        window.notes.append(problem)
+    if not history:
+        return rows
+    listed = {core_of(r.handle): r for r in rows if r.kind == "program"}
+    added = [core for core, h in history.items() if cut_ms is not None and core not in listed
+             and (h.get("last") or 0) >= cut_ms and h.get("conversations") and h.get("trimmed", 0) >= h["conversations"]]
+    wanted = set(added) | (set(listed) & set(history))
+    if not wanted:
+        return rows
+    cards = cards or ProgramCards()
+    try:
+        seals = oc_seal_ledger.read()
+    except Exception:  # noqa: BLE001 — seals and stars refine the group only
+        seals = {}
+    try:
+        pins = SessionPins().all()
+    except Exception:  # noqa: BLE001
+        pins = {}
+    loaded = {core: listed[core].card if core in listed else cards.load(core) for core in wanted}
+    entries = {e["core"]: e for e in program_index(
+        {core: history[core] for core in wanted}, {core: card for core, card in loaded.items() if card}, {},
+        {core: roots[core] for core in wanted if core in roots}, seals=seals, pins=pins, roots_known=False)}
+    for core, row in listed.items():
+        entry, last = entries.get(core), (history.get(core) or {}).get("last") or 0
+        if not entry:
+            continue
+        if row.title == "name unavailable" and entry["title"] != "(untitled)":
+            row.title = entry["title"]
+        started = [(s.get("time") or {}).get("created") or 0 for s in getattr(row.entry, "members", None) or []]
+        row.trimmed = entry["trimmed"] and not row.busy and all(at <= last + 60_000 for at in started)
+        row.updated = row.updated or last
+    if not added:
+        return rows
+    rows = rows + [Row(("program", entry["handle"]), "program", entry["handle"], entry["title"], entry["group"],
+                       entry["reason"], history[core]["last"], [], None, None, None, loaded.get(core),
+                       list(entry["owed"]), entry["sealed"], trimmed=True)
+                   for core, entry in ((core, entries[core]) for core in added)]
+    order = {"running": 0, "needs_you": 1, "finished": 2}
+    return sorted(rows, key=lambda r: (order[r.group], -r.updated))
+
+
 @dataclass
 class NowSnapshot:
     as_of: float
@@ -791,7 +872,7 @@ class NowSnapshot:
 #   id=oc-view-now@build_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds one shared NOW snapshot with existing selections records and detail; account observation returns cached perspective and live messages while the common owner handles eligible ordinary or research replacements.,
+#   comment=Builds one shared NOW snapshot (the live rows, then History's names, 📦 trimmed marks and trimmed programs through history_rows) with existing selections records and detail; account observation returns cached perspective and live messages while the common owner handles eligible ordinary or tool-mode replacements (--tools and its overrides passed through to summarize_rows).,
 # ]
 async def build_now(args) -> NowSnapshot:
     """Build one NOW observation, with immediate account projection and detached replacements, never a model wait."""
@@ -808,9 +889,10 @@ async def build_now(args) -> NowSnapshot:
     proxy = mark_relays(rows)
     if programs:
         found = {r.handle: r for r in rows if r.kind == "program"}
-        rows = [found.get(h) or _named_row(h, cards) for h in programs]
+        rows = history_rows([found.get(h) or _named_row(h, cards) for h in programs], None, window, cards=cards)
         targets = rows
     else:
+        rows = history_rows(rows, now_ms - seconds * 1000, window, cards=cards)
         targets = [r for r in rows if r.kind == "program" and (r.group != "finished" or args.all)] if args.verbose else []
     records = {}
     if (args.records or targets) and not args.no_workflowy:
@@ -826,9 +908,17 @@ async def build_now(args) -> NowSnapshot:
         import asyncio
         summaries = await asyncio.to_thread(summarize_rows, targets, window, model=getattr(args, "summary_model", None), records=records,
                                            structured=True, hint=getattr(args, "hint", None),
-                                           research=getattr(args, "research", False), refresh=getattr(args, "refresh", False),
+                                           refresh=getattr(args, "refresh", False),
                                            json_mode=getattr(args, "json", False),
-                                           research_agent=getattr(args, "research_agent", None))
+                                           research_agent=getattr(args, "research_agent", None),
+                                           wait=getattr(args, "wait", None) is not None,
+                                           standalone=getattr(args, "standalone", False),
+                                           no_chinese=getattr(args, "no_chinese", False),
+                                           tools=getattr(args, "tools", None),
+                                           answer_agent=getattr(args, "answer_agent", None),
+                                           helper_agent=getattr(args, "helper_agent", None),
+                                           check_model=getattr(args, "check_model", None),
+                                           combiner_model=getattr(args, "combiner_model", None))
     elif targets:
         from oc_view_summary import model_choice, summary_result
         model, effort = model_choice(getattr(args, "summary_model", None))
@@ -871,7 +961,7 @@ def entry_wire(row: Row, snapshot: NowSnapshot) -> dict:
     lead = row.lead
     return {"kind": row.kind, "handle": row.handle, "title": row.title, "group": row.group, "reason": row.reason,
             "updatedAt": wire_time(row.updated), "sealed": row.sealed, "owed": list(row.owed),
-            "markers": list(row.markers), "busyCount": len(row.busy),
+            "markers": list(row.markers) + ([TRIMMED] if row.trimmed else []), "busyCount": len(row.busy),
             "lead": {"sid": lead["id"], "number": row.number, "status": session_status(snapshot.window, lead["id"]),
                      "updatedAt": wire_time((lead.get("time") or {}).get("updated"))} if lead else None,
             "card": card_wire(row.card),
@@ -912,18 +1002,202 @@ def snapshot_wire(snapshot: NowSnapshot) -> dict:
             "entries": [entry_wire(r, snapshot) for r in snapshot.selection.rows], "error": error}
 
 
+def pending_builds(snapshot, *, refresh=False) -> list:
+    """(program, runId) of each requested account still being built: a fallback or nothing is shown, or --refresh."""
+    pending = []
+    for detail in snapshot.details.values():
+        summary = detail.summary or {}
+        run = summary.get("update") or {}
+        if not run.get("runId") or run.get("state") in ("ready", "failed"):
+            continue
+        if refresh or not (summary.get("cache") or {}).get("focusMatched"):
+            pending.append((run.get("program"), run["runId"]))
+    return pending
+
+
+MANAGER_FOREGROUND_S = 30      # a Manager's own foreground wait stops here, so Dan is never kept waiting on a boom
+BACKGROUND_WAIT_S = 3000       # a background re-wait's --wait: one ring inside the one-hour Bash timeout it is run with (timeout: 3600000)
+CALL_SEEN_S = 5.0              # how long to look for the Manager's own call in its transcript (it lands within a second)
+TRANSCRIPT_TAIL = 1 << 20      # bytes of the transcript's end read for that call
+
+
+def _holds_call(command, run: list[str]) -> bool:
+    """True when one line of a shell command holds `view` (or oc_view.py) followed by exactly these arguments."""
+    for line in str(command or "").splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        try:
+            words = list(lexer)
+        except ValueError:
+            continue                                   # a heredoc's own lines need not parse
+        for i, word in enumerate(words):
+            if (word == "view" or word.endswith("oc_view.py")) and words[i + 1:i + 1 + len(run)] == run:
+                return True
+    return False
+
+
+def own_call_background(transcript: Path, argv: list[str]) -> bool | None:
+    """This boom's own Bash call in its Claude Manager's transcript tail (the newest main-chain call holding `view` and
+    exactly these arguments): True when it runs in the background, False in the foreground while it is unanswered,
+    None when it is not there yet (an answered foreground call is an earlier one)."""
+    size = transcript.stat().st_size
+    with transcript.open("rb") as f:
+        f.seek(max(0, size - TRANSCRIPT_TAIL))
+        lines = f.read().split(b"\n")
+    newest, answered = None, set()
+    for raw in lines[1:] if size > TRANSCRIPT_TAIL else lines:   # a cut first line never parses
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("isSidechain") is True:
+            continue
+        content = (entry.get("message") or {}).get("content") if isinstance(entry.get("message"), dict) else None
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_result":
+                answered.add(block.get("tool_use_id"))
+            elif (entry.get("type") == "assistant" and block.get("type") == "tool_use" and block.get("name") == "Bash"
+                  and isinstance(block.get("input"), dict) and _holds_call(block["input"].get("command"), argv)):
+                newest = block
+    if newest is None:
+        return None
+    if newest["input"].get("run_in_background") is True:
+        return True
+    return None if newest.get("id") in answered else False
+
+
+def own_shell_background(session: dict) -> bool | None:
+    """This boom's own shell in its OpenCode Manager's newest messages (the session's shell whose pid is our ancestor,
+    oc_manager_fork.own_shell; the same reading as its call_proof): True when it runs in the background (its stored
+    part carries the shellID), False while it runs in the foreground, None when neither is seen yet."""
+    from oc_client import oc_recent_messages
+    from oc_manager_fork import own_shell
+    shell = own_shell(session)
+    if not shell:
+        return None
+    for message in oc_recent_messages(session["id"], 20):
+        for part in message.get("content") or []:
+            state = part.get("state") or {}
+            if part.get("type") != "tool" or part.get("name") != "shell":
+                continue
+            if (state.get("metadata") or {}).get("shellID") == shell.get("id"):
+                return True
+            inputs = state.get("input") or {}
+            if (state.get("status") == "running" and inputs.get("background") is not True
+                    and inputs.get("command") == shell.get("command")
+                    and abs((part.get("time") or {}).get("ran", 0) - (shell.get("time") or {}).get("started", 0)) < 2000):
+                return False
+    return None
+
+
+# @beacon[
+#   id=oc-view-now@manager_call,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Keeps a boom from blocking its Manager: identifies a Manager caller (oc_doorbell.identify_caller; forks, Conductors, workers and the App are None) and, for a wait over 30 s, finds the Manager's own call (its Claude transcript's Bash run_in_background, or its OpenCode shell's background) so run_now and --find cap a foreground wait at 30 s and print the background re-wait line (rewait_line); unseen or unreadable waits as asked.,
+# ]
+def manager_call(wait, *, argv=None, env=None, runtime=None, claude_state=None, opencode_session=None,
+                 opencode_shell=own_shell_background, seen_s=CALL_SEEN_S, sleep=time.sleep,
+                 clock=time.monotonic) -> dict | None:
+    """Is this boom run by a Manager conversation (oc_doorbell.identify_caller), and is its own call in the foreground?
+    None for every other caller: a fork boom, a Conductor, a worker, the App, Dan's terminal. Else {'runtime',
+    'foreground'}: foreground only when the wait is longer than MANAGER_FOREGROUND_S and the Manager's own call is
+    seen running in the foreground (a Claude Manager's Bash call in its transcript without run_in_background, an
+    OpenCode Manager's shell without background); unseen or unreadable stays False (the wait as asked)."""
+    import oc_doorbell
+    env = os.environ if env is None else env
+    record, session = {}, {}
+
+    def state(eid):
+        if claude_state is not None:
+            record.update(claude_state(eid) or {})
+        else:
+            import oc_backend   # never waits out a host restart: an unreadable record is an ordinary caller
+            record.update(oc_backend.connect(env.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False,
+                                             wait=False).call("state", execution_id=eid) or {})
+        return record
+
+    def opencode(sid):
+        session.update((opencode_session or oc_doorbell._opencode_session)(sid) or {})
+        return session
+
+    caller, _note = oc_doorbell.identify_caller("boom", env, runtime=runtime, claude_state=state,
+                                                opencode_session=opencode)
+    if caller is None:
+        return None
+    look, transcript = None, record.get("native_transcript_path_expected")
+    if caller.backend == "claude" and transcript:
+        run = list(sys.argv[1:] if argv is None else argv)
+        look = lambda: own_call_background(Path(transcript), run)  # noqa: E731
+    elif caller.backend == "opencode" and session.get("id"):
+        look = lambda: opencode_shell(session)  # noqa: E731
+    foreground = False
+    if look is not None and (wait or 0) > MANAGER_FOREGROUND_S:
+        deadline = clock() + seen_s
+        try:
+            while (seen := look()) is None and clock() < deadline:
+                sleep(0.25)
+            foreground = seen is False
+        except Exception:  # noqa: BLE001 — the check never costs the boom: an unreadable call waits as asked
+            pass
+    return {"runtime": caller.backend, "foreground": foreground}
+
+
+def rewait_line(state: str, command: str, seconds, manager: dict | None = None, *, default: int = 540) -> str:
+    """The ⏳ line past a boom's wait. A Manager (manager_call's reading) is told to wait again in the background with
+    --wait BACKGROUND_WAIT_S; anyone else (a fork boom waits in its own foreground) gets the same wait again, with the
+    Manager's rule beside it."""
+    from oc_doorbell import background_how, nearest_runtime
+    if manager is None:
+        return (f"⏳ {state} after {seconds} s. Wait again, never resending the question: "
+                f"`{command} --wait {seconds or default}` (exit 2 again: rerun the same line). A Manager never waits "
+                f"in its foreground: it runs that line with --wait {BACKGROUND_WAIT_S}, "
+                f"{background_how(nearest_runtime(os.environ))}.")
+    capped = (f" (a Manager's foreground wait stops at {MANAGER_FOREGROUND_S} s, so Dan is never kept waiting)"
+              if manager.get("foreground") else "")
+    return (f"⏳ {state} after {seconds} s{capped}. Wait again in the background, never resending the question: "
+            f"start `{command} --wait {BACKGROUND_WAIT_S}` {background_how(manager.get('runtime'))}, answer Dan "
+            f"meanwhile and read its output when it rings (exit 2 again: the same line, again in the background).")
+
+
+def wait_on_line(pending, seconds, manager: dict | None = None) -> str:
+    runs = " ".join(f"--wait-on {run_id}" for _, run_id in pending)
+    launcher = str(Path(__file__).resolve().with_name("oc.sh"))
+    return rewait_line("Still building", f"bash {launcher} view {runs}", seconds, manager)
+
+
 # @beacon[
 #   id=oc-view-now@run_now,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The NOW composition entry point delegates all collection to build_now then projects established text or one clean JSON object; machine diagnostics go to stderr and JSON has no wake footer or modal; incomplete observation exits 2 with its usable envelope.,
+#   comment=The NOW composition entry point delegates all collection to build_now then projects established text or one clean JSON object; --wait/--wait-on poll the local build receipts and observe once more when the requested account is ready, else exit 2 with one --wait-on line; a Manager's own foreground text wait stops at 30 s (manager_call) and its line says to wait again in the background; machine diagnostics go to stderr and JSON has no wake footer, modal or Manager check; incomplete observation exits 2 with its usable envelope.,
 # ]
 async def run_now(args) -> int:
     """Collect once, then choose the text or machine projection, never a separately owned observation path."""
     machine = getattr(args, "json", False)
+    wait = getattr(args, "wait", None)
+    unfinished, manager = [], None
     try:
         with contextlib.redirect_stdout(sys.stderr) if machine else contextlib.nullcontext():
-            snapshot = await build_now(args)
+            snapshot = None
+            pending = list(getattr(args, "wait_on_runs", None) or [])
+            if not pending:
+                snapshot = await build_now(args)
+                if wait is not None:
+                    pending = pending_builds(snapshot, refresh=getattr(args, "refresh", False))
+            if pending:
+                from oc_view_run import wait_runs
+                if not machine:   # a Manager waits in the background; its own foreground wait stops early
+                    manager = await asyncio.to_thread(manager_call, wait)
+                    if manager and manager["foreground"]:
+                        wait = MANAGER_FOREGROUND_S
+                unfinished = await asyncio.to_thread(wait_runs, pending, wait or 0)
+                if snapshot is None or len(unfinished) < len(pending):
+                    # Observe once more: the finished account is now the requested one. Never re-trigger a refresh.
+                    args.refresh = False
+                    snapshot = await build_now(args)
     except Exception as error:  # noqa: BLE001 — a valid machine request still has one explicit failure envelope
         if not machine:
             if isinstance(error, ValueError):
@@ -936,9 +1210,15 @@ async def run_now(args) -> int:
     envelope = snapshot_wire(snapshot)
     if machine:
         print(json.dumps(envelope, ensure_ascii=False, allow_nan=False))
+        if unfinished:
+            print(wait_on_line(unfinished, wait), file=sys.stderr)
+            return 2
         return 0 if envelope["status"] == "ok" else 2
     print("\n".join(render_now(snapshot)))
-    if any(r.group == "running" for r in snapshot.rows):
+    if unfinished:
+        print(wait_on_line(unfinished, wait, manager))
+        return 2
+    if any(r.group == "running" for r in snapshot.rows) and wait is None:
         from oc_doorbell import ONLY_LOOKS, SEAT, WAKE_MAX, wake_line
         print(wake_line("a running row's session stops", ONLY_LOOKS, f"`{SEAT} wait ‹its id› --max {WAKE_MAX}`"))
     return 0 if envelope["status"] == "ok" else 2

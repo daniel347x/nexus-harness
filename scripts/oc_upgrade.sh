@@ -58,7 +58,8 @@ SRC_ROOT="$HOME/diagnostics/opencode-src"
 STATE="$HOME/.local/state/opencode-upgrade"
 HISTORY="$STATE/history.tsv"
 UPSTREAM="https://github.com/anomalyco/opencode.git"
-SPARSE="packages/ai/src packages/schema/src packages/core/src packages/plugin/src packages/server/src packages/cli/src packages/protocol packages/tui/src"
+SPARSE="packages/ai/src packages/schema/src packages/core/src packages/plugin/src packages/server/src packages/cli/src packages/protocol packages/tui/src packages/client/src"
+# packages/client/src holds the PTY handoff sidecar `opencode service start` reads (WR-03; client/src/pty-handoff.ts).
 # What the §9 checks need on disk before they can say anything honest. An existing core/src alone is NOT enough:
 # packages/ai/src carries the effort pipeline, and protocol/openapi.json is the schema the contract is checked against.
 REQUIRED_SOURCES="packages/ai/src packages/schema/src packages/core/src packages/protocol/openapi.json packages/server/src/process.ts"
@@ -114,7 +115,8 @@ restart_and_smoke() {
   say ""; say "── smoke test ──"
   v="$("$BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -1)"
   [ "$v" = "$want" ] && ok "binary is $v" || bad "binary is '$v', wanted $want"
-  info="$("$BIN" api get /api/info 2>/dev/null | tr -d '[:space:]' || true)"
+  # `opencode api` starts the service when none runs: never with the caller's session identity (service_env.py).
+  info="$(python3 "$REPO/scripts/service_env.py" "$BIN" api get /api/info 2>/dev/null | tr -d '[:space:]' || true)"
   echo "$info" | grep -q "\"version\":\"$want\"" && ok "the service reports $want" || bad "/api/info: ${info:-no answer}"
   return 0
 }
@@ -171,7 +173,7 @@ ensure_clone() {
     return 1
   fi
   mkdir -p "$SRC_ROOT"
-  say "  cloning v$ver (sparse: ai/core/plugin/server/cli/protocol/tui, blob-filtered) → $dir" >&2
+  say "  cloning v$ver (sparse: ai/core/plugin/server/cli/protocol/tui/client, blob-filtered) → $dir" >&2
   git clone -q --filter=blob:none --no-checkout --depth 1 --branch "v$ver" "$UPSTREAM" "$dir" >&2 \
     && git -C "$dir" sparse-checkout set $SPARSE >&2 \
     && git -C "$dir" checkout -q >&2 \
@@ -284,7 +286,9 @@ if [ -n "$OLD" ] && [ "$OLD" != "$NEW" ]; then
             plugin/src/promise/event.ts plugin/src/promise/plugin.ts plugin/src/promise/adapter.ts \
             ai/src/route/transport/http.ts ai/src/protocols/openai-freeform.ts core/src/mcp/connection.ts \
             core/src/job.ts core/src/job/list.ts core/src/shell/result.ts core/src/session/sql.ts \
-            protocol/src/groups/job.ts; do
+            protocol/src/groups/job.ts protocol/src/groups/persistent-pty.ts schema/src/persistent-pty.ts \
+            client/src/pty-handoff.ts client/src/effect/service.ts cli/src/server-process.ts core/src/shell.ts \
+            core/src/persistent-pty/index.ts; do
     if [ -f "$OLD/packages/$f" ] && [ -f "$P/$f" ]; then
       n="$(diff -u "$OLD/packages/$f" "$P/$f" 2>/dev/null | grep -cE '^[+-][^+-]')"
       printf '  %-44s %s\n' "$f" "$([ "$n" = 0 ] && echo unchanged || echo "$n lines changed")"

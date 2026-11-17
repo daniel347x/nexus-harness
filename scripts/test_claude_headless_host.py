@@ -1455,3 +1455,79 @@ def test_initialize_confirms_a_renamed_max_plan(account, confirmed):
     """initialize names the plan for display: 'Claude Max', renamed 'Claude Ultra' for the same login."""
     from claude_headless.host import initialize_confirms_subscription
     assert initialize_confirms_subscription(account) is confirmed
+
+
+# ------------------------------------------------------------- the only-if-idle Send (contract [ap:547BDB] §5, piece 5)
+
+async def ask_idle(client, row, text, mid=None):
+    mid = mid or str(uuid.uuid4())
+    result = await client.acall('send', execution_id=row['execution_id'], generation=row['generation'],
+                                mid=mid, submitted=text, original=text, only_if_idle=True)
+    return mid, result
+
+
+def test_only_if_idle_refuses_a_busy_session_with_the_typed_error_and_writes_nothing(tmp_path):
+    import oc_backend
+
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            assert (await client.acall('health'))['send_only_if_idle'] == 1
+            stdin = lambda: host.store.path(session.sid, 1, 'stdin').read_bytes()
+            for hold, reason in (({'native_session_state': 'running', 'primary_turn_open': True}, 'own_turn'),
+                                 ({'native_wake_pending': True}, 'wake_due'),
+                                 ({'native_retry_active': True}, 'retry')):
+                restore = {key: session.record.get(key) for key in hold}
+                session.record.update(hold)
+                before, refused = stdin(), str(uuid.uuid4())
+                with pytest.raises(HostError, match=f'^SendBusy: busy: {reason}: '):
+                    await ask_idle(client, row, 'refused', mid=refused)
+                assert stdin() == before and host.store.get('receipts', session.sid, refused) is None
+                session.record.update(restore)
+            # Registered background tasks after its own turn closed never refuse it (a Conductor in its wait).
+            session.record.update(native_session_state='running', primary_turn_open=False, background_unsettled=True,
+                                  background_tasks={'wait': {'task_id': 'wait', 'run_id': 'r'}})
+            mid, accepted = await ask_idle(client, row, 'later-ask')
+            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
+            # An input awaiting its result refuses it; through the scripts' connection it is SeatBusy, exit 4.
+            held, _ = await send(client, row, 'hold')
+            await until(lambda: host.store.get('receipts', session.sid, held)['acknowledged'])
+            connection = oc_backend.HostConnection(host.socket_path)
+            with pytest.raises(oc_backend.SeatBusy) as caught:
+                await asyncio.to_thread(connection.call, 'send', execution_id=row['execution_id'],
+                                        generation=row['generation'], mid=str(uuid.uuid4()), submitted='x',
+                                        original='x', only_if_idle=True)
+            assert caught.value.reason == 'pending_input' and caught.value.exit_code == 4 and not caught.value.lost
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_only_if_idle_writes_priority_later_and_reads_opened_turn_from_the_frame_order(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            line = lambda mid: [json.loads(x) for x in host.store.path(session.sid, 1, 'stdin').read_bytes().splitlines()
+                                if json.loads(x).get('uuid') == mid]
+            receipt = lambda mid: host.store.get('receipts', session.sid, mid)
+            mid, accepted = await ask_idle(client, row, 'later-ask')
+            assert (accepted['only_if_idle'], accepted['priority'], accepted['opened_turn']) == (True, 'later', None)
+            await until(lambda: receipt(mid)['completed'])
+            assert receipt(mid)['opened_turn'] is True and receipt(mid)['status'] == 'completed'   # started → init → echo
+            assert [row_['priority'] for row_ in line(mid)] == ['later']
+            joined, _ = await ask_idle(client, row, 'later-joined')   # the raced case: echo first, then started
+            await until(lambda: receipt(joined)['completed'])
+            assert receipt(joined)['opened_turn'] is False
+            plain, _ = await send(client, row, 'an ordinary Send')     # without the parameter: exactly today's
+            await until(lambda: receipt(plain)['completed'])
+            assert not {'only_if_idle', 'priority', 'opened_turn', 'opened_turn_cursor'} & set(receipt(plain))
+            assert 'priority' not in line(plain)[0]
+            with pytest.raises(HostError, match='never a steer'):
+                await client.acall('steer', execution_id=row['execution_id'], generation=row['generation'],
+                                   mid=str(uuid.uuid4()), submitted='x', original='x', only_if_idle=True)
+            with pytest.raises(HostError, match='must be a boolean'):
+                await client.acall('send', execution_id=row['execution_id'], generation=row['generation'],
+                                   mid=str(uuid.uuid4()), submitted='x', original='x', only_if_idle='yes')
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())

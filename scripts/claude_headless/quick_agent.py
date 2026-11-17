@@ -16,13 +16,14 @@ Conductor or an OpenCode session. The following differences override the doctrin
    there. Give every command and file an absolute path in the repository your task names.
 3. **You have no OpenCode `ses_…` id and no `cc-…` id of your own.** Claude Code subagents
    cannot start subagents. If helpers are authorized, start each as a quick helper, a top-level
-   session: the helper default is `quick-ds41-flash` for quick helpers and seat helpers
+   session: the helper default is `quick-ds41go-flash` (DeepSeek on Dan's OpenCode Go;
+   `quick-ds41-flash` on OpenRouter is its fallback) for quick helpers and seat helpers
    in every program, quick job, fork, forklift and Manager-direct job. `quick-haiku55-high` (Claude
    Code on Dan's Max) is the exception for restricted/company-facing programs carrying `rule:no_chinese`
    where no Chinese model may run; a job inspecting a restricted program
    from outside is not part of it. Dan may change the default or name a different helper for a
    particular program:
-   `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat quick --helper --agent quick-ds41-flash --socket "[ap:HELPER]" --no-wait`.
+   `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat quick --helper --agent quick-ds41go-flash --socket "[ap:HELPER]" --no-wait`.
    Copy the id it prints (`ses_…` or `cc-…`) and collect with `oc.sh seat wait ‹id› --max 540`
    (2 means still running; wait again; for a `cc-…` helper 4 = needs attention and 5 = UNKNOWN:
    read what it printed, never treat either as done). Never pass a native agent id or this

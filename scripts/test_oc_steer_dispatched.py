@@ -37,7 +37,7 @@ def dispatched(sid="ses_disp0000000000000001", **md) -> dict:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    e = SimpleNamespace(sessions=[], status={}, sent=[], recorded=[], resumed=[])
+    e = SimpleNamespace(sessions=[], status={}, sent=[], recorded=[], resumed=[], stamps=[])
     monkeypatch.setattr(oc_steer, 'resume_card', lambda root, **kw: e.resumed.append((root, kw)))
 
     async def verified(nnn, source, **k):
@@ -47,8 +47,9 @@ def env(tmp_path, monkeypatch):
         e.recorded.append((a, k))
         return '{"success": true, "ap_id": "STEER1"}'
 
-    def prompt(sid, message, delivery="steer"):
+    def prompt(sid, message, delivery="steer", metadata=None):
         e.sent.append((sid, message, delivery))
+        e.stamps.append((metadata or {}).get("stamp"))
         return 200, {"id": "msg_1"}
 
     monkeypatch.setattr(oc_steer, "oc_sessions", lambda: e.sessions)
@@ -129,7 +130,8 @@ def test_a_conductor_is_still_steered_as_a_conductor(env):
     assert env.resumed == [(PROG, {'halted_only': True})]
 
 
-def test_an_opencode_manager_is_steered_under_the_rules(env, monkeypatch):
+@pytest.mark.parametrize("allocator", [False, True])
+def test_an_opencode_manager_is_steered_under_the_rules(env, monkeypatch, allocator):
     import oc_common
     import oc_managers
     mgr = {"id": "ses_mgr0000000000000260", "agent": "manager", "title": "Manager-Session-260",
@@ -145,12 +147,16 @@ def test_an_opencode_manager_is_steered_under_the_rules(env, monkeypatch):
     async def fixed(**k):
         return state
     monkeypatch.setattr(oc_managers, "manager_state", fixed)
-    code, out = steer(env, program=None, manager="260", session="260-a", rules=False, asks=True, record=True)
+    code, out = steer(env, program=None, manager="260", session="260-a", rules=False, asks=True, record=True,
+                      allocator=allocator)
     assert code == 0, out
     sid, message, delivery = env.sent[0]
     assert sid == mgr["id"] and delivery == "steer"
-    assert message == (f"Manager-Session-260-a writes: {TEXT} (from Manager-Session-260-a, not Dan; reply with oc.sh "
+    assert message == (f"Seat allocator writes: {TEXT} (from Seat allocator, not Dan)" if allocator else
+                       f"Manager-Session-260-a writes: {TEXT} (from Manager-Session-260-a, not Dan; reply with oc.sh "
                        "steer --manager 260-a)")
+    if allocator:
+        assert env.stamps == [{"v": 1, "kind": "steer", "sender": "allocator", "sender_kind": "allocator"}]
     assert "taken at its next step boundary" in out and "🛎️" not in out and not env.resumed
     assert env.recorded[0][1]["parent"] == "dock-260" and "WORKER" not in out
     code, out = steer(env, sid=mgr["id"], session="259")                 # --sid on it: the same rules
@@ -221,6 +227,19 @@ def identity(record):
 CONDUCTOR = identity({"role": "conductor", "program": PROG, "labels": {"registry_n": 3}})
 WORKER = identity({"role": "worker", "program": PROG, "socket": "[ap:SOCK09]"})
 MANAGER = {"conversation": "cc-mgr", "backend": "claude", "manager": True, "numbers": ["183"], "kind": "manager"}
+
+
+@pytest.mark.parametrize("caller", [UNKNOWN, CONDUCTOR, MANAGER])
+def test_allocator_send_needs_no_manager_stamp_and_keeps_its_identity(env, monkeypatch, caller):
+    monkeypatch.setattr(oc_steer, "identify", lambda: dict(caller))
+    monkeypatch.setattr(oc_steer, "manager_session_and_source", lambda *_: pytest.fail("no Manager stamp needed"))
+    env.sessions = [{"id": "ses_cond1", "metadata": {"kind": "conductor"}}]
+    code, out = steer(env, sid="ses_cond1", allocator=True, rules=False, asks=True, session=None, record=True)
+    message = f"Seat allocator writes: {TEXT} (from Seat allocator, not Dan)"
+    assert code == 0, out
+    assert env.sent == [("ses_cond1", message, "steer")]
+    assert env.stamps == [{"v": 1, "kind": "steer", "sender": "allocator", "sender_kind": "allocator"}]
+    assert env.recorded[0][0][4] == message
 
 
 def as_sender(monkeypatch, who):
@@ -333,6 +352,31 @@ def manager_world(env, monkeypatch, who, inbox=True, second=False):
 
 def ask_manager(env, **kw):
     return steer(env, **{"program": None, "manager": "current", "rules": False, "asks": True, "session": None, **kw})
+
+
+@pytest.mark.parametrize("inbox", [False, True])
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("caller", ["session-less", "Manager", "Conductor", "worker"])
+def test_allocator_manager_route_uses_automation_not_caller_stamp(env, monkeypatch, inbox, dry_run, caller):
+    who = (oc_managers.caller_identity(env={}, runtime=None) if caller == "session-less" else
+           {"Manager": MANAGER, "Conductor": CONDUCTOR, "worker": WORKER}[caller])
+    managers = manager_world(env, monkeypatch, who, inbox=inbox)
+    monkeypatch.setattr(oc_steer, "manager_session_and_source",
+                        lambda *args: pytest.fail("Seat allocator must not borrow a Manager sender stamp"))
+    code, out = ask_manager(env, allocator=True, dry_run=dry_run)
+    target = "260-a" if inbox else "260"
+    assert code == 0, out
+    message = f"Seat allocator writes: {TEXT} (from Seat allocator, not Dan)"
+    assert "Seat allocator writes" in out and "is you" not in out
+    if dry_run:
+        assert env.sent == [] and env.recorded == []
+        assert message in out and "DRY RUN" in out
+    else:
+        assert env.sent == [(managers[target]["id"], message, "steer")]
+        assert env.stamps == [{"v": 1, "kind": "steer", "sender": "allocator", "sender_kind": "allocator"}]
+        home = "[ap:SOCK09]" if caller == "worker" else "wn-uuid" if caller == "Conductor" else (
+            "u-a" if inbox else "dock-260")
+        assert env.recorded[0][1]["parent"] == home
 
 
 def test_bare_manager_from_a_conductor_reaches_the_inbox_labelled_and_always_recorded(env, monkeypatch):

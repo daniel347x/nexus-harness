@@ -208,6 +208,9 @@ def render_openrouter(reading: dict) -> list[str]:
                 threshold = balance.get("warn_below")
                 line += f" · ⚠️ below {_money_threshold(DEFAULT_WARN_BELOW_USD if threshold is None else threshold)}"
             lines.append(line)
+            pace = api.balance_pace_line(balance)
+            if pace:
+                lines.append(f"      {pace}")
         elif balance.get("kind") == "key_limit":
             period = balance.get("period") or "lifetime"
             reset = "no reset" if period == "lifetime" else f"resets {period}"

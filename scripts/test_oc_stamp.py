@@ -1,0 +1,341 @@
+"""oc_stamp: the shared launch-stamp and send-stamp module of [ap:CLOD2S] §3.
+
+Pure functions: every writer returns its stamp with warnings and never raises; every reader takes each documented
+source shape and returns None for an unstamped one; unknown values come back as given, with a warning.
+"""
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oc_stamp as S
+
+
+def test_constants_match_the_contract():
+    assert S.STAMP_VERSION == 1
+    assert S.LAUNCH_KEYS == ("stamp_v", "row", "row_by", "leg", "socket", "launcher", "program")
+    assert S.SEND_KEYS == ("v", "kind", "sender", "sender_kind", "leg", "socket", "row")
+    assert S.READER_ONLY_ROWS == {"UNCLEAR", "MANAGER.native_subagent"}
+    assert "unknown" not in S.KINDS
+    assert set(S.KINDS) == {"launch", "follow-up", "steer", "relay", "question", "recovery", "restart", "quota",
+                            "human", "notice"}
+    for launcher in ("oc_seat.quick", "oc_seat.dispatch", "oc_seat.fork", "oc_seat.fork_self", "oc_seat.forklift",
+                     "oc_seat.warm", "oc_launch", "oc_launch.resume", "oc_launch.self_resume", "oc_quick",
+                     "oc_view.research", "oc_view.find", "oc_view.answer"):
+        assert launcher in S.LAUNCHERS
+    for kind in ("manager", "conductor", "worker", "lead seat", "helper", "session", "unknown", "fork", "host"):
+        assert kind in S.SENDER_KINDS
+
+
+def test_rows_cover_the_lock_and_the_t3_additions():
+    for code in ("FORKLIFT.seed_launch", "MGR_TOOL.status", "AUDIT_OTHER.plan_review", "RESEARCH.diagnosis",
+                 "RESEARCH.explain", "RESEARCH.scouting", "ANALYST.test_runner", "SURVEY.support",
+                 "HOUSEKEEPING.curation", "RECON_FALLBACK", "UNCLEAR", "CONDUCTOR", "MANAGER",
+                 "MANAGER.native_subagent", "HELPER.quick", "HELPER.seat", "HELPER.fork", "HELPER.conductor",
+                 "MEASURE_HELPER", "NO_NODE.tap", "NO_NODE.probe", "NO_NODE.warm", "PREPASS.base", "PROMPT_AUTHOR"):
+        assert code in S.ROWS, code
+    assert "READER.program_review" not in S.ROWS  # P7 rejected it
+    assert S.ROWS["MGR_TOOL.status"] == "story-so-far and status checks"
+    assert S.ROWS["AUDIT_OTHER.plan_review"] == "plan and program reviews"
+    for code in S.ROWS:  # every sub-row's family is itself a code (the family alone when the sub-row is unknown)
+        assert code.split(".")[0] in S.ROWS
+    for row in S.ROLE_ROWS.values():
+        assert row in S.ROWS
+
+
+AMENDMENT_3 = {  # contract [ap:CLOD2S] Amendment 3, item 1, verbatim
+    "IMPL": "Implementer", "RESEARCH": "Research and analysis", "PROSE": "Prose", "PREPASS": "Pre-pass base",
+    "SPEC_AUTHOR": "Spec author", "PROMPT_AUTHOR": "Prompt author", "CONSOLIDATOR": "Consolidator",
+    "CONDUCTOR": "Conductor", "MGR_TOOL": "Manager tools and relays", "READER": "Readers and planners",
+    "SURVEY": "Readers and planners", "AUDIT_IMPL": "Auditor of an implementation",
+    "AUDIT_SPEC": "Auditor of a specification", "AUDIT_REMED": "Auditor of a remediation (chain round)",
+    "AUDIT_WAVE": "Auditor of a wave's whole result", "AUDIT_CONSOL": "Auditor of a consolidation",
+    "AUDIT_OTHER": "Auditor, other judgments", "ANALYST": "Analysts", "EXPERIMENT_SUBJECT": "Experiment subjects",
+    "HOUSEKEEPING": "Operations housekeeping", "FORKLIFT": "Forklift agent", "MANAGER": "Manager",
+    "RECON_FALLBACK": "Reconnaissance",
+}
+
+
+def test_t3_row_names_are_amendment_3():
+    assert S.T3_ROW_NAMES == AMENDMENT_3
+    for family in S.T3_ROW_NAMES:
+        assert family in S.ROWS, family
+
+
+@pytest.mark.parametrize("name", sorted(set(AMENDMENT_3.values())))
+def test_every_helper_t3_code_is_a_known_row(name):
+    code = f"HELPER.{name}"
+    assert S.ROWS[code] == f"helpers of: {name}"
+    assert S.check_row(code) == (code, None)
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.quick", row=code, row_by="default")
+    assert (stamp["row"], warnings) == (code, [])
+    assert S.read_launch_stamp(S.claude_labels(stamp))["warnings"] == []
+
+
+def test_helper_codes_by_launch_form_and_by_row_keep_apart():
+    # Both spellings are codes: the launch form (a Conductor's helper) and the t3 row name; exact wins, and a
+    # case variant of either still reads as the launch form, as before Amendment 3.
+    assert S.check_row("HELPER.conductor") == ("HELPER.conductor", None)
+    assert S.check_row("HELPER.Conductor") == ("HELPER.Conductor", None)
+    assert S.check_row("helper.CONDUCTOR") == ("HELPER.conductor", None)
+    assert S.check_row("helper.implementer") == ("HELPER.Implementer", None)
+    for code in ("HELPER.quick", "HELPER.seat", "HELPER.fork", "HELPER.conductor"):
+        assert S.check_row(code) == (code, None)
+    assert len(S.ROWS) == len(set(S.ROWS))
+
+
+@pytest.mark.parametrize("parent,helper", [
+    ("IMPL.primary", "HELPER.Implementer"), ("IMPL", "HELPER.Implementer"), ("impl.repair", "HELPER.Implementer"),
+    ("RESEARCH.diagnosis", "HELPER.Research and analysis"), ("AUDIT_IMPL.single", "HELPER.Auditor of an implementation"),
+    ("AUDIT_REMED.focused", "HELPER.Auditor of a remediation (chain round)"), ("SURVEY.support", "HELPER.Readers and planners"),
+    ("READER.navigator", "HELPER.Readers and planners"), ("CONDUCTOR", "HELPER.Conductor"),
+    ("RECON_FALLBACK", "HELPER.Reconnaissance"), ("IMPL.nonsense", "HELPER.Implementer"),
+    (None, None), ("", None), ("HELPER.quick", None), ("MEASURE_HELPER", None), ("NO_NODE.warm", None),
+    ("UNCLEAR", None), ("BOGUS.row", None), (3, None), ({"row": "IMPL"}, None),
+])
+def test_t3_helper_row(parent, helper):
+    assert S.t3_helper_row(parent) == helper
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("[ap:K7M2QF]", "[ap:K7M2QF]"), ("[ap:k7m2qf]", "[ap:K7M2QF]"), ("ap:WAMFAU", "[ap:WAMFAU]"),
+    (" [ap:wamfau] ", "[ap:WAMFAU]"), ("WAMFAU", "[ap:WAMFAU]"), ("socket", None), ("", None), (None, None),
+    ("[ap:K7M2]", "[ap:K7M2]"), ("[ap:prog]", "[ap:PROG]"), ("[ap:]", None), (12, None), ("3f3754e2", None),
+    ("cc-3f3754e2", None),
+])
+def test_ap_handle(value, expected):
+    assert S.ap_handle(value) == expected
+
+
+def test_row_options_lists_every_launch_code_once_by_family():
+    lines = S.row_options().splitlines()
+    listed = [code for code in S.ROWS if code not in S.READER_ONLY_ROWS]
+    assert len(lines) == len(listed)
+    for line, code in zip(lines, listed):   # ROWS order, one code a line, each sub-row indented under its family
+        assert line.strip().startswith(code + " ") and line.rstrip().endswith(S.ROWS[code])
+        assert line.startswith("  ") == ("." in code)
+    full = S.row_options(reader_only=True)
+    assert "UNCLEAR" in full and "reader-only: never passed" in full
+
+
+@pytest.mark.parametrize("row,required,code", [
+    ("IMPL.primary", True, "IMPL.primary"), ("impl.primary", False, "IMPL.primary"), ("research", True, "RESEARCH"),
+    ("HELPER.Conductor", True, "HELPER.Conductor"), (None, False, None), ("  ", False, None),
+])
+def test_row_refusal_passes_a_known_code_or_an_optional_missing_one(row, required, code):
+    assert S.row_refusal(row, required=required) == (code, None)
+
+
+@pytest.mark.parametrize("row,required,why", [
+    ("IMPL.nonsense", False, "--row 'IMPL.nonsense' refused: it is not a codebook row"),
+    ("UNCLEAR", False, "--row 'UNCLEAR' refused: a reader-only row"),
+    ("MANAGER.native_subagent", True, "a reader-only row"),
+    (None, True, "--row is required here (the form): every session the Manager starts carries a valid codebook row"),
+    ("", True, "--row is required here (the form)"),
+    (3, False, "--row 3 refused: it is not a codebook row"),
+])
+def test_row_refusal_says_what_was_passed_why_and_every_option(row, required, why):
+    code, message = S.row_refusal(row, required=required, where="the form", nothing="Nothing written.")
+    assert code is None and message.startswith("❌ ") and why in message
+    head, _, options = message.partition("`oc.sh stamp --rows`):\n")
+    assert "Nothing written." in head and "Pass --row CODE" in head
+    assert options == S.row_options()
+
+
+def test_oc_sh_stamp_rows_prints_the_one_list(capsys):
+    assert S.main(["--rows"]) == 0
+    out = capsys.readouterr().out
+    for code in S.ROWS:
+        assert code in out, code
+    assert S.main([]) == 2
+
+
+def test_check_row_and_kind():
+    assert S.check_row("impl.primary") == ("IMPL.primary", None)
+    assert S.check_row("CONDUCTOR") == ("CONDUCTOR", None)
+    assert S.check_row(None) == (None, None)
+    assert S.check_row("  ") == (None, None)
+    value, why = S.check_row("IMPL.nonsense")
+    assert value == "IMPL.nonsense" and "unknown row" in why
+    assert S.check_row("UNCLEAR") == ("UNCLEAR", None)  # known; a writer warns on reader-only rows itself
+    assert S.check_kind("follow-up") == ("follow-up", None)
+    assert S.check_kind("Follow_Up") == ("follow-up", None)
+    assert S.check_kind("unknown") == ("unknown", None)
+    assert S.check_kind(None) == (None, None)
+    value, why = S.check_kind("wake")
+    assert value == "wake" and "unknown kind" in why
+    value, why = S.check_kind(3)
+    assert value == 3 and why
+
+
+def test_role_row():
+    assert S.role_row("IMPLEMENTER") == "IMPL.primary"
+    assert S.role_row("IMPLEMENTER", remediation=True) == "IMPL.repair_chain"
+    assert S.role_row("SPEC AUTHOR") == "SPEC_AUTHOR.write"
+    assert S.role_row("spec_author") == "SPEC_AUTHOR.write"
+    assert S.role_row("PRE-PASS") == "PREPASS.base"
+    assert S.role_row("FINDINGS AUDITOR") is None                     # an auditor with no known container
+    assert S.role_row("RECON") == "RECON_FALLBACK" and S.role_row("SUPPORT") == "SURVEY.support"
+    assert S.role_row(None) is None
+
+
+@pytest.mark.parametrize("containers,family", [
+    (["Program X", "Chain 3 · fixes", "Audit 1 · general"], "AUDIT_REMED"),      # a Chain's audits are remediation
+    (["Program X", "Waypoint 2"], "AUDIT_WAVE"),
+    (["Program X", "Integration audit · wave 3"], "AUDIT_WAVE"),
+    (["Program X", "Spec audit · U4"], "AUDIT_SPEC"),
+    (["Program X", "Spec-set audit"], "AUDIT_SPEC"),
+    (["Program X", "Consolidation · fidelity audit"], "AUDIT_CONSOL"),
+    (["Program X", "Implementation U4", "Audit 1 · general · wave"], "AUDIT_IMPL"),
+    (["Program X", "Working notes"], None), ([], None), (None, None),
+])
+def test_audit_family_from_containers(containers, family):
+    assert S.audit_family(containers) == family
+
+
+@pytest.mark.parametrize("role,family,row", [
+    ("FINDINGS AUDITOR", "AUDIT_IMPL", "AUDIT_IMPL.findings"),
+    ("FINDINGS_AUDITOR", "AUDIT_SPEC", "AUDIT_SPEC.findings"),
+    ("ADJUDICATOR", "AUDIT_REMED", "AUDIT_REMED.adjudicator"),
+    ("ADJUDICATOR", "AUDIT_WAVE", "AUDIT_WAVE"),                 # no such position there: the family alone
+    ("ADJUDICATOR", None, None),
+    ("FOCUSED AUDITOR", None, "AUDIT_REMED.focused"),           # the role fixes its family
+    ("FOCUSED AUDITOR", "AUDIT_IMPL", "AUDIT_REMED.focused"),
+    ("CLOSURE AUDITOR", None, "AUDIT_IMPL.closure"),
+    ("WHOLE UNIT AUDITOR", None, "AUDIT_IMPL.single"),
+    ("SPEC AUDITOR", None, "AUDIT_SPEC.single"),
+    ("STRICTNESS", None, "AUDIT_SPEC.strictness"),
+    ("CONSOLIDATION AUDITOR", None, "AUDIT_CONSOL.single"),
+    ("GENERAL AUDITOR", "AUDIT_IMPL", "AUDIT_IMPL.single"),     # any other auditor: its family's .single
+    ("GENERAL AUDITOR", "AUDIT_REMED", "AUDIT_REMED"),
+    ("GENERAL AUDITOR", None, None),
+    ("IMPLEMENTER", "AUDIT_IMPL", "IMPL.primary"),               # a container never changes a non-auditor's row
+])
+def test_role_row_for_auditors(role, family, row):
+    assert S.role_row(role, family=family) == row
+
+
+def test_launch_stamp_writes_every_key_and_no_warning_on_the_normal_case():
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.quick", program="[ap:jzl9ng]", socket="ap:KNFM0Y")
+    assert warnings == []
+    assert stamp == {"stamp_v": 1, "row": None, "row_by": None, "leg": 1, "socket": "[ap:KNFM0Y]",
+                     "launcher": "oc_seat.quick", "program": "[ap:JZL9NG]"}
+    assert tuple(stamp) == S.LAUNCH_KEYS
+    json.dumps(stamp)  # label- and metadata-safe
+
+
+def test_launch_stamp_row_by_defaults_and_overrides():
+    stamp, warnings = S.launch_stamp(launcher="oc_launch", row="CONDUCTOR")
+    assert (stamp["row"], stamp["row_by"], warnings) == ("CONDUCTOR", "default", [])
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.dispatch", row="impl.primary", row_by="role")
+    assert (stamp["row"], stamp["row_by"], warnings) == ("IMPL.primary", "role", [])
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.quick", row="MEASURE_HELPER", row_by="override")
+    assert (stamp["row"], stamp["row_by"], warnings) == ("MEASURE_HELPER", "override", [])
+
+
+def test_launch_stamp_warns_and_keeps_unknown_values():
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.nope", row="NOT.a_row", program="Program X",
+                                     socket="3f3754e2", leg=0)
+    assert stamp["launcher"] == "oc_seat.nope"
+    assert stamp["row"] == "NOT.a_row" and stamp["row_by"] == "default"
+    assert stamp["program"] == "Program X" and stamp["socket"] == "3f3754e2"
+    assert stamp["leg"] == 0
+    assert len(warnings) == 5
+    line = S.warning_line(warnings, "launch stamp")
+    assert line.startswith("⚠️") and "\n" not in line
+    assert S.warning_line([]) is None
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.quick", row="UNCLEAR")
+    assert stamp["row"] == "UNCLEAR" and any("reader-only" in w for w in warnings)
+
+
+def test_claude_labels_keep_the_known_keys():
+    stamp, _ = S.launch_stamp(launcher="oc_seat.fork_self")
+    assert S.claude_labels(stamp) == {"stamp_v": 1, "leg": 1, "launcher": "oc_seat.fork_self"}
+    assert S.read_launch_stamp(S.claude_labels(stamp))["socket"] is None
+    assert S.claude_labels(None) == {}
+
+
+def test_launch_stamp_never_raises_on_bad_input():
+    stamp, warnings = S.launch_stamp(launcher=object(), row=["x"], row_by={}, program=7, socket=float("nan"), leg="x")
+    assert set(stamp) == set(S.LAUNCH_KEYS)
+    assert warnings
+    json.dumps(stamp)
+
+
+def test_send_stamp_shapes():
+    stamp, warnings = S.send_stamp(kind="steer", sender="ses_abc", sender_kind="manager")
+    assert warnings == []
+    assert stamp == {"v": 1, "kind": "steer", "sender": "ses_abc", "sender_kind": "manager"}
+    stamp, warnings = S.send_stamp(kind="follow-up", sender="terminal", sender_kind="unknown", leg=3,
+                                   socket="[ap:knfm0y]", row="ANALYST.test_runner")
+    assert warnings == []
+    assert stamp == {"v": 1, "kind": "follow-up", "sender": "terminal", "sender_kind": "unknown", "leg": 3,
+                     "socket": "[ap:KNFM0Y]", "row": "ANALYST.test_runner"}
+    assert set(stamp) <= set(S.SEND_KEYS)
+
+
+def test_send_stamp_null_kind_is_silent_and_unknowns_warn():
+    stamp, warnings = S.send_stamp(kind=None, sender="host", sender_kind="host")
+    assert stamp["kind"] is None and warnings == []
+    stamp, warnings = S.send_stamp(kind="wake", sender="x", sender_kind="martian", leg="two")
+    assert stamp["kind"] == "wake" and stamp["sender_kind"] == "martian" and stamp["leg"] == "two"
+    assert len(warnings) == 3
+    stamp, warnings = S.send_stamp(kind="unknown")
+    assert stamp["kind"] == "unknown" and warnings
+
+
+def test_read_launch_stamp_from_every_source():
+    stamp, _ = S.launch_stamp(launcher="oc_seat.dispatch", row="IMPL.primary", row_by="role",
+                              program="[ap:JZL9NG]", socket="[ap:KNFM0Y]")
+    expected = {"v": 1, "row": "IMPL.primary", "row_by": "role", "leg": 1, "socket": "[ap:KNFM0Y]",
+                "launcher": "oc_seat.dispatch", "program": "[ap:JZL9NG]", "warnings": []}
+    record = {"id": "cc-1", "labels": {"title": "x", "kind": "worker", **stamp}}
+    session = {"id": "ses_1", "metadata": {"program": "[ap:JZL9NG]", **stamp}}
+    for source in (record, record["labels"], session, session["metadata"]):
+        assert S.read_launch_stamp(source) == expected
+    assert S.read_launch_stamp({"labels": {"title": "x"}}) is None
+    assert S.read_launch_stamp({"metadata": {"program": "[ap:JZL9NG]"}}) is None
+    assert S.read_launch_stamp(None) is None
+    assert S.read_launch_stamp("labels") is None
+
+
+def test_read_launch_stamp_keeps_unknown_values_with_warnings():
+    out = S.read_launch_stamp({"stamp_v": 2, "row": "WHAT.ever", "launcher": "elsewhere", "leg": 1,
+                               "socket": None, "program": None, "row_by": "guess"})
+    assert out["v"] == 2 and out["row"] == "WHAT.ever" and out["launcher"] == "elsewhere"
+    assert out["row_by"] == "guess"
+    assert len(out["warnings"]) == 4
+
+
+def test_read_send_stamp_from_every_source():
+    stamp, _ = S.send_stamp(kind="relay", sender="cc-x", sender_kind="manager")
+    expected = {"v": 1, "kind": "relay", "sender": "cc-x", "sender_kind": "manager", "leg": None, "socket": None,
+                "row": None, "warnings": []}
+    sources = (
+        {"input_id": "u1", "kind": "steer", "stamp": stamp},           # host receipt (its own kind is the method)
+        {"id": "msg_1", "metadata": {"stamp": stamp}},                  # OpenCode message
+        {"info": {"id": "msg_1", "metadata": {"stamp": stamp}}, "parts": []},
+        {"id": "inb_1", "payload": {"metadata": {"stamp": stamp}}},     # pending inbox item
+        stamp,
+    )
+    for source in sources:
+        assert S.read_send_stamp(source) == expected
+    assert S.read_send_stamp({"input_id": "u1", "kind": "steer"}) is None
+    assert S.read_send_stamp({"metadata": {}}) is None
+    assert S.read_send_stamp(None) is None
+
+
+def test_read_send_stamp_invalid_receipt():
+    out = S.read_send_stamp({"stamp": {"invalid": "stamp must be an object"}})
+    assert out["kind"] is None
+    assert out["warnings"] == ["stamp invalid at send: stamp must be an object"]
+
+
+def test_readers_never_raise():
+    class Weird(dict):
+        def get(self, *a, **k):
+            raise RuntimeError("boom")
+    assert S.read_launch_stamp(Weird(stamp_v=1))["warnings"]
+    assert S.read_send_stamp(Weird(v=1, kind="steer"))["warnings"]

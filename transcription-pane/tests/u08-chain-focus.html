@@ -1,0 +1,241 @@
+<!doctype html><meta charset="utf-8"><title>U08 chain focus: newer words survive an older completion</title>
+<style>iframe{width:1300px;height:900px;border:0}pre{white-space:pre-wrap}</style>
+<pre id="results">running</pre>
+<script>
+'use strict';
+// Actual editor documents and the production sessions form. Inert IO only.
+// A context View, a first-message read and main-box Refine & Send are held after the newer editor is real,
+// then released. Corrected outcome: the newer words and caret survive and the next input lands there.
+// Uncovered View, untouched defaults and ordinary Send are controls. Not native iPhone/WebKit, Wispr or cold data.
+(async () => {
+  const checks = [], base = new URL('/transcription-pane/static/', location.href), assets = new Map(), frames = [];
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const until = async (fn, name) => { for (let i = 0; i < 400; i++) { if (fn()) return; await sleep(5); } throw Error(name + ' did not settle'); };
+  const record = (name, passed, detail) => checks.push({name, passed: !!passed, detail: detail === undefined ? null : detail});
+  const requireSetup = (name, condition, detail) => { record(name, condition, detail); if (!condition) throw Error(name); };
+  const asset = name => { if (!assets.has(name)) assets.set(name, fetch(new URL(name, base)).then(r => { if (!r.ok) throw Error('Missing asset: ' + name); return r.text(); })); return assets.get(name); };
+  const target = {schemaVersion: 1, backend: 'claude', targetRef: 'T'.repeat(32), storeRef: 'S'.repeat(32), sessionRef: 'J'.repeat(32), scopeRef: 'M'.repeat(32),
+    leafRef: null, fileEpoch: null, leafUuid: null, contextIdentity: null, status: 'authority', uuid: '11111111-1111-4111-8111-111111111111', source: 'host', scope: 'main',
+    title: 'Inert chain Manager', executionId: 'cc-11111111-1111-4111-8111-111111111111', generation: 1, role: 'Manager', lifecycle: 'live', capabilities: {nativeInput: true, controls: true}};
+  const libraries = ['vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-view.js',
+    'opencode-manager.js', 'drafts.js', 'manager-order.js', 'note-editor.js', 'reply.js'];
+  const json = (body, status = 200) => new Response(JSON.stringify(body), {status});
+  async function boot(options = {}) {
+    const frame = document.createElement('iframe'); document.body.append(frame); frames.push(frame);
+    const html = (await asset('index.html')).replace(/<script[\s\S]*?<\/script>/g, '').replace('<head>', '<head><base href="' + base.href + '">');
+    const loaded = new Promise(resolve => frame.onload = resolve); frame.srcdoc = html; await loaded;
+    const w = frame.contentWindow, d = w.document, child = d.getElementById('claude-sessions-frame');
+    const entries = new Map([['pane_backend_v1', 'claude'], ['pane_draft', 'MAIN WORDS KEPT'], ['pane_claude_target_v1', JSON.stringify(target)],
+      ['refine_provider', 'openrouter'], ['refine_openrouter_api_key', 'inert'], ['refine_openrouter_model', 'anthropic/claude-opus-5.5']]);
+    Object.defineProperty(w, 'localStorage', {value: {getItem: k => entries.get(k) ?? null, setItem: (k, v) => entries.set(k, String(v)), removeItem: k => entries.delete(k),
+      key: i => [...entries.keys()][i] ?? null, get length() { return entries.size; }}, configurable: true});
+    Object.defineProperty(w.navigator, 'clipboard', {value: {writeText: async () => {}}, configurable: true});
+    const probe = {requests: [], errors: [], contexts: [], firstMessages: [], models: [], sends: [], intervals: []};
+    w.addEventListener('error', e => probe.errors.push(e.message));
+    w.addEventListener('unhandledrejection', e => probe.errors.push(String(e.reason?.stack || e.reason)));
+    w.setInterval = (fn, ms) => { probe.intervals.push(ms); return probe.intervals.length; }; w.clearInterval = () => {};
+    w.fetch = async (input, init = {}) => {
+      const url = String(input), method = init.method || 'GET';
+      let body = null; try { body = init.body ? JSON.parse(init.body) : null; } catch (_) { body = init.body || null; }
+      probe.requests.push({url, method, body});
+      if (url.startsWith('/api/claude/target?')) return json({schemaVersion: 1, backend: 'claude', status: 'authority', targetRef: target.targetRef,
+        sessionRef: target.sessionRef, scopeRef: target.scopeRef, targetInfo: target});
+      if (url.startsWith('/api/claude/context?')) {
+        if (options.contextError) return json({error: 'context unavailable'}, 503);
+        return new Promise(resolve => probe.contexts.push(() => resolve(json({schemaVersion: 1, backend: 'claude', status: 'stored',
+          ...target, status: 'stored', targetRevision: Number(new URL(url, base).searchParams.get('targetRevision')), historyMode: 'whole', text: '', bytes: 0,
+          source: 'host', leafRef: 'L'.repeat(32), fileEpoch: 'F'.repeat(32), contextIdentity: 'C'.repeat(32), leafUuid: null,
+          turns: 0, users: 0, readAt: 1, historyBoundaries: []}))));
+      }
+      if (url.startsWith('/api/claude/first-messages')) return new Promise(resolve => probe.firstMessages.push(payload => resolve(json(payload))));
+      if (url.startsWith('/api/claude/launch-defaults')) return json({schemaVersion: 1, backend: 'claude', name: 'Manager-Session-248', model: 'claude-opus-5-5', effort: 'xhigh'});
+      if (url.startsWith('/api/claude/state')) return json({schemaVersion: 1, backend: 'claude', targetRef: target.targetRef, executionId: target.executionId,
+        generation: 1, uuid: target.uuid, source: 'host', role: 'Manager', capabilities: target.capabilities, lifecycle: 'live',
+        liveState: {native_session_state: 'idle', primary_turn_open: false, owner: 'live', pending_message_uuids: []}});
+      if (url.startsWith('/api/claude/sessions')) return json({schemaVersion: 1, backend: 'claude', sessions: [], hasMore: false});
+      if (url.startsWith('/api/item-stars/note-context')) return json({schemaVersion: 1, kind: 'message', item: 'Inert chain subject', history: '', after: ''});
+      if (url.startsWith('/oc/api/session/') && url.includes('/message?')) return json({data: []});
+      if (url === '/oc/api/session/active') return json({data: {}});
+      if (url === '/api/send') { probe.sends.push(body); return json({data: {id: 'inert-chain-send'}, thinking: 'unchanged'}); }
+      if (url.startsWith('https://openrouter.ai/')) return new Promise(resolve => probe.models.push(text => resolve(json({choices: [{finish_reason: 'stop', message: {content: text}}]}))));
+      throw Error('No live IO: ' + url);
+    };
+    for (const name of libraries) { const s = d.createElement('script'); s.textContent = await asset(name); d.body.append(s); }
+    const app = d.createElement('script'); app.textContent = await asset('app.js'); d.body.append(app);
+    await until(() => probe.intervals.includes(700), 'Automatic main startup');
+    if (options.sessionsForm) {
+      const markup = (await asset('sessions.html')).replace(/<script[\s\S]*?<\/script>/g, '').replace('<head>', '<head><base href="' + base.href + '">');
+      const formLoaded = new Promise(resolve => { child.onload = resolve; });
+      child.srcdoc = markup; await formLoaded;
+      child.contentWindow.opcSidebar = {managerNames: () => [['Manager-Session-247']]};
+      await until(() => typeof child.contentDocument.getElementById('claude-new-sub')?.onclick === 'function', 'Sessions form wired');
+    }
+    return {frame, w, d, child, state: w.eval('state'), main: d.getElementById('transcript'), probe, entries};
+  }
+  function active(e) {
+    let doc = e.d; const chain = [];
+    while (doc.activeElement?.tagName === 'IFRAME' && doc.activeElement.contentDocument) { chain.push(doc.activeElement.id); doc = doc.activeElement.contentDocument; }
+    return {doc, element: doc.activeElement, chain};
+  }
+  function snapshot(e, box) {
+    const a = active(e);
+    return {active: a.element === box, chain: a.chain, activeTag: a.element?.tagName || '', activeId: a.element?.id || '',
+      text: box?.value, start: box?.selectionStart, end: box?.selectionEnd, main: e.main.value,
+      dialogOpen: !!e.d.getElementById('ctx-dialog')?.open, errors: [...e.probe.errors],
+      ownerIsSessions: box?.ownerDocument === e.child.contentDocument};
+  }
+  function dictate(e, text) { active(e).doc.execCommand('insertText', false, text); }
+  function edit(box, text, caret) { box.value = text; box.focus(); box.setSelectionRange(caret, caret); }
+  async function openEditor(e, host) {
+    if (host === 'Reply') { e.w.opcReply.open({star: {key: 'item:opencode:ses_chain001@msg_1', ref: 'inert'}, title: 'Inert chain subject', text: 'Inert chain subject'}); return e.d.querySelector('.opc-reply textarea'); }
+    let hostWindow = e.w;
+    if (host === 'framed session note') {
+      hostWindow = e.child.contentWindow;
+      for (const name of ['refine-defaults.js', 'refine-core.js', 'note-editor.js']) { const s = hostWindow.document.createElement('script'); s.textContent = await asset(name); hostWindow.document.body.append(s); }
+    }
+    hostWindow.opcNoteEditor.open({title: 'Chain note', text: '', key: host === 'framed session note' ? 'session:chain' : 'item:opencode:ses_chain001@msg_1', save: async () => true});
+    return hostWindow.document.querySelector('.opc-note-editor textarea');
+  }
+  async function contextCompletion(host) {
+    const e = await boot();
+    e.d.getElementById('ctx-view').click(); await until(() => e.probe.contexts.length === 1, 'Held context read');
+    const box = await openEditor(e, host); edit(box, 'before after', 7);
+    const before = snapshot(e, box);
+    requireSetup('W1 setup / ' + host + ': newer editor active during the held View', before.active && before.start === 7 && !before.dialogOpen, before);
+    e.probe.contexts[0](); await sleep(30);
+    const after = snapshot(e, box); dictate(e, 'NEXT '); const typed = snapshot(e, box);
+    record('W1 context / ' + host + ': newer words and caret survive and take the next input',
+      after.active && after.start === 7 && after.end === 7 && after.text === 'before after' && !after.dialogOpen && typed.text === 'before NEXT after' && typed.active, {before, after, typed});
+    record('W1 context / ' + host + ': no fixture or app exception', e.probe.errors.length === 0, e.probe.errors);
+    e.frame.remove();
+  }
+  async function uncoveredView(error) {
+    const e = await boot({contextError: error});
+    e.d.getElementById('ctx-view').click();
+    if (!error) { await until(() => e.probe.contexts.length === 1, 'Held uncovered context'); e.probe.contexts[0](); }
+    await until(() => e.d.getElementById('ctx-dialog').open, error ? 'Uncovered missing-context View' : 'Uncovered View');
+    const dialog = e.d.getElementById('ctx-dialog'), close = e.d.getElementById('ctx-close');
+    record('W1 uncovered ' + (error ? 'missing context' : 'View') + ' still opens with its close control',
+      dialog.open && !!close && e.probe.errors.length === 0, {open: dialog.open, close: close?.id, errors: e.probe.errors});
+    close.click();
+    record('W1 uncovered ' + (error ? 'missing context' : 'View') + ' close still dismisses the dialog', !dialog.open, {open: dialog.open});
+    e.frame.remove();
+  }
+  async function sessionsForm() {
+    const e = await boot({sessionsForm: true});
+    const doc = e.child.contentDocument, manager = doc.getElementById('claude-first-manager'), sub = doc.getElementById('claude-first-sub'), opening = doc.getElementById('claude-new-sub-text');
+    requireSetup('W2 setup: production sessions destinations', manager && sub && opening && manager.ownerDocument === doc, {manager: !!manager, sub: !!sub, opening: !!opening});
+    doc.getElementById('claude-new-manager').click();
+    await until(() => e.probe.firstMessages.length === 1 && !doc.getElementById('claude-new-manager-form').hidden, 'Held New Manager defaults');
+    doc.getElementById('claude-first-messages').open = true;
+    manager.value = 'before after'; manager.setSelectionRange(7, 7);
+    edit(sub, 'SUB WORDS HERE', 4);
+    const subBefore = snapshot(e, sub);
+    requireSetup('W2 setup: New Manager destinations edited in the sessions document during the held fill',
+      subBefore.ownerIsSessions && subBefore.active && subBefore.text === 'SUB WORDS HERE' && subBefore.start === 4 && manager.value === 'before after' && manager.selectionStart === 7 && manager.ownerDocument === doc, subBefore);
+    e.probe.firstMessages[0]({manager: 'OLD MANAGER DEFAULT', subSession: 'OLD SUB DEFAULT'}); await sleep(30);
+    const subAfter = snapshot(e, sub); dictate(e, 'NEXT '); const subTyped = snapshot(e, sub);
+    record('W2 New Manager / claude-first-sub: newer words and caret survive and take the next input',
+      subAfter.text === 'SUB WORDS HERE' && subAfter.start === 4 && subAfter.active && subTyped.text === 'SUB NEXT WORDS HERE' && subTyped.active, {before: subBefore, after: subAfter, typed: subTyped});
+    record('W2 New Manager / claude-first-manager: the other destination edited during the same fill is not replaced',
+      manager.value === 'before after' && manager.selectionStart === 7 && manager.selectionEnd === 7, {text: manager.value, caret: manager.selectionStart});
+    e.frame.remove();
+  }
+  async function subOpening() {
+    const e = await boot({sessionsForm: true});
+    const doc = e.child.contentDocument, box = doc.getElementById('claude-new-sub-text');
+    doc.getElementById('claude-new-sub').click();
+    await until(() => e.probe.firstMessages.length === 1 && !doc.getElementById('claude-new-sub-form').hidden, 'Held sub-session opening');
+    edit(box, 'before after', 7);
+    const before = snapshot(e, box);
+    requireSetup('W2 setup: sub-session opening edited in the sessions document during the held read',
+      before.ownerIsSessions && before.active && before.text === 'before after' && before.start === 7, before);
+    e.probe.firstMessages[0]({manager: 'unused', subSession: 'TEMPLATE THAT MUST NOT WIN'}); await sleep(30);
+    const after = snapshot(e, box); dictate(e, 'NEXT '); const typed = snapshot(e, box);
+    record('W2 sub-session opening: newer words and caret survive and take the next input',
+      after.text === 'before after' && after.start === 7 && after.active && typed.text === 'before NEXT after' && typed.active && !/TEMPLATE THAT MUST NOT WIN/.test(typed.text),
+      {before, after, typed});
+    record('W2 sub-session opening: no fixture or app exception', e.probe.errors.length === 0, e.probe.errors);
+    e.frame.remove();
+  }
+  async function untouchedDefaults() {
+    const e = await boot({sessionsForm: true});
+    const doc = e.child.contentDocument;
+    doc.getElementById('claude-new-manager').click();
+    await until(() => e.probe.firstMessages.length === 1, 'Held untouched New Manager defaults');
+    e.probe.firstMessages[0]({manager: 'SAVED MANAGER DEFAULT', subSession: 'SAVED SUB DEFAULT'}); await sleep(30);
+    record('W2 untouched New Manager defaults still fill both destinations',
+      doc.getElementById('claude-first-manager').value === 'SAVED MANAGER DEFAULT' && doc.getElementById('claude-first-sub').value === 'SAVED SUB DEFAULT',
+      {manager: doc.getElementById('claude-first-manager').value, sub: doc.getElementById('claude-first-sub').value});
+    doc.getElementById('claude-new-sub').click();
+    await until(() => e.probe.firstMessages.length === 2, 'Held untouched sub-session opening');
+    e.probe.firstMessages[1]({manager: 'unused', subSession: 'Reason for {name}: '}); await sleep(30);
+    const expected = e.w.opcManagerOrder.opening('Reason for {name}: ', 'Manager-Session-247-a');
+    const box = doc.getElementById('claude-new-sub-text'), reason = doc.getElementById('claude-new-sub-added');
+    // The opening fills its box; the focus goes to the reason's own box, where Dan dictates (its caret at its end).
+    record('W2 untouched sub-session opening still fills, and the focus goes to the end of the reason’s own box',
+      box.value === expected && doc.activeElement === reason && reason.selectionStart === reason.value.length, {value: box.value, expected, caret: reason.selectionStart, active: doc.activeElement?.id});
+    const kept = box.value;
+    doc.getElementById('claude-new-sub').click(); await sleep(30);
+    record('W2 reopening keeps the sub-session text already in the box', box.value === kept && doc.getElementById('claude-new-sub-form').dataset.name === 'Manager-Session-247-a', {value: box.value});
+    e.frame.remove();
+  }
+  async function chainedSend() {
+    const e = await boot();
+    e.state.backend = 'opencode'; e.state.target = {id: 'ses_chain001', title: 'Inert legacy Manager', agent: 'manager'}; e.state.targetSource = 'manual';
+    e.state.watcher = {revision: 3}; e.entries.set('pane_target_mode', 'ses_chain001'); e.w.eval('renderTarget()');
+    const button = e.d.getElementById('refine-send-btn');
+    requireSetup('W3 setup: actual RA&S control is enabled', !button.disabled, {disabled: button.disabled});
+    button.focus(); button.click(); e.d.getElementById('ras-refine').click();
+    await until(() => e.probe.models.length === 1, 'Held Refine provider response');
+    const chosen = e.d.getElementById('dict-text');
+    for (let p = chosen.parentElement; p; p = p.parentElement) if (p.tagName === 'DETAILS') p.open = true;
+    edit(chosen, 'before after', 7);
+    const before = snapshot(e, chosen);
+    requireSetup('W3 setup: newer settings editor is active while Refine waits', before.active && before.start === 7, before);
+    e.probe.models[0]('Cleaned words.');
+    await until(() => e.probe.sends.length === 1 && !e.state.sending && !e.state.refineAbort, 'Chained ordinary Send completion');
+    await sleep(20);
+    const after = snapshot(e, chosen); dictate(e, 'NEXT '); const typed = snapshot(e, chosen);
+    record('W3 RA&S: the later Send does not take the newer field as permission to focus main',
+      after.active && after.start === 7 && after.text === 'before after' && typed.text === 'before NEXT after' && typed.active, {before, after, typed, sends: e.probe.sends});
+    record('W3 RA&S: one ordinary Send of the refined words', e.probe.sends.length === 1 && e.probe.sends[0]?.text === 'Cleaned words.', e.probe.sends);
+    record('W3 RA&S: no fixture or app exception', e.probe.errors.length === 0, e.probe.errors);
+    e.frame.remove();
+  }
+  async function ordinarySend() {
+    const e = await boot();
+    e.state.backend = 'opencode'; e.state.target = {id: 'ses_chain001', title: 'Inert legacy Manager', agent: 'manager'}; e.state.targetSource = 'manual';
+    e.state.watcher = {revision: 3}; e.entries.set('pane_target_mode', 'ses_chain001'); e.w.eval('renderTarget()');
+    const send = e.d.getElementById('send-btn');
+    requireSetup('W3 setup: ordinary Send control is enabled', send && !send.disabled, {disabled: send?.disabled});
+    send.focus(); send.click();
+    await until(() => e.probe.requests.some(r => r.url === '/oc/api/session/active'), 'Ordinary Send reached its preflight');
+    await until(() => e.probe.sends.length === 1 && !e.state.sending, 'Ordinary Send completion');
+    await sleep(20);
+    record('W3 ordinary uncovered Send still completes and returns focus to the draft',
+      e.probe.sends.length === 1 && e.probe.sends[0].text === 'MAIN WORDS KEPT' && e.d.activeElement === e.main, {sends: e.probe.sends, active: e.d.activeElement?.id, errors: e.probe.errors});
+    e.frame.remove();
+  }
+  const cases = [
+    ['Reply', () => contextCompletion('Reply')],
+    ['parent item note', () => contextCompletion('parent item note')],
+    ['framed session note', () => contextCompletion('framed session note')],
+    ['uncovered View', () => uncoveredView(false)],
+    ['uncovered missing context', () => uncoveredView(true)],
+    ['sessions defaults', sessionsForm],
+    ['sub-session opening', subOpening],
+    ['untouched defaults', untouchedDefaults],
+    ['RA&S chain', chainedSend],
+    ['ordinary Send', ordinarySend],
+  ];
+  for (const [name, run] of cases) {
+    try { await run(); }
+    catch (error) { record('Setup or runtime exception / ' + name, false, String(error.stack || error)); }
+  }
+  for (const frame of frames) frame.remove();
+  const failed = checks.filter(x => !x.passed).length;
+  document.getElementById('results').textContent = JSON.stringify({passed: checks.length - failed, failed, checks}, null, 2);
+  document.body.dataset.testPassed = String(checks.length > 0 && failed === 0);
+})();
+</script>

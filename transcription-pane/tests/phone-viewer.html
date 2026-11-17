@@ -384,6 +384,20 @@
      await until(()=>api.state.selected==='cc-'+uuid8('b'),'closed sub-session selected');
      check('clicking the closed phone sub-session preserves that same primary-first family order and the unsent draft',
        familyNames()==='Manager-Session-196 · phone viewer|Manager-Session-196-a|Manager-Session-196-b'&&box.value===draftBeforeFamily);
+     // The mounted Programs frame reads its programs list only while Programs shows: none on Chat, once on its return.
+     const programsReads=list=>list.map(([u])=>u).filter(u=>u.startsWith('/api/opencode/programs'));
+     const hiddenFrom=fx.programRequests.length;await sleep(12000);
+     const hiddenReads=programsReads(fx.programRequests.slice(hiddenFrom));
+     check('Programs hidden behind Chat for 12 s: its mounted frame reads no programs list ['+hiddenReads.join(', ')+']',
+       el('programs').hidden&&hiddenReads.length===0);
+     const shownFrom=fx.programRequests.length,shownPhoneFrom=fx.requests.length;el('view-programs').click();
+     for(let i=0;i<400&&!programsReads(fx.programRequests.slice(shownFrom)).length;i++)await sleep(50);
+     await sleep(3000);
+     const shownReads=programsReads(fx.programRequests.slice(shownFrom));
+     check('Programs shown again: the frame reads its list once, for its own view, and the phone page reads none ['+shownReads.join(', ')+']',
+       !el('programs').hidden&&shownReads.length===1&&/^\/api\/opencode\/programs\?view=(week|month|all)$/.test(shownReads[0])&&
+       programsReads(fx.requests.slice(shownPhoneFrom)).length===0);
+     el('view-chat').click();
      check('only phone and sidebar reads were made, all GET but the one Send; no inspector, context, control or /oc/ route; no errors ['+fx.errors.join('; ')+']',
       fx.errors.length===0&&[...fx.requests,...fx.programRequests].every(([u,m])=>m==='GET'||u==='/api/claude/send')&&
       ![...fx.requests,...fx.programRequests].some(([u])=>/\/oc\/|inspect|tool-selection|\/api\/tool-record|context|control|reconnect|focus/.test(u))&&

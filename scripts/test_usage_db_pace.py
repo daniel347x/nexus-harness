@@ -1,0 +1,443 @@
+"""Pace: burn, line, projection, state, peak clocks and the stale-meter estimate, from quota_readings.
+
+Offline tests only: every database is a temporary file, every clock a fixed stamp."""
+from __future__ import annotations
+
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import oc_usage_api as api  # noqa: E402
+import usage_db_prices as prices  # noqa: E402
+import usage_db_quota as quota  # noqa: E402
+
+NOW = 1_792_200_000.0
+HOUR = 3600
+DAY = 86400
+
+
+def connect(path):
+    import usage_db_store
+    return usage_db_store.connect(Path(path))
+
+
+def seed(conn, provider, account, window, points, *, unit="percent", limit=100.0,
+         resets=None, status="ok"):
+    """One window's series: points are (observed_at, percent)."""
+    for observed, percent in points:
+        used = percent if unit == "percent" else percent / 100.0 * limit
+        conn.execute(
+            "INSERT INTO quota_readings (id, sampled_at, observed_at, provider, account, window, unit,"
+            " used, limit_value, remaining, used_percent, resets_at, age_seconds, status, source, raw)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (f"{provider}:{account}:{window}:{observed}", observed, observed, provider, account,
+             window, unit, used, limit, None if limit is None else limit - used, percent,
+             resets, None, status, "test", "{}"))
+    conn.commit()
+
+
+def seed_balance(conn, provider, account, balance_id, points, *, limit=26500.0):
+    """A balance's series: points are (observed_at, remaining dollars)."""
+    for observed, remaining in points:
+        conn.execute(
+            "INSERT INTO quota_readings (id, sampled_at, observed_at, provider, account, window, unit,"
+            " used, limit_value, remaining, used_percent, resets_at, age_seconds, status, source, raw)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (f"{provider}:{account}:{balance_id}:{observed}", observed, observed, provider, account,
+             "balance:" + balance_id, "usd", None, limit, remaining, None, None, None, "ok", "test", "{}"))
+    conn.commit()
+
+
+def series(start_percent, hours_back, step_hours=6, step_percent=1.0):
+    """A steady climb ending at NOW."""
+    points = []
+    percent = start_percent
+    for hours in range(hours_back, -1, -step_hours):
+        points.append((NOW - hours * HOUR, round(percent, 3)))
+        percent += step_percent
+    return points
+
+
+def reading(provider, *, label="main", status="ok", windows=(), balances=(), observed=NOW,
+            provider_data=None):
+    return {"schemaVersion": 1, "id": f"{provider}:{label}", "provider": provider,
+            "account": {"label": label, "identity": "cred", "active": True, "binding": "test",
+                        "plan": None, "origin": "file"},
+            "ok": status == "ok", "status": status, "source": "test", "observed_at": observed,
+            "age_seconds": 0, "stale": status != "ok", "error": None, "retry_at": None,
+            "windows": [dict(w) for w in windows], "balances": [dict(b) for b in balances],
+            "banked_resets": None, "models": None, "capabilities": {}, "notes": [],
+            "provider_data": provider_data or {}}
+
+
+def window(window_id="weekly", *, percent=19.0, resets=None, unit="percent", limit=100.0):
+    used = None if percent is None else percent / 100.0 * limit
+    return {"id": window_id, "label": window_id, "kind": "weekly", "seconds": None, "unit": unit,
+            "used": used, "limit": limit,
+            "remaining": None if used is None or limit is None else limit - used, "percent_used": percent,
+            "percent_resolution": None, "resets_at": resets, "reset_semantics": "timestamp",
+            "scope": "account", "model": None}
+
+
+# ---------------------------------------------------------------- segmentation
+
+def test_a_falling_reading_starts_a_new_period():
+    points = [(NOW - 30 * HOUR, 50.0, None), (NOW - 6 * HOUR, 5.0, None), (NOW, 6.0, None)]
+    segments = quota._segments(points)
+    assert len(segments) == 2
+    assert segments[-1] == [(NOW - 6 * HOUR, 5.0, None), (NOW, 6.0, None)]
+
+
+def test_a_reset_anchor_jump_of_over_six_hours_starts_a_new_period():
+    points = [(NOW - 30 * HOUR, 50.0, NOW + 84 * HOUR), (NOW - 6 * HOUR, 52.0, NOW + 8 * DAY),
+              (NOW, 53.0, NOW + 8 * DAY)]   # a banked reset pushes the reset days out
+    assert len(quota._segments(points)) == 2
+
+
+def test_a_small_forward_drift_is_the_same_period():
+    points = [(NOW - 30 * HOUR, 50.0, NOW + 84 * HOUR), (NOW - 6 * HOUR, 52.0, NOW + 90 * HOUR),
+              (NOW, 53.0, NOW + 96 * HOUR)]
+    assert len(quota._segments(points)) == 1
+
+
+def test_an_expired_reset_before_a_later_reading_starts_a_new_period():
+    points = [(NOW - 30 * HOUR, 50.0, NOW - 10 * HOUR),   # the recorded reset passed mid-series
+              (NOW - 6 * HOUR, 5.0, NOW + 4 * HOUR)]
+    assert len(quota._segments(points)) == 2
+
+
+def test_sub_second_reset_jitter_is_drift_not_a_new_period():
+    points = [(NOW - 30 * HOUR, 50.0, NOW + 84 * HOUR + 0.6), (NOW - 6 * HOUR, 52.0, NOW + 84 * HOUR + 0.1),
+              (NOW, 53.0, NOW + 84 * HOUR + 0.7)]
+    assert len(quota._segments(points)) == 1
+
+
+# ---------------------------------------------------------------------- burns
+
+def test_burn_over_a_full_series_measures_the_lookback():
+    segment = [(NOW - hours * HOUR, percent, NOW + 84 * HOUR)
+               for hours, percent in ((48, 10.0), (42, 11.0), (36, 12.0), (30, 13.0),
+                                      (24, 14.0), (18, 15.0), (12, 16.0), (6, 17.0), (0, 18.0))]
+    burns = quota._burns(segment)
+    assert burns["h24"] == {"rate": pytest.approx(4 / 24, abs=1e-3), "measured_over_hours": 24.0}
+    assert burns["h6"] == {"rate": pytest.approx(1 / 6, abs=1e-3), "measured_over_hours": 6.0}
+    # the readings are six hours apart, so the one-hour lookback measures over the six-hour baseline
+    assert burns["h1"] == {"rate": pytest.approx(1 / 6, abs=1e-3), "measured_over_hours": 6.0}
+
+
+def test_a_young_period_measures_only_its_own_span():
+    segment = [(NOW - 6 * HOUR, 5.0, NOW + 18 * HOUR), (NOW, 8.0, NOW + 18 * HOUR)]
+    burns = quota._burns(segment)
+    assert burns["h24"] == {"rate": pytest.approx(3 / 6, abs=1e-3), "measured_over_hours": 6.0}
+    assert burns["h1"] == {"rate": pytest.approx(3 / 6, abs=1e-3), "measured_over_hours": 6.0}
+
+
+def test_a_whole_point_meter_reports_zero_over_a_quiet_hour():
+    segment = [(NOW - 3 * HOUR, 13.0, NOW + 69 * HOUR), (NOW - 1 * HOUR, 13.0, NOW + 69 * HOUR),
+               (NOW, 13.0, NOW + 69 * HOUR)]
+    burns = quota._burns(segment)
+    assert burns["h1"] == {"rate": 0.0, "measured_over_hours": 1.0}
+    assert burns["h24"]["measured_over_hours"] == 3.0
+
+
+# -------------------------------------------------------- line, projection, state
+
+def test_line_lands_the_window_on_the_aim():
+    segment = [(NOW - 24 * HOUR, 14.0, NOW + 84 * HOUR), (NOW, 18.0, NOW + 84 * HOUR)]
+    pace = quota._pace_from_segment(segment, now=NOW, resets_at=NOW + 84 * HOUR,
+                                    percent_now=18.0, limit_value=100.0, aim=quota.PACE_AIM_DEFAULT)
+    assert pace["hours_left"] == 84.0
+    assert pace["line_per_hour"] == pytest.approx((95 - 18) / 84, abs=1e-3)
+    assert pace["projected_percent_at_reset"]["h24"] == pytest.approx(18 + (4 / 24) * 84, abs=0.2)
+    assert pace["state"] == "cold"
+    assert pace["estimated"] is False
+
+
+def test_credit_windows_project_in_percent_from_credit_burn():
+    segment = [(NOW - 24 * HOUR, 25.0, NOW + 60 * HOUR), (NOW, 25.0, NOW + 60 * HOUR)]
+    pace = quota._pace_from_segment(segment, now=NOW, resets_at=NOW + 60 * HOUR,
+                                    percent_now=25.0, limit_value=140000.0, aim=quota.PACE_AIM_DEFAULT)
+    assert pace["line_per_hour"] == pytest.approx((0.95 * 140000 - 0.25 * 140000) / 60, abs=1.0)
+    assert pace["projected_percent_at_reset"]["h24"] == 25.0
+    assert pace["state"] == "cold"
+
+
+def test_states_on_line_hot_and_dry():
+    def pace_at(percent, h1_rate, hours_left):
+        segment = [(NOW - (hours_left + 24) * HOUR, percent - 4.0, NOW + hours_left * HOUR),
+                   (NOW - HOUR, percent - h1_rate, NOW + hours_left * HOUR),
+                   (NOW, percent, NOW + hours_left * HOUR)]
+        return quota._pace_from_segment(segment, now=NOW, resets_at=NOW + hours_left * HOUR,
+                                        percent_now=percent, limit_value=100.0, aim=quota.PACE_AIM_DEFAULT)
+    assert pace_at(60.0, 0.5, 84.0)["state"] == "cold"          # flat trend projects low
+    assert pace_at(80.0, 0.1, 84.0)["state"] == "on_line"       # the design's 86% example family
+    assert pace_at(80.0, 2.0, 10.0)["state"] == "on_line"       # below twice the wider 95% line
+    assert pace_at(80.0, 3.1, 10.0)["state"] == "hot"           # above twice the line
+    assert pace_at(80.0, 0.2, 84.0)["state"] == "on_line"       # below twice the wider 95% line
+    assert pace_at(80.0, 0.4, 84.0)["state"] == "hot"           # above twice the line
+    assert pace_at(96.0, 0.1, 10.0)["state"] == "dry"
+
+
+def test_the_design_example_is_on_line():
+    # The 95% aim gives line 0.90/h; unchanged burn 0.79/h still lands near 86%.
+    segment = [(NOW - 24 * HOUR, 19.0 - 0.79 * 24, NOW + 84 * HOUR), (NOW, 19.0, NOW + 84 * HOUR)]
+    pace = quota._pace_from_segment(segment, now=NOW, resets_at=NOW + 84 * HOUR,
+                                    percent_now=19.0, limit_value=100.0, aim=quota.PACE_AIM_DEFAULT)
+    assert pace["line_per_hour"] == pytest.approx(0.90, abs=0.01)
+    assert pace["burn_per_hour"]["h24"]["rate"] == pytest.approx(0.79, abs=0.01)
+    assert pace["projected_percent_at_reset"]["h24"] == pytest.approx(86.0, abs=0.8)
+    assert pace["state"] == "on_line"
+
+
+# ------------------------------------------------------------------- balances
+
+def test_balance_rates_over_one_and_seven_days():
+    points = [(NOW - 169 * HOUR, 500.0), (NOW - 25 * HOUR, 450.0), (NOW - HOUR, 430.0)]
+    pace = quota._balance_pace(points, NOW)
+    assert pace["burn_per_day"]["d1"] == {"rate": 20.0, "measured_over_hours": 24.0}
+    assert pace["burn_per_day"]["d7"] == {"rate": pytest.approx(10.0, abs=0.01),
+                                          "measured_over_hours": 168.0}
+
+
+def test_a_top_up_starts_a_new_balance_period():
+    points = [(NOW - 169 * HOUR, 500.0), (NOW - 73 * HOUR, 430.0), (NOW - 73 * HOUR + 60, 470.0),
+              (NOW - HOUR, 430.0)]
+    pace = quota._balance_pace(points, NOW)
+    assert pace["burn_per_day"]["d7"]["rate"] == pytest.approx(40.0 / 3.0, abs=0.05)
+    assert pace["burn_per_day"]["d7"]["measured_over_hours"] == pytest.approx(72.0, abs=0.1)
+
+
+# ------------------------------------------------------------------ estimates
+
+def test_a_stale_grok_meter_estimates_from_own_calls(tmp_path):
+    conn = connect(tmp_path / "usage.sqlite")
+    resets = NOW + 47 * HOUR
+    seed(conn, "grok", "main", "weekly", [(NOW - 30 * HOUR, 13.0)], resets=resets, status="ok")
+    seed(conn, "grok", "main", "weekly", [(NOW - 2 * HOUR, 13.0)], resets=resets, status="stale")
+    for index in range(2):  # 31.2M tokens since the last good reading: 2 points at 15.6M a point
+        conn.execute("INSERT INTO calls (id, session_id, timestamp, provider, input_uncached, output)"
+                     " VALUES (?, 's', ?, 'xai', ?, ?)",
+                     (f"c{index}", NOW - HOUR + index, 15_000_000, 600_000))
+    conn.commit()
+    stale = reading("grok", status="stale", windows=[window("weekly", percent=None, resets=resets)],
+                    observed=NOW - 2 * HOUR)
+    result = quota.attach_pace(stale, db=tmp_path / "usage.sqlite", now=NOW)
+    pace = result["windows"][0]["pace"]
+    assert pace["estimated"] is True
+    assert pace["estimated_percent_used"] == pytest.approx(15.0, abs=0.01)
+    assert pace["line_per_hour"] == pytest.approx((95 - 15) / 47, abs=0.01)
+    assert pace["burn_per_hour"]["h24"]["rate"] == pytest.approx(2.0 / 30.0, abs=1e-3)
+
+
+def test_a_current_grok_meter_is_not_estimated(tmp_path):
+    conn = connect(tmp_path / "usage.sqlite")
+    seed(conn, "grok", "main", "weekly", [(NOW - 2 * HOUR, 13.0)], resets=NOW + 166 * HOUR, status="ok")
+    current = reading("grok", windows=[window("weekly", percent=14.0, resets=NOW + 166 * HOUR)])
+    result = quota.attach_pace(current, db=tmp_path / "usage.sqlite", now=NOW)
+    assert result["windows"][0]["pace"]["estimated"] is False
+
+
+# --------------------------------------------------------------- attach_pace
+
+def test_attach_pace_computes_line_and_burn_from_the_series(tmp_path):
+    conn = connect(tmp_path / "usage.sqlite")
+    seed(conn, "claude", "personal", "weekly", series(10.0, 48), resets=NOW + 84 * HOUR)
+    live = reading("claude", label="personal",
+                   windows=[window("weekly", percent=18.0, resets=NOW + 84 * HOUR)])
+    result = quota.attach_pace(live, db=tmp_path / "usage.sqlite", now=NOW)
+    pace = result["windows"][0]["pace"]
+    assert pace["hours_left"] == 84.0
+    assert pace["line_per_hour"] == pytest.approx((95 - 18) / 84, abs=1e-3)
+    assert pace["state"] == "cold"
+    assert pace["burn_per_hour"]["h24"]["rate"] == pytest.approx(4 / 24, abs=1e-3)
+
+
+def test_attach_pace_stays_null_without_the_database(tmp_path):
+    live = reading("claude", windows=[window("weekly", percent=18.0, resets=NOW + 84 * HOUR)])
+    missing = tmp_path / "absent.sqlite"
+    result = quota.attach_pace(live, db=missing, now=NOW)
+    assert result["windows"][0]["pace"] is None
+    assert result["peak"] is None
+    assert result["windows"][0]["percent_used"] == 18.0  # the reading is untouched
+
+
+def test_attach_pace_honours_the_off_switch(tmp_path):
+    conn = connect(tmp_path / "usage.sqlite")
+    seed(conn, "claude", "personal", "weekly", series(10.0, 48), resets=NOW + 84 * HOUR)
+    live = reading("claude", windows=[window("weekly", percent=18.0, resets=NOW + 84 * HOUR)])
+    import os
+    os.environ["OC_USAGE_PACE"] = "0"
+    try:
+        result = quota.attach_pace(live, db=tmp_path / "usage.sqlite", now=NOW)
+    finally:
+        os.environ.pop("OC_USAGE_PACE", None)
+    assert result["windows"][0]["pace"] is None
+
+
+def test_attach_pace_rates_an_openrouter_balance(tmp_path):
+    conn = connect(tmp_path / "usage.sqlite")
+    seed_balance(conn, "openrouter", "main", "credits",
+                 [(NOW - 169 * HOUR, 500.0), (NOW - 25 * HOUR, 450.0), (NOW - HOUR, 430.0)])
+    live = reading("openrouter", balances=[{"id": "credits", "label": "prepaid credit", "kind": "prepaid",
+                                            "scope": "account", "currency": "USD", "total": 26500.0,
+                                            "used": 26070.0, "remaining": 430.0, "period": "lifetime",
+                                            "resets_at": None, "reset_semantics": "never",
+                                            "enabled": None, "warn_below": 50, "low": False}])
+    result = quota.attach_pace(live, db=tmp_path / "usage.sqlite", now=NOW)
+    pace = result["balances"][0]["pace"]
+    assert pace["burn_per_day"]["d1"]["rate"] == pytest.approx(20.0, abs=0.05)
+    assert pace["burn_per_day"]["d7"]["rate"] == pytest.approx(10.0, abs=0.05)
+
+
+# ---------------------------------------------------------------------- peak
+
+MON_0730 = datetime(2026, 11, 16, 7, 30, tzinfo=timezone.utc).timestamp()   # SGT 15:30, z.ai peak, Go peak
+MON_0500 = datetime(2026, 11, 16, 5, 0, tzinfo=timezone.utc).timestamp()    # Go: between its windows
+MON_NOON = datetime(2026, 11, 16, 12, 0, tzinfo=timezone.utc).timestamp()   # SGT 20:00, past both Go windows
+SAT_0730 = datetime(2026, 11, 14, 7, 30, tzinfo=timezone.utc).timestamp()   # Saturday: no clock anywhere
+FRI_1100 = datetime(2026, 11, 20, 11, 0, tzinfo=timezone.utc).timestamp()   # Friday, past both Go windows
+
+
+def test_peak_clock_zai_singapore_weekdays():
+    peak = prices.peak_clock("zai", MON_0730)
+    assert peak["now"] is True and peak["multiplier"] == 2
+    assert peak["next_end"] == datetime(2026, 11, 16, 10, 0, tzinfo=timezone.utc).timestamp()
+    assert peak["next_start"] == datetime(2026, 11, 17, 6, 0, tzinfo=timezone.utc).timestamp()
+    later = prices.peak_clock("zai", MON_NOON)
+    assert later["now"] is False
+    assert later["next_start"] == datetime(2026, 11, 17, 6, 0, tzinfo=timezone.utc).timestamp()
+    weekend = prices.peak_clock("zai", SAT_0730)
+    assert weekend["now"] is False
+    assert weekend["next_start"] == datetime(2026, 11, 16, 6, 0, tzinfo=timezone.utc).timestamp()
+
+
+def test_peak_clock_go_deepseek_utc_windows():
+    peak = prices.peak_clock("opencode-go", MON_0730)
+    assert peak["now"] is True
+    assert peak["next_end"] == datetime(2026, 11, 16, 10, 0, tzinfo=timezone.utc).timestamp()
+    assert peak["next_start"] == datetime(2026, 11, 17, 1, 0, tzinfo=timezone.utc).timestamp()
+    gap = prices.peak_clock("opencode-go", MON_0500)
+    assert gap["now"] is False
+    assert gap["next_start"] == datetime(2026, 11, 16, 6, 0, tzinfo=timezone.utc).timestamp()
+    assert gap["next_end"] == datetime(2026, 11, 16, 10, 0, tzinfo=timezone.utc).timestamp()
+    week_end = prices.peak_clock("opencode-go", FRI_1100)
+    assert week_end["now"] is False
+    assert week_end["next_start"] == datetime(2026, 11, 23, 1, 0, tzinfo=timezone.utc).timestamp()
+
+
+def test_peak_clock_agrees_with_the_price_predicates():
+    for stamp in (MON_0730, MON_0500, MON_NOON, SAT_0730, FRI_1100):
+        assert bool(prices.is_peak(stamp)) is prices.peak_clock("zai", stamp)["now"]
+        assert bool(prices.is_go_peak(stamp)) is prices.peak_clock("opencode-go", stamp)["now"]
+
+
+def test_peak_for_reading_maps_pools_and_leaves_the_rest_none():
+    assert quota.peak_for_reading({"provider": "zai"}, MON_0730)["multiplier"] == 2
+    go_ledger = quota.peak_for_reading({"provider": "ledger",
+                                        "provider_data": {"opencode_providers": ["opencode-go"]}}, MON_0730)
+    assert go_ledger["now"] is True
+    assert quota.peak_for_reading({"provider": "kimi"}, MON_0730) is None
+    assert quota.peak_for_reading({"provider": "claude"}, MON_0730) is None
+    assert quota.peak_for_reading({"provider": "ledger",
+                                   "provider_data": {"opencode_providers": ["openrouter"]}}, MON_0730) is None
+
+
+# ---------------------------------------------------------------- pace_report
+
+def test_pace_report_lists_windows_and_balances(tmp_path):
+    path = tmp_path / "usage.sqlite"
+    conn = connect(path)
+    seed(conn, "claude", "personal", "weekly", series(10.0, 48), resets=NOW + 84 * HOUR)
+    seed(conn, "zai", "main", "weekly", series(20.0, 48, step_percent=0.5), unit="credits",
+         limit=140000.0, resets=NOW + 60 * HOUR)
+    seed_balance(conn, "openrouter", "main", "credits",
+                 [(NOW - 169 * HOUR, 500.0), (NOW - 25 * HOUR, 450.0), (NOW - HOUR, 430.0)])
+    rows = quota.pace_report(path, now=NOW)
+    by_key = {(row["provider"], row["account"], row["window"]): row for row in rows}
+    claude = by_key[("claude", "personal", "weekly")]
+    assert claude["pace"]["state"] == "cold"
+    assert claude["peak"] is None
+    zai = by_key[("zai", "main", "weekly")]
+    assert zai["pace"]["line_per_hour"] == pytest.approx((0.95 - 0.24) * 140000 / 60, abs=10.0)
+    assert zai["peak"]["multiplier"] == 2
+    balance = by_key[("openrouter", "main", "balance:credits")]
+    assert balance["pace"]["burn_per_day"]["d1"]["rate"] == pytest.approx(20.0, abs=0.05)
+
+
+def test_pace_report_marks_a_stale_grok_window_estimated(tmp_path):
+    path = tmp_path / "usage.sqlite"
+    conn = connect(path)
+    seed(conn, "grok", "main", "weekly", [(NOW - 30 * HOUR, 13.0)], resets=NOW + 47 * HOUR, status="ok")
+    seed(conn, "grok", "main", "weekly", [(NOW - 2 * HOUR, 13.0)], resets=NOW + 47 * HOUR, status="stale")
+    conn.execute("INSERT INTO calls (id, session_id, timestamp, provider, input_uncached)"
+                 " VALUES ('c0', 's', ?, 'xai', 15600000)", (NOW - HOUR,))
+    conn.commit()
+    rows = quota.pace_report(path, now=NOW)
+    pace = rows[0]["pace"]
+    assert pace["estimated"] is True
+    assert pace["estimated_percent_used"] == pytest.approx(14.0, abs=0.01)
+
+
+# ---------------------------------------------------------------- text render
+
+def test_pace_line_renders_the_design_example():
+    text = api.pace_line({"unit": "percent",
+                          "pace": {"burn_per_hour": {"h24": {"rate": 0.79, "measured_over_hours": 24.0}},
+                                    "hours_left": 84.0, "line_per_hour": 0.90,
+                                   "projected_percent_at_reset": {"h24": 86.0},
+                                   "state": "on_line", "estimated": False}})
+    assert text == "line 0.9/h · burn 0.79/h (24 h) · lands near 86%"
+
+
+def test_pace_line_names_credit_units_and_estimates():
+    text = api.pace_line({"unit": "credits",
+                          "pace": {"burn_per_hour": {"h24": {"rate": 0.0, "measured_over_hours": 24.0}},
+                                   "hours_left": 60.0, "line_per_hour": 967.0,
+                                   "projected_percent_at_reset": {"h24": None},
+                                   "state": "cold", "estimated": True}})
+    assert text == "line 967 credits/h · burn 0 credits/h (24 h) · estimated"
+
+
+def test_balance_pace_line_renders_dollars_a_day():
+    text = api.balance_pace_line({"pace": {"burn_per_day": {"d1": {"rate": 1.55, "measured_over_hours": 24.0},
+                                                            "d7": {"rate": 10.84, "measured_over_hours": 168.0}},
+                                           "estimated": False}})
+    assert text == "burn $1.55/day (1 d) · $10.84/day (7 d)"
+
+
+def test_render_pace_draws_one_line_per_row():
+    import oc_usage_db
+    rows = [{"provider": "claude", "account": "personal", "window": "weekly", "unit": "percent",
+             "kind": "window", "used_percent": 19.0, "resets_at": NOW + 84 * HOUR,
+             "observed_at": NOW, "status": "ok",
+             "pace": {"burn_per_hour": {"h24": {"rate": 0.79, "measured_over_hours": 24.0}},
+                       "hours_left": 84.0, "line_per_hour": 0.90,
+                      "projected_percent_at_reset": {"h24": 86.0}, "state": "on_line", "estimated": False},
+             "peak": None}]
+    text = oc_usage_db.render_pace(rows)
+    assert "claude" in text and "weekly" in text and "line 0.9/h" in text
+    assert "burn 0.79/h (24 h)" in text and "lands near 86%" in text
+
+
+@pytest.mark.parametrize("override,expected", [(None, 95.0), (80.0, 80.0)])
+def test_pace_cli_uses_the_shared_default_and_keeps_explicit_overrides(tmp_path, monkeypatch, capsys,
+                                                                    override, expected):
+    import oc_usage_db
+    seen = []
+
+    def report(db, aim):
+        seen.append(aim)
+        return []
+
+    monkeypatch.setattr(quota, "pace_report", report)
+    argv = ["pace", "--db", str(tmp_path / "usage.sqlite"), "--json"]
+    if override is not None:
+        argv += ["--aim", str(override)]
+    assert oc_usage_db.main(argv) == 0
+    assert seen == [expected]
+    assert capsys.readouterr().out.strip() == "[]"

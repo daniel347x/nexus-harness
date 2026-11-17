@@ -166,7 +166,7 @@ def parse_kimi(body: Any) -> dict:
 
 
 def render_kimi(reading: dict) -> list[str]:
-    """Kimi's human block; ratio-only counts stay honest and the wallet stays separate."""
+    """Kimi's human block; ratio-only counts stay honest, the wallet stays separate, and windows carry pace."""
     from oc_usage import when
     title = "🌙 Kimi Code subscription" + api.account_suffix(reading)
     if not reading.get("ok") and not reading.get("stale"):
@@ -185,6 +185,9 @@ def render_kimi(reading: dict) -> list[str]:
         reset_text = (("recorded reset " if reading.get("stale") else "resets ") + when(reset)) if reset else "reset not reported"
         lines.append(f"   {window.get('label') or 'window':<16}{api.fmt_percent(percent):>8} used · "
                      f"{api.fmt_percent(left)} left · {reset_text}")
+        pace = api.pace_line(window)
+        if pace:
+            lines.append(f"      {pace}")
     for balance in reading.get("balances") or []:
         currency = balance.get("currency") or "USD"
         lines.append("   Extra Usage wallet (separate from subscription windows): "

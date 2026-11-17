@@ -483,13 +483,33 @@
       if(waiting){const flag=element('span',waitingText,'waiting-flag');flag.title=waiting;line.append(flag);}
       return line;
     }
+    // A row's meaning only when it says more than its code (IMPL.primary · builds something new; CONDUCTOR alone).
+    function launchMeaning(code,label) {
+      if(typeof label!=='string' || !label.trim())return null;
+      const words=text=>String(text).toLowerCase().split(/[^a-z0-9]+/).filter(w=>w && !['of','a','an','the','and','or'].includes(w)).map(w=>w.replace(/s$/,''));
+      const own=new Set(words(code));return words(label).every(w=>own.has(w))?null:label.trim();
+    }
+    // @beacon[
+    //   id=opc-pane@launchLine,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The programs pane's role line, the second line of a worker, lead seat, helper or quick-worker entry: its launch row (the codebook row its launch was stamped with, or its backfilled history row; the server's LaunchRows puts it on the listed row as launchRow) in its own colour, with the row's short meaning where that says more than the code. Conductors and Managers have none (their role word says it); no recorded row shows nothing, never a guess. Display only.,
+    // ]
+    function launchLine(launch,roleName) {
+      if(!launch || typeof launch.code!=='string' || !launch.code.trim() || roleName==='conductor' || roleName==='manager')return null;
+      const line=element('span',undefined,'launch-row'),meaning=launchMeaning(launch.code,launch.label);
+      line.append(element('span',launch.code.trim(),'launch-code'));if(meaning)line.append(element('span',' · '+meaning,'launch-meaning'));
+      line.title='Launch row '+launch.code.trim()+(typeof launch.label==='string' && launch.label?': '+launch.label:'')+'\n'+
+        (launch.source==='read'?'Read from its history (the usage ledger’s backfilled row)':'From its launch stamp')+' · oc.sh stamp --rows lists every row';
+      return line;
+    }
     function backendChip(backend) {
       const chip=element('span',backend==='opencode'?'OpenCode':'Claude Code','backend-chip');chip.dataset.backend=backend;
       chip.title=backend==='opencode'?(sidebarOnly?'An OpenCode session: tap for a glance; its Read conversation › opens the whole conversation in Chat':'An OpenCode session: click to read its whole conversation here (view only); 💬 opens a quick glance'):
         sidebarOnly?'A Claude Code session: Read › opens its conversation in Chat (read-only)':'A Claude Code session: click to open its conversation here';return chip;
     }
     const shortModel=model=>typeof model==='string' && model?model.split('/').at(-1):null;
-    // A recorded model id as Dan reads it: claude-opus-5-5 → Opus 5.5, claude-fable-5-1 → Fable 5.1,
+    // A recorded model id as Dan reads it: claude-opus-5-5 → Opus 5.5, claude-fable-5-2 → Fable 5.2,
     // claude-3-5-sonnet-20241022 → Sonnet 3.5. Any other id is shown exactly as recorded.
     function modelName(id) {
       if(typeof id!=='string' || !id)return null;
@@ -1699,7 +1719,7 @@
     //   id=opc-pane@loadManagerFamily,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop reads existing unwindowed Manager summaries on the list cadence, keeping every numbered family available for sticky browsing and for the always-on-top newest family (inTopSection), including closed siblings. Both backends publish independently; no transcripts, targeting or universe changes, and superseded sources/History cannot publish.,
+    //   comment=Desktop reads existing unwindowed Manager summaries on the list cadence (OpenCode's through programs?role=Manager, its Manager rows alone; a server without it is read whole), keeping every numbered family available for sticky browsing and for the always-on-top newest family (inTopSection), including closed siblings. Both backends publish independently; no transcripts, targeting or universe changes, and superseded sources/History cannot publish.,
     // ]
     async function loadManagerFamily() {
       if(sidebarOnly || state.archive)return;
@@ -1720,7 +1740,10 @@
           if(current()){state.managerFamilyRows={...(state.managerFamilyRows || previous),claude:rows.filter(isManagerRow)};inventory();}
         } catch(_){/* Keep the last family summaries; ordinary inventory/activity still runs independently. */}})(),
         (async()=>{try {
-          const data=await json('/api/opencode/programs');
+          // Its Manager rows alone (role=Manager), never the whole list; a server without that query answers 400.
+          let data;
+          try {data=await json('/api/opencode/programs?role=Manager');}
+          catch(e) {if(e.code!==400)throw e;data=await json('/api/opencode/programs');}
           if(current() && data.status==='complete' && Array.isArray(data.sessions)){
             state.managerFamilyRows={...(state.managerFamilyRows || previous),opencode:data.sessions.filter(isManagerRow)};inventory();}
         } catch(_){/* An unavailable backend must not hide the other half of the family. */}})()
@@ -1903,23 +1926,26 @@
     //   id=opc-pane@programFacts,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One fresh program aggregate from listed members only: honest Claude/OpenCode endpoints (the program row's first/last parenthetical and hover), first-turn age fading over the host-reported list window, and a square-root duration scale capped at four days. Unknown endpoints stay unknown; no reads or carried state.,
+    //   comment=One fresh program aggregate from listed members only: honest Claude/OpenCode endpoints (the program row's first/last parenthetical and hover), the name's fade by days since the program's last activity (any member's latest known moment: host activity, last turn, else its start) over the host-reported list window, first-turn age for the age cell, and a square-root duration scale capped at four days. Unknown endpoints stay unknown; no reads or carried state.,
     // ]
     function programFacts(members,now,listWindowDays) {
       const stamp=v=>typeof v==='number' && Number.isFinite(v) && v>0 && Number.isFinite(new Date(v*1000).getTime())?v:null;
-      let first=Infinity,last=-Infinity,missingStarts=0,missingEnds=0,scanning=0,claude=0,createdStarts=0,opencode=0;
+      let first=Infinity,last=-Infinity,active=-Infinity,missingStarts=0,missingEnds=0,scanning=0,claude=0,createdStarts=0,opencode=0;
       for(const {backend,row} of members) {
-        let start,end;
+        let start,end,seen=null;
         if(backend==='claude') {
           claude++;start=stamp(row.turnFacts?.firstAt);
           if(start===null){start=stamp(row.createdAt);if(start!==null)createdStarts++;}
           end=row.turnFacts?.status==='complete'?stamp(row.turnFacts.lastAt):null;
           if(end===null && row.turnFacts?.status==='scanning')scanning++;
+          seen=stamp(row.liveState?.last_activity_at);
         } else {
           opencode++;start=stamp(row.createdAt);
           const ends=[stamp(row.updatedAt),stamp(row.idleAt)].filter(v=>v!==null);
           end=ends.length?Math.max(...ends):null;
         }
+        // The name's clock: this member's latest known moment (its host activity, its latest turn, else its start).
+        const moments=[seen,end,start].filter(v=>v!==null);if(moments.length)active=Math.max(active,...moments);
         // Missing starts/ends cannot be silently omitted from a min/max across the whole program.
         if(start===null)missingStarts++;else first=Math.min(first,start);
         if(end!==null && start!==null && end<start)end=null;
@@ -1934,7 +1960,10 @@
       // Eastern calendar days, not 24-hour spans: yesterday stays yesterday over a DST change.
       const day=seconds=>{const parts={};for(const p of new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'numeric',day:'numeric'}).formatToParts(new Date(seconds*1000)))parts[p.type]=p.value;return Date.UTC(Number(parts.year),Number(parts.month)-1,Number(parts.day))/86400000;};
       const ageDays=firstAt===null || firstAt>now?null:day(now)-day(firstAt);
-      const nameFade=ageDays===null || typeof listWindowDays!=='number' || !Number.isFinite(listWindowDays) || listWindowDays<=0?null:Math.min(1,ageDays/listWindowDays);
+      // The name fades by days since the last activity, not by age: a month-old program still at work stays bright.
+      // A moment past now counts as now; the name keeps its own colour only when no member has any time at all.
+      const activeAt=Number.isFinite(active)?Math.min(active,now):null,activeDays=activeAt===null?null:day(now)-day(activeAt);
+      const nameFade=activeDays===null || typeof listWindowDays!=='number' || !Number.isFinite(listWindowDays) || listWindowDays<=0?null:Math.min(1,activeDays/listWindowDays);
       const ageLabel=ageDays===null?'—':ageDays===0?'today':ageDays<7?ageDays+'d':Math.floor(ageDays/7)+'w';
       const ageBucket=ageDays===null?'unknown':ageDays===0?'today':ageDays===1?'yesterday':ageDays<7?'recent':'old';
       const why='unknown'+(scanning?' ('+scanning+' transcript'+(scanning===1?'':'s')+' still being read)':'');
@@ -1942,7 +1971,7 @@
         opencode?'OpenCode: session creation to max(updated, idle) stamps — estimates of turns, not exact message times.':null,
         missingStarts?missingStarts+' member start(s) unknown.':null,missingEnds?missingEnds+' member end(s) '+why+'.':null,
         'Listed sessions only; duration ends at latest turn, never the seal or the current time.'].filter(Boolean).join('\n');
-      return {firstAt,lastAt,duration,durationFraction,durationLabel,ageDays,ageLabel,ageBucket,nameFade,why,basis};
+      return {firstAt,lastAt,duration,durationFraction,durationLabel,ageDays,ageLabel,ageBucket,activeAt,activeDays,nameFade,why,basis};
     }
 
     // @beacon[
@@ -3477,7 +3506,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shared desktop/phone OpenCode rows show owned-shell waiting and background doorbells separately from busy foreground waits and inferred ancestor waits; source failures stay unknown. A root Manager's row shows its unread rounds after its name (unreadOf). A session note sits under the row. On desktop a row click folds its children and ▤ opens the conversation, reversed on a Manager entry alone (History's read-only copy included): its click takes ▤'s path and ▸ on the rail folds. Existing inline counts stars menus conversation icons History and detail lanes remain intact.,
+    //   comment=Shared desktop/phone OpenCode rows show owned-shell waiting and background doorbells separately from busy foreground waits and inferred ancestor waits; source failures stay unknown. A root Manager's row shows its unread rounds after its name (unreadOf); a worker's launch row is the line under its name (launchLine). A session note sits under the row. On desktop a row click folds its children and ▤ opens the conversation, reversed on a Manager entry alone (History's read-only copy included): its click takes ▤'s path and ▸ on the rail folds. Existing inline counts stars menus conversation icons History and detail lanes remain intact.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null,under=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),blocking=blockingWaits(r),background=waitsOf(r),waits=[...blocking,...background];
@@ -3495,6 +3524,7 @@
       // A root OpenCode Manager's unread rounds right after its name (unreadOf; hidden at 0).
       const unread=unreadBadge(unreadOf(r,unreadKey(r,true),true,button,entry.any));if(unread)line.querySelector('.name-text')?.after(unread);
       const badge=rollupBadge(entry,{treeHidden,agentsHidden:false});if(badge)line.append(badge);button.append(line);
+      const launch=launchLine(r.launchRow,roleName);if(launch)button.append(launch); // the role line, right under the name
       item.classList.toggle('in-active-program',!!crumb && it.home.active===true);
       const meta=element('span',undefined,'session-meta');
       // A freestanding row has no program row above it to name its Manager Session, so it names it itself.
@@ -3831,6 +3861,7 @@
         // ⛔ a usage-limit halt (haltOf): the whole line on hover and in its glance.
         if(halted){const flag=element('span','⛔','halt-flag');flag.title=halted.line;flag.setAttribute('aria-label',halted.line);line.append(flag);item.classList.add('halted');}
         const badge=rollupBadge(entry,{treeHidden,agentsHidden:!expanded});if(badge)line.append(badge);open.append(line);
+        const launch=launchLine(row.launchRow,realRole(row));if(launch)open.append(launch); // the role line, right under the name
         if(row.sessionLabel && !node && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
         const meta=element('span',undefined,'session-meta');
         const liveMark=!crumb && (!node || node.home.forest && !node.parent)?alsoLive(starKey(row)):null;
@@ -3987,7 +4018,7 @@
       //   id=opc-pane@programBlock,
       //   slice_labels=opc-pane,opc-history,
       //   kind=ast,
-      //   comment=One desktop/phone program row: stored title meters shared folds and show-starred plus a small independent bookmark mark and menu toggle in both sources, and its seal control (⋯ Seal/Unseal live only; the 🔒 line below the head, with the status word in a seal filter). History retains read-only cards and the 🔒 marker and hides program stars/showcase and seal presses; live placement is unchanged.,
+      //   comment=One desktop/phone program row: stored title (its brightness by days since the last activity, programFacts; a program busy or waiting now is active today) meters shared folds and show-starred plus a small independent bookmark mark and menu toggle in both sources, and its seal control (⋯ Seal/Unseal live only; the 🔒 line below the head, with the status word in a seal filter). History retains read-only cards and the 🔒 marker and hides program stars/showcase and seal presses; live placement is unchanged.,
       // ]
       function programBlock(p,groupKey) {
         const entry={...p,groupKey},runs=folds.get(p.key),keys=programKeys(p,runs);
@@ -3995,8 +4026,8 @@
         const open=viewOpen(p.key,p.live || p.active,entry),box=element('div',undefined,'program'),head=element('div',undefined,'program-head');
         box.classList.toggle('live',p.live);box.classList.toggle('active-program',p.active); // CSS paints its rectangle above the sticky head, including when collapsed
         const toggle=element('span',open?'▾':'▸','tree-toggle'),title=element('span',undefined,'program-title');
-        const facts=p.facts,name=element('span',p.title,'name-text');
-        if(facts.nameFade!==null){name.classList.add('program-name-age');name.setAttribute('style','--program-name-fade:'+facts.nameFade*100+'%');}
+        const facts=p.facts,name=element('span',p.title,'name-text'),fade=facts.nameFade===null?null:p.active?0:facts.nameFade;
+        if(fade!==null){name.classList.add('program-name-age');name.setAttribute('style','--program-name-fade:'+fade*100+'%');}
         title.append(name);
         if(Object.hasOwn(state.bookmarks,'program:'+p.core)){const mark=element('span','🔖','program-bookmark-mark');
           mark.title='Bookmarked program · Remove bookmark in ⋯';mark.setAttribute('aria-label','Bookmarked program');title.append(mark);}
@@ -5188,13 +5219,13 @@
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The floating Rounds pill counts the conversation's unread completed rounds and under-way arrivals through the shared ledger; notes badge counts its noted items and paintReads updates reply dots. Repaints the one showing rounds list and reconciles its host by roundsHost. The pill opens the pop-up when undocked; docked it places the first unread else readingPlace in the existing pane.,
+    //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. Repaints the one rounds list and reconciles roundsHost; the pill opens the pop-up or places the first unread else readingPlace in the docked pane.,
     // ]
     function latestBadge() {
       const rounds=state.rounds=historyRounds(); // also quiets the round under way's rows whose end is on screen now
       state.roundsNote=[rounds.above && '↑'+rounds.above,rounds.below && '↓'+rounds.below].filter(Boolean).join(' ');
       // Each finished round's read state by its reply's item key, for the ● beside that reply's ☆ (paintReads).
-      state.readKeys=new Map(rounds.rounds.filter(entry=>typeof entry.read==='boolean').map(entry=>[entry.info.readKey,entry]));
+      state.readKeys=globalThis.opcSeenLatest?.readReplies?.(rounds) || new Map();
       paintReads();
       // A live Manager conversation's pill total is its Programs row's count (unreadOf): a changed number repaints the list.
       // Only once its outline has settled: until then the pill counts the loaded window alone.
@@ -5286,13 +5317,19 @@
       }
       const row=above || below;return row?{seq:row.seq,epoch:state.epoch ?? null}:null;
     }
-    // The ● beside a reply's ☆ in the conversation and its twin at the reply's bottom right: shown only on a turn-final row
-    // whose item key is a finished round's read key (state.readKeys, from the last recount; a Manager conversation only):
+    // The ● beside a reply's ☆ in the conversation and its twin at the reply's bottom right: shown when its item key is
+    // in the shared readReplies index (state.readKeys, from the last recount; a Manager conversation only):
     // ● while unread (always shown), ○ while read (on hover, as the ☆); a click on either toggles the round, and both
     // repaint here together. The top one never changes the row's height; repainted at every recount and store notice.
+    // @beacon[
+    //   id=opc-pane@desktopPaintRead,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=Paints a message's header and bottom read circles from the shared readReplies index, never its tool/final display class. Both show the same read state and use the existing toggle; placeReadEnd retains the existing reply/read pair and last-line geometry.,
+    // ]
     function paintRead(row) {
       const dot=row?.read;if(!dot)return;
-      const entry=row.node.classList.contains('turn-final') && typeof row.starData?.key==='string'?state.readKeys?.get(row.starData.key):null;
+      const entry=typeof row.starData?.key==='string'?state.readKeys?.get(row.starData.key):null;
       const on=!!entry,before=row.readOn;
       const title=entry?.read?'Read: click to mark this round unread':'Unread: click to mark this round read';
       for(const each of row.readEnd?[dot,row.readEnd]:[dot]) {

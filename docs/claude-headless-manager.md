@@ -10,7 +10,7 @@ pane now provides live viewing and registered Manager Send/controls. The host pr
 
 ## Restart the host, not the conversation
 
-**After the installation restart**, `bash scripts/oc.sh claude_restart --warm` replaces host
+`bash scripts/oc.sh claude_restart --warm` replaces host
 code while a Manager on channels and its tools, subagents and doorbells keep running. It queues the
 operation and returns its ID; there is no Manager end-turn or fleet-quiet requirement. Adoption
 runs at every host start, including after a crash: FIFO input and append-file output belong to
@@ -29,12 +29,9 @@ false refusal and stops. Eligible non-Manager work recovers only after proved ex
 for Dan's deliberate Send. A long background doorbell can keep its old pipe CLI alive, so a fallback
 Conductor may not return immediately: recovery waits for that CLI's end or proved exit.
 
-| Change | Operation |
-|---|---|
-| Host Python | `oc.sh claude_restart --warm` after installation. |
-| Claude Code binary | No host restart: future native processes use it; existing processes retain theirs. The automatic per-binary stdio probe warns and uses pipes if it fails, never refuses launch. |
-| Prompt, settings, role or MCP snapshot | New process; a fresh Manager takes today's persona. Same-UUID resume preserves its stored primary snapshot, and warm adoption changes none of it. |
-| Move every process to one account/snapshot; install the reader; roll back to a host without it | Default guarded `claude_restart`, while the working host can close its processes. |
+Which operation each change needs (host code, the Claude Code binary, a launch snapshot, another
+login): [host doc § Choose the operation](claude-headless-host.md#choose-the-operation); every
+component's restart starts at 🔁 RESTART [ap:0FKM2G] in Workflowy.
 
 A failed binary probe changes future launches only: an already-running channel generation keeps
 its lane and remains adoptable. Detected disk-full channel failures release automatically when
@@ -50,8 +47,7 @@ once in an escalation and `health.warm.uncertain`; an exact lookup still raises,
 rather than overwrites. A live FIFO child waits for a good host to adopt it once the row is repaired,
 or can be ended with `kill <exact pid>`. An undecodable row remains omitted after exit until repaired;
 a readable record takes the orphan recheck's ended path. No failed adoption retires a session
-automatically. Before the installation restart, processes use the old pipe path and can be interrupted
-by host replacement.
+automatically.
 
 OpenCode is separate: [`restart_oc_server.sh --activate`, OpenCode `--warm`, the default guarded
 restart and proxy-only restart](server-lifecycle.md) do not replace this host. Its binary,
@@ -109,8 +105,8 @@ project and local settings; strict MCP loads only our generated configuration. N
 there, and administrative/account policy remains Claude's. Never use `--bare` or an API-key fallback.
 
 Fresh launches read the settings and role policy below and compose today's prompt/MCP snapshots.
-The host imports Python when it starts: changing host-side modules uses **`--warm` after the
-installation restart**, retaining existing native processes. Repository JSON changes need only a fresh launch. Seat prompts
+The host imports Python when it starts: changing host-side modules uses **`--warm`**,
+retaining existing native processes. Repository JSON changes need only a fresh launch. Seat prompts
 (`seat_prompt.py`) are composed by each short-lived CLI invocation, so their tool sentences also
 apply to fresh seats without a host restart. Resume deliberately keeps
 the stored prompt/settings/MCP **and original role policy**, with only the Workflowy URL token re-resolved
@@ -154,9 +150,10 @@ bash "$C/scripts/claude_manager_headless.sh" launch --model claude-opus-5-5 --ef
 To replace every existing process with a deliberate account/snapshot maintenance operation, use
 `bash "$C/scripts/claude_restart.sh" --close-idle` with the intended Manager options.
 **From inside a Manager's own turn** (guarded mode refuses while that turn runs): queue it as the turn's
-last action with `bash "$C/scripts/oc.sh" claude_restart --close-idle [--resume UUID | --launch-manager …]`.
+last action with `bash "$C/scripts/oc.sh" claude_restart --close-idle [--resume UUID | --launch-manager …]`
+(plain restart), or `… --account LABEL --close-idle` (another login: the current Manager is notified).
 A detached job prints **QUEUED** with its operation ID before returning. It retries every 15 s
-only for typed pre-stop own-turn/settlement/transition-lock holds, within its pre-stop queue
+only for typed pre-stop settlement/transition-lock holds, within its pre-stop queue
 budget; permanent store/login/config failures end promptly. Unknown output or any possible
 post-stop effect never authorizes another normal restart. Viable startup stays under observation
 beyond that budget. The topmost Windows popup reports actual service, Manager and notice facts,
@@ -215,9 +212,7 @@ a concurrent selector change. LIVE follow-ups, idle Send and native internal sub
 their process's account. The global cap is unchanged. A default change is not a restart receipt
 or session migration. Continue observing every account still in use.
 
-Installation requires ONE ordinary guarded host restart, then guarded pane-server restart and
-desktop/phone reload, arranged by the Manager at a quiet moment, never by a worker. Recurring
-selection needs no restart.
+Selection needs no restart.
 
 #### Move everything now (restart) — separate maintenance
 
@@ -226,9 +221,9 @@ it; its settlement, cancellation, observer retirement and receipts remain unchan
 
 ```sh
 # Operator terminal, at a settled boundary:
-bash scripts/claude_restart.sh --account work --close-idle --resume EXACT-MANAGER-UUID
+bash scripts/claude_restart.sh --account work --close-idle
 # From inside a Manager's turn: LAST action, then end the turn:
-bash scripts/oc.sh claude_restart --account personal --close-idle --resume EXACT-MANAGER-UUID
+bash scripts/oc.sh claude_restart --account personal --close-idle
 ```
 
 The separate guarded restart maintenance operation runs without a confirmation
@@ -310,7 +305,7 @@ ordinary session record, then queue this as the **last action of the turn**. The
 account-switch path lists and retires its proven observation-only timers/doorbells itself:
 
 ```sh
-bash scripts/oc.sh claude_restart --account work --close-idle --resume EXACT-MANAGER-UUID --notify-manager
+bash scripts/oc.sh claude_restart --account work --close-idle
 ```
 
 The current observer-aware host retains a master recovery index and one report per affected program,
@@ -321,9 +316,9 @@ re-arms its own wanted waits; the Manager reconciles what is left rather than in
 Publication-uncertain capture is retained locally and reconciled by its stable AP-ID, never duplicated.
 The exact host API and native no-wake boundary are in `claude-headless-host.md`.
 
-New lifecycle requests retain one operation-keyed episode/message UUID before stop. Explicit
-notify and observer-switch success retain their authorized notice; plain successful restart/resume
-still sends no turn by default. A post-stop failure becomes eligible for its specific labelled
+New lifecycle requests retain one operation-keyed episode/message UUID before stop. An account
+switch always notifies the current Manager (`--resume` / `--launch-manager` are for plain restarts;
+`--notify-manager` is retired); a plain successful restart/resume sends no turn. A post-stop failure becomes eligible for its specific labelled
 failure/recovery notice once usable service returns, including old-selector restoration or later
 same-ID destination recovery. Pre-stop refusal/cancellation remains not due: it cannot infer that
 the old account was exhausted. No Manager is invented when none is registered.
@@ -344,8 +339,8 @@ Conductors on either backend, re-arms only wanted obligations and respects unrel
 No leaf, original turn or uncertain mutation is automatically replayed. Notice episodes retain their
 exact defer/cancel controls.
 
-The next queued restart/switch loads the updated code in its fresh restart job and replacement host;
-default-only selection needs the installation restart above. An already-running host keeps its loaded notice code until its
+The next queued restart/switch loads the updated code in its fresh restart job and replacement host.
+An already-running host keeps its loaded notice code until its
 next normal restart, including legacy switch notices. Previously retained/admitted notice
 bytes are not rewritten or replayed by this cap.
 
@@ -522,8 +517,8 @@ silently downgraded). An isolated loopback probe confirmed the child's requests 
 `output_config.effort: max` while the parent's carry its own `low`
 (`scripts/fixtures/claude-agent-session-state-2.1.299.json`). Never use `general-purpose` or
 another agent type for real work. Native subagents cannot start subagents. Authorized helpers are
-`oc.sh seat quick --helper …` top-level sessions: the helper default is `quick-ds41-flash` on
-OpenCode for quick helpers and seat helpers in every program, quick job, fork, forklift and
+`oc.sh seat quick --helper …` top-level sessions: the helper default is `quick-ds41go-flash`
+(DeepSeek on OpenCode Go; `quick-ds41-flash` on OpenRouter its fallback) for quick helpers and seat helpers in every program, quick job, fork, forklift and
 Manager-direct job. `quick-haiku55-high` (Claude Code on Max, a `cc-…` id collected with
 `oc.sh seat wait`) is the exception for restricted/company-facing programs carrying `rule:no_chinese`
 where no Chinese model may run; a job inspecting a restricted program from
@@ -542,7 +537,7 @@ conversation so far — its reading this turn included — the Manager forks its
 (Bash `run_in_background: true`, `timeout: 3600000`):
 
 ```sh
-bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] --title "‹what›"
+bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] --title "‹what›"
 ```
 
 Nothing else goes in: no job text, no socket, no id. The fork is the conversation, so its job is what
@@ -554,6 +549,8 @@ a `manager-quick` or native subagent, whose calls live in its own sidechain file
 is an ordinary top-level `cc-…` worker holding the whole conversation (no cut, a full prompt-cache hit),
 role worker in the Manager's cwd at its model and level (`--variant` changes only the fork's level,
 cache kept), with its stored system prompt and agent definitions; it works by `quick-worker/AGENTS.md`.
+`--model anthropic/M[#V]` runs it on another Claude model instead (e.g. `--model anthropic/claude-fable-5-2`),
+at your level unless given: a cold cache, so its first call writes the whole conversation again.
 A quick fork worker writes its result to a local session-Dock Anchor Point (`🍴 Result · ‹title›`),
 names that AP-ID first in its final message, and the Manager reads it and reports it. The launch prints
 the AP-ID; the fork fills it in: before the first message, `fork_receipt` captures that Anchor Point (a
@@ -604,8 +601,9 @@ guarded restart, a crash) stops it unheard, as it stops every waiter today; the 
 printing its final message whole (up to 20,000 characters). A forklift's (a fork that prepares and
 launches one program) rings once, when it is done: with its program's launch line, or at once (exit 4)
 if it launched nothing; with `--doorbell program` it then waits on its quick program's Conductor, the
-one whose `launched_by` label names the forklift, and rings when it stops. `--doorbell none` rings
-nothing. Exit 2 prints the re-arm (`oc.sh seat wait cc-… --tail 20000` or `--forklift cc-…`). Refused with
+one whose `launched_by` label names the forklift, and rings when it stops, ending with
+`📌 result [ap:…]` from the root's `quick_state` (as does a Manager's `seat wait` on a quick Conductor,
+whose final message it also prints whole). `--doorbell none` rings nothing. Exit 2 prints the re-arm (`oc.sh seat wait cc-… --tail 20000` or `--forklift cc-…`). Refused with
 `Nothing started`: a caller that is not a Manager (a fork never forks), a call the transcript does not
 hold, a Manager past 65% of its window (in an emergency, `--allow-high-context` on the same call forks
 anyway, printing one `⚠️ forking at N% …` line; the refusal names the flag), 12 live forks of the same Manager (counted under the seat start
@@ -779,6 +777,9 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
   `unfreeze`, the next interactive `claude` start updates to the newest release.
 * Every mutating command takes `--dry-run`. Refusals exit 3 and change nothing. Tests:
   `python3 -m pytest scripts/test_claude_version.py -q` (WSL; a scratch HOME, never the live install).
+* **After any update, re-probe the root-search guard in a fresh session** before trusting the new
+  version: a `grep -rn` at a repository root must be refused ([root-search-guard.md](root-search-guard.md),
+  *Is it still working?*: the health read, then the one-command probe).
 
 ## Limitations and what is not claimed
 
@@ -836,7 +837,7 @@ not a fresh persona or a fallback for deleted/lost worked history; any uncertain
 
 ### Host gaps: commands wait, observers stay bounded
 
-After the installation restart, required launch, resume, steer and Send callers wait when
+Required launch, resume, steer and Send callers wait when
 the host socket is missing or refuses a connection. There is **no elapsed cutoff on that
 connect wait**. Command-line callers print at five seconds and every thirty seconds after
 that, with the host start and recorded-operation recover commands. Ctrl-C ends the caller's
@@ -1006,8 +1007,7 @@ transcript backup/importer. No evidence pruning or backup/restore policy is intr
 
 ## Installation and daily use
 
-The channel reader and hour-long hook wait need one **guarded installation restart** at a settled
-point. After it, routine host-code changes use `--warm`; they do not require parking programs,
+Routine host-code changes use `--warm`; they do not require parking programs,
 ending this Manager's turn or restarting OpenCode. A fresh Manager is needed only when the intended
 change is its primary prompt/launch snapshot, not merely host code.
 

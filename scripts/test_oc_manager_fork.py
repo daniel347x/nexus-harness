@@ -400,9 +400,9 @@ def native(tmp_path, monkeypatch):
             raise state["fork_error"]
         return NEW
 
-    def send(sid, prompt):
+    def send(sid, prompt, stamp=None):
         state["events"].append("send")
-        state["sends"].append({"sid": sid, "prompt": prompt})
+        state["sends"].append({"sid": sid, "prompt": prompt, "stamp": stamp})
         if state["send_error"]:
             raise state["send_error"]
         return FIRST
@@ -436,7 +436,12 @@ def claims_file(state, tmp_path):
 
 
 def expected_metadata(**over):
-    meta = {"kind": "fork", "quick": True, "forked_from": ME, "fork_source": "manager", "fork_point": "call",
+    # Every launch-stamp key explicitly (fork_session merges the Manager's copied metadata); a forklift's own row.
+    forklift = over.get("forklift")
+    meta = {"stamp_v": 1, "row": "FORKLIFT.seed_launch" if forklift else None, "row_by": "default" if forklift else None,
+            "leg": 1, "socket": None, "launcher": "oc_seat.forklift" if forklift else "oc_seat.fork_self",
+            "program": None,
+            "kind": "fork", "quick": True, "forked_from": ME, "fork_source": "manager", "fork_point": "call",
             "fork_entry": ENTRY, "fork_call": CALL, "fork_mode": "background", "manager_session": "227",
             "composer": "manager", "fork_launch_pending": True,
             "model_ref": "openrouter/deepseek-v4.1-flash-1017#high", "variant": "high",
@@ -599,7 +604,7 @@ def test_the_sub_session_stamp_reaches_seat_quick_from_its_own_flag(monkeypatch)
                                       "--doorbell", "none"])
     assert oc_seat.main() == 0
     assert seen == [{"title": TITLE, "forklift": False, "doorbell": "none", "variant": None,
-                     "allow_high_context": False}]
+                     "allow_high_context": False, "model": None, "row": None}]
     assert oc_seat.manager_session() == "227-a"
 
 
@@ -813,6 +818,18 @@ def test_seat_quick_reaches_the_native_leg_without_a_claude_host(monkeypatch):
     assert oc_seat.main() == 0
     assert seen and seen[0]["title"] == TITLE and seen[0]["forklift"] is False and seen[0]["doorbell"] is None
     assert seen[0]["environ"]["OPENCODE_SESSION_ID"] == "ses_quick_caller"
+
+
+@pytest.mark.parametrize("model", ["anthropic/claude-fable-5-2", "openai/gpt-6"])
+def test_an_opencode_managers_fork_refuses_model_and_starts_nothing(monkeypatch, model):
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_quick_caller")
+    monkeypatch.setattr(forks, "start", lambda **kw: pytest.fail("a refused --model reached the native fork"))
+    monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: pytest.fail("the native call read a Claude host"))
+    monkeypatch.setattr(sys, "argv", ["oc_seat.py", "quick", "--fork-self", "--title", TITLE, "--model", model])
+    with pytest.raises(SystemExit) as e:
+        oc_seat.main()
+    assert str(e.value) == (f"❌ --model {model}: an OpenCode Manager's fork keeps the Manager's model (--variant "
+                            "still sets its level); --model on --fork-self is for a Claude Code Manager. Nothing started.")
 
 
 # ------------------------------------------------------------------------------------ the 20000-character native bells

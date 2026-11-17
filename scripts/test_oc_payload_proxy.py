@@ -149,6 +149,7 @@ def test_route_mapping():
     assert proxy.route("/kimi/coding/v1/chat/completions") == ("kimi", "https://api.kimi.ai", "/coding/v1/chat/completions")
     assert proxy.route("/zai/api/coding/paas/v4/chat/completions") == ("zai", "https://api.z.ai",
                                                                       "/api/coding/paas/v4/chat/completions")
+    assert proxy.route("/go/zen/go/v1/chat/completions") == ("go", "https://opencode.ai", "/zen/go/v1/chat/completions")
     assert proxy.route("/v1/messages") == ("anthropic", proxy.DEFAULT_UPSTREAM, "/v1/messages")
 
 
@@ -170,6 +171,8 @@ def test_every_proxied_provider_in_the_config_has_its_route():
     assert config["providers"]["kimi-code-plan-global"]["settings"]["baseURL"] == "http://127.0.0.1:4097/kimi/coding/v1"
     # The GLM Coding Plan's own chat-completions endpoint, not the metered API's /api/paas/v4.
     assert config["providers"]["zai-coding-plan"]["settings"]["baseURL"] == "http://127.0.0.1:4097/zai/api/coding/paas/v4"
+    # OpenCode Go's own path, as its catalog entry gives it (https://opencode.ai/zen/go/v1).
+    assert config["providers"]["opencode-go"]["settings"]["baseURL"] == "http://127.0.0.1:4097/go/zen/go/v1"
 
 
 KIMI_RISK = (b'{"error":{"message":"You\'ve reached your concurrent request limit. Please wait for your ongoing requests '
@@ -316,11 +319,22 @@ def test_zai_429_kinds():
     assert k(b'{"error":{"message":"something new"}}', None) == "account_limit"
     assert k(b"", None) == "unreadable" and k(b"\x00garbage", "br") == "unreadable"
     assert k(gzip.compress(ZAI_FAIR_USE)[:30], "gzip") != "transient"                        # cut: never transient
+    # the code the request log carries beside the kind (the usage database's refusals table stores it)
+    assert proxy.zai_code_of(ZAI_WINDOW, None) == "1308" and proxy.zai_code_of(ZAI_FAIR_USE, None) == "1313"
+    assert proxy.zai_code_of(b"", None) is None and proxy.zai_code_of(b'{"error":{"message":"x"}}', None) is None
 
 
-@pytest.mark.parametrize("body,kind", [(ZAI_FAIR_USE, "fair_use"), (ZAI_WINDOW, "account_limit"),
-                                       (ZAI_WEEKLY, "account_limit"), (b"", "unreadable")])
-def test_zai_stop_429_reaches_opencode_at_once_unchanged_with_should_retry_false(run_proxy, monkeypatch, body, kind):
+def test_go_code_of_names_the_typed_marker():
+    assert proxy.go_code_of(400, GO_LIMIT, None) == "GoUsageLimitError"
+    assert proxy.go_code_of(402, b"{}", None) == "GoUsageLimitError"        # a 402 is a used-up window here too
+    assert proxy.go_code_of(400, GO_CAPACITY, None) == "prefill_cap_refused"   # the gateway's own [label]
+    assert proxy.go_code_of(400, b"the cell is at capacity; retry shortly (after 5 s)", None) == "cell_at_capacity"
+    assert proxy.go_code_of(500, b"internal", None) is None
+
+
+@pytest.mark.parametrize("body,kind,code", [(ZAI_FAIR_USE, "fair_use", "1313"), (ZAI_WINDOW, "account_limit", "1308"),
+                                            (ZAI_WEEKLY, "account_limit", "1310"), (b"", "unreadable", None)])
+def test_zai_stop_429_reaches_opencode_at_once_unchanged_with_should_retry_false(run_proxy, monkeypatch, body, kind, code):
     """The Fair Usage restriction (Dan's stop sign) and every used-up window, balance or plan: one upstream call, the
     body unchanged, and x-should-retry: false so OpenCode's own retry does not send it again either."""
     up = Upstream([429], retry_after="0", error_body=body, error_headers={"x-should-retry": "true"})
@@ -330,14 +344,15 @@ def test_zai_stop_429_reaches_opencode_at_once_unchanged_with_should_retry_false
         monkeypatch.setitem(proxy.ROUTES, "zai", up.origin)
         monkeypatch.setitem(proxy.FEATURES, "log_summary", True)
         monkeypatch.setattr(proxy, "log_line", records.append)
-        code, headers, got = post_zai(base)
-        assert code == 429 and len(up.calls) == 1 and got == body
+        code_status, headers, got = post_zai(base)
+        assert code_status == 429 and len(up.calls) == 1 and got == body
         assert headers.get_all("x-should-retry") == ["false"]
         assert "ses_zai" not in proxy.status_payload("ses_zai")["sessions"]
         deadline = time.time() + 5
         while not records and time.time() < deadline:
             time.sleep(0.02)
         assert records[0]["zai_429"] == kind
+        assert records[0].get("refusal_code") == code   # the body's own code, for the usage database's refusals table
     finally:
         up.close()
 
@@ -383,6 +398,130 @@ def test_zai_transient_429_then_success_and_opencodes_user_agent_reaches_zai_unc
         assert rec["thinking"] == {"type": "enabled", "clear_thinking": False} and "zai_header_names" in rec
     finally:
         up.close()
+
+
+GO_CAPACITY = (b'{"error":{"type":"server_error","message":"Upstream request failed: [prefill_cap_refused] the cell is '
+               b'at capacity; retry shortly (after 5 s)"}}')
+GO_TTFT = (b'{"error":{"type":"server_error","message":"Upstream request failed: [ttft_admission_refused] the cell is '
+           b'at capacity; retry shortly (after 14 s)"}}')
+GO_LIMIT = (b'{"type":"error","error":{"type":"GoUsageLimitError","message":"Subscription quota exceeded",'
+            b'"metadata":{"limitName":"5 hour"}}}')
+GO_BAD_REQUEST = b'{"error":{"type":"invalid_request_error","message":"messages: at least one message is required"}}'
+
+
+def post_go(base: str, session: str = "ses_go"):
+    req = urllib.request.Request(base + "/go/zen/go/v1/chat/completions",
+                                 data=json.dumps({"model": "deepseek-v4.1-flash", "reasoning_effort": "max"}).encode(),
+                                 method="POST",
+                                 headers={"Content-Type": "application/json", "x-opencode-session-id": session,
+                                          "User-Agent": OPENCODE_UA, "Authorization": "Bearer synthetic-key"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, r.headers, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read()
+
+
+def test_go_refusal_kinds_and_hint():
+    import gzip
+    k = proxy.go_refusal_kind
+    assert k(400, GO_CAPACITY, None) == "capacity" and k(400, gzip.compress(GO_TTFT), "gzip") == "capacity"
+    assert k(429, GO_CAPACITY, None) == "capacity" and k(503, GO_TTFT, "identity") == "capacity"   # any status
+    assert k(429, GO_LIMIT, None) == "account_limit" and k(402, b"", None) == "account_limit"
+    assert k(429, b'{"error":{"type":"FreeUsageLimitError","message":"Rate limit exceeded."}}', None) == "account_limit"
+    assert k(429, b'{"error":{"type":"BudgetLimitError","metadata":{"coverage":"models"}}}', None) == "account_limit"
+    assert k(400, GO_BAD_REQUEST, None) == "other" and k(500, b"", None) == "other" and k(429, b"", None) == "other"
+    assert proxy.body_retry_after(GO_CAPACITY, None) == 5 and proxy.body_retry_after(gzip.compress(GO_TTFT), "gzip") == 14
+    assert proxy.body_retry_after(GO_LIMIT, None) is None
+
+
+def test_go_capacity_400_is_retried_like_a_429_then_succeeds(run_proxy, monkeypatch):
+    """The cell's HTTP 400 is no rejected request: retried here (OpenCode never would), then the stream relayed."""
+    up = Upstream([400, 400, 200], error_body=GO_CAPACITY.replace(b"after 5 s", b"after 0 s"))
+    try:
+        base = run_proxy(up.origin)
+        monkeypatch.setitem(proxy.ROUTES, "go", up.origin)
+        code, headers, got = post_go(base, session="ses_go_ok")
+        assert code == 200 and b"data: one" in got and up.calls == ["/zen/go/v1/chat/completions"] * 3
+        assert headers.get_all("x-should-retry") is None
+        for seen in up.seen_headers:
+            assert [v for k, v in seen if k.lower() == "user-agent"] == [OPENCODE_UA]
+        assert proxy.status_payload("ses_go_ok")["sessions"]["ses_go_ok"]["phase"] == "recovered"
+    finally:
+        up.close()
+
+
+@pytest.mark.parametrize("status,body", [(400, GO_CAPACITY), (503, b"upstream connect error")])
+def test_go_refusal_stops_at_the_time_budget_then_passes_with_should_retry_false(run_proxy, monkeypatch, status, body):
+    """A couple of minutes at most (here 0.6 s), however many retries the count allows; then x-should-retry: false,
+    so OpenCode does not start the same budget over and the helper's fallback takes over."""
+    up = Upstream([status], error_body=body)
+    records = []
+    try:
+        base = run_proxy(up.origin, route_max_retries={"go": 50}, route_retry_budget_s={"go": 0.6})
+        monkeypatch.setitem(proxy.ROUTES, "go", up.origin)
+        monkeypatch.setitem(proxy.FEATURES, "log_summary", True)
+        monkeypatch.setattr(proxy, "log_line", records.append)
+        t0 = time.time()
+        code, headers, got = post_go(base, session="ses_go_full")
+        assert code == status and got == body and time.time() - t0 < 2
+        assert 2 <= len(up.calls) < 50                                    # retried, and stopped by time, not count
+        assert headers.get_all("x-should-retry") == ["false"]
+        assert proxy.status_payload("ses_go_full")["sessions"]["ses_go_full"]["phase"] == "gave_up"
+        deadline = time.time() + 5
+        while not records and time.time() < deadline:
+            time.sleep(0.02)
+        assert records[0]["go_refusal"] == ("capacity" if status == 400 else "other")
+        assert records[0].get("refusal_code") == ("prefill_cap_refused" if status == 400 else None)
+        assert records[0]["reasoning_effort"] == "max"
+    finally:
+        up.close()
+
+
+def test_go_usage_limit_reaches_opencode_at_once_with_should_retry_false(run_proxy, monkeypatch):
+    up = Upstream([429], retry_after="0", error_body=GO_LIMIT)
+    records = []
+    try:
+        base = run_proxy(up.origin)
+        monkeypatch.setitem(proxy.ROUTES, "go", up.origin)
+        monkeypatch.setitem(proxy.FEATURES, "log_summary", True)
+        monkeypatch.setattr(proxy, "log_line", records.append)
+        code, headers, got = post_go(base, session="ses_go_limit")
+        assert code == 429 and len(up.calls) == 1 and got == GO_LIMIT
+        assert headers.get_all("x-should-retry") == ["false"]
+        assert "ses_go_limit" not in proxy.status_payload("ses_go_limit")["sessions"]
+        deadline = time.time() + 5
+        while not records and time.time() < deadline:
+            time.sleep(0.02)
+        assert records[0]["refusal_code"] == "GoUsageLimitError"   # the typed marker, for the refusals table
+    finally:
+        up.close()
+
+
+def test_go_other_400_is_not_retried_and_passes_unchanged(run_proxy, monkeypatch):
+    up = Upstream([400], error_body=GO_BAD_REQUEST)
+    try:
+        base = run_proxy(up.origin)
+        monkeypatch.setitem(proxy.ROUTES, "go", up.origin)
+        code, headers, got = post_go(base, session="ses_go_bad")
+        assert code == 400 and len(up.calls) == 1 and got == GO_BAD_REQUEST
+        assert headers.get_all("x-should-retry") is None
+    finally:
+        up.close()
+
+
+def test_go_default_budget_is_about_two_minutes():
+    """The defaults on the evidence (#62306): refusals arrive ~10 s after sending and suggest 2-59 s; retrying at 5 s
+    cannot win while the cell is busy, so the waits grow. With 10-second refusals the last retry starts by ~115 s."""
+    cfg = proxy.RETRY_DEFAULTS
+    assert cfg["route_max_retries"]["go"] == 6 and cfg["route_retry_budget_s"]["go"] == 150
+    elapsed, retries = 10.0, 0
+    while retries < cfg["route_max_retries"]["go"]:
+        wait = proxy.backoff_s(retries + 1, cfg, 5)
+        if elapsed + wait > cfg["route_retry_budget_s"]["go"]:
+            break
+        elapsed += wait + 10.0; retries += 1
+    assert retries == 4 and 110 < elapsed < 150
 
 
 def test_backoff_schedule_and_retry_after():

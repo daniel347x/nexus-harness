@@ -14,6 +14,8 @@ import uuid
 
 CADENCE = 60
 GRACE = 600
+NOTICE_STAMP = {"v": 1, "kind": "notice", "sender": "host", "sender_kind": "host"}
+"""The send stamp of a watch notice (scripts/oc_stamp.py): the host's own notice, on either backend."""
 
 
 def finite(value):
@@ -414,7 +416,7 @@ class WatchCoordination:
                     self.save('watch_notices', notice['notice_id'], notice)
                     return True
                 await session.send(notice['message_uuid'], notice['submitted'], notice['submitted'], steer=True,
-                                   admission_check=admission_check)
+                                   admission_check=admission_check, stamp=NOTICE_STAMP)
             else:
                 # Reuse OpenCode's caller-chosen native ID and exact inbox/history evidence.
                 if not await self.eligible(notice):
@@ -438,7 +440,8 @@ class WatchCoordination:
             from oc_client import oc_prompt, prompt_evidence
             sid, mid = notice['recipient'], notice['message_uuid']
             if action == 'send':
-                code, item = oc_prompt(sid, notice['submitted'], delivery='steer', id=mid)
+                code, item = oc_prompt(sid, notice['submitted'], delivery='steer', id=mid,
+                                       metadata={'stamp': NOTICE_STAMP})
                 if code >= 400:
                     raise RuntimeError('OpenCode notice admission unavailable')
                 state = 'pending'

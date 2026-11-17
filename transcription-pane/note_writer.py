@@ -11,8 +11,8 @@ posts it here; this module runs the installed Claude Code CLI once and answers t
 - the login is the account selected for new work (``accounts.capture_selection``, under the account-switch gate: a
   switch in progress refuses with 409 instead of racing it), applied to a sanitized environment
   (``launch.sanitize_environment`` drops every API key, auth token, provider switch and base URL, so there is no API-key
-  route to fall back to); the CLI's init frame must report ``apiKeySource`` none, no tools and no MCP servers, else the
-  process is stopped and the call refused;
+  route to fall back to); the CLI's init frame must report the literal ``apiKeySource: 'none'``, no tools and no MCP
+  servers, else the process is stopped and the call refused;
 - a time limit (TIME_LIMIT): the process group is killed when it passes, when the page goes away (``gone``: its Cancel or
   a closed window ends the request's connection), or on any failure; nothing outlives the request.
 """
@@ -86,9 +86,9 @@ def _plain(text):
 
 
 def _unsealed(init):
-    """Why an init frame is not the sealed subscription call, or None."""
-    if init.get('apiKeySource') not in (None, 'none'):
-        return 'Claude Code would have used an API key, not the subscription login; nothing was sent back'
+    """Why an init frame lacks the literal subscription witness or the existing no-tools/MCP seal, or None."""
+    if init.get('apiKeySource') != 'none':
+        return 'Claude Code did not prove the subscription login (apiKeySource must be none, never an API key); nothing was sent back'
     if init.get('tools') or init.get('mcp_servers'):
         return 'Claude Code started with tools or MCP servers; refused'
     return None
@@ -98,11 +98,11 @@ def _unsealed(init):
 #   id=opc-pane@note_writer.write,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Claude writes the note: ONE sealed, one-shot Claude Code call on Dan's Max subscription for the Edit Note window. Validates the model (claude-opus/sonnet/haiku/fable-N…) and effort (low…max) and the prompt sizes; captures the account selected for new work under the account-switch gate (capture_selection; a switch in progress is 409, never raced) and spawns the pinned CLI under the gate's shared side in print mode with the prompt on stdin, --no-session-persistence (never a session anywhere, never in claude_usage), --safe-mode, no setting sources, hooks off, no MCP, no tools, no slash commands, no Chrome, dontAsk with no prompts, in its own process group in a fixed private scratch folder, the environment sanitized (no API key or token) then given the selected login. Refuses an init frame that is not the subscription route (apiKeySource not none, any tool or MCP server). Kills the group past TIME_LIMIT, when gone() says the page went away, or on any failure. Answers {text, model, effort, account, seconds, usage, route} or raises WriterError with a plain message (a CLI error's own words, bounded; never stderr).,
+#   comment=Claude writes the note: ONE sealed, one-shot Claude Code call on Dan's Max subscription for the Edit Note window. Validates the model (claude-opus/sonnet/haiku/fable-N…) and effort (low…max) and the prompt sizes; captures the account selected for new work under the account-switch gate (capture_selection; a switch in progress is 409, never raced) and spawns the pinned CLI under the gate's shared side in print mode with the prompt on stdin, --no-session-persistence (never a session anywhere, never in claude_usage), --safe-mode, no setting sources, hooks off, no MCP, no tools, no slash commands, no Chrome, dontAsk with no prompts, in its own process group in a fixed private scratch folder, the environment sanitized (no API key or token) then given the selected login. Requires an explicit literal apiKeySource none in the init frame (missing, null and other values fail), no tool or MCP server, both while waiting and after exit; the route reports that actual witness without an absence fallback. Kills the group past TIME_LIMIT, when gone() says the page went away, or on any failure. Answers {text, model, effort, account, seconds, usage, route} or raises WriterError with a plain message (a CLI error's own words, bounded; never stderr).,
 # ]
 def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=CLI, workdir=None, select=capture_selection,
           gate=transition_lock, base_env=None, clock=time.monotonic):
-    """Runs the one call and answers its reply, or raises WriterError."""
+    """Runs the one call; answers text and the actual literal subscription witness, or raises WriterError."""
     if not isinstance(model, str) or not MODEL.fullmatch(model):
         raise WriterError(400, 'schema', 'model must be a Claude model id (claude-opus-5-5, claude-sonnet-5-5, …)')
     if effort not in EFFORTS:
@@ -212,5 +212,5 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=CLI, 
             'seconds': round(clock() - started, 1), 'durationMs': result.get('duration_ms'),
             'usage': {key: usage.get(key) for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens',
                                                       'cache_creation_input_tokens')},
-            'route': {'apiKeySource': init.get('apiKeySource') or 'none', 'tools': len(init.get('tools') or []),
+            'route': {'apiKeySource': init['apiKeySource'], 'tools': len(init.get('tools') or []),
                       'mcpServers': len(init.get('mcp_servers') or [])}}

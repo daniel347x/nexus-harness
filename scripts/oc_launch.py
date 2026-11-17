@@ -6,7 +6,7 @@
                                 [--brief "[ap:X]" ...] --authority "[ap:Y]" [--human-present] [--name 'short name']
                                 [--force] [--dry-run]
 
-The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]):
+The four manual steps of fixed shape ([ap:V6ZL27] §6 · [ap:8Z49BK]):
   1. read the program root note LIVE. ONE-WRITER RULE ([ap:9R7T6U]): a row with no binding of either kind (no
      opencode_session_id, no execution) AND state registered is a RESERVATION (a legacy row with an unknown id is
      `stopped`, never a reservation) — if the
@@ -23,7 +23,7 @@ The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]):
       after the star. A failed card warns with its exact repair command and never abandons the launch.
       Quick programs were starred and carded when oc_quick created their root. Resumes, promotions and later launches never star;
      a failed star only warns, never blocks the launch. No Manager App/server is needed.
-  3. compose the FIXED ignition sentence (never varied; the orientation lives in the global system prompt since Manager-Session-069):
+  3. compose the FIXED ignition sentence (the orientation lives in the global system prompt since Manager-Session-069), then one determined model/harness stamp when both are known (an unknown model stamps nothing; see compose_ignition):
        You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. {Seeded program at|Resuming from} [ap:PROG].
        Registry session number NNN. human_present: false. Brief: [ap:X].
      A QUICK PROGRAM root (its `policy:` says `profile: quick`) gets the quick ignition instead, automatically:
@@ -40,7 +40,7 @@ A session created without a model runs on the server's default (the config's `mo
 the catalog): its agent does not supply one. So --model is required, always, and the readback must show it.
 The session runs as the `conductor` agent (agents/agent/conductor.md, Manager-Session-149): its body replaces
 OpenCode's built-in coding prompt, and ~/AGENTS.md follows it as for every worker.
-An uncertain create or send is inspected and reported, never blindly retried ([ap:O2QNOF] §6).
+An uncertain create or send is inspected and reported, never blindly retried ([ap:V6ZL27] §6).
 The session that reads and reserves is closed before the Conductor is created; the bind (bind_row) writes on a fresh
 Workflowy session and reads it back, and a dropped connection or a lost reply gets ONE more fresh session that reads
 first (a bound row is success, an edit that landed is never made twice). A bind that still fails prints the one way
@@ -180,13 +180,60 @@ def compose_row(n: int, entry_action: str, human_present: bool, authority: str, 
     )
 
 
+# Model-id tokens the Conductor's core maps to a block. One hit stamps; none or several stamp nothing.
+_IGNITION_FAMILIES = (
+    ("deepseek", "DeepSeek"),
+    ("gemini", "Gemini"),
+    ("claude", "Claude"),
+    ("grok", "Grok"),
+    ("kimi", "Kimi"),
+    ("glm", "GLM"),
+    ("gpt", "GPT"),
+)
+_IGNITION_HARNESS = {"claude": "Claude Code", "opencode": "OpenCode"}
+
+
+def _ignition_family(model_id: str) -> str | None:
+    """The one family named by the model id, or None when it names none or more than one."""
+    low = model_id.lower()
+    hits = [name for token, name in _IGNITION_FAMILIES if token in low]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _ignition_stamp(model: str | None, variant: str | None) -> str:
+    """The model/harness sentence, or '' when the id is unknown or the family is not recognized.
+
+    A missing stamp keeps today's frontier authority: the caller must not refuse or demote.
+    Harness is oc_backend.backend_for, not a second routing rule. announce=False: run() already
+    announced the Claude-backend switch before this sentence is composed."""
+    spec = (model or "").strip()
+    if not spec:
+        return ""
+    try:
+        parts = oc_backend.model_parts(spec)
+        backend = oc_backend.backend_for(spec.split("#", 1)[0], announce=False)
+    except oc_backend.SeatError:
+        return ""
+    family = _ignition_family(parts["model"])
+    harness = _IGNITION_HARNESS.get(backend)
+    if not family or not harness:
+        return ""
+    level = (variant or parts.get("variant") or "").strip() or None
+    shown = spec.split("#", 1)[0]
+    if level:
+        return f" Your model: {family} ({shown}, {level}); harness: {harness}."
+    return f" Your model: {family} ({shown}); harness: {harness}."
+
+
 # @beacon[
 #   id=auto-beacon@compose_ignition-ecq3,
 #   role=compose_ignition,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=The fixed Conductor ignition, plus model family, id, variant and harness when both are known; an unknown model stamps nothing.,
 # ]
-def compose_ignition(program: str, resume: bool, n: int, human_present: bool, briefs: list[str]) -> str:
+def compose_ignition(program: str, resume: bool, n: int, human_present: bool, briefs: list[str],
+                     model: str | None = None, variant: str | None = None) -> str:
     verb = "Resuming from" if resume else "Seeded program at"
     s = (f"You are the CONDUCTOR. Read {IGNITION_ROOT} and follow it. "
          f"{verb} {program}. Registry session number {n:03d}. human_present: {'true' if human_present else 'false'}.")
@@ -194,7 +241,7 @@ def compose_ignition(program: str, resume: bool, n: int, human_present: bool, br
         s += f" Brief: {briefs[0]}."
     elif briefs:
         s += " Briefs: " + ", ".join(briefs) + "."
-    return s
+    return s + _ignition_stamp(model, variant)
 
 
 # @beacon[
@@ -430,10 +477,46 @@ def launched_by(environ: dict | None = None) -> str | None:
     return sid if sid.startswith("ses_") else None
 
 
+def conductor_launcher(args) -> str:
+    """The launch stamp's `launcher` for this Conductor (contract [ap:CLOD2S] §1b): a self-resume, a resume, a quick
+    program's first Conductor (oc_quick's `--seeded --quick` child), else a fresh oc_launch."""
+    if getattr(args, "self_resume", False):
+        return "oc_launch.self_resume"
+    if getattr(args, "resume", False):
+        return "oc_launch.resume"
+    if getattr(args, "quick", False):
+        return "oc_quick"
+    return "oc_launch"
+
+
+def conductor_stamp(program: str, launcher: str) -> dict:
+    """A Conductor's launch stamp: row CONDUCTOR (default), leg 1, no socket; one ⚠️ line for a stamp problem."""
+    import oc_stamp
+    stamp, warnings = oc_stamp.launch_stamp(launcher=launcher, row="CONDUCTOR", row_by="default", program=program)
+    if line := oc_stamp.warning_line(warnings, "launch stamp"):
+        print(line, flush=True)
+    return stamp
+
+
+def ignition_stamp() -> dict:
+    """The ignition's send stamp (contract §1c): kind launch, leg 1, sent by the caller's own session
+    (oc_managers.caller_identity, one read; a terminal is `terminal`); one ⚠️ line for a stamp problem, never a refusal."""
+    import oc_stamp
+    try:
+        from oc_managers import caller_identity
+        sender, sender_kind = oc_stamp.sender_of(caller_identity())
+    except Exception:  # noqa: BLE001 — who sent it is telemetry; it never stops an ignition
+        sender, sender_kind = "terminal", "unknown"
+    stamp, warnings = oc_stamp.send_stamp(kind="launch", sender=sender, sender_kind=sender_kind, leg=1)
+    if line := oc_stamp.warning_line(warnings, "send stamp"):
+        print(line, flush=True)
+    return stamp
+
+
 def claude_conductor_labels(*, title: str, program: str, n: int, entry_action: str, quick: bool, choice: dict,
-                            composed: dict) -> dict:
+                            composed: dict, launcher: str = "oc_launch") -> dict:
     """The immutable host labels of a Claude Conductor (the OpenCode session's title and metadata, in one place),
-    `launched_by` included."""
+    `launched_by` and the launch stamp (row CONDUCTOR, `launcher`) included."""
     from claude_headless.seat_prompt import drift_label
     labels = {"title": title, "kind": "conductor", "registry_n": int(n), "program_core": ap_core(program) or "",
               "entry_action": entry_action, "quick_program": bool(quick),
@@ -442,6 +525,8 @@ def claude_conductor_labels(*, title: str, program: str, n: int, entry_action: s
               "prompt_sha256": composed["prompt_sha256"][:16], "launched_by": launched_by()}
     if drift := drift_label(composed):
         labels["prompt_drift"] = drift   # a doctrine drift skipped these overrides (loud at launch, kept here)
+    import oc_stamp
+    labels.update(oc_stamp.claude_labels(conductor_stamp(program, launcher)))
     return labels
 
 
@@ -457,15 +542,16 @@ def conductor_like(kind, role=None) -> bool:
     return kind not in NOT_CONDUCTOR_KINDS
 
 
-def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: float | None) -> dict:
+def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: float | None,
+                                launcher: str = "oc_launch") -> dict:
     """An OpenCode Conductor's session metadata, mirroring a Claude Conductor's labels, so readers (the pane's program
     tree) place it by label rather than by its title prefix: kind, program, number, Manager Session, launched_by (+
-    context target)."""
+    context target), and the launch stamp (its `program` keeps the value given here)."""
     meta = {"kind": "conductor", "program": program, "conductor_n": int(n), "quick_program": bool(quick),
             "manager_session": str(load_config().get("manager_session") or "?"), "launched_by": launched_by()}
     if target is not None:
         meta["context_target"] = target
-    return meta
+    return {**conductor_stamp(program, launcher), **meta}
 
 
 # ----------------------------------------------------------------------------- main
@@ -769,13 +855,17 @@ async def run(args: argparse.Namespace) -> int:
                 print(f"⚠️  a quick program's Conductor follows {QUICK_PAGE} and reads no brief: --brief {briefs} is not sent")
             ignition = compose_quick_ignition(program, quick_job, args.resume, n, args.human_present)
         else:
-            ignition = compose_ignition(program, args.resume, n, args.human_present, briefs)
+            # Self-resume has already filled args.model / args.variant from the predecessor row
+            # (model_from_binding) or the Claude host record; a normal launch already has --model / --variant.
+            ignition = compose_ignition(program, args.resume, n, args.human_present, briefs,
+                                        args.model, args.variant)
         model_ref: dict = {"providerID": provider, "id": model_id}
         if args.variant:
             model_ref["variant"] = args.variant
         create_body: dict = {"title": title, "agent": CONDUCTOR_AGENT, "model": model_ref}
         labels = (claude_conductor_labels(title=title, program=program, n=n, entry_action=entry_action, quick=bool(qp),
-                                          choice=choice, composed=composed) if backend == "claude" else None)
+                                          choice=choice, composed=composed, launcher=conductor_launcher(args))
+                  if backend == "claude" else None)
 
         print(RULE)
         print(f"LAUNCH · {title}")
@@ -913,7 +1003,7 @@ async def run(args: argparse.Namespace) -> int:
                 started = oc_claude.start(model=model_id, effort=args.variant, system_prompt=composed["text"],
                                           prompt=ignition, role="conductor", cwd=CONDUCTOR_CWD, program=program,
                                           agent=CONDUCTOR_AGENT, context_target=args.target, labels=labels,
-                                          execution_id=eid, host=host, on_id=verify_launch)
+                                          execution_id=eid, host=host, on_id=verify_launch, stamp=ignition_stamp())
             except oc_backend.SeatError as e:
                 code = oc_backend.report(e, sys.stdout)
                 if "record" not in launched:
@@ -937,7 +1027,8 @@ async def run(args: argparse.Namespace) -> int:
             # ---- 3. create → verify title and model
             code, created = oc_create_session(title=title, agent=CONDUCTOR_AGENT, model=model_ref,
                                               metadata=opencode_conductor_metadata(program=program, n=n, quick=bool(qp),
-                                                                                   target=args.target))
+                                                                                   target=args.target,
+                                                                                   launcher=conductor_launcher(args)))
             if code != 200 or not isinstance(created, dict) or not created.get("id"):
                 print(f"❌ POST /api/session → {code}: {str(created)[:300]}")
                 print(f"   row -{n:03d} stays reserved with sid null — reconcile by hand (do not re-run blindly)")
@@ -967,7 +1058,7 @@ async def run(args: argparse.Namespace) -> int:
             print(f"✅ VERIFY title ok: {title!r} · agent ok: {CONDUCTOR_AGENT} · model ok: {provider}/{model_id}" + (f"#{args.variant}" if args.variant else ""))
 
             # ---- 4. ignite → confirm → bind
-            code, item = oc_prompt(sid, ignition)
+            code, item = oc_prompt(sid, ignition, metadata={"stamp": ignition_stamp()})
             mid = item.get("id") if isinstance(item, dict) else None
             print(f"IGNITION prompt → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
             if code != 200 or not mid:
@@ -1064,7 +1155,7 @@ def main() -> None:
     ap.add_argument("--self-resume", action="store_true",
                     help="the caller IS this program's running conductor seating its own successor at the context threshold: "
                          "implies --resume; the newest bound row is the caller and may be busy; authority/briefs/model default to that row's; "
-                         "the caller's row is marked stopped · handed off after the bind ([ap:QE4RXD] §7)")
+                         "the caller's row is marked stopped · handed off after the bind ([ap:Q7LJJB])")
     ap.add_argument("--variant", choices=("low", "medium", "high", "xhigh", "max"),
                     help="the conductor's THINKING LEVEL for every turn — name it on every launch, exactly as --model is named "
                          "(--self-resume carries the predecessor row's). Omitted: no level is sent, so the provider default "

@@ -1,0 +1,21 @@
+{
+  "basis": "Pool windows, fresh advice and nonzero standing Claude prices extracted from the immutable 2026-11-16T22-27-09.276903Z problem and look. Zero-priced current roles are omitted; the full original problem is also replayed offline.",
+  "now": 1794868029.2769034,
+  "period_end": 1794873600.0,
+  "running": {"claude_default_for_new_work": "third", "chatgpt_active": "personal"},
+  "fresh_logins": {"[ap:GRC9YD]": {"chatgpt": "personal", "claude": "personal"}},
+  "standing": [
+    {"key": "[ap:MDQ6N8]", "lines": 3, "mean": 0.1709, "p90": 0.3728, "credit_hours": -1.4031552690077813},
+    {"key": "[ap:GRC9YD]", "lines": 2, "mean": 0.04033, "p90": 0.08799, "credit_hours": -1.3117940830437358}
+  ],
+  "windows": [
+    {"id": "chatgpt:personal/weekly", "account": "chatgpt:personal", "pool": "chatgpt", "kind": "weekly", "scope": "account", "unit": "points", "used": 17, "limit": 100, "resets_at": 1795329138, "seconds": 604800, "basis": "measured", "reserve_per_day": 0, "in_flight_p90": 0, "committed_p90": 0, "paced_room": [0.9423296063832507], "lands": [80.9, 230.1]},
+    {"id": "chatgpt:work/weekly", "account": "chatgpt:work", "pool": "chatgpt", "kind": "weekly", "scope": "account", "unit": "points", "used": 0, "limit": 100, "resets_at": 1795472901, "seconds": 604800, "basis": "measured", "reserve_per_day": 0, "in_flight_p90": 0, "committed_p90": 0, "paced_room": [0.8749271522704989], "lands": [0, 0]},
+    {"id": "claude:personal/weekly", "account": "claude:personal", "pool": "claude", "kind": "weekly", "scope": "account", "unit": "points", "used": 21, "limit": 100, "resets_at": 1795381199.722409, "seconds": 604800, "basis": "measured", "reserve_per_day": 4.7841117585848245, "in_flight_p90": 0, "committed_p90": 0, "paced_room": [0.49484698429583457], "lands": [21, 115.8]},
+    {"id": "claude:personal/weekly:fable", "account": "claude:personal", "pool": "claude", "kind": "weekly", "scope": "model", "model": "Fable", "unit": "points", "used": 9, "limit": 100, "resets_at": 1795381199.722564, "seconds": 604800, "basis": "measured", "reserve_per_day": 0, "in_flight_p90": 0, "committed_p90": 0, "paced_room": [null], "lands": [9, 62.3]},
+    {"id": "claude:third/weekly", "account": "claude:third", "pool": "claude", "kind": "weekly", "scope": "account", "unit": "points", "used": 12, "limit": 100, "resets_at": 1795330800.120317, "seconds": 604800, "basis": "measured", "reserve_per_day": 1.5937109325301997, "in_flight_p90": 0.8599362283827545, "committed_p90": 0.6653425845920475, "paced_room": [0.8963778104032732], "lands": [76.1, 648.5]},
+    {"id": "claude:third/weekly:fable", "account": "claude:third", "pool": "claude", "kind": "weekly", "scope": "model", "model": "Fable", "unit": "points", "used": 9, "limit": 100, "resets_at": 1795330800.120518, "seconds": 604800, "basis": "measured", "reserve_per_day": 0, "in_flight_p90": 0, "committed_p90": 0, "paced_room": [null], "lands": [57.1, 518.2]},
+    {"id": "claude:work/weekly", "account": "claude:work", "pool": "claude", "kind": "weekly", "scope": "account", "unit": "points", "used": 8, "limit": 100, "resets_at": 1795449599.827739, "seconds": 604800, "basis": "measured", "reserve_per_day": 3.6221773088849747, "in_flight_p90": 0, "committed_p90": 0, "paced_room": [0.5998085100460522], "lands": [8, 208]},
+    {"id": "claude:work/weekly:fable", "account": "claude:work", "pool": "claude", "kind": "weekly", "scope": "model", "model": "Fable", "unit": "points", "used": 7, "limit": 100, "resets_at": 1795449599.827914, "seconds": 604800, "basis": "measured", "reserve_per_day": 0, "in_flight_p90": 0, "committed_p90": 0, "paced_room": [null], "lands": [7, 181.9]}
+  ]
+}

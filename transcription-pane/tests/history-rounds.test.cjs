@@ -16,15 +16,15 @@ const rows=spec=>spec.map((over,seq)=>({seq,uuid:'row-'+seq,time:1000+seq,kind:'
 const ended=s=>s.rounds.map(entry=>entry.info.receipt);
 const quiet=s=>{assert.equal(s.total,0);assert.equal(s.above,0);assert.equal(s.below,0);assert.equal(s.streaming,false);assert.equal(s.live,null);assert.equal(s.first,null);assert.ok(s.rounds.every(e=>e.read===null));};  // no read store: nothing unread, never seen by being read
 
-test('History Claude: settled replies without calls end rounds; tools, empty and partial replies do not',()=>{
+test('History Claude: every assistant text message is a round, including text beside calls',()=>{
   const f=fixture(),items=rows([
     {kind:'user',text:'First question'}, {text:'Working',calls:2}, {text:'First answer'},
     {kind:'user',text:'Second question'}, {text:'Not settled',partial:true}, {text:''}, {text:'Second answer'},
     {kind:'user',text:'Unanswered tail'}, {text:'Still working',calls:1}
   ]);
   const s=f.read(items,{end:true});
-  assert.deepEqual(plain(ended(s)),[2,6]);assert.deepEqual(plain(s.rounds.map(e=>e.info.tools)),[2,0]);
-  assert.deepEqual(plain(s.rounds.map(e=>e.info.you.map(m=>m.seq))),[[0],[3]]);quiet(s);
+  assert.deepEqual(plain(ended(s)),[1,2,4,6,8]);assert.deepEqual(plain(s.rounds.map(e=>e.info.tools)),[2,0,0,0,1]);
+  assert.deepEqual(plain(s.rounds.map(e=>e.info.you.map(m=>m.seq))),[[0],[],[3],[],[7]]);quiet(s);
 });
 
 test('History Claude: the next user or task closes an interrupted run, without inventing an under-way round',()=>{
@@ -36,10 +36,10 @@ test('History Claude: the next user or task closes an interrupted run, without i
     {kind:'user',text:'[Request interrupted by user]'}, {text:'No response requested.'}
   ]);
   const s=f.read(items);
-  assert.deepEqual(plain(ended(s)),[1,3,5,7,9]);assert.deepEqual(plain(s.rounds.map(e=>e.info.final)),[false,true,false,true,true]);quiet(s);
+  assert.deepEqual(plain(ended(s)),[1,3,5,7,9]);assert.deepEqual(plain(s.rounds.map(e=>e.info.final)),[true,true,true,true,true]);quiet(s);
 });
 
-test('History OpenCode: only stored turnEnd cuts, including a tool-only or invisible ending; never user turns',()=>{
+test('History OpenCode: stored turnEnd retains run facts, not a filter that hides intermediate messages',()=>{
   const f=fixture(),items=rows([
     {kind:'user',text:'First'}, {text:'A text-only intermediate step'},
     {kind:'user',text:'A steer inside the same round'}, {text:'Work',calls:2}, {text:'Final',turnEnd:'succeeded'},
@@ -48,8 +48,8 @@ test('History OpenCode: only stored turnEnd cuts, including a tool-only or invis
     {kind:'user',text:'Last'}, {text:'Last answer',turnEnd:'succeeded'}
   ]);
   const s=f.read(items,{history:'opencode'});
-  assert.deepEqual(plain(ended(s)),[4,7,9]);assert.deepEqual(plain(s.rounds.map(e=>e.info.you.map(m=>m.seq))),[[0,2],[],[8]]);
-  assert.equal(s.rounds[1].info.outcome,'cancelled');assert.equal(s.rounds[1].info.seq,6);quiet(s);
+  assert.deepEqual(plain(ended(s)),[1,3,4,6,9]);assert.deepEqual(plain(s.rounds.map(e=>e.info.you.map(m=>m.seq))),[[0],[2],[],[],[8]]);
+  assert.equal(s.rounds[3].info.seq,6);assert.equal(s.rounds[3].info.star,null);quiet(s);
 });
 
 test('History OpenCode: a marker-less older body falls back to replies, not user-turn cuts',()=>{
@@ -57,21 +57,21 @@ test('History OpenCode: a marker-less older body falls back to replies, not user
     {kind:'user',text:'First'}, {text:'Work',calls:1}, {kind:'user',text:'Steer'},
     {text:'Still work',calls:1}, {text:'Final'}, {text:'Background answer'}
   ]),{history:'opencode'});
-  assert.deepEqual(plain(ended(s)),[4,5]);assert.deepEqual(plain(s.rounds[0].info.you.map(m=>m.seq)),[0,2]);quiet(s);
+  assert.deepEqual(plain(ended(s)),[1,3,4,5]);assert.deepEqual(plain(s.rounds.map(e=>e.info.you.map(m=>m.seq))),[[0],[2],[],[]]);quiet(s);
 });
 
-test('History OpenCode: an earlier outline marker replaces provisional cuts and remains authoritative on repaint',()=>{
+test('History OpenCode: an earlier outline marker never removes a visible message on repaint',()=>{
   const f=fixture(),items=rows([
     {kind:'user',text:'Opening'}, {text:'Opening answer',turnEnd:'succeeded'},
-    {text:'Intermediate text, not a round end'}, {text:'Tool step',calls:1}, {text:'Final',turnEnd:'succeeded'}
+    {text:'Intermediate text, its own round'}, {text:'Text beside a tool',calls:1}, {text:'Final',turnEnd:'succeeded'}
   ]);
   assert.deepEqual(plain(ended(f.read(items.slice(2,3),{history:'opencode'}))),[2]);
   const outline={epoch:'archive-1',end:items.length,items};
   for(let i=0;i<3;i++) {
     const s=f.read(items.slice(2,3),{history:'opencode',outline});
-    assert.deepEqual(plain(ended(s)),[1,4]);assert.deepEqual(plain(s.rounds.map(e=>e.id)),['row-1','row-4']);quiet(s);
+    assert.deepEqual(plain(ended(s)),[1,2,3,4]);assert.deepEqual(plain(s.rounds.map(e=>e.id)),['row-1','row-2','row-3','row-4']);quiet(s);
   }
-  assert.deepEqual(plain(ended(f.read(items.slice(2,3),{history:'opencode'}))),[1,4],'a window with no marker cannot resurrect a heuristic cut');
+  assert.deepEqual(plain(ended(f.read(items.slice(2,3),{history:'opencode'}))),[1,2,3,4],'the ledger retains every message outside the resident window');
 });
 
 test('History: re-archiving starts the positional map afresh, without changing any item star',()=>{
@@ -83,29 +83,29 @@ test('History: re-archiving starts the positional map afresh, without changing a
   assert.equal(changed.rounds.length,1);assert.equal(changed.rounds[0].info.star,star);assert.deepEqual(star,{key:'claude:message:native-id',ref:'archived-native-ref'});quiet(changed);
 });
 
-test('Live: receipts alone still decide rounds; turnEnd and text-only intermediate steps change nothing',()=>{
+test('Live: each settled message is a round before the receipt; a partial message remains under way',()=>{
   const f=fixture(),items=rows([
     {kind:'user',text:'Question'}, {text:'Intermediate text',turnEnd:'succeeded'}, {text:'Work',calls:2},
     {text:'Final answer'}, {kind:'result',receipt:{subtype:'success'},shown:false},
     {kind:'user',text:'Next question'}, {text:'Streaming work',calls:1,partial:true}
   ]);
   const s=f.read(items,{history:null,end:true});
-  assert.deepEqual(plain(ended(s)),[4]);assert.equal(s.rounds[0].id,'row-4');assert.equal(s.rounds[0].info.tools,2);
-  assert.equal(s.rounds[0].info.seq,3);assert.equal(s.streaming,true);assert.equal(s.live.tools,1);
+  assert.deepEqual(plain(ended(s)),[1,2,3]);assert.equal(s.rounds[0].id,'row-1');assert.equal(s.rounds[1].info.tools,2);
+  assert.equal(s.rounds[2].info.seq,3);assert.equal(s.streaming,true);assert.equal(s.live.tools,1);
   const unmanaged=fixture().read(items.slice(0,4),{history:null,end:true});
-  assert.equal(unmanaged.rounds.length,0,'unmanaged live Claude transcripts remain outside History heuristics');assert.equal(unmanaged.streaming,true);
+  assert.equal(unmanaged.rounds.length,3,'stored messages do not wait for a whole-turn receipt');assert.equal(unmanaged.streaming,false);
 });
 
-for(const backend of ['claude','opencode'])test('History '+backend+': round stars are exactly the native message/final-reply payloads, never tools or notices',()=>{
+for(const backend of ['claude','opencode'])test('History '+backend+': each round keeps its own native message star, including prose beside calls',()=>{
   const user=Object.freeze({key:backend+':native-user-id',ref:'history-user-ref'}),reply=Object.freeze({key:backend+':native-assistant-id',ref:'history-reply-ref'});
-  const tool=Object.freeze({key:backend+':native-tool-id',ref:'history-tool-ref'}),notice=Object.freeze({key:'not-a-message',ref:'not-a-message-ref'});
+  const working=Object.freeze({key:backend+':native-working-message-id',ref:'history-working-ref'}),notice=Object.freeze({key:'not-a-message',ref:'not-a-message-ref'});
   const s=fixture().read(rows([
     {kind:'user',text:'Dan’s message',star:user}, {kind:'synthetic',text:'OpenCode · synthetic\nnotice',star:notice,shown:false},
-    {text:'Work with calls',calls:1,star:tool}, {text:'Final reply',star:reply,...(backend==='opencode'?{turnEnd:'succeeded'}:{})}
+    {text:'Work with calls',calls:1,star:working}, {text:'Final reply',star:reply,...(backend==='opencode'?{turnEnd:'succeeded'}:{})}
   ]),{history:backend});
-  assert.equal(s.rounds.length,1);const info=s.rounds[0].info;
-  assert.equal(info.star,reply);assert.equal(info.you.length,1);assert.equal(info.you[0].star,user);
-  assert.deepEqual(plain([info.star,...info.you.map(m=>m.star)]),[reply,user]);quiet(s);
+  assert.equal(s.rounds.length,2);const [first,last]=s.rounds.map(e=>e.info);
+  assert.equal(first.star,working);assert.equal(last.star,reply);assert.equal(first.you.length,1);assert.equal(first.you[0].star,user);
+  assert.equal(last.you.length,0);assert.deepEqual(plain([first.star,last.star,first.you[0].star]),[working,reply,user]);quiet(s);
 });
 
 test('History Claude: raw task-notification summaries label the wake without a receipt or a second task store',()=>{
@@ -135,4 +135,80 @@ test('Live: task wake labels still use receipt origins and the live labelled tas
   ]),{history:null});
   assert.deepEqual(plain(make('description: Live task\nsummary: completed').rounds[0].info.wake),{icon:'⚙',kind:'task',label:'Live task'});
   assert.deepEqual(plain(make('<summary>Background command &quot;archive check&quot; completed</summary>').rounds[0].info.wake),{icon:'⚙',kind:'task',label:'Background command'});
+});
+
+for(const history of [null,'claude','opencode'])test('Message rounds '+(history || 'live')+': long text beside calls and a one-word reply each have independent widgets and read keys',()=>{
+  const f=fixture(),long=Object.freeze({key:'item:conversation@long',ref:'long-ref'}),short=Object.freeze({key:'item:conversation@short',ref:'short-ref'});
+  const items=rows([
+    {kind:'user',text:'Give me the answer, then save it.'},
+    {text:'Here is the important answer.\n\n'+'A useful paragraph with the actual findings. '.repeat(80)+'The answer ends here.',calls:1,star:long},
+    {text:'',calls:2}, {text:'',thinking:true}, {text:' \n\t'},
+    {text:'Unknown part metadata, not assistant prose',isMeta:true,star:{key:'item:conversation@meta'}},
+    {text:'Saved.',star:short,...(history==='opencode'?{turnEnd:'succeeded'}:{})},
+    ...(history?[]:[{kind:'result',shown:false,receipt:{subtype:'success'}}])
+  ]);
+  const reads={available:true,isRead:key=>key!==long.key},s=f.read(items,{history,reads,end:true});
+  assert.equal(s.rounds.length,2);assert.equal(s.total,1);assert.equal(s.first,long.key);
+  assert.deepEqual(plain(s.rounds.map(e=>[e.id,e.info.seq,e.info.uuid,e.info.star,e.info.readKey,e.read])),[
+    [long.key,1,'row-1',long,long.key,false],[short.key,6,'row-6',short,short.key,true]
+  ]);
+  assert.equal(s.rounds[0].info.reply.tail.endsWith('The answer ends here.'),true);
+  assert.equal(s.rounds[1].info.reply.head,'Saved.');assert.equal(s.rounds.every(e=>e.info.final),true);
+  assert.equal(f.lib.unread(items,{history,reads}),s.total);
+  assert.deepEqual(plain(s.rounds.flatMap(e=>e.info.you.map(m=>m.seq))),[0]);
+});
+
+test('Message rounds live: settlement, later calls, a closing reply and its receipt never replace the earlier message',()=>{
+  const f=fixture(),items=rows([{kind:'user',text:'Question'},{text:'Answer while it streams',partial:true}]);
+  let s=f.read(items,{history:null,end:true});assert.equal(s.rounds.length,0);assert.equal(s.live.reply.uuid,'row-1');
+  items[1]={...items[1],partial:false,star:{key:'item:conversation@first',ref:'first-ref'}};
+  s=f.read(items,{history:null,end:true});const first=s.rounds[0];assert.equal(first.id,items[1].star.key);assert.equal(s.live,null);
+  items.push(...rows([{text:'',calls:1},{text:'Done.',star:{key:'item:conversation@last',ref:'last-ref'}}]).map((r,i)=>({...r,seq:i+2,uuid:'row-'+(i+2)})));
+  s=f.read(items,{history:null,end:true});assert.equal(s.rounds.length,2);assert.equal(s.rounds[0],first);
+  items.push({seq:4,uuid:'receipt',kind:'result',shown:false,receipt:{subtype:'success'}});
+  s=f.read(items,{history:null,end:true});assert.equal(s.rounds.length,2);assert.equal(s.rounds[0],first);
+  assert.equal(first.info.star,items[1].star);assert.equal(first.info.uuid,'row-1');assert.equal(s.rounds[1].info.uuid,'row-3');
+});
+
+test('Message rounds: textless completed calls, thinking and whitespace never invent an assistant reply',()=>{
+  const f=fixture(),items=rows([{kind:'user',text:'Question'},{text:'',calls:2},{text:'',thinking:true},{text:' \t\n'},
+    {kind:'result',shown:false,receipt:{subtype:'success'}}]);
+  const s=f.read(items,{history:null,end:true});assert.equal(s.rounds.every(e=>!e.info.reply && !e.info.readKey && !e.info.star),true);
+  assert.equal(s.streaming,false);assert.deepEqual(plain(s.rounds.flatMap(e=>e.info.you.map(m=>m.seq))),[0]);
+});
+
+test('Message rounds live: native block replacements keep one item identity and never retain a stale completed copy',()=>{
+  const f=fixture(),star={key:'item:conversation@native-message',ref:'message-ref'},items=rows([
+    {kind:'user',text:'Question'},{text:'The text block has landed',star}
+  ]);
+  const read=()=>f.read(items,{history:null,end:true,reads:{available:true,isRead:()=>false}});
+  let s=read();const first=s.rounds[0];assert.equal(first.id,star.key);assert.equal(s.total,1);
+  items[1]={...items[1],uuid:'final-tool-block',calls:1};s=read();
+  assert.equal(s.rounds.length,1);assert.equal(s.rounds[0],first);assert.equal(first.info.uuid,'final-tool-block');
+  items[1]={...items[1],partial:true,star:null};s=read();
+  assert.equal(s.rounds.length,0);assert.equal(s.total,0);assert.equal(s.live.reply.uuid,'final-tool-block');
+  items[1]={...items[1],uuid:'settled-message',partial:false,star};s=read();
+  assert.equal(s.rounds.length,1);assert.equal(s.rounds[0].id,star.key);assert.equal(s.total,1);
+});
+
+test('Message rounds: repeated native message keys count once in both the ledger and the Programs unread count',()=>{
+  const f=fixture(),star={key:'item:conversation@same-message'},items=rows([
+    {text:'An earlier representation',time:100,star},{text:'The latest representation',time:200,star},
+    {kind:'result',shown:false,receipt:{subtype:'success'}}
+  ]),reads={available:true,isRead:(key,time)=>time<150};
+  const s=f.read(items,{history:null,end:true,reads});
+  assert.equal(s.rounds.length,1);assert.equal(s.total,1);assert.equal(f.lib.unread(items,{reads}),s.total);
+});
+
+test('Conversation controls: one shared read-reply index includes text beside tools without defining new rounds',()=>{
+  const f=fixture(),withTools={key:'item:conversation@tools-message'},ordinary={key:'item:conversation@ordinary-message'},items=rows([
+    {kind:'user',text:'Question'},{text:'An answer beside a call',calls:1,star:withTools},
+    {text:'',calls:1},{text:'An ordinary answer',star:ordinary},{kind:'result',shown:false,receipt:{subtype:'success'}}
+  ]),reads={available:true,isRead:key=>key===ordinary.key};
+  const s=f.read(items,{history:null,end:true,reads}),index=f.lib.readReplies(s);
+  assert.deepEqual([...index.keys()],[withTools.key,ordinary.key]);
+  assert.equal(index.get(withTools.key),s.rounds[0]);assert.equal(index.get(withTools.key).read,false);
+  assert.equal(index.get(ordinary.key),s.rounds[1]);assert.equal(index.get(ordinary.key).read,true);
+  assert.equal(f.lib.readReplies(f.read(items,{history:null,end:true})).size,0,'a conversation without read state gains no read controls');
+  assert.equal(f.lib.readReplies(null).size,0);assert.equal(s.rounds.length,2);
 });

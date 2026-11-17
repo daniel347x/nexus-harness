@@ -5,6 +5,7 @@
 <script src="../static/refine-defaults.js"></script>
 <script src="../static/refine-core.js"></script>
 <script src="../static/note-editor.js"></script>
+<script src="startup-focus-browser.js"></script>
 <script>
 // note-editor.js alone, on a page standing in for both hosts (the desktop panel, then the phone's whole-screen sheet). The
 // provider call is stubbed (opcRefineCore.callWithRetry); everything else is the real refine-core.js and refine-defaults.js.
@@ -25,6 +26,7 @@
   globalThis.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>{calls.push({options,resolve,reject});
     options.signal?.addEventListener('abort',()=>reject(Object.assign(new Error('Refine canceled.'),{userCanceled:true})),{once:true});})};
   try {
+    checks.push(...await runStartupFocusChecks('notes'));
     localStorage.clear();
     // ---- open, multi-line, focus, on the page's body (the desktop's large panel)
     const saves=[];let answer=()=>true;
@@ -87,6 +89,11 @@
     check('Alt+R and Alt+Shift+R are heard first: neither reaches the page\'s Refine, nothing saves, the window stays',pageRefine===0&&keySaves.length===notSaved&&!!editor());
     pressKey({key:'r',altKey:true,ctrlKey:true});await sleep(10);
     check('Ctrl+Alt+R is not the window\'s Refine and reaches the page as ever',pageRefine===1);
+    // The page's RA&S key (app.js rasKey) is this window's Refine too: the page's RA&S would refine and send the draft it covers.
+    let windowRefine=0;$('.opc-note-refine').addEventListener('click',()=>windowRefine++);
+    pressKey({key:'R',code:'KeyR',altKey:true,ctrlKey:true,shiftKey:true});await sleep(10);
+    check('Ctrl+Alt+Shift+R is heard first as the window\'s own Refine (no key here: it says so), never the page\'s; nothing saves: '+status(),
+      windowRefine===1&&pageRefine===1&&keySaves.length===notSaved&&!!editor()&&/isn.t set up/.test(status()));
     document.removeEventListener('keydown',onRefine);
     tap($('.opc-note-cancel'));
     let holdSave;keyAnswer=()=>new Promise(r=>{holdSave=r;});
@@ -134,9 +141,13 @@
       /\(no conversation context\)/.test(status()));
     check('while it runs the box is read-only, its button reads Cancel Refine, After --- and Save wait',box().readOnly&&$('.opc-note-refine').textContent==='Cancel Refine'&&
        $('.opc-note-after').disabled&&$('.opc-note-save').disabled&&$('.opc-note-delete').disabled&&/Refining the whole note/.test(status()));
-    calls[0].resolve({text:'So this is the note.\n'});await sleep(5);
+    // The grand total under the editor's Refine tab (app.js opcRefineTotal), stood in for here.
+    const added=[];globalThis.opcRefineTotal={add:cost=>added.push(cost)};
+    calls[0].resolve({text:'So this is the note.\n',cost:0.0042,estimated:true,cache:{read:0,write:12345}});await sleep(5);
     check('the result replaces the note, Undo appears, the max-thinking reminder shows in red',box().value==='So this is the note.'&&!box().readOnly&&
       !$('.opc-note-undo').hidden&&$('.opc-note-undo').textContent==='Undo'&&/Refined the whole note/.test(status())&&$('.opc-note-warn')?.textContent==='Reminder: you are currently set to max');
+    check('its billed cost goes once onto the grand total, and the completion line shows it with the cache counts as the main box does: '+status(),
+      JSON.stringify(added)==='[0.0042]'&&/\(no conversation context\) · ~\$0\.00420 · cache: read 0 · wrote 12\.3K\. Undo puts back/.test(status()));
     tap($('.opc-note-undo'));
     check('Undo puts back the text from before; the button becomes Redo',box().value==='um so this is the note'&&$('.opc-note-undo').textContent==='Redo');
     tap($('.opc-note-undo'));
@@ -151,6 +162,7 @@
     calls[1].resolve({text:'Second line.'});await sleep(5);
     check('only the selection is replaced, and the refined part stays selected',box().value==='First line.\nSecond line.\nThird line.'&&
       box().value.slice(box().selectionStart,box().selectionEnd)==='Second line.'&&!$('.opc-note-warn'));
+    check('a call with no reported cost adds nothing and shows none',added.length===1&&!status().includes('$'));
     // A selection the box lost before the tap (iOS can drop it as the button is pressed) is still the one refined.
     box().focus();box().setSelectionRange(0,11);await sleep(5);document.getElementById('opener').focus();
     tap($('.opc-note-refine'));await sleep(5);
@@ -286,17 +298,27 @@
       check('RA&S sits between Cancel and Save; Refine · After --- · Undo and Cancel · Save are as they were '+JSON.stringify(end),
         JSON.stringify(end)==='["Cancel","RA&S","Save"]'&&[...$('.opc-note-tools').children].map(n=>n.textContent).join('|')==='Refine|After ---|Undo'&&
         $('.opc-note-ras').getAttribute('aria-haspopup')==='menu'&&$('.opc-note-ras-menu').hidden);
-      check('RA&S and its two choices keep the box\'s focus (their pointerdown is held)',press($('.opc-note-ras'))&&press($('.opc-note-ras-refine'))&&press($('.opc-note-ras-break')));
+      check('RA&S and its four choices keep the box\'s focus (their pointerdown is held)',press($('.opc-note-ras'))&&press($('.opc-note-ras-refine'))&&press($('.opc-note-ras-break'))&&
+        press($('.opc-note-ras-write-full'))&&press($('.opc-note-ras-write-short')));
       tap($('.opc-note-ras'));
       const items=[...$('.opc-note-ras-menu').querySelectorAll('[role="menuitem"]')].map(b=>b.firstChild.textContent+' / '+b.querySelector('small').textContent);
-      check('a tap on RA&S opens its menu: Refine, then Save · After ---, then Save, the main box\'s two passages '+JSON.stringify(items),
+      // A note with a subject Claude can read also offers ✍️ in one tap, full first (then save in the background).
+      check('a tap on RA&S opens its menu: Refine, then Save · After ---, then Save, then ✍️ Full, then Save · ✍️ Short, then Save '+JSON.stringify(items),
         !$('.opc-note-ras-menu').hidden&&$('.opc-note-ras').getAttribute('aria-expanded')==='true'&&
-        JSON.stringify(items)==='["Refine, then Save / The selection, else the whole note","After ---, then Save / The text after the last ---, else the whole note"]');
+        JSON.stringify(items)==='["Refine, then Save / The selection, else the whole note","After ---, then Save / The text after the last ---, else the whole note","✍️ Full, then Save / Every block Claude writes, full, becomes the note: no picking","✍️ Short, then Save / The same, with short blocks"]'&&
+        [...$('.opc-note-ras-menu').querySelectorAll('.opc-note-ras-write')].map(b=>b.className).join('|')==='opc-note-button opc-note-ras-choice opc-note-ras-write opc-note-ras-write-full|opc-note-button opc-note-ras-choice opc-note-ras-write opc-note-ras-write-short');
       box().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(5);
       check('Escape closes the menu only; the window stays',!!editor()&&$('.opc-note-ras-menu').hidden);
       tap($('.opc-note-ras'));tap($('.opc-note-ras'));
       const toggled=$('.opc-note-ras-menu').hidden;tap($('.opc-note-ras'));press(box());
       check('RA&S again, or a press elsewhere in the window, closes it',toggled&&$('.opc-note-ras-menu').hidden&&!!editor());
+      tap($('.opc-note-cancel'));
+      // A note with no subject Claude can read keeps the two Refine choices only: ✍️ itself is not offered.
+      E.open({title:'📝 Note · no subject',text:'',save:keyedSaver(null)});
+      tap($('.opc-note-ras'));
+      const plain=[...$('.opc-note-ras-menu').querySelectorAll('[role="menuitem"]')];
+      check('a note with no subject keeps only Refine, then Save · After ---, then Save, and no ✍️ button '+JSON.stringify(plain.map(b=>b.firstChild.textContent)),
+        JSON.stringify(plain.map(b=>b.firstChild.textContent))==='["Refine, then Save","After ---, then Save"]'&&plain.every(b=>!b.classList.contains('opc-note-ras-write'))&&!$('.opc-note-write'));
       tap($('.opc-note-cancel'));
     });
     await workflow('RA&S closes at once and saves in the background',async()=>{
@@ -323,7 +345,7 @@
       const opened=E.open({title:'📝 Note · again',text:'',key:'item:ras-two',save:keyedSaver('item:ras-two')});
       check('the same note does not open while its RA&S is on its way: a note over the page says so; its text stays on this device',
         opened===false&&!editor()&&toasts().length===1&&toasts()[0].dataset.error==='false'&&
-        /📝 Note · item:ras-two \(Where it is\) is still being refined and saved \(RA&S\); open it again once it has saved\./.test(toasts()[0].textContent)&&
+        /📝 Note · item:ras-two \(Where it is\) is still being written or refined and saved in the background \(RA&S\); open it again once it has saved\./.test(toasts()[0].textContent)&&
         draftOf('item:ras-two')?.text==='um second note');
       three.resolve({text:'Third note.'});await sleep(10);two.resolve({text:'Second note.'});await sleep(10);
       check('…each lands for its own note, in whatever order its Refine finishes '+JSON.stringify(landed),

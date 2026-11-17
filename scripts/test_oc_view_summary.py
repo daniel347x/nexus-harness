@@ -1,4 +1,5 @@
 """Story prompt, single sealed writer and additive projections; cache/cadence live in their own owner tests."""
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -22,12 +23,26 @@ def test_prompt_perspective_precedence_and_relevance_scaled_formatting():
     assert "under 250 words" not in system and "three to seven" not in system
 
 
+def test_prompt_opens_with_the_bottom_line_and_its_habits_fit_any_program():
+    system = " ".join(S.SYSTEM.split())
+    assert system.index("Open with two or three plain sentences") < system.index("FOR, THE STORY SO FAR, STATUS")
+    for text in ("what Dan or the Manager must decide, or that nothing needs him", "tell the few consequential developments as situations",
+                 "missing authority or approval, an unchecked claim", "a measured result with what it was compared against",
+                 "use their framing, never their claims as proof", "are the work itself, not commentary",
+                 "A program with no such place gets no such line.",
+                 "for a document or message: drafted, checked, reviewed, approved, sent"):
+        assert text in system
+    assert S.FOCUS_SYSTEM.strip().startswith("The final JSON string is Dan's question") and "Answer it directly" in S.FOCUS_SYSTEM
+
+
 def test_prompt_stable_orientation_history_then_overlays_current_now_and_exact_hint():
     hint = 'Past day only.\u2028Now: explain "what remains". 📇'
     card = {"purpose": {"text": "Why it exists.", "at": 1}, "result": {"text": "Old HALT", "at": 2}}
     prompt = S.build_prompt(evidence(), card=card, current={"text": "The current Conductor resolved it."}, hint=hint, now=123)
-    offsets = [prompt.index(x) for x in ("Why it exists.", "SkyView and current Brief", "Report -001", "Whole Ledger",
-                                        "Old HALT", "The current Conductor resolved it.", "Now: 123", "## Dan's summary focus")]
+    # The card heads the frame whole (its Result a dated snapshot), as the packet's orientation carries it.
+    offsets = [prompt.index(x) for x in ("Why it exists.", "### Card Result/Owed (dated snapshot)", "Old HALT",
+                                        "SkyView and current Brief", "Report -001", "Whole Ledger",
+                                        "The current Conductor resolved it.", "Now: 123", "## Dan's summary focus")]
     assert offsets == sorted(offsets)
     focus = prompt.split("## Dan's summary focus (JSON string)\n", 1)[1]
     assert json.loads(focus) == hint and len(focus.splitlines()) == 1
@@ -49,8 +64,7 @@ def test_delta_receives_base_not_live_appendix_and_merges_brand_new_account():
     assert prompt.index("The prior model base") < prompt.index("Report -001") < prompt.index("Current messages")
 
 
-@pytest.mark.parametrize("hint", [None, "", " \n\t", "What remains?"])
-def test_sealed_writer_one_call_real_provenance_and_no_prompt_hash_cache(monkeypatch, hint):
+def test_sealed_writer_one_call_real_provenance_and_no_prompt_hash_cache(monkeypatch):
     calls = []
     def write(system, prompt, model, effort, limit):
         calls.append((system, prompt, model, effort, limit))
@@ -58,11 +72,35 @@ def test_sealed_writer_one_call_real_provenance_and_no_prompt_hash_cache(monkeyp
                 "effort": "high", "account": "fixture", "seconds": 3.2, "usage": {"input_tokens": 10}}
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
     monkeypatch.setattr(S.time, "time", lambda: 123)
-    answer = S.summarize_one("Actual selected sources", "claude-opus-5-5", "medium", hint=hint)
+    answer = S.summarize_one("Actual selected sources", "claude-opus-5-5", "medium")
     assert len(calls) == 1 and calls[0][-1] == S.CALL_SECONDS == 180
-    assert calls[0][0] == S.SYSTEM + (S.FOCUS_SYSTEM if hint and hint.strip() else "")
     assert answer["at"] == 123 and answer["model"] == "actual-writer" and answer["effort"] == "high"
     assert answer["account"] == "fixture" and not answer["cached"]
+
+
+def test_the_sealed_writer_writes_the_standing_account_only(monkeypatch):
+    """[ap:UZA2ED] §4: summarize_one has no question branch (SYSTEM alone, no hint); FOCUS_SYSTEM lives on only in
+    tool mode's answering brief (oc_view_answer.prepare_answer)."""
+    import inspect
+    systems = []
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda system, *a, **k: systems.append(system)
+                                                                or {"text": "FOR: ok"}))
+    S.summarize_one("Evidence", "claude-opus-5-5", "high")
+    assert systems == [S.SYSTEM] and "hint" not in inspect.signature(S.summarize_one).parameters
+    with pytest.raises(TypeError):
+        S.summarize_one("Evidence", "claude-opus-5-5", "high", hint="What remains?")
+    assert S.FOCUS_SYSTEM.strip().startswith("The final JSON string is Dan's question or focus.")
+
+
+@pytest.mark.parametrize("effort,seconds", [("medium", 180), ("high", 180), ("xhigh", 540), ("max", 900), (None, 180)])
+def test_writer_time_limit_grows_with_level(monkeypatch, effort, seconds):
+    calls = []
+    def write(system, prompt, model, effort, limit):
+        calls.append(limit)
+        return {"text": "FOR: P.\n\nTHE STORY SO FAR: B.\n\nSTATUS: R.", "model": "w", "effort": effort}
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
+    S.summarize_one("Small evidence", "claude-opus-5-5", effort)
+    assert calls == [seconds] and S.call_limit("Small evidence", effort) == seconds
 
 
 @pytest.mark.parametrize("reply", ["", "   ", None])
@@ -70,6 +108,14 @@ def test_empty_answer_is_not_ready(monkeypatch, reply):
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda *a, **k: {"text": reply}))
     result = S.summarize_one("Evidence", "claude-opus-5-5", "high")
     assert result["status"] == "unavailable" and result["at"] is None and result["text"] is None
+
+
+def test_the_writer_s_time_limit_grows_with_a_large_prompt_so_size_never_stops_it(monkeypatch):
+    limits = []
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda *a, limit: limits.append(limit) or {"text": "FOR: ok"}))
+    for size in (1_000, 440_000, 1_154_000, 1_540_000):  # about 455, 200K, 525K and 700K estimated tokens
+        assert S.summarize_one("x" * size, "claude-opus-5-5", "high")["status"] == "ready"
+    assert limits == [180, 180, 473, 630]
 
 
 def test_writer_failure_is_explicit_not_a_core_failure(monkeypatch):
@@ -82,7 +128,7 @@ def test_writer_failure_is_explicit_not_a_core_failure(monkeypatch):
 def test_wire_additions_keep_original_types_and_actual_fallback_clocks():
     result = {"status": "ready", "text": "Earlier base\n\nLive messages", "at": 100, "cached": True,
               "model": "original-writer", "effort": "medium", "seconds": 2, "usage": {}, "error": None,
-              "mode": "research", "cache": {"displayed": {"mode": "summary", "hint": None}, "focusMatched": False,
+              "mode": "summary", "cache": {"displayed": {"mode": "summary", "hint": None}, "focusMatched": False,
                  "watermark": {"conductor": 2, "report": "[ap:REPORT]", "modifiedAt": 90}, "lastFullAt": 100, "gatheringAt": 80},
               "live": {"asOf": 200, "since": 140, "text": "Live messages", "messages": [{"at": 199, "text": "Newest"}]},
               "update": {"runId": "a" * 32, "mode": "summary", "state": "summarizing", "kind": "delta", "startedAt": 190,
@@ -115,3 +161,212 @@ def test_model_choice(monkeypatch):
 def test_pane_writer_is_imported_read_only():
     writer = S._writer()
     assert callable(writer.write) and writer.MODEL.fullmatch("claude-opus-5-5")
+
+
+def stored(hint, at, text):
+    return {"hint": hint, "account": {"status": "ready", "text": text, "at": at}}
+
+
+def test_thread_block_attaches_verbatim_oldest_first_and_never_caps():
+    big = lambda tag: f"{tag} " + "z" * 50_000  # about 23K estimated tokens each, about 68K in all
+    entries = {"k1": stored("First?", 1.8e9, big("ONE")), "k2": stored("Second?", 1.8e9 + 60, big("TWO")),
+               "k3": stored("Third?", 1.8e9 + 120, big("THREE"))}
+    block = S.thread_block(entries, ["k1", "k2", "k3"])
+    assert [row["key"] for row in block["attached"]] == ["k1", "k2", "k3"] and block["dropped"] == []
+    assert block["related"] == ["k1", "k2", "k3"] and block["tokens"] > 60_000  # the old 60K cap is gone
+    text = block["text"]
+    assert text.startswith(S.THREAD_HEAD) and all(big(tag) in text for tag in ("ONE", "TWO", "THREE"))
+    assert text.index('"First?"') < text.index("Earlier question 2") < text.index('"Second?"') < text.index('"Third?"')
+    # A question no longer stored is recorded, not invented.
+    alone = S.thread_block({"k3": entries["k3"]}, ["gone", "k3"])
+    assert [row["key"] for row in alone["attached"]] == ["k3"] and alone["missing"] == ["gone"] and not alone["dropped"]
+    assert S.thread_block({}, ["gone"]) == {"text": "", "related": ["gone"], "tokens": 0, "missing": ["gone"],
+                                            "dropped": [], "attached": []}
+
+
+def test_prompt_places_the_thread_just_before_the_question_and_without_it_is_unchanged():
+    plain = S.build_prompt(evidence(), current="Tip", now=1, hint="And why?")
+    assert S.build_prompt(evidence(), current="Tip", now=1, hint="And why?", thread=None) == plain
+    threaded = S.build_prompt(evidence(), current="Tip", now=1, hint="And why?", thread="## Earlier questions in this thread\nQ")
+    assert threaded.index("Now: 1") < threaded.index("## Earlier questions") < threaded.index("## Dan's summary focus")
+    assert threaded.replace("## Earlier questions in this thread\nQ\n\n", "") == plain
+    assert "Earlier questions" not in S.build_prompt(evidence(), now=1, thread="## Earlier questions in this thread")
+
+
+def test_combine_questions_sends_whole_answers_in_order_and_selects_by_number():
+    rows = [{"key": "k1", "hint": "What happened in leg 2?", "at": 1.8e9, "entry": stored("x", 0, "A" * 2000)},
+            {"key": "k2", "hint": "Why did it fail?", "at": 1.8e9 + 60,
+             "entry": {**stored("y", 0, "B" * 100), "thread": {"related": ["k1"]}}}]
+    seen = {}
+    def write(system, prompt, model, effort, limit):
+        seen.update(system=system, prompt=prompt, model=model, effort=effort, limit=limit)
+        return {"text": 'Selected.\n{"related": [2, 1, 9, true, "1"]}'}
+    assert S.combine_questions("Following up on that, who fixed it?", rows, "claude-opus-5-5", title="Unit 4",
+                               write=write) == ["k2", "k1"]
+    prompt = seen["prompt"]
+    # Its default level is xhigh (TOOL_COMBINER_MODEL's), its limit scaled with the prompt (call_limit).
+    assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", "xhigh", S.call_limit(prompt, "xhigh"))
+    assert "never answer, rewrite or summarize" in seen["system"] and "Mere\noverlap of topic does not count" in prompt
+    assert "\nAnswer:\n" + "A" * 2000 + "\n\n" in prompt and "Answer begins" not in prompt and "B" * 100 in prompt
+    assert prompt.index('"What happened in leg 2?"') < prompt.index('"Why did it fail?"') < prompt.index("### New question")
+    assert "Earlier question 2 · answered 2027-01-15" in prompt and "it followed up on 1" in prompt
+    assert prompt.rstrip().endswith(json.dumps("Following up on that, who fixed it?"))
+    assert S.combine_questions("New", rows, "m", write=lambda *a, **k: {"text": '{"related": []}'}) == []
+    with pytest.raises(ValueError):
+        S.combine_questions("New", rows, "m", write=lambda *a, **k: {"text": "Probably the second one."})
+
+
+def test_the_bar_counts_no_shared_fact_and_reaches_the_combiner_and_the_gatherer_alike():
+    """[ap:5AUN6B] (D4): a question naming a fact it explains itself (MCI's 11-04 delete lag) was attached to the one
+    earlier answer that also mentioned it, 9 calls in 10; with this sentence, 0 in 5, and five true follow-ups kept."""
+    bar = " ".join(S.COMBINER_BAR.split())
+    assert "Mere overlap of topic does not count" in bar
+    assert ("Nor does a shared fact: everything an earlier answer says comes from the program's own records, which the "
+            "answering agent reads too, so a new question that names an event, decision, record or number an earlier "
+            "answer also mentions, and says in its own words what it means, follows up on nothing.") in bar
+    assert bar.index("An explicit reference always counts") < bar.index("Nor does a shared fact")
+    rows = [{"key": "k1", "hint": "How was it archived?", "at": 1.8e9, "entry": stored("x", 0, "A five-minute lag.")}]
+    seen = {}
+
+    def write(system, prompt, model, effort, limit):
+        seen["prompt"] = prompt
+        return {"text": '{"related": []}'}
+    assert S.combine_questions("How does the five-minute lag bear on CF-241?", rows, "claude-opus-5-5", write=write) == []
+    assert S.COMBINER_BAR in seen["prompt"]
+    row = offered_row(1, "How was it archived?", "A five-minute lag.", "/x/earlier/01.md")
+    assert S.COMBINER_BAR in S.elided_block([row]) and S.COMBINER_BAR in S.safety_net_lines([row])
+
+
+def three_big_answers():
+    big = lambda tag: f"{tag} " + "z" * 50_000  # about 23K estimated tokens each
+    return big, {"k1": stored("First?", 1.8e9, big("ONE")), "k2": stored("Second? é", 1.8e9 + 60, big("TWO")),
+                 "k3": stored("Third?", 1.8e9 + 120, big("THREE"))}
+
+
+def test_the_sealed_question_combiner_is_gone_and_the_whole_answer_form_is_byte_identical_to_before():
+    """[ap:UZA2ED] §4: combine_questions keeps only its whole-answer form and thread_block loses its cap; the sealed
+    combiner's knobs (1.5K previews, low effort, 120 s, the 60K cap) are gone. Digests taken on main 5755145 with
+    tool mode's form (preview=None, effort xhigh; thread_block tools=True): the prompt and block are unchanged. The
+    prompt's digest moved once since, by the bar's shared-fact sentence alone ([ap:5AUN6B]; the old bar put back
+    gives the old digest 63a4c326…)."""
+    import inspect
+    import oc_view_cache as C
+    assert {"preview"} & set(inspect.signature(S.combine_questions).parameters) == set()
+    assert {"cap", "tools"} & set(inspect.signature(S.thread_block).parameters) == set()
+    assert not any(hasattr(S, name) for name in ("COMBINER_EFFORT", "COMBINER_SECONDS", "_PREVIEW"))
+    assert not any(hasattr(C, name) for name in ("THREAD_PREVIEW", "THREAD_CAP_TOKENS"))
+    rows = [{"key": "k1", "hint": "What happened in leg 2?", "at": 1.8e9, "entry": stored("x", 0, "A" * 2000)},
+            {"key": "k2", "hint": "Why did it fail?\nAnd é \U0001F4C7?", "at": 1.8e9 + 60,
+             "entry": {**stored("y", 0, "B" * 100), "thread": {"related": ["k1"]}}}]
+    seen = {}
+
+    def write(system, prompt, model, effort, limit):
+        seen.update(system=system, prompt=prompt, model=model, effort=effort, limit=limit)
+        return {"text": '{"related": [1]}'}
+    assert S.combine_questions("Following up on that, who fixed it?", rows, "claude-opus-5-5", title="Unit 4",
+                               effort="xhigh", write=write) == ["k1"]
+    assert hashlib.sha256((seen["system"] + "\x00" + seen["prompt"]).encode("utf-8")).hexdigest() == \
+        "95af4155cb6298a3b5d3137c5e526939d57709706c4e627d688cd4f468181058"
+    assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", "xhigh", 540)
+    _big, entries = three_big_answers()
+    block = S.thread_block(entries, ["k1", "k2", "k3"])
+    assert hashlib.sha256(json.dumps(block, sort_keys=True).encode("utf-8")).hexdigest() == \
+        "f41c48241febb5d9126d1e7ba70f6faaf70a93b38cf22e1045efb014cb7ed708"
+
+
+def test_tool_mode_s_combiner_reads_whole_answers_within_a_limit_scaled_with_its_prompt_and_level():
+    long = "A" * 9_000 + " THE END OF THE FIRST ANSWER"
+    rows = [{"key": "k1", "hint": "What happened in leg 2?", "at": 1.8e9, "entry": stored("x", 0, long)},
+            {"key": "k2", "hint": "Why did it fail?", "at": 1.8e9 + 60, "entry": stored("y", 0, "B" * 100)}]
+    seen = []
+
+    def write(system, prompt, model, effort, limit):
+        seen.append({"system": system, "prompt": prompt, "model": model, "effort": effort, "limit": limit})
+        return {"text": '{"related": [1]}'}
+    assert S.combine_questions("And then?", rows, "claude-opus-5-5", effort="xhigh", write=write) == ["k1"]
+    prompt = seen[0]["prompt"]
+    assert 'Question: "What happened in leg 2?"\nAnswer:\n' + long + "\n\n### Earlier question 2" in prompt
+    assert "Answer begins" not in prompt and "B" * 100 in prompt
+    assert "each with the time it was answered and its stored answer, whole; then his new question." in prompt
+    assert S.COMBINER_RULES in prompt and seen[0]["system"] == S.COMBINER_SYSTEM  # the same bar and JSON reply
+    assert (seen[0]["model"], seen[0]["effort"]) == ("claude-opus-5-5", "xhigh")
+    assert seen[0]["limit"] == S.call_limit(prompt, "xhigh") == 3 * S.CALL_SECONDS
+    S.combine_questions("And then?", rows, "claude-opus-5-5", effort="low", write=write)
+    assert seen[1]["limit"] == S.CALL_SECONDS  # its level
+    huge = [{**rows[0], "entry": stored("x", 0, "C" * 600_000)}]
+    S.combine_questions("And then?", huge, "claude-opus-5-5", effort="max", write=write)
+    assert seen[2]["limit"] == S.call_limit(seen[2]["prompt"], "max") > 5 * S.CALL_SECONDS  # and its prompt
+
+
+def test_combiner_choice_defaults_to_opus_at_xhigh_and_refuses_anything_but_a_claude_call():
+    assert S.TOOL_COMBINER_MODEL == "claude-opus-5-5:xhigh"
+    assert S.combiner_choice() == S.combiner_choice(None) == ("claude-opus-5-5", "xhigh")
+    assert S.combiner_choice("claude-opus-5-5:low") == ("claude-opus-5-5", "low")
+    assert S.combiner_choice("claude-haiku-5-5") == ("claude-haiku-5-5", "xhigh")  # an unsuffixed model: xhigh
+    assert S.combiner_choice(" claude-sonnet-5-5:MAX ") == ("claude-sonnet-5-5", "max")
+    for bad in ("gpt-6.1", "openai/gpt-6.1:high", "claude-opus-5-5:extreme", "deepseek-v4-flash:max"):
+        with pytest.raises(ValueError, match="invalid combiner model"):
+            S.combiner_choice(bad)
+
+
+def offered_row(n, question, text, path):
+    return {"n": n, "key": f"k{n}", "question": question, "at": 1.8e9 + 60 * n, "characters": len(text),
+            "path": path, "text": text}
+
+
+def test_elided_block_shows_each_long_answer_s_head_and_tail_around_the_path_of_its_whole_text():
+    at_the_line = "W" * 4_000
+    over_it = "a" * 4_001
+    long = "H" * 2_500 + "M" * 1_501 + "T" * 1_000
+    rows = [offered_row(1, "First?", at_the_line, "/x/earlier/01.md"),
+            offered_row(2, "Second?\nTwo lines", long, "/x/earlier/02.md"),
+            offered_row(3, "Third?", over_it, "/x/earlier/03.md")]
+    block = S.elided_block(rows)
+    head = S.OFFER_HEAD.format(chars=4_000, head=2_500, tail=1_000)
+    assert block.startswith(head + "\n\n" + S.COMBINER_BAR + "\n\n### Earlier question 1 · answered ")
+    assert "## Earlier questions in Dan's thread: yours to choose" in head and "`earlier N`" in head
+    assert "4,000" in head and "2,500" in head and "1,000" in head
+    assert 'Question (JSON string): "First?"\n\nAnswer (verbatim):\n' + at_the_line + "\n\n### Earlier question 2" in block
+    assert ('Question (JSON string): "Second?\\nTwo lines"\n\nAnswer (verbatim, its middle elided):\n' + "H" * 2_500
+            + "\n… [1,501 characters elided: the whole answer is at /x/earlier/02.md] …\n" + "T" * 1_000) in block
+    assert "M" * 10 not in block
+    assert block.endswith("a" * 2_500 + "\n… [501 characters elided: the whole answer is at /x/earlier/03.md] …\n"
+                          + "a" * 1_000)
+    assert block.index("Earlier question 1 ·") < block.index("Earlier question 2 ·") < block.index("Earlier question 3 ·")
+    assert S.elided_block([]) == ""
+
+
+def test_safety_net_lines_give_one_line_per_unattached_candidate_with_number_time_question_size_and_path():
+    question = "Q" * 250 + "\nits second line"
+    rows = [offered_row(2, "Short?", "x" * 12_345, "/x/earlier/02.md"),
+            offered_row(5, question, "y" * 10, "/x/earlier/05.md")]
+    text = S.safety_net_lines(rows)
+    assert text.startswith(S.SAFETY_NET_HEAD + "\n\n" + S.COMBINER_BAR + "\n\n")
+    lines = text.split("\n\n")[-1].split("\n")
+    assert lines == [f'- `earlier 2` · answered {S._asked(1.8e9 + 120)} · "Short?" · 12,345 characters · /x/earlier/02.md',
+                     f'- `earlier 5` · answered {S._asked(1.8e9 + 300)} · "{"Q" * 200}…" · 10 characters · /x/earlier/05.md']
+    assert "`earlier N`" in S.SAFETY_NET_HEAD and S.safety_net_lines([]) == ""
+
+
+def test_tool_mode_gathered_lands_after_the_card_and_the_packet_before_the_newest_messages():
+    """build_prompt(gathered=): the gatherer's outside hand-off (contract [ap:547BDB] §2), piece 8."""
+    card = {"purpose": {"text": "Why it exists.", "at": 1}, "result": {"text": "Old HALT", "at": 2}}
+    common = dict(card=card, current={"text": "The current Conductor resolved it."}, hint="Why?", now=123,
+                  state="running; 1 session(s) busy now", thread="## Earlier questions in this thread\nOne.")
+    prompt = S.build_prompt(evidence(), gathered="Outside body: the code now.", **common)
+    part = S.GATHERED_HEAD + "\n" + S.GATHERED_FIRST_LINE + "\n\nOutside body: the code now."
+    assert S.GATHERED_HEAD == "## Gathered for this question" and prompt.count(S.GATHERED_HEAD) == 1
+    assert S.GATHERED_FIRST_LINE == ("What the gatherer brought from outside the packet for this question: records "
+                                     "whole or windowed, its own labelled summaries, and the answers it got from the "
+                                     "program's agents (each that agent's word).")
+    assert "\n\n" + part + "\n\n" in prompt
+    offsets = [prompt.index(x) for x in ("Old HALT", "Report -001", "Whole Ledger", S.GATHERED_HEAD,
+                                         "## Current observed execution", "The current Conductor resolved it.",
+                                         "## Source coverage", "Now: 123", "## Earlier questions", "## Dan's summary focus")]
+    assert offsets == sorted(offsets)
+    # Without it (None, empty or blank) the prompt is byte-identical to today's.
+    plain = S.build_prompt(evidence(), **common)
+    assert S.build_prompt(evidence(), gathered=None, **common) == plain == S.build_prompt(evidence(), gathered=" \n", **common)
+    assert prompt.replace(part + "\n\n", "") == plain
+    assert hashlib.sha256(S.build_prompt(evidence(), card=card, hint=None, now=1).encode()).hexdigest() == hashlib.sha256(
+        S.build_prompt(evidence(), card=card, hint=None, now=1, gathered=None).encode()).hexdigest()

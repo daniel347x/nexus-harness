@@ -152,6 +152,18 @@ button:disabled { opacity: .5; cursor: default; }
 #m-sub-status[data-error="true"] { color: #ffbdad; }
 #m-first-messages summary { padding: 3px 0; font-size: 13.5px; color: var(--dim); cursor: pointer; }
 .m-first-actions { display: flex; gap: 6px; }
+/* The words Dan adds when he starts a session (↳'s reason, ＋'s paragraphs): their own box, then the composer's Refine row
+   (m.js phoneRefineAdded); its two pop-ups open over the box, one at a time. */
+.m-added { position: relative; display: flex; flex-direction: column; gap: 6px; }
+.m-added-text { resize: vertical; font-size: 15px; line-height: 1.35; }
+.m-added-actions { display: flex; gap: 6px; }
+.m-added-actions > button { flex: 1 1 0; min-width: 0; height: 40px; padding: 0 6px; white-space: nowrap; }
+.m-added-actions svg { width: 19px; height: 19px; vertical-align: middle; }
+.m-added-menu { position: absolute; z-index: 2; right: 0; bottom: 46px; width: min(290px, 100%); display: flex; flex-direction: column; gap: 2px; padding: 4px;
+  border: 1px solid var(--control-border); border-radius: 12px; background: #1d2431; box-shadow: 0 8px 28px rgba(0,0,0,.55); }
+.m-added-menu[hidden], .m-added-menu button[hidden] { display: none; }
+.m-added-menu button { min-height: 44px; text-align: left; font-size: 15px; font-weight: 600; }
+.m-added-menu small { display: block; font-size: 12.5px; font-weight: 400; color: var(--dim); }
 .m-lines { display: flex; flex-wrap: wrap; column-gap: 10px; font-size: 13px; line-height: 1.35; color: var(--dim); }
 .m-lines > :empty { display: none; }
 #m-state[data-busy="true"] { color: var(--running-text); }

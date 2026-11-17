@@ -1,0 +1,168 @@
+<!doctype html><meta charset="utf-8"><title>Every assistant text message is a full round on both devices and backends</title>
+<style>body{margin:0}iframe{width:1100px;height:800px;border:0}iframe.phone{width:390px;height:844px}pre{white-space:pre-wrap}</style>
+<div id="frames"></div><pre id="results">running…</pre>
+<script>
+// Actual desktop and phone presenters, item-stars.js, note-editor.js and marks.js, with inert transport, local storage
+// and the reply host. The long answer shares its message with a tool call and starts outside the resident window; the short
+// closing answer follows many textless tool/thinking rows, all under the same user prompt and end-of-turn receipt.
+(async()=>{
+  const checks=[],check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,why)=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw Error(why+' did not settle');};
+  const safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  window.fixtures={};
+  try{
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const names=['m.html','m.css','m.js','sessions.html','sessions.css','sessions.js','vendor/marked.umd.js','vendor/purify.min.js',
+      'message-markdown.js','refine-defaults.js','refine-core.js','refine-view.js','tool-reading.js','seen-latest.js','marks.js',
+      'item-stars.js','note-editor.js','note-editor.css','vendor/highlight.min.js','diff-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'];
+    const files=Object.fromEntries(await Promise.all(names.map(async name=>[name,await read(name)])));
+    for(const device of ['phone','desktop'])for(const backend of ['claude','opencode']){
+      const id=device+'-'+backend,uuid='77777777-7777-4777-8777-'+(device==='phone'?'1':'2').repeat(12),sid='ses_roundmessages'+(device==='phone'?'phone':'desktop');
+      const session=backend==='claude'?'claude:cc-'+uuid:'opencode:'+sid;
+      const title='Manager-Session-701 · '+id,fx=fixtures[id]={backend,session,uuid,sid,title,E:[],errors:[],requests:[],posts:[],starPosts:[],readPosts:[],stars:{},reads:{},rev:0,readRev:0,replies:[],replyListeners:new Set(),waitingKey:null};
+      window.opcReply={configure(){},open:spec=>{fx.replies.push(spec);return true;},waiting:key=>fx.waitingKey===key,
+        subscribe:fn=>{fx.replyListeners.add(fn);return()=>fx.replyListeners.delete(fn);}};
+      const add=(kind,extra={})=>{const seq=fx.E.length,e={seq,uuid:id+'-row-'+seq,recordRef:id+'-record-'+seq,scope:'main',kind,status:'stored',text:'',partial:false,calls:[],thinking:[],orphanResults:[],time:1761000000+seq,...extra};
+        if((kind==='assistant'||kind==='user')&&e.text.trim())e.star={key:'item:'+session+'@'+e.uuid,ref:id+'-ref-'+seq};fx.E.push(e);return e;};
+      const call=seq=>({block:0,id:'call-'+seq,callRef:'call-ref-'+seq,messageId:'message-'+seq,name:'Bash',status:'stored',inputBytes:10,outputBytes:10,previewData:null});
+      const you=add('user',{text:'Explain the findings, then save them.'});
+      const long=add('assistant',{text:'## Important answer beside a tool\n\n'+'The detailed findings must remain available as their own message. '.repeat(60)+'\n\nMIDDLE OF THE FULL ANSWER\n\n'+'More useful evidence follows here. '.repeat(50)+'\n\nThese are the closing words of the long answer.',calls:[call(1)]});
+      for(let i=0;i<110;i++)add(i%2?'assistant':'user',i%2?{calls:[call(i+2)]}:{});
+      add('assistant',{thinking:[{blockIndex:0,type:'thinking',text:'Reasoning only',textBytes:14,availability:'stored',streaming:false}]});
+      const short=add('assistant',{text:'Saved.'});add('result',{receipt:{subtype:'success',is_error:false}});
+      fx.long=long;fx.short=short;
+      const claude={backend:'claude',source:'host',role:'Manager',realRole:'manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+id,
+        sessionRef:'session-'+id,scopes:[{label:'main',scopeRef:'scope-'+id}],title,lifecycle:'live',capabilities:{history:true,nativeInput:false,controls:false,subagents:false}};
+      const oc={backend:'opencode',source:'opencode',id:sid,sessionRef:sid,scopes:[{label:'main',scopeRef:'main'}],title,agent:'manager',ocRole:'manager',
+        manager:{sessionId:sid},capabilities:{history:true,nativeInput:false,controls:false,subagents:false}};
+      fx.open=backend==='claude'?claude:oc;
+      const envelope=data=>({schemaVersion:1,backend,...data});
+      fx.transport=async(url,init={})=>{
+        url=String(url);fx.requests.push(url);const q=Object.fromEntries(new URL(url,location.href).searchParams),body=init.body?JSON.parse(init.body):null;
+        if(body)fx.posts.push([url,body]);
+        if(url.startsWith('/api/marks/round-reads')){
+          if(body){fx.readPosts.push(body);for(const[k,v]of Object.entries(body.set)){if(v===null)delete fx.reads[k];else fx.reads[k]={read:v,at:Date.now()/1000};}fx.readRev++;}
+          return {schemaVersion:1,kind:'round-reads',session,since:0,revision:String(fx.readRev),reads:fx.reads};
+        }
+        if(url.startsWith('/api/item-stars')){
+          if(body){fx.starPosts.push(body);const e=fx.E.find(e=>e.star?.key===body.key);
+            if(body.starred===true)fx.stars[body.key]={kind:'message',role:e.kind,session,seq:e.seq,time:e.time,label:body.label||{},pinned_at:e.time,excerpt:e.text.slice(0,160)};
+            if('note'in body){if(body.note)fx.stars[body.key].note=body.note;else delete fx.stars[body.key].note;}fx.rev++;}
+          return {schemaVersion:1,revision:String(fx.rev),stars:fx.stars,retainedNotes:{},...(body?{key:body.key,entry:fx.stars[body.key]}:{})};
+        }
+        if(url.startsWith('/api/claude/sessions'))return {schemaVersion:1,backend:'claude',sessions:backend==='claude'?[claude]:[],hasMore:false,status:'complete'};
+        if(url.startsWith('/api/opencode/programs'))return {schemaVersion:1,backend:'opencode',sessions:[],status:'complete'};
+        if(url.startsWith('/api/opencode/managers'))return {schemaVersion:1,backend:'opencode',managers:[],status:'complete'};
+        if(url.startsWith('/api/claude/state'))return {schemaVersion:1,backend:'claude',source:'host',role:'Manager',uuid,executionId:claude.executionId,generation:1,
+          capabilities:claude.capabilities,lifecycle:'live',liveState:{primary_turn_open:false,native_session_state:'idle'}};
+        if(url.startsWith('/api/'+backend+'/events')){
+          const at=q.cursor?Number(q.cursor.split('-')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,fx.E.length-100),end=Math.min(fx.E.length,at+100),more=end<fx.E.length;
+          const lean=e=>({...e,text:e.text.slice(0,2000),...(e.text.length>2000?{textEnd:e.text.slice(-600)}:{}),calls:e.calls.map(c=>({id:c.id,block:c.block,name:c.name})),thinking:e.thinking.length?[{blockIndex:0,availability:'omitted',streaming:false}]:[]});
+          return envelope({source:backend==='claude'?'host':'opencode',...(backend==='claude'?{uuid,executionId:claude.executionId,generation:1,targetRef:claude.targetRef,role:'Manager'}:{}),
+            sessionRef:fx.open.sessionRef,scopeRef:fx.open.scopes[0].scopeRef,fileEpoch:'epoch-'+id,
+            events:fx.E.slice(at,end).map(e=>q.lean?lean(e):e),eventUpdates:[],hasMore:more,rowsAhead:more,nextCursor:more?'forward-'+end:null,deltaCursor:'delta-'+end,
+            status:'complete',change:'append',busy:false,sessionInfo:{id:sid,title,agent:'manager'},branches:[],traces:[],diagnostics:[],...(q.lean?{lean:true}:{})});
+        }
+        if(url==='/api/pins')return {schemaVersion:1,pins:{}};
+        if(url==='/api/tool-selection')return {epoch:'mail',revision:0,selection:null};
+        if(url.startsWith('/api/history/'))return {schemaVersion:1,backend:'history',status:'complete',claude:[],opencode:[],units:[],hasMore:false};
+        throw Error('No live request permitted: '+url);
+      };
+      const mock=`window.fixture=parent.fixtures[${JSON.stringify(id)}];
+        addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason?.stack||e.reason)));
+        const store=new Map();Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k),get length(){return store.size;},key:i=>[...store.keys()][i]??null}});
+        window.fetch=async(...a)=>new Response(JSON.stringify(await fixture.transport(...a)),{headers:{'Content-Type':'application/json'}});
+        window.opcReply=parent.opcReply;`;
+      const shared=['../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
+        'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','tool-reading.js','vendor/highlight.min.js','diff-view.js','refine-defaults.js','refine-core.js','refine-view.js','note-editor.js','marks.js','item-stars.js','seen-latest.js'];
+      const script=device==='phone'?files['m.js']+'\nfixture.api=phoneManager;':files['sessions.js'].replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;');
+      const markup=files[device==='phone'?'m.html':'sessions.html'].replace(/<link[^>]+>/g,'').replace(/<script src="[^"]+"><\/script>/g,'')
+        .replace('</head>',()=>'<style>'+files[device==='phone'?'m.css':'sessions.css']+files['note-editor.css']+'</style></head>')
+        .replace('</body>',()=>[mock,...shared.map(n=>files[n]),script].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+      const frame=document.createElement('iframe');frame.className=device;document.getElementById('frames').append(frame);frame.srcdoc=markup;await new Promise(r=>frame.onload=r);
+      const w=frame.contentWindow,d=w.document,api=fx.api,el=name=>d.getElementById((device==='phone'?'m-':'')+name);
+      if(device==='phone')api.openSession({type:'open-session',schemaVersion:1,session:backend==='claude'?{...claude,scopeRef:claude.scopes[0].scopeRef,label:'Manager'}:{backend:'opencode',id:sid,title,label:'Manager'}},{readOnly:true});
+      else await api.browse(fx.open);
+      const rounds=()=>api.state.rounds;
+      await until(()=>(device==='phone'?api.state.viewing?.chat?.loaded:!api.state.loading&&api.state.order.length)&&w.opcItemStars.available,id+' first page');
+      const pill=el(device==='phone'?'latest':'history-latest-badge'),panel=el(device==='phone'?'rounds':'history-rounds'),list=el(device==='phone'?'rounds-list':'history-rounds-list');
+      pill.click();await until(()=>!panel.hidden&&rounds()?.rounds.filter(e=>e.info.reply).length===2&&list.querySelectorAll('.round-star').length===3,id+' full list');
+      const row=e=>[...list.children].find(n=>n.whole?.uuid===e.uuid),replies=()=>[...list.children].filter(n=>n.dataset.wake!=='you');
+      check(id+': one user row and both assistant messages, no tool-only or thinking-only entry',list.children.length===3&&replies().length===2&&row(you)&&row(long)&&row(short));
+      check(id+': the lean outline brings the long message with its own star, read dot, menu, jump and true ending',
+        fx.requests.some(u=>u.includes('lean=1'))&&row(long).querySelector('.round-star').item.key===long.star.key&&row(long).querySelector('button.round-read')&&
+        row(long).querySelector('.round-more')&&row(long).querySelector('.round-jump')&&row(long).textContent.includes('closing words of the long answer'));
+      check(id+': the one-word closing message has all the same widgets, its own identity and no length filter',
+        row(short).querySelector('.round-star').item.key===short.star.key&&row(short).querySelector('button.round-read')&&row(short).querySelector('.round-more')&&row(short).textContent.includes('Saved.'));
+      check(id+': both replies are unread by their own keys; outlining and opening wrote nothing',rounds().total===2&&fx.posts.length===0);
+      for(const [message,note]of [[long,'Note on the detailed answer'],[short,'Note on the closing answer']]){
+        row(message).querySelector('.round-star').click();await until(()=>fx.stars[message.star.key],id+' star');
+        row(message).querySelector('.round-note-add').click();await until(()=>d.querySelector('.opc-note-editor'),id+' note editor');
+        const box=d.querySelector('.opc-note-editor textarea');box.value=note;box.dispatchEvent(new w.Event('input',{bubbles:true}));d.querySelector('.opc-note-save').click();
+        await until(()=>!d.querySelector('.opc-note-editor')&&row(message).textContent.includes(note),id+' note saved');
+        check(id+': star and note save address only '+(message===long?'the long message':'the short message'),fx.starPosts.slice(-2).every(p=>p.key===message.star.key)&&!panel.hidden);
+      }
+      check(id+': both notes stay on their own entries',row(long).textContent.includes('Note on the detailed answer')&&!row(long).textContent.includes('Note on the closing answer')&&row(short).textContent.includes('Note on the closing answer'));
+      row(long).querySelector('button.round-read').click();await until(()=>rounds().total===1,id+' mark');
+      check(id+': marking the long message read leaves the short one unread, with one exact write',fx.readPosts.length===1&&Object.keys(fx.readPosts[0].set).join()===long.star.key&&
+        row(long).querySelector('button.round-read').textContent==='○'&&row(short).querySelector('button.round-read').textContent==='●');
+      row(long).querySelector('.round-jump').dispatchEvent(new w.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
+      await until(()=>d.querySelector('.opc-stars-expanded .opc-stars-reader')?.textContent.includes('MIDDLE OF THE FULL ANSWER'),id+' whole message');
+      const whole=d.querySelector('.opc-stars-expanded');whole.querySelector('[data-mode="source"]').click();
+      check(id+': whole-message reading fetches the exact long answer, not its closing reply or lean crop',whole.querySelector('.opc-stars-reader').textContent===long.text&&whole.textContent.includes('Note on the detailed answer'));
+      whole.querySelector('.opc-stars-expanded-close').click();await sleep(550);  // let the hold's swallowed release click expire
+      fx.jump={round:row(long).dataset.round,seq:row(long).whole.seq,uuid:row(long).whole.uuid,heldUntil:list.roundsHold?.until,now:w.performance.now()};
+      row(long).querySelector('.round-jump').click();
+      fx.jump.after={panelHidden:panel.hidden,opened:api.state.roundsOpened,requests:fx.requests.slice(-4)};
+      const mounted=()=>{
+        if(api.state.readError?.message){fx.jump.readErrors ||= [];if(!fx.jump.readErrors.includes(api.state.readError.message))fx.jump.readErrors.push(api.state.readError.message);}
+        return device==='phone'?[...d.querySelectorAll('#m-messages > .m-row')].find(n=>n.querySelector('.m-prose')?.textContent.includes('Important answer beside a tool')):
+          [...api.state.rows.values()].find(r=>r.seq===long.seq)?.node;
+      };
+      await until(()=>mounted()?.classList.contains(device==='phone'?'m-flash':'reveal-flash'),id+' exact jump');
+      check(id+': jump targets the long message itself and changes no read or item mark',!!mounted()&&fx.readPosts.length===1&&fx.starPosts.length===4);
+      // Message widgets use that same finished round, not the tool display class. The actual reply handlers receive
+      // an inert host, so opening a reply here never starts Refine, Send or a provider call.
+      const control=selector=>mounted().querySelector(selector),phone=device==='phone';
+      const headerRead=()=>control(phone?'.m-head > .m-read':'.event-label > .event-read');
+      const footerRead=()=>control(phone?'.m-prose .m-read-end':'.event-prose .event-read-end');
+      const headerReply=()=>control(phone?'.m-head > .m-reply':'.event-label > .event-reply');
+      const footerReply=()=>control(phone?'.m-prose .m-reply-end':'.event-prose .event-reply-end');
+      const visible=node=>!!node?.isConnected&&!node.hidden&&node.getClientRects().length>0;
+      fx.widgets={headerRead:visible(headerRead()),footerRead:visible(footerRead()),footerReply:visible(footerReply()),
+        headHidden:control(phone?'.m-head':'.event-label').hidden,headerReadHidden:headerRead()?.hidden};
+      check(id+': a text message beside a call has its header read toggle and bottom reply/read pair '+JSON.stringify(fx.widgets),
+        fx.widgets.headerRead&&fx.widgets.footerRead&&fx.widgets.footerReply);
+      check(id+': widget presence does not reclassify the tool row or change its call block',
+        mounted().classList.contains(phone?'m-tools':'turn-tools')&&mounted().querySelectorAll(phone?'.m-tool':'.tool-bar').length===1&&footerReply().getBoundingClientRect().left<footerRead().getBoundingClientRect().left);
+      const readPosts=fx.readPosts.length;
+      headerRead().click();await until(()=>rounds().total===2&&fx.readPosts.length===readPosts+1,id+' header mark');
+      pill.click();await until(()=>!panel.hidden&&row(long).querySelector('button.round-read').textContent==='●',id+' header mark in Rounds');
+      check(id+': the header circle writes the message key once and repaints the footer, Rounds circle and unread count',
+        fx.readPosts.length===readPosts+1&&JSON.stringify(fx.readPosts.at(-1).set)===JSON.stringify({[long.star.key]:false})&&headerRead().textContent==='●'&&footerRead().textContent==='●'&&row(short).querySelector('button.round-read').textContent==='●');
+      el(phone?'rounds-close':'history-rounds-close').click();
+      footerRead().click();await until(()=>rounds().total===1&&fx.readPosts.length===readPosts+2,id+' footer mark');
+      pill.click();await until(()=>!panel.hidden&&row(long).querySelector('button.round-read').textContent==='○',id+' footer mark in Rounds');
+      check(id+': the footer circle writes the same key once and repaints the header, Rounds circle and unread count',
+        fx.readPosts.length===readPosts+2&&JSON.stringify(fx.readPosts.at(-1).set)===JSON.stringify({[long.star.key]:true})&&headerRead().textContent==='○'&&footerRead().textContent==='○');
+      row(long).querySelector('button.round-read').click();await until(()=>rounds().total===2&&fx.readPosts.length===readPosts+3&&headerRead().textContent==='●'&&footerRead().textContent==='●',id+' Rounds mark in conversation');
+      check(id+': the Rounds circle also repaints both conversation circles without touching the other reply or stars',
+        fx.readPosts.length===readPosts+3&&JSON.stringify(fx.readPosts.at(-1).set)===JSON.stringify({[long.star.key]:false})&&fx.starPosts.length===4&&fx.reads[short.star.key]===undefined);
+      el(phone?'rounds-close':'history-rounds-close').click();
+      footerReply().click();await until(()=>fx.replies.length===1,id+' bottom reply');
+      check(id+': the bottom reply opens the same assistant message, not its tool call',
+        fx.replies[0].star.key===long.star.key&&fx.replies[0].who==='assistant'&&fx.replies[0].text===long.text);
+      fx.waitingKey=long.star.key;for(const fn of fx.replyListeners)fn();
+      check(id+': header and bottom reply share the existing waiting state',headerReply().dataset.waiting==='true'&&footerReply().dataset.waiting==='true');
+      check(id+': actual presenters have no uncaught errors ['+fx.errors.join(' | ')+']',fx.errors.length===0);
+      frame.remove();
+    }
+  }catch(e){checks.push({name:e.stack||String(e),passed:false,diagnostics:Object.entries(fixtures).map(([id,f])=>({id,errors:f.errors,requests:f.requests.slice(-12),
+    viewing:!!f.api?.state.viewing,loaded:f.api?.state.viewing?.chat?.loaded,loading:f.api?.state.loading,rows:f.api?.state.order?.length,
+    readError:f.api?.state.readError?.message,rounds:f.api?.state.rounds?.rounds.length,jump:f.jump,widgets:f.widgets}))});}
+  const result={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks};
+  document.body.dataset.testPassed=String(!result.failed);document.getElementById('results').textContent=JSON.stringify(result,null,2);
+})();
+</script>

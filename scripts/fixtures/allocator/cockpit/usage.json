@@ -1,0 +1,480 @@
+{
+  "subscriptions": {
+    "accounts": [
+      {
+        "account": {
+          "active": false,
+          "label": "personal"
+        },
+        "balances": [],
+        "id": "claude:personal",
+        "observed_at": 1794816000,
+        "ok": true,
+        "provider": "claude",
+        "status": "ok",
+        "windows": [
+          {
+            "id": "weekly",
+            "kind": "weekly",
+            "label": "weekly",
+            "limit": 100,
+            "model": null,
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 1795089600.0,
+            "scope": "account",
+            "seconds": null,
+            "unit": "percent",
+            "used": 20
+          },
+          {
+            "id": "weekly:fable",
+            "kind": "weekly",
+            "label": "weekly:fable",
+            "limit": 100,
+            "model": "Fable",
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 1795089600.0,
+            "scope": "model",
+            "seconds": null,
+            "unit": "percent",
+            "used": 20
+          }
+        ]
+      },
+      {
+        "account": {
+          "active": false,
+          "label": "work"
+        },
+        "balances": [],
+        "id": "claude:work",
+        "observed_at": 1794816000,
+        "ok": true,
+        "provider": "claude",
+        "status": "ok",
+        "windows": [
+          {
+            "id": "weekly",
+            "kind": "weekly",
+            "label": "weekly",
+            "limit": 100,
+            "model": null,
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 1795089600.0,
+            "scope": "account",
+            "seconds": null,
+            "unit": "percent",
+            "used": 20
+          },
+          {
+            "id": "weekly:fable",
+            "kind": "weekly",
+            "label": "weekly:fable",
+            "limit": 100,
+            "model": "Fable",
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 1795089600.0,
+            "scope": "model",
+            "seconds": null,
+            "unit": "percent",
+            "used": 20
+          }
+        ]
+      },
+      {
+        "account": {
+          "active": false,
+          "label": "third"
+        },
+        "balances": [],
+        "id": "claude:third",
+        "observed_at": 1794816000,
+        "ok": true,
+        "provider": "claude",
+        "status": "ok",
+        "windows": [
+          {
+            "id": "weekly",
+            "kind": "weekly",
+            "label": "weekly",
+            "limit": 100,
+            "model": null,
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 1795089600.0,
+            "scope": "account",
+            "seconds": null,
+            "unit": "percent",
+            "used": 20
+          },
+          {
+            "id": "weekly:fable",
+            "kind": "weekly",
+            "label": "weekly:fable",
+            "limit": 100,
+            "model": "Fable",
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 1795089600.0,
+            "scope": "model",
+            "seconds": null,
+            "unit": "percent",
+            "used": 20
+          }
+        ]
+      },
+      {
+        "account": {
+          "active": false,
+          "label": "personal"
+        },
+        "balances": [],
+        "id": "chatgpt:personal",
+        "observed_at": 1794816000,
+        "ok": true,
+        "provider": "chatgpt",
+        "status": "ok",
+        "windows": [
+          {
+            "id": "weekly",
+            "kind": "weekly",
+            "label": "weekly",
+            "limit": 100,
+            "model": null,
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 1795089600.0,
+            "scope": "account",
+            "seconds": null,
+            "unit": "percent",
+            "used": 20
+          }
+        ]
+      },
+      {
+        "account": {
+          "active": false,
+          "label": "work"
+        },
+        "balances": [],
+        "id": "chatgpt:work",
+        "observed_at": 1794816000,
+        "ok": true,
+        "provider": "chatgpt",
+        "status": "ok",
+        "windows": [
+          {
+            "id": "weekly",
+            "kind": "weekly",
+            "label": "weekly",
+            "limit": 100,
+            "model": null,
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 1795089600.0,
+            "scope": "account",
+            "seconds": null,
+            "unit": "percent",
+            "used": 20
+          }
+        ]
+      },
+      {
+        "account": {
+          "active": false,
+          "label": "main"
+        },
+        "balances": [
+          {
+            "currency": "usd",
+            "enabled": true,
+            "id": "wallet",
+            "kind": "wallet",
+            "remaining": 100,
+            "total": 100,
+            "used": 0
+          }
+        ],
+        "id": "kimi:main",
+        "observed_at": 1794816000,
+        "ok": true,
+        "provider": "kimi",
+        "status": "ok",
+        "windows": [
+          {
+            "id": "5h",
+            "kind": "rolling_5h",
+            "label": "5h",
+            "limit": 100,
+            "model": null,
+            "pace": null,
+            "resets_at": 1794819600,
+            "scope": "account",
+            "seconds": 18000,
+            "unit": "percent",
+            "used": 100
+          },
+          {
+            "id": "monthly",
+            "kind": "monthly",
+            "label": "monthly",
+            "limit": 100,
+            "model": null,
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 1795089600.0,
+            "scope": "account",
+            "seconds": null,
+            "unit": "percent",
+            "used": 12.34
+          },
+          {
+            "id": "monthly:code",
+            "kind": "monthly",
+            "label": "monthly:code",
+            "limit": 100,
+            "model": null,
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 1795089600.0,
+            "scope": "product",
+            "seconds": null,
+            "unit": "percent",
+            "used": 12.34
+          }
+        ]
+      },
+      {
+        "account": {
+          "active": false,
+          "label": "main"
+        },
+        "balances": [],
+        "id": "zai:main",
+        "observed_at": 1794816000,
+        "ok": true,
+        "provider": "zai",
+        "status": "ok",
+        "windows": [
+          {
+            "id": "5h",
+            "kind": "rolling_5h",
+            "label": "5h",
+            "limit": 28000,
+            "model": null,
+            "pace": null,
+            "resets_at": 0,
+            "scope": "account",
+            "seconds": 18000,
+            "unit": "credits",
+            "used": 1000
+          },
+          {
+            "id": "weekly",
+            "kind": "weekly",
+            "label": "weekly",
+            "limit": 140000,
+            "model": null,
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 1795389840,
+            "scope": "account",
+            "seconds": null,
+            "unit": "credits",
+            "used": 14000
+          }
+        ]
+      },
+      {
+        "account": {
+          "active": false,
+          "label": "main"
+        },
+        "balances": [],
+        "id": "grok:main",
+        "observed_at": 1794816000,
+        "ok": false,
+        "provider": "grok",
+        "stale": true,
+        "status": "stale",
+        "windows": [
+          {
+            "id": "weekly",
+            "kind": "weekly",
+            "label": "weekly",
+            "limit": 100,
+            "model": null,
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 1795089600.0,
+            "scope": "account",
+            "seconds": null,
+            "unit": "percent",
+            "used": 20
+          }
+        ]
+      },
+      {
+        "account": {
+          "active": false,
+          "label": "go"
+        },
+        "balances": [],
+        "id": "ledger:go",
+        "observed_at": 1794816000,
+        "ok": true,
+        "provider": "ledger",
+        "provider_data": {
+          "opencode_providers": [
+            "opencode-go"
+          ],
+          "spend_usd": {
+            "5h": {
+              "deepseek-v4.1-flash": 2
+            },
+            "monthly": {
+              "deepseek-v4.1-flash": 4.7
+            },
+            "weekly": {
+              "deepseek-v4.1-flash": 4.7
+            }
+          }
+        },
+        "status": "ok",
+        "windows": [
+          {
+            "id": "5h",
+            "kind": "rolling_5h",
+            "label": "5h",
+            "limit": 100,
+            "model": null,
+            "pace": null,
+            "resets_at": 0,
+            "scope": "account",
+            "seconds": 18000,
+            "unit": "percent",
+            "used": 5
+          },
+          {
+            "id": "weekly",
+            "kind": "weekly",
+            "label": "weekly",
+            "limit": 100,
+            "model": null,
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 0,
+            "scope": "account",
+            "seconds": 604800,
+            "unit": "percent",
+            "used": 4.7
+          },
+          {
+            "id": "monthly",
+            "kind": "monthly",
+            "label": "monthly",
+            "limit": 100,
+            "model": null,
+            "pace": {
+              "projected_percent_at_reset": {
+                "h1": 93,
+                "h6": 96
+              }
+            },
+            "resets_at": 1795089600.0,
+            "scope": "account",
+            "seconds": null,
+            "unit": "percent",
+            "used": 2.35
+          }
+        ]
+      },
+      {
+        "account": {
+          "active": false,
+          "label": "main"
+        },
+        "balances": [
+          {
+            "currency": "usd",
+            "id": "credits",
+            "kind": "prepaid",
+            "pace": {
+              "burn_per_day": {
+                "d1": {
+                  "rate": 12
+                }
+              }
+            },
+            "period": "lifetime",
+            "remaining": 405,
+            "total": 500,
+            "used": 95
+          }
+        ],
+        "id": "openrouter:main",
+        "observed_at": 1794816000,
+        "ok": true,
+        "provider": "openrouter",
+        "status": "ok",
+        "windows": []
+      }
+    ]
+  }
+}

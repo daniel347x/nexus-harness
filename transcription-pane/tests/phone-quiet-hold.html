@@ -1,0 +1,206 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>iPhone: a quiet Manager conversation holds still after a scroll, ↓ Latest or a round's jump — actual /m page, scroll anchoring off</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page at the emulated device"></iframe><pre id="results">running…</pre>
+<script>
+// Dan (2026-11-13, iPhone 428×926, Chrome on iOS = WebKit): on a completely quiet Manager conversation, three to five
+// seconds after any scroll, ↓ Latest or a round's jump, the listing hopped upward by itself several times, screens at a
+// time, then stopped; every scroll set it off again. iOS WebKit has no scroll anchoring, so any change in the height of
+// rows above the reader that the page does not compensate shows as the view moving. The actual m.html/m.js/m.css with
+// marks.js, item-stars.js, reply.js and read-aloud.js load with inert IO, at 428×926, scroll anchoring OFF everywhere
+// (the emulation of WebKit; never a product rule), on a quiet Claude Manager conversation full of text written beside tool
+// calls (each its own round with a read circle since the rounds change). The page's own 1-second poll keeps reading the
+// empty delta, as on the phone. Each scenario records the line Dan reads, the scroll position and the height of the rows
+// above it every 50 ms for ten seconds after he lets go: nothing may move. ?app=PATH loads another m.js (before/after).
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),info={};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what,n=400)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw new Error(what+' did not settle');};
+  const Q=new URLSearchParams(location.search),HELD_PX=2,WAIT_MS=Number(Q.get('wait'))||10000,TOTAL=600,PAGE=100;
+  try {
+    const want={width:428,height:926};
+    if(innerWidth!==want.width||innerHeight!==want.height){
+      window.deviceRequest={...want,mobile:true,token:'quiet'};
+      for(let i=0;i<80&&window.deviceApplied!=='quiet';i++)await sleep(50);
+      await sleep(200);
+    }
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const styles=['m.css','status-toast.css','drafts.css','older-manager.css','diff-view.css','read-aloud.css','note-editor.css','reply.css','glare.css'];
+    const libs=['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','tool-reading.js','vendor/highlight.min.js','diff-view.js','refine-defaults.js','refine-core.js',
+      'read-aloud-doc.js','read-aloud.js','refine-view.js','note-editor.js','reply.js','marks.js','item-stars.js','seen-latest.js','quota-halt.js','manager-order.js',
+      'older-manager.js','status-toast.js','opencode-manager.js','drafts.js'];
+    const [html,app,...rest]=await Promise.all(['m.html',Q.get('app')||'m.js',...styles,...libs].map(read));
+    const css=rest.slice(0,styles.length),scripts=rest.slice(styles.length);
+    record('the fixture loaded the actual m.html, its styles and '+(Q.get('app')||'m.js')+' with marks.js, item-stars.js, reply.js and read-aloud.js at '+innerWidth+'×'+innerHeight,
+      app.length>1000&&html.includes('id="m-conversation"')&&innerWidth===want.width&&innerHeight===want.height);
+    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const uuid='55555555-5555-4555-8555-555555555555',session='claude:cc-'+uuid;
+    const manager={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
+      scopes:[{label:'main',scopeRef:'main-'+uuid}],title:'Manager-Session-285',createdAt:'2026-11-13T04:00:00Z',lifecycle:'live',
+      capabilities:{nativeInput:true,controls:true,reconnect:true}};
+    // A tool-heavy Manager conversation, twelve rows a round: Dan's message; three assistant messages that write a line
+    // beside a tool call (each its own round since every assistant text message is one); two tool-only messages; the tool
+    // results (rows that show nothing); the closing reply; the end-of-turn receipt. Hours old: nothing new arrives.
+    const words='the conductor landed the unit and the phone page keeps the line Dan reads where it is while the poll reads the quiet tail'.split(' ');
+    const para=(seed,n)=>{const w=[];for(let i=0;i<n;i++)w.push(words[(seed*7+i*13)%words.length]);const s=w.join(' ');return s[0].toUpperCase()+s.slice(1)+'.';};
+    const call=n=>({block:1,id:'id-'+n,callRef:'call-'+n,messageId:'message-'+n,name:'Bash',status:'stored',inputBytes:120,outputBytes:900,previewData:null});
+    const rowAt=n=>{const k=n%12;
+      return k===0?{kind:'user',text:'ROW '+n+' from Dan. '+para(n,30)}:
+        k===1||k===3||k===7?{kind:'assistant',text:'ROW '+n+' beside a call. '+para(n,22),calls:[call(n)]}:
+        k===5||k===9?{kind:'assistant',text:'',calls:[call(n)]}:
+        k===2||k===4||k===6||k===8?{kind:'user',text:''}:
+        k===10?{kind:'assistant',text:'ROW '+n+' the closing reply. '+para(n,60)+'\n\n'+para(n+1,40)}:
+        {kind:'result',text:'',receipt:{subtype:'success',is_error:false}};};
+    const event=n=>{const e={seq:n,uuid:'event-'+n,recordRef:'record-'+n,scope:'main',status:'stored',partial:false,calls:[],thinking:[],orphanResults:[],time:1762990000+n*10,...rowAt(n)};
+      if((e.kind==='assistant'||e.kind==='user')&&e.text.trim())e.star={key:'item:'+session+'@'+e.uuid,ref:'ref-'+n};return e;};
+    const lean=e=>({...e,text:e.text.slice(0,2000),...(e.text.length>2000?{textEnd:e.text.slice(-600)}:{}),calls:e.calls.map(c=>({id:c.id,block:c.block,name:c.name})),thinking:[]});
+    const fixture=window.quiet={errors:[],requests:[],unknown:[],polls:[],heads:[],delay:60,readsDelay:900,api:null,event,lean};
+    const mock=`
+      const fixture=parent.quiet;
+      addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const store=new Map();
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      const vv=new EventTarget();vv.offsetTop=0;vv.offsetLeft=0;vv.width=innerWidth;vv.height=innerHeight;vv.scale=1;
+      Object.defineProperty(vv,'pageTop',{get:()=>vv.offsetTop});
+      Object.defineProperty(window,'visualViewport',{configurable:true,value:vv});
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      const identity=()=>({targetRef:'target-${uuid}',executionId:'cc-${uuid}',generation:1,uuid:'${uuid}',source:'host',role:'Manager'});
+      const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
+      window.fetch=async(url,options={})=>{
+        url=String(url);fixture.requests.push(url);
+        const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams);
+        await new Promise(r=>setTimeout(r,fixture.delay));  // the phone's network: every answer a little late
+        if(u.pathname==='/api/claude/sessions')return json(env({sessions:[${JSON.stringify(manager)}],hasMore:false,status:'complete'}));
+        if(u.pathname==='/api/claude/events'){
+          // No position: the newest page. fromSeq: on from that row. A cursor: on from it; the live tail's delta is empty.
+          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):${TOTAL-PAGE};
+          if(q.cursor&&q.cursor.startsWith('delta:'))fixture.polls.push(performance.now());
+          const end=Math.min(${TOTAL},at+${PAGE}),more=end<${TOTAL};
+          const events=Array.from({length:Math.max(0,end-at)},(_,i)=>fixture.event(at+i)).map(e=>q.lean?fixture.lean(e):e);
+          return json(env({...identity(),sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'epoch',events,eventUpdates:[],status:'complete',
+            hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+${TOTAL},...(q.lean?{lean:true}:{})}));
+        }
+        if(u.pathname==='/api/claude/state')return json(env({...identity(),capabilities:${JSON.stringify(manager.capabilities)},lifecycle:'live',
+          liveState:{native_session_state:'idle',primary_turn_open:false,settings_mismatch:false,settings_unverified:false,
+            controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}}));
+        if(u.pathname==='/api/usage')return json({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'},403);
+        if(u.pathname==='/api/claude/receipt')return json(env({...identity(),receipt:null}));
+        if(u.pathname==='/api/claude/control-receipt')return json(env({...identity(),controlReceipt:null}));
+        if(u.pathname==='/api/marks/round-reads'){await new Promise(r=>setTimeout(r,fixture.readsDelay));
+          return json({schemaVersion:1,kind:'round-reads',session:'${session}',since:0,revision:'1',reads:{}});}
+        if(u.pathname==='/api/item-stars')return json({schemaVersion:1,revision:'1',stars:{},retainedNotes:{}});
+        if(u.pathname==='/api/opencode/managers')return json({schemaVersion:1,backend:'opencode',managers:[],status:'complete'});
+        if(u.pathname==='/api/opencode/programs')return json({schemaVersion:1,backend:'opencode',sessions:[],status:'complete'});
+        fixture.unknown.push(u.pathname);return json({error:'not in this fixture'},404);
+      };
+    `;
+    const frame=document.getElementById('phone');
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>[...css,'*,*::before,*::after{overflow-anchor:none !important}'].map(x=>'<style>'+x+'</style>').join('')+'</head>')
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>frame.onload=r);
+    await until(()=>fixture.api,'the actual page start');
+    const w=frame.contentWindow,d=w.document,api=fixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
+    const chat=()=>api.state.chat,settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
+    await until(()=>el('managers').children.length===1,'Managers');
+    const besideCalls=()=>[...el('messages').children].filter(n=>n.classList.contains('m-tools')&&n.querySelector(':scope > .m-prose:not([hidden])'));
+    // 0. Cold load, Following: the read store answers after the first page is painted (fixture.readsDelay, as over the
+    // phone's network), and the heads its circles show must not move the newest message off the bottom.
+    el('managers').children[0].click();
+    await until(()=>settled()&&el('messages').children.length>0&&api.state.follow,'cold tail');
+    {
+      const gap=()=>Math.round(conv.scrollHeight-conv.clientHeight-conv.scrollTop),t0=performance.now(),samples=[];let worst=0,circlesAt=null;
+      while(performance.now()-t0<4000){
+        await sleep(25);const g=gap();worst=Math.max(worst,g);if(g)samples.push({t:Math.round(performance.now()-t0),gap:g});
+        if(circlesAt===null&&besideCalls().some(n=>!n.querySelector(':scope > .m-head').hidden))circlesAt=Math.round(performance.now()-t0);
+      }
+      info.cold={worstGapPx:worst,circlesAt,samples:samples.slice(0,20)};
+      record('cold load, Following: the newest message stays at the bottom while the read circles arrive ('+(circlesAt===null?'no circles':'circles at '+circlesAt+' ms')+', worst '+worst+' px off the end)',
+        circlesAt!==null&&worst<=HELD_PX);
+    }
+    fixture.readsDelay=0;
+    // The read circles are up: every finished assistant text message, text beside a call included, has its ●.
+    await until(()=>api.state.readKeys?.size>0&&besideCalls().length>0&&besideCalls().every(n=>!n.querySelector(':scope > .m-head').hidden),'read circles',600);
+    await sleep(1500);
+    record('the conversation is a quiet Manager tail with text beside calls carrying their read circles ('+besideCalls().length+' such rows, '+api.state.readKeys.size+' read keys, '+el('messages').children.length+' rows on the page)',
+      besideCalls().length>=12&&besideCalls().every(n=>!n.querySelector(':scope > .m-head > .m-read').hidden));
+    // Every message head actually hidden (shown before), as it happens: a poll that hides heads and shows them again later
+    // in the same task leaves no trace at a sample, only here.
+    new w.MutationObserver(list=>{for(const m of list)if(m.target.classList?.contains('m-head')&&m.oldValue===null)fixture.heads.push(performance.now());})
+      .observe(el('messages'),{subtree:true,attributes:true,attributeOldValue:true,attributeFilter:['hidden']});
+    // The row Dan reads (the first whose bottom is below the conversation's top), where it sits, and the rows above it.
+    const top=()=>conv.getBoundingClientRect().top;
+    const readingRow=()=>[...el('messages').children].find(n=>n.getBoundingClientRect().bottom>top()+1);
+    const label=node=>(node?.querySelector('.m-prose')?.textContent||'').slice(0,18);
+    const above=()=>{let px=0,heads=0;for(const n of el('messages').children){const r=n.getBoundingClientRect();if(r.bottom>top()+1)break;px+=r.height;
+      const h=n.querySelector(':scope > .m-head');if(h&&!h.hidden)heads++;}return {px:Math.round(px),heads};};
+    // Dan's finger: down, a drag of px (positive: toward earlier messages), lifted; then the momentum is over.
+    async function drag(px,steps=8){
+      conv.dispatchEvent(new w.Event('touchstart'));
+      for(let i=0;i<steps;i++){conv.scrollTop-=px/steps;conv.dispatchEvent(new w.Event('touchmove'));await sleep(16);}
+      conv.dispatchEvent(new w.Event('touchend'));
+    }
+    // Ten seconds of Dan reading without touching: the row he reads must stay exactly where it is on the screen.
+    async function hold(name,row=readingRow()){
+      const y=n=>Math.round(n.getBoundingClientRect().top-top()),y0=y(row),t0=performance.now(),polls0=fixture.polls.length,heads0=fixture.heads.length;
+      const trace=[];let last={y:y0,scrollTop:Math.round(conv.scrollTop),...above()},worst=0;
+      while(performance.now()-t0<WAIT_MS){
+        await sleep(50);
+        const now={y:y(row),scrollTop:Math.round(conv.scrollTop),...above()};
+        if(now.y!==last.y||now.scrollTop!==last.scrollTop||now.px!==last.px)trace.push({t:Math.round(performance.now()-t0),...now,dy:now.y-last.y});
+        worst=Math.max(worst,Math.abs(now.y-y0));last=now;
+      }
+      const hops=trace.filter(x=>Math.abs(x.dy)>HELD_PX);
+      const result={reading:label(row),y0,yEnd:y(row),worstPx:worst,hops:hops.length,firstHopMs:hops[0]?.t??null,
+        polls:fixture.polls.slice(polls0).map(t=>Math.round(t-t0)),headHides:fixture.heads.length-heads0,
+        trace:trace.slice(0,30),endBottomGap:Math.round(conv.scrollHeight-conv.clientHeight-conv.scrollTop)};
+      info[name]=result;return result;
+    }
+    const still=r=>r.worstPx<=HELD_PX,quietly=r=>still(r)&&r.headHides===0;  // and no quiet poll hides a head it shows again
+    const said=r=>'worst '+r.worstPx+' px, '+r.hops+' hop(s)'+(r.firstHopMs!==null?', the first '+r.firstHopMs+' ms after he let go':'')+', '+r.polls.length+' quiet polls, '+r.headHides+' shown head(s) hidden meanwhile';
+
+    // 1. Scrolled up a little to read: the line he reads stays put while the page goes on polling the quiet tail.
+    await drag(900);await until(settled,'1: settle');await sleep(200);
+    let r=await hold('scrolled up');
+    record('scrolled up a little: the line Dan reads holds still for '+WAIT_MS/1000+' s ('+said(r)+')',quietly(r)&&r.polls.length>=3);
+
+    // 2. Scrolled to the very bottom (Following): the newest message stays at the bottom.
+    await drag(-(conv.scrollHeight-conv.clientHeight-conv.scrollTop)-50);await until(()=>settled()&&api.state.follow,'2: Following');await sleep(200);
+    r=await hold('bottom',el('messages').lastElementChild);
+    record('at the very bottom: the newest message stays at the bottom for '+WAIT_MS/1000+' s ('+said(r)+', ending '+r.endBottomGap+' px above the end)',quietly(r)&&r.endBottomGap<=HELD_PX&&r.polls.length>=3);
+
+    // 3. ↓ Latest in the rounds sheet, from higher up: the newest message, and it stays there.
+    await drag(1800);await until(settled,'3: settle');await sleep(300);
+    el('latest').click();await until(()=>!el('rounds').hidden,'3: rounds sheet');await sleep(300);
+    el('rounds-latest').click();await until(()=>el('rounds').hidden&&api.state.follow,'3: Latest');await sleep(100);
+    r=await hold('latest',el('messages').lastElementChild);
+    record('↓ Latest in the rounds sheet: the newest message stays at the bottom for '+WAIT_MS/1000+' s ('+said(r)+', ending '+r.endBottomGap+' px above the end)',quietly(r)&&r.endBottomGap<=HELD_PX&&r.polls.length>=3);
+
+    // 4. An earlier round tapped in the rounds sheet: the jump lands on it, and it stays where the jump put it.
+    const target=fixture.event(TOTAL-38);  // a closing reply three rounds back, in the loaded window
+    el('latest').click();await until(()=>!el('rounds').hidden&&[...el('rounds-list').children].some(n=>n.whole?.uuid===target.uuid),'4: the round listed');await sleep(300);
+    [...el('rounds-list').children].find(n=>n.whole?.uuid===target.uuid).querySelector('.round-jump').click();
+    const landed=()=>[...el('messages').children].find(n=>n.classList.contains('m-flash')&&n.querySelector('.m-prose')?.textContent.startsWith('ROW '+target.seq+' '));
+    await until(()=>el('rounds').hidden&&landed(),'4: the jump');await sleep(100);
+    const row=landed(),landedAt=Math.round(row.getBoundingClientRect().top-top());
+    r=await hold('round jump',row);
+    record('a round tapped in the sheet: the jump lands on it ('+landedAt+' px down the conversation) and it holds still for '+WAIT_MS/1000+' s ('+said(r)+')',
+      landedAt>=0&&landedAt<conv.clientHeight&&quietly(r)&&r.polls.length>=3);
+
+    // 5. Reading up into the batch above the loaded window: it lands with its own read circles, the line Dan reads unmoved.
+    await drag(conv.scrollTop-1500);await until(settled,'5: settle');await sleep(300);  // well inside the window first
+    const top0=chat().top;
+    await drag(conv.scrollTop-300);  // within EDGE_PX of the window's top, by his own touch: the batch above is read
+    r=await hold('paging up');
+    Object.assign(info['paging up'],{top0,top:chat().top});
+    record('reading up: the batch above lands with its read circles ('+top0+' → '+chat().top+') and the line Dan reads holds still ('+said(r)+')',
+      chat().top<top0&&still(r));
+
+    info.unknownRoutes=[...new Set(fixture.unknown)];
+    record('all transports stayed inert and the actual scripts had no uncaught errors ['+fixture.errors.join('; ')+']',fixture.errors.length===0);
+  } catch(e) { checks.push({name:e.message,passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,info},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

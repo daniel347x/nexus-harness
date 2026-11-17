@@ -83,6 +83,31 @@ def conductor(env) -> tuple[str, dict]:
 MESSAGE = f"Dan rules: {STEER_TEXT} (relayed by Manager-Session-183)"
 
 
+@pytest.mark.parametrize("mid_turn", [False, True])
+@pytest.mark.parametrize("caller_kind", ["unknown", "conductor", "manager"])
+def test_allocator_claude_delivery_keeps_its_label_and_stamp(steer_env, monkeypatch, mid_turn, caller_kind):
+    eid, rec = conductor(steer_env)
+    who = {"kind": caller_kind, "conversation": None if caller_kind == "unknown" else "cc-caller",
+           "label": "Conductor -003 of [ap:PROG01]", "program": PROG}
+    monkeypatch.setattr(oc_steer, "identify", lambda: who)
+    monkeypatch.setattr(oc_steer, "manager_session_and_source", lambda *_: pytest.fail("no Manager stamp needed"))
+    monkeypatch.setattr(oc_claude, "host_send_stamps", lambda *_: True)
+    stamps = []
+    owner = "steer" if mid_turn else "deliver"
+    original = getattr(oc_claude, owner)
+    def capture(*args, **kwargs):
+        stamps.append(kwargs.pop("stamp"))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(oc_claude, owner, capture)
+    rec.update(primary_turn_open=mid_turn, native_session_state="running" if mid_turn else "idle")
+    code, out = steer(steer_env, allocator=True, rules=False, asks=True, session=None, record=True)
+    message = f"Seat allocator writes: {STEER_TEXT} (from Seat allocator, not Dan)"
+    assert code == 0, out
+    assert (steer_env.host.steered if mid_turn else steer_env.host.sent) == [message]
+    assert stamps == [{"v": 1, "kind": "steer", "sender": "allocator", "sender_kind": "allocator"}]
+    assert steer_env.recorded[0][0][3:5] == (eid, message)
+
+
 # ------------------------------------------------------------------------------------ the gate (pure)
 
 def test_the_gate_mirrors_the_hosts_send_gate():
@@ -532,6 +557,8 @@ def test_a_claude_cast_row_must_name_its_level_and_be_admitted(monkeypatch):
     assert r.fail == 0 and "→ Claude Code on Max" in out and "claude-opus-5-5 · xhigh" in out
     r, out = run_report(oc_preflight.thinking_level_check, "cast spec · fable51", "fable51", "high", seat=False)
     assert r.fail == 0 and "→ Claude Code on Max" in out and "claude-fable-5-1 · high" in out   # Fable on Max
+    r, out = run_report(oc_preflight.thinking_level_check, "cast spec · fable52-xhigh", "fable52-xhigh", "xhigh", seat=False)
+    assert r.fail == 0 and "→ Claude Code on Max" in out and "claude-fable-5-2 · xhigh" in out
     r, out = run_report(oc_preflight.thinking_level_check, "cast audit · opus55-or", "opus55-or", "", seat=False)
     assert r.fail == 0 and r.claude == [] and "NOT NAMED" in out               # OpenRouter twin: OpenCode, a note
     monkeypatch.setenv("OC_CLAUDE_BACKEND", "opencode")
@@ -675,3 +702,51 @@ def test_claude_target_waits_out_a_host_restart(steer_env, monkeypatch):
     target = oc_steer.claude_target(eid)
     assert target["id"] == eid and target["host"] is fake
     assert seen == {"require_seats": False, "wait": True}
+
+
+# ------------------------------------------------------- only_if_idle passed through (oc_ask's question, piece 5)
+
+class SendOnly:
+    """A host that takes one Send: `health` decides whether it advertises send_only_if_idle; `refuse` is raised."""
+
+    def __init__(self, tmp_path, health, refuse=None):
+        self.socket_path, self.health, self.refuse, self.sends = tmp_path / "h.sock", health, refuse, []
+
+    def call(self, method, *, wait=None, **params):
+        assert method == "send"
+        self.sends.append(params)
+        if self.refuse:
+            raise self.refuse
+        return {"message_uuid": params["mid"], "acknowledged": True}
+
+
+def test_deliver_and_claude_send_pass_only_if_idle_only_to_a_host_that_advertises_it(tmp_path):
+    old, new = SendOnly(tmp_path, {}), SendOnly(tmp_path, {"send_only_if_idle": 1})
+    oc_claude.deliver(old, "cc-1", 1, "q", only_if_idle=True)               # an older host: today's exact call
+    oc_claude.deliver(new, "cc-1", 1, "q")                                  # no parameter: today's exact call
+    oc_steer.claude_send(new, "cc-1", "open", {"generation": 1}, "q", only_if_idle=True, out=lambda *a: None)
+    assert "only_if_idle" not in old.sends[0] and "only_if_idle" not in new.sends[0]
+    assert new.sends[1]["only_if_idle"] is True
+    busy = oc_backend.SeatBusy("❌ Claude host send: SendBusy: busy: own_turn: working on its own turn", "own_turn")
+    with pytest.raises(oc_backend.SeatBusy) as caught:
+        oc_claude.deliver(SendOnly(tmp_path, {"send_only_if_idle": 1}, busy), "cc-1", 1, "q", only_if_idle=True)
+    assert caught.value.reason == "own_turn" and caught.value.exit_code == 4 and "nothing was delivered" in str(caught.value)
+
+
+def test_the_hosts_sendbusy_reply_is_seatbusy_and_every_other_busy_stays_a_seaterror(tmp_path):
+    from claude_headless.client import HostError
+
+    class Refusing:
+        def __init__(self, text):
+            self.text = text
+
+        def call(self, method, **params):
+            raise HostError(self.text)
+    typed = oc_backend.HostConnection(tmp_path / "h.sock", Refusing("SendBusy: busy: wake_due: a wake-up turn is due"))
+    with pytest.raises(oc_backend.SeatBusy) as caught:
+        typed.call("send", execution_id="cc-1")
+    assert caught.value.reason == "wake_due" and isinstance(caught.value, oc_backend.SeatError)
+    plain = oc_backend.HostConnection(tmp_path / "h.sock", Refusing("RuntimeError: busy: native retry unsettled"))
+    with pytest.raises(oc_backend.SeatError) as caught:
+        plain.call("send", execution_id="cc-1")
+    assert not isinstance(caught.value, oc_backend.SeatBusy) and caught.value.exit_code == oc_backend.EXIT_ERROR

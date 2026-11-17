@@ -1,0 +1,249 @@
+/* ❓ Help (help.js): one wide modal over either page, in its own colours (the same on the desktop and on /m, brighter in
+   the phone's ☀ glare mode), and the phone's ? button at the end of the /m top row. Top to bottom: the bar, the organizing
+   table (At a glance: the open tab's own, else the Help's), the tabs, then the open tab: a table of contents beside one
+   section, or the Glossary.
+   Wide (over 1240 px): a section's rows line up under one column header. Narrower: each row's cells carry their own label.
+   A short or narrow window (860 px high or 1000 px wide, and under): the table is no longer pinned; the whole Help scrolls
+   as one, the tabs and the contents staying in view. Phone (760 px and under): one column, the contents a row of chips. */
+.opc-help-overlay { --h-panel: #1a202b; --h-sunk: #151a23; --h-raise: #232b3a; --h-line: #394254; --h-hair: #2b3343;
+  --h-text: #e6eaf1; --h-soft: #bcc6d8; --h-faint: #8d97a9; --h-accent: #8fb8ff; --h-pick: #2d3a4f; --h-code: rgba(0, 0, 0, .36);
+  --h-cols: minmax(220px, 1.1fr) 1fr 1.15fr 1.15fr; --h-tabs: 43px; --c: #c9d3e6;
+  position: fixed; inset: 0; z-index: 5000; display: flex; justify-content: center;
+  padding: max(14px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  background: rgba(4, 7, 12, .72); color: var(--h-text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+:root[data-glare="on"] .opc-help-overlay { --h-text: #fff; --h-soft: #f1f4f9; --h-faint: #d3dae5; --h-line: #56627a; --h-hair: #414c61; }
+.opc-help-overlay[hidden], .opc-help-overlay [hidden] { display: none !important; }
+/* The pages' own element rules (button, details, summary, h4, input) stop at the modal's edge. */
+:where(.opc-help-overlay) button { padding: 0; border: 0; border-radius: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+:where(.opc-help-overlay) details { padding: 0; border: 0; }
+:where(.opc-help-overlay) summary { color: inherit; font-size: inherit; cursor: pointer; list-style: none; }
+:where(.opc-help-overlay) summary::-webkit-details-marker { display: none; }
+:where(.opc-help-overlay) :is(h2, h3, h4, p, ul, dl, dd, pre) { margin: 0; font-size: inherit; }
+.opc-help-box { width: min(1680px, 100%); display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  border: 1px solid var(--h-line); border-radius: 12px; background: var(--h-panel); box-shadow: 0 14px 44px rgba(0, 0, 0, .6); }
+.opc-help-box code { padding: .05em .32em; border-radius: 3px; background: var(--h-code); overflow-wrap: anywhere;
+  font: .9em/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.opc-help-box strong { color: #fff; font-weight: 650; }
+
+/* The bar: the title, the At a glance fold, Close. */
+.opc-help-bar { flex: none; display: flex; align-items: center; gap: 10px; padding: 7px 10px 7px 14px; border-bottom: 1px solid var(--h-line); background: var(--h-sunk); }
+.opc-help-title { flex: none; font-weight: 700; font-size: 15px; white-space: nowrap; }
+.opc-help-glance-toggle { flex: 1 1 auto; min-width: 0; display: flex; align-items: baseline; gap: 8px; padding: 4px 8px; border-radius: 6px; white-space: nowrap; overflow: hidden; }
+.opc-help-glance-toggle::before { content: "▾"; color: var(--h-faint); }
+.opc-help-glance-toggle[aria-expanded="false"]::before { content: "▸"; }
+.opc-help-glance-toggle b { font-size: 15px; font-weight: 700; }
+.opc-help-glance-toggle span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--h-faint); }
+.opc-help-glance-toggle::after { content: "fold"; flex: none; padding: 1px 9px; border: 1px solid var(--h-line); border-radius: 999px; font-size: 12px; color: var(--h-soft); }
+.opc-help-glance-toggle[aria-expanded="false"]::after { content: "show"; border-color: var(--h-accent); color: #fff; }
+.opc-help-glance-toggle:hover { background: rgba(255, 255, 255, .05); }
+.opc-help-close { flex: none; padding: 5px 14px; border: 1px solid var(--h-line); border-radius: 7px; background: var(--h-raise); }
+.opc-help-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+
+/* At a glance: the organizing table across the whole width, the reasons beneath it as one more row. */
+.opc-help-glance { flex: none; max-height: 52vh; overflow-y: auto; padding: 10px 14px 9px; border-bottom: 1px solid var(--h-line); }
+.opc-help-kinds, .opc-help-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 13.5px; }
+.opc-help-kinds :is(th, td), .opc-help-table :is(th, td) { padding: 6px 12px; border: 1px solid var(--h-line); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.opc-help-kinds thead th, .opc-help-table thead th, .opc-help-why h3, .opc-help-cols { font-size: 11.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--h-faint); }
+.opc-help-kinds thead th, .opc-help-table thead th { padding: 4px 12px; background: var(--h-sunk); }
+.opc-help-kinds thead th:nth-child(1) { width: 16%; }
+.opc-help-kinds thead th:nth-child(2) { width: 22%; }
+.opc-help-kinds thead th:nth-child(3) { width: 25%; }
+.opc-help-kind button { display: block; font-size: 15.5px; font-weight: 700; }
+.opc-help-kind button:hover { color: var(--h-accent); }
+.opc-help-kind span { display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--h-soft); }
+.opc-help-kinds td:nth-child(2) { color: var(--h-soft); }
+/* The row of the section on show. */
+.opc-help-box:not([data-tab="glossary"]) .opc-help-here > * { background: rgba(143, 184, 255, .055); }
+.opc-help-box:not([data-tab="glossary"]) .opc-help-here > .opc-help-kind { box-shadow: inset 4px 0 0 var(--h-accent); }
+.opc-help-why { display: grid; grid-template-columns: 16% minmax(0, 1fr); margin-top: 8px; }
+.opc-help-why h3 { padding: 2px 12px; }
+.opc-help-why ul { padding-left: 28px; }
+.opc-help-why li { margin: 0 0 2px; font-size: 13.5px; line-height: 1.4; color: var(--h-soft); overflow-wrap: anywhere; }
+.opc-help-why li:last-child { margin-bottom: 0; }
+
+/* The tabs. */
+.opc-help-tabs { flex: none; display: flex; gap: 2px; padding: 6px 12px 0; border-bottom: 1px solid var(--h-line); background: var(--h-sunk); }
+.opc-help-tabs button { margin-bottom: -1px; padding: 7px 16px 8px; border: 1px solid transparent; border-bottom: 0; border-radius: 8px 8px 0 0; color: var(--h-soft); font-size: 14.5px; white-space: nowrap; }
+.opc-help-tabs button[aria-selected="true"] { border-color: var(--h-line); background: var(--h-panel); color: #fff; font-weight: 650; }
+.opc-help-panel, .opc-help-pane { flex: 1 1 0; min-width: 0; min-height: 0; display: flex; }
+
+/* The kinds tab: the table of contents, and one section's page beside it. A colour names a category of entry, here and there. */
+.opc-help-overlay [data-cat="worker"] { --c: #6fb1ff; }
+.opc-help-overlay [data-cat="forklift"] { --c: #f5a55c; }
+.opc-help-overlay [data-cat="quick-program"] { --c: #5fd39a; }
+.opc-help-overlay [data-cat="program-worker"] { --c: #b79bff; }
+.opc-help-overlay [data-cat="follow-up"] { --c: #f58fb5; }
+.opc-help-overlay [data-cat="ask"] { --c: #4fd0e0; }
+.opc-help-overlay [data-cat="boom"] { --c: #e6c65c; }
+.opc-help-overlay [data-cat="steer"] { --c: #5cc8bb; }
+/* The Seat allocator tab's categories: stated once, stated per program, a correction, a question that changes nothing,
+   a layer, a format, a command. */
+.opc-help-overlay [data-cat="al-once"] { --c: #6fb1ff; }
+.opc-help-overlay [data-cat="al-program"] { --c: #5fd39a; }
+.opc-help-overlay [data-cat="al-correct"] { --c: #f5a55c; }
+.opc-help-overlay [data-cat="al-ask"] { --c: #4fd0e0; }
+.opc-help-overlay [data-cat="al-layer"] { --c: #b79bff; }
+.opc-help-overlay [data-cat="al-format"] { --c: #e6c65c; }
+.opc-help-overlay [data-cat="al-command"] { --c: #5cc8bb; }
+.opc-help-toc { flex: 0 0 244px; overflow-y: auto; padding: 10px 8px 12px; border-right: 1px solid var(--h-line); background: var(--h-sunk); }
+.opc-help-toc-sec { display: flex; flex-direction: column; gap: 1px; width: 100%; padding: 7px 10px; border-radius: 8px; }
+.opc-help-toc-sec b { font-size: 15px; font-weight: 700; }
+.opc-help-toc-sec span { font-size: 12px; color: var(--h-faint); }
+.opc-help-toc-sec:hover { background: rgba(255, 255, 255, .05); }
+.opc-help-toc-sec[aria-current="true"] { background: var(--h-pick); }
+.opc-help-toc-sec.opc-help-aside b { font-size: 14px; font-weight: 600; color: var(--h-soft); }
+.opc-help-toc-sec.opc-help-aside[aria-current="true"] b { color: var(--h-text); }
+/* Doorbells and edge cases come last, under a rule: kept, and out of the way. */
+.opc-help-toc-rule { height: 1px; margin: 8px 6px; background: var(--h-hair); }
+.opc-help-toc-items { display: flex; flex-direction: column; margin: 3px 0 8px 14px; padding-left: 6px; border-left: 1px solid var(--h-hair); }
+.opc-help-toc-item { padding: 3px 8px; border-radius: 6px; font-size: 13px; color: var(--h-soft); }
+.opc-help-toc-item::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 2px; background: var(--c); }
+.opc-help-toc-item.opc-help-small { padding-left: 22px; font-size: 12.5px; color: var(--h-faint); }
+.opc-help-toc-item:hover { background: rgba(255, 255, 255, .06); color: var(--h-text); }
+.opc-help-main { flex: 1 1 auto; min-width: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 0 16px 16px; }
+.opc-help-sec-head { padding: 12px 0 2px; }
+.opc-help-sec-head h2 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; font-size: 19px; font-weight: 750; }
+.opc-help-sec-head h2 span { font-size: 13.5px; font-weight: 400; color: var(--h-faint); }
+.opc-help-sec-head .opc-help-more { margin-top: 6px; max-width: 118ch; }
+.opc-help-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; margin: 10px 0 2px; }
+.opc-help-card { padding: 8px 12px 10px; border: 1px solid var(--h-hair); border-top: 3px solid var(--c); border-radius: 8px; background: var(--h-sunk); }
+.opc-help-card h3 { margin-bottom: 3px; font-size: 14.5px; font-weight: 700; color: var(--c); }
+.opc-help-card .opc-help-more { font-size: 13.5px; color: var(--h-soft); }
+.opc-help-card .opc-help-more + .opc-help-more { margin-top: 4px; }
+/* The column header a wide section's rows line up under: the organizing table's own last two columns, after the prompt. */
+.opc-help-cols { position: sticky; top: 0; z-index: 2; display: grid; grid-template-columns: var(--h-cols); gap: 0 18px; margin-top: 8px; padding: 8px 13px 6px 16px;
+  border-bottom: 1px solid var(--h-line); background: var(--h-panel); }
+.opc-help-group { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; margin: 14px 0 6px; font-size: 12.5px; font-weight: 750; letter-spacing: .08em; text-transform: uppercase; color: var(--c); }
+.opc-help-group span { font-weight: 400; letter-spacing: 0; text-transform: none; color: var(--h-faint); }
+.opc-help-note { margin: 0 0 6px; padding: 7px 12px 7px 16px; border: 1px dashed var(--h-line); border-radius: 8px; font-size: 13.5px; color: var(--h-soft); }
+
+/* An entry: closed, one row (its name, then the three cells); open, the brief, the mechanics, the fine print. */
+.opc-help-entry { margin: 0 0 6px; border: 1px solid var(--h-hair); border-left: 4px solid var(--c); border-radius: 0 8px 8px 0; background: rgba(255, 255, 255, .022); scroll-margin-top: 38px; }
+.opc-help-entry[open] { border-color: var(--h-line); border-left-color: var(--c); background: rgba(255, 255, 255, .04); }
+.opc-help-entry > summary { display: grid; grid-template-columns: var(--h-cols); gap: 4px 18px; align-items: start; padding: 9px 12px; }
+.opc-help-entry > summary:hover { background: rgba(255, 255, 255, .03); }
+.opc-help-name { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; min-width: 0; }
+.opc-help-label { font-size: 15px; font-weight: 700; color: var(--c); }
+.opc-help-label::before { content: "▸"; display: inline-block; width: 1.15em; font-weight: 400; color: var(--h-faint); }
+.opc-help-entry[open] > summary .opc-help-label::before { content: "▾"; }
+.opc-help-cmd, .opc-help-tag { padding-left: 1.3em; font-size: 12.5px; color: var(--h-faint); }
+.opc-help-cmd code { color: var(--h-soft); }
+.opc-help-cell { min-width: 0; font-size: 13.5px; color: var(--h-soft); overflow-wrap: anywhere; }
+.opc-help-entry[open] > summary .opc-help-cell { color: var(--h-text); }
+.opc-help-small .opc-help-label { padding-left: 1.3em; font-size: 13.5px; }
+.opc-help-small .opc-help-cmd, .opc-help-small .opc-help-tag { padding-left: 2.9em; }
+.opc-help-small .opc-help-cell { font-size: 12.5px; }
+.opc-help-ebody { padding: 2px 14px 12px 16px; border-top: 1px dashed var(--h-hair); }
+.opc-help-brief { columns: 2 380px; column-gap: 10px; margin: 10px 0 0; }
+.opc-help-brief[data-blocks="1"] { columns: auto; }
+.opc-help-block { margin: 0 0 10px; padding: 8px 12px 10px; border: 1px solid var(--h-hair); border-radius: 8px; background: var(--h-sunk); break-inside: avoid; }
+.opc-help-brief[data-blocks="1"] .opc-help-block { max-width: 118ch; }
+.opc-help-block h4 { margin-bottom: 4px; font-size: 11.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--c); }
+.opc-help-more { overflow-wrap: anywhere; }
+.opc-help-more + .opc-help-more, .opc-help-list + .opc-help-more { margin-top: 6px; }
+.opc-help-list { padding-left: 18px; }
+.opc-help-list li { margin: 0 0 5px; overflow-wrap: anywhere; }
+.opc-help-list li:last-child { margin-bottom: 0; }
+.opc-help-fields { display: grid; grid-template-columns: minmax(150px, max-content) minmax(0, 1fr); gap: 9px 18px; margin: 4px 0 0; }
+.opc-help-fields dt { font-weight: 650; color: var(--c); }
+.opc-help-fields dd { min-width: 0; max-width: 112ch; overflow-wrap: anywhere; }
+.opc-help-run { padding: 7px 10px; border: 1px solid var(--h-hair); border-radius: 6px; background: var(--h-code); color: #dfe6f2; white-space: pre-wrap; overflow-wrap: anywhere;
+  font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.opc-help-rem { color: var(--h-faint); font-style: italic; }
+.opc-help-fine { margin-top: 12px; padding-top: 7px; border-top: 1px solid var(--h-hair); }
+.opc-help-fine > summary { font-size: 11.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--h-faint); }
+.opc-help-fine > summary::before { content: "▸ "; }
+.opc-help-fine[open] > summary::before { content: "▾ "; }
+.opc-help-fine > summary:hover { color: var(--h-soft); }
+.opc-help-fine :is(.opc-help-more, .opc-help-list) { margin-top: 6px; font-size: 13px; color: var(--h-soft); }
+/* Doorbells and edge cases: a plain table, plain paragraphs, named cases; a worked example between them. */
+.opc-help-table, .opc-help-page > .opc-help-run { margin: 10px 0; }
+.opc-help-text { margin: 10px 0; max-width: 118ch; }
+.opc-help-cases dt { margin-top: 13px; font-weight: 700; }
+.opc-help-cases dd { margin-top: 2px; max-width: 118ch; color: var(--h-soft); overflow-wrap: anywhere; }
+.opc-help-checked { margin: 16px 0 0; font-size: 12px; color: var(--h-faint); }
+
+/* The Glossary tab, and a term wherever it is used: dotted under, its definition on hover or tap. */
+.opc-help-pane.opc-help-glossary { display: block; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 12px 18px 16px; }
+.opc-help-find { display: block; width: min(380px, 100%); margin: 0 0 6px; padding: 7px 10px; border: 1px solid var(--h-line); border-radius: 8px; background: var(--h-sunk); color: var(--h-text); font: inherit; }
+.opc-help-gloss-intro { margin: 0 0 4px; color: var(--h-faint); font-size: 13px; }
+.opc-help-gloss-groups { columns: 3 400px; column-gap: 30px; }
+.opc-help-gloss-group h3 { margin: 12px 0 5px; padding-bottom: 3px; border-bottom: 1px solid var(--h-hair); font-size: 12.5px; font-weight: 750; letter-spacing: .08em; text-transform: uppercase; color: var(--h-accent); break-after: avoid; }
+.opc-help-gloss-term { margin: 0 0 8px; break-inside: avoid; }
+.opc-help-gloss-term dt { font-weight: 700; }
+.opc-help-gloss-term dd { font-size: 13.5px; color: var(--h-soft); overflow-wrap: anywhere; }
+.opc-help-gloss-none { color: var(--h-faint); }
+.opc-help-term { border-bottom: 1px dotted var(--h-faint); cursor: help; }
+.opc-help-term:hover { border-bottom-color: var(--h-accent); }
+.opc-help-tip { position: fixed; z-index: 4; max-width: min(440px, calc(100vw - 12px)); padding: 8px 12px 9px; border: 1px solid #56627a; border-radius: 8px; background: #0f141c;
+  font-size: 13.5px; line-height: 1.45; box-shadow: 0 8px 26px rgba(0, 0, 0, .6); pointer-events: none; }
+.opc-help-tip b { display: block; margin-bottom: 2px; color: var(--h-accent); }
+.opc-help-tip .opc-help-term { border-bottom: 0; }
+
+/* Narrower than a wide desktop: no shared column header; each row's cells sit under its name with their own labels. */
+@media (max-width: 1240px) {
+  .opc-help-cols { display: none; }
+  .opc-help-toc { flex-basis: 204px; }
+  .opc-help-entry { scroll-margin-top: 6px; }
+  .opc-help-entry > summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .opc-help-name { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 3px 10px; }
+  .opc-help-cmd, .opc-help-tag, .opc-help-small .opc-help-cmd, .opc-help-small .opc-help-tag { padding-left: 0; }
+  .opc-help-cell { padding-left: 1.3em; }
+  .opc-help-cell::before, .opc-help-kinds td::before, .opc-help-table td::before { display: block; font-size: 10.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--h-faint); }
+  .opc-help-cell::before { content: attr(data-label); }
+}
+/* A short or narrow window: nothing is pinned but the tabs. The Help scrolls as one, the contents riding along at the left. */
+@media (max-width: 1000px), (max-height: 860px) {
+  .opc-help-body { display: block; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+  .opc-help-glance { max-height: none; overflow: visible; }
+  .opc-help-tabs { position: sticky; top: 0; z-index: 3; }
+  .opc-help-panel, .opc-help-pane.opc-help-glossary { display: block; overflow: visible; }
+  .opc-help-kinds-pane { align-items: flex-start; }
+  .opc-help-toc { position: sticky; top: var(--h-tabs); flex-shrink: 0; max-height: calc(100vh - 150px); border-right: 0; background: none; }
+  .opc-help-main { overflow: visible; border-left: 1px solid var(--h-line); min-height: 60vh; }
+  .opc-help-cols { top: var(--h-tabs); }
+  .opc-help-entry { scroll-margin-top: calc(var(--h-tabs) + 40px); }
+}
+/* Phone: one scrolling column. The organizing table and the doorbell table become cards, a cell under its column's name. */
+@media (max-width: 760px) {
+  .opc-help-overlay { padding: max(6px, env(safe-area-inset-top)) max(6px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-left)); font-size: 15px; }
+  .opc-help-glance-toggle span { display: none; }
+  .opc-help-glance { padding: 8px 9px 9px; }
+  .opc-help-glance-toggle::after { margin-left: auto; }
+  .opc-help-kinds, .opc-help-table, :is(.opc-help-kinds, .opc-help-table) :is(tbody, tr, th, td) { display: block; }
+  :is(.opc-help-kinds, .opc-help-table) thead { display: none; }
+  :is(.opc-help-kinds, .opc-help-table) tr { margin: 0 0 8px; border: 1px solid var(--h-line); border-radius: 8px; overflow: hidden; }
+  :is(.opc-help-kinds, .opc-help-table) :is(th, td) { padding: 6px 10px; border: 0; border-top: 1px solid var(--h-hair); font-size: 14px; }
+  :is(.opc-help-kinds, .opc-help-table) tr > :first-child { border-top: 0; background: var(--h-sunk); }
+  .opc-help-kinds td::before, .opc-help-table td::before { content: attr(data-label); }
+  .opc-help-table tr > td:first-child { font-weight: 650; }
+  .opc-help-table tr > td:first-child::before { content: none; }
+  .opc-help-box:not([data-tab="glossary"]) .opc-help-here > .opc-help-kind { box-shadow: inset 4px 0 0 var(--h-accent); }
+  .opc-help-why { display: block; }
+  .opc-help-why h3 { padding: 0 0 3px; }
+  .opc-help-why ul { padding-left: 18px; }
+  .opc-help-why li { font-size: 14px; }
+  /* More tabs than the screen is wide: the row scrolls sideways, like the contents under it. */
+  .opc-help-tabs { padding: 6px 8px 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+  .opc-help-tabs button { flex: none; padding: 7px 10px 8px; }
+  .opc-help-pane { display: block; }
+  .opc-help-toc { position: static; display: flex; gap: 6px; max-height: none; overflow-x: auto; scrollbar-width: none; padding: 8px 9px; border-bottom: 1px solid var(--h-line); }
+  .opc-help-toc-items, .opc-help-toc-rule { display: none; }
+  .opc-help-toc .opc-help-toc-sec { flex: none; width: auto; margin: 0; padding: 6px 12px; border: 1px solid var(--h-line); border-radius: 999px; white-space: nowrap; }
+  .opc-help-toc-sec b, .opc-help-toc-sec.opc-help-aside b { font-size: 14px; }
+  .opc-help-toc-sec span { display: none; }
+  .opc-help-main { min-height: 0; padding: 0 9px 14px; border-left: 0; }
+  .opc-help-entry { scroll-margin-top: calc(var(--h-tabs) + 6px); }
+  .opc-help-entry > summary { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 9px 10px; }
+  .opc-help-cell, .opc-help-small .opc-help-cell { padding-left: 0; font-size: 14px; }
+  .opc-help-ebody { padding: 2px 10px 12px; }
+  .opc-help-fields { grid-template-columns: minmax(0, 1fr); gap: 1px; }
+  .opc-help-fields dd { margin-bottom: 9px; }
+  .opc-help-pane.opc-help-glossary { padding: 10px 9px 14px; }
+  .opc-help-gloss-groups { columns: auto; }
+  .opc-help-tip { font-size: 14px; }
+}
+/* /m: the ? at the end of the top row, after ☀ (m.html #m-top), sized and coloured like it. */
+#m-help { flex: 0 0 40px; padding: 0; display: grid; place-items: center; border-color: var(--line, #394254); border-radius: 10px;
+  background: #1b212c; color: var(--dim, #b8c2d4); font-size: 19px; font-weight: 700; line-height: 1; }
+#m-help[aria-expanded="true"] { border-color: #8fb8ff; color: #fff; }

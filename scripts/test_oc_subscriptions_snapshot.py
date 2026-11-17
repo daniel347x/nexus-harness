@@ -25,6 +25,7 @@ def no_native_or_network(monkeypatch, tmp_path):
     monkeypatch.setattr(claude_native, "account_labels", lambda: [])
     monkeypatch.setattr(claude_native, "selected_account", lambda: {"label": "home", "epoch": 1, "identity": "native"})
     monkeypatch.setattr(chatgpt_accounts, "load_registry", lambda: {})
+    monkeypatch.setenv("OC_USAGE_DB", str(tmp_path / "absent-usage.sqlite"))  # pace reads no real database
     monkeypatch.setattr(oc_usage, "CLAUDE_CACHE_DIR", tmp_path / "claude-cache")
 
 

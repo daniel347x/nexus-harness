@@ -5,6 +5,8 @@ import asyncio
 import copy
 import io
 import json
+import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +16,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_view as V
+import oc_view_cache as C
 import oc_view_now as N
 import oc_view_summary as S
 import oc_view_run as R
@@ -22,6 +25,9 @@ from test_oc_view_now import Cards, assistant, card, session
 NOW = 1_800_000_000_000
 HOUR = 3_600_000
 REAL_INVENTORY = N.window_inventory
+REAL_OBSERVE = R.observe
+TWINS = ("OC_VIEW_ANSWER_AGENT", "OC_VIEW_RESEARCH_AGENT", "OC_VIEW_HELPER_AGENT", "OC_VIEW_COMBINER_MODEL",
+         "OC_VIEW_CHECK_MODEL", "OC_VIEW_NO_CHINESE", "OC_ASK_CHECK_MODEL")
 
 
 def args(**values):
@@ -42,7 +48,8 @@ def world(monkeypatch, tmp_path):
 
     data = SimpleNamespace(sessions=[], status={}, status_ok=True, claude=[], claude_status={}, claude_ok=True,
                            cards={}, pins={}, seals={}, histories={}, records=[], reads=[], writer_calls=[],
-                           completed_accounts={}, summary_notes=[], summary_status=None, observations=[])
+                           completed_accounts={}, summary_notes=[], summary_status=None, observations=[],
+                           tool_observations=[], tool_prompts=[], history={}, roots={}, history_note=None)
 
     def db(where, params):
         data.reads.append((where, params))
@@ -67,9 +74,11 @@ def world(monkeypatch, tmp_path):
                 "seconds": 3.2, "usage": {"input_tokens": 10, "output_tokens": 5}}
 
     def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
-                research_agent=None):
+                research_agent=None, standalone=False, no_chinese=False, **tool):
         """Project pre-completed fake background work; lifecycle behavior is tested in test_oc_view_run."""
         data.observations.append((row.handle, hint, mode, refresh, json_mode, research_agent))
+        if tool:  # --tools: the size's numbers and the overrides, as summarize_rows resolved them
+            data.tool_observations.append({**tool, "research_agent": research_agent, "no_chinese": no_chinese})
         if data.summary_status:
             return S.summary_result(data.summary_status, model=model, effort=effort, error="Fixture account unavailable")
         effective = hint if hint and hint.strip() else None
@@ -78,7 +87,14 @@ def world(monkeypatch, tmp_path):
             return {**data.completed_accounts[key], "cached": True, "notes": data.summary_notes}
         prompt = S.build_prompt({"handle": row.handle, "title": row.title, "text": "Fixture source evidence", "coverage": {}},
                                 card=row.card, hint=hint, now=N.time.time())
-        result = S.summarize_one(prompt, model, effort, hint=hint)
+        if mode == "tools":
+            # A question is a tool question ([ap:UZA2ED] §4): its answering agent is faked; the sealed writer never sees it.
+            data.tool_prompts.append(prompt)
+            result = {"status": "ready", "error": None, "text": "FOR: Fixture tool answer.", "at": N.time.time(),
+                      "cached": False, "model": "claude-opus-5-5", "effort": "xhigh", "seconds": 60,
+                      "usage": {"input_tokens": 20, "output_tokens": 7}, "mode": "tools"}
+        else:
+            result = S.summarize_one(prompt, model, effort)
         data.completed_accounts[key] = result
         return {**result, "notes": data.summary_notes}
 
@@ -99,6 +115,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(program_cards, "ProgramCards", lambda: Cards(data.cards))
     monkeypatch.setattr(oc_pins.SessionPins, "all", lambda self: data.pins)
     monkeypatch.setattr(oc_seal_ledger, "read", lambda: data.seals)
+    monkeypatch.setattr(N, "history_sources", lambda: (copy.deepcopy(data.history), data.roots, data.history_note))
     monkeypatch.setattr(N, "newest_messages", newest)
     monkeypatch.setattr(N, "mark_relays", lambda rows: None)
     monkeypatch.setattr(oc_relay_marker, "relay_footer", lambda *a: [])
@@ -106,6 +123,9 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(S, "quota_check", lambda: (None, "Fixture Max quota"))
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
     monkeypatch.setattr(R, "observe", observe)
+    monkeypatch.setattr(V, "boom_seat_caller", lambda *a, **kw: None)  # no live identity read: not a boom seat
+    for twin in TWINS:
+        monkeypatch.delenv(twin, raising=False)
     return data
 
 
@@ -392,7 +412,7 @@ def test_json_core_exception_has_one_error_envelope(world, monkeypatch, capsys):
     assert wire["status"] == "error" and wire["entries"] == [] and "Fixture core unavailable" in wire["error"]
 
 
-@pytest.mark.parametrize("argv", [["--json", "AAAAAA"], ["--json", "--running"], ["--json", "--recent", "0"],
+@pytest.mark.parametrize("argv", [["--json", "AAAAAA"], ["--json", "--running", "--records"], ["--json", "--recent", "0"],
                                   ["--json", "--r", "2"], ["--json", "--sid", "ses_fixture"], ["--json", "--title", "Fixture"],
                                   ["--json", "--verify-programs"], ["--json", "--detail"], ["--json", "--modal", "all"],
                                   ["--json", "--since", "soon"], ["--json", "--records", "--no-workflowy"]])
@@ -434,12 +454,14 @@ def test_summary_snapshot_age_and_messages_do_not_rewrite_cached_account(world, 
 
 
 @pytest.mark.parametrize("machine", [False, True])
-@pytest.mark.parametrize("programs", [[], ["AAAAAA"]])
 @pytest.mark.parametrize("source", ["inline", "file", "stdin"])
-def test_hint_production_route_focuses_only_the_summary_without_changing_v1(world, capsys, monkeypatch, tmp_path,
-                                                                          machine, programs, source):
+def test_a_question_is_a_tool_question_at_the_default_size_without_changing_v1(world, capsys, monkeypatch, tmp_path,
+                                                                             machine, source):
+    """[ap:UZA2ED] §4, one boom, look or ask: `-v --hint` (or --hint-file) without --tools answers in tool mode at the
+    default size, --json -v included (the App's future question box needs only `hint`); the sealed writer never
+    sees a question, and the frozen v1 envelope is unchanged."""
     populated(world)
-    hint = "What needs my decision?"
+    hint = "Why did unit 3 change its approach?"
     if source == "inline":
         focus = ["--hint", hint]
     elif source == "file":
@@ -449,15 +471,15 @@ def test_hint_production_route_focuses_only_the_summary_without_changing_v1(worl
     else:
         monkeypatch.setattr(sys, "stdin", io.StringIO(hint + "\n\n"))
         focus = ["--hint-file", "-"]
-    argv = (["--json"] if machine else []) + ["-v", *programs, *focus]
+    argv = (["--json"] if machine else []) + ["-v", "AAAAAA", *focus]
     with pytest.raises(SystemExit) as raised:
         V.main(argv)
     output = capsys.readouterr()
-    assert raised.value.code == 0 and len(world.writer_calls) == (1 if programs else 2)
-    for system, prompt, model, effort, limit in world.writer_calls:
-        assert system == S.SYSTEM + S.FOCUS_SYSTEM
-        assert '## Dan\'s summary focus (JSON string)\n"What needs my decision?"' in prompt
-        assert model == "claude-opus-5-5" and effort == "high" and limit == 180
+    assert raised.value.code == 0 and not world.writer_calls
+    assert [(x[0], x[1], x[2]) for x in world.observations] == [("[ap:AAAAAA]", hint, "tools")]
+    assert world.tool_observations[0]["tools"] == C.tool_numbers(None) == C.tool_numbers("large")
+    assert {name: world.tool_observations[0][name] for name in TOOL_DEFAULTS} == TOOL_DEFAULTS
+    assert '## Dan\'s summary focus (JSON string)\n"Why did unit 3 change its approach?"' in world.tool_prompts[0]
     if machine:
         wire = json.loads(output.out)
         assert wire["schemaVersion"] == 1 and output.out.count("\n") == 1
@@ -466,14 +488,28 @@ def test_hint_production_route_focuses_only_the_summary_without_changing_v1(worl
                 assert {"status", "text", "at", "cached", "model", "effort", "seconds", "usage", "error"} <= set(entry["detail"]["summary"])
                 assert entry["detail"]["summary"]["status"] == "ready"
     else:
-        assert "FOR: Fixture purpose." in output.out and "🧭 Summary" in output.out
+        assert "FOR: Fixture tool answer." in output.out
+
+
+def test_a_question_without_tools_takes_its_overrides_and_the_standing_account_keeps_the_sealed_writer(world, capsys):
+    populated(world)
+    code, _err, seen, _wire = tool_view(world, capsys, "-v", "AAAAAA", "--hint", TOOL_Q, "--answer-agent",
+                                        "quick-opus55-max", "--check-model", "claude-haiku-5-5:max")
+    assert code == 0 and seen["tools"] == C.tool_numbers(None) and not world.writer_calls
+    assert (seen["answer_agent"], seen["check_model"]) == ("quick-opus55-max", "claude-haiku-5-5:max")
+    # With no question, -v is the standing account on the sealed writer, exactly as before.
+    code, _err, seen, wire = tool_view(world, capsys, "-v", "AAAAAA", "--summary-model", "claude-opus-5-5:medium")
+    assert code == 0 and seen is None and world.observations[-1][1:3] == (None, "summary")
+    assert [(call[2], call[3]) for call in world.writer_calls] == [("claude-opus-5-5", "medium")]
+    assert world.writer_calls[0][0] == S.SYSTEM and wire["entries"][0]["detail"]["summary"]["effort"] == "medium"
 
 
 @pytest.mark.parametrize("source", ["file", "stdin"])
 @pytest.mark.parametrize("text,expected", [
     ('Focus on 📇 Owed.\nNow: what changed?\n\n', 'Focus on 📇 Owed.\nNow: what changed?'),
     (" \t\nKeep trailing spaces \t \n\n", " \t\nKeep trailing spaces \t "),
-    ("one\r\ntwo\r\n", "one\r\ntwo\r"),
+    ("one\r\ntwo\r\n", "one\ntwo"),  # one normalization: CR line endings become LF
+    ("one\rtwo\r", "one\ntwo"),
     ("Question\u2028Now: focus\u2029\n", "Question\u2028Now: focus\u2029"),
     ("", ""),
     (" \t\n\n", " \t"),
@@ -492,13 +528,16 @@ def test_file_and_stdin_hints_reuse_the_inline_prompt_and_cache(world, capsys, m
         summaries.append(json.loads(capsys.readouterr().out)["entries"][0]["detail"]["summary"])
     first, cached = summaries
     assert not first["cached"] and cached == {**first, "cached": True}
-    assert len(world.writer_calls) == 1 and len(world.completed_accounts) == 1
-    system, prompt, *_ = world.writer_calls[0]
-    assert system == (S.SYSTEM + S.FOCUS_SYSTEM if expected.strip() else S.SYSTEM)
-    if expected.strip():
+    assert len(world.completed_accounts) == 1
+    if expected.strip():  # a question: one tool question, whichever way its words arrived; never the sealed writer
+        assert not world.writer_calls and len(world.tool_prompts) == 1
+        assert {x[2] for x in world.observations} == {"tools"}
+        prompt = world.tool_prompts[0]
         assert json.loads(prompt.rsplit("\n\n## Dan's summary focus (JSON string)\n", 1)[1]) == expected
-    else:
-        assert "## Dan's summary focus" not in prompt
+    else:  # blank is no question: the standing account, on the sealed writer
+        assert len(world.writer_calls) == 1 and not world.tool_prompts
+        system, prompt, *_ = world.writer_calls[0]
+        assert system == S.SYSTEM and "## Dan's summary focus" not in prompt
 
 
 @pytest.mark.parametrize("options", [[], ["-v", "--no-summary"]])
@@ -594,11 +633,11 @@ def test_hinted_json_and_plain_json_reuse_only_their_own_summaries(world):
     original = build(**options)
     hinted = build(**options, hint="Question A")
     changed_hint = build(**options, hint="Question B")
-    assert len(world.writer_calls) == 3
+    assert len(world.writer_calls) == 1 and len(world.tool_prompts) == 2  # the standing account; two tool questions
     for extra in ({}, {"hint": "Question A"}, {"hint": "Question B"}):
         result = N.snapshot_wire(build(**options, **extra))["entries"][0]["detail"]["summary"]
         assert result["cached"] and result["at"] == NOW
-    assert len(world.writer_calls) == 3
+    assert len(world.writer_calls) == 1 and len(world.tool_prompts) == 2
     assert original.details["[ap:AAAAAA]"].summary["cached"] is False
     assert hinted.details["[ap:AAAAAA]"].summary["cached"] is False
     assert changed_hint.details["[ap:AAAAAA]"].summary["cached"] is False
@@ -679,31 +718,43 @@ def test_help_advertises_the_summary_default(capsys):
     assert raised.value.code == 0 and S.DEFAULT_MODEL == "claude-opus-5-5:high"
     assert S.DEFAULT_MODEL in output.out and not output.err
     assert "--hint-file PATH" in output.out and "UTF-8" in output.out and "stdin" in output.out
-    assert "--research" in output.out and "--research-agent" in output.out and "quick-grok47sub-high" in output.out
+    words = " ".join(output.out.split()).replace("quick- ", "quick-").replace("claude- ", "claude-")  # argparse wraps at -
+    assert "--research-agent" in output.out and "quick-grok47sub-high" in words and "quick-grok47sub-xhigh" in words
+    assert not re.search(r"--research(?!-agent)", output.out)  # [ap:GMOCN3] §12: --research is gone
+    assert "--tools [SIZE]" in output.out and "small (60K), medium (150K), large (250K, the default)" in words
+    for flag in ("--answer-agent AGENT", "--helper-agent AGENT", "--combiner-model MODEL[:EFFORT]",
+                 "--check-model MODEL[:EFFORT]"):
+        assert flag in output.out
+    assert "quick-opus55-xhigh" in words and "claude-opus-5-5:xhigh" in words and "claude-haiku-5-5:xhigh" in words
+    assert "--wait SECONDS" in output.out and "--wait-on RUN" in output.out
     assert "--refresh" in output.out and "one hour" in " ".join(output.out.split())
+    assert "--standalone" in output.out and "follow-up thread" in " ".join(output.out.split())
 
 
-def test_research_implies_verbose_and_preserves_named_any_age_and_order(world, capsys):
+def test_research_is_an_ordinary_argparse_error_never_a_research_agent(world, capsys):
+    """[ap:GMOCN3] §12: no alias and no warning; argparse's own prefix rule would have read it as --research-agent."""
     populated(world)
-    with pytest.raises(SystemExit) as raised:
-        V.main(["--json", "--research", "BBBBBB", "AAAAAA", "--hint", "A real question"])
-    wire = json.loads(capsys.readouterr().out)
-    assert raised.value.code == 0 and wire["schemaVersion"] == 1 and wire["mode"] == "program"
-    assert [e["handle"] for e in wire["entries"]] == ["[ap:BBBBBB]", "[ap:AAAAAA]"]
-    assert all(x[2] == "research" for x in world.observations)
-
-
-@pytest.mark.parametrize("argv", [["--json", "--refresh"], ["--json", "--research", "--no-summary", "AAAAAA"]])
-def test_refresh_compact_and_disabled_research_start_no_hidden_account_work(world, capsys, argv):
-    populated(world)
-    with pytest.raises(SystemExit):
-        V.main(argv)
-    json.loads(capsys.readouterr().out)
+    for argv in (["AAAAAA", "--research"], ["--research", "AAAAAA", "-v", "--hint", "A question"]):
+        with pytest.raises(SystemExit) as raised:
+            V.main(argv)
+        output = capsys.readouterr()
+        assert raised.value.code == 2 and "error: unrecognized arguments: --research" in output.err and not output.out
     assert not world.observations and not world.writer_calls
 
 
-@pytest.mark.parametrize("argv", [["--research", "--running"], ["--research", "--sid", "ses_old"],
-                                  ["--refresh", "--recent", "1"], ["--refresh", "AAAAAA"]])
+@pytest.mark.parametrize("argv", [["--json", "--refresh"], ["--json", "AAAAAA", "--tools", "--no-summary"],
+                                  ["--json", "-v", "--tools", "--no-summary"]])
+def test_refresh_compact_and_disabled_tools_start_no_hidden_account_work(world, capsys, argv):
+    populated(world)  # --no-summary wins over --tools: nothing runs, and nothing is refused
+    with pytest.raises(SystemExit) as raised:
+        V.main(argv)
+    json.loads(capsys.readouterr().out)
+    assert raised.value.code == 0 and not world.observations and not world.writer_calls
+
+
+@pytest.mark.parametrize("argv", [["--tools", "--running"], ["--tools", "--sid", "ses_old"],
+                                  ["AAAAAA", "--tools", "--hint", "Q", "--running"],
+                                  ["--refresh", "--recent", "1"], ["--refresh", "AAAAAA"], ["--standalone", "AAAAAA"]])
 def test_new_summary_options_do_not_extend_classic_selectors(world, capsys, argv):
     with pytest.raises(SystemExit) as raised:
         V.main(argv)
@@ -756,3 +807,505 @@ def test_starred_beyond_order_is_preserved_and_not_promoted_into_entries(world):
 @pytest.mark.parametrize("value", [None, 0, -1, float("nan"), float("inf"), True])
 def test_unknown_wire_clocks_are_null(world, value):
     assert N.wire_time(value) is None and N.wire_time(value, seconds=True) is None
+
+
+def _pending_then_ready(calls):
+    def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
+                research_agent=None, standalone=False, no_chinese=False, **tool):
+        calls.append({"hint": hint, "json_mode": json_mode, "refresh": refresh, "standalone": standalone,
+                      **({"no_chinese": True} if no_chinese else {}),
+                      **({"mode": mode, "research_agent": research_agent, "tool": tool} if tool else {})})
+        if len(calls) == 1:
+            return {**S.summary_result("skipped", model=model, effort=effort,
+                                       error="The first account is being prepared in the background."),
+                    "update": {"runId": "run-1", "program": "program-uuid", "state": "gathering", "kind": "focus"},
+                    "cache": {"focusMatched": None}}
+        return {"status": "ready", "text": "FOR: The finished answer.", "at": NOW / 1000, "cached": True,
+                "model": model, "effort": effort, "seconds": 1, "usage": {}, "error": None,
+                "cache": {"focusMatched": True}}
+    return observe
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_wait_returns_the_finished_account_or_exits_2_with_one_wait_on_line(world, capsys, monkeypatch, finished):
+    populated(world)
+    calls, waited = [], []
+    monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: waited.append((pending, seconds)) or
+                        ([] if finished else pending))
+    with pytest.raises(SystemExit) as raised:
+        V.main(["-v", "AAAAAA", "--hint", "What now?", "--wait", "30"])
+    out = capsys.readouterr().out
+    assert waited == [([("program-uuid", "run-1")], 30)]
+    assert {name: calls[0][name] for name in ("hint", "json_mode", "refresh", "standalone")} == {
+        "hint": "What now?", "json_mode": True, "refresh": False, "standalone": False}  # a waiting caller needs no marker AP
+    assert calls[0]["mode"] == "tools" and calls[0]["tool"]["tools"] == C.tool_numbers(None)  # a question: tool mode
+    if finished:
+        assert raised.value.code == 0 and len(calls) == 2 and "The finished answer." in out
+        assert "--wait-on" not in out
+    else:
+        assert raised.value.code == 2 and len(calls) == 1
+        lines = [line for line in out.splitlines() if "--wait-on run-1 --wait 30" in line]
+        assert len(lines) == 1 and "never resending the question" in lines[0]
+
+
+def test_wait_on_resumes_the_build_without_resending_the_question(world, capsys, monkeypatch):
+    populated(world)
+    calls = [None]  # the first observation already happened in the earlier call
+    monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
+    monkeypatch.setattr(R, "find_run", lambda run_id, **kw: {"runId": run_id, "program": "program-uuid",
+                                                            "target": "AAAAAA", "hint": "What now?"})
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: [])
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--wait-on", "run-1"])
+    # A sealed question's receipt from before (no tool numbers): its second look asks the words in tool mode.
+    assert raised.value.code == 0 and calls[1]["hint"] == "What now?" and calls[1]["mode"] == "tools"
+    assert "The finished answer." in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        V.main(["--wait-on", "run-1", "AAAAAA"])
+    assert "give no program, question or --refresh" in capsys.readouterr().err
+
+
+def test_standalone_reaches_observe_and_wait_on_restores_it_from_the_receipt(world, capsys, monkeypatch):
+    populated(world)
+    calls = []
+    monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: [])
+    with pytest.raises(SystemExit) as raised:
+        V.main(["-v", "AAAAAA", "--standalone", "--hint", "An agent's question", "--wait", "30"])
+    assert raised.value.code == 0 and [call["standalone"] for call in calls] == [True, True]
+    calls[:] = [None]
+    monkeypatch.setattr(R, "find_run", lambda run_id, **kw: {"runId": run_id, "program": "program-uuid", "target": "AAAAAA",
+                                                            "hint": "An agent's question", "standalone": True})
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--wait-on", "run-1"])
+    assert raised.value.code == 0 and calls[1]["standalone"] is True
+    capsys.readouterr()
+
+
+def test_no_chinese_reaches_observe_and_wait_on_restores_it_from_the_receipt(world, capsys, monkeypatch):
+    populated(world)
+    calls = []
+    monkeypatch.delenv("OC_VIEW_NO_CHINESE", raising=False)
+    monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: [])
+    with pytest.raises(SystemExit) as raised:
+        V.main(["-v", "AAAAAA", "--no-chinese", "--hint", "A question", "--wait", "30"])
+    assert raised.value.code == 0 and [call.get("no_chinese") for call in calls] == [True, True]
+    calls[:] = [None]
+    monkeypatch.setattr(R, "find_run", lambda run_id, **kw: {"runId": run_id, "program": "program-uuid", "target": "AAAAAA",
+                                                            "hint": "A question", "noChinese": True})
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--wait-on", "run-1"])
+    assert raised.value.code == 0 and calls[1]["no_chinese"] is True
+    capsys.readouterr()
+
+
+def test_a_ready_requested_account_returns_at_once_with_wait(world, capsys, monkeypatch):
+    populated(world)
+    monkeypatch.setattr(R, "wait_runs", lambda *a, **kw: pytest.fail("A cached answer needs no wait"))
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--json", "-v", "AAAAAA", "--wait", "540"])
+    assert raised.value.code == 0
+
+
+def _transcript(directory, *entries):
+    path = directory / "manager.jsonl"
+    path.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+    return path
+
+
+def _bash(call_id, command, background=None, *, sidechain=False):
+    inputs = {"command": command, **({"run_in_background": background} if background is not None else {})}
+    return {"type": "assistant", "isSidechain": sidechain,
+            "message": {"content": [{"type": "tool_use", "id": call_id, "name": "Bash", "input": inputs}]}}
+
+
+def _answered(call_id):
+    return {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": call_id, "content": "…"}]}}
+
+
+BOOM = "bash /x/oc.sh view \"[ap:PROG]\" -v --hint-file - --wait 540 <<'EOF'\nWhat's left for me?\nEOF"
+BOOM_ARGV = ["[ap:PROG]", "-v", "--hint-file", "-", "--wait", "540"]
+
+
+def test_own_call_background_reads_the_managers_own_unanswered_call(tmp_path):
+    def seen(*entries, argv=BOOM_ARGV):
+        return N.own_call_background(_transcript(tmp_path, *entries), argv)
+    assert seen(_bash("a", BOOM, True)) is True
+    assert seen(_bash("a", BOOM)) is False               # the heredoc's apostrophe line is skipped, not fatal
+    assert seen(_bash("a", BOOM), _answered("a")) is None   # an earlier foreground call: this one is not written yet
+    assert seen(_bash("a", BOOM, True), _answered("a"), _bash("b", BOOM)) is False   # the newest is this call
+    assert seen(_bash("a", BOOM, sidechain=True)) is None   # a native subagent's call is not the Manager's
+    assert seen(_bash("a", BOOM), argv=["[ap:OTHER]", "-v"]) is None
+
+
+MANAGER_ENV = {"CC_CONTEXT_EXECUTION_ID": "cc-00000000-0000-0000-0000-000000000000"}
+
+
+def test_manager_call_flags_only_a_managers_own_foreground_wait(tmp_path):
+    def call(wait, transcript, role="Manager", **kw):
+        state = lambda eid: {"role": role, "first_launched_at": 1.0,  # noqa: E731
+                             "native_transcript_path_expected": str(transcript)}
+        return N.manager_call(wait, argv=BOOM_ARGV, env=MANAGER_ENV, runtime="claude", claude_state=state,
+                              sleep=lambda s: None, **kw)
+    foreground = _transcript(tmp_path, _bash("a", BOOM))
+    assert call(540, foreground) == {"runtime": "claude", "foreground": True}
+    assert call(30, foreground) == {"runtime": "claude", "foreground": False}   # already short: nothing to look up
+    assert call(540, foreground, role="worker") is None                         # a fork boom, a Conductor, a worker
+    (tmp_path / "bg").mkdir()
+    assert call(540, _transcript(tmp_path / "bg", _bash("a", BOOM, True)))["foreground"] is False
+    (tmp_path / "unseen").mkdir()
+    assert call(540, _transcript(tmp_path / "unseen"), seen_s=0)["foreground"] is False
+    assert call(540, tmp_path / "missing.jsonl")["foreground"] is False         # unreadable: the wait as asked
+    assert N.manager_call(540, env={}, runtime="claude", claude_state=lambda e: pytest.fail("not a host launch")) is None
+
+
+def test_manager_call_reads_an_opencode_managers_shell():
+    session = lambda sid: {"id": sid, "agent": "manager", "time": {"created": 1000}}  # noqa: E731
+    env = {"OPENCODE_SESSION_ID": "ses_manager"}
+    for seen, foreground in ((False, True), (True, False), (None, False)):
+        assert N.manager_call(540, env=env, runtime="opencode", opencode_session=session, seen_s=0,
+                              opencode_shell=lambda s: seen, sleep=lambda s: None) == {"runtime": "opencode",
+                                                                                       "foreground": foreground}
+
+    def down(session):
+        raise RuntimeError("OpenCode is restarting")
+    assert N.manager_call(540, env=env, runtime="opencode", opencode_session=session,
+                          opencode_shell=down)["foreground"] is False
+
+
+def test_rewait_line_tells_a_manager_to_wait_again_in_the_background():
+    plain = N.rewait_line("Still building", "bash oc.sh view --wait-on run-1", 540)
+    assert "`bash oc.sh view --wait-on run-1 --wait 540` (exit 2 again: rerun the same line)" in plain
+    assert "never resending the question" in plain and "A Manager never waits in its foreground" in plain
+    assert "--wait 3000" in plain
+    capped = N.rewait_line("Still building", "bash oc.sh view --wait-on run-1", 30, {"runtime": "claude", "foreground": True})
+    assert "start `bash oc.sh view --wait-on run-1 --wait 3000` with Bash run_in_background: true and timeout: 3600000" in capped
+    assert "stops at 30 s" in capped and "answer Dan meanwhile" in capped and "again in the background" in capped
+    shell = N.rewait_line("Still searching", "bash oc.sh view --wait-on find-1", 3000, {"runtime": "opencode", "foreground": False})
+    assert "with the shell tool's background: true" in shell and "stops at" not in shell
+
+
+def test_a_managers_foreground_wait_stops_early_and_says_background(world, capsys, monkeypatch):
+    populated(world)
+    calls, waited, asked = [], [], []
+    monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: waited.append(seconds) or pending)
+    monkeypatch.setattr(N, "manager_call", lambda wait, **kw: asked.append(wait) or {"runtime": "claude", "foreground": True})
+    with pytest.raises(SystemExit) as raised:
+        V.main(["-v", "AAAAAA", "--hint", "What now?", "--wait", "540"])
+    line = next(line for line in capsys.readouterr().out.splitlines() if "--wait-on run-1" in line)
+    assert raised.value.code == 2 and asked == [540] and waited == [30]
+    assert "--wait-on run-1 --wait 3000` with Bash run_in_background: true" in line and "stops at 30 s" in line
+
+
+def test_json_callers_are_never_checked_for_a_manager(world, capsys, monkeypatch):
+    populated(world)
+    monkeypatch.setattr(R, "observe", _pending_then_ready([]))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: pending)
+    monkeypatch.setattr(N, "manager_call", lambda *a, **kw: pytest.fail("the App's JSON contract is unchanged"))
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--json", "-v", "AAAAAA", "--hint", "What now?", "--wait", "540"])
+    assert raised.value.code == 2 and "--wait-on run-1 --wait 540" in capsys.readouterr().err
+
+
+DAY = 24 * HOUR
+
+
+def trimmed_history(world):
+    """History's units: Claude-visible GGGGGG and OpenCode-only DDDDDD trimmed inside 30 days, EEEEEE trimmed
+    before it, HHHHHH active with live conversations; root titles from --find's cache for DDDDDD only."""
+    def unit(last, conversations, trimmed, title):
+        return {"first": last - DAY, "last": last, "conversations": conversations, "trimmed": trimmed,
+                "sealedAt": last + HOUR, "seal": "[ap:SEAL01]", "title": title, "ms": "250"}
+    world.history = {"GGGGGG": unit(NOW - 20 * DAY, 2, 2, "Gamma, the Conductor's title"),
+                     "DDDDDD": unit(NOW - 10 * DAY, 3, 3, "PROGRAM · Delta, cropped Conductor ti"),
+                     "EEEEEE": unit(NOW - 40 * DAY, 4, 4, "Epsilon"),
+                     "HHHHHH": unit(NOW - 5 * DAY, 2, 0, "Eta, live but quiet")}
+    world.roots = {"DDDDDD": {"title": "Delta: the whole root title", "kind": "quick", "archived": True, "ms": "250"}}
+    world.claude = [session("cc-gamma-seat", "worker seat", NOW - 20 * DAY + 5 * HOUR, program="[ap:GGGGGG]", kind="seat")]
+    world.claude[0]["time"]["created"] = NOW - 20 * DAY - HOUR
+    return world
+
+
+def test_trimmed_programs_keep_their_rows_and_real_names_in_any_window(world):
+    trimmed_history(populated(world))
+    assert "[ap:DDDDDD]" not in [e["handle"] for e in N.snapshot_wire(build(all=True))["entries"]]
+    snapshot = build(since="30d", all=True)
+    wire = N.snapshot_wire(snapshot)
+    entries = {e["handle"]: e for e in wire["entries"]}
+    assert "[ap:EEEEEE]" not in entries and "[ap:HHHHHH]" not in entries   # outside the window · not trimmed
+    delta, gamma = entries["[ap:DDDDDD]"], entries["[ap:GGGGGG]"]
+    assert (delta["title"], delta["group"], delta["reason"], delta["sealed"]) == (
+        "Delta: the whole root title", "finished", "sealed completed", "completed")
+    assert delta["updatedAt"] == NOW - 10 * DAY and delta["lead"] is None and delta["markers"] == [N.TRIMMED]
+    assert (gamma["title"], gamma["markers"]) == ("Gamma, the Conductor's title", [N.TRIMMED])
+    assert entries["[ap:AAAAAA]"]["markers"] == [] and wire["status"] == "ok"
+    assert set(delta) == {"kind", "handle", "title", "group", "reason", "updatedAt", "sealed", "owed", "markers",
+                          "busyCount", "lead", "card", "detail"}
+    assert wire["counts"]["finished"] == 14 and not world.writer_calls
+    handles = [e["handle"] for e in wire["entries"]]
+    assert handles.index("[ap:DDDDDD]") < handles.index("[ap:GGGGGG]")   # newest activity first among the finished
+    line = next(l for l in N.render_now(snapshot) if "[ap:DDDDDD]" in l)
+    assert line.startswith("✓ [ap:DDDDDD] Delta: the whole root title · sealed completed · last active 10d · " + N.TRIMMED)
+
+
+def test_a_busy_or_resumed_program_is_never_marked_trimmed(world):
+    trimmed_history(populated(world))
+    world.claude.append(session("cc-gamma-new", "worker seat", NOW - HOUR, program="[ap:GGGGGG]", kind="seat"))
+    gamma = next(e for e in N.snapshot_wire(build(since="30d", all=True))["entries"] if e["handle"] == "[ap:GGGGGG]")
+    assert gamma["markers"] == [] and gamma["title"] == "Gamma, the Conductor's title"
+    world.claude.pop()
+    world.claude_status = {"cc-gamma-seat": "busy"}
+    gamma = next(e for e in N.snapshot_wire(build(since="30d", all=True))["entries"] if e["handle"] == "[ap:GGGGGG]")
+    assert gamma["group"] == "running" and gamma["markers"] == []
+
+
+def test_a_named_trimmed_program_gets_its_name_mark_and_last_activity(world):
+    trimmed_history(populated(world))
+    snapshot = build(program=["DDDDDD"], verbose=True, summary=False)
+    entry = N.snapshot_wire(snapshot)["entries"][0]
+    assert (entry["title"], entry["markers"], entry["updatedAt"]) == ("Delta: the whole root title", [N.TRIMMED], NOW - 10 * DAY)
+    assert N.TRIMMED in "\n".join(N.render_now(snapshot))
+
+
+def test_unreadable_history_is_one_note_never_a_failure(world):
+    populated(world)
+    world.history_note = "History unavailable (fixture): trimmed programs left out"
+    wire = N.snapshot_wire(build(since="30d"))
+    assert world.history_note in wire["notes"] and wire["status"] == "ok" and wire["counts"]["finished"] == 12
+
+
+def test_a_tool_answer_s_json_carries_its_provenance_beside_the_frozen_fields():
+    """Specification [ap:GMOCN3] §2.4: mode and build.request tools, build.route and build.tools, the gatherer's job,
+    asks and hand-off on investigator, answerer beside it, thread.offered and thread.selectedBy; the sealed boom's
+    projection gains nothing."""
+    answerer = {"agent": "quick-opus55-xhigh", "model": "claude-opus-5-5", "effort": "xhigh", "sessionId": "cc-answer",
+                "socket": "[ap:ANSWR1]", "toolCalls": 9, "asks": 2, "messages": 3, "completionTurn": False,
+                "seconds": 660, "usage": {"input": 2_000_000, "cacheRead": 0, "cacheWrite": 0, "output": 9_000},
+                "noChinese": False}
+    investigator = {"agent": "quick-grok47sub-xhigh", "model": "xai/grok-4.7", "effort": "xhigh", "job": "select",
+                    "asks": 3, "handoffTokens": 120_000}
+    tools = {"size": "large", "budget": 250_000, "selection": 200_000, "ceiling": 375_000, "handoff": 118_000}
+    result = {"status": "ready", "text": "THE ANSWER.", "at": 1_800_000_000, "cached": True, "model": "claude-opus-5-5",
+              "effort": "xhigh", "seconds": 660, "usage": {"input_tokens": 2_000_000}, "error": None, "mode": "tools",
+              "answerer": answerer, "investigator": investigator,
+              "build": {"route": "gathered", "request": "tools", "tools": tools, "answerer": answerer,
+                        "investigator": investigator},
+              "thread": {"attached": [{"key": "k2", "hint": "Then?", "at": 1_799_990_000}], "dropped": [],
+                         "offered": [{"n": 1, "key": "k1", "question": "First?", "at": 1_799_980_000, "characters": 12},
+                                     {"n": 2, "key": "k2", "question": "Then?", "at": 1_799_990_000, "characters": 34}],
+                         "selectedBy": "gatherer"},
+              "update": {"runId": "r" * 32, "mode": "tools", "state": "summarizing", "kind": "full",
+                         "markers": ["[ap:WAITAP]"]}, "_json": True}
+    wire = S.summary_wire(result)
+    assert (wire["mode"], wire["build"]["request"], wire["build"]["route"]) == ("tools", "tools", "gathered")
+    assert wire["build"]["tools"] == tools and wire["build"]["answerer"] == answerer
+    assert wire["investigator"] == investigator and wire["answerer"] == answerer
+    assert set(wire["answerer"]) == {"agent", "model", "effort", "sessionId", "socket", "toolCalls", "asks", "messages",
+                                     "completionTurn", "seconds", "usage", "noChinese"}
+    assert wire["thread"]["selectedBy"] == "gatherer" and wire["thread"]["offered"] == [
+        {"n": 1, "key": "k1", "question": "First?", "answeredAt": 1_799_980_000_000, "characters": 12},
+        {"n": 2, "key": "k2", "question": "Then?", "answeredAt": 1_799_990_000_000, "characters": 34}]
+    assert wire["thread"]["attached"] == [{"key": "k2", "question": "Then?", "answeredAt": 1_799_990_000_000}]
+    assert wire["update"]["state"] == "summarizing" and wire["update"]["result"] is None  # JSON never names a marker
+    sealed = S.summary_wire({**result, "mode": "summary", "answerer": None, "build": {"route": "direct"},
+                             "thread": {"attached": [], "dropped": []}})
+    assert "answerer" not in sealed and set(sealed["thread"]) == {"attached", "dropped"}
+
+
+# ------------------------------------------------------------------------- tool mode: the command (piece 10)
+
+TOOL_Q = "Why did unit 3 change its approach, and what does the code do now?"
+TOOL_DEFAULTS = {"answer_agent": "quick-opus55-xhigh", "research_agent": "quick-grok47sub-xhigh",
+                 "helper_agent": "quick-ds41go-flash", "combiner_model": "claude-opus-5-5:xhigh",
+                 "check_model": "claude-haiku-5-5:xhigh"}
+
+
+def tool_view(world, capsys, *argv):
+    """One tool-mode `oc.sh view --json` call: (exit code, stderr, what observe saw, the parsed envelope or None)."""
+    world.tool_observations.clear()
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--json", *argv])
+    output = capsys.readouterr()
+    return (raised.value.code, output.err, world.tool_observations[0] if world.tool_observations else None,
+            json.loads(output.out) if output.out else None)
+
+
+@pytest.mark.parametrize("size,expected", [([], "large"), (["small"], "small"), (["180K"], "180K"), (["180000"], "180K")])
+def test_tools_reads_its_size_implies_verbose_and_resolves_every_default_once(world, capsys, size, expected):
+    populated(world)
+    code, _err, seen, wire = tool_view(world, capsys, "AAAAAA", "--tools", *size, "--hint", TOOL_Q)
+    assert code == 0 and wire["mode"] == "program" and [e["handle"] for e in wire["entries"]] == ["[ap:AAAAAA]"]
+    assert [(x[0], x[1], x[2]) for x in world.observations] == [("[ap:AAAAAA]", TOOL_Q, "tools")]  # -v implied
+    assert seen["tools"] == C.tool_numbers(expected)
+    assert {name: seen[name] for name in TOOL_DEFAULTS} == TOOL_DEFAULTS and seen["no_chinese"] is False
+
+
+ONE_PROGRAM = "a question goes to one program: name it; with no question, -v shows every program's standing account"
+STANDING_WRITER = ("--summary-model names the standing account's writer, which a question never calls: the combiner "
+                   "has --combiner-model")
+
+
+@pytest.mark.parametrize("argv,message", [
+    (["-v", "--tools", "--hint", "Q"], ONE_PROGRAM),
+    (["AAAAAA", "BBBBBB", "--tools", "--hint", "Q"], ONE_PROGRAM),
+    (["-v", "--hint", "Q"], ONE_PROGRAM),  # [ap:UZA2ED] §4: a question across every program, or several, refuses
+    (["--json", "-v", "AAAAAA", "BBBBBB", "--hint", "Q"], ONE_PROGRAM),
+    (["AAAAAA", "--tools"], "--tools answers a question: the standing account needs no tools"),
+    (["AAAAAA", "--tools", "--hint", " \t"], "--tools answers a question: the standing account needs no tools"),
+    (["--tools", "AAAAAA", "--hint", "Q"], "argument --tools: invalid size 'AAAAAA': use small (60K)"),
+    (["-v", "--tools", "[ap:AAAAAA]", "--hint", "Q"], "argument --tools: invalid size '[ap:AAAAAA]'"),
+    (["AAAAAA", "--tools", "400K", "--hint", "Q"], "argument --tools: invalid size '400K'"),
+    (["AAAAAA", "--tools", "--hint", "Q", "--summary-model", "claude-opus-5-5:high"], STANDING_WRITER),
+    (["AAAAAA", "-v", "--hint", "Q", "--summary-model", "claude-opus-5-5:high"], STANDING_WRITER),  # with a question
+    (["AAAAAA", "--tools", "--hint", "Q", "--combiner-model", "openai/gpt-6.1-sol"],
+     "argument --combiner-model: invalid combiner model"),
+    (["AAAAAA", "--tools", "--hint", "Q", "--check-model", "deepseek-v4:max"], "is not a Claude model id"),
+    (["AAAAAA", "-v", "--answer-agent", "quick-opus55-high"], "--answer-agent belongs to a question (tool mode)"),
+    (["AAAAAA", "-v", "--check-model", "claude-haiku-5-5"], "--check-model belongs to a question (tool mode)"),
+])
+def test_tools_refusals_are_one_line_and_start_nothing(world, capsys, argv, message):
+    populated(world)
+    with pytest.raises(SystemExit) as raised:
+        V.main(argv)
+    output = capsys.readouterr()
+    assert raised.value.code == 2 and message in output.err and not output.out
+    assert not world.observations and not world.writer_calls
+
+
+def test_each_override_beats_its_environment_twin_and_the_twin_beats_the_default(world, capsys, monkeypatch):
+    populated(world)
+    for twin, value in (("OC_VIEW_ANSWER_AGENT", "quick-opus55-high"), ("OC_VIEW_RESEARCH_AGENT", "quick-sol61-high"),
+                        ("OC_VIEW_HELPER_AGENT", "quick-haiku55-high"), ("OC_VIEW_COMBINER_MODEL", "claude-opus-5-5:low"),
+                        ("OC_VIEW_CHECK_MODEL", "claude-haiku-5-5")):
+        monkeypatch.setenv(twin, value)
+    _code, _err, twins, _wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q")
+    assert {name: twins[name] for name in TOOL_DEFAULTS} == {
+        "answer_agent": "quick-opus55-high", "research_agent": "quick-sol61-high", "helper_agent": "quick-haiku55-high",
+        "combiner_model": "claude-opus-5-5:low", "check_model": "claude-haiku-5-5:xhigh"}  # unsuffixed: xhigh
+    _code, _err, flags, _wire = tool_view(
+        world, capsys, "AAAAAA", "--tools", "--hint", "Q", "--answer-agent", "quick-opus55-max", "--research-agent",
+        "quick-grok47sub-high", "--helper-agent", "quick-ds41-flash", "--combiner-model", "claude-sonnet-5-5:high",
+        "--check-model", "claude-haiku-5-5:max")
+    assert {name: flags[name] for name in TOOL_DEFAULTS} == {
+        "answer_agent": "quick-opus55-max", "research_agent": "quick-grok47sub-high", "helper_agent": "quick-ds41-flash",
+        "combiner_model": "claude-sonnet-5-5:high", "check_model": "claude-haiku-5-5:max"}
+    # An unknown agent warns and takes the next default (here its twin), never a refusal.
+    code, err, unknown, _wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q", "--answer-agent", "quick-nonesuch")
+    assert code == 0 and unknown["answer_agent"] == "quick-opus55-high" and "'quick-nonesuch' is not a registered" in err
+    # A model twin that is not a Claude id refuses, as its flag would; the flag, when given, is all that is read.
+    monkeypatch.setenv("OC_VIEW_COMBINER_MODEL", "openai/gpt-6.1-sol")
+    code, err, _seen, wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q")
+    assert code == 2 and wire is None and "OC_VIEW_COMBINER_MODEL='openai/gpt-6.1-sol': invalid combiner model" in err
+    code, _err, seen, _wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q", "--combiner-model", "claude-opus-5-5")
+    assert code == 0 and seen["combiner_model"] == "claude-opus-5-5:xhigh"
+
+
+def test_the_no_chinese_rule_resolves_every_tool_agent_once(world, capsys):
+    populated(world)
+    code, err, seen, _wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q", "--no-chinese",
+                                       "--answer-agent", "quick-glm53sub-max", "--helper-agent", "quick-ds41go-flash",
+                                       "--research-agent", "quick-glm53sub-high")
+    assert code == 0 and seen["no_chinese"] is True and "not allowed under the no-Chinese rule" in err
+    assert (seen["answer_agent"], seen["helper_agent"], seen["research_agent"]) == (
+        "quick-opus55-xhigh", "quick-haiku55-high", "quick-grok47sub-xhigh")
+
+
+def test_wait_on_a_tool_build_keeps_its_size_and_every_override(world, capsys, monkeypatch):
+    populated(world)
+    calls = [None]  # the first observation already happened in the earlier call
+    monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
+    receipt = {"runId": "run-1", "program": "program-uuid", "target": "AAAAAA", "hint": "Q", "mode": "tools",
+               "tools": C.tool_numbers("medium"), "answerAgent": "quick-opus55-max", "helperAgent": "quick-haiku55-high",
+               "checkModel": "claude-haiku-5-5:max", "combinerModel": "claude-opus-5-5:low",
+               "researchAgent": "quick-grok47sub-high"}
+    runs = {"run-1": receipt, "run-2": {**receipt, "runId": "run-2", "mode": "summary", "tools": None}}
+    monkeypatch.setattr(R, "find_run", lambda run_id, **kw: runs[run_id])
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: [])
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--wait-on", "run-1"])
+    assert raised.value.code == 0 and "The finished answer." in capsys.readouterr().out
+    assert (calls[1]["hint"], calls[1]["mode"], calls[1]["research_agent"]) == ("Q", "tools", "quick-grok47sub-high")
+    assert calls[1]["tool"] == {"tools": C.tool_numbers("medium"), "answer_agent": "quick-opus55-max",
+                                "helper_agent": "quick-haiku55-high", "check_model": "claude-haiku-5-5:max",
+                                "combiner_model": "claude-opus-5-5:low"}
+    with pytest.raises(SystemExit) as raised:  # a tool build and an ordinary one answer different questions
+        V.main(["--wait-on", "run-1", "--wait-on", "run-2"])
+    assert raised.value.code == 2 and "different questions" in capsys.readouterr().err
+
+
+def test_a_boom_seat_never_starts_a_summary_build_but_may_look(world, capsys, monkeypatch):
+    populated(world)
+    monkeypatch.setattr(V, "boom_seat_caller", lambda *a, **kw: "oc_view.answer")
+    for argv in (["-v", "AAAAAA"], ["--json", "-v", "AAAAAA", "--hint", "Q"], ["AAAAAA", "--tools", "--hint", "Q"],
+                 ["-v", "AAAAAA", "--refresh"]):
+        with pytest.raises(SystemExit) as raised:
+            V.main(argv)
+        output = capsys.readouterr()
+        assert raised.value.code == 2 and "the boom's own seat (oc_view.answer)" in output.err and not output.out
+        assert "-v --no-summary" in output.err
+    assert not world.observations and not world.writer_calls
+    with pytest.raises(SystemExit) as raised:  # looking stays allowed
+        V.main(["--json", "-v", "AAAAAA", "--no-summary"])
+    assert raised.value.code == 0 and json.loads(capsys.readouterr().out)["entries"][0]["handle"] == "[ap:AAAAAA]"
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--json"])
+    assert raised.value.code == 0 and json.loads(capsys.readouterr().out)["mode"] == "list" and not world.observations
+
+
+def test_boom_seat_caller_reads_the_callers_own_launch_stamp():
+    def stamp(launcher):
+        return {"stamp_v": 1, "row": "MGR_TOOL.boom", "launcher": launcher}
+    claude = {"CC_CONTEXT_EXECUTION_ID": "cc-00000000-0000-0000-0000-000000000000"}
+    opencode = {"OPENCODE_SESSION_ID": "ses_gatherer"}
+    def own(backend, cid):
+        return {"labels": stamp("oc_view.answer")} if backend == "claude" else {"metadata": stamp("oc_view.research")}
+    assert V.boom_seat_caller(claude, read=own, runtime="claude") == "oc_view.answer"
+    assert V.boom_seat_caller(opencode, read=own, runtime="opencode") == "oc_view.research"
+    for record in ({"labels": stamp("oc_seat.quick")}, {"labels": {"kind": "seat"}}, None):  # another seat · unstamped · unread
+        assert V.boom_seat_caller(claude, read=lambda b, c, record=record: record, runtime="claude") is None
+    def down(backend, cid):
+        raise RuntimeError("the host is restarting")
+    assert V.boom_seat_caller(claude, read=down, runtime="claude") is None
+    assert V.boom_seat_caller({}, read=lambda b, c: pytest.fail("no session id: nothing to read"), runtime="claude") is None
+
+
+def test_a_tool_question_claims_one_tool_build_and_json_reports_it_beside_the_fallback(world, capsys, monkeypatch, tmp_path):
+    """The command end to end through the real observe and request: one tool build claimed (never an owner started
+    here), its receipt carrying the size and every choice, the JSON naming mode tools with the labelled fallback."""
+    import oc_view_story as T
+    populated(world)
+    program = "12345678-1234-1234-1234-123456789abc"
+    monkeypatch.setattr(R, "observe", REAL_OBSERVE)
+    monkeypatch.setattr(C, "ROOT", tmp_path / "cache")
+    monkeypatch.setattr(C, "SCRATCH", tmp_path / "scratch")
+    monkeypatch.setattr(R, "canonical_program", lambda handle, **kw: program)
+    monkeypatch.setattr(T, "recent_messages", lambda *a, **kw: {"text": "", "messages": []})
+    spawned = []
+    monkeypatch.setattr(R, "spawn_owner", lambda cache, run, **kw: spawned.append(run["runId"]) or (
+        os.getpid(), R.process_start(os.getpid())))
+    store = C.Cache(program)
+    store.save_entry(C.account_key(program, None), {
+        "program": program, "mode": "summary", "hint": None,
+        "configuration": {"model": "claude-opus-5-5", "effort": "high", "policy": C.POLICY},
+        "account": {"status": "ready", "text": "THE STANDING ACCOUNT.", "at": NOW / 1000 - 600, "model": "claude-opus-5-5",
+                    "effort": "high", "seconds": 1, "usage": {}}})
+    monkeypatch.setattr(sys, "stdin", io.StringIO(TOOL_Q + "\n"))
+    code, _err, _seen, wire = tool_view(world, capsys, "AAAAAA", "--tools", "small", "--hint-file", "-")
+    summary = wire["entries"][0]["detail"]["summary"]
+    assert code == 0 and summary["mode"] == "tools" and summary["status"] == "ready"
+    assert summary["text"].startswith("Showing the standing account; the tool answer to this question is not ready yet.")
+    assert "THE STANDING ACCOUNT." in summary["text"] and summary["cache"]["action"] == "fallback"
+    assert summary["update"]["state"] == "launching" and summary["update"]["result"] is None
+    run = store.load_run(summary["update"]["runId"])
+    assert spawned == [run["runId"]] and run["key"] == C.account_key(program, TOOL_Q, tools=True)
+    assert (run["mode"], run["configuration"], run["tools"], run["hint"]) == (
+        "tools", {"mode": "tools", "policy": C.POLICY}, C.tool_numbers("small"), TOOL_Q)
+    assert (run["answerAgent"], run["researchAgent"], run["helperAgent"], run["combinerModel"], run["checkModel"]) == (
+        "quick-opus55-xhigh", "quick-grok47sub-xhigh", "quick-ds41go-flash", "claude-opus-5-5:xhigh", "claude-haiku-5-5:xhigh")
+    # The same question at another size joins that one build: the size is a cost knob, never part of the key.
+    code, _err, _seen, wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", TOOL_Q)
+    assert code == 0 and wire["entries"][0]["detail"]["summary"]["update"]["runId"] == run["runId"]
+    assert spawned == [run["runId"]]

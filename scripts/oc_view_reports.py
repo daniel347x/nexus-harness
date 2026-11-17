@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from oc_client import msg_created, msg_text, msg_type, oc_list
+from oc_client import msg_created, msg_text, msg_tools, msg_type, oc_list
 from oc_running import brief, metadata, program_handle, short_ids
 from oc_view_entries import activity, links
 from oc_binding import row_session_id
@@ -28,6 +28,39 @@ def crop_ends(text, end=500, head=None):
     if len(text) <= head + end:
         return text
     return text[:head].rstrip() + "\n… [middle cropped] …\n" + text[-end:].lstrip()
+
+
+# @beacon[
+#   id=oc-view@rounds,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The boom's one round rule for every message reader (current material, the hour appendix, the verbose Conductor lines): a round runs from a prompt or steer to the final assistant message with no tool call; a returned tool result, or a background shell/task notification arriving mid-round, is a step inside it; a notification after the round closed (its final reply, or OpenCode's idle marker) opens the next.,
+# ]
+def rounds(messages):
+    """The rounds of an oldest-first message list: [{"opener": position or None, "positions": [...], "closed": bool}].
+
+    A prompt or steer (`user`) always opens a round. A background notification (`synthetic`: a shell or task
+    completing) opens one only when the round before it had closed; arriving mid-round it is a step, like a returned
+    tool result. An assistant message closes its round when its turn stopped (finish "stop") or, with no finish
+    recorded, when it calls no tool; OpenCode's idle marker closes it too. An assistant message after a closed round
+    opens the next one, its opener unseen, as do messages before the first opener (a window that starts mid-round):
+    such a round's opener is None. Thinking and tool output are never a round's text."""
+    groups, closed = [], True
+    for position, m in enumerate(messages):
+        kind = str(m.get("type") or m.get("role") or "")
+        incoming = kind == "user" or kind == "synthetic" and closed
+        if incoming or not groups or kind == "assistant" and closed:
+            groups.append({"opener": position if incoming else None, "positions": [], "closed": False})
+            if incoming:
+                closed = False
+        groups[-1]["positions"].append(position)
+        if kind == "idle":
+            closed = True
+        elif kind == "assistant":
+            finish = m.get("finish")
+            closed = finish == "stop" or finish != "tool-calls" and not msg_tools(m)
+        groups[-1]["closed"] = closed
+    return groups
 
 
 def final_of_handoff_turn(messages, successor_created):

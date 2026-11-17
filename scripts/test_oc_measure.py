@@ -4,10 +4,13 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_measure as M  # noqa: E402
@@ -88,6 +91,36 @@ class SymbolMap(unittest.TestCase):
         self.assertEqual(M.label(*self.ITEMS[1][:2]), "lightning_rod.render_symbols (2 symbols)")
 
 
+class SymbolLines(unittest.TestCase):
+    """A bare `symbol` line is the guarded snippet (Manager-Session-291): --symbols sizes it and the whole body."""
+
+    def test_the_cache_keys_a_symbol_line_by_its_snippet_call(self):
+        self.assertEqual(M.cache_key(("symbol", "foo", "")), 'symbol {"source_handle": "foo"}')
+        self.assertEqual(M.cache_key(("symbol", "foo max_lines=0", "")),
+                         'symbol {"max_lines": 0, "source_handle": "foo"}')
+        self.assertEqual(M.cache_key(("symbol", "foo lines=3", "")), "symbol foo lines=3")   # rendering reports it
+        self.assertEqual(M.cache_key(("ap", "[ap:X]", "")), "ap [ap:X]")
+
+    def test_symbols_size_the_bare_guarded_line_and_the_whole_body(self):
+        seen = []
+
+        async def fake(item, wf):
+            seen.append(item)
+            if item[0] == "render":
+                return 7_000, None
+            return (90_000 if item[1].endswith("max_lines=0") else 30_000), None
+
+        a = types.SimpleNamespace(agent="opus55", symbols=["foo"])
+        with patch.object(M, "render_one", fake):
+            out = asyncio.run(M.measure_symbols(a, 1.0, ["7834ca3d"], None))
+            tiers = asyncio.run(M.tier_sizes("foo max_lines=0", ["7834ca3d"], None))
+        self.assertEqual(seen[:2], [("symbol", "foo", ""), ("symbol", "foo max_lines=0", "")])
+        self.assertIn("| `foo` | ≈7.0K | ≈7.0K | ≈30.0K | ≈90.0K |", out)
+        self.assertTrue(all(json.loads(item[1].split(" ", 2)[2])["symbols"] == ["foo"]
+                            for item in seen if item[0] == "render"))
+        self.assertEqual(tiers, {"t1": 7_000, "t2": 7_000})
+
+
 class Costs(unittest.TestCase):
     def test_cost_line_uses_the_agents_rates(self):
         line = M.cost_line(100_000, "opus55")
@@ -96,6 +129,7 @@ class Costs(unittest.TestCase):
         self.assertIn(f"${100_000 * w / 1e6:.2f}", line)   # warm-up at the proxy TTL's write rate ($5/M at 5m, $8/M at 1h)
         self.assertIn(w, (5.0, 8.0))
         self.assertIn("no rate table", M.cost_line(1, "mystery"))
+        self.assertEqual(M.RATES["fable52"], (0.20, 8.0 * M._W))            # Fable 5.2: $0.20 read, $8 base input
 
 
 class Framing(unittest.TestCase):

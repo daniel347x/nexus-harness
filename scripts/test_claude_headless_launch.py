@@ -467,6 +467,47 @@ def test_parent_claude_context_is_stripped_before_envelope_for_every_launch(tmp_
             assert value not in recorded
 
 
+# The host was started from an OpenCode agent's shell (OpenCode 2.3.0 sets these on it).
+OPENCODE_PARENT_ENVIRONMENT = {
+    "AGENT": "1",
+    "OPENCODE": "1",
+    "OPENCODE_SESSION_ID": "ses_parent-opencode-session-sentinel",
+    "OPENCODE_TERMINAL": "1",
+    "OPENCODE_PTY_HANDOFF": '{"directory":"/stale-handoff-sentinel"}',
+}
+# What such a shell also carries that is not a session's identity: kept.
+OPENCODE_SHELL_KEPT = {"AI_AGENT": "opencode", "TERM": "xterm-256color", "OPENCODE_CONFIG_DIR": "/home/someone/oc"}
+
+
+@pytest.mark.parametrize("mode", ["fresh", "resume", "fork"])
+def test_parent_opencode_context_is_stripped_and_a_resume_from_before_still_resumes(tmp_path, monkeypatch, mode):
+    inherited = {"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN, **PARENT_SESSION_ENVIRONMENT,
+                 **OPENCODE_PARENT_ENVIRONMENT, **OPENCODE_SHELL_KEPT}
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    # The first generation launched before the host stripped OpenCode's names: its record names fewer.
+    with monkeypatch.context() as before:
+        before.setattr(launch, "_PARENT_SESSION_ENV_NAMES", launch._CLAUDE_PARENT_ENV_NAMES)
+        first = build(old, environ=inherited)
+    assert first["env"]["OPENCODE_SESSION_ID"] == OPENCODE_PARENT_ENVIRONMENT["OPENCODE_SESSION_ID"]
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    extra = ({"resume": True, "snapshot_source": str(old)} if mode == "resume" else
+             {"fork_from": SESSION_ID, "native_uuid": FORK_ID, "snapshot_source": str(old)}
+             if mode == "fork" else {})
+    result = build(new, environ=inherited, **extra)
+    assert result["safe"]["removed_env_names"] == sorted({**PARENT_SESSION_ENVIRONMENT, **OPENCODE_PARENT_ENVIRONMENT})
+    assert not (set(OPENCODE_PARENT_ENVIRONMENT) & result["env"].keys())
+    assert {name: result["env"].get(name) for name in OPENCODE_SHELL_KEPT} == OPENCODE_SHELL_KEPT
+    assert result["safe"]["collector_envelope"]["eligible"] is True
+    assert result["safe"]["collector_envelope"]["facts"]["unknown_env_names"] == []
+    if mode != "fresh":  # the stored snapshots carry no environment: a resume or fork reads them unchanged
+        for name in ("prompt.md", "settings.json", "mcp.json"):
+            assert (new / name).read_bytes() == (old / name).read_bytes()
+    recorded = json.dumps(result["safe"]) + "".join(path.read_text() for path in new.iterdir())
+    for value in ("ses_parent-opencode-session-sentinel", "stale-handoff-sentinel"):
+        assert value not in recorded
+
+
 def test_stripping_parent_context_does_not_qualify_unknown_features(tmp_path):
     result = build(tmp_path, environ={
         "WORKFLOWY_MCP_BEARER": TOKEN, **PARENT_SESSION_ENVIRONMENT,
@@ -553,7 +594,8 @@ def test_maintained_profile_is_the_hour_profile_without_the_capacity_wait_cap(tm
 
     result = build(tmp_path)
     applied = {**launch.FORCED_PROFILE_SETTINGS, **json.loads(json.dumps(profile))}
-    applied["env"] = {**profile["env"], **launch.FORCED_LAUNCH_ENV, **launch.FORCED_PROFILE_ENV}
+    applied["env"] = {**profile["env"], **launch.FORCED_LAUNCH_ENV, **launch.UNRECOGNIZED_MODEL_ENV,
+                      **launch.FORCED_PROFILE_ENV}
     assert applied["cleanupPeriodDays"] >= 3650   # Claude Code's 30-day transcript sweep never applies
     assert result["profile"] == applied
     assert json.loads((tmp_path / "settings.json").read_text(encoding="utf-8")) == applied
@@ -564,6 +606,20 @@ def test_maintained_profile_is_the_hour_profile_without_the_capacity_wait_cap(tm
     for name, value in launch.FORCED_LAUNCH_ENV.items():
         assert result["profile"]["env"][name] == value
         assert result["env"][name] == value
+
+
+def test_every_launch_gives_an_unrecognized_model_its_real_window_and_stays_collectable(tmp_path):
+    # Claude Code 2.1.300 assumes 200K for claude-fable-5-2 and refuses a longer turn; these two
+    # variables give it its 1M (recognized models keep their own windows). A reviewed stopgap.
+    assert launch.UNRECOGNIZED_MODEL_ENV == {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1000000", "DISABLE_COMPACT": "1"}
+    assert set(launch.UNRECOGNIZED_MODEL_ENV) <= launch.ENVELOPE_REVIEWED_PROFILE_ENV
+    result = build(tmp_path, model="claude-fable-5-2", effort="xhigh")
+    written = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+    for name, value in launch.UNRECOGNIZED_MODEL_ENV.items():
+        assert result["env"][name] == value and written["env"][name] == value
+    assert pair(result["argv"], "--model") == "claude-fable-5-2" and pair(result["argv"], "--effort") == "xhigh"
+    envelope = result["safe"]["collector_envelope"]
+    assert envelope["eligible"] is True and envelope["reasons"] == []
 
 
 DRIFT_CASES = {
@@ -736,7 +792,7 @@ def test_valid_models_and_efforts_are_accepted(tmp_path):
     for effort in launch.EFFORT_LEVELS:
         assert pair(build(tmp_path, effort=effort)["argv"], "--effort") == effort
     for model in ("haiku", "sonnet", "opus", "fable", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1",
-                  "claude-fable-5"):
+                  "claude-fable-5-2", "claude-fable-5"):
         assert pair(build(tmp_path, model=model)["argv"], "--model") == model
     for model in ('gpt-6', 'fables', 'claude-fable', 'claude-opus-5-5[1m]', 'default'):
         with pytest.raises(ValueError, match='unqualified'):
@@ -1218,8 +1274,12 @@ def test_resume_injects_the_collector_gates_without_rewriting_stored_settings(
         stored["env"].pop(name, None)
     (old / "settings.json").write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n",
                                        encoding="utf-8")
+    for name in launch.UNRECOGNIZED_MODEL_ENV:
+        stored["env"].pop(name, None)
+    (old / "settings.json").write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n",
+                                       encoding="utf-8")
     resumed = build(new, role="Manager", resume=True, snapshot_source=str(old))
-    for name, value in launch.FORCED_LAUNCH_ENV.items():
+    for name, value in {**launch.FORCED_LAUNCH_ENV, **launch.UNRECOGNIZED_MODEL_ENV}.items():
         assert resumed["env"][name] == value
         assert name not in json.loads(
             (new / "settings.json").read_text(encoding="utf-8"))["env"]
