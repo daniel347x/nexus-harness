@@ -40,7 +40,8 @@ Three tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.j
   looks, Messages, The boom, stage by stage, then Doorbells and Edge cases). Its rows answer *the prompt goes in · the long
   answer lives · what comes back* and open to reasons, the command, labelled details and fine print; a colour names each
   category. Its shared organizing table sets out the three kinds and why each rule holds; that table also shows above the Glossary.
-- **Seat allocator** (`id: 'allocator'`, `sections`): the human interface and corrections first, then the six formats with
+- **Seat allocator** (`id: 'allocator'`, `sections`): where it stands today first (what is interim, each line badged
+  *Today*, *Not yet* or *Not settled*), then the human interface and corrections, then the six formats with
   worked examples, the rule loop, the plan and the later allocator agent, then technical asides. Its own `glance` sets out
   four deciders (you, the rule loop, the plan, the allocator agent); its row `columns` are *You say · What it changes · How long it stands*.
 - **Glossary** (`id: 'glossary'`, `glossary`): grouped terms for both tabs, with a box that narrows them. A `[[term]]`
@@ -49,11 +50,15 @@ Three tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.j
 Add a tab as another data object in `tabs`: `id`, `title`, and either `sections` with three `columns` or grouped `glossary`
 terms; an optional four-column `glance` replaces the shared table while that tab is open. Keep tab, section and entry ids
 unique across tabs. `managerHelp.show(sectionId, entryId)` finds the section's tab, so a second tab of sections needs no
-renderer change. Section items may include `{code: [...]}` worked examples; an entry's `runLabel` names its command or
-example block. A short or narrow window scrolls the whole Help as one; the phone gets one column and sideways-scrolling tabs.
+renderer change. Section items may include `{code: [...]}` worked examples and `{note, mark}` notes, whose `mark` shows
+as a badge and sets the note apart; an entry's `runLabel` names its command or example block. A tab's `jump: true` gives
+each section with several group headings a row of chips that jump to them: under the section's definition, and on the
+phone a second row that stays in view under the tabs.
+A short or narrow window scrolls the whole Help as one; the phone gets one column and sideways-scrolling tabs.
 When a work, question or message mode changes, update the content and its `checked` line with the other documentation.
-The allocator build ([ap:MDQ6N8]) owns reconciliation of its tab against the implementation; later allocator changes keep
-that tab, its Glossary terms and `checked` current too. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
+The allocator build ([ap:MDQ6N8]) supplies the facts (its Results' *Facts for the Help*) and owns reconciliation of its
+tab against the implementation; the passes so far were the Help job's ([ap:FRQ56I]). Later allocator changes keep that
+tab, its Glossary terms and `checked` current too. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
 Activation for Help content: a page reload, no server restart. The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
