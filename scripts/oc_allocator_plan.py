@@ -48,26 +48,28 @@ EXACT_SECONDS_PER_FLOW_COLUMN = .0008
 
 
 class PlanAnswer(dict):
-    """Canonical answer with explicitly noncanonical timing diagnostics."""
+    """Canonical answer with noncanonical timings and an explicit form descriptor."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.timings = {}
+        self.formulation = "exact"
 
 
 class _SolveTimeout(Exception):
     """The caller's deadline also bounds Python construction, not only HiGHS."""
 
-    def __init__(self, detail, shape=None):
+    def __init__(self, detail, shape=None, *, model=None):
         super().__init__(detail)
         self.shape = shape or {}
+        self.model = model
 
 
 def _check_time(deadline, where, model=None):
     if time.perf_counter() >= deadline:
         shape = ({"columns": len(model.lower), "rows": len(model.rows), "periods": len(model.periods)}
                  if model is not None else {})
-        raise _SolveTimeout(f"Time limit while {where}", shape)
+        raise _SolveTimeout(f"Time limit while {where}", shape, model=model)
 
 
 def _number(value):
@@ -824,10 +826,10 @@ def _network_classes(program, blocks, allowed, primary_block, deciding, option, 
 #   id=oc-allocator-plan@quality_budget,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Forecasts exact network flow columns against the caller's solve allowance; the quality-state cap is selected only past the measured budget line and never changes permissions or limits.,
+#   comment=Forecasts exact network flow columns against the configured look budget; the quality-state cap is selected only past the measured budget line and never changes permissions or limits.,
 # ]
 def _quality_budget(problem, state_cap, seconds, *, prune_seats=True, deadline=INF):
-    """Choose exact unless its calibrated flow-column forecast exceeds the budget.
+    """Choose exact unless its calibrated flow-column forecast exceeds the look budget.
 
     Count the same class sources, quality arcs and tier seat splits as _arcflow,
     without allocating a model or enumerating teams. Ordinary within-cap menus
@@ -2101,6 +2103,63 @@ def _stage_proof(model, run):
 
 
 # @beacon[
+#   id=oc-allocator-plan@label_formulation,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Publishes capped cells candidate product-error bounds and one existing solver note only when a cap is used; exact JSON stays unchanged and the internal descriptor is always explicit.,
+# ]
+def _label_formulation(answer, stages, forecast=None):
+    """Add sparse cap metadata and one existing solver note, never change exact JSON.
+
+    The noncanonical descriptor is explicit in either case. Sum of the omitted
+    first-order losses bounds the candidate's product understatement within
+    native precision; it is not a certificate of lost optimal value.
+    """
+    cells, programs, caps = [], set(), set()
+    understatement = 0.0
+    has_values = bool(answer.get("schema"))
+    for stage, (model, run) in stages.items():
+        if model is None:
+            continue
+        for (i, t, level), record in sorted(model.capped_cells.items()):
+            key = model.problem["programs"][i]["key"]
+            programs.add(key)
+            caps.add(model.quality_state_cap)
+            cells.append({"stage": stage, "program": key, "period": t,
+                          "start": model.periods[t]["start"], "end": model.periods[t]["end"],
+                          "audit_level": level, "ladders": sorted(record["ladders"]),
+                          "quality_states": record["quality_states"]})
+        values = run.values if run is not None else None
+        if values is None:
+            has_values = False
+            continue
+        for (_, t), terms in model.cap_penalties.items():
+            # The published two-stage V uses the look's first period plus the
+            # plan's future. Backlog trimming can only lower this upper bound.
+            if stage == "plan" and "one look" in stages and t == 0:
+                continue
+            understatement += math.fsum(coef * max(0.0, values[col]) for col, coef in terms.items())
+    if not cells:
+        return answer
+    cap = int(min(caps))
+    answer.formulation = f"capped at {cap}"
+    bound = math.ceil(max(0.0, understatement) * 1e10) / 1e10 if has_values else None
+    answer.setdefault("solver", {}).update(
+        formulation=answer.formulation, quality_state_cap=cap,
+        capped_programs=sorted(programs), capped_cells=cells,
+        quality_loss={"selected_value_understatement_bound": bound,
+                      "measured_optimality_loss": None,
+                      "unit": "discounted queue-weighted accepted line-hours",
+                      "basis": "Omitted first-order losses at this candidate, within native precision; not an optimality gap"})
+    if forecast is not None:
+        answer["solver"]["quality_cap_forecast"] = dict(forecast)
+    note = (f"Solver quality product capped at {cap} states in {len(programs)} "
+            f"{'program' if len(programs) == 1 else 'programs'}; exact optimality loss is not measured.")
+    answer["notes"] = sorted(set(answer.get("notes", [])) | {note})
+    return answer
+
+
+# @beacon[
 #   id=oc-allocator-plan@allocation,
 #   slice_labels=opc-allocator,
 #   kind=ast,
@@ -2370,7 +2429,7 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
 #   id=oc-allocator-plan@solve,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Solves product networks with a deterministic quality-state cap in both stages while preserving native window and proof policies; mixed-look previews stay greedy and standing work remains reserved.,
+#   comment=Keeps the exact network inside the measured look budget and sparsely labels capped first-order tails beyond it; both stages retain native windows proof policies and standing commitments.,
 # ]
 def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=None, prune_seats=True,
           quality_state_cap: int = 48) -> dict:
@@ -2386,11 +2445,12 @@ def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=
     ``prune_seats=False`` disables R2 dominance but retains the pre-R2
     coalescing of exact-equivalent free choices, with every incumbent kept.
     Per-cell layered networks retain the exact product up to quality_state_cap.
-    If the calibrated exact-size forecast exceeds this call's solve allowance,
+    If the calibrated exact-size forecast exceeds the configured look budget,
     remaining roles beyond quality_state_cap use conservative first-order
     losses without changing any native constraint. Otherwise the network stays
     exact, even above that state count. Both stages use the same chosen form;
-    within-cap answers remain byte-identical to the uncapped network.
+    within-cap answers remain byte-identical to the uncapped network. No cap
+    metadata means exact; PlanAnswer.formulation is explicit outside JSON.
     """
     started = time.perf_counter()
     timings = {}
@@ -2416,7 +2476,8 @@ def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=
         problem["programs"].sort(key=lambda p: (p.get("queue_place", 0), p["key"]))
         if not problem.get("periods"):
             return _status("infeasible", "The recorded problem has no periods")
-        quality_forecast = (_quality_budget(problem, quality_state_cap, time_limit,
+        from oc_allocator_compile import LANGUAGE
+        quality_forecast = (_quality_budget(problem, quality_state_cap, LANGUAGE["defaults"]["solve_seconds"],
                                             prune_seats=prune_seats, deadline=deadline)
                             if time.perf_counter() < deadline else {"use_cap": False})
         effective_cap = quality_state_cap if quality_forecast["use_cap"] else INF
@@ -2427,9 +2488,11 @@ def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=
             status = "infeasible" if plan_run.termination == "Infeasible" or (
                 plan_run.canonicalizations and not plan_run.canonicalizations[-1]["zeroed"]) else "timeout"
             timings["total_seconds"] = time.perf_counter() - started
-            return _status(status, f"The continuous plan could not certify the required answer: {plan_run.termination}",
-                           timings, stage="plan", criteria=plan_run.phases, shape=_shape(plan, plan_run),
-                           stage_proofs={"plan": _stage_proof(plan, plan_run)})
+            return _label_formulation(
+                _status(status, f"The continuous plan could not certify the required answer: {plan_run.termination}",
+                        timings, stage="plan", criteria=plan_run.phases, shape=_shape(plan, plan_run),
+                        stage_proofs={"plan": _stage_proof(plan, plan_run)}),
+                {"plan": (plan, plan_run)}, quality_forecast)
         if method == "joined":
             look, look_run = plan, plan_run
         else:
@@ -2443,18 +2506,24 @@ def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=
                 status = "infeasible" if look_run.termination == "Infeasible" or (
                     look_run.canonicalizations and not look_run.canonicalizations[-1]["zeroed"]) else "timeout"
                 timings["total_seconds"] = time.perf_counter() - started
-                return _status(status, f"The one-look model could not certify the required answer: {look_run.termination}",
-                               timings, stage="one look", criteria=look_run.phases, shape=_shape(look, look_run),
-                               stage_proofs={"plan": _stage_proof(plan, plan_run),
-                                             "one look": _stage_proof(look, look_run)})
+                return _label_formulation(
+                    _status(status, f"The one-look model could not certify the required answer: {look_run.termination}",
+                            timings, stage="one look", criteria=look_run.phases, shape=_shape(look, look_run),
+                            stage_proofs={"plan": _stage_proof(plan, plan_run),
+                                          "one look": _stage_proof(look, look_run)}),
+                    {"plan": (plan, plan_run), "one look": (look, look_run)}, quality_forecast)
         answer = _allocation(problem, plan, plan_run, look, look_run, method=method, extras_order=extras_order)
         answer["inputs_sha256"] = input_hash
         timings["total_seconds"] = time.perf_counter() - started
         answer.timings = timings
-        return answer
+        stages = {"joined": (plan, plan_run)} if method == "joined" else {
+            "plan": (plan, plan_run), "one look": (look, look_run)}
+        return _label_formulation(answer, stages, quality_forecast)
     except _SolveTimeout as error:
         timings["total_seconds"] = time.perf_counter() - started
-        return _status("timeout", str(error), timings, stage="construction", shape=error.shape)
+        return _label_formulation(
+            _status("timeout", str(error), timings, stage="construction", shape=error.shape),
+            {"construction": (error.model, None)})
     except Exception as error:
         # Invalid input or a native solver error is a status, not a crashed look.
         timings["total_seconds"] = time.perf_counter() - started

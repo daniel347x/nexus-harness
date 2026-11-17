@@ -1947,3 +1947,70 @@ def test_quality_cap_ten_minute_budget_and_existing_nonoverlap_owners(tmp_path, 
     timer = (loop.UNIT_DIR / "opencode-allocator.timer").read_text()
     assert "Type=oneshot" in service and "TimeoutStartSec=0" in service
     assert "OnCalendar=*-*-* *:00,15,30,45:00" in timer and "Persistent=true" in timer
+
+
+def over_budget_quality_forecast(monkeypatch):
+    """Exercise cap publication cheaply; the real six-program forecast is tested above."""
+    monkeypatch.setattr(plan, "_quality_budget", lambda p, n, seconds, **kwargs: {
+        "use_cap": True, "flow_columns": 750001, "estimated_exact_seconds": 600.0008,
+        "count_is_lower_bound": True, "seconds_per_flow_column": .0008, "budget_seconds": seconds})
+
+
+@solver
+def test_quality_cap_label_is_sparse_and_exact_json_stays_unchanged():
+    pr = problem()
+    pr["language"]["defaults"]["solve_seconds"] = 300
+    answer = plan.solve(pr, time_limit=300)
+    assert answer.formulation == "exact"
+    for key in ("formulation", "quality_state_cap", "capped_cells", "capped_programs",
+                "quality_loss", "quality_cap_forecast"):
+        assert key not in answer["solver"]
+    assert not any("Solver quality product capped" in note for note in answer["notes"])
+    assert hashlib.sha256(plan._json(answer).encode()).hexdigest() == EXACT_BYTE_BASELINE["rows"][0][3]
+
+
+@solver
+def test_quality_cap_label_bound_same_form_in_both_stages_and_same_bytes(monkeypatch):
+    import oc_allocator_cockpit as cockpit
+    over_budget_quality_forecast(monkeypatch)
+    pr = quality_cap_problem()
+    answers = [solved(pr, seconds=30, quality_state_cap=1) for _ in range(2)]
+    first = answers[0]
+    assert plan._json(first) == plan._json(answers[1])
+    assert first.formulation == first["solver"]["formulation"] == "capped at 1"
+    assert first["solver"]["quality_state_cap"] == 1
+    assert first["solver"]["capped_programs"] == [pr["programs"][0]["key"]]
+    cells = first["solver"]["capped_cells"]
+    assert {row["stage"] for row in cells} == {"plan", "one look"}
+    assert all(row["quality_states"] <= 1 and row["ladders"] for row in cells)
+    assert first["solver"]["quality_cap_forecast"]["budget_seconds"] == 600
+    exact = solved(pr, seconds=30, quality_state_cap=64)
+    bound = first["solver"]["quality_loss"]["selected_value_understatement_bound"]
+    assert first["solver"]["quality_loss"]["measured_optimality_loss"] is None
+    assert 0 <= exact["solver"]["V"] - first["solver"]["V"] <= bound + 1e-6
+    notes = [note for note in first["notes"] if note.startswith("Solver quality product capped")]
+    assert len(notes) == 1
+    text = cockpit.render(first, loop.initial_state(), {"programs": pr["programs"]})
+    assert text.count(notes[0]) == 1
+
+
+@solver
+def test_quality_cap_failed_plan_still_carries_its_cap_label(monkeypatch):
+    over_budget_quality_forecast(monkeypatch)
+    monkeypatch.setattr(plan._Highs, "run", lambda *args: (None, False, "Time limit (fixture)", None))
+    answer = plan.solve(quality_cap_problem(), time_limit=30, quality_state_cap=1)
+    assert answer["status"] == "timeout"
+    assert answer.formulation == answer["solver"]["formulation"] == "capped at 1"
+    assert answer["solver"]["quality_loss"]["selected_value_understatement_bound"] is None
+
+
+@solver
+def test_quality_cap_construction_timeout_retains_its_partial_form_label(monkeypatch):
+    over_budget_quality_forecast(monkeypatch)
+    check = plan._check_time
+    def stop(deadline, where, model=None):
+        return check(-1 if where == "building a first-order quality layer" else deadline, where, model)
+    monkeypatch.setattr(plan, "_check_time", stop)
+    answer = plan.solve(quality_cap_problem(), time_limit=30, quality_state_cap=1)
+    assert answer["status"] == "timeout" and answer["stage"] == "construction"
+    assert answer.formulation == "capped at 1" and answer["solver"]["capped_cells"]
