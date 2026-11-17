@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 
 
@@ -29,6 +30,23 @@ ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = ROOT / "scripts" / "oc.sh"
 UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
 SPEND_OVERLAP_SECONDS = 2 * 3600
+
+
+class _TimedInputs(dict):
+    """Reader bytes plus out-of-band diagnostics, like PlanAnswer.timings."""
+
+    def __init__(self, *args, timings=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.timings = {} if timings is None else timings
+
+
+def _timed(timings, name, reader, *args, **kwargs):
+    """Measure wall time only; nested and concurrent intervals are not additive."""
+    started = time.perf_counter()
+    try:
+        return reader(*args, **kwargs)
+    finally:
+        timings[name] = time.perf_counter() - started
 
 
 def canonical(value):
@@ -3830,8 +3848,9 @@ def fallback_render(allocation, state, programs):
     return "\n".join(lines) + "\n"
 
 
-def _decide_once(problem, last, *, fresh_logins, time_limit):
-    """Use the remaining budget and preserve a native funding wait's actual bucket or window."""
+def _decide_once(problem, last, *, fresh_logins, time_limit, timings=None, pass_name="unheld"):
+    """Use the same budget and copy solve diagnostics outside every answer byte."""
+    started = time.perf_counter()
     try:
         module = importlib.import_module("oc_allocator_plan")
     except ModuleNotFoundError as exc:
@@ -3840,6 +3859,10 @@ def _decide_once(problem, last, *, fresh_logins, time_limit):
         answer = {"status": "no_solver"}
     else:
         answer = module.solve(problem, time_limit=time_limit)
+    if timings is not None:
+        timings.setdefault(pass_name, []).append({
+            "wall_seconds": time.perf_counter() - started,
+            "solver_wall_seconds": copy.deepcopy(getattr(answer, "timings", {}))})
     if answer.get("schema") == "seat-allocation/2":
         for row in answer["programs"]:
             p = next((p for p in problem["programs"] if p["key"] == row["key"]), None)
@@ -3961,10 +3984,10 @@ def _fleet_plan_room(problem, allocation, account):
 #   id=oc-allocator-loop@_fleet_decision,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reprices the actual unheld GPT plan and real standing previews on the observed login; holds it while physical room fits otherwise takes the earliest reset with room and re-decides within the same look budget.,
+#   comment=Keeps the actual unheld GPT fleet decision and shared deadline unchanged while collecting any fleet re-solve wall timings outside canonical inputs and answers.,
 # ]
-def _fleet_decision(problem, allocation, fresh, last, deadline):
-    """Select ChatGPT from the actual unheld work, before any recommendation."""
+def _fleet_decision(problem, allocation, fresh, last, deadline, *, timings=None):
+    """Select ChatGPT from actual work and separately measure any fleet pass."""
     fleet = ChatGPTFleet(problem)
     selected = problem.get("chatgpt_fleet", {}).get("selected")
     if not fleet.enabled or not selected:
@@ -4013,7 +4036,8 @@ def _fleet_decision(problem, allocation, fresh, last, deadline):
                 {account for account in fleet.accounts if account != target})
         fresh = {}
         allocation = _decide_once(problem, last, fresh_logins=fresh,
-                                 time_limit=max(0, deadline - time.perf_counter()))
+                                 time_limit=max(0, deadline - time.perf_counter()),
+                                 timings=timings, pass_name="fleet")
         allocation["chatgpt_fleet"] = {
             "selected": selected, "account": target, "readings": copy.deepcopy(readings),
             "period_end": problem["periods"][0]["end"],
@@ -4029,9 +4053,9 @@ def _fleet_decision(problem, allocation, fresh, last, deadline):
 #   id=oc-allocator-loop@decide,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prices the actual ChatGPT fleet on its physical route before Claude held and unheld comparison; all decider passes share one deadline and only native fleet room or actual Claude line losses move logins.,
+#   comment=Preserves the fleet and Claude stand comparison under one deadline and reports unheld held and fleet solve wall timings only through the caller diagnostic sink.,
 # ]
-def decide(problem, last, *, fresh_logins=None):
+def decide(problem, last, *, fresh_logins=None, timings=None):
     """Resolve the Claude stand through the actual solver/fill, under one budget.
 
     Solve unheld first. Only a fresh different Claude route inside the stand
@@ -4042,13 +4066,14 @@ def decide(problem, last, *, fresh_logins=None):
     full-line probe. ChatGPT uses the actual unheld work's physical room to
     its 95% line, never an account-paced share or a six-hour stand.
     Native account cells, not just a row's summary login, determine whether
-    the held input would remove any chosen work.
+    the held input would remove any chosen work. Optional timings never enter
+    the problem or returned allocation.
     """
     deadline = time.perf_counter() + problem["language"]["defaults"]["solve_seconds"]
     unheld_fresh = {}
     unheld = _decide_once(problem, last, fresh_logins=unheld_fresh,
-                          time_limit=max(0, deadline - time.perf_counter()))
-    unheld, unheld_fresh = _fleet_decision(problem, unheld, unheld_fresh, last, deadline)
+                          time_limit=max(0, deadline - time.perf_counter()), timings=timings, pass_name="unheld")
+    unheld, unheld_fresh = _fleet_decision(problem, unheld, unheld_fresh, last, deadline, timings=timings)
     stand = problem.get("login_stability", {}).get("claude", {})
     accounts = stand.get("comparison_accounts")
     if accounts is None:
@@ -4072,7 +4097,7 @@ def decide(problem, last, *, fresh_logins=None):
     held_fresh = {}
     if different:
         held = _decide_once(held_problem, last, fresh_logins=held_fresh,
-                            time_limit=max(0, deadline - time.perf_counter()))
+                            time_limit=max(0, deadline - time.perf_counter()), timings=timings, pass_name="held")
         losses = _login_stand_losses(problem, held, unheld)
     else:
         # No chosen route is removed by the hold: the same placement is valid,
@@ -4241,7 +4266,7 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins rules and previews then rechecks capped seats; records zero-inclusive demand exposure after final starts using every observed program identity and passes resolved figures to the cockpit without changing compiled programs.,
+#   comment=Preserves the look joins rules caps and zero-inclusive exposure while recording reader build and solve wall timings in a separate look-record field outside every decision hash and notice.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
     """Commit spend and structured Extras with actionable starts and local forced changes.
@@ -4254,8 +4279,14 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     Each adapted program records one exposure entry, including zero, with the
     final proposed lines and a live session of any role matched by key, compiled
     root or saved started root, exactly as observe does; no sidecar is written.
+    Diagnostic timings live only on the look record, never its canonical inputs.
     """
     state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
+    timings = {"basis": "Wall seconds; nested and concurrent intervals overlap, with no per-thread CPU claim.",
+               "readers": copy.deepcopy(getattr(prices, "timings", {})), "build_problem": {},
+               "solves": {"unheld": [], "held": [], "fleet": []}}
+    if "build_problem.preview" in timings["readers"]:
+        timings["build_problem"]["preview"] = timings["readers"].pop("build_problem.preview")
     prices["running"] = copy.deepcopy(running)
     for p in programs["programs"]:
         if not p.get("program"):
@@ -4269,7 +4300,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     observe(programs, running, state, counts)
     if "priced_cells" in prices:
         prices["priced_cells"] = unseen_priced_cells(prices["priced_cells"], state, now)
-    initial = build_problem(windows, programs, prices, state, now)
+    initial = _timed(timings["build_problem"], "initial", build_problem, windows, programs, prices, state, now)
     if "priced_cells" in prices or "overhead_history" in prices:
         initialize_line_credit(initial, state, history, prices.get("overhead_history"))
         prices.setdefault("notes", []).extend(
@@ -4284,7 +4315,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
             value = value.get("value", 0) if isinstance(value, dict) else value
             if number(value):
                 saved.setdefault("cap_spend", {})[wid] = saved.setdefault("cap_spend", {}).get(wid, 0) + value
-    problem = build_problem(windows, programs, prices, state, now)
+    problem = _timed(timings["build_problem"], "final", build_problem, windows, programs, prices, state, now)
     for p in problem["programs"]:
         p["can_act"] = can_act(state, p)
     mixed = any(p["can_act"] for p in problem["programs"]) and any(not p["can_act"] for p in problem["programs"])
@@ -4297,7 +4328,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     apply_login_stands(problem, state, running)
     last = latest_record(directory, state)
     fresh_logins = {}
-    allocation = decide(problem, last.get("allocation"), fresh_logins=fresh_logins)
+    allocation = decide(problem, last.get("allocation"), fresh_logins=fresh_logins, timings=timings["solves"])
     allocation["mode"] = "frozen" if state.get("frozen") else state["mode"]
     allocation["notes"].extend(prices.get("notes", []))
     allocation["notes"].extend(
@@ -4324,7 +4355,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     record = {"look": now, "allocation": allocation, "actions": [], "paragraph": "",
               "problem": problem, "context": context, "evaluator_context": context, "programs": programs,
               "statements": copy.deepcopy(prices.get("statements")),
-              "inputs": prices.get("input_basis", {}), "fresh_logins": fresh_logins}
+              "inputs": prices.get("input_basis", {}), "fresh_logins": fresh_logins, "timings": timings}
     stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H-%M-%S.%fZ")
     relative = Path("looks") / (stamp + ".json")
     path = Path(directory) / relative
@@ -4514,7 +4545,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
 #   id=oc-allocator-loop@read_telemetry,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prepares ordered rows fits rates and both run partitions once on one read-only snapshot; every report including demand shares it while the reserve retains its own interval fit and prices.,
+#   comment=Prepares one read-only snapshot in its owning thread before awaiting compiled demand inputs; all reports share its material and return out-of-band wall timings with reserve pricing kept separate.,
 # ]
 def read_telemetry(programs, since, now, *, exposure=None):
     """Only Stage 1 functions query and price the read-only ledger.
@@ -4523,21 +4554,29 @@ def read_telemetry(programs, since, now, *, exposure=None):
     function: overlapped calls retain their ids and use the long-window quota fit.
     Demand uses the same prepared snapshot and each compiled block's own priors
     and constants. Raw speed members and reserve prices remain independent.
+    The live collector may supply a Future of (programs, exposure): preparation
+    runs first, then demand waits for compile on this same connection and thread.
+    Ordinary callers still pass and receive dictionaries.
     """
     import sqlite3
     from contextlib import closing
     telemetry = importlib.import_module("allocator_telemetry")
+    timings = {}
     with closing(sqlite3.connect(Path(os.environ.get("OC_USAGE_DB", str(telemetry.DEFAULT_DB))).expanduser(
             ).resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
-        prepared = telemetry.prepare_snapshot(db, now - 14 * 86400, now,
-                                               cells_since=since, reserve_since=now - 7 * 86400)
-        result = {"rates": telemetry.seat_rates(db, now - 14 * 86400, now, prepared=prepared["long"]),
-                "speed": telemetry.seat_speed(db, now - 14 * 86400, now, prepared=prepared["long"]),
-                "multipliers": telemetry.program_multipliers(db, now - 14 * 86400, now, prepared=prepared["long"]),
-                "priced_cells": prepared["priced_cells"],
-                "reserve": telemetry.daily_reserve(db, now - 7 * 86400, now, prepared=prepared["reserve"])}
+        prepared = _timed(timings, "telemetry.prepare", telemetry.prepare_snapshot,
+                          db, now - 14 * 86400, now, cells_since=since, reserve_since=now - 7 * 86400)
+        result = {}
+        for key, reader in (("rates", telemetry.seat_rates), ("speed", telemetry.seat_speed),
+                            ("multipliers", telemetry.program_multipliers), ("reserve", telemetry.daily_reserve)):
+            result[key] = _timed(timings, "telemetry." + key, reader, db,
+                                 now - (7 if key == "reserve" else 14) * 86400, now,
+                                 prepared=prepared["reserve" if key == "reserve" else "long"])
+        result["priced_cells"] = prepared["priced_cells"]
+        if isinstance(programs, Future):
+            programs, exposure = _timed(timings, "telemetry.wait_for_compile", programs.result)
         demand_programs = {}
         norm = lambda value: str(value).replace("-", " ").replace("_", " ").casefold()
         for p in programs.get("programs", []):
@@ -4552,9 +4591,9 @@ def read_telemetry(programs, since, now, *, exposure=None):
                 "prior": block["prior"], "constants": block["constants"]}
         reader = getattr(telemetry, "program_demand", None)
         if demand_programs and reader is not None:
-            result["demand"] = reader(db, now - 14 * 86400, now,
+            result["demand"] = _timed(timings, "telemetry.demand", reader, db, now - 14 * 86400, now,
                                       programs=demand_programs, exposure=exposure or {}, prepared=prepared["long"])
-        return result
+        return _TimedInputs(result, timings=timings)
 
 
 def read_statements(directory):
@@ -4571,57 +4610,86 @@ def read_statements(directory):
 #   id=oc-allocator-loop@read_live,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Shares one fresh running envelope across every program count with per-root reads on observation failure; keeps demand exposure preview order and native spend attribution unchanged.,
+#   comment=Overlaps fresh statements ledger running and usage reads with one thread-owned snapshot; shares fleet counts with per-root fallback and keeps cash after snapshot closure plus out-of-band reader timings.,
 # ]
 def read_live(args, state):
-    """Join fresh inputs and share the fleet observation, retaining per-root fallback."""
+    """Collect independent fresh readers concurrently, then join their dependencies.
+
+    SQLite is opened, prepared, consumed and closed in its own worker thread.
+    The migrating cash CLI runs only after that worker finishes. Diagnostics
+    ride on a dict attribute so no join, price hash or saved input gains a key.
+    """
+    started = time.perf_counter()
+    timings = {}
     now = args.now if args.now is not None else time.time()
-    statements = read_json(args.statements) if args.statements else None
+    statements = _timed(timings, "statements.file", read_json, args.statements) if args.statements else None
+    def telemetry_inputs(programs):
+        if not any("demand" in p for p in programs["programs"]):
+            return programs, None
+        copied, exposure = copy.deepcopy(programs), {}
+        for p in copied["programs"]:
+            if "demand" in p:
+                saved = state.get("programs", {}).get(p["key"], {})
+                p["program"] = saved.get("started_root") or p.get("program")
+                exposure[p["key"]] = copy.deepcopy(saved.get("demand_exposure", []))
+        return copied, exposure
+
+    def observe_running():
+        try:
+            value = (read_json(args.running) if args.running else
+                     _launch(["view", "--running", "--json", "--no-workflowy"]))
+            valid = (isinstance(value, dict) and value.get("status") != "error" and
+                     isinstance(value.get("sessions"), list))
+            return value, valid, []
+        except Exception as exc:
+            notes = [f"running observation unreadable: {exc}"]
+            return {"sessions": [], "notes": notes}, False, notes
+
     if args.programs:
-        programs = read_json(args.programs)
+        programs = _timed(timings, "programs.file", read_json, args.programs)
+        telemetry_programs, exposure = telemetry_inputs(programs)
     else:
-        statements = statements or read_statements(state_dir())
-        programs = importlib.import_module("oc_allocator_compile").compile_programs(
-            statements, {}, str(ROOT / "agents" / "agent"))
-    programs.setdefault("seat_caps", copy.deepcopy(importlib.import_module("oc_allocator").STANDING_SEAT_CAPS))
-    if args.prices:
-        prices = read_json(args.prices)
-    else:
+        telemetry_programs, exposure = Future(), None
+    with ThreadPoolExecutor(max_workers=3) as readers:
+        running_read = readers.submit(_timed, timings, "running", observe_running)
+        usage_read = (readers.submit(_timed, timings, "usage", read_json, args.usage) if args.usage else
+                      readers.submit(_timed, timings, "usage", _launch, ["usage", "--json"])) if not args.windows else None
+        if args.prices:
+            prices_read = readers.submit(_timed, timings, "prices.file", read_json, args.prices)
+        else:
+            kwargs = {"exposure": exposure} if exposure is not None else {}
+            prices_read = readers.submit(_timed, timings, "telemetry", read_telemetry, telemetry_programs,
+                                         state.get("last_look_at", now) - SPEND_OVERLAP_SECONDS, now, **kwargs)
+        try:
+            if not args.programs:
+                statements = statements or _timed(timings, "statements", read_statements, state_dir())
+                programs = _timed(timings, "compile", importlib.import_module("oc_allocator_compile").compile_programs,
+                                  statements, {}, str(ROOT / "agents" / "agent"))
+                telemetry_programs.set_result(telemetry_inputs(programs))
+        except BaseException as exc:
+            if isinstance(telemetry_programs, Future) and not telemetry_programs.done():
+                telemetry_programs.set_exception(exc)
+            raise
         import sqlite3
         try:
-            adapted_programs = [p for p in programs["programs"] if "demand" in p]
-            if adapted_programs:
-                telemetry_programs = copy.deepcopy(programs)
-                exposure = {}
-                for p in telemetry_programs["programs"]:
-                    if "demand" in p:
-                        saved = state.get("programs", {}).get(p["key"], {})
-                        p["program"] = saved.get("started_root") or p.get("program")
-                        exposure[p["key"]] = copy.deepcopy(saved.get("demand_exposure", []))
-                prices = read_telemetry(
-                    telemetry_programs, state.get("last_look_at", now) - SPEND_OVERLAP_SECONDS,
-                    now, exposure=exposure)
-            else:
-                prices = read_telemetry(programs, state.get("last_look_at", now) - SPEND_OVERLAP_SECONDS, now)
+            prices = prices_read.result()
         except (sqlite3.Error, OSError) as exc:
+            if args.prices:
+                raise
             prices = {"notes": [f"telemetry unreadable: {exc}; rates stay unmeasured and nothing pauses for it"]}
-    running_observed = False
-    try:
-        running = read_json(args.running) if args.running else _launch(
-            ["view", "--running", "--json", "--no-workflowy"])
-        running_observed = (isinstance(running, dict) and running.get("status") != "error" and
-                            isinstance(running.get("sessions"), list))
-    except Exception as exc:
-        running = {"sessions": [], "notes": [f"running observation unreadable: {exc}"]}
-        prices.setdefault("notes", []).extend(running["notes"])
+        timings.update(getattr(prices, "timings", {}))
+        running, running_observed, running_notes = running_read.result()
+        if running_notes:
+            prices.setdefault("notes", []).extend(running_notes)
+        usage = usage_read.result() if usage_read is not None else None
+    programs.setdefault("seat_caps", copy.deepcopy(importlib.import_module("oc_allocator").STANDING_SEAT_CAPS))
     # The problem join matches all observations against recorded working seats.
     # Queue membership alone is not evidence that a session is already booked.
     prices["running"] = running
     prices["remaining_hours"] = importlib.import_module("oc_allocator").DEFAULT_REMAINING_HOURS
     if args.windows:
-        windows = read_json(args.windows)
+        windows = _timed(timings, "windows.file", read_json, args.windows)
     else:
-        usage = read_json(args.usage) if args.usage else _launch(["usage", "--json"])
         windows_module = importlib.import_module("allocator_windows")
         allocator = importlib.import_module("oc_allocator")
         weights = {}
@@ -4634,7 +4702,7 @@ def read_live(args, state):
         # Today's cash includes all seats, not just programs.
         if not args.prices:
             try:
-                ledger = _launch(["usage_db", "query", "SELECT billing_account, SUM(source_cost_usd) AS spend "
+                ledger = _timed(timings, "cash", _launch, ["usage_db", "query", "SELECT billing_account, SUM(source_cost_usd) AS spend "
                                  "FROM calls WHERE provider='openrouter' AND timestamp >= "
                                  + str(int(now // 86400) * 86400) + " GROUP BY billing_account", "--json"])
                 cash = {a["id"]: 0 for a in usage.get("subscriptions", {}).get("accounts", [])
@@ -4647,10 +4715,11 @@ def read_live(args, state):
         for key in ("claude_reserve_points_a_day", "openrouter_dollars_a_day"):
             if key in programs.get("pools", {}):
                 provider_data["defaults"][key] = programs["pools"][key]
-        windows = windows_module.build_windows(
+        windows = _timed(timings, "windows", windows_module.build_windows,
             usage, now=now, ledger_settings=allocator._ledger_settings(), provider_data=provider_data,
             reserve_weights=weights, reserve_account=running.get("claude_default_for_new_work"), cash_spend=cash)
     counts = {}
+    counts_started = time.perf_counter()
     if not args.running:
         try:
             actuation = importlib.import_module("allocator_actuation")
@@ -4660,8 +4729,12 @@ def read_live(args, state):
             roots = {p["key"]: p["program"] for p in programs["programs"] if p.get("program")}
             roots.update({r["program"]: r["program"] for r in running.get("sessions", []) if r.get("program")})
             for key, root in sorted(roots.items()):
-                counts[key] = (actuation.count_lines_from_running(root, running) if running_observed
-                               else actuation.count_lines(root))
+                counts[key] = (_timed(timings, "counts." + key, actuation.count_lines_from_running, root, running)
+                               if running_observed else _timed(timings, "counts." + key, actuation.count_lines, root))
+    timings["counts"] = time.perf_counter() - counts_started
+    timings["counts_source"] = ("fixture running input; no live line count reads" if args.running else
+                               "shared running envelope" if running_observed else
+                                 "per-root fresh observations after shared observation failed")
     prices = chatgpt_same_plan_priors(prices, windows, programs)
     if not args.prices:
         try:
@@ -4669,14 +4742,14 @@ def read_live(args, state):
         except ModuleNotFoundError:
             prices.setdefault("notes", []).append("the evaluator is not built yet; audit option ratios are not measured")
         else:
-            preview = build_problem(windows, programs, prices, state, now)
+            preview = _timed(timings, "build_problem.preview", build_problem, windows, programs, prices, state, now)
             context = {"now": now, "windows": preview["windows"], "rates": prices.get("rates", {}),
                        "multipliers": {f"{r['program']}|{r['pool']}": {"value": r["m"], "label": r["label"]}
                                        for r in prices.get("multipliers", {}).get("rows", [])},
                        "seed": 1, "runs": 200, "horizon_hours": 168}
             prices["context"] = context
             for p in programs["programs"]:
-                inputs = evaluator.option_ratios(p, context)
+                inputs = _timed(timings, "option_ratios." + p["key"], evaluator.option_ratios, p, context)
                 prices.setdefault("programs", {}).setdefault(p["key"], {}).update(
                     {k: inputs[k] for k in ("options", "prices", "speed")})
                 # These describe role by model pricing, not a program-specific
@@ -4692,7 +4765,8 @@ def read_live(args, state):
         "running": str(args.running) if args.running else "live running envelope",
     }
     prices["statements"] = copy.deepcopy(statements)
-    return windows, programs, prices, running, counts, now
+    timings["read_live"] = time.perf_counter() - started
+    return windows, programs, _TimedInputs(prices, timings=timings), running, counts, now
 
 
 # @beacon[

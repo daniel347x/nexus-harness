@@ -18,6 +18,7 @@ import tempfile
 import time
 
 import yaml
+import oc_registry
 from yaml.nodes import MappingNode, SequenceNode
 from yaml.tokens import FlowEntryToken
 from yaml.events import AliasEvent, MappingStartEvent, MappingEndEvent, SequenceStartEvent, SequenceEndEvent, ScalarEvent
@@ -85,19 +86,29 @@ def _required(note, key, where):
 #   id=oc-allocator-statements@program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads policy and declared cast with optional StageConfiguration demand and its home; preserves declared and running Conductor identity precedence without reading living-page demand.,
+#   comment=Reads policy cast demand and fresh shared registry history while the independent running observation proceeds; unreadable history keeps live rows and Conductor precedence stays unchanged.,
 # ]
 async def _program(wf, root, running=None):
-    """Read cast and optional StageConfiguration demand; keep model precedence.
+    """Read cast, demand and explicit registry history; keep model precedence.
 
     Demand is carried verbatim, including unreadable values, for the compiler.
     No section adds no key. The living program_interface supplies only its
-    existing seed pointer and sessions, never a demand home.
+    existing seed pointer and sessions, never a demand home. History uses this
+    same client, not the YAML compatibility seam, with live-row fallback. An
+    awaitable running observation is joined only after the note reads finish.
     """
     title, note = await wf.read_note(root)
     policy_block = extract_yaml_block(note, "policy") or {}
     policy = policy_block.get("policy") or {}
-    interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
+    interface = (extract_yaml_block(note, "program_interface", history=False) or {}).get("program_interface") or {}
+    try:
+        resolved, sessions = await oc_registry.read_registry(wf, note, history=True, cache=False)
+        interface = resolved or {}
+    except oc_registry.RegistryError as error:
+        sessions = interface.get("sessions") or []
+        pointer = oc_registry.archive_handle(interface)
+        print(f"Warning: registry history at {pointer} is unreadable; the compatibility reader returns live rows "
+              f"only ({' '.join(str(error).split())[:160]}).", file=sys.stderr)
     result = {"title": title, "policy": policy, "policy_present": bool(policy_block), "cast": [],
               "conductor_model": policy.get("conductor_model"), "company_facing": company_facing(root)}
     if policy.get("profile") == "quick":
@@ -120,13 +131,15 @@ async def _program(wf, root, running=None):
                 if "demand" in stage:
                     result["demand"] = {"source": "stage_configuration", "section": stage["demand"]}
                 break
-    for session in reversed(interface.get("sessions") or []):
+    for session in reversed(sessions):
         execution = session.get("execution") or {}
         if execution.get("model"):
             result["conductor_model"] = execution["model"]
             if execution.get("variant"):
                 result["conductor_model"] += f"#{execution['variant']}"
             break
+    if asyncio.isfuture(running) or asyncio.iscoroutine(running):
+        running = await running
     current = [row for row in (running or {}).get("sessions", [])
                if row.get("program") == root and str(row.get("role", "")).casefold() == "conductor"]
     if current and not result["conductor_model"]:
@@ -152,14 +165,15 @@ async def _program(wf, root, running=None):
 #   id=oc-allocator-statements@read,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads statements and optional demand homes through the shared client and YAML reader without validating sections; absent sections retain today's keys and only a complete read replaces saved statements.,
+#   comment=Reads every statement and optional demand home with the shared client while an optional running task proceeds independently; only a complete read replaces the last-good statements.,
 # ]
 async def read(wf, configured=None, *, now=None, out=None, running=None):
     """§6.5.1, with last-good retention on any failed read.
 
     ``wf`` is injected for tests; the command alone opens the shared client.
     A missing cast is represented honestly, for cast or running-session priors.
-    The optional running observation comes through the existing launcher.
+    The optional running observation comes through the existing launcher and
+    may be an in-progress task while note reads proceed.
     A declared StageConfiguration handle is read directly, never found by title.
     Extra YAML scalar types are recorded as JSON data rather than rejected.
     Demand rides in root policy and rootless queue entries; _program adds only
@@ -521,7 +535,7 @@ async def publish(wf, file, configured=None):
 
 
 async def _run(args):
-    """Run one slow-path command and receipt, including an explicit pin off."""
+    """Run one command; overlap the fresh running read with statement note I/O."""
     if args.verb == "settings":
         settings(args.ladders, args.queue, args.cockpit_node)
         print("Allocator settings saved.")
@@ -539,11 +553,14 @@ async def _run(args):
             print(f"Cockpit published to {handle}.")
             return 0
         if args.verb == "read":
-            try:
-                running = await asyncio.to_thread(_launch, ["view", "--running", "--json"], READ_TIMEOUT)
-            except (ValueError, RuntimeError):
-                running = {}
+            async def observe_running():
+                try:
+                    return await asyncio.to_thread(_launch, ["view", "--running", "--json"], READ_TIMEOUT)
+                except (ValueError, RuntimeError):
+                    return {}
+            running = asyncio.create_task(observe_running())
             result = await read(wf, out=args.out, running=running)
+            await running
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             return 0
         if args.verb == "pin":

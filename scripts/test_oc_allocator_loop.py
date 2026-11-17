@@ -553,7 +553,9 @@ def test_queued_credit_does_not_bank_before_start(real_pace_fixture, tmp_path, m
 
 @pytest.fixture
 def native_ledger(tmp_path, monkeypatch):
-    """Use the real ledger schema, never the user's ledger or its loader."""
+    """Use a fixture ledger and a writer connection owned by its calling thread."""
+    import sqlite3
+    from contextlib import closing
     from usage_db_store import connect, upsert_call, upsert_session
     path = tmp_path / "usage.sqlite"
     db = connect(path)
@@ -565,12 +567,13 @@ def native_ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("OC_USAGE_DB", str(path))
 
     def insert(ident, at, cost=10):
-        upsert_call(db, {"id": ident, "session_id": "cursor-session", "timestamp": at,
+        with closing(sqlite3.connect(path)) as writer:
+            upsert_call(writer, {"id": ident, "session_id": "cursor-session", "timestamp": at,
                         "model": "glm-5.3", "thinking_level": "max",
                         "provider": "zai-coding-plan", "billing_account": "main",
                         "glm_credits": cost, "api_proxy_usd": 0.1, "duration_ms": 3600000,
-                        "output": 100, "reasoning": 20, "usage_known": 1})
-        db.commit()
+                         "output": 100, "reasoning": 20, "usage_known": 1})
+            writer.commit()
 
     yield db, insert
     db.close()
@@ -4249,21 +4252,19 @@ def test_long_window_fit_used_for_short_interval_cells(monkeypatch, fixture):
     monkeypatch.setattr(sqlite3, "connect", lambda *args, **kw: DB())
     telemetry = types.SimpleNamespace(
         DEFAULT_DB=Path("/unused"),
-        quota_fits=lambda db, start, end: calls.append(("fit", start, end)) or "fit",
-        _pool_fits=lambda value: value,
-        _rows=lambda db, start, end: calls.append(("cells", start, end)) or [],
-        _priced=lambda cells, fits: calls.append(("priced", fits)) or [],
-        seat_rates=lambda *args: {"rows": []},
-        seat_speed=lambda *args: {"pairs": []},
-        program_multipliers=lambda *args: {"rows": []},
-        daily_reserve=lambda *args: {"rows": []},
+        prepare_snapshot=lambda db, start, end, **kwargs: calls.append(
+            ("prepared", start, end, kwargs)) or {"long": {}, "reserve": {}, "priced_cells": []},
+        seat_rates=lambda *args, **kwargs: {"rows": []},
+        seat_speed=lambda *args, **kwargs: {"pairs": []},
+        program_multipliers=lambda *args, **kwargs: {"rows": []},
+        daily_reserve=lambda *args, **kwargs: {"rows": []},
     )
     actual = importlib.import_module
     monkeypatch.setattr(importlib, "import_module", lambda name:
                         telemetry if name == "allocator_telemetry" else actual(name))
     result = loop.read_telemetry(fixture["programs"], fixture["now"] - 900, fixture["now"])
-    assert ("fit", fixture["now"] - 14 * 86400, fixture["now"]) in calls
-    assert ("cells", fixture["now"] - 900, fixture["now"]) in calls
+    assert calls == [("prepared", fixture["now"] - 14 * 86400, fixture["now"],
+                      {"cells_since": fixture["now"] - 900, "reserve_since": fixture["now"] - 7 * 86400})]
     assert result["priced_cells"] == []
 
 
