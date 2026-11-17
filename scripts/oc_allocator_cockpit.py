@@ -306,19 +306,52 @@ def _dry_paragraph(allocation):
             if changes else "In this dry run, nothing was sent. The look records no changes to send.")
 
 
+def _observation(row, compiled):
+    """Only saved observations count as facts in a nonacting view."""
+    if row.get("observed") is not None:
+        return row["observed"]
+    current = compiled.get("current") or {}
+    return {**current, "state": current.get("state", compiled.get("state"))}
+
+
+def _would(row, observed):
+    state, lines = row.get("state"), row.get("lines")
+    if state == observed.get("state") and lines == observed.get("lines"):
+        return ""
+    if state == "running":
+        return f"would run {lines} lines"
+    return {"paused": "would pause", "waiting": "would wait", "held": "would hold",
+            "queued": "would queue", "halted": "would halt"}.get(state, f"would be {_words(state)}")
+
+
+def _dry_headline(allocation, compiled_index):
+    rows = allocation.get("programs") or []
+    observed = [_observation(row, compiled_index.get(_key(row), {})) for row in rows]
+    known = [o for o in observed if o.get("state")]
+    running = sum(o["state"] == "running" for o in known)
+    facts = f"{running} running, {len(known) - running} waiting"
+    if len(known) != len(rows):
+        facts += f", {len(rows) - len(known)} observed states not recorded"
+    proposal = allocation.get("headline") or "the look did not record a headline"
+    return facts + " · dry run would leave " + proposal
+
+
 # @beacon[
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Renders recorded reasons actual seat differences and landing burn labels; one grouped Note block retains every role model program and label while live pool readings and states stay unchanged.,
+#   comment=Separates observed lines and states from dry-run proposals while acting views stay unchanged; renders recorded reasons actual seat differences landing labels and all grouped note facts without I/O.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render §6.7.2 with lossless grouped notes and actual seat identities, without I/O."""
+    """Render observed facts beside nonacting proposals, with lossless notes and no I/O."""
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
     age = max(0, pools["as_of"] - look) if pools and look is not None else 0
-    headline = allocation.get("headline") or "the look did not record a headline"
+    compiled_index = _program_index(programs)
+    dry = _mode(allocation, state, index) in ("dry run", "frozen")
+    headline = (_dry_headline(allocation, compiled_index) if dry else
+                allocation.get("headline") or "the look did not record a headline")
     lines = [f"ALLOCATOR · {_when(look)} · {headline}" +
              (f" · last look {_number(age / 60)} min ago" if age > 1800 else "")]
     change = allocation.get("next_change") or {}
@@ -326,7 +359,6 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
                  f" · why: {change.get('why', 'not recorded')}")
     lines.extend(_pool_lines(pools) if pools is not None else _recorded_pools(allocation))
     lines.append("PROGRAMS · class · care · lines · seats different from cast · pace · finishes")
-    compiled_index = _program_index(programs)
     for row in allocation.get("programs") or []:
         key = _key(row)
         compiled = compiled_index.get(key, {})
@@ -338,9 +370,16 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         if row.get("final_audit"):
             audit_text += " and final"
         state_text = _words(row.get("state", "state not recorded"))
+        line_text = f"{row.get('lines', '?')} lines"
+        if dry:
+            observed = _observation(row, compiled)
+            state_text = _words(observed.get("state") or "observed state not recorded")
+            line_text = f"{observed.get('lines', '?')} lines"
+            if would := _would(row, observed):
+                line_text += f" · {would}"
         lines.append(f"{_name(key, index)} · {row.get('class', compiled.get('class', 'class not recorded'))}"
                      f" · {row.get('care', compiled.get('care', 'care not recorded'))}"
-                     f" · {row.get('lines', '?')} lines · {_seats(row, compiled)}{audit_text}"
+                     f" · {line_text} · {_seats(row, compiled)}{audit_text}"
                      f" · {pace_text} · finishes {_finish(row)} · {state_text}")
         choices = row.get("to_change_it") or []
         consequence = "; ".join(_text(c) for c in choices) or "options not recorded"
@@ -469,6 +508,11 @@ def _statements_missing(receipt, verb):
 
 def _record_view(record, allocation):
     view = copy.deepcopy(allocation)
+    problem_index = _program_index(record.get("problem") or {})
+    for row in view.get("programs") or []:
+        program = problem_index.get(_key(row), {})
+        if program.get("current") is not None:
+            row["observed"] = _observation({}, program)
     if record.get("paragraph"):
         view.setdefault("dry_run_paragraph", record["paragraph"])
     if not view.get("last_changes"):

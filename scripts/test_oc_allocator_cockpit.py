@@ -697,6 +697,54 @@ def test_what_if_null_audit_is_completed_and_labelled(home, monkeypatch, look, c
     assert snapshot(home) == before
 
 
+def test_dry_run_displays_observed_lines_and_states_beside_proposals(display_0245):
+    f = display_0245
+    before = copy.deepcopy(f)
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    assert "4 running, 1 waiting · dry run would leave 2 running, 3 waiting · 4 needs you" in text
+    lines = text.splitlines()
+    conversation = next(line for line in lines if line.startswith("conversation view · "))
+    assert "3 lines · would pause" in conversation
+    assert conversation.endswith(" · running")
+    assert "0 lines · paused" not in conversation
+    seat_allocator = next(line for line in lines if line.startswith("seat allocator · "))
+    assert "3 lines · would run 2 lines" in seat_allocator
+    assert seat_allocator.endswith(" · running")
+    archive = next(line for line in lines if line.startswith("unified archiving · "))
+    assert "3 lines · would wait" in archive and archive.endswith(" · running")
+    assert "0 lines · would hold" not in text  # already held, not a new proposal
+    assert f == before
+
+
+def test_acting_rows_and_headline_keep_the_allocation_as_facts(display_0245):
+    f = display_0245
+    text = module().render(f["allocation"], {"mode": "acting", "acting_on": ["*"]}, f["programs"])
+    assert " · 2 running, 3 waiting · 4 needs you" in text.splitlines()[0]
+    row = next(line for line in text.splitlines() if line.startswith("conversation view · "))
+    assert "0 lines · " in row and row.endswith(" · paused")
+    assert "would" not in row
+
+
+def test_missing_observations_do_not_turn_proposals_into_facts(display_0245):
+    f = display_0245
+    text = module().render(f["allocation"], {"mode": "dry_run"}, {})
+    assert "5 observed states not recorded" in text.splitlines()[0]
+    row = next(line for line in text.splitlines() if line.startswith("conversation view · "))
+    assert "? lines · would pause" in row
+    assert row.endswith(" · observed state not recorded")
+
+
+def test_record_view_uses_the_looks_problem_observations_not_current_state(display_0245):
+    f = display_0245
+    record = {"allocation": f["allocation"], "problem": f["programs"]}
+    before = copy.deepcopy(record)
+    view = module()._record_view(record, f["allocation"])
+    assert view["programs"][2]["observed"] == {"lines": 3, "seats": {}, "state": "running"}
+    text = module().render(view, {"mode": "dry_run", "programs": {"[ap:6MU3WV]": {"lines": 0}}}, {})
+    assert "3 lines · would pause" in text
+    assert record == before
+
+
 # Reuse line A's real fixtures rather than manufacturing a second windows builder.
 from test_allocator_status import db_path  # noqa: E402,F401
 from test_allocator_windows import usage, ledger  # noqa: E402,F401
