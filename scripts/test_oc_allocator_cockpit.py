@@ -149,6 +149,25 @@ def test_walkthrough23_fresh_pool_help_is_single_and_keeps_existing_forecast(
     assert report == before
 
 
+@pytest.mark.parametrize("program_count", [9, 10, 12, 20])
+@pytest.mark.parametrize("mode", ["dry_run", "acting", "frozen"])
+def test_walkthrough23_why_lines_never_fold_at_ten_programs(walkthrough23, program_count, mode):
+    f = walkthrough23
+    rows = [{"key": f"fixture-{i}", "words": f"Fixture program {i}", "lines": 1,
+             "state": "running", "why": f"{f['why']} for program {i}",
+             "break_even": f["break_even"], "to_change_it": [f["to_change_it"]]}
+            for i in range(program_count)]
+    allocation = {"look": f["now"], "programs": rows, "notes": [f"Pricing note {i}" for i in range(40)]}
+    before = copy.deepcopy(allocation)
+    text = module().render(allocation, {"mode": mode, "frozen": mode == "frozen"}, {})
+    why_lines = [line for line in text.splitlines() if line.startswith("  why: ")]
+    assert len(why_lines) == program_count
+    for row, why in zip(rows, why_lines):
+        assert why == f"  why: {row['why']}; {f['break_even']} · to change it: {f['to_change_it']}"
+    assert "<details" not in text and "why lines folded" not in text
+    assert allocation == before
+
+
 @pytest.mark.parametrize(("state", "phrase"), [
     ({"frozen": True}, "frozen"), ({"mode": "acting", "acting_on": ["*"]}, "acting on all"),
     ({"mode": "dry_run"}, "dry run")])
