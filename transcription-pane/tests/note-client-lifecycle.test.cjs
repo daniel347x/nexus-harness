@@ -548,8 +548,10 @@ test('F12 shared editor: an unchanged reopened submission still settles, and del
   h.release();
   await flush();
   assert.equal(h.callbacks(), 1);
-  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), false);
-  assert.equal(h.draft(key), null);
+  // The acknowledgement settles the captured version. A reopened window may stay, holding a fresh record of the saved words.
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), true);
+  assert.equal(h.page.document.querySelector('textarea').value, 'submitted S');
+  assert.equal(noteRecords(h.page.store, key).some(record => record.text !== record.base), false);
   h.page.ctx.confirm = () => true;
   h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'saved note', key: 'item:delete', save: h.saver, afterSave: h.afterSave});
   h.type('saved note plus');
