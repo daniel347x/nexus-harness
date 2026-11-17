@@ -33,7 +33,8 @@ window.opcHelpContent = {
     + '2026-11-16 · what the boom\'s readers receive, stage by stage, against `oc_view_story.py`, `oc_view_research.py`, `oc_view_sources.py`, `oc_view_run.py`, '
     + '`oc_view_summary.py`, `oc_view_answer.py`, `oc_view_cache.py` and `oc_pack.py` at `75603a9`; '
     + 'the same day · the *Seat allocator* tab, written before the allocator is built: against its design ([ap:ZWZOY2]), your rulings and the build\'s plan, not against code. '
-    + 'Corrected the same day to the build\'s locked contract ([ap:1J8RYL] rev 1) where it differs from the design, then checked against it section by section: the worked examples of the six formats carry the contract\'s own field names, and what this build leaves to a later one (the allocator agent, a sidecar\'s plans) says so. Not against code then. The same evening · its human side (*Who moves a program on*: every state a program can be in, what goes straight to a Conductor, to the Manager or to you, and what is interim today) against the build\'s records and the allocator\'s code on `main` at `51ac7af0`, in its dry run, with the repairs after its first audit still in flight: the *Today* notes will age. Later that night · its login switches (when Claude and ChatGPT move, what the allocator does acting, in its dry run and frozen, the line the Manager gets and what the Manager may then do) and its *Today* table, against the code on `main` at `7c1686a4`: read, and replayed offline with the build\'s own test stand-ins. One fault found that way is marked *Today*. 2026-11-17 · the *Seat allocator* tab again, an intermediate pass: against the allocator on `main` at `bda7b229` (its newest commit then `5e6226dc`: the plan\'s solver in its role-by-role form, and the fixes to what the dry looks showed), then corrected for `c5543c8b`, the fix-forward leg that landed while it was written (the login rule to the 95% line, the Manager told only of a change that holds, shorter seat rows), the live dry-run screen (`oc.sh allocator status`, `why`, `price`), the build\'s records and your rulings. What decides a look, what the screen says, who is told what, which login gets new work, your seat table, and where it stands. One leg of the build was still in flight then (the solver\'s labelled cap, with the ten-minute budget): what was not on `main` is marked *Today*, *Not yet* or *Not settled*, with what ends it.',
+    + 'Corrected the same day to the build\'s locked contract ([ap:1J8RYL] rev 1) where it differs from the design, then checked against it section by section: the worked examples of the six formats carry the contract\'s own field names, and what this build leaves to a later one (the allocator agent, a sidecar\'s plans) says so. Not against code then. The same evening · its human side (*Who moves a program on*: every state a program can be in, what goes straight to a Conductor, to the Manager or to you, and what is interim today) against the build\'s records and the allocator\'s code on `main` at `51ac7af0`, in its dry run, with the repairs after its first audit still in flight: the *Today* notes will age. Later that night · its login switches (when Claude and ChatGPT move, what the allocator does acting, in its dry run and frozen, the line the Manager gets and what the Manager may then do) and its *Today* table, against the code on `main` at `7c1686a4`: read, and replayed offline with the build\'s own test stand-ins. One fault found that way is marked *Today*. 2026-11-17 · the *Seat allocator* tab again, an intermediate pass: against the allocator on `main` at `bda7b229` (its newest commit then `5e6226dc`: the plan\'s solver in its role-by-role form, and the fixes to what the dry looks showed), then corrected for `c5543c8b`, the fix-forward leg that landed while it was written (the login rule to the 95% line, the Manager told only of a change that holds, shorter seat rows), the live dry-run screen (`oc.sh allocator status`, `why`, `price`), the build\'s records and your rulings. What decides a look, what the screen says, who is told what, which login gets new work, your seat table, and where it stands. One leg of the build was still in flight then (the solver\'s labelled cap, with the ten-minute budget): what was not on `main` is marked *Today*, *Not yet* or *Not settled*, with what ends it.'
+    + ' That evening · *Steering seats* and *Demand* added to the *Seat allocator* tab, and the exceptions corrected (a named `only` list overrides the care word, *strict* included): against the code on `main` at `ada5bd28` (`oc_allocator_compile.py`: `_admit`, `_exceptions`, `compile_programs`, `resolve_demand`, `DEMAND_LANGUAGE`; `oc_allocator_statements.py`: `_program`; `oc_allocator_loop.py`: `change_for` and the exposure record in `perform_look`; `oc_allocator_demand.py`: `adapt`; `allocator_telemetry.py`: `program_demand`; `oc_allocator_cockpit.py`: the demand line), your ladders page and the cockpit of the 16:45 EST look, the demand contract (A0 rev 3) and the diagnosis of glitch row 60.',
   glance: {
     title: 'At a glance',
     sub: 'three kinds, one rule each',
@@ -1086,12 +1087,13 @@ window.opcHelpContent = {
               ['**The cockpit lists no options yet.**', 'The solver can work out a program\'s options (its class or its care moved one step), but no look attaches them to its row. So *to change it* reads *options not recorded*, and nothing is listed at a decision moment. `oc.sh allocator what-if` lists them when you ask.', 'The build attaching them to a look.'],
               ['**Six support ladders cost the plan nothing.**', 'Consolidators, spec authors, planners, prose writers, helpers and support have no measured hours yet. Each simply takes its best permitted seat, and the plan does not weigh what that spends.', 'Telemetry measuring their hours; a later leg prices them.'],
               ['**It sends only run and pause lines, and cannot see a halt.**', 'A halt is always yours, said by you or by the Manager for you. A halted program on the queue looks to the allocator like one waiting to start.', 'The build reading a halt.'],
+              ['**Demand is stated, not yet measured.**', 'Every program the allocator steers carries a `demand:` section (your word for all of them: *working*), and the plan uses it at every look. No program has a measured figure yet: a dry look counts a program\'s running time only while it proposes the program running **and** the program has a live session, and so far the two have not met. So each program is planned on its word, or as continuous use whenever its recent work trips the guard. See *Demand*.', 'The allocator acting on a program, or your ruling on glitch row 60 (see *Demand*).'],
             ],
           }},
           {group: 'Not settled', sub: 'yours to rule', cat: 'al-correct'},
           {mark: 'Not settled', note: '**How often the solver should run.** Today one timer does both jobs: every 15 minutes the rules run, then the solver. You asked why not hourly, and worried about a spike inside a quarter of an hour. The Manager\'s recommendation, not yet put to you as a ruling: keep the quick rule look every 15 minutes, as the safety against walls and spikes, and run the full solve about hourly, and early whenever the quick look sees something change. What will hold either way: a solve never overlaps the next look.'},
           {mark: 'Not settled', note: '**Which allocator messages pass through the Manager.** Your intention: important allocator changes go to the Manager first, so that you see them and the Manager can add what only it knows before forwarding them to the Conductor; routine allocation updates go straight to the Conductor. What is built, and what is only intended, is under *Who moves a program on*. Expect these details to change.'},
-          {mark: 'Not settled', note: '**Five small questions on the cockpit\'s wording,** from your walkthrough of it: whether room that would expire belongs under *Needs you*; whether a list you name binds whatever the ladder\'s care; *behind* against *over its share*; the since-reset pace beside the landing; folding rows at ten programs. Each has a default, and nothing in flight depends on them.'},
+          {mark: 'Not settled', note: '**Four small questions on the cockpit\'s wording,** from your walkthrough of it: whether room that would expire belongs under *Needs you*; *behind* against *over its share*; the since-reset pace beside the landing; folding rows at ten programs. Each has a default, and nothing in flight depends on them. A fifth, whether a list you name binds whatever the care, is built: it does, *strict* included (see *Steering seats*).'},
         ],
       },
       {
@@ -1101,6 +1103,7 @@ window.opcHelpContent = {
         lead: [
           '**You state orderings and words, and two numbers. That is the whole input.** No weights, no ratings on dozens of seats, no forecasts. The allocator derives every number it needs from these, and shows each one back to you as hours of waiting.',
           'Each row below is one thing you say: what it changes, and how long it stands. **What you see for it:** the next look, within 15 minutes, plans against the new word, and the cockpit shows the change. **Today** the two pages that hold your words are still the Manager\'s placeholders, and you are filling them in: see *Your seat table*, just below.',
+          'Two sections follow this one for what you most need to steer. *Steering seats*: what reaches the allocator (and what never does), and your own three cases written out as `policy:` lines. *Demand*: how much each program really uses, as built.',
         ],
         cards: [
           {cat: 'al-once', title: 'Once: about 45 minutes, on a page the Manager prefills', lines: [
@@ -1118,7 +1121,7 @@ window.opcHelpContent = {
           {table: {
             columns: ['Page', 'What is on it', 'How you edit it', 'What the allocator does at the next look'],
             rows: [
-              ['**Seat ladders**', 'Eleven ladders, one for each kind of role: the Conductor, implementers, findings, deciding, support, helpers, and five for authors (prompt authors, consolidators, spec authors, planners, prose writers). On each, the seats you allow, in three tiers. Then the map from roles to ladders, the audit ladder, the three rules and your two numbers.', '**Move a seat\'s line** to another tier to change how long a program waits before using it. **Delete its line** to ban it from that ladder. **Add a line** to allow a seat. **Add a role** to the map (`roles:`) so that the allocator may place it. The text after a `#` is a remark for you: the allocator ignores it.', 'Compiles the page afresh. Every program\'s permitted seats change with it, from that look on. A seat you removed is given up at that seat\'s next launch, without waiting out the usual six hours; a seat you added becomes a choice. Nothing running is stopped.'],
+              ['**Seat ladders**', 'Eleven ladders in the contract\'s example, one for each kind of role: the Conductor, implementers, findings, deciding, support, helpers, and five for authors (prompt authors, consolidators, spec authors, planners, prose writers). Your page, as the look of 17 November at 16:45 EST read it, has thirteen: support is split into navigators and test sidecars, and the parallelization sidecar has a ladder of its own. On each, the seats you allow, in three tiers. Then the map from roles to ladders, the audit ladder, the three rules and your two numbers.', '**Move a seat\'s line** to another tier to change how long a program waits before using it. **Delete its line** to ban it from that ladder. **Add a line** to allow a seat. **Add a role** to the map (`roles:`) so that the allocator may place it. The text after a `#` is a remark for you: the allocator ignores it.', 'Compiles the page afresh. Every program\'s permitted seats change with it, from that look on. A seat you removed is given up at that seat\'s next launch, without waiting out the usual six hours; a seat you added becomes a choice. Nothing running is stopped.'],
               ['**The queue**', 'Every program the allocator may touch, in your order: the first is the most important. Each row has the program\'s root and a word or two; its class and its care, when its root does not state them; `hold: true` to keep its place without starting it; `start`, with the arguments that launch it.', '**Reorder the rows** to change who goes first. **Change a class or a care word** on a row. **Add a row** to bring a program under the allocator, or remove one to take it out.', 'Reads the order and the words afresh. The order decides who starts first, who wins a contested pool and who waits first. A program with no row is counted and left alone.'],
             ],
           }},
@@ -1355,13 +1358,18 @@ window.opcHelpContent = {
           {
             id: 'al-lists', cat: 'al-program', name: '📝 Exceptions and permitted lists', toc: '📝 Exceptions and lists', tag: 'only where you care: a ladder, a role, a piece',
             in: '"Implementers DeepSeek, GLM or GPT; auditors Astra and Fable." Or a care word for one ladder, an audit level, a piece marked sensitive.',
-            lives: '**A list binds.** For that role or ladder, only the listed seats can run, whatever the page or the program\'s care says. The rest of the program is untouched.',
+            lives: '**A list binds.** For that role or ladder, only the listed seats can run, whatever the page or the program\'s care says, *strict* included. The rest of the program is untouched.',
             back: 'Until you remove it. It belongs to this program only.',
             brief: [
               {title: 'How a list binds', lines: [
                 '- **It is a limit, not a preference.** No shortage buys a seat that is not on it. If none of its seats has room, that part of the program waits, and the cockpit says until when and which word would end the wait.',
-                '- **It binds at every care,** *open* included.',
-                '- **The three rules still stand above it.** A Chinese-made model on a list still never runs in a company-facing program.',
+                '- **It overrides the care word,** *strict* included. Where an `only` list stands, the care word no longer filters: every seat you named is admitted, whatever its tier, and *strict* no longer means the cast as written there. The care word still governs every ladder and role that has no list.',
+                '- **The standing rules still stand above it.** A Chinese-made model on a list never runs in a company-facing program. On a [[deciding ladder]] (the adjudicator, the focused auditor and every other role your page maps to `deciding`), a model that is not Claude runs only if the ladders page itself lists it on that ladder: no list can bring one in, by `only` or by `add`.',
+                '- `never` **still removes** a seat, and so does a rating of 10 on its ladder.',
+              ]},
+              {title: 'A seat that is on no ladder', lines: [
+                '**Name it in the list: that alone admits it.** No `add` is needed, and no new line on your page. A seat that is on that ladder keeps its tier there; a seat on no ladder enters at the lowest tier that the care admits among the ladder\'s own seats: for an *open* program, a last resort when the ladder has last resorts; for a *flexible* one, acceptable when it has acceptable seats; under *careful* or *strict*, preferred.',
+                'So a list is not a ranking: its order counts for nothing. A better tier is waited for as usual (the hours of your class); between seats of one tier, the one whose pool has room that expires soonest goes first, then the faster one.',
               ]},
               {title: 'Four things you can say', lines: [
                 '- **A care word for one ladder, or one group of them:** "audits: strict". The auditors keep the cast as written while the implementers stay flexible.',
@@ -1388,16 +1396,58 @@ window.opcHelpContent = {
               '  bucket: {cap: {chatgpt: 5}}                  # optional: at 5 of ChatGPT\'s points it pauses and asks you',
             ],
             fields: [
-              ['The four words of an exception', 'An exception is named for a ladder (`implementers`), a group of ladders (`audits`: findings and deciding, as the ladders page names it) or a role (`adjudicator`). Inside it: `only` is exactly these seats, a list that binds; `never` removes a seat; `add` admits one more, at the lowest tier that ladder admits; `care` narrows or widens by tier. They are read in that order.'],
+              ['The four words of an exception', 'An exception is named for a ladder (`implementers`), a group of ladders (`audits`: findings and deciding, as the ladders page names it) or a role (`adjudicator`, `findings auditor`). Inside it: `only` is exactly these seats, a list that binds and overrides the care word; `never` removes a seat; `add` admits one more seat, at the lowest tier the care admits on that ladder, but only where there is no `only` list (beside one it adds nothing new: put the seat in the list); `care` narrows or widens the ladder\'s own seats by tier, where there is no list.'],
+              ['A list and the care word', 'The list wins. `implementers: {only: [grok47sub-high], care: careful}` admits Grok at high all the same, at its last-resort tier, though *careful* admits only preferred seats. A ladder or role that has a list is never *strict*: a pin on it changes nothing until the list is removed.'],
               ['One program, or every program', 'An exception changes this program only. To change every program, move the seat on its ladder (see *Overriding and correcting*).'],
               ['A list with nothing available', 'That part of the program waits; nothing else is substituted. The cockpit names the list as the reason.'],
-              ['Today: a list and the care word', 'A list is still read through the care word. A seat you name in `only` that the ladder\'s care does not admit is left out: on a *flexible* program, a list naming only a last-resort seat leaves that ladder empty. A *Note* says so (*… care flexible … empties the named only list …*), and *Needs you* says the lists leave no admitted seat. Whether a list you name should bind whatever the care is one of your open questions; the default is yes. Until then, give that ladder its own care beside the list: `deciding: {only: [fable52-max], care: open}`.'],
+              ['Today: one role of the implementers\' ladder', 'Not yet. An exception for `implementer`, `quick worker`, `repair leg` or `spike` on its own splits the program\'s primary work in two, and the plan cannot place it: the solver plans none of it, and the rule fill books its lines twice. Write the list for the whole ladder instead (`implementers: {only: […]}`, as in the example above). A known gap, routed to the allocator\'s build. *Ends when* its fix lands, with the relay\'s allocator rows (leg R1).'],
+              ['Where a removed seat shows', '`oc.sh allocator programs` lists, ladder by ladder and role by role, every seat a standing rule removed and why: `"removed": [{"seat": …, "rule": "rule:deciding"}]` (or `rule:company_facing`). Nothing else announces it. If nothing is left, *Needs you* can say *… Dan\'s lists leave no admitted seat for …*, and that role waits.'],
             ],
             fine: [
               '- The levels in the example only make it concrete.',
-              '- A pin (*Overriding and correcting*) is the same thing made by one sentence: it writes a strict care for one ladder.',
+              '- A pin (*Overriding and correcting*) is the same thing made by one sentence: it writes a strict care for one ladder. A list on that ladder outranks it.',
               '- An audit level, a final audit, sensitive pieces, the most lines and a cap are keys of the `policy:` block itself, not of an exception.',
-              '- On a deciding ladder, `add` cannot bring in a model that is not Claude: only the ladders page can list one there.',
+              '- Exceptions merge key by key, the narrowest last: a group\'s, then the ladder\'s, then a role\'s. So `deciding: {care: open}` beside `adjudicator: {only: [opus55-max]}` gives the adjudicator its list, and the deciding ladder\'s other roles the open care.',
+              '- A role\'s exception must name the role as your page\'s `roles:` names it (underscores and capitals do not matter: `focused_auditor` is `focused auditor`). A name the page maps to no ladder is never applied, and nothing says so.',
+              '- A piece marked sensitive sets the program\'s exceptions aside: it runs its ladder\'s preferred seats with thorough audits.',
+              '- The rule on deciding ladders applies to `only` as it does to `add`. Your page, as the look of 17 November at 16:45 EST read it, lists `grok47` (Grok 4.7 at xhigh) on the deciding ladder as a last resort: so Grok at xhigh may be named for a deciding role, while DeepSeek, GLM or GPT named there is removed.',
+            ],
+          },
+          {
+            id: 'al-demand-word', cat: 'al-program', name: '📈 Demand', tag: 'how busy it keeps each line it is allowed',
+            in: 'A shape (**full**, **quick** or **relay series**), one word for how busy it keeps each line (**working**, **daily**, **occasional** or **flat out**), and how many lines it could use now.',
+            lives: 'What the plan books for it: its real hours, not every allowed line all week. With no section, it is planned as continuous use, exactly as before.',
+            back: 'Until the section is changed. After a day of running under the allocator\'s looks, its own measured use takes over from the word.',
+            brief: [
+              {title: 'Why it exists', lines: [
+                'Without it, the plan assumes every line a program is allowed runs flat out, every hour, all week: a program that works an hour a day still costs three lines around the clock, and crowds out programs that would really use the room.',
+              ]},
+              {title: 'What each word means', lines: [
+                '- **flat_out:** every allowed line, every hour; what the plan assumed before demand.',
+                '- **working:** a program in its working stretch, about 3½ hours a day on each line.',
+                '- **daily:** about an hour a day on each line.',
+                '- **occasional:** less than half an hour a day on each line.',
+                'Each word is a fixed figure, derived once from fourteen days of your ledger and changed only by a recorded edit. The whole story, from the section to the cockpit\'s demand line, is under *Demand*.',
+              ]},
+            ],
+            runLabel: 'How it is written',
+            run: [
+              '# a full program: in its StageConfiguration, beside cast (every running program has this today)',
+              'demand:',
+              '  shape: full',
+              '  cadence: working',
+              '  lines: {possible_now: 3}',
+              '# a quick program: in its root note\'s policy: block',
+              '#   demand: {shape: quick}',
+            ],
+            fields: [
+              ['Who writes it', 'A full program\'s Conductor, by DECISION; for a quick program, the Manager on your word. The allocator never writes one.'],
+              ['Today', 'Every program the allocator steers carries `full · working`, with two or three lines possible: your ruling. Sample Swarm has none and is planned as before. No program has a measured figure yet (see *Demand*, glitch row 60).'],
+              ['What it never does', 'Pause, hold or refuse anything. Your hold and your `max_lines` always win over it, and nothing running is ever stopped for it.'],
+            ],
+            fine: [
+              '- One section per program: it says nothing per role or per component (see *Demand*, *What it cannot say yet*).',
+              '- A section that cannot be read plans the program as before, with a line under *Needs you*.',
             ],
           },
           {group: 'What the words mean together', sub: 'the one table to keep in mind: every figure is hours of waiting', cat: 'al-program'},
@@ -1412,6 +1462,295 @@ window.opcHelpContent = {
           }},
           {note: '**How to read it.** An ordinary program whose preferred seat frees in 18 hours waits for it; if it frees in four days, the program takes the acceptable seat now. A critical program takes the acceptable seat in both cases. The care word decides whether the lesser seat exists for the program at all: under *careful* there is no acceptable seat to take, so it waits. These are the only judgment numbers in the allocator, and you can change them (see *Every derived number*).'},
           {note: '**Your 1 to 10 numbers still work, as a second spelling.** A seat rated 1 to 3 is preferred, 4 to 6 acceptable, 7 to 9 last resort, 10 never. An importance of 10 is strict, 8 or 9 careful, 5 to 7 flexible, 1 to 4 open. One rule joins them: a seat may be used when its rating plus the program\'s importance is at most 11. So Sol at max (your 1) is preferred, Sol at high (your 4) acceptable, a DeepSeek implementer (your 7) a last resort.'},
+        ],
+      },
+      {
+        id: 'al-steer',
+        title: 'Steering seats',
+        sub: 'what reaches the allocator, and your own three cases written out',
+        lead: [
+          '**The allocator reads only what is written down, and only in two places.** Your *Seat ladders* page, for every program. And for each program on your queue page, two things of its own: its `policy:` block, in its root note; and its cast (a full program\'s [[StageConfiguration]] `cast`; a quick program\'s worker and its Conductor\'s model). It reads them all again at every look. **It never reads a conversation:** a steer you send a Conductor, or the Manager, does not reach it.',
+          '**So a seat preference meant to bind belongs in the program\'s own settings,** in its `policy:` block, as an [[exception]]: one line for a ladder, a group of ladders or a role. Below: how each kind of change reaches the allocator, and what it then does under each care word; your own three cases, written out, each with what can be said today and what cannot; and where today\'s design stops.',
+        ],
+        cards: [
+          {cat: 'al-program', title: 'Binding: an exception in the program\'s policy block', lines: [
+            'A list (`only`) for a role or a ladder binds under every care word, *strict* included. The Manager writes it on your word, or you do; the next look plans by it.',
+          ]},
+          {cat: 'al-format', title: 'Read, but no preference: the cast', lines: [
+            'Under *strict* the allocator plans around the cast exactly as written and never sends a seat change. Under any looser care it chooses from your ladders, and the cast only shows which seats differ.',
+          ]},
+          {cat: 'al-correct', title: 'Never read: a steer', lines: [
+            'Your word to a Conductor outranks the allocator\'s lines on what it names, and the Conductor tells the Manager so that the allocator can be set to match. Until someone writes it down, the allocator plans as before.',
+          ]},
+        ],
+        items: [
+          {group: 'How a change reaches the allocator', sub: 'where it must be written, and what the allocator then does', cat: 'al-format'},
+          {table: {
+            columns: ['What you change', 'Where it must be written', 'Who writes it', 'What the allocator does with it'],
+            rows: [
+              ['**One role\'s or one ladder\'s seats, in one program:** "its findings auditors on DeepSeek"', 'An exception in the program\'s `policy:` block, in its root note: `findings auditor: {only: [ds41go-flash]}`', 'The Manager, on your word; or you, in the root note', 'Reads it at the next look, within 15 minutes. From then on that role\'s seats come from the list, under every care word, *strict* included. Acting, it tells the Conductor in its next line (`seats: findings auditor ds41go-flash`), obeyed at the role\'s next start; in its dry run the cockpit shows the seats it would choose. **Not yet for one role of the implementers\' ladder:** see the note below.'],
+              ['**The program\'s cast:** "use GLM for your quick workers from now on"', 'A full program: the `cast` rows of its StageConfiguration. A quick program: the worker in its `policy:` block.', 'A full program\'s Conductor, by DECISION. A quick program\'s: the Manager, on your word.', 'Reads it at the next look. Under *strict*: plans around the new cast exactly, and never sends a seat change. Under a looser care: the cast is only a comparison (the cockpit\'s *seats different from cast*); it still chooses from your ladders, so a cast change does not steer it.'],
+              ['**A steer to the Conductor:** "use DeepSeek for your quick workers"', 'Nowhere the allocator reads: it stays in the Conductor\'s conversation.', 'You, or the Manager relaying your word', 'Nothing. The Conductor follows your word over any allocator line on what it names, and tells the Manager in one line, so that the allocator can be set to match: an exception, a pin or a hold. Until then the allocator plans as before, and, acting under a looser care, goes on sending its own choice.'],
+              ['**Every program\'s seats for a role**', 'Your *Seat ladders* page: a seat moved, added or deleted; a role mapped under `roles:`', 'You, or the Manager on your word', 'Recompiles every program at the next look. A program\'s own list still decides which seats it may use.'],
+            ],
+          }},
+          {text: [
+            '- **Under strict,** the care when none is stated, each ladder\'s seats are the program\'s cast, seat for seat. The allocator prices the plan with them and **never sends a seat change or an audit change** for that program: its lines carry only how many lines to run, or a pause; it may still start the program, and move the same seat to another of your logins. So under *strict*, a cast change written into the StageConfiguration is exactly what the allocator plans around from the next look.',
+            '- **Under careful, flexible or open,** it chooses each ladder\'s seats from your ladders page, inside what the care admits, and tells the Conductor in its 🎛️ ALLOCATOR lines. A line names roles, never ladders: every role your page maps to that ladder (`seats: implementer, quick worker, repair leg, spike sol61-max`). The cast is then only the comparison the cockpit prints. A cast change does not move these choices; a list does.',
+            '- **Strict, and lists, apply ladder by ladder and role by role.** `audits: {care: strict}` keeps the auditors as written while the implementers stay flexible; a list for one role leaves the rest of its ladder to the care word.',
+            '- **A role your page maps to no ladder** cannot be steered by the allocator at all: it keeps its cast as written, an exception named for it is never applied, and a *Note* names it, program by program (*Unmapped role …: keeps its cast as written (strict)*). To steer it, map it to a ladder under `roles:` on your page.',
+          ]},
+          {note: '**Today, in its dry run, none of this reaches a Conductor:** no line is sent. The cockpit shows what the allocator would choose, so a new list can be checked at the next look, long before it ever acts.'},
+          {mark: 'Today', note: '**An exception for one role of the implementers\' ladder does not work.** That is `implementer`, `quick worker`, `repair leg` or `spike` named on its own. Such a line splits the program\'s primary work in two, and the plan cannot handle that: the solver finds no way to place the program\'s primary work and plans none for it, and the rule fill, which steps in when the solver has no answer, books its lines twice. A list for the whole ladder (`implementers: {only: […]}`) works, for all four roles at once. It is a known gap, routed to the allocator\'s build to fix with the relay\'s allocator rows (its leg R1). *Ends when* that leg lands; until then, never write one of these four as an exception key.'},
+          {group: 'Case (a): a sidecar\'s cast', sub: 'switch it to DeepSeek, GLM, Grok or GPT; on or off', cat: 'al-program'},
+          {text: [
+            '**Your words:** turn a sidecar on or off (the parallelization sidecar, and sidecars nobody has thought of yet); switch it from GPT to DeepSeek, from DeepSeek to GLM, or to Grok, *"for whatever reason."* The switch is one line:',
+          ]},
+          {code: [
+            '# in the program\'s root note, inside its policy: block',
+            'policy:',
+            '  exceptions:',
+            '    parallelization_sidecars: {only: [ds41go-flash]}     # DeepSeek V4.1 Flash, on Go',
+            '#   GLM instead:   parallelization_sidecars: {only: [glm53sub-max]}',
+            '#   Grok instead:  parallelization_sidecars: {only: [grok47]}           Grok 4.7 at xhigh',
+            '#   GPT again:     parallelization_sidecars: {only: [sol61-xhigh]}',
+            '#   your ladder again: delete the line',
+          ]},
+          {text: [
+            '**What the allocator then does:** from the next look the program\'s sidecar seats are exactly that list, whatever its care. Acting, its next line tells the Conductor (`seats: parallelization sidecar, sidecar ds41go-flash`), obeyed at the sidecar\'s next start; nothing running is moved. Keyed by the ladder, the line covers every role your page maps there (today `sidecar` and `parallelization sidecar`); keyed `sidecar:` instead, that role alone.',
+          ]},
+          {table: {
+            columns: ['You want', 'Today', 'How, or why not'],
+            rows: [
+              ['Switch it to DeepSeek, GLM, Grok or GPT', '**Yes**', 'One `only` line, keyed by its ladder or its role. Its ladder is not a deciding one, so any model may be named. In a company-facing program DeepSeek and GLM are removed: no model made in China.'],
+              ['Switch it back', '**Yes**', 'Delete the line. From the next look your ladder decides again.'],
+              ['Turn it on or off', '**No: not a seat**', 'Whether a sidecar runs is the program\'s own procedure: its Conductor runs it or not, by its StageConfiguration and its Brief. The allocator only chooses the seat a role runs on when it runs, and a role that does not run costs the plan nothing. An empty list (`only: []`) does not switch it off: it leaves the role with no seat, *Needs you* says so, and the role waits.'],
+              ['A sidecar nobody has thought of yet', '**Yes, once it has a role**', 'Its role must be mapped to a ladder on your page (`roles:`), its own or an existing one. Until then it is an unmapped role and keeps its cast as written. Then a list keyed by that role or ladder steers it as above.'],
+            ],
+          }},
+          {note: 'The parallelization sidecar is not built yet, so its role runs in no program today: the line above stands ready for when it does. Your page\'s other sidecar ladder, `test_sidecars` (the test analyst and the test sidecar), is steered the same way.'},
+          {group: 'Case (b): a remediation chain on DeepSeek', sub: 'its implementers, its findings, its closing audit, the audit after it', cat: 'al-program'},
+          {text: [
+            '**Your words:** *"I want remediation chains on feature Y2 to be DeepSeek"*; and inside a chain, one seat for the findings, one for the implementers, one for the auditor at the chain\'s end, another for the follow-up audit. Each part of a chain is a role: some belong to chains alone, others are shared with the rest of the program.',
+          ]},
+          {table: {
+            columns: ['Part of the chain', 'Its role', 'Its ladder', 'DeepSeek there?'],
+            rows: [
+              ['The implementer of every round', '`repair leg`: used by chains alone', '`implementers`', '**Not by its role, today.** `repair leg: {only: [ds41go-flash]}` is the known gap above: the program\'s primary work could not be planned. What works is the whole ladder: `implementers: {only: [ds41go-flash]}`, which puts every implementer of the program on DeepSeek, its first implementations and quick workers included, not the chains\' alone.'],
+              ['The audit that ends each round, and so the chain', '`focused auditor`: used by chains alone', '`deciding`', '**No.** A deciding ladder admits a model that is not Claude only when your page lists it there. DeepSeek is not listed, so it is removed even from an `only` list. Another Claude seat, yes; and, as your page reads today, Grok at xhigh (`grok47`).'],
+              ['The findings, when a round\'s audit is split in two', '`findings auditor`, then `adjudicator` for the verdict', '`findings`, then `deciding`', '**The findings half, yes, but not for the chain alone:** `findings auditor` is the findings half of every split audit in the program, the first audits included. The verdict half is deciding: as above.'],
+              ['The follow-up audit, after the chain', '`whole unit auditor` or `closure auditor`, or a split pair', '`deciding`', '**No, and not for the chain alone:** these are deciding roles, and the same roles as the program\'s first general audit.'],
+            ],
+          }},
+          {code: [
+            '# what works today, for every chain in the program (Y1\'s, Y2\'s and Y3\'s alike)',
+            'policy:',
+            '  exceptions:',
+            '    findings auditor: {only: [ds41go-flash]}    # every findings half of a split audit, in a chain or not',
+            '    focused auditor:  {only: [opus55-xhigh]}    # every chain\'s closing audit: Claude, or what the deciding ladder lists',
+            '#   whole unit auditor: {only: [opus55-max]}      the audit after a chain, and the first general audit too',
+            '#   implementers: {only: [ds41go-flash]}         every implementer of the program: the only working form for them today',
+            '#   not:  repair leg: {only: [ds41go-flash]}     one role of the implementers\' ladder: the known gap',
+          ]},
+          {text: [
+            '**What the allocator then does:** from the next look each named role runs only on its list, under every care word. Acting, its line names the roles (`seats: findings auditor ds41go-flash; focused auditor opus55-xhigh`), each obeyed at that role\'s next start; a round already running finishes on its seats. A DeepSeek seat named for `focused auditor` would be removed without a word on the cockpit: only `oc.sh allocator programs` shows it, under `removed`, with `rule:deciding`.',
+            '**So, of your four seats inside a chain, today:** the findings, yes, but shared with every split audit; the implementers, only by putting the whole program\'s implementers on one list; the closing audit, on Claude or on a model your deciding ladder lists; the follow-up audit, the same, and shared with the first general audit.',
+          ]},
+          {note: '**"Y2\'s chains only, not Y1\'s" cannot be said.** An exception is keyed by a ladder, a group of ladders or a role, never by feature or component; Y1\'s chains and Y2\'s run the same roles, so one line steers both. See *Where today\'s design stops*, below.'},
+          {group: 'Case (c): a seat on no ladder', sub: '"either Grok 4.7 max or Opus at high, but not Opus xhigh or max"', cat: 'al-program'},
+          {text: [
+            '**Your words:** *"This is very, very important"*: a choice that follows no ladder of yours, and does not lock to one model either. One `only` line says it:',
+          ]},
+          {code: [
+            '# in the program\'s root note, inside its policy: block; here for its spec author',
+            'policy:',
+            '  exceptions:',
+            '    spec author: {only: [grok47, opus55-high]}    # Grok 4.7 at xhigh, or Opus 5.5 at high; nothing else',
+            '#   no never: line is needed: a list is exactly its seats, so Opus at xhigh and at max are already out',
+          ]},
+          {text: [
+            '**What the allocator then does:** from the next look that role runs only on Grok at xhigh or Opus at high, whichever the plan finds better at that look, by tier, then room, then speed. Acting, its line names the one it chose, for the role\'s next start. Nothing else runs there while the list stands, even when neither has room: the role waits, and the cockpit says until when.',
+            '**Which one comes first** follows from your ladders page. As the look of 17 November read it, the spec authors\' ladder lists `grok47` as a last resort, and Opus at high nowhere. So Grok keeps its last-resort tier, and Opus at high enters at the lowest tier the care admits on that ladder: in a *flexible* program, acceptable, so Opus at high comes first and Grok is the fallback; in an *open* one, a last resort too, so the two are equals.',
+          ]},
+          {table: {
+            columns: ['You want', 'Today', 'How, or why not'],
+            rows: [
+              ['Exactly these two seats for one role, and nothing else', '**Yes**', 'One `only` line. It overrides the care word, so it holds under *strict* too. Opus at xhigh and at max are out because they are not on it.'],
+              ['Seats that are on no ladder', '**Yes**', '`only` alone admits them: no `add`, no new line on your page. Opus at high is on none of your ladders today; it enters at the lowest tier the care admits on the role\'s ladder.'],
+              ['The same for an implementer, a quick worker, a repair leg or a spike', '**Not by its role, today**', 'The known gap above: one role of the implementers\' ladder cannot carry its own list. `implementers: {only: [grok47, opus55-high]}` works, for all four roles at once.'],
+              ['Grok 4.7 at **max**', '**No such seat today**', 'The CAST has Grok 4.7 at xhigh (`grok47`) and at high (`grok47sub-high`), and none at max. A name that matches no agent is reported in a *Note* (*Unresolved seat: …*) and skipped, so the line above uses xhigh.'],
+              ['One of them preferred, the other as a fallback', '**Only through your ladders page**', 'A list has no order of its own. Each seat keeps the tier its ladder gives it; a seat on no ladder takes the lowest tier the care admits. Two seats of one tier are equals: the room that expires soonest goes first, then speed. To prefer Opus at high, list it on that ladder in a better tier: every program may then use it, under its own care.'],
+              ['The same for a deciding role: an adjudicator, a focused or whole-unit auditor', '**As far as your page allows**', 'Grok is not Claude, so it is kept only because your page lists `grok47` on the deciding ladder (as read on 17 November). Name `grok47sub-high` there and it is removed (`rule:deciding`), silently except in `oc.sh allocator programs`. Opus at high is Claude: always kept.'],
+              ['In a company-facing program', '**Yes**', 'Neither model is made in China. DeepSeek, GLM, Kimi or Qwen on the list would be removed there (`rule:company_facing`).'],
+            ],
+          }},
+          {group: 'Where today\'s design stops', sub: 'by ladder, group or role; never by feature', cat: 'al-correct'},
+          {text: [
+            '- **By role, never by feature or component.** Every exception, and the one `demand:` section, belong to the whole program. "Y2\'s remediation chain on DeepSeek, Y1\'s as before" cannot be written: both chains run the same roles.',
+            '- **A role shared across the program cannot be split.** `findings auditor`, `adjudicator` and `whole unit auditor` serve the first audits and the chains alike; only `repair leg` and `focused auditor` belong to chains alone.',
+            '- **No list for one role of the implementers\' ladder, today.** `implementer`, `quick worker`, `repair leg` and `spike` take a list only all together, as `implementers:` (the known gap above, until its fix lands).',
+            '- **Not on or off.** The allocator chooses seats for the roles a program runs; whether a role runs is the program\'s own procedure.',
+            '- **No ranking inside a list.** A list admits; tiers come only from your ladders page.',
+            '- **Deciding roles stay on Claude** unless your ladders page lists another model on the deciding ladder; no program\'s list overrides that.',
+          ]},
+          {mark: 'Not yet', note: '**Seats and demand per component are being designed separately.** A reconnaissance launched beside this Help, under Manager-Session-303, is looking at per-component configuration (labelling sessions by component comes first). Nothing of it is built or settled, and this tab describes only what is.'},
+          {group: 'The roles your cases name', sub: 'and their ladders, as your page maps them', cat: 'al-once'},
+          {table: {
+            columns: ['Role', 'Its ladder', 'Deciding?', 'What it does'],
+            rows: [
+              ['`sidecar`, `parallelization sidecar`', '`parallelization_sidecars`', 'No', 'The parallelization sidecar, not built yet.'],
+              ['`implementer`, `quick worker`, `spike`', '`implementers`', 'No', 'A unit\'s implementation; a quick program\'s worker; a spike.'],
+              ['`repair leg`', '`implementers`', 'No', 'A remediation chain\'s implementer, every round.'],
+              ['`findings auditor`, `whole-wave finder`', '`findings`', 'No', 'The findings half of a split audit, in a chain or not.'],
+              ['`focused auditor`', '`deciding`', 'Yes', 'The audit that ends each round of a chain.'],
+              ['`adjudicator`', '`deciding`', 'Yes', 'The verdict half of a split audit.'],
+              ['`whole unit auditor`, `closure auditor`', '`deciding`', 'Yes', 'A general audit: after the implementation, after a chain, at closure.'],
+              ['`Conductor`', '`conductor`', 'No', 'The program\'s Conductor. The seat allocator\'s own root already carries one exception for it: `conductor: {only: [opus55-xhigh]}`.'],
+            ],
+          }},
+          {mark: 'Today', note: '**Your ladders page is still being filled in,** so this table is the page as the look of 17 November at 16:45 EST read it: 38 role names on 13 ladders, none of it a choice of yours until you have corrected it. *Ends when* you have been through the page; every look reads it afresh.'},
+        ],
+      },
+      {
+        id: 'al-demand',
+        title: 'Demand',
+        sub: 'how much each program really uses: the `demand:` section, as built',
+        lead: [
+          'Without a [[demand]] section, **the plan assumes every line a program is allowed runs flat out, every hour, all week.** A program that works an hour a day still costs the plan three lines around the clock, and the room it never uses is denied to the others. **With one, the plan books what the program really uses:** first a word you give it, then what the allocator measures once the program has run under its looks.',
+          '**Where it stands on 17 November.** Every program the allocator steers carries a section, `full · working` with two or three lines possible: your ruling. Sample Swarm has none, and is planned as before. The plan uses the sections at every look. No program has a measured figure yet (see *Glitch row 60*, at the foot of this page), and at the look of 16:45 EST three of the five were planned as continuous use, because [[the guard]] tripped.',
+        ],
+        cards: [
+          {cat: 'al-program', title: 'What you say', lines: [
+            'A shape (full, quick or relay series), one word for how busy the program keeps each line (working, daily, occasional, flat out), and how many lines it could use now. One section per program, in the program\'s own settings.',
+          ]},
+          {cat: 'al-layer', title: 'What the allocator does with it', lines: [
+            'Books the program at that share of each allowed line-hour, never above flat out. Replaces your word with its own measurement after a day of exposed running. Plans the program flat out for any look in which its recent work outran the word.',
+          ]},
+          {cat: 'al-format', title: 'What it never does', lines: [
+            'Pause, hold or refuse anything. A section it cannot read plans the program as before, with a line under *Needs you*. Your hold and your most lines always win over it.',
+          ]},
+        ],
+        items: [
+          {group: 'What you write', sub: 'one section per program', cat: 'al-program'},
+          {code: [
+            '# a full program: in its StageConfiguration, inside stage_configuration:, beside cast',
+            'demand:                       # schema program-demand/1',
+            '  shape: full                 # required: full | quick | relay_series',
+            '  cadence: working            # optional: flat_out | working | daily | occasional',
+            '  lines: {possible_now: 3}    # optional: a whole number, at least 1',
+            '  work_left: {pieces: 14}     # optional: read and shown; not used yet',
+            '# a quick program: in its root note, inside its policy: block',
+            '#   demand: {shape: quick}',
+          ]},
+          {table: {
+            columns: ['Word (`cadence:`)', 'What it means', 'Duty: the share of each allowed line-hour used', 'Burst: its busiest six hours'],
+            rows: [
+              ['`flat_out`', 'Every allowed line, every hour: what the plan assumed before demand.', '1', '1'],
+              ['`working`', 'A program in its working stretch: about 3½ hours a day on each line.', '0.145', '1'],
+              ['`daily`', 'About an hour a day on each line: your example.', '0.037', '0.237'],
+              ['`occasional`', 'Less than half an hour a day on each line.', '0.013', '0.075'],
+            ],
+          }},
+          {text: [
+            '- **Where the numbers come from:** fourteen days of your ledger (3 to 17 November, Sample Swarm left out), sorted into bands by hours a day on each line: *occasional* under half an hour, *daily* half an hour to two hours, *working* two to twelve (79, 88 and 43 program-days). A word\'s [[duty]] is its band\'s median, over 24 hours; its [[burst]], the 90th percentile of the band\'s busiest six hours, as a share of them, never above 1. They were derived once, are committed with the code, and change only by a recorded edit: never recomputed at a look. *flat_out* is 1 by definition.',
+            '- **With no word, the shape decides:** *full* and *relay_series* plan flat out (duty 1), *quick* plans flat out while it lasts. Such a figure is labelled *prior*; a word\'s is *stated*.',
+            '- [[Lines possible]] (`lines: {possible_now: N}`) lowers the line ceiling the plan uses: the larger of N, the lines running now and your hold, never above your `max_lines` (3 unless stated). A quick program\'s default is 1; a full program\'s, your `max_lines`. A figure never stops a running line.',
+            '- [[Work left]] (`work_left: {pieces: N}`) is read and shown as *not fed*: the plan does not use it yet.',
+            '- **The grammar is exact.** Any other key, word or type makes the section unreadable: the program is then planned exactly as with none, and *Needs you* says *‹program›: its demand section is unreadable (…); planned as today until it is fixed*.',
+          ]},
+          {group: 'Where it lives, and who writes it', sub: 'the first home that holds one governs', cat: 'al-format'},
+          {table: {
+            columns: ['The program', 'Its demand home', 'Who writes it'],
+            rows: [
+              ['A full program', 'Its StageConfiguration, inside `stage_configuration:`, beside `cast`', 'Its Conductor, by DECISION'],
+              ['A quick program', 'Its root note\'s `policy:` block: `demand:`', 'The Manager, on your word'],
+              ['A queued program with no root yet', 'Its row on the queue page: `demand:`', 'You, or the Manager on your word'],
+            ],
+          }},
+          {text: [
+            '- **Only a written section switches a program on.** With none, a program is planned exactly as before demand, byte for byte. The code\'s landing changed no program; each of today\'s sections was written on purpose.',
+            '- **The first home that holds a section governs:** the StageConfiguration, then the root\'s `policy:` block, then a rootless queue row. If it cannot be read, no later home stands in for it.',
+            '- **The allocator writes none of them.** It reads them at every look, with your pages: an edit is planned against at the next look.',
+          ]},
+          {group: 'How it is compiled and used', sub: 'five inputs, one adapter; the solver untouched', cat: 'al-layer'},
+          {text: [
+            'At each look the [[compiler]] checks the section and turns its word (or, with no word, its shape) into fixed figures: a duty, a burst and a [[Conductor figure]], from one table in the code (`DEMAND_LANGUAGE`, beside the ladders\' language table, never inside it). The telemetry then measures the program, and one function, the adapter, changes five of its inputs to the plan, on that look\'s copy only. **The solver itself is untouched:** demand reaches it only through these inputs.',
+          ]},
+          {table: {
+            columns: ['What the plan reads', 'With no section', 'With a section'],
+            rows: [
+              ['Its line ceiling', 'Your `max_lines`, 3 unless stated', 'The larger of lines possible, the lines running now and your hold; never above `max_lines`'],
+              ['Accepted work per line-hour', 'The seat\'s busy rate', 'Times the duty'],
+              ['What its support roles draw', 'Their measured share of the implementers\' work', 'Times the duty, never below 0.01'],
+              ['Its implementers\' spend on a paced window (a week, a month)', 'Every allowed line, every hour', 'The expected spend times the duty; the high estimate times the effective burst'],
+              ['Its Conductor', 'A whole seat\'s draw, every hour', 'Times the Conductor figure, never below 0.10'],
+            ],
+          }},
+          {text: [
+            '- **The effective burst** is the larger of the duty, the burst, and 2.25 hours divided by the length of the plan\'s first stretch; never above 1. So a quiet program\'s high estimate for the coming stretch is never below one look plus one leg of busy work on each line, and never above flat out. **With working, whose burst is 1, the high estimate stays at flat out:** only the expected spend falls.',
+            '- **On an unpaced window** (five hours, rolling) every part draws as before.',
+            '- **What the hard cap counts never rises with demand.** Legs already running are priced at their full rate, and every protection you vetted holds at least as strongly as before: Kimi\'s four seats count every Conductor, the hard cap holds the audits and the Conductor as well as the implementers, and your reserve login stays open wherever it was.',
+            '- **Two other readers use the duty:** the payback test for moving a seat values work at the busy rate, so that a quiet program can return to its preferred seat; and the choice of which login gets new work weighs each program\'s primary hours by its duty.',
+          ]},
+          {group: 'How measured use replaces your word', sub: 'exposed running time, with one day of your word as its prior', cat: 'al-layer'},
+          {text: [
+            '- [[Exposure]] **is the allocator\'s own record of when a program was really allowed to run.** At every look it writes down, for each program with a section, the lines that look gives it, but only when the look has it *running* or *starting* **and** at least one of its sessions is live. Otherwise it writes 0. Held, halted, paused and waiting time, and time with no live session, is never exposure: in a dry run (the lines the look proposed) and acting (the lines it applied) alike.',
+            '- **The measured duty** is the program\'s own primary work in that exposed time (its implementers, quick workers, repair legs and spikes, in the meters\' own unit), divided by its exposed line-hours. A working stretch is split at any idle gap over two hours, so a session resumed after a hold counts its working parts only.',
+            '- **It blends; it does not jump.** Your word counts as one day of the program\'s own exposure. The figure moves toward the measurement as exposed hours gather, and its label turns from *stated* (or *prior*, with no word) to *measured* after one day of exposed running, recent days weighing more. A calendar day without exposure adds nothing, and never lowers the figure.',
+            '- **The burst is measured the same way:** the 90th percentile of the program\'s six-hour windows that hold at least one exposed line-hour, blended with the word\'s burst.',
+            '- **Everything is recomputed at every look** from the last fourteen days, recent days weighing more (a week\'s half-life). Only the exposure record is kept, in the allocator\'s own state.',
+          ]},
+          {group: 'The guard', sub: 'when recent work outruns the word', cat: 'al-layer'},
+          {text: [
+            'At every look, [[the guard]] **compares the program\'s primary work over the last six hours with what its figures allow:** the larger of its burst × its lines × 6 hours, and 2.25 hours × its lines, where its lines are those of its latest exposure entry. More than that, and **this look plans it flat out** (duty and burst 1), and its demand line says why. The first look that fits releases it: no timed hold. A quiet program that goes flat out on its lines trips within about ten looks (2½ hours); meanwhile every leg it starts is counted at its full rate from the next look, so the hard cap holds.',
+            '**With no exposure yet, its lines are 0, and so is the allowance:** any recent primary work trips it. That is why three programs were planned flat out at 16:45 EST (see *Glitch row 60*). It only ever books more room, never less, and it never pauses anything.',
+          ]},
+          {group: 'The Conductor and the support roles', sub: 'one measured on its own; the rest ride the primary duty', cat: 'al-layer'},
+          {text: [
+            '- **The Conductor is measured on its own:** its hours over the program\'s exposed time, blended with its shape\'s figure (1), never below 0.10. Wherever seats are counted, it still counts as a whole seat: Kimi\'s four seats count every Conductor, at any figure.',
+            '- **The support roles are not measured one by one.** Each other ladder the plan prices by its share of the implementers\' work (the auditors\', for one) is scaled by the program\'s primary duty, through that fixed ratio, never below 0.01. So an auditor or a navigator is booked as busy as the implementers are, not as busy as it is itself.',
+            '- **A ladder the plan prices as free today stays free:** demand scales only what the plan already prices.',
+          ]},
+          {group: 'What the cockpit shows', sub: 'one demand line under each program that has a section', cat: 'al-format'},
+          {code: [
+            '# the look of 17 November, 16:45 EST: two of its five demand lines, each under its program\'s row (cut down)',
+            'seat allocator · critical · flexible · 3 lines · would pause · as written · audit standard · … · running',
+            '  demand: full · working · duty 0.1448 (stated; evidence 0 days) · burst 1 · effective burst 1 · the Conductor figure 1 · lines possible 3 · work left not recorded (not fed) · The guard tripped: 6.975 primary line-hours in 6 h exceeded 0; this look plans it flat out.',
+            'daemon fixes · important · open · 0 lines · as written · on pace on chatgpt:personal (weekly) · finishes ? – ? · held',
+            '  demand: full · working · duty 0.1448 (stated; evidence 0 days) · burst 1 · effective burst 1 · the Conductor figure 1 · lines possible 3 · work left not recorded (not fed)',
+          ]},
+          {table: {
+            columns: ['Part', 'What it tells you'],
+            rows: [
+              ['*full · working*', 'The shape and the word, as written.'],
+              ['*duty 0.1448 (stated; evidence 0 days)*', 'The duty before the guard; its label (*stated*: your word; *prior*: the shape\'s; *measured*: its own); and how many days of exposed running stand behind it.'],
+              ['*burst 1*', 'Its busiest-six-hours figure, before the guard.'],
+              ['*effective burst 1*', 'What this look applied to the high estimate of its spend.'],
+              ['*the Conductor figure 1*', 'The share of a whole seat its Conductor is booked at.'],
+              ['*lines possible 3*', 'From the section: how many lines it could use now.'],
+              ['*work left … (not fed)*', 'From the section, when it is given; the plan does not use it yet.'],
+              ['*The guard tripped: …*', 'Its last six hours of primary work against what its figures allow: this look plans it flat out. Absent while the guard holds.'],
+            ],
+          }},
+          {text: [
+            '- **The figures shown are the ones before the guard.** When it trips, the plan uses 1 while the line still shows the word\'s figures, so you see both.',
+            '- **A price tag** (`oc.sh allocator price`) for a program with a section carries one label: *priced as continuous use; the plan uses duty d = …*.',
+            '- `oc.sh allocator telemetry demand` **prints the measurement itself,** program by program.',
+          ]},
+          {group: 'What it cannot say yet', sub: 'one section, one duty, per program', cat: 'al-correct'},
+          {text: [
+            '- **Per role.** One duty per program. The Conductor is the only role measured on its own; every support role rides the primary duty.',
+            '- **Per component.** One section per program: Y1 and Y2 share it. Per-component configuration is being designed separately (see *Steering seats*).',
+            '- **Bursts within a program.** One burst figure per program, from its busiest six-hour windows. A burst the figure did not foresee is caught only by the guard, once it shows in the last six hours.',
+            '- **Work left.** Read and shown, never used: *finishes* stays `? – ?`.',
+            '- **A live plan from the program.** The sections are written by hand; the parallelization sidecar, which would keep them current, is not built.',
+          ]},
+          {group: 'Glitch row 60', sub: 'why no program has a measured figure yet', cat: 'al-correct'},
+          {text: [
+            'Every look since the sections were written has recorded each program\'s exposure as 0. That is the rule above at work, not a broken lookup. In the dry run a look\'s proposal and your programs\' real running have not met: Unified archiving and Conversation view are proposed *running*, but you paused them, so they have no live session; the seat allocator\'s own program has live workers, but its proposal is *paused*.',
+            'So no measured figure accrues, the guard\'s allowance stays 0, and any recent primary work trips it. **Learning starts only when a running proposal and a live session meet:** in practice, once the allocator acts on a program. Another day of dry runs under the same conditions adds nothing. Nothing acts wrongly meanwhile: a program without a measurement is planned on its word, or flat out when the guard trips, which is how every program was planned before demand.',
+          ]},
+          {mark: 'Not settled', note: '**Whether dry runs should learn from what you actually allow is yours to rule.** *Keep* (the Conductor\'s and the Manager\'s recommendation): the rule stays as the contract locked it, and measured figures arrive once the allocator acts. *Amend*: change the contract so that, in a dry run, a program\'s exposure is the lines you actually allow it, with a live session, whatever the look proposes; the change must name where that allowance is read, and needs a small build leg. Until you rule, the build goes on under *keep*.'},
         ],
       },
       {
@@ -1619,6 +1958,7 @@ window.opcHelpContent = {
             fields: [
               ['Removing it', '"Unpin Conversation view\'s implementers."'],
               ['To seats other than the cast', 'A pin keeps the cast as written. To hold a ladder to other seats, give it a list instead: `implementers: {only: [sol61-xhigh]}` in the program\'s `policy:` block.'],
+              ['A list on the same ladder', 'The list wins: a named `only` list overrides every care word, *strict* included, so a pin does nothing there until the list is removed.'],
             ],
           },
           {
@@ -2880,7 +3220,7 @@ window.opcHelpContent = {
         {term: 'Share', also: ['bucket', 'shares', 'buckets'], text: 'The most a program may spend of each pool\'s line, set by its class: the whole line, a half, a third or a quarter. A ceiling, not a reservation: it holds no room empty. Also called the program\'s bucket.'},
         {term: 'Line', also: ['lines', 'pool\'s line', 'parallel line'], text: 'Two things, told apart by what owns them. **A pool\'s line** is its pace: the rate of spend that lands the pool at 95% by its own reset, recomputed at every look. **A program\'s lines** are its pieces of work in flight at once, each with every seat that serves it: "3 lines" is how wide the program runs.'},
         {term: 'The queue', also: ['queue', 'place in the queue'], text: 'Your one ordered list of programs, running and waiting, on the queue page. It decides who starts first when room appears, who wins a contested pool, and who waits first when a pool has run ahead of its line. Only you reorder it, and a program that is not on it is never steered.'},
-        {term: 'Exception', also: ['exceptions', 'permitted list', 'permitted lists'], text: 'A setting for one ladder, one group of ladders or one role of one program, in its `policy:` block: a care word, or a list of permitted seats (`only`, `add`, `never`). A list binds: only its seats can run there.'},
+        {term: 'Exception', also: ['exceptions', 'permitted list', 'permitted lists'], text: 'A setting for one ladder, one group of ladders or one role of one program, in its `policy:` block: a care word, or a list of permitted seats (`only`, `add`, `never`). A list binds: only its seats can run there, whatever the care word, *strict* included, and a seat on no ladder may be named in `only` alone. The standing rules still remove seats from it. Today one role of the implementers\' ladder cannot carry a list of its own: the ladder takes one for all its roles.'},
         {term: 'Reserve', also: ['Claude reserve'], text: 'About 10 Claude points a day held back for your own work (your Managers, their forks and quick workers), before any program\'s share is cut. Counted once across the three logins. One of your two numbers.'},
         {term: 'Cash line', text: 'What the cash pool may spend in a day: $20 on OpenRouter, counted from 00:00 UTC. The other of your two numbers.'},
         {term: 'Freeze', text: 'One word that stops the allocator, not your programs: it goes on looking and saying what it would do, and acts on nothing, until you say go. It still tells the Manager when its recommendations change.'},
@@ -2920,6 +3260,20 @@ window.opcHelpContent = {
         {term: 'Pool state', also: ['on line', 'tight'], text: 'One word for a window on the cockpit, against your 95% line. *Free*: its whole landing range is under the line. *On line*: the line falls inside the range. *Tight*: even the low end passes it, or the window is 90% used. *Unmeasured*: its reading is stale.'},
         {term: 'Landing', also: ['lands'], text: 'Where a window would end at its reset if recent burn carried on: a range, from the burn of the last hour, the last six hours and the last day. It reads the trend; it does not say what will happen.'},
         {term: 'Unmapped role', also: ['unmapped roles'], text: 'A role that your ladders page maps to no ladder. The allocator cannot place it: it keeps its cast as written, and a *Note* on the cockpit names it.'},
+      ]},
+      {title: 'The seat allocator: steering and demand', terms: [
+        {term: 'Deciding ladder', also: ['deciding ladders', 'deciding role', 'deciding roles', 'rule:deciding'], text: 'A ladder your page names under `rules.deciding_ladders` (today, `deciding`): the adjudicator, the focused auditor, the whole-unit and closure auditors and the other roles mapped to it. A model that is not Claude runs there only if the page itself lists it on that ladder; no program\'s list, by `only` or by `add`, can bring one in. A seat removed this way shows only in `oc.sh allocator programs`, under `removed`.'},
+        {term: 'Demand', also: ['demand section', 'demand configuration'], text: 'A program\'s statement of how much it really uses: a `demand:` section with a shape, an optional word and how many lines it could use now. Without one the plan assumes every allowed line runs flat out. Read at every look; the program\'s measured use takes over after a day of exposed running.'},
+        {term: 'Demand word', also: ['cadence', 'working', 'daily', 'occasional', 'flat_out', 'flat out'], text: 'One of four words for how busy a program keeps each allowed line: *flat_out* (every hour), *working* (about 3½ hours a day), *daily* (about an hour), *occasional* (under half an hour). Each stands for a fixed duty and burst, derived once from your ledger and changed only by a recorded edit.'},
+        {term: 'Demand shape', also: ['shape', 'relay_series'], text: 'What kind of program a demand section describes: *full*, *quick* or *relay_series*. With no word, the shape gives the figures: flat out in every case, labelled *prior*.'},
+        {term: 'Duty', also: ['measured duty', 'primary work'], text: 'The share of an allowed line-hour a program really uses, from 0.01 to 1, counted on its primary work (implementers, quick workers, repair legs, spikes). The plan books its accepted work and its expected spend at that share. Your word gives it first; the program\'s own exposed running replaces it.'},
+        {term: 'Burst', also: ['burst duty', 'effective burst'], text: 'A program\'s busiest six hours, as a share of its allowed lines: the 90th percentile of its six-hour windows. The effective burst (the larger of the duty, the burst, and 2.25 hours over the plan\'s first stretch; never above 1) scales the high estimate of its spend, which the hard cap reads.'},
+        {term: 'Exposure', also: ['exposed time', 'exposed day', 'exposed running', 'evidence days'], text: 'In demand: the allocator\'s own record of the line-hours a program was allowed to run. Each look writes the lines it gives the program, but only while the program is running or starting and has a live session; else 0. Measured figures count only exposed time. Not the ladders page\'s `exposure:`, which says how much of the outcome rides on a seat.'},
+        {term: 'The guard', also: ['guard', 'guard tripped'], text: 'A check at every look: when a program\'s primary work in the last six hours exceeds what its figures allow (at least 2.25 hours on each line of its latest exposure), that look plans it flat out, and its demand line says why. The next look that fits releases it. It only ever books more room; it never pauses anything.'},
+        {term: 'Conductor figure', text: 'The share of a whole seat a program\'s Conductor is booked at under demand: measured on its own over the program\'s exposed time, starting from the shape\'s 1, never below 0.10. Where seats are counted, the Conductor still counts as a whole seat.'},
+        {term: 'Support ratio', also: ['support ratios'], text: 'How a support role is booked under demand: not measured on its own, but scaled with the program\'s primary duty, never below 0.01.'},
+        {term: 'Lines possible', also: ['possible_now'], text: 'From a demand section: how many lines a program could use now. The plan lets it run up to the larger of that, the lines running and your hold, never above `max_lines`.'},
+        {term: 'Work left', also: ['work_left'], text: 'From a demand section: how many pieces a program has left. Read and shown as *not fed*: the plan does not use it yet.'},
       ]},
     ],
   }],
