@@ -485,6 +485,9 @@
       (()=>{const lines=qa('span',sample),first=lines[0],why=lines.find(s=>/^  why: /.test(s.textContent)),cs=n=>dw.getComputedStyle(n),ch=parseFloat(cs(first).paddingLeft)/2,line=parseFloat(cs(first).lineHeight);
         return lines.every(s=>cs(s).display==='block'&&Math.abs(parseFloat(cs(s).paddingLeft)+parseFloat(cs(s).textIndent))<.01)&&ch>5&&rect(first).height<line*1.5&&
           !!why&&Math.abs(parseFloat(cs(why).paddingLeft)-4*ch)<.5&&rect(why).height>line*1.5&&cs(q('.opc-help-run span',lad)).display==='inline';})());
+    check('desktop: nothing in the Seat allocator tab is left as a raw asterisk (an italic inside a bold is written as separate spans): the cockpit\'s opening reads bold, italic, bold',
+      (()=>{const text=[ap(),aglance()].map(n=>{const c=n.cloneNode(true);c.querySelectorAll('code, pre').forEach(x=>x.remove());return c.textContent;}).join('\n'),lead=qa('.opc-help-sec-head .opc-help-more',cock)[1];
+        return !/\*/.test(text)&&qa('strong',lead).map(s=>s.textContent).join('|')==='Read the first two lines, then|then the last two lines.'&&q('em',lead).textContent==='Needs you';})());
     check('desktop: the column header a section\'s rows line up under sits above its first group that holds a row, never over what the section says before its rows: in What you state after Your seat table and that group\'s own table, in Overriding and correcting after its opening notes; in the kinds tab where it always was, right under the section\'s definition',
       (()=>{const st=pageOf('al-state'),co=pageOf('al-correct'),kinds=[jobs(),pageOf('questions'),pageOf('messages')],cols=p=>qa('.opc-help-cols',p);
         return [st,co,...kinds].every(p=>cols(p).length===1)&&cols(st)[0].nextElementSibling===qa('.opc-help-group',st)[1]&&/^Once/.test(qa('.opc-help-group',st)[1].textContent)&&

@@ -1791,7 +1791,7 @@ window.opcHelpContent = {
         sub: 'what you see after each look',
         lead: [
           '**One screen, rewritten at every look: a headline, the pools, the programs, who waits, and what needs you.** It answers four questions at a glance: must I do anything, what is running, what is waiting and until when, what changes next and why.',
-          '`oc.sh allocator status` prints it. It is text, about ninety lines today; a pane in the Manager App comes later. **Read the first two lines, then *Needs you*, then the last two lines.** The rest is there when you want the reason for something.',
+          '`oc.sh allocator status` prints it. It is text, about ninety lines today; a pane in the Manager App comes later. **Read the first two lines, then** *Needs you*, **then the last two lines.** The rest is there when you want the reason for something.',
           '**Today it is a dry-run screen.** Each program\'s row gives what is observed, and *would …* where the look would change it. Nothing on it has been done.',
         ],
         items: [
