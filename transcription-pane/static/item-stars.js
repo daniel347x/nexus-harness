@@ -91,8 +91,10 @@
     const ask = asking(true);
     try {
       const data = await call(ROUTE, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      lastNoteSave = data?.outcome ? {outcome: data.outcome, current: data.current, snapshotRevision: data.snapshotRevision,
+        ...(data.keptVersionId ? {keptVersionId: data.keptVersionId} : {})} : null;
       return settle(ask, data, key);
-    } catch (e) { behind = true; throw e; }  // it may have landed all the same
+    } catch (e) { behind = true; if (e.received === undefined) e.received = typeof e.status === 'number' && e.status > 0; throw e; }  // a replyless fetch may have landed all the same
     finally { writing--; catchUp(); }
   }
   // An item's note, starred or not ('' for none); fallback is what an unstarred entry had when an older server sends no
@@ -239,18 +241,30 @@
     (link.ownerDocument.defaultView || globalThis).open(link.href, '_blank', 'noopener,noreferrer');
     return true;
   }
+  function versionsOf(key) {
+    try { return globalThis.opcNoteEditor?.versionLabel?.(globalThis.opcNoteEditor.versionState?.(key)) || ''; } catch (_) { return ''; }
+  }
   function paintLine(entry, note = lineNote(entry)) {
-    if (entry.value === note) return;
-    entry.value = note;
-    if (note && !entry.text) {  // built on its first note: a row with none is one hidden element
+    const versions = versionsOf(entry.star()?.key);
+    if (entry.value === note && entry.versionsLabel === versions) return;
+    entry.value = note; entry.versionsLabel = versions;
+    if ((note || versions) && !entry.text) {  // built on its first note or kept versions: a row with neither is one hidden element
       entry.text = document.createElement('div'); entry.text.className = 'opc-item-note-text';
       const edit = document.createElement('button'); edit.type = 'button'; edit.className = 'opc-item-note-edit';
       edit.title = 'Edit this note (the Edit Note window)'; edit.setAttribute('aria-label', 'Edit note');
       edit.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); editFrom(entry); });
-      entry.node.append(entry.text, edit);
+      entry.versions = document.createElement('button'); entry.versions.type = 'button'; entry.versions.className = 'opc-note-versions-btn';
+      entry.versions.title = 'Exact kept versions of this note';
+      entry.versions.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); editFrom(entry); });
+      entry.node.append(entry.text, entry.versions, edit);
     }
-    if (entry.text && note) renderNote(entry.text, note);  // whole, as Markdown, its line breaks kept
-    entry.node.hidden = !note;
+    if (entry.text) {
+      if (note) { entry.text.hidden = false; renderNote(entry.text, note); }  // whole, as Markdown; never invented words
+      else { entry.text.hidden = true; entry.text.textContent = ''; }
+    }
+    if (entry.versions) { entry.versions.hidden = !versions; entry.versions.textContent = versions; }
+    if (versions && !note) entry.node.dataset.versionsOnly = 'true'; else delete entry.node.dataset.versionsOnly;
+    entry.node.hidden = !note && !versions;
   }
   // 📝 is offered on a starred item (a star still being saved included) with no note yet, where the page has the window;
   // also on an item whose first note is on its way (an RA&S in the background), so its row has a place to be outlined.
@@ -262,11 +276,15 @@
   // for its key ('pending', then 'done' briefly) is painted as data-note-pending on that item's note line or 📝 (markOf,
   // paintMark: every registry paint) and its ★ list entry (listItem), styled by note-editor.css. The window may be the
   // page around this frame's (noteEditor); its changes repaint here through one subscription, dropped as this page goes.
-  let watched = null, unwatch = null;
+  let watched = null, unwatch = null, versionsWatched = null, unwatchVersions = null;
   function watchEditor(editor) {
     if (!editor?.subscribe || editor === watched) return;
     try { unwatch?.(); } catch (_) { /* the previous window's page is gone */ }
     watched = editor; unwatch = editor.subscribe(() => { paintLines(); if (list) paintList(); });
+    if (editor.subscribeVersions && editor !== versionsWatched) {
+      try { unwatchVersions?.(); } catch (_) { /* the previous window's page is gone */ }
+      versionsWatched = editor; unwatchVersions = editor.subscribeVersions(() => paintLines());
+    }
   }
   if (typeof addEventListener === 'function') addEventListener('pagehide', () => { try { unwatch?.(); } catch (_) { /* gone */ } watched = unwatch = null; });
   function noteStatus(key) {
@@ -341,7 +359,7 @@
   //   id=opc-pane@opcItemStars.noteLine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A conversation row's or tool bar's note line beside button(star), in one registry with noteButton's 📝: yellow, whole, rendered as Markdown (renderNote: its line breaks kept), shown only while noteOf(key) is non-empty (a starred or retained item; never a call never starred), with a ✎ that opens the Edit Note window (editNote; for a retained call the row's hint {kind, tool, status | role} titles it). Optional afterSave belongs to this line alone (readWhole closes its own reader after a successful Save); ordinary conversation and rounds-row lines have none. Each store change repaints every line by its key; a row that left the page drops out. A row with no note costs one lookup: no request, no scan of the conversation, and one hidden element. A click, a tap or a selection on it never reaches what it sits in (a phone tool bar's summary never opens or closes); a link in it opens in a new tab (openNoteLink). Changes apply under the page's holdReading guard, so Following stays pinned and the line being read stays put; paintNote repaints one line when its row repaints. While an RA&S refines and saves its note in the background the line carries the Edit Note window's status (data-note-pending: pending, then done briefly; paintMark on every paint, so a repainted row keeps its outline).,
+  //   comment=A conversation row's or tool bar's note line beside button(star), in one registry with noteButton's 📝: yellow, whole, rendered as Markdown (renderNote: its line breaks kept), shown while noteOf(key) is non-empty. An empty current note stays hidden and is never invented; a quiet actual versions count can show alone when a read has one. ✎ opens editNote. Optional afterSave belongs to this line alone. Each store or versions change repaints by key. A click never reaches what the line sits in. While an RA&S runs the line carries data-note-pending.,
   // ]
   function noteLine(star, hint = null, className = '', afterSave = null) {
     const node = document.createElement('div'), entry = {node, star, hint, afterSave, seen: false, value: null, text: null};
@@ -409,10 +427,35 @@
   // Saves a starred or an unstarred (retained) item's note, multi-line ('' clears it), after every earlier write of that
   // key from this page (a star still being saved, an earlier note: queues, as set), so the newest lands last on disk and
   // its reply is that key's newest on screen (settle); rejects with the server's reason.
-  function saveNote(key, text) {
+  function noteId() {
+    try { if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID(); } catch (_) { /* no UUID */ }
+    return 'op-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+  }
+  // A string call is the public compatibility name: it forwards the store's current note as base and a fresh id.
+  // A capture from the editor is forwarded as given. Neither posts legacy {note} without that base.
+  function noteCapture(key, textOrCapture) {
+    if (textOrCapture && typeof textOrCapture === 'object' && typeof textOrCapture.text === 'string') return textOrCapture;
+    return {text: String(textOrCapture ?? ''), base: noteOf(key), operationId: noteId(), retry: false};
+  }
+  function noteBody(capture) {
+    const body = {text: String(capture.text ?? '')};
+    if (typeof capture.base === 'string') body.base = capture.base;
+    if (typeof capture.operationId === 'string' && capture.operationId) body.operationId = capture.operationId;
+    if (capture.retry === true) body.retry = true;
+    return body;
+  }
+  let lastNoteSave = null;
+  function saveNote(key, textOrCapture) {
+    const capture = noteCapture(key, textOrCapture);
     const run = (queues.get(key) || Promise.resolve()).then(async () => {
-      emit(await write(key, {schemaVersion: 1, key, note: String(text || '')}));
-      return true;
+      const changed = await write(key, {schemaVersion: 1, key, ...noteBody(capture)});
+      const result = lastNoteSave;
+      emit(changed);
+      if (result?.keptVersionId || result?.outcome === 'keptBoth' || result?.outcome === 'merged') {
+        globalThis.opcNoteEditor?.noteAvailability?.(key);
+        void globalThis.opcNoteEditor?.loadVersions?.(key);
+      }
+      return result || true;
     });
     queues.set(key, run.catch(() => false));
     return run;
@@ -435,15 +478,17 @@
   //   id=opc-pane@opcItemStars.editNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, a message's or a tool call's alike, from the ★ list's Note, a conversation note line's ✎ or a starred item's 📝 (noteButton): the current note, multi-line, with the item's key as its Refine context (context.item: the window reads the item and its own conversation through /api/item-stars/note-context; context.call for a tool call, so its ✍️ buttons say they write one block from the call's input and output); Save waits for every earlier write of that key from this page (a star still being saved: a note needs its entry), then posts it (saveNote; empty clears) and the list, the note lines, the 📝 and every subscriber repaint from the store's reply (settle: an older reply arriving last never repaints over it). It subscribes to the window's row status (watchEditor), so a background RA&S outlines this item's rows. Only then does the optional afterSave run, the window's own afterSave (the inline list's Note folds just its entry; readWhole's own 📝/✎ close just that full view); a Refine & Save that closes the window at once to refine and save in the background runs it at that close, as though saved. Other callers are unchanged. Cancel, Escape and a failed save never run it; a failure keeps the window open with the text and says why. message ({text, ref}) gives the window what the caller already holds of the message it shows (the row's own text, the ★ entry's saved copy, a star still being saved's ref); the entry's excerpt names it if it cannot be read. The window opens in the page around a frame (noteEditor), so on the desktop it has the whole page. False where the page has no editor or no item store.,
+  //   comment=Opens the Edit Note window on one item note and registers that key's on-demand versions read. Save forwards the editor's capture (base, operation id, retry) through saveNote; a string compatibility call still adapts the store's current note as base. The list and note lines repaint from the store reply, which is the coherent current, not the submitted text when they differ. afterSave is the window's own and runs on that operation's acknowledgement, not when a background RA&S merely closes. Cancel, Escape and a failed save never run it. False where the page has no editor or no item store.,
   // ]
   function editNote(key, entry = null, afterSave = null, message = null) {
     const editor = noteEditor();
     if (!editor || !api.available || typeof key !== 'string' || !key.startsWith('item:')) return false;
     const e = entry || stars.get(key) || {};
     watchEditor(editor);
+    editor.registerVersions?.(key, () => call(ROUTE + '?' + new URLSearchParams({key, versions: '1'})));
     return editor.open({title: '📝 Note · ' + what(e), subtitle: place(e), text: noteOf(key, e.note), key, context: {item: key, ...(e.kind === 'call' ? {call: true} : {})},
-      message: {excerpt: e.excerpt, ...message}, save: text => saveNote(key, text), afterSave});
+      message: {excerpt: e.excerpt, ...message}, save: (text, capture) => saveNote(key, capture || text), afterSave,
+      versions: () => call(ROUTE + '?' + new URLSearchParams({key, versions: '1'}))});
   }
   function body(key) { return call(ROUTE + '?' + new URLSearchParams({key})); }
   function resolve(key, reader = null) {
@@ -939,7 +984,7 @@
   async function deleteItemNote(key, event) {
     if (!globalThis.confirm('Delete this note?')) return;
     const button = event?.currentTarget; if (button) button.disabled = true;
-    try { await saveNote(key, ''); }
+    try { await saveNote(key, {text: '', base: noteOf(key), operationId: noteId(), retry: false}); }
     catch (e) { showNote('Note not deleted: ' + (e.message || 'unknown error'), true); }
     finally { if (button) button.disabled = false; }
   }
