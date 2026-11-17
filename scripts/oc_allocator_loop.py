@@ -2463,10 +2463,10 @@ def record_action(record, path, action, *, execute):
 #   id=oc-allocator-loop@pool_login_room,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads room to the ninety-five-percent line after mean standing and new work for both providers; retains near-term p90 walls and unpaced scope-local watches without using forecasts or program buckets.,
+#   comment=Reads room to the ninety-five-percent line after p90 standing commitments and in-flight work; keeps scoped watches and the hard wall separate without consulting burn forecasts.,
 # ]
 def pool_login_room(problem, room, account, *, seat=None, new_work=None):
-    """Use the shared whole-pool aim test, never a forecast or one program's bucket."""
+    """Read p90 committed and in-flight room, never a recent-burn forecast."""
     now, cfg = problem["now"], problem["language"]["defaults"]
     windows = [w for w in problem["windows"] if w["account"] == account]
     label = account.split(":", 1)[1]
@@ -2483,7 +2483,7 @@ def pool_login_room(problem, room, account, *, seat=None, new_work=None):
             groups = [parts for (_program, window), parts in room.own.items() if window == wid]
             standing = combined_p90([(sum(mu for mu, _ in parts), combined_p90(parts, .5))
                                      for parts in groups], .25)
-            high = room.external_committed.get(wid, 0) + standing
+            high = room.external_committed.get(wid, 0) + max(standing, room.used.get(wid, 0))
             wall_room = cfg["hard_cap"] * w["limit"] - (
                 w["used"] + w.get("in_flight_p90", 0) + high + reserve(w, now))
             if wall_room <= 0:
@@ -2497,12 +2497,14 @@ def pool_login_room(problem, room, account, *, seat=None, new_work=None):
         if dated(w) and number(w.get("used")) and number(w.get("limit")):
             mean_new = (new_work or {}).get(wid, 0)
             mean_new = mean_new if number(mean_new) else 0
-            available = cfg["aim"] * w["limit"] - w["used"] - reserve(w, now) - room.used.get(wid, 0) - mean_new
+            available = cfg["aim"] * w["limit"] - w["used"] - reserve(w, now) - (
+                w.get("in_flight_p90", 0) + high + mean_new)
             readings.append({"window": wid, "standing_mean": room.used.get(wid, 0),
+                             "standing_p90": high, "in_flight_p90": w.get("in_flight_p90", 0),
                              "new_work_mean": mean_new, "room_to_aim": available, "unit": w["unit"]})
             if available <= 0:
                 blockers.append((2, f"{label} has no pool room to its {cfg['aim']:.0%} line in {wid}"
-                                 " after mean standing and new work"))
+                                 " after p90 standing, in-flight and new work"))
             else:
                 positive = True
     available = positive and not blockers
@@ -2512,6 +2514,107 @@ def pool_login_room(problem, room, account, *, seat=None, new_work=None):
     return {"account": account, "label": label, "available": available,
             "expiry": expiry, "reset": expiry if available and math.isfinite(expiry) else reset, "reason": reason,
             "aim": cfg["aim"], "readings": readings, "unknown_standing": copy.deepcopy(room.standing_unknowns)}
+
+
+# @beacon[
+#   id=oc-allocator-loop@apply_login_stands,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Applies observed six-hour login stands before the decider with p90 room readings; a measured line limit or a paced bucket that fits elsewhere forces overflow and re-arms on the actual move.,
+# ]
+def apply_login_stands(problem, state, running):
+    """Keep the plan authoritative: stability and committed room are route inputs.
+
+    An observed external switch starts its stand at the first look that sees it;
+    a journalled successful switch records its exact time. Unknown choice age
+    does not invent a fresh stand. Login-only moves need no seat-value payback.
+    """
+    now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
+    _targets, readings = pool_login_targets(problem)
+    memory = state.setdefault("login_stands", {})
+    details = problem.setdefault("login_stability", {})
+    measured_accounts = {w["account"] for w in windows if w.get("basis") == "measured" and
+                         not window_stale(w, now)}
+    def close(account, text, *, reason="login_room", bindings=()):
+        own = list(bindings) or [w["id"] for w in windows if w["account"] == account and dated(w)]
+        ends = [w["resets_at"] for w in windows if w["id"] in own and number(w.get("resets_at"))]
+        for p in problem["programs"]:
+            if account not in program_accounts(p, windows):
+                continue
+            rule = p["rule"]
+            rule["hard"] = sorted(set(rule.get("hard", [])) | {account})
+            rule.setdefault("closed_routes", {}).setdefault(account, {
+                "reason": reason, "until": min(ends, default=problem["periods"][0]["end"]),
+                "binding_windows": own, "why": text})
+            rule["binding_windows"] = sorted(set(rule.get("binding_windows", [])) | set(own))
+            if text not in rule.get("why", ""):
+                rule["why"] = "; ".join(filter(None, [rule.get("why"), text]))
+    def fits(p, pool, label):
+        candidate = copy.deepcopy(p)
+        candidate.update(state="paused", hold=False, pinned_until=None, pinned_allocation=None)
+        candidate["rule"]["lines"] = 1
+        candidate["rule"]["hard"] = sorted(set(candidate["rule"].get("hard", [])) |
+            {w["account"] for w in windows if w["pool"] == pool and w["account"] != f"{pool}:{label}"})
+        row = fill_program(problem, candidate, FillRoom(problem))
+        return row["state"] == "running" and row["lines"] > 0
+    for pool, field in (("claude", "claude_default_for_new_work"), ("chatgpt", "chatgpt_active")):
+        accounts = sorted(a for a in readings if a.startswith(pool + ":"))
+        if not accounts:
+            continue
+        # These are the same committed/in-flight readings as the hard wall,
+        # against the existing paced aim. Unknown room still never refuses.
+        for account in accounts:
+            reading = readings[account]
+            if account in measured_accounts and reading["readings"] and not reading["available"]:
+                close(account, reading["reason"])
+        selected = running.get(field)
+        if selected is None:
+            continue
+        observed = memory.setdefault(pool, {"selected": selected, "since": None})
+        if observed.get("selected") != selected:
+            observed.update(selected=selected, since=now)
+        account = f"{pool}:{selected}"
+        since = observed.get("since")
+        until = since + cfg["seat_stand_hours"] * 3600 if number(since) else None
+        own = [w for w in windows if w["account"] == account and not window_stale(w, now)]
+        ahead = [w for w in own if (window_ahead(w, now, cfg["aim"]) or 0) > cfg["wait_hours"]]
+        forced = None
+        if (account in measured_accounts and account in readings and readings[account]["readings"] and
+                not readings[account]["available"]):
+            forced = readings[account]["reason"]
+        elif ahead:
+            forced = f"{account} is ahead of its own paced line; new work overflows to another permitted login"
+            close(account, forced, reason="login_line", bindings=[w["id"] for w in ahead])
+        elif any(account in p["rule"].get("watch", []) + p["rule"].get("hard", [])
+                 for p in problem["programs"] if account in active_accounts(p, windows)):
+            forced = f"{account}'s own line, hard cap or window watch forces new work to move"
+            close(account, forced, reason="login_line")
+        if not forced and account in readings and number(until) and now < until:
+            for p in problem["programs"]:
+                if (p["state"] not in {"running", "paused"} or p.get("hold") or
+                        p["rule"].get("pause") or account not in program_accounts(p, windows)):
+                    continue
+                if fits(p, pool, selected):
+                    continue
+                alternative = next((a for a in accounts if a != account and readings[a]["available"] and
+                                    fits(p, pool, a.split(":", 1)[1])), None)
+                if alternative:
+                    forced = (f"{p['words']} cannot fit one line inside {account}'s first-stretch paced bucket; "
+                              f"{alternative} fits, so the login stand yields")
+                    close(account, forced, reason="paced_bucket")
+                    break
+        held = not forced and account in readings and number(until) and now < until
+        reason = forced or (f"{account} keeps its six-hour login stand until {login_reset(until)}"
+                            if held else "the login stand has elapsed or its age is not recorded; the plan chooses")
+        details[pool] = {"selected": selected, "since": since, "until": until,
+                         "held": bool(held), "forced": bool(forced), "why": reason}
+        for p in problem["programs"]:
+            if held:
+                p["rule"]["hard"] = sorted(set(p["rule"].get("hard", [])) |
+                    {a for a in accounts if a != account})
+            if (held or forced) and account in program_accounts(p, windows) and reason not in p["rule"].get("why", ""):
+                p["rule"]["why"] = "; ".join(filter(None, [p["rule"].get("why"), reason]))
+    return problem
 
 
 # @beacon[
@@ -3026,6 +3129,8 @@ def perform_login_switches(record, path, problem, running, state, history, last,
             continue
         why = login_pool_reason(pool, selected, target, pool_states,
                                 planned_work=work[pool], decider=allocation.get("decider"))
+        if pool in problem.get("login_stability", {}):
+            why += "; " + problem["login_stability"][pool]["why"]
         if selected == target:
             subject = "New Claude work" if pool == "claude" else "ChatGPT"
             allocation["notes"].append(f"{subject} stays on {selected}: {why}.")
@@ -3075,6 +3180,8 @@ def perform_login_switches(record, path, problem, running, state, history, last,
             else:
                 action = previous
             outcome = login_outcome(pool, action.get("result", {}), target=target)
+            if outcome["status"] in {"switched", "already selected"}:
+                state.setdefault("login_stands", {})[pool] = {"selected": target, "since": action["at"]}
             action["outcome"] = outcome
             line = login_line({**action, "why": why, "at": now}, outcome)
             if same:
@@ -3395,6 +3502,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                 p["preview_only"] = True
     hard_accounts = set()
     apply_rules(problem, state, hard_accounts=hard_accounts)
+    apply_login_stands(problem, state, running)
     last = latest_record(directory, state)
     fresh_logins = {}
     allocation = decide(problem, last.get("allocation"), fresh_logins=fresh_logins)

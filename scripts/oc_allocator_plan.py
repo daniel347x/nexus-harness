@@ -1237,7 +1237,14 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
         # The rule remains the floor for standing work. G1's Extras may give
         # back a withheld line, or offer one more, without fixing the old cut.
         if program.get("state") == "running" and limit0:
-            minimum = 0 if program.get("rule", {}).get("closed_routes") or capped_assignments(program, current, problem["windows"]) else min(rule_limit, limit0)
+            # A closure releases the floor only when it exhausts a required
+            # block. An open alternative must not become a voluntary pause.
+            exhausted = program.get("rule", {}).get("closed_routes") and any(
+                not any(_route_allowed(problem, program, route, seat["seat"], now, 0,
+                                       primary=block["ladder"] == "implementers")
+                        for seat in choices[name] for route in seat["routes"])
+                for name, block in blocks.items())
+            minimum = 0 if exhausted or capped_assignments(program, current, problem["windows"]) else min(rule_limit, limit0)
             model.row(minimum, limit0, {lines: 1}, f"rule lines with Extras|{i}")
         audit_terms = {}
         for option in options:

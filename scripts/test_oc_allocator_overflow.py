@@ -6,7 +6,7 @@ import pytest
 import oc_allocator_loop as loop
 import oc_allocator_plan as plan
 from test_oc_allocator_loop import fixture, isolated, seeded, problem, free_preferred
-from test_oc_allocator_loop import login_fixture, duplicate_program, run_fixture
+from test_oc_allocator_loop import login_fixture, duplicate_program, run_fixture, manager_result
 
 
 def overflow_fixture(f, *, reason="turn", alternative="login"):
@@ -339,3 +339,79 @@ def test_overflow_saved_pause_action_retains_its_binding_account(fixture, tmp_pa
     record, _, _ = run_fixture(fixture, tmp_path, state=state)
     action = next(a for a in record["actions"] if a["kind"] == "steer")
     assert action["wait"]["account"] == "chatgpt:personal"
+
+
+def test_login_stand_switch_then_roomy_old_login_does_not_bounce(fixture, tmp_path, monkeypatch):
+    state, _ = login_fixture(fixture, "claude")
+    state.update(mode="dry_run", acting_on=[])
+    fixture["running"]["claude_default_for_new_work"] = "third"
+    old = fixture["windows"][0]
+    old["used"] = 99
+    fixture["prices"]["committed_p90"][old["id"]] = 2
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw: manager_result())
+    first, state, _ = run_fixture(fixture, tmp_path, state=state)
+    assert first["login_comparisons"]["claude"]["target"] == "personal"
+    fixture["now"] += 900
+    fixture["running"]["claude_default_for_new_work"] = "personal"
+    old["used"] = 0
+    fixture["prices"]["committed_p90"][old["id"]] = 0
+    second, state, text = run_fixture(fixture, tmp_path, state=state)
+    assert loop.pool_login_targets(second["problem"])[0]["claude"] == "third"
+    assert second["login_comparisons"]["claude"]["target"] == "personal"
+    assert "six-hour login stand" in text
+    assert state["login_stands"]["claude"]["selected"] == "personal"
+    assert state["login_stands"]["claude"]["since"] == fixture["now"]
+    # The input hold expires without imposing a zero-gain seat-value veto.
+    fixture["now"] += 6 * 3600
+    third, _, _ = run_fixture(fixture, tmp_path, state=state)
+    assert not third["problem"]["login_stability"]["claude"]["held"]
+
+
+def test_login_stand_paced_bucket_forces_overflow_and_names_it(fixture):
+    state, _ = login_fixture(fixture, "claude")
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    saved.update(logins={"claude": "personal"}, running_accounts=["claude:personal"],
+                 credit_hours={"claude:personal/weekly": -24})
+    state["login_stands"] = {"claude": {"selected": "personal", "since": fixture["now"] - 60}}
+    pr, _ = problem(fixture, state)
+    loop.apply_login_stands(pr, state, {"claude_default_for_new_work": "personal"})
+    row = loop.greedy_fill(pr)["programs"][0]
+    assert row["state"] == "running" and row["logins"]["claude"] == "third"
+    assert "first-stretch paced bucket" in row["why"]
+    assert pr["login_stability"]["claude"]["forced"]
+
+
+def test_login_room_counts_p90_standing_and_inflight_not_mean(fixture):
+    state, _ = login_fixture(fixture, "claude")
+    pr, _ = problem(fixture, state)
+    w = pr["windows"][0]
+    w.update(used=90, in_flight_p90=2)
+    room = loop.FillRoom(pr)
+    room.own = {("[ap:EXAMPLE]", w["id"]): [(1, 4)]}
+    room.used = {w["id"]: 1}
+    room.external_committed = {}
+    reading = loop.pool_login_room(pr, room, w["account"])
+    assert not reading["available"]  # 90 + 2 + 4 exceeds 95, despite a mean of only 1.
+    assert reading["readings"][0]["standing_p90"] == 4
+    assert reading["readings"][0]["in_flight_p90"] == 2
+
+
+def test_overflow_an_open_route_keeps_the_positive_standing_floor(fixture, monkeypatch):
+    state = overflow_fixture(fixture)
+    state["programs"]["[ap:EXAMPLE]"]["seats"] = {}
+    p = fixture["programs"]["programs"][0]
+    for name in ("findings", "support"):
+        p["ladders"][name] = {**copy.deepcopy(p["ladders"]["implementers"]), "roles": [name], "exposure": 0}
+        fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"][f"gpt-6.1-sol@xhigh|{name}"] = {
+            w["id"]: {"mean": 0, "p90": 0, "label": "measured"} for w in fixture["windows"]}
+    fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"][
+        "gpt-6.1-sol@xhigh|implementers"]["chatgpt:work/weekly"].update(mean=10, p90=10)
+    pr, _ = problem(fixture, state)
+    actual = loop.importlib.import_module
+    monkeypatch.setattr(loop.importlib, "import_module",
+                        lambda name: plan if name == "oc_allocator_plan" else actual(name))
+    answer = loop.decide(pr, None)
+    assert answer["decider"] == "solver"
+    row = answer["programs"][0]
+    assert row["state"] == "running" and row["lines"] > 0
+    assert row["logins"]["chatgpt"] == "work"

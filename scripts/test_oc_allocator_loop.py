@@ -458,7 +458,7 @@ def test_fix20_standing_work_completes_sparse_current_seats_from_cast(fixture):
 
 
 @pytest.mark.parametrize("pool,label", [("claude", "third"), ("chatgpt", "personal")])
-def test_fix20_login_uses_mean_room_to_ninety_five_not_period_pace(pool, label):
+def test_login_room_uses_p90_room_to_ninety_five_not_a_burn_forecast(pool, label):
     now = 1794883540
     wid = f"{pool}:{label}/weekly"
     window = {"id": wid, "account": f"{pool}:{label}", "pool": pool, "kind": "weekly",
