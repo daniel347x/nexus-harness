@@ -1040,7 +1040,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneShowItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone ★ list's read-only jump: discover copies, resolve the key in the exact destination backend/address before opening through phoneShowTurn, preferring the on-screen copy then live host/native or OpenCode then History as before. A History open carries the resolver's recorded role and known program (a saved program only when the route has none); it never selects a Manager or changes the draft. A forget tombstone opens History instead. Saved seq is never transferred between readers; only the stamped item can flash, with no store change.,
+  //   comment=The phone ★ list's read-only jump: discover copies, resolve the key in the exact destination backend/address before opening through phoneShowTurn, preferring the on-screen copy then live host/native or OpenCode then History as before. A live Claude open carries the row's recorded role and known program (knownProgram, else the star's saved program); a live OpenCode open carries the star's saved program, and no recorded role (none is in hand). A History open carries the resolver's recorded role and known program (a saved program only when the route has none). It never selects a Manager or changes the draft. A forget tombstone opens History instead. Saved seq is never transferred between readers; only the stamped item can flash, with no store change.,
   // ]
   async function phoneShowItem(key, entry) {
     let where;
@@ -1067,11 +1067,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if(state.viewing) { if(await view(state.viewing))return true; }
       else if(state.target && await manager(state.target))return true;
     }
+    const savedProgram=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
     const live=where.live;
     if (live?.backend === 'opencode') {
       const row=state.managers.find(t=>backendOf(t) === 'opencode' && mid(t) === live.id);
       if (row && await manager(row))return true;
-      if (await view({backend:'opencode',id:live.id,sessionRef:live.id,title:title || live.id,label:label || 'OpenCode'}))return true;
+      if (await view({backend:'opencode',id:live.id,sessionRef:live.id,title:title || live.id,label:label || 'OpenCode',program:savedProgram}))return true;
     }
     if (live?.backend === 'claude') {
       const listed=!live.agentId && state.managers.find(t=>backendOf(t) === 'claude' && mid(t) === live.executionId);
@@ -1080,7 +1081,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         let row=null;
         try { row=await findClaudeSession(live.agentId ? {agentId:live.agentId,parentUuid:live.uuid} : {uuid:live.uuid,source,anySource:source === 'any'}); } catch (_) { /* its History copy, below */ }
         if (row && await view({backend:'claude',sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:row.source === 'host' ? row.executionId : null,
-          uuid:row.uuid,source:row.source,parentUuid:live.agentId ? live.uuid : null,agentId:live.agentId || null,title:title || row.title || live.uuid,label:label || 'Session'}))return true;
+          uuid:row.uuid,source:row.source,parentUuid:live.agentId ? live.uuid : null,agentId:live.agentId || null,title:title || row.title || live.uuid,label:label || 'Session',
+          program:knownProgram(row) || savedProgram,role:typeof row.role === 'string' ? row.role : null,
+          displayRole:typeof row.displayRole === 'string' ? row.displayRole : null,roleSource:typeof row.roleSource === 'string' ? row.roleSource : null}))return true;
       }
     }
     if (where.history) {

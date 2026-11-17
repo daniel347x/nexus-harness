@@ -1090,9 +1090,10 @@
     const workerFresh=worker.C.star(worker.C.add('assistant',{text:'Worker answer kept.'}),'w-fresh','Worker answer kept.');
     pin(PS,workerShow,{title:'Program worker',role:'worker',program:'ZZZZZZ'});
     PS.rev++;
-    const workerOpened=await api.showItem(workerShow,PS.stars[workerShow]);await sleep(40);
-    const workerPosts=PS.posts.length;
-    if(rowOf('Worker answer kept.'))starOf('Worker answer kept.').click();
+    const workerOpened=await api.showItem(workerShow,PS.stars[workerShow]);
+    await until(()=>!!starOf('Worker answer kept.'),'worker fresh row').catch(()=>{});
+    const workerPosts=PS.posts.length,workerStar=starOf('Worker answer kept.');
+    if(workerStar)workerStar.click();
     await until(()=>PS.posts.length>workerPosts,'worker fresh star').catch(()=>{});
     const workerPost=PS.posts.slice(workerPosts).find(p=>p.key===workerFresh);
     record('phone W1a: a live Claude program worker the Manager list does not hold keeps lineage program ABC123, and a fresh ☆ stores it (recorded, not the star\'s ZZZZZZ) '+

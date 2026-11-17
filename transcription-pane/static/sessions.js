@@ -2369,7 +2369,7 @@
     //   id=opc-pane@desktopShowStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop ★ list's read-only jump: discover live/History copies, then resolve the key in each chosen reader's exact backend/address before opening it through showTurn. Prefer the on-screen copy, then live host/native or OpenCode unless the list is in History, else History; a forget tombstone never opens live. Saved seq is not transferred between readers; missing keys never flash neighbours, and Send target/draft/stars stay untouched.,
+    //   comment=The desktop ★ list's read-only jump: discover live/History copies, then resolve the key in each chosen reader's exact backend/address before opening it through showTurn. Prefer the on-screen copy, then live host/native or OpenCode unless the list is in History, else History; a forget tombstone never opens live. A live OpenCode conversation the sidebar does not list keeps the star's saved program on that one open (a listed row's program still wins). Saved seq is not transferred between readers; missing keys never flash neighbours, and Send target/draft/stars stay untouched.,
     // ]
     async function showStar(key,entry) {
       let where;
@@ -2394,7 +2394,8 @@
       };
       if(where.session && where.session===conversationKey() && (!where.trimmed || archived(state.session)))
         if(await turn(state.session,state.scope))return true;
-      if(!state.archive && live?.backend==='opencode')if(await turn(openCodeSession(live.id)))return true;
+      const savedProgram=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
+      if(!state.archive && live?.backend==='opencode')if(await turn({...openCodeSession(live.id),program:savedProgram}))return true;
       if(!state.archive && live?.backend==='claude') {
         for(let pass=0;pass<3;pass++) {
           if(pass)await list(pass===2);
