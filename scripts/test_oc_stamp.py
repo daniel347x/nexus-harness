@@ -339,3 +339,33 @@ def test_readers_never_raise():
             raise RuntimeError("boom")
     assert S.read_launch_stamp(Weird(stamp_v=1))["warnings"]
     assert S.read_send_stamp(Weird(v=1, kind="steer"))["warnings"]
+
+
+# Relay series additions: existing test bodies above remain unchanged.
+def test_relay_stamp_entries_are_additive_and_keep_the_family_order():
+    import hashlib
+    additions = {"IMPL.step_up": "takes a piece a cheaper implementer handed up"}
+    roles = {"step down implementer": "IMPL.primary", "step up implementer": "IMPL.step_up"}
+    assert all(S.ROWS.get(k) == v for k, v in additions.items())
+    assert all(S.ROLE_ROWS.get(k) == v for k, v in roles.items())
+    assert "oc_relay" in S.LAUNCHERS
+    # Frozen at fd254255, including dictionary order and every existing description.
+    old = {
+        "ROWS": ({k: v for k, v in S.ROWS.items() if k not in additions},
+                 "69b204f0ebc8b8a0b12a42bfb953d6e3ba10c5465932552473c34ae119b594ea"),
+        "ROLE_ROWS": ({k: v for k, v in S.ROLE_ROWS.items() if k not in roles},
+                      "ee09b8d8b32d1f3b8a5fa81b19992ed8f906445e4e0e0457d497b0667cc587b4"),
+        "LAUNCHERS": (tuple(x for x in S.LAUNCHERS if x != "oc_relay"),
+                      "58ccd1abee9ebc3a069a9edbcc4c287cb08f6a2c9c414f54505929937f7e1460"),
+        "T3_ROW_NAMES": (S.T3_ROW_NAMES, "99a486a3c7fa8587a8dd06a55cbd70f8d64e2b573e3a55d029000c4e0b385a0d"),
+    }
+    for name, (value, expected) in old.items():
+        assert hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest() == expected, name
+    codes = list(S.ROWS)
+    assert codes[codes.index("IMPL.revise") + 1:codes.index("RESEARCH")] == ["IMPL.step_up"]
+    assert S.T3_ROW_NAMES == AMENDMENT_3
+    assert S.t3_helper_row("IMPL.step_up") == "HELPER.Implementer"
+    assert S.role_row("STEP_DOWN_IMPLEMENTER") == "IMPL.primary"
+    assert S.role_row("STEP_UP_IMPLEMENTER") == "IMPL.step_up"
+    stamp, warnings = S.launch_stamp(launcher="oc_relay", row="IMPL.step_up", row_by="override")
+    assert stamp["row"] == "IMPL.step_up" and stamp["launcher"] == "oc_relay" and warnings == []

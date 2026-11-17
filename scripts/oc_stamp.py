@@ -112,6 +112,7 @@ ROWS: dict[str, str] = {
     "IMPL.merge": "merges or lands branches",
     "IMPL.deploy": "deploys, restarts, installs",
     "IMPL.revise": "revises its own Result",
+    "IMPL.step_up": "takes a piece a cheaper implementer handed up",
     "RESEARCH": "Research",
     "RESEARCH.measure": "measures or counts",
     "RESEARCH.design": "design survey",
@@ -165,6 +166,8 @@ READER_ONLY_ROWS = {"UNCLEAR", "MANAGER.native_subagent"}
 # Auditors take their family from their container (AUDIT_ROLES, audit_family; Amendment 1), never from this table.
 ROLE_ROWS: dict[str, str] = {
     "implementer": "IMPL.primary",
+    "step down implementer": "IMPL.primary",
+    "step up implementer": "IMPL.step_up",
     "spec author": "SPEC_AUTHOR.write",
     "prompt author": "PROMPT_AUTHOR",
     "consolidator": "CONSOLIDATOR.report",
@@ -202,7 +205,7 @@ AUDIT_ROLES: dict[str, tuple[str | None, str]] = {
 LAUNCHERS: tuple[str, ...] = (
     "oc_seat.quick", "oc_seat.dispatch", "oc_seat.fork", "oc_seat.fork_self", "oc_seat.forklift", "oc_seat.warm",
     "oc_launch", "oc_launch.resume", "oc_launch.self_resume", "oc_quick", "oc_view.research", "oc_view.find",
-    "oc_view.answer",
+    "oc_view.answer", "oc_relay",
 )
 KINDS: tuple[str, ...] = (
     "launch", "follow-up", "steer", "relay", "question", "recovery", "restart", "quota", "human", "notice",

@@ -1,0 +1,435 @@
+/** The opt-in C2 guard for relay implementation legs, never the relay's auditors. */
+import { lstatSync, readlinkSync } from "node:fs"
+import { readdir, readFile } from "node:fs/promises"
+import { homedir } from "node:os"
+import { join, posix } from "node:path"
+
+type RecordValue = Record<string, any>
+export type RelayScope =
+  | { status: "inside"; sessionID: string; legID: string; lineage: string[]; leg: RecordValue; session: RecordValue }
+  | { status: "outside" | "unknown" }
+
+const LEG_ROWS = new Set(["IMPL.primary", "IMPL.step_up"])
+const AUDIT_ROWS = new Set(["AUDIT_IMPL.findings", "AUDIT_IMPL.adjudicator"])
+const record = (value: any): value is RecordValue => value !== null && typeof value === "object" && !Array.isArray(value)
+const unwrap = (value: any) => record(value) && "data" in value ? value.data : value
+
+type Word = { value: string; dynamic: boolean; quoted: boolean; glob: boolean }
+type Segment = { words: Word[]; cwd: string | null }
+class Doubt extends Error {}
+
+/** C2's non-shell heredoc bodies are data, not commands to inspect. */
+function commandText(command: string): string {
+  const kept: string[] = []
+  let delimiter: string | undefined
+  for (const line of command.split("\n")) {
+    if (delimiter !== undefined) {
+      if (line.trim() === delimiter) delimiter = undefined
+      continue
+    }
+    const match = /<<-?\s*['"]?([A-Za-z_]\w*)['"]?/.exec(line)
+    if (match && !/^\s*(?:bash|sh)\b/.test(line)) delimiter = match[1]
+    kept.push(line)
+  }
+  return kept.join("\n")
+}
+
+/** POSIX literal words and C2's control separators; unknown expansion never becomes a fact. */
+function lex(command: string): Array<Word | string> {
+  const text = commandText(command), tokens: Array<Word | string> = []
+  let word: Word | undefined, quote = ""
+  const start = () => word ??= { value: "", dynamic: false, quoted: false, glob: false }
+  const finish = () => { if (word) tokens.push(word); word = undefined }
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (quote === "'") {
+      if (c === "'") quote = ""
+      else start().value += c
+      continue
+    }
+    if (c === "\\" && quote !== "'") {
+      if (i + 1 === text.length) throw new Doubt("The escape is unfinished")
+      const next = text[++i]
+      if (quote === '"' && !'$`"\\\n'.includes(next)) start().value += "\\"
+      if (next !== "\n") start().value += next
+      start().quoted = true
+      continue
+    }
+    if (quote === '"') {
+      if (c === '"') { quote = ""; continue }
+      if (c === "`" || c === "$" && text[i + 1] === "(") throw new Doubt("Command expansion is not established")
+      if (c === "$") start().dynamic = true
+      start().value += c
+      continue
+    }
+    if (c === "'" || c === '"') { start().quoted = true; quote = c; continue }
+    if (c === "`" || c === "$" && text[i + 1] === "(") throw new Doubt("Command expansion is not established")
+    if (c === "$") start().dynamic = true
+    if ("*?[".includes(c)) start().glob = true
+    if (" \t\r".includes(c)) { finish(); continue }
+    if (";&|()\n".includes(c)) { finish(); tokens.push(c); continue }
+    if (c === "#" && !word) {
+      while (i < text.length && text[i] !== "\n") i++
+      if (i < text.length) tokens.push("\n")
+      continue
+    }
+    start().value += c
+  }
+  if (quote) throw new Doubt("The quote is unfinished")
+  finish()
+  return tokens
+}
+
+/** Path.resolve semantics, including symlinks before .. and missing final components. */
+export function resolvePath(value: unknown, cwd: string | null): string | null {
+  if (typeof value !== "string" || !value) return null
+  let path = value.replaceAll("\\", "/").replace(/^([A-Za-z]):\//, (_match, drive) => `/mnt/${drive.toLowerCase()}/`)
+  if (path === "~" || path.startsWith("~/")) path = homedir() + path.slice(1)
+  else if (path.startsWith("~")) return null
+  if (!path.startsWith("/")) {
+    if (!cwd?.startsWith("/")) return null
+    path = cwd + "/" + path
+  }
+  let current = "/"
+  const parts = path.split("/"), links = new Set<string>()
+  try {
+    while (parts.length) {
+      const part = parts.shift()!
+      if (!part || part === ".") continue
+      if (part === "..") { current = posix.dirname(current); continue }
+      const next = posix.join(current, part)
+      try {
+        if (lstatSync(next).isSymbolicLink()) {
+          if (links.has(next)) return null
+          links.add(next)
+          const target = readlinkSync(next)
+          parts.unshift(...target.split("/"))
+          if (target.startsWith("/")) current = "/"
+          continue
+        }
+      } catch (error: any) {
+        if (!["ENOENT", "ENOTDIR"].includes(error?.code)) return null
+      }
+      current = next
+    }
+    return current
+  } catch { return null }
+}
+
+function under(path: string, roots: string[]): boolean {
+  return roots.some((root) => path === root || path.startsWith(root === "/" ? "/" : root + "/"))
+}
+
+/** The same wrapper and bash/sh -c boundaries as destructive_scan's shell_commands. */
+function segments(command: string, cwd: string | null = null): Segment[] {
+  const result: Segment[] = [], tokens = [...lex(command), ";"]
+  const saved: Array<string | null> = []
+  let words: Word[] = [], previous = ";"
+  for (const [index, token] of tokens.entries()) {
+    if (typeof token !== "string") { words.push(token); continue }
+    while (words.length && (!words[0].quoted && /^\w+=/.test(words[0].value)
+      || ["sudo", "command", "exec"].includes(words[0].value) && !words[0].dynamic)) words = words.slice(1)
+    if (words.length) {
+      const name = words[0].value.split("/").at(-1)
+      if (name === "cd" && !words[0].dynamic && words[1]) {
+        cwd = words[1].dynamic || words[1].glob || ["&", "|"].includes(previous) || token === "&" && tokens[index + 1] !== "&"
+          ? null : resolvePath(words[1].value, cwd)
+      } else if (!words[0].dynamic && ["bash", "sh"].includes(name ?? "") && words.length >= 3
+        && words[1].value.startsWith("-") && words[1].value.replace(/^-+/, "").includes("c") && !words[2].dynamic) {
+        result.push(...segments(words[2].value, cwd))
+      } else result.push({ words, cwd })
+    }
+    words = []
+    if (token === "(") saved.push(cwd)
+    if (token === ")") cwd = saved.length ? saved.pop()! : null
+    previous = token
+  }
+  return result
+}
+
+function serviceRule(words: Word[]): string | null {
+  if (words[0].dynamic) return null
+  const name = words[0].value.split("/").at(-1), args = words.slice(1)
+  if (name === "opencode" && args[0]?.value === "service" && !args[0].dynamic
+    && args[1] && !args[1].dynamic && ["restart", "stop", "start"].includes(args[1].value)) return "service lifecycle"
+  if (name === "systemctl") {
+    const verb = args.find((word) => !word.value.startsWith("-"))
+    if (verb && !verb.dynamic && ["restart", "stop", "start"].includes(verb.value)) return "service lifecycle"
+  }
+  const scripts = [name]
+  if (["bash", "sh", "python", "python3"].includes(name ?? "") && args[0] && !args[0].dynamic && !args[0].value.startsWith("-")) {
+    const script = args[0].value.split("/").at(-1)
+    scripts.push(script)
+    if (script === "oc.sh" && args[1] && !args[1].dynamic) scripts.push(args[1].value)
+  }
+  return scripts.some((script) => script !== undefined && (
+    ["claude_restart", "oc_claude_restart"].includes(script.replace(/\.py$/, "").replace(/\.sh$/, ""))
+    || /^restart_.*\.(?:sh|py|ps1)$/.test(script))) ? "restart script" : null
+}
+
+export function serviceRefusal(command: unknown): string | null {
+  if (typeof command !== "string") return null
+  try {
+    for (const segment of segments(command)) {
+      const rule = serviceRule(segment.words)
+      if (rule) return `relay leg guard (C2): ${rule} command refused in a relay leg`
+    }
+  } catch { /* Unparsable input is not positive evidence. */ }
+  return null
+}
+
+export type Roots = { worktree: string; scratch: string }
+
+/** Read-only root facts, never a fallback source of session scope. */
+export async function relayRoots(scope: RelayScope, directory = join(homedir(), ".local/state/opencode-companion/relay"),
+  io: any = { readdir, readFile }): Promise<Roots | null> {
+  if (scope.status !== "inside") return null
+  const matches: Array<Roots | null> = []
+  try {
+    for (const name of await io.readdir(directory)) {
+      if (typeof name !== "string" || !name.endsWith(".json")) continue
+      try {
+        const state = JSON.parse(await io.readFile(join(directory, name), "utf8"))
+        if (!Array.isArray(state?.legs)) continue
+        const found = state.legs.some((leg: any) => leg?.session === scope.legID
+          || Array.isArray(leg?.own_sessions) && leg.own_sessions.includes(scope.legID)
+          || Array.isArray(leg?.attempts) && leg.attempts.some((attempt: any) => attempt?.session === scope.legID))
+        if (!found) continue
+        const worktree = resolvePath(state.options?.worktree, null)
+        const scratch = worktree && resolvePath(state.options?.scratch, worktree)
+        matches.push(worktree && scratch ? { worktree, scratch } : null)
+      } catch { /* An unreadable matching record supplies no root facts. */ }
+    }
+  } catch { return null }
+  return matches.length === 1 ? matches[0] : null
+}
+
+type ShellOwner = { id: string; pid: number; sessionID: string; started: number }
+
+/** Only native shell.created provenance is admitted; gaps and lifecycle ends invalidate it. */
+export class ShellOwners {
+  private running = new Map<number, ShellOwner>()
+
+  clear(): void { this.running.clear() }
+
+  accept(event: any): void {
+    if (event?.type === "server.connected") { this.clear(); return }
+    if (event?.type === "shell.exited" || event?.type === "shell.deleted") {
+      for (const [pid, value] of this.running) if (value.id === event.data?.id) this.running.delete(pid)
+      return
+    }
+    if (event?.type !== "shell.created") return
+    const info = event.data?.info, pid = info?.pid, sessionID = info?.metadata?.sessionID, started = info?.time?.started
+    if (!Number.isSafeInteger(pid) || pid <= 0 || typeof sessionID !== "string" || !sessionID.startsWith("ses_")
+      || typeof info.id !== "string" || info.status !== "running" || !Number.isFinite(started)) return
+    if ((this.running.get(pid)?.started ?? -Infinity) <= started) this.running.set(pid, { id: info.id, pid, sessionID, started })
+  }
+
+  get(pid: number, at: number): ShellOwner | undefined {
+    const owner = this.running.get(pid)
+    return owner && owner.started <= at ? owner : undefined
+  }
+}
+
+function watchShells(ctx: any, owners: ShellOwners): () => void {
+  const controller = new AbortController()
+  let stopped = false, iterator: AsyncIterator<any> | undefined
+  void (async () => {
+    try {
+      iterator = ctx.event.subscribe({ types: ["shell.created", "shell.exited", "shell.deleted"], signal: controller.signal })[Symbol.asyncIterator]()
+      while (!stopped) {
+        const next = await iterator.next()
+        if (next.done || stopped) break
+        owners.accept(next.value)
+      }
+    } catch { /* No native provenance means no ownership-dependent refusal. */ }
+    finally { owners.clear() }
+  })()
+  return () => {
+    stopped = true
+    owners.clear()
+    controller.abort()
+    try { void Promise.resolve(iterator?.return?.()).catch(() => {}) } catch {}
+  }
+}
+
+async function ownership(ctx: any, owners: ShellOwners, scope: RelayScope, pid: number, at: number): Promise<string> {
+  if (scope.status !== "inside") return "unknown"
+  const owner = owners.get(pid, at)
+  if (!owner) return "unknown"
+  if (scope.lineage.includes(owner.sessionID)) return "own"
+  const target = await relayScope(ctx, owner.sessionID)
+  if (target.status === "unknown") return "unknown"
+  if (target.status === "outside") return "other"
+  if (target.legID === scope.legID) return "own"
+  const socket = scope.leg.metadata?.socket, other = target.leg.metadata?.socket
+  // Same-socket own attempts belong to the same leg, as R2's session closure does.
+  return typeof socket === "string" && typeof other === "string" ? socket === other ? "own" : "other" : "unknown"
+}
+
+function killArguments(args: Word[]): { pids: number[]; readOnly: boolean } {
+  const pids: number[] = []
+  let signal: string | undefined
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i]
+    if (word.dynamic) continue
+    if (["-l", "-L", "--list", "--table"].includes(word.value)) return { pids: [], readOnly: true }
+    if (["-s", "-n", "--signal"].includes(word.value) && args[i + 1]) {
+      const next = args[++i]
+      signal = next.dynamic ? undefined : next.value
+    } else if (word.value.startsWith("--signal=")) signal = word.value.slice("--signal=".length)
+    else if (word.value === "-0") signal = "0"
+    else if (/^\d+$/.test(word.value) && Number.isSafeInteger(Number(word.value))) pids.push(Number(word.value))
+  }
+  return { pids, readOnly: signal === "0" }
+}
+
+function gitCommand(words: Word[], directory: string | null): { verb: string; rest: Word[]; repo: string | null } {
+  const args = words.slice(1)
+  let repo = directory
+  while (args[0]?.value.startsWith("-") && !args[0].dynamic) {
+    const optionWord = args.shift()!, option = optionWord.value
+    if (option === "-C" && args[0]) {
+      const path = args.shift()!
+      repo = path.dynamic || path.glob ? null : resolvePath(path.value, repo)
+    } else if (option.startsWith("-C") && option.length > 2) repo = optionWord.glob ? null : resolvePath(option.slice(2), repo)
+    else if (["-c", "--git-dir", "--work-tree"].includes(option) && args[0]) {
+      const path = args.shift()!
+      if (option === "--work-tree") repo = path.dynamic || path.glob ? null : resolvePath(path.value, repo)
+    }
+  }
+  return { verb: args[0] && !args[0].dynamic ? args.shift()!.value : "", rest: args, repo }
+}
+
+/** The named C2 predicates, with the Conductor-authorized real native starting directory. */
+export async function commandRefusal(input: unknown, nativeDirectory: unknown,
+  facts: { roots: () => Promise<Roots | null>; owner: (pid: number) => Promise<string> }): Promise<string | null> {
+  if (!record(input) || typeof (input.command ?? input.cmd) !== "string") return null
+  try {
+    const native = resolvePath(nativeDirectory, null)
+    const explicit = input.workdir ?? input.cwd
+    const cwd = explicit === undefined || explicit === null || explicit === "" ? native : resolvePath(explicit, native)
+    let rootsRead = false, roots: Roots | null = null
+    const getRoots = async () => {
+      if (!rootsRead) {
+        rootsRead = true
+        try { roots = await facts.roots() } catch {}
+      }
+      return roots
+    }
+    for (const segment of segments(input.command ?? input.cmd, cwd)) {
+      const words = segment.words
+      if (words[0].dynamic) continue
+      const rule = serviceRule(words)
+      if (rule) return `relay leg guard (C2): ${rule} command refused in a relay leg`
+      const name = words[0].value.split("/").at(-1), args = words.slice(1)
+      if (name === "rm") {
+        const flags = args.filter((word) => !word.dynamic && word.value.startsWith("-") && !word.value.startsWith("--"))
+          .map((word) => word.value.slice(1)).join("")
+        const has = (flag: string) => args.some((word) => !word.dynamic && word.value === flag)
+        if ((flags.toLowerCase().includes("r") || has("--recursive")) && (flags.includes("f") || has("--force"))) {
+          const roots = await getRoots()
+          if (roots) for (const target of args.filter((word) => !word.dynamic && !word.glob && !word.value.startsWith("-"))) {
+            const path = resolvePath(target.value, segment.cwd)
+            if (path && !under(path, [roots.worktree, roots.scratch])) return "relay leg guard (C2): rm -rf outside the worktree and scratch roots refused"
+          }
+        }
+      }
+      if (name === "git") {
+        const git = gitCommand(words, segment.cwd)
+        const known = git.rest.filter((word) => !word.dynamic).map((word) => word.value)
+        if (git.verb === "reset" && known.includes("--hard")) return "relay leg guard (C2): git reset --hard refused in a relay leg"
+        if (git.verb === "push" && known.some((arg) => ["-f", "--force"].includes(arg) || arg.startsWith("--force-with-lease") || arg.startsWith("+"))) {
+          return "relay leg guard (C2): forced push refused in a relay leg"
+        }
+        if (["branch", "push"].includes(git.verb) && known.some((arg) => ["-d", "-D", "--delete"].includes(arg))) {
+          const roots = await getRoots()
+          if (roots && git.repo && !under(git.repo, [roots.worktree])) return "relay leg guard (C2): branch deletion outside the worktree refused"
+        }
+      }
+      if (name === "kill") {
+        const killed = killArguments(args)
+        if (!killed.readOnly) for (const pid of killed.pids) {
+          if (await facts.owner(pid) === "other") return "relay leg guard (C2): kill of a process outside this leg's session family refused"
+        }
+      }
+    }
+  } catch { /* Unknown words, roots or ownership never justify a refusal. */ }
+  return null
+}
+
+/** The launch metadata is the only scope authority; a failed read never scopes a session in. */
+export async function relayScope(ctx: any, sessionID: unknown): Promise<RelayScope> {
+  if (typeof sessionID !== "string" || !sessionID.startsWith("ses_")) return { status: "outside" }
+  const seen = new Set<string>(), lineage: string[] = []
+  let current = sessionID, own: RecordValue | undefined
+  try {
+    while (current.startsWith("ses_") && !seen.has(current)) {
+      seen.add(current)
+      lineage.push(current)
+      const session = unwrap(await ctx.session.get({ sessionID: current }))
+      if (!record(session) || session.id !== current) return { status: "unknown" }
+      if (!own) own = session
+      if (session.metadata !== undefined && !record(session.metadata)) return { status: "unknown" }
+      const metadata = session.metadata ?? {}
+      if (metadata.launcher === "oc_relay" && AUDIT_ROWS.has(metadata.row)) return { status: "outside" }
+      if (metadata.launcher === "oc_relay" && LEG_ROWS.has(metadata.row)) {
+        return { status: "inside", sessionID, legID: current, lineage, leg: session, session: own }
+      }
+      if (typeof metadata.parent_seat !== "string" || !metadata.parent_seat) return { status: "outside" }
+      if (metadata.parent_seat.startsWith("cc-")) return { status: "outside" }
+      current = metadata.parent_seat
+    }
+    return { status: "unknown" }
+  } catch {
+    return { status: "unknown" }
+  }
+}
+
+// @beacon[
+//   id=relay-leg-guard@setupRelayLegGuard,
+//   slice_labels=opc-relay-series,
+//   kind=ast,
+//   comment=Refuses the named C2 commands only in metadata-identified relay legs and helpers using read-only root facts and positive native shell ownership; auditors missing data and read-only commands are untouched.,
+// ]
+export async function setupRelayLegGuard(ctx: any, options: any = {}): Promise<() => void> {
+  const refused = new Map<string, string>()
+  const owners = new ShellOwners(), stop = watchShells(ctx, owners)
+  const key = (session: unknown, call: unknown) => typeof session === "string" && typeof call === "string"
+    ? JSON.stringify([session, call]) : null
+  await ctx.tool.hook("execute.before", async (event: any) => {
+    try {
+      if (event?.tool !== "shell") return
+      const id = key(event.sessionID, event.id)
+      if (id === null) return
+      refused.delete(id)
+      const scope = await relayScope(ctx, event.sessionID)
+      if (scope.status !== "inside" || !record(event.input)) return
+      const at = Date.now()
+      const refusal = await commandRefusal(event.input, ctx.location?.directory, {
+        roots: () => (options.roots ?? relayRoots)(scope),
+        owner: (pid) => ownership(ctx, owners, scope, pid, at),
+      })
+      if (refusal) refused.set(id, refusal)
+    } catch { /* A guard read failure never becomes a refusal or a broken step. */ }
+  })
+  await ctx.permission.hook("evaluate", (event: any) => {
+    try {
+      if (event?.source?.type !== "tool") return
+      const id = key(event.sessionID, event.source.id)
+      if (id === null) return
+      const message = refused.get(id)
+      if (message === undefined) return
+      event.effect = "deny"
+      event.message = message
+    } catch { /* Leave the original permission evaluation alone. */ }
+  })
+  await ctx.tool.hook("execute.after", (event: any) => {
+    const id = key(event?.sessionID, event?.id)
+    if (id !== null) refused.delete(id)
+  })
+  return () => { refused.clear(); stop() }
+}
+
+const RelayLegGuardPlugin = { id: "opencode-companion.relay-leg-guard", setup: setupRelayLegGuard }
+export default RelayLegGuardPlugin

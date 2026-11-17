@@ -716,3 +716,41 @@ def freeze(sids=None) -> None:
 
 if __name__ == "__main__" and "--freeze" in sys.argv:
     freeze(sys.argv[sys.argv.index("--freeze") + 1:])
+
+
+# Relay series additions: existing test bodies above remain unchanged.
+def test_relay_role_entries_precede_implementer_and_are_supported():
+    names = [name for name, _ in T.ROLE_RULES]
+    i = names.index("IMPLEMENTER")
+    assert names[i - 2:i] == ["STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER"]
+    assert T.SUPPORTED == {"IMPLEMENTER", "STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER"}
+    for name in names[i - 2:i]:
+        assert T.role_of_title(f"worker · {name} · piece P1") == name
+        assert T.role_of_label(name.replace(" ", "_")) == name
+
+
+def test_relay_roles_leave_every_existing_role_test_title_unchanged(monkeypatch):
+    import ast
+    import usage_db_sources
+    import oc_seat
+    names = {"STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER"}
+    assert names <= {name for name, _ in T.ROLE_RULES}
+    titles = set()
+    # Every old string literal, not just the handpicked title parametrizations;
+    # also freeze-generated golden titles and the actual seat hint corpus.
+    for filename in ("test_oc_telemetry.py", "test_usage_db_roles.py", "test_oc_seat_titles.py"):
+        text = Path(__file__).with_name(filename).read_text().split("# Relay series additions:", 1)[0]
+        titles.update(n.value for n in ast.walk(ast.parse(text))
+                      if isinstance(n, ast.Constant) and isinstance(n.value, str))
+    titles.update(load_fixture(sid)[0]["title"] for sid in GOLDEN)
+    def readings(title):
+        return (T.role_of_title(title), T.role_of_label(title),
+                usage_db_sources.role({"title": title, "metadata": {}}),
+                usage_db_sources.role({"title": title, "metadata": {"quick": True}}))
+    before = {title: readings(title) for title in titles}
+    with monkeypatch.context() as old:
+        old.setattr(T, "ROLE_RULES", tuple(row for row in T.ROLE_RULES if row[0] not in names))
+        for title in titles:
+            assert readings(title) == before[title], title
+    for role in ("IMPLEMENTER", "PROSE_WORKER", "FINDINGS_AUDITOR", "SPEC_AUTHOR"):
+        assert oc_seat.title_role("Task", f"session_role: {role}") == role.replace("_", " ")

@@ -1010,11 +1010,12 @@ def stamp_sender() -> tuple[str, str]:
 #   id=oc-seat@send_stamp_for,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The send stamp on one message oc_seat sends (launch, or a resume's follow-up with its leg and socket and --row): kind, the caller's own id and kind (stamp_sender), at most one ⚠️ line; OpenCode carries it in the prompt's metadata, Claude only when the host advertises send_stamp.,
+#   comment=The send stamp on one message oc_seat sends: kind and the caller identity by default or an optional in-process sender pair for a scripted follow-up; leg socket and row stay computed by the owner with at most one warning.,
 # ]
-def send_stamp_for(kind: str, *, leg: int | None = None, socket: str | None = None, row: str | None = None) -> dict:
-    sender, sender_kind = stamp_sender()
-    stamp, warnings = oc_stamp.send_stamp(kind=kind, sender=sender, sender_kind=sender_kind, leg=leg, socket=socket,
+def send_stamp_for(kind: str, *, leg: int | None = None, socket: str | None = None, row: str | None = None,
+                   sender: tuple[str, str] | None = None) -> dict:
+    sender_value, sender_kind = stamp_sender() if sender is None else sender
+    stamp, warnings = oc_stamp.send_stamp(kind=kind, sender=sender_value, sender_kind=sender_kind, leg=leg, socket=socket,
                                           row=row)
     if line := oc_stamp.warning_line(warnings, "send stamp"):
         print(line, flush=True)
@@ -1040,14 +1041,16 @@ def follow_up_leg(sid: str) -> int | None:
         return None
 
 
-def follow_up_stamp(sid: str, socket: str, row: str | None = None) -> dict:
+def follow_up_stamp(sid: str, socket: str, row: str | None = None, *,
+                    sender: tuple[str, str] | None = None) -> dict:
     """`oc_seat resume`'s send stamp: kind follow-up, its leg (one ⚠️ line when it cannot be read; sent anyway), this
-    run's socket and an optional --row."""
+    run's socket and an optional --row. An in-process sender pair leaves those fields unchanged."""
     leg = follow_up_leg(sid)
     if leg is None:
         print(f"⚠️  send stamp: the leg of {sid}'s follow-up could not be read from its history; sending without it",
               flush=True)
-    return send_stamp_for("follow-up", leg=leg, socket=socket, row=row)
+    return send_stamp_for("follow-up", leg=leg, socket=socket, row=row,
+                          **({"sender": sender} if sender is not None else {}))
 
 
 def manager_fork_stamp(*, forklift: bool, row: str | None = None) -> dict:
@@ -4127,11 +4130,13 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 #   role=cmd_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat resume` checks the session role target or its launch stamp before a same-session follow-up; preserves row busy pre-pass and sealed-program behavior and native level reporting while cc keeps its native owner.,
+#   comment=`oc_seat resume` keeps role-aware context targets and native guards with optional in-process message and sender inputs for BACK; exports resume_scope before sending so a dead relay owner can re-attach without a duplicate send; absent inputs preserve existing text and caller stamp.,
 # ]
 def cmd_resume(a) -> int:
     """Existing follow-up owner with role-aware context targets; --extend adds background in place and reports the native level,
-    including an unspecified native default, rather than rereading a cast file.
+    including an unspecified native default, rather than rereading a cast file. Optional in-process message
+    and sender inputs change only the follow-up text and sender identity, never the guards or scoped wait.
+    The output-only resume_scope attribute exposes that wait's exact scope before the send.
     """
     a.row = checked_row(getattr(a, "row", None), nothing="Nothing sent.")
     if oc_backend.is_claude_handle(a.sid):
@@ -4177,10 +4182,14 @@ def cmd_resume(a) -> int:
         before = len(split_session_turns(session, msgs)[0])
     except ValueError as e:
         raise SystemExit(f"❌ {a.sid}: {e}; cannot separate the follow-up's turns") from e
+    a.resume_scope = {"backend": "opencode", "after": before}
     seal_warning((session.get("metadata") or {}).get("program"))
     if variant != prior:
         set_model(a.sid, {"providerID": provider, "id": model_id, **({"variant": variant} if variant else {})})
-    send(a.sid, follow_up_prompt(a.sid, a.socket), stamp=follow_up_stamp(a.sid, a.socket, getattr(a, "row", None)))
+    message, sender = getattr(a, "message", None), getattr(a, "sender", None)
+    send(a.sid, follow_up_prompt(a.sid, a.socket) if message is None else message,
+         stamp=follow_up_stamp(a.sid, a.socket, getattr(a, "row", None),
+                               **({"sender": sender} if sender is not None else {})))
     level = level_label(variant, agent) if variant else "native default (no variant)"
     print(f"📨 FOLLOW-UP sent to {a.sid} · socket {a.socket} · {level} · clause {FOLLOW_UP_CLAUSE}")
     if a.no_wait:
@@ -4192,7 +4201,7 @@ def cmd_resume(a) -> int:
 #   id=oc-seat@cmd_resume_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat resume cc-…`: the follow-up to an idle Claude seat through oc_claude.follow_up (context check, exit 3 at/past its target; quota guard; host resume of the same conversation when its process was collected; --model/--variant switch its model/level first, verified by native readback; send, acknowledged), then wait; one seal_warning line first when its program is sealed now (never a refusal); --window/--land-by refuse (the host's target); a pre-pass is resumed only with --extend, to extend its reading on purpose.,
+#   comment=`oc_seat resume cc-…` retains native guards and its acknowledged follow-up wait with optional in-process message and sender inputs for BACK; exports the exact eid and prior input in resume_scope before sending without adding CLI flags.,
 # ]
 def cmd_resume_claude(a) -> int:
     """`resume` for a Claude seat. Its target is the launch target or its role profile, so --window and --land-by
@@ -4200,7 +4209,8 @@ def cmd_resume_claude(a) -> int:
     thinking level before the follow-up is sent (oc_claude.switch_choice / plan_switch / apply_switch). --check-only
     prints the context (its previous completed model call's input) and exits 0, or 3 at/past the target (--force: 0).
     A pre-pass (label `pre_pass`, `dispatch --pre-pass`) is resumed only with --extend, to extend its reading on
-    purpose."""
+    purpose. Optional in-process message and sender inputs affect only the sent text and identity;
+    output-only resume_scope exposes the exact eid and prior input before the send."""
     for flag, value in (("--window", a.window), ("--land-by", a.land_by)):
         if value is not None:
             why = "its target is the launch target or its role profile (shown by --check-only); --force sends past it"
@@ -4224,9 +4234,13 @@ def cmd_resume_claude(a) -> int:
                              f"(`{SEAT_HINT} fork --base {eid} --socket \"[ap:JOB]\"`). "
                              "To extend its reading on purpose, pass --extend. Nothing sent.")
         seal_warning(status.get("program") or (status.get("labels") or {}).get("program"))
-        oc_claude.follow_up(eid, follow_up_prompt(eid, a.socket), force=a.force,   # prints its own 📨 line
+        a.resume_scope = {"backend": "claude", "sid": eid, "prior_input_uuid": status.get("last_input_uuid")}
+        message, sender = getattr(a, "message", None), getattr(a, "sender", None)
+        oc_claude.follow_up(eid, follow_up_prompt(eid, a.socket) if message is None else message,
+                            force=a.force,   # prints its own 📨 line
                             switch=switch if (switch["model"] or switch["effort"]) else None,
-                            stamp=follow_up_stamp(eid, a.socket, getattr(a, "row", None)))
+                            stamp=follow_up_stamp(eid, a.socket, getattr(a, "row", None),
+                                                  **({"sender": sender} if sender is not None else {})))
         print(f"   socket {a.socket} · clause {FOLLOW_UP_CLAUSE}")
         if a.no_wait:
             return no_doorbell(eid)
