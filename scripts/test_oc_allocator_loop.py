@@ -269,6 +269,18 @@ def test_display18_patience_and_pause_targets_are_sentence_ready(fixture):
     assert row["wait"]["for"] == "Dan to resume it"
 
 
+@pytest.mark.parametrize("patience,hours", [(12, "3.9"), (36, "11.6"), (72, "23.2")])
+@pytest.mark.parametrize("fits", [True, False])
+def test_display18_patience_has_one_rounded_phrasing(fixture, patience, hours, fits):
+    if fits:
+        free_preferred(fixture)
+    fixture["programs"]["programs"][0].update(patience_hours=patience, hard=True)
+    pr, _ = problem(fixture)
+    row = loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))
+    assert row["break_even"] == (f"waits up to about {hours} h for a preferred seat "
+                                  "before taking an acceptable one")
+
+
 def test_selected_entry_without_start_yields_pool_to_next(real_pace_fixture, tmp_path, monkeypatch):
     f = real_pace_fixture
     duplicate_program(f)

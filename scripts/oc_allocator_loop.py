@@ -1392,14 +1392,20 @@ def wait_words(wait):
             f"waits for {wait['for']}")
 
 
+def patience_words(p, language):
+    q = language["tiers"]["acceptable"]["q"]
+    hours = f"{p['patience_hours'] * math.log2(1 / q):.1f}".rstrip("0").rstrip(".")
+    return f"waits up to about {hours} h for a preferred seat before taking an acceptable one"
+
+
 # @beacon[
 #   id=oc-allocator-loop@fill_program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Refits admitted work unchanged with causal readings and sentence-ready waits; names withdrawn seats and distinguishes lack of admission from genuine preferred-seat patience.,
+#   comment=Refits admitted work unchanged with causal readings and sentence-ready waits; names withdrawn seats and uses one rounded preferred-seat patience phrase on every path.,
 # ]
 def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
-    """Refit work unchanged and explain causal readings, admission and actual patience."""
+    """Refit work unchanged and explain readings, admission and consistently rounded patience."""
     room.release(p)
     row, now = row_template(p), problem["now"]
     rule = p.get("rule", {})
@@ -1556,8 +1562,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                          f"{p['class']} sets its bucket and patience; {p['care']} admits these tiers; expiring room goes first"))
             if pinned and not forced_accounts(p, problem["windows"], row):
                 return keep_pin()
-            q = problem["language"]["tiers"]["acceptable"]["q"]
-            row["break_even"] = f"waits at most {p['patience_hours'] * math.log2(1 / q):.2f} h for preferred over acceptable"
+            row["break_even"] = patience_words(p, problem["language"])
             row["to_change_it"] = ["care careful → preferred seats only"] if p["care"] != "strict" else []
             if removed:
                 row["why"] = withdrawn_seat_reason(p, removed, capped) + "; changes at the next boundary; " + row["why"]
@@ -1622,8 +1627,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
     else:
         row.update(state="waiting", lines=0, wait=wait,
                    why=f"{p['class']} patience and {p['care']} care: {wait_words(wait)}")
-    q = problem["language"]["tiers"]["acceptable"]["q"]
-    row["break_even"] = f"preferred versus acceptable breaks even at {p['patience_hours'] * math.log2(1 / q):.2f} h"
+    row["break_even"] = patience_words(p, problem["language"])
     if pinned and row["state"] == "running" and not forced_accounts(p, problem["windows"], row):
         return keep_pin()
     return row
