@@ -41,7 +41,8 @@ def test_figures_labelled_weakest_wins_and_bytes_repeat(plan, context):
     assert figures["defects_left"]["label"] == "prior"
     assert figures["accepted_line_hours_per_day"]["label"] == "prior"
     expected = json.loads((Path(__file__).parent / "fixtures/allocator/price/byte-baseline.json").read_text())
-    assert hashlib.sha256(price._canonical(first).encode()).hexdigest() == expected["price_sha256"]
+    legacy = {key: value for key, value in first.items() if key != "work_limits"}
+    assert hashlib.sha256(price._canonical(legacy).encode()).hexdigest() == expected["price_sha256"]
     assert all(row["spend"]["label"] == "prior" for row in first["windows"])
     assert price.weakest("measured", "prior", "unmeasured") == "unmeasured"
     # Duration and defect priors cannot become measured merely because prices are.
@@ -576,7 +577,9 @@ def test_sweep_efficiency_and_hundred_rows_within_five_seconds(plan, context):
     assert result["rows"][0]["efficient"]
     assert all(row["runs"] == 200 for row in result["rows"])
     expected = json.loads((Path(__file__).parent / "fixtures/allocator/price/byte-baseline.json").read_text())
-    assert hashlib.sha256(price._canonical(result).encode()).hexdigest() == expected["sweep_sha256"]
+    legacy = {**result, "rows": [{key: value for key, value in row.items() if key != "work_limits"}
+                                for row in result["rows"]]}
+    assert hashlib.sha256(price._canonical(legacy).encode()).hexdigest() == expected["sweep_sha256"]
 
 
 def test_sweep_reuses_only_applicable_native_cells_within_one_call(plan, context, monkeypatch):
@@ -605,6 +608,62 @@ def test_sweep_reuses_only_applicable_native_cells_within_one_call(plan, context
     for row in second["rows"]:
         expected = hashlib.sha256(price._canonical({"plan": row["plan"], "context": context}).encode()).hexdigest()
         assert row["inputs_sha256"] == expected
+
+
+@pytest.fixture
+def lines_and_native_room():
+    return json.loads((Path(__file__).parent / "fixtures/allocator/price/lines-and-native-room.json").read_text())
+
+
+def test_more_lines_name_the_true_native_work_limit(lines_and_native_room):
+    context = lines_and_native_room
+    program = context["program"]
+    plans = [{"program": program["key"], "lines": lines, "audit_level": "light",
+              "seats": {"implementers": seat, "support": program["ladders"]["support"]["seats"][0]}}
+             for seat in program["ladders"]["implementers"]["seats"] for lines in (1, 2, 3)]
+    result = price.sweep(plans, context)
+    for agent, identifier in [("GLM", "zai:main/weekly"), ("Kimi", "kimi:main/monthly")]:
+        rows = sorted((row for row in result["rows"] if row["plan"]["seats"]["implementers"]["agent"] == agent),
+                      key=lambda row: row["plan"]["lines"])
+        assert len({row["figures"]["accepted_line_hours_per_day"]["value"] for row in rows}) == 1
+        for row in rows:
+            assert row.get("work_limits") == [{"window": identifier, "rule": "bucket", "label": "prior"}]
+            assert f"work limited by ~{identifier} (paced share)" in price._text(row)
+    sol = sorted((row for row in result["rows"] if row["plan"]["seats"]["implementers"]["agent"] == "Sol"),
+                 key=lambda row: row["plan"]["lines"])
+    work = [row["figures"]["accepted_line_hours_per_day"]["value"] for row in sol]
+    assert work[0] < work[1] < work[2]
+    assert all(row["work_limits"] == [] for row in sol)
+    # The envelope's actual limiter is not borrowed from fits_now's first
+    # refusal of the much larger, unconstrained requested profile.
+    glm = next(row for row in result["rows"] if row["plan"]["seats"]["implementers"]["agent"] == "GLM")
+    context["windows"][0]["used"] = context["windows"][0]["limit"]
+    context["windows"][0]["resets_at"] = 3600
+    tag = price.price(glm["plan"], context)
+    assert tag["fits_now"]["refused_by"] == "claude:main/weekly"
+    assert any(row["window"] == "zai:main/weekly" for row in tag["work_limits"])
+
+
+def test_native_room_not_a_hidden_line_or_session_cap(lines_and_native_room):
+    context = lines_and_native_room
+    for native in context["windows"]:
+        native["limit"] = 1000000
+    for seat in context["program"]["ladders"]["implementers"]["seats"][1:]:
+        tags = [price.price({"lines": lines, "audit_level": "light", "seats": {"implementers": seat}}, context)
+                for lines in (1, 2, 3)]
+        work = [row["figures"]["accepted_line_hours_per_day"]["value"] for row in tags]
+        assert work[0] < work[1] < work[2]
+        assert all(row["work_limits"] == [] for row in tags)
+    native = window(used=0, limit=100000)
+    context = {"now": 0, "horizon_hours": 1, "windows": [native]}
+    limits = set()
+    price._capacity({}, {"cap": {"pool": .5}}, context,
+                    {native["id"]: {"mean": 1, "p90": 1}}, 1, 1, limits)
+    assert limits == {(native["id"], "cap")}
+    limits.clear()
+    price._capacity({"wait_until": 3600}, {}, context,
+                    {native["id"]: {"mean": 1, "p90": 1}}, 1, 1, limits)
+    assert not limits  # Waiting is not blamed on native room.
 
 
 def test_main_and_text_mark_priors_and_unknowns(plan, context, tmp_path, capsys):

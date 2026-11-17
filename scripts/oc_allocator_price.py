@@ -806,9 +806,9 @@ def _quantile(values, fraction):
 #   id=oc-allocator-price@_capacity,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Defers work on unchanged native budgets and walls with append-only component caches and interval-local checks; retains every bisection step and both spend histories.,
+#   comment=Defers work on unchanged native limits with exact component caches; records the envelope's actual limiting windows separately from the requested plan's fits_now refusal.,
 # ]
-def _capacity(plan, program, context, rate_by_window, throughput, target):
+def _capacity(plan, program, context, rate_by_window, throughput, target, work_limits=None):
     """Price the work envelope across resets; do not solve for different seats.
 
     Activity-network draws supply this plan's support ratios and throughput.
@@ -818,6 +818,8 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
     stricter p90 policy to a bucket or a later dated allowance. Each window's
     bisection reuses exact prefix components as its history grows, with native
     bounds certified per interval and no cache retained for another call.
+    Optional work_limits receives only limits that reduce the work actually
+    available in an interval, not the first refusal of an oversized request.
     """
     cuts = _cuts(context)
     kernel_cuts = cuts
@@ -838,6 +840,7 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
         old_pending = pending
         pending += fresh
         capacity = throughput * hours if start >= wait else 0.0
+        offered, binding = capacity, None
         for window in context.get("windows", []):
             if not _readable_window(window, now):
                 continue
@@ -854,35 +857,46 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
             if cap is not None:
                 amount = float(cap[:-1]) / 100 * window["limit"] if isinstance(cap, str) and cap.endswith("%") else float(cap)
                 room = min(room, amount - spent.get(key, 0))
-            capacity = min(capacity, max(0, room) / per_work)
+            capped = min(capacity, max(0, room) / per_work)
+            if capped < capacity:
+                binding = window["id"], "cap"
+            capacity = capped
             if price_row["p90"] is None or capacity <= 0:
                 continue
             profile = histories[window["id"]]
             check_cache = {"prefix_components": prefix_components[window["id"]], "prices_known": True}
 
-            def fits(work):
+            def refusal(work):
                 candidate = {"start": start, "end": end, "mean": work * per_work,
                              "p90": work * price_row["p90"]}
-                return _window_refusal(window, [*profile, candidate], program, now, kernel_cuts, check_cache) is None
+                return _window_refusal(window, [*profile, candidate], program, now, kernel_cuts, check_cache)
 
             # Certify the fixed prefix once. Every later candidate has zero
             # overlap with its past checks, so only the moving checks need
             # evaluation during the same forty bisection steps.
-            prefix_fits = fits(0)
+            prefix_refusal = refusal(0)
+            prefix_fits = prefix_refusal is None
             check_cache["prefix_fits"] = prefix_fits
-            if not fits(capacity):
+            rejected = refusal(capacity)
+            if rejected:
                 if not prefix_fits:
                     capacity = 0.0
+                    rejected = prefix_refusal
                 else:
                     low, high = 0.0, capacity
                     for _ in range(40):
                         middle = (low + high) / 2
-                        if fits(middle):
+                        current_refusal = refusal(middle)
+                        if current_refusal is None:
                             low = middle
                         else:
                             high = middle
+                            rejected = current_refusal
                     capacity = low
+                binding = window["id"], rejected["rule"]
         take = min(pending, capacity)
+        if work_limits is not None and binding is not None and take < min(pending, offered):
+            work_limits.add(binding)
         if take > 0:
             if not opens:
                 opens.append({"from": int(start), "lines": plan.get("lines", 1)})
@@ -970,7 +984,9 @@ def _price(plan, context, shared):
         program = {**program, "backlog_line_hours": backlog}
     target = backlog if backlog is not None \
         else throughput * context.get("horizon_hours", 168)
-    done, deferred, lost, finish, histories, opens = _capacity(plan, program, context, native, throughput, target)
+    work_limits = set()
+    done, deferred, lost, finish, histories, opens = _capacity(
+        plan, program, context, native, throughput, target, work_limits)
     cuts = _cuts(context)
     immediate = {}
     for window in context.get("windows", []):
@@ -1036,6 +1052,8 @@ def _price(plan, context, shared):
                      "lost_line_hours": _figure(lost, label)},
         },
         "windows": windows, "lines_open": opens,
+        "work_limits": [{"window": identifier, "rule": rule, "label": allocation_label}
+                        for identifier, rule in sorted(work_limits)],
         "fits_now": fits_now(plan, {**context, "program": program}, immediate),
         "efficient": True, "fallbacks": sorted(fallbacks),
     }
@@ -1046,10 +1064,10 @@ def _price(plan, context, shared):
 #   id=oc-allocator-price@price,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prices one unchanged plan with a seeded activity network labelled event and defect priors native seat rates a reset-aware work envelope and the shared window kernel; never invents a missing finish date.,
+#   comment=Prices one unchanged plan with labelled activity priors and native rates; names actual envelope limits separately from fits_now without changing a figure or inventing a finish date.,
 # ]
 def price(plan: dict, context: dict) -> dict:
-    """§6.1: one deterministic price tag, not a solve or an action."""
+    """§6.1: one deterministic tag with work limits, not a solve or an action."""
     return _price(plan, context, {"draws": _Draws(context.get("seed", 1)), "simulations": {}})
 
 
@@ -1139,6 +1157,15 @@ def option_ratios(program: dict, context: dict) -> dict:
     return _rounded({"options": options, "prices": prices, "speed": speed, "fallbacks": sorted(fallbacks)})
 
 
+def _work_limits_text(limits):
+    """Explain the priced work ceiling, not the requested plan's first refusal."""
+    names = {"bucket": "paced share", "hard_cap": "100% wall", "five_hour": "five-hour window",
+             "window_watch": "window watch", "cap": "program cap"}
+    return ("; work limited by " + ", ".join(
+        {"measured": "", "prior": "~", "unmeasured": "?"}[row["label"]] +
+        f"{row['window']} ({names.get(row['rule'], row['rule'])})" for row in limits)) if limits else ""
+
+
 def _text(tag):
     def moment(value):
         return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -1160,6 +1187,7 @@ def _text(tag):
             f"{fits['rule']} at {fits['refused_by'] or 'the seat rule'}" +
             (f" until {moment(fits['until'])}" if fits["until"] is not None else "; no timed end")
         )
+        fit += _work_limits_text(row.get("work_limits", []))
         pools = ", ".join(f"{w['window']}: {show({'value': w['share_of_room'] * 100 if w['share_of_room'] is not None else None, 'label': w['share_of_room_label']})}% of room" for w in row["windows"])
         choices = {**plan.get("seats", {}), **plan.get("role_seats", {})}
         seats = "; ".join(

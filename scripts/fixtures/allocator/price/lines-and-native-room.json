@@ -1,0 +1,68 @@
+{
+  "now": 0,
+  "seed": 1,
+  "runs": 200,
+  "horizon_hours": 168,
+  "program": {
+    "key": "native-room-fixture",
+    "words": "Lines and native room fixture",
+    "importance": 2,
+    "share": 1,
+    "rules": {"deciding_ladders": ["support"]},
+    "ladders": {
+      "implementers": {
+        "roles": ["implementer", "repair leg"],
+        "seats": [
+          {"seat": "gpt-test@max", "agent": "Sol", "pool": "chatgpt", "rating": 1},
+          {"seat": "glm-test@max", "agent": "GLM", "pool": "zai", "rating": 4},
+          {"seat": "k3-test@max", "agent": "Kimi", "pool": "kimi", "rating": 4}
+        ]
+      },
+      "support": {
+        "roles": ["prompt author", "single auditor", "findings auditor", "adjudicator", "focused auditor"],
+        "seats": [{"seat": "claude-test@max", "agent": "Claude", "pool": "claude", "rating": 1}]
+      }
+    }
+  },
+  "windows": [
+    {
+      "id": "claude:main/weekly", "account": "claude:main", "pool": "claude",
+      "scope": "account", "kind": "weekly", "unit": "points", "basis": "measured",
+      "used": 0, "limit": 100000, "resets_at": 604800, "seconds": 604800
+    },
+    {
+      "id": "chatgpt:main/weekly", "account": "chatgpt:main", "pool": "chatgpt",
+      "scope": "account", "kind": "weekly", "unit": "points", "basis": "measured",
+      "used": 0, "limit": 100000, "resets_at": 604800, "seconds": 604800
+    },
+    {
+      "id": "zai:main/5h", "account": "zai:main", "pool": "zai",
+      "scope": "account", "kind": "rolling_5h", "unit": "credits", "basis": "measured",
+      "used": 0, "limit": 100000, "resets_at": 18000, "seconds": 18000,
+      "opens_at_first_use": true
+    },
+    {
+      "id": "zai:main/weekly", "account": "zai:main", "pool": "zai",
+      "scope": "account", "kind": "weekly", "unit": "credits", "basis": "measured",
+      "used": 20, "limit": 100, "resets_at": 604800, "seconds": 604800
+    },
+    {
+      "id": "kimi:main/5h", "account": "kimi:main", "pool": "kimi",
+      "scope": "account", "kind": "rolling_5h", "unit": "points", "basis": "measured",
+      "used": 0, "limit": 100000, "resets_at": 18000, "seconds": 18000,
+      "conversion": {"to": "kimi:main/monthly", "ratio": 16.3, "basis": "estimate"}
+    },
+    {
+      "id": "kimi:main/monthly", "account": "kimi:main", "pool": "kimi",
+      "scope": "account", "kind": "monthly", "unit": "points", "basis": "measured",
+      "used": 10, "limit": 100, "resets_at": 2592000, "seconds": 2592000
+    }
+  ],
+  "rates": [
+    {"seat": "gpt-test@max", "role": "implementer", "pool": "chatgpt:main", "unit": "points", "mean": 1, "seat_hours": 2, "label": "measured"},
+    {"seat": "glm-test@max", "role": "implementer", "pool": "zai:main", "unit": "credits", "mean": 10, "seat_hours": 2, "label": "measured"},
+    {"seat": "k3-test@max", "role": "implementer", "pool": "kimi:main", "unit": "points", "mean": 1, "seat_hours": 2, "label": "measured"},
+    {"seat": "claude-test@max", "role": "prompt author", "pool": "claude:main", "unit": "points", "mean": 1, "seat_hours": 2, "label": "measured"},
+    {"seat": "claude-test@max", "role": "single auditor", "pool": "claude:main", "unit": "points", "mean": 1, "seat_hours": 2, "label": "measured"}
+  ]
+}
