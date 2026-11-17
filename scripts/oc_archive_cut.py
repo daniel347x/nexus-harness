@@ -482,7 +482,7 @@ def navigator_finished(note):
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plans maximal closed subtrees with shared fixtures and scope roles; unresolved tokens never select a primary and newly recognized terminal primaries never soften old terminal ancestors through topology anchors. Per-run keep overrides (narrow a named keep to placement; an empty list where none is recorded) are explicit and reported; keeps naming a whole folder warn.,
+#   comment=Plans maximal closed subtrees with shared fixtures and scope roles, including the recheck's existing candidate-local FINAL proof beneath a non-Dock primary ancestor. Unresolved tokens never select a primary and newly recognized terminal primaries never soften old terminal ancestors. Per-run keep overrides are explicit and reported; keeps naming a whole folder warn.,
 # ]
 def plan_cut(root, rows, interface, state, finished=False, narrow=(), empty_keep=False):
     """Pure row planner: hard subtree keeps win; connective keeps expose siblings.
@@ -500,6 +500,8 @@ def plan_cut(root, rows, interface, state, finished=False, narrow=(), empty_keep
     Fixture reasons/extents are shared unchanged with the current-ancestry recheck.
     Scope roles are also shared: unresolved tokens never select the primary;
     newly recognized primaries stay terminal and never soften another old keep.
+    A non-Dock primary ancestor needs the same candidate-local FINAL proof as
+    read_move_evidence; enclosing a different anchor alone cannot authorize a move.
     """
     root = inventory_row(root)
     all_rows = [inventory_row(r, i) for i, r in enumerate(rows)]
@@ -678,6 +680,7 @@ def plan_cut(root, rows, interface, state, finished=False, narrow=(), empty_keep
             if any(m["extent"] == "subtree" for m in marks[item["id"]]):
                 item["extent"] = "subtree"
 
+    primary_scopes = {i for entry in scope_rows for i in entry["primary_ids"]}
     moves, stays, visited = [], [], set()
     stack = [root_id]
     while stack:
@@ -702,6 +705,12 @@ def plan_cut(root, rows, interface, state, finished=False, narrow=(), empty_keep
                 why.append({"reason": "later_edit_after_close", "extent": "connective", "source": identifier, "witnesses": sorted(late)})
         if blocked and not marks[identifier]:
             why.append({"reason": "contains_kept_descendant", "extent": "connective", "source": identifier})
+        if not why and not set(finals) & subtree:
+            for ancestor in ancestors(identifier):
+                if ancestor in primary_scopes and ancestor != root_id and not program[ancestor].get("is_dock"):
+                    why.append({"reason": "active_scope_ancestor_not_proven_connective", "extent": "connective",
+                                "source": ancestor})
+                    break
         if identifier != root_id and not why:
             parent_id = row.get("parent_id")
             # Preserve the existing two destination lanes; deeper scopes go to
@@ -1164,46 +1173,62 @@ def created_id(ack):
 #   id=oc-archive-cut@apply_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resumes the earlier-record Dock (a repeat cut at the same -NNN gains a date) and sequential governed moves with conservative proofs honouring the plan's per-run overrides; records the cut as pending export in the cut ledger; narrow and legacy rechecks share cleanup for raw files and returned or uniquely fingerprinted keystones.,
+#   comment=Rechecks sequential governed moves with the plan's per-run overrides and creates or resumes the earlier-record Dock and Working-notes lane only for an eligible move; no confirmed moves means no cut receipt or pending export. Confirmed moves retain interruption accounting and shared raw-file and keystone cleanup.,
 # ]
 @with_scry_artifacts
 async def apply_cut(wf, root, parent, plan, print_next=True):
     """Sequential confirmed moves with current evidence and run-owned read cleanup.
 
-    Returns the cut's receipt (Dock, archive file, moves) and appends it to the cut
-    ledger as pending export; overrides are written into the Dock note beside the
-    machine sentence.
+    Creates destinations only after a candidate passes its current-evidence
+    recheck. Returns None when nothing moves, without a cut ledger entry or export
+    instructions; otherwise returns the pending-export receipt. Overrides are
+    written into the Dock note beside the machine sentence.
     """
-    name, path, _ = archive_target(root, plan["number"])
     narrow = [o["id"] for o in plan.get("keep_overrides") or [] if o["override"] == "--narrow-keep"]
     empty_keep = plan.get("keep_source") == "--empty-keep"
-    siblings = (await peek(wf, parent["id"]))["rows"]
-    dock = next((r for r in siblings if title(r) == name), None)
-    if dock is None:
-        note = (f"Moved out of {root.get('ap_id') or root['uuid']} at the close of {plan['closed']} "
-                f"(Conductor -{plan['number']:03d}, {datetime.now(timezone.utc).date()}), from {title(parent)}: "
-                "this program's earlier record, part of its history ([ap:IABDLR]).")
-        if override_lines(plan):
-            note += "\n\n" + "\n".join(override_lines(plan))
-        ack = await jcall(wf, "anchor", "dock.create", {"topic": name, "description": note,
-            "parent_handle": parent["id"], "local": True,
-            "extra_tags": [t for t in root.get("tags", []) if t.lstrip("#") != "prog-root"]})
-        uuid = created_id(ack)
-        if not uuid:
-            raise RuntimeError(f"dock.create returned no UUID: {ack}")
-        dock = {"uuid": uuid, "name": name}
-        print(f"Created earlier-record Dock: {uuid}", flush=True)
-    else:
-        print(f"Resuming earlier-record Dock: {label(dock)}", flush=True)
-    dock_id = dock["uuid"]
-    if not dock.get("ap_id"):
-        ack = await jcall(wf, "anchor", "point.assign_id", {"node_handle": dock_id, "ap_id": "auto"})
-        ap = ack.get("ap_id") or (ack.get("detail") or {}).get("ap_id")
-        dock["ap_id"] = (ap if ap.startswith("[ap:") else f"[ap:{ap}]") if ap else dock_id
-    print(f"Earlier record: {dock['ap_id']}", flush=True)
+    dock, earlier, name, path = None, None, None, None
     moved = []
 
-    async def move_current(entry, destination, lane):
+    async def destination_for(lane):
+        nonlocal dock, earlier, name, path
+        if dock is None:
+            name, path, _ = archive_target(root, plan["number"])
+            siblings = (await peek(wf, parent["id"]))["rows"]
+            dock = next((r for r in siblings if title(r) == name), None)
+            if dock is None:
+                note = (f"Moved out of {root.get('ap_id') or root['uuid']} at the close of {plan['closed']} "
+                        f"(Conductor -{plan['number']:03d}, {datetime.now(timezone.utc).date()}), from {title(parent)}: "
+                        "this program's earlier record, part of its history ([ap:IABDLR]).")
+                if override_lines(plan):
+                    note += "\n\n" + "\n".join(override_lines(plan))
+                ack = await jcall(wf, "anchor", "dock.create", {"topic": name, "description": note,
+                    "parent_handle": parent["id"], "local": True,
+                    "extra_tags": [t for t in root.get("tags", []) if t.lstrip("#") != "prog-root"]})
+                uuid = created_id(ack)
+                if not uuid:
+                    raise RuntimeError(f"dock.create returned no UUID: {ack}")
+                dock = {"uuid": uuid, "name": name}
+                print(f"Created earlier-record Dock: {uuid}", flush=True)
+            else:
+                print(f"Resuming earlier-record Dock: {label(dock)}", flush=True)
+            if not dock.get("ap_id"):
+                ack = await jcall(wf, "anchor", "point.assign_id", {"node_handle": dock["uuid"], "ap_id": "auto"})
+                ap = ack.get("ap_id") or (ack.get("detail") or {}).get("ap_id")
+                dock["ap_id"] = (ap if ap.startswith("[ap:") else f"[ap:{ap}]") if ap else dock["uuid"]
+            print(f"Earlier record: {dock['ap_id']}", flush=True)
+        if lane == "program":
+            return dock["uuid"]
+        if earlier is None:
+            children = (await peek(wf, dock["uuid"]))["rows"]
+            earlier = next((r["uuid"] for r in children if title(r) == EARLIER_WORKING), None)
+            if earlier is None:
+                ack = await jcall(wf, "node", "etch", {"parent_handle": dock["uuid"], "nodes": [{"name": EARLIER_WORKING}]})
+                earlier = created_id(ack)
+                if not earlier:
+                    raise RuntimeError(f"etch returned no UUID: {ack}")
+        return earlier
+
+    async def move_current(entry, lane):
         identifier = entry["row"]["uuid"]
         if "_snapshot_records" in root:
             proof = await read_move_evidence(wf,root,entry,finished=plan.get("finished",False),narrow=narrow,empty_keep=empty_keep)
@@ -1219,29 +1244,25 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
         if not allowed:
             print(f"KEPT NOW ({lane}): {label(entry['row'])} — " + "; ".join(reasons), flush=True)
             return
+        destination = await destination_for(lane)
         await jcall(wf, "node", "move", {"node_handle": identifier, "parent_handle": destination, "position": "bottom"})
         moved.append(entry)
         print(f"MOVED ({lane}): " + label(entry["row"]), flush=True)
 
     try:
         for e in plan["program"]:
-            await move_current(e, dock_id, "program")
-        if plan["working"]:
-            children = (await peek(wf, dock_id))["rows"]
-            earlier = next((r["uuid"] for r in children if title(r) == EARLIER_WORKING), None)
-            if earlier is None:
-                ack = await jcall(wf, "node", "etch", {"parent_handle": dock_id, "nodes": [{"name": EARLIER_WORKING}]})
-                earlier = created_id(ack)
-                if not earlier:
-                    raise RuntimeError(f"etch returned no UUID: {ack}")
-            for e in plan["working"]:
-                await move_current(e, earlier, "Working notes")
+            await move_current(e, "program")
+        for e in plan["working"]:
+            await move_current(e, "Working notes")
     except BaseException:
         print(f"STOPPED: {len(moved)} confirmed moves above; inspect the last attempted move before rerunning. "
-              f"Earlier-record Dock: {dock_id}", file=sys.stderr, flush=True)
+              f"Earlier-record Dock: {dock['uuid'] if dock else 'not created'}", file=sys.stderr, flush=True)
         if moved:
             record_cut(root, plan, dock, name, path, moved, stopped=True)
         raise
+    if not moved:
+        return None
+    dock_id = dock["uuid"]
     try:  # the whole Dock as it stands, earlier resumed runs included: what its export must hold
         dock_nodes = 1 + len((await peek(wf, dock_id, recursive=True))["rows"])
     except (RuntimeError, ValueError, KeyError, TypeError):
