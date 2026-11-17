@@ -2691,6 +2691,33 @@ def test_missing_period_width_uses_observed_previous_reset(occupancy_fixture):
     assert next(item for item in pr["windows"] if item["id"] == w["id"])["seconds"] is None
 
 
+@pytest.mark.parametrize("priced", [False, True])
+@pytest.mark.parametrize("started", [False, True])
+def test_rootless_queue_never_absorbs_unattributed_spend(fixture, priced, started):
+    f = fixture
+    p = f["programs"]["programs"][0]
+    p["program"] = None
+    state = seeded(f)
+    if started:
+        state["programs"][p["key"]]["started_root"] = "[ap:STARTED]"
+    w = f["windows"][0]
+    original = copy.deepcopy(f["windows"])
+    calls = [{"program": program, "pool": w["account"], "unit": w["unit"],
+              "timestamp": f["now"] - 1, "cost": cost}
+             for program, cost in [(None, 17), ("[ap:STARTED]", 3), ("[ap:OTHER]", 5)]]
+    if priced:
+        f["prices"]["priced_cells"] = calls
+    else:
+        f["prices"]["costs"] = {"rows": [
+            {**call, "pool_units": {"value": call["cost"], "label": "measured"}} for call in calls]}
+    pr = loop.build_problem(f["windows"], f["programs"], f["prices"], state, f["now"])
+    expected = {w["id"]: 3} if started else {}
+    assert pr["programs"][0]["measured_spend"] == expected
+    assert pr["programs"][0]["cap_debits"] == expected
+    assert f["windows"] == original
+    assert next(window for window in pr["windows"] if window["id"] == w["id"])["used"] == w["used"]
+
+
 def test_family_rule_and_seat_caps(fixture):
     free_preferred(fixture)
     program = fixture["programs"]["programs"][0]

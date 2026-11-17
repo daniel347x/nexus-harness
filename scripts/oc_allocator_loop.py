@@ -224,7 +224,8 @@ def build_problem(windows, programs, prices, state, now):
     Missing dated widths use known resets or the reported calendar period, not
     a guessed fixed thirty-day month.
     Timestamped credit spend is allowance-local; cap debits retain all selected
-    calls without changing the existing whole-program cap semantics.
+    attributed calls without changing the existing whole-program cap semantics.
+    Calls with no program remain pool use, never a root-less entry's debit.
     """
     cfg = defaults(programs)
     read_lands = importlib.import_module("allocator_status")._lands
@@ -354,7 +355,7 @@ def build_problem(windows, programs, prices, state, now):
         p["current"]["final_audit"] = saved.get("final_audit", p.get("final_audit", False))
         p["measured_spend"], p["cap_debits"] = {}, {}
         for call in prices.get("priced_cells", []):
-            if call.get("program") != p.get("program"):
+            if p.get("program") is None or call.get("program") != p["program"]:
                 continue
             if not number(call.get("cost")):
                 continue
@@ -368,7 +369,7 @@ def build_problem(windows, programs, prices, state, now):
                     if start is None or not number(call.get("timestamp")) or call["timestamp"] >= start:
                         p["measured_spend"][wid] = p["measured_spend"].get(wid, 0) + call["cost"]
         for cost in (prices.get("costs", {}).get("rows", []) if "priced_cells" not in prices else []):
-            if cost.get("program") != p.get("program"):
+            if p.get("program") is None or cost.get("program") != p["program"]:
                 continue
             cell = cost["pool_units"]
             if cell.get("label") != "measured" or not number(cell.get("value")):
