@@ -185,6 +185,12 @@ def _window_ref(ref, identifier):
     return bool(identifier) and ref is not None and ref in (identifier, identifier.rsplit("/", 1)[-1])
 
 
+# @beacon[
+#   id=oc-allocator-price@window_scope_matches,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Matches model allowances by canonical seat id including line A's Fable display alias; product windows keep their existing route coverage without new meter fields.,
+# ]
 def window_scope_matches(window, seat):
     """Match the meter's model scope to a canonical seat id, not its display name.
 
@@ -440,6 +446,8 @@ def fits_now(plan, context, profiles=None):
     Unknown native prices still allow the measured window watch; an unreadable
     meter supplies no made-up used amount or cap refusal.
     Unknown prices are not a reason to refuse a plan or pause a program.
+    Meter-owned staleness or a past reset makes a reading unmeasured; it warns
+    without supplying a watch, a wall or a pacing refusal.
     """
     program = _program(plan, context)
     rule = _seat_rules(plan, program)
@@ -976,7 +984,7 @@ def sweep(plans: list, context: dict) -> dict:
 #   id=oc-allocator-price@option_ratios,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Supplies audit shares support hours and per-seat native prices; canonical model scope matching charges Fable only its own allowance and leaves other models at zero.,
+#   comment=Supplies audit shares and line-scaling support eta without Conductor overhead; canonical model scope matching charges each seat only its own native allowances.,
 # ]
 def option_ratios(program: dict, context: dict) -> dict:
     """Price each option on its own routes and canonical model allowances."""
@@ -991,7 +999,11 @@ def option_ratios(program: dict, context: dict) -> dict:
         for simulation in simulations:
             for (role, seat, ladder), hours in simulation["roles"].items():
                 if role != "implementer" and ladder:
-                    eta[ladder] = eta.get(ladder, 0) + hours / len(simulations) / primary
+                    overhead = program.get("overhead_seat_hours_per_hour", {})
+                    fixed = overhead.get(role, overhead.get(ladder, 0)) * simulation["hours"]
+                    scaled = max(0, hours - fixed)
+                    if scaled > 1e-12:
+                        eta[ladder] = eta.get(ladder, 0) + scaled / len(simulations) / primary
         options.append({"audit_level": level["level"], "q": level["q"],
                         "accepted_per_line_hour": statistics.fmean(r["accepted"] for r in simulations) /
                         max(1e-12, statistics.fmean(r["hours"] for r in simulations)),

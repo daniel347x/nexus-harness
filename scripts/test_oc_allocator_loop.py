@@ -2015,6 +2015,131 @@ def test_ruling2_product_cap_does_not_withdraw_another_pool_seat(fixture):
     assert room.take(p, "conductor", conductor, 1)[0]
 
 
+def ruling3_fixture(fixture, conductor_spend=6):
+    compiled, state, seats = ruling2_fixture(fixture, used=0)
+    fixture["windows"] = fixture["windows"][:1]
+    w = fixture["windows"][0]
+    w["resets_at"] = fixture["now"] + 95 * 3600
+    compiled.update(share=1, max_lines=2)
+    compiled["ladders"]["conductor"] = {"roles": ["Conductor"], "seats": [seats[0]]}
+    price = fixture["prices"]["programs"][compiled["key"]]
+    price["prices"][seats[0]["seat"] + "|conductor"] = {
+        w["id"]: {"mean": .001, "p90": .001, "label": "measured"}}
+    saved = state["programs"][compiled["key"]]
+    saved["seats"]["conductor"] = {**seats[0]}
+    saved.update(credit_hours={w["id"]: -8}, credit_units={w["id"]: -8},
+                 credit_rates={w["id"]: 1}, credit_at_last_change={w["id"]: 0},
+                 cap_spend={w["id"]: 8})
+    state["last_look_at"] = fixture["now"]
+    fixture["prices"].pop("spend", None)
+    fixture["prices"]["priced_cells"] = []
+    fixture["prices"]["overhead_history"] = [
+        {"id": "old-conductor", "program": compiled["key"], "pool": w["account"], "unit": w["unit"],
+         "timestamp": fixture["now"] - 3600, "cost": conductor_spend, "role": "Conductor",
+         "seat": seats[0]["seat"]},
+        {"id": "old-implementer", "program": compiled["key"], "pool": w["account"], "unit": w["unit"],
+         "timestamp": fixture["now"] - 3600, "cost": 8 - conductor_spend, "role": "implementer",
+         "seat": seats[0]["seat"]}]
+    return compiled, state, w
+
+
+@pytest.mark.parametrize("conductor_spend,lines", [(6, 2), (2, 1)])
+def test_ruling3_only_scaling_spend_cuts_a_line(fixture, tmp_path, monkeypatch, conductor_spend, lines):
+    compiled, state, w = ruling3_fixture(fixture, conductor_spend)
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw: manager_result())
+    record, saved, _ = run_fixture(fixture, tmp_path, state=state)
+    row = record["allocation"]["programs"][0]
+    assert row["lines"] == lines
+    account = saved["programs"][compiled["key"]]
+    assert account["credit_hours"][w["id"]] == -8
+    assert account["cap_spend"][w["id"]] == 8
+    assert account.get("line_credit_hours", {}).get(w["id"], conductor_spend - 8) == conductor_spend - 8
+    needs = [s for s in record["allocation"]["needs_you"] if "line-independent spend" in s]
+    assert len(needs) == (1 if lines == 2 else 0)
+    if needs:
+        assert all(s in needs[0] for s in (compiled["words"], w["account"], "claude-opus-5-5@max"))
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "acting"])
+def test_ruling3_manager_notice_is_sessionless_once_per_changed_overrun(fixture, tmp_path, monkeypatch, mode):
+    _, state, _ = ruling3_fixture(fixture)
+    state.update(mode=mode, acting_on=["*"] if mode == "acting" else [])
+    calls = []
+    monkeypatch.setattr(loop, "_launch", lambda args, text="": calls.append((args, text)) or manager_result())
+    first, state, _ = run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 1
+    assert calls[0][0] == ["steer", "--manager", "--allocator", "--writes", "--file", "-", "--record"]
+    assert "Recommendation in " + mode.replace("_", " ") in calls[0][1]
+    assert first["actions"][0]["kind"] == "overhead_notice"
+    if mode == "dry_run":
+        assert "one Conductor spend recommendation" in first["paragraph"]
+    fixture["now"] += 900
+    _, state, _ = run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 1
+    changed = copy.deepcopy(first["problem"])
+    changed["programs"][0]["rule"]["overhead_overruns"][0]["seats"] = ["claude-fable-5-2@max"]
+    next_notice = {"look": fixture["now"] + 900, "actions": [],
+                   "allocation": {"mode": mode, "needs_you": []}}
+    loop.perform_overhead_notices(next_notice, tmp_path / "changed-notice.json", changed,
+                                 loop.attempted_actions(tmp_path), loop.latest_record(tmp_path, state))
+    assert len(calls) == 2 and "claude-fable-5-2@max" in calls[-1][1]
+
+
+def test_ruling3_reconstructs_once_and_failed_program_warns(fixture, tmp_path, monkeypatch):
+    compiled, state, _ = ruling3_fixture(fixture)
+    history = fixture["prices"].pop("overhead_history")
+    reads = []
+    monkeypatch.setattr(loop, "read_priced_history", lambda a, b: reads.append((a, b)) or history)
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw: manager_result())
+    _, state, _ = run_fixture(fixture, tmp_path, state=state)
+    fixture["now"] += 900
+    run_fixture(fixture, tmp_path, state=state)
+    assert len(reads) == 1
+    fresh = seeded(fixture, running=True)
+    fresh["programs"][compiled["key"]].update(
+        credit_hours={fixture["windows"][0]["id"]: -8},
+        credit_units={fixture["windows"][0]["id"]: -8},
+        credit_rates={fixture["windows"][0]["id"]: 1})
+    monkeypatch.setattr(loop, "read_priced_history", lambda *a: (_ for _ in ()).throw(RuntimeError("fixture outage")))
+    record, _, _ = run_fixture(fixture, tmp_path / "failed", state=fresh)
+    assert any("reconstruction failed" in note and "baseline starts now" in note
+               for note in record["allocation"]["notes"])
+
+
+def test_ruling3_new_conductor_calls_still_debit_total_credit_and_cap(fixture, tmp_path, monkeypatch):
+    compiled, state, w = ruling3_fixture(fixture)
+    state["last_look_at"] = fixture["now"] - 900
+    call = {**fixture["prices"]["overhead_history"][0], "id": "new-conductor",
+            "cost": 1, "timestamp": fixture["now"] - 10}
+    fixture["prices"]["priced_cells"] = [call]
+    state["spend_cursor"] = {"started_at": None, "seen": {}}
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw: manager_result())
+    _, after, _ = run_fixture(fixture, tmp_path, state=state)
+    saved = after["programs"][compiled["key"]]
+    assert saved["credit_units"][w["id"]] == pytest.approx(-8.75)
+    assert saved["line_credit_units"][w["id"]] == pytest.approx(-1.75)
+    assert saved["cap_spend"][w["id"]] == 9
+
+
+def test_ruling3_conductor_only_debt_is_reported_before_the_throttle_band(fixture, tmp_path, monkeypatch):
+    compiled, state, w = ruling3_fixture(fixture)
+    state["programs"][compiled["key"]].update(
+        credit_units={w["id"]: -3}, credit_hours={w["id"]: -3})
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw: manager_result())
+    record, _, _ = run_fixture(fixture, tmp_path, state=state)
+    assert record["allocation"]["programs"][0]["lines"] == 2
+    assert sum("line-independent spend" in s for s in record["allocation"]["needs_you"]) == 1
+
+
+def test_ruling3_overrun_names_the_current_conductor_not_historical_seats(fixture, tmp_path, monkeypatch):
+    _, state, _ = ruling3_fixture(fixture)
+    fixture["prices"]["overhead_history"][0]["seat"] = "old-conductor@max"
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw: manager_result())
+    record, _, _ = run_fixture(fixture, tmp_path, state=state)
+    line = next(s for s in record["allocation"]["needs_you"] if "line-independent spend" in s)
+    assert "claude-opus-5-5@max" in line and "old-conductor@max" not in line
+
+
 def test_pool_selector_forecast_and_bucket_debt_do_not_move_fleet(fixture, tmp_path, monkeypatch):
     pr, data = pool_login_fixture(fixture)
     for p in pr["programs"]:

@@ -674,6 +674,14 @@ def test_explicit_conductor_overhead_is_priced(plan, context):
     assert price.price(plan, context)["windows"][1]["spend"]["mean"] > original
 
 
+def test_ruling3_conductor_overhead_never_becomes_line_eta(context):
+    context["program"]["ladders"]["conductor"] = {
+        "roles": ["Conductor"], "seats": [selected("claude-test@max", "claude")]}
+    context["program"]["overhead_seat_hours_per_hour"] = {"Conductor": 1}
+    ratios = price.option_ratios(context["program"], context)
+    assert all("conductor" not in row["eta"] for row in ratios["options"])
+
+
 def test_import_paths():
     import oc_allocator_compile
     import oc_allocator_statements

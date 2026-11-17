@@ -138,6 +138,20 @@ def window_scope_matches(window, seat):
     return importlib.import_module("oc_allocator_price").window_scope_matches(window, seat)
 
 
+def independent_call(p, call):
+    """Use the existing overhead and eta classification, never a new role table."""
+    role = str(call.get("role") or "").replace("-", " ").replace("_", " ").casefold()
+    ladder = next((name for name, block in p["ladders"].items() if role in
+                   {str(r).replace("-", " ").replace("_", " ").casefold()
+                    for r in block.get("roles", [])}), None)
+    if ladder is None:
+        return False, False
+    option = next((o for o in p.get("options", []) if
+                   o["audit_level"] == p["current"].get("audit_level")), {})
+    return (p.get("overhead_seat_hours_per_hour", {}).get(ladder, 0) > 0 and
+            option.get("eta", {}).get(ladder, 0) == 0), True
+
+
 # @beacon[
 #   id=oc-allocator-loop@period_start,
 #   slice_labels=opc-allocator,
@@ -218,7 +232,7 @@ def paced_room(window, end, now, aim):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Adapts dated widths from reported periods or known resets and joins native prices permissions and commitments; credit spend stays allowance-local and cap debits retain attributed calls.,
+#   comment=Joins dated windows prices and all native debits; the existing overhead and eta classification separately identifies line-independent spend without removing it from credit or caps.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -359,12 +373,15 @@ def build_problem(windows, programs, prices, state, now):
         p["current"]["role_seats"] = copy.deepcopy(saved.get("role_seats") or {})
         p["current"]["logins"] = copy.deepcopy(saved.get("logins") or {})
         p["current"]["final_audit"] = saved.get("final_audit", p.get("final_audit", False))
-        p["measured_spend"], p["cap_debits"] = {}, {}
+        p["measured_spend"], p["cap_debits"], p["overhead_spend"], p["overhead_seats"] = {}, {}, {}, {}
+        unclassified = 0
         for call in prices.get("priced_cells", []):
             if p.get("program") is None or call.get("program") != p["program"]:
                 continue
             if not number(call.get("cost")):
                 continue
+            independent, classified = independent_call(p, call)
+            unclassified += not classified
             for w in adapted:
                 if dated(w) and call["pool"] == w["account"] and call["unit"] == w["unit"]:
                     wid = w["id"]
@@ -374,6 +391,15 @@ def build_problem(windows, programs, prices, state, now):
                         start = saved.get("credit_period_starts", {}).get(wid)
                     if start is None or not number(call.get("timestamp")) or call["timestamp"] >= start:
                         p["measured_spend"][wid] = p["measured_spend"].get(wid, 0) + call["cost"]
+                        if independent:
+                            p["overhead_spend"][wid] = p["overhead_spend"].get(wid, 0) + call["cost"]
+                            p["overhead_seats"].setdefault(wid, [])
+                            seat = call.get("seat") or "unmeasured Conductor seat"
+                            if seat not in p["overhead_seats"][wid]:
+                                p["overhead_seats"][wid].append(seat)
+        if unclassified:
+            p.setdefault("notes", []).append(
+                f"{unclassified} priced calls have unclassified roles; they remain line-scaling spend")
         for cost in (prices.get("costs", {}).get("rows", []) if "priced_cells" not in prices else []):
             if p.get("program") is None or cost.get("program") != p["program"]:
                 continue
@@ -471,10 +497,10 @@ def build_problem(windows, programs, prices, state, now):
 #   id=oc-allocator-loop@update_credits,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Accrues running and paused buckets only within their dated allowance; resets discard expired credit extras and line baselines while queued programs bank none.,
+#   comment=Accrues period-local total and line-scaling credits in parallel; overhead still debits total credit and every reset discards both buckets and their line-change baselines.,
 # ]
 def update_credits(problem, state, spend, *, since):
-    """Partition credit and elapsed time at resets; queued time earns no pace."""
+    """Keep all-spend credit and a parallel throttle-only line-scaling bucket."""
     now, cfg = problem["now"], problem["language"]["defaults"]
     for p in problem["programs"]:
         saved = state["programs"].setdefault(p["key"], {})
@@ -507,6 +533,8 @@ def update_credits(problem, state, spend, *, since):
             if changed_period:
                 old = 0                  # Expired room is not banked into the new allowance.
                 saved.setdefault("credit_at_last_change", {})[wid] = 0
+                saved.setdefault("line_credit_at_last_change", {})[wid] = 0
+                saved.setdefault("overhead_seats", {}).pop(wid, None)
             amount = spend.get(p["key"], p.get("measured_spend", {})).get(wid, 0)
             if isinstance(amount, dict):
                 amount = amount.get("value") if amount.get("label") == "measured" else 0
@@ -514,10 +542,96 @@ def update_credits(problem, state, spend, *, since):
             extra = (0 if changed_period else saved.get("extras", {}).get(wid, 0) +
                      saved.get("extras_rates", {}).get(wid, 0) * dt)
             refill = pace * dt + extra if accruing else 0
+            line_units = saved.setdefault("line_credit_units", {})
+            line_old = line_units.get(wid, old)
+            if changed_period or not accruing:
+                line_old = 0
+            overhead = p.get("overhead_spend", {}).get(wid, 0)
+            line_units[wid] = min(cfg["credit_hours"] * pace, line_old + refill - amount + overhead)
+            saved.setdefault("line_credit_hours", {})[wid] = line_units[wid] / pace if pace > 0 else 0
+            seats = saved.setdefault("overhead_seats", {}).setdefault(wid, [])
+            for seat in p.get("overhead_seats", {}).get(wid, []):
+                if seat not in seats:
+                    seats.append(seat)
             units[wid] = min(cfg["credit_hours"] * pace, old + refill - amount)
             hours[wid] = units[wid] / pace if pace > 0 else 0
             rates[wid], resets[wid] = pace, w["resets_at"]
         saved["extras"] = {}
+
+
+# @beacon[
+#   id=oc-allocator-loop@initialize_line_credit,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reconstructs the first line-scaling throttle balance once from B's current-allowance priced cells; failed program reads start a warned baseline without changing total credit or caps.,
+# ]
+def initialize_line_credit(problem, state, history, cells=None):
+    """Migrate only the throttle; historical Conductor debt is not line debt."""
+    pending = [p for p in problem["programs"] if p.get("overhead_seat_hours_per_hour") and
+               not state["programs"][p["key"]].get("line_credit_initialized")]
+    since = state.get("last_look_at", problem["now"])
+    for p in pending:
+        saved = state["programs"][p["key"]]
+        windows = [w for w in problem["windows"] if dated(w) and w["id"] in saved.get("credit_hours", {})]
+        starts = {w["id"]: period_start(w, problem["now"], saved.get("credit_resets", {}).get(w["id"]))
+                  for w in windows}
+        starts = {wid: at for wid, at in starts.items() if number(at)}
+        try:
+            source = cells
+            if source is None and starts:
+                source = read_priced_history(min(starts.values()), since)
+            source = [c for c in source or [] if p.get("program") and c.get("program") == p["program"]]
+            changes = [a["at"] for a in history if a.get("key") == p["key"] and
+                       a.get("kind") == "steer" and a.get("before", {}).get("lines") !=
+                       a.get("after", {}).get("lines") and
+                       a.get("receipt", {}).get("delivery_state") != "not sent"]
+            changed = max(changes, default=saved.get("line_change_at", -math.inf))
+            unclassified = sum(not independent_call(p, c)[1] for c in source)
+            if unclassified:
+                p.setdefault("notes", []).append(
+                    f"{unclassified} historical priced calls have unclassified roles; they remain line-scaling spend")
+            for w in windows:
+                wid = w["id"]
+                overhead = [c for c in source if c.get("pool") == w["account"] and c.get("unit") == w["unit"]
+                            and number(c.get("cost")) and number(c.get("timestamp")) and
+                            c["timestamp"] >= starts.get(wid, math.inf) and independent_call(p, c)[0]]
+                rate = saved.get("credit_rates", {}).get(wid, 0)
+                total = saved.get("credit_units", {}).get(wid, saved["credit_hours"][wid] * rate)
+                saved.setdefault("line_credit_units", {})[wid] = min(
+                    problem["language"]["defaults"]["credit_hours"] * rate,
+                    total + sum(c["cost"] for c in overhead))
+                saved.setdefault("line_credit_hours", {})[wid] = (
+                    saved["line_credit_units"][wid] / rate if rate else saved["credit_hours"][wid])
+                baseline = saved.get("credit_at_last_change", {}).get(wid, 0)
+                saved.setdefault("line_credit_at_last_change", {})[wid] = min(
+                    problem["language"]["defaults"]["credit_hours"],
+                    baseline + sum(c["cost"] for c in overhead if c["timestamp"] <= changed) / rate
+                    if rate else baseline)
+                saved.setdefault("overhead_seats", {})[wid] = sorted(
+                    {c.get("seat") or "unmeasured Conductor seat" for c in overhead})
+        except (OSError, ValueError, RuntimeError) as exc:
+            saved["line_credit_units"] = copy.deepcopy(saved.get("credit_units", {}))
+            saved["line_credit_hours"] = copy.deepcopy(saved.get("credit_hours", {}))
+            saved["line_credit_at_last_change"] = copy.deepcopy(saved.get("credit_hours", {}))
+            p.setdefault("notes", []).append(
+                f"Conductor spend reconstruction failed: {exc}; its throttle baseline starts now, total credit is unchanged")
+        saved["line_credit_initialized"] = True
+
+
+def read_priced_history(since, until):
+    """Use B's existing read-only priced-cell seam, bounded to this allowance."""
+    import sqlite3
+    from contextlib import closing
+    telemetry = importlib.import_module("allocator_telemetry")
+    try:
+        with closing(sqlite3.connect(Path(os.environ.get("OC_USAGE_DB", str(telemetry.DEFAULT_DB))).expanduser(
+                ).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            fits = telemetry._pool_fits(telemetry.quota_fits(db, until - 14 * 86400, until))
+            return telemetry._priced(telemetry._rows(db, since, until), fits)
+    except sqlite3.Error as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 def program_accounts(p, windows):
@@ -593,6 +707,12 @@ def landing(w, now):
     return w.get("lands")
 
 
+# @beacon[
+#   id=oc-allocator-loop@unfilled,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Decides spare room from attach_pace's six-hour line rather than its hottest endpoint; cash retains its available daily-burn basis without an invented forecast.,
+# ]
 def unfilled(w, now, threshold):
     """Use attach_pace's six-hour line, not the largest landing endpoint.
 
@@ -606,14 +726,23 @@ def unfilled(w, now, threshold):
     return number(middle) and middle < threshold * 100
 
 
+def overrun_seats(p, window, windows, saved):
+    """Name today's independent seat; history is only an unobserved fallback."""
+    current = {seat["seat"] for ladder, chosen, block, roles in allocation_groups(p, p["current"])
+               if any(independent_call(p, {"role": role})[0] for role in roles)
+               for seat in (chosen if isinstance(chosen, list) else [chosen])
+               if choice_uses_window(p, p["current"], ladder, seat, block, window, windows)}
+    return sorted(current or saved.get("overhead_seats", {}).get(window["id"], []))
+
+
 # @beacon[
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies measured rules with pool-wide and scoped window limits kept separate; canonical model victims and six-hour Start gates never block unrelated seats.,
+#   comment=Applies scope-local walls and six-hour Start gates; only line-scaling credit drives throttle steps while independent Conductor overruns become Manager recommendations.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
-    """Keep scoped limits seat-local and Start on two six-hour unfilled looks."""
+    """Keep limits seat-local and throttle only measured line-scaling spend."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     watch_windows, hard_windows = [], []
@@ -674,6 +803,8 @@ def apply_rules(problem, state, *, hard_accounts=None):
         saved = state["programs"].setdefault(p["key"], {})
         credit = saved.get("credit_hours", {})
         baseline = saved.get("credit_at_last_change", {})
+        line_credit = saved.get("line_credit_hours", credit)
+        line_baseline = saved.get("line_credit_at_last_change", baseline)
         accounts = program_accounts(p, windows)
         lines = saved.get("lines", p["current"]["lines"])
         rule = {"lines": max(1, lines), "watch": sorted(accounts & watch),
@@ -712,9 +843,18 @@ def apply_rules(problem, state, *, hard_accounts=None):
                     rule.update(pause="cap", until=None, why=f"Dan's {pool} cap is reached; needs you")
         if not rule.get("pause"):
             binding_accounts = active_accounts(p, windows)
-            delta = {w["id"]: credit.get(w["id"], 0) - baseline.get(w["id"], 0)
+            total_delta = {w["id"]: credit.get(w["id"], 0) - baseline.get(w["id"], 0)
                      for w in windows if dated(w) and w["account"] in binding_accounts
-                     and saved.get("credit_rates", {}).get(w["id"], 0) > 0}
+                      and saved.get("credit_rates", {}).get(w["id"], 0) > 0}
+            delta = {wid: line_credit.get(wid, credit.get(wid, 0)) -
+                     line_baseline.get(wid, baseline.get(wid, 0)) for wid in total_delta}
+            rule["overhead_overruns"] = [
+                {"window": w["id"], "account": w["account"], "pool": w["pool"],
+                 "seats": overrun_seats(p, w, windows, saved)}
+                for w in windows if total_delta.get(w["id"], 0) < 0 and
+                (total_delta[w["id"]] <= -cfg["throttle_hours"] or delta.get(w["id"], 0) >= 0) and
+                delta.get(w["id"], 0) > -cfg["throttle_hours"] and
+                saved.get("overhead_seats", {}).get(w["id"])]
             step = None
             if delta and min(delta.values()) <= -cfg["throttle_hours"]:
                 rule.update(lines=max(1, lines - 1),
@@ -1872,6 +2012,9 @@ def reconcile_actions(state, actions):
         if action["kind"] == "steer" and action["at"] >= p.get("last_steer_at", 0):
             if p.get("lines") != action["after"].get("lines"):
                 p["credit_at_last_change"] = copy.deepcopy(action.get("credit_at_change", p.get("credit_hours", {})))
+                p["line_credit_at_last_change"] = copy.deepcopy(
+                    action.get("line_credit_at_change", p.get("line_credit_hours", {})))
+                p["line_change_at"] = action["at"]
             if (seat_choices(action["after"].get("seats")) - seat_choices(p.get("seats")) or
                     seat_choices(action["after"].get("role_seats")) - seat_choices(p.get("role_seats"))):
                 p["since"] = action["at"]
@@ -1905,7 +2048,7 @@ def record_action(record, path, action, *, execute):
     except Exception as exc:
         result = {"exit_code": None, "stdout": "", "stderr": "", "error": str(exc)}
     action["result"] = result
-    if action["kind"] in {"steer", "login_notice"}:
+    if action["kind"] in {"steer", "login_notice", "overhead_notice"}:
         try:
             action["receipt"] = importlib.import_module("allocator_actuation")._steer_receipt(result, True)
         except (ImportError, KeyError):
@@ -2154,6 +2297,13 @@ def login_notice_problem(record, notice):
             record["allocation"]["needs_you"].append(line)
 
 
+def manager_notice(record, path, notice):
+    """One session-less Manager route and write-ahead receipt owner."""
+    notice["arguments"] = ["steer", "--manager", "--allocator", "--writes", "--file", "-", "--record"]
+    record_action(record, path, notice, execute=True)
+    login_notice_problem(record, notice)
+
+
 # @beacon[
 #   id=oc-allocator-loop@login_notice,
 #   slice_labels=opc-allocator,
@@ -2175,9 +2325,54 @@ def login_notice(record, path, action, known_ids, history=()):
               "words": "Manager login notice", "at": record["look"], "text": line, "summary": line,
               "arguments": ["steer", "--manager", "--allocator", "--writes", "--file", "-", "--record"],
               "attempted": True}
-    record_action(record, path, notice, execute=True)
+    manager_notice(record, path, notice)
     known_ids.add(ident)
-    login_notice_problem(record, notice)
+
+
+# @beacon[
+#   id=oc-allocator-loop@perform_overhead_notices,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reports line-independent Conductor overruns without cutting lines; the session-less Manager route journals one recommendation per changed decision and never retries an attempted notice.,
+# ]
+def perform_overhead_notices(record, path, problem, history, last):
+    """Explain fixed spend once per current decision, including a returning run."""
+    latest = {}
+    for action in sorted(history, key=lambda a: (a["at"], a.get("decision_sequence", 0), a["id"])):
+        if action["kind"] == "overhead_notice":
+            latest[action["key"]] = action
+    comparisons = record["overhead_comparisons"] = {}
+    for p in problem["programs"]:
+        causes = {}
+        for cause in p["rule"].get("overhead_overruns", []):
+            combined = causes.setdefault(cause["account"], {**cause, "seats": []})
+            combined["seats"] = sorted(set(combined["seats"]) | set(cause["seats"]))
+        for cause in causes.values():
+            key = "manager:overhead:" + p["key"] + ":" + cause["account"]
+            signature = {"seats": sorted(cause["seats"]), "mode": record["allocation"]["mode"]}
+            comparisons[key] = signature
+            line = (f"{p['words']}: {cause['account']} Conductor {', '.join(signature['seats'])} "
+                    "overruns its bucket with line-independent spend; no implementer line is cut for it; "
+                    "the Manager can move that Conductor seat")
+            if line not in record["allocation"]["needs_you"]:
+                record["allocation"]["needs_you"].append(line)
+            previous = latest.get(key)
+            same = previous is not None and previous.get("signature") == signature
+            if same and previous["at"] <= last.get("look", -math.inf):
+                same = last.get("overhead_comparisons", {}).get(key) == signature
+            if same:
+                login_notice_problem(record, previous)
+                continue
+            sequence = previous.get("decision_sequence", 0) + 1 if previous else 1
+            text = ("Recommendation in " + record["allocation"]["mode"].replace("_", " ") + ": " + line + ".")
+            notice = {"id": digest({"key": key, "signature": signature, "sequence": sequence,
+                                    "previous": previous["id"] if previous else None}),
+                      "kind": "overhead_notice", "key": key, "words": "Manager Conductor spend notice",
+                      "pool": cause["account"], "at": record["look"], "signature": signature,
+                      "decision_sequence": sequence, "decision_kind": "recommendation",
+                      "text": text, "summary": text, "attempted": True}
+            manager_notice(record, path, notice)
+            latest[key] = notice
 
 
 # @beacon[
@@ -2297,17 +2492,22 @@ def perform_login_switches(record, path, problem, running, state, history, last,
 #   id=oc-allocator-loop@plain_paragraph,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains program proposals and login outcomes in one paragraph; distinguishes confirmed Manager recommendations from a dry run that sent nothing and never claims a login switch in frozen mode.,
+#   comment=Explains proposals login outcomes and Conductor spend recommendations; confirmed Manager notices are distinct from a dry run that sent nothing and frozen mode never claims a login switch.,
 # ]
 def plain_paragraph(allocation, actions, state):
     steers = [a for a in actions if a["kind"] == "steer"]
     starts = [a for a in actions if a["kind"] == "start" and not a.get("dry_run")]
     dry = state["mode"] == "dry_run" or state.get("frozen") or not state.get("acting_on")
-    recommended = [a for a in actions if a["kind"] == "login_notice" and
+    recommended = [a for a in actions if a["kind"] in {"login_notice", "overhead_notice"} and
                    a.get("decision_kind") == "recommendation" and
                    a.get("receipt", {}).get("delivery_state") in
                    {"delivered", "acknowledged", "pending", "queued", "accepted"}]
-    recommendations = "one login recommendation" if len(recommended) == 1 else f"{len(recommended)} login recommendations"
+    logins = sum(a["kind"] == "login_notice" for a in recommended)
+    overhead = len(recommended) - logins
+    recommendations = "one login recommendation" if logins == 1 else f"{logins} login recommendations"
+    if overhead:
+        fixed = "one Conductor spend recommendation" if overhead == 1 else f"{overhead} Conductor spend recommendations"
+        recommendations = recommendations + " and " + fixed if logins else fixed
     lead = (f"Only {recommendations} went to the Manager; "
             "no login was switched and no program was launched." if dry and recommended else
             "This is a dry run: nothing was sent or launched.") if dry else (
@@ -2518,7 +2718,7 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Marks actionable starts before deciding; uses account-relieving stability and pin exceptions while preserving once-only spend and journaled action delivery.,
+#   comment=Joins once-only total spend with reconstructed line-scaling throttle credit; independent Conductor overruns use the session-less Manager notice route before program delivery.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
     """Commit spend and Extras with actionable starts and local forced changes.
@@ -2542,6 +2742,11 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     if "priced_cells" in prices:
         prices["priced_cells"] = unseen_priced_cells(prices["priced_cells"], state, now)
     initial = build_problem(windows, programs, prices, state, now)
+    if "priced_cells" in prices or "overhead_history" in prices:
+        initialize_line_credit(initial, state, history, prices.get("overhead_history"))
+        prices.setdefault("notes", []).extend(
+            f"{p['words']}: {note}" for p in initial["programs"] for note in p.get("notes", [])
+            if "historical" in note or "reconstruction" in note)
     spend = prices.get("spend", {p["key"]: p["measured_spend"] for p in initial["programs"]})
     update_credits(initial, state, spend, since=state.get("last_look_at", now))
     cap_debits = prices.get("spend", {p["key"]: p["cap_debits"] for p in initial["programs"]})
@@ -2598,6 +2803,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
         keep_stable(row, p, cfg, now, windows=problem["windows"])
     perform_login_switches(record, path, problem, running, state, history, last, fresh_logins,
                           hard_accounts, crash=crash)
+    perform_overhead_notices(record, path, problem, history, last)
     for row in allocation["programs"]:
         p = next(p for p in problem["programs"] if p["key"] == row["key"])
         saved = state["programs"][p["key"]]
@@ -2663,6 +2869,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                   "at": now, "arguments": args, "text": row["steer"], "why": row["why"], "after": after,
                   "before": allocation_fields(p["current"]),
                   "credit_at_change": copy.deepcopy(saved.get("credit_hours", {})),
+                  "line_credit_at_change": copy.deepcopy(saved.get("line_credit_hours", {})),
                   "wait": ({**row["wait"], "account": p["rule"].get("account")} if row["wait"] else None),
                   "attempted": can_act(state, p)}
         record_action(record, path, action, execute=action["attempted"])
@@ -2670,6 +2877,8 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
             saved["previous_allocation"] = allocation_fields(p["current"])
             if saved.get("lines") != row["lines"]:
                 saved["credit_at_last_change"] = copy.deepcopy(saved.get("credit_hours", {}))
+                saved["line_credit_at_last_change"] = copy.deepcopy(saved.get("line_credit_hours", {}))
+                saved["line_change_at"] = now
             if (seat_choices(after.get("seats")) - seat_choices(saved.get("seats")) or
                     seat_choices(after.get("role_seats")) - seat_choices(saved.get("role_seats"))):
                 saved["since"] = now
