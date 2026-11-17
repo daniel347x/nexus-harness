@@ -9,9 +9,20 @@ from __future__ import annotations
 
 import hashlib
 import fnmatch
+import argparse
+import asyncio
+import contextlib
+import copy
+import fcntl
+import io
+import json
+import os
 import re
 import subprocess
+import sys
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -202,7 +213,7 @@ def parse_leg_header(note: str) -> dict:
     keys(block, ("session_role", "series_leg"), "Leg header")
     header = block["series_leg"]
     keys(header, HEADER_KEYS, "series_leg")
-    require(header["role"] in ROLES, "Invalid leg role")
+    require(isinstance(header["role"], str) and header["role"] in ROLES, "Invalid leg role")
     require(block["session_role"] == ROLES[header["role"]], "session_role does not match series_leg.role")
     for field in ("program", "unit", "clause"):
         require(isinstance(header[field], str) and bool(header[field].strip()), f"series_leg.{field} is required")
@@ -246,14 +257,14 @@ def leg_note(header: dict, addenda: list[dict]) -> str:
     return note
 
 
+def entry_id(value: str) -> str:
+    """The clause's leading id token, without its optional prose separator."""
+    return value.split(maxsplit=1)[0].rstrip(":·") if value.strip() else ""
+
+
 def open_piece(value: str, pieces: list[dict]) -> str:
     """piece_open starts with its id and may carry the within-piece stop in prose."""
-    if not value:
-        return ""
-    for pid in sorted((p["id"] for p in pieces), key=len, reverse=True):
-        if value == pid or (value.startswith(pid) and value[len(pid)] in " \t\n:·—-"):
-            return pid
-    return value.split()[0].rstrip(":")
+    return entry_id(value)
 
 
 # @beacon[
@@ -267,9 +278,9 @@ def parse_addendum(note: str) -> tuple[dict, str]:
     import oc_socket_wait
     marker = oc_socket_wait.landed(note)
     require(marker is not None and marker[0] == "Result", "The newest marker must be ## Result")
-    own = "\n".join(note.splitlines()[marker[1] + 1:])
+    own = "".join(note.splitlines(keepends=True)[marker[1] + 1:])
     block, fence = yaml_form(own, "addendum")
-    require(len(fence.text.rstrip("\r\n")) <= 1500, "The addendum block exceeds 1,500 characters")
+    require(len(fence.text) <= 1500, "The addendum block exceeds 1,500 characters")
     value = block["addendum"]
     keys(value, ADDENDUM_KEYS, "addendum")
     require(value["landing"] in ("next", "continues", "blocked", "done"), "Invalid landing")
@@ -296,7 +307,7 @@ def parse_addendum(note: str) -> tuple[dict, str]:
         require(bool(value["flag_detail"].strip()), "A flag needs flag_detail")
     require(not (value["confidence"] == "high" and value["departures"]),
             "high confidence requires no departures")
-    return value, fence.text.rstrip("\r\n")
+    return value, fence.text
 
 
 def validate_claims(addendum: dict, header: dict, pieces: list[dict], done: set[str]) -> None:
@@ -386,9 +397,13 @@ class Check:
     reason: str = ""
     detail: str = ""
     data: object = None
+    step_up: dict | None = None
 
     def record(self) -> dict:
-        return {"id": self.id, "status": self.status, "reason": self.reason, "detail": self.detail, "data": self.data}
+        record = {"id": self.id, "status": self.status, "reason": self.reason, "detail": self.detail, "data": self.data}
+        if self.step_up is not None:
+            record["step_up"] = self.step_up
+        return record
 
 
 @dataclass
@@ -566,8 +581,8 @@ def row_c1(ctx: Landing) -> Check:
 
 def binding_ids(ctx: Landing, field: str) -> list[str]:
     lines = standing_lines(ctx.prompt.value)
-    return [sid for entry in ctx.addendum[field] for sid in re.findall(r"\bS\d+\b", entry)
-            if lines.get(sid, {}).get("binding")]
+    return [entry_id(entry) for entry in ctx.addendum[field]
+            if lines.get(entry_id(entry), {}).get("binding")]
 
 
 def row_c3(ctx: Landing) -> Check:
@@ -714,6 +729,8 @@ def landing_check(ctx: Landing) -> dict:
         checks.append(check.record())
         if check.status in ("flag", "unknown"):
             flags.append(check.record())
+        if check.step_up is not None:
+            step_up = step_up or check.step_up
         if check.status == "wait" and row == "W":
             waiting = check
             continue  # W2 still observes a running session before another wait.
@@ -724,8 +741,833 @@ def landing_check(ctx: Landing) -> dict:
             return {"action": "wait", "reason": "", "detail": waiting.detail,
                     "checks": checks, "flags": flags, "step_up": None}
         if check.status == "step_up":
-            step_up = check.data
+            step_up = step_up or check.data
     if step_up:
         return {"action": "stop", "reason": "not_built: STEP-UP", "detail": step_up["reason"],
                 "checks": checks, "flags": flags, "step_up": step_up}
     return {"action": "continue", "reason": "", "detail": "", "checks": checks, "flags": flags, "step_up": None}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def series_core(handle: str) -> str:
+    import oc_stamp
+    value = oc_stamp.ap_handle(handle)
+    if not value:
+        raise FormError("The series must be an Anchor Point handle")
+    return value[4:-1]
+
+
+def state_root() -> Path:
+    return Path.home() / ".local/state/opencode-companion/relay"
+
+
+class SeriesStore:
+    """The one series lock also journals the state, so no third file is written.
+
+    Short locked updates let cancel and seats change future starts while the owner
+    waits. Owner identity is a process incarnation, not a lease or a timeout.
+    A valid journal survives a crash during the state file's replacement.
+    """
+    def __init__(self, series: str, root: Path | None = None):
+        self.series = f"[ap:{series_core(series)}]"
+        self.path = (root or state_root()) / f"{series_core(series)}.json"
+        self.lock_path = self.path.with_suffix(".lock")
+
+    @contextlib.contextmanager
+    def locked(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield lock
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def _load(self, lock) -> dict | None:
+        lock.seek(0)
+        candidates = [lock.read()]
+        if self.path.exists():
+            candidates.append(self.path.read_text(encoding="utf-8"))
+        valid = []
+        for raw in candidates:
+            try:
+                value = json.loads(raw)
+                if isinstance(value, dict) and value.get("series") == self.series:
+                    valid.append(value)
+            except ValueError:
+                pass
+        if valid:
+            return max(valid, key=lambda item: item.get("revision", 0))
+        if any(candidates):
+            raise RuntimeError(f"The relay state and lock journal are unreadable: {self.path}")
+        return None
+
+    def _save(self, lock, state: dict) -> None:
+        state["revision"] = state.get("revision", 0) + 1
+        raw = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+        lock.seek(0)
+        lock.truncate()
+        lock.write(raw)
+        lock.flush()
+        os.fsync(lock.fileno())
+        with self.path.open("w", encoding="utf-8") as target:
+            target.write(raw)
+            target.flush()
+            os.fsync(target.fileno())
+
+    def read(self) -> dict:
+        if not self.path.exists() and not self.lock_path.exists():
+            raise FormError(f"No relay state for {self.series}")
+        with self.locked() as lock:
+            state = self._load(lock)
+            if state is None:
+                raise FormError(f"No relay state for {self.series}")
+            return state
+
+    def update(self, edit) -> dict:
+        with self.locked() as lock:
+            state = self._load(lock)
+            if state is None:
+                raise FormError(f"No relay state for {self.series}")
+            edit(state)
+            self._save(lock, state)
+            return state
+
+
+def process_start(pid) -> str | None:
+    """The boom's detached-owner process-incarnation pattern."""
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()
+        return None if stat[0] == "Z" else stat[19]
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def owner_alive(state: dict) -> bool:
+    return state.get("ownerStart") is not None and process_start(state.get("ownerPid")) == state["ownerStart"]
+
+
+def spawn_owner(store: SeriesStore) -> tuple[int, str | None]:
+    """The owner inherits caller identity but no caller-owned pipe or terminal."""
+    command = ["bash", str(Path(__file__).with_name("oc.sh")), "relay", "--owner", store.series]
+    process = subprocess.Popen(command, cwd=str(Path(__file__).resolve().parent.parent),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               close_fds=True, start_new_session=True)
+    return process.pid, process_start(process.pid)
+
+
+class Runtime:
+    """Thin adapters only: seat starts and waits stay in their existing owners."""
+    async def _read(self, handle):
+        from oc_common import WorkflowyHTTP
+        async with WorkflowyHTTP() as wf:
+            return await wf.read_note(handle)
+
+    def read(self, handle) -> tuple[str, str]:
+        return asyncio.run(self._read(handle))
+
+    async def _children(self, handle):
+        from oc_common import WorkflowyHTTP
+        async with WorkflowyHTTP() as wf:
+            return await wf.children(handle)  # accepts an Anchor Dock
+
+    def children(self, handle) -> list[dict]:
+        return asyncio.run(self._children(handle))
+
+    async def _capture(self, parent, name, note):
+        from oc_common import WorkflowyHTTP
+        from oc_seal import capture
+        async with WorkflowyHTTP() as wf:
+            handle, error = await capture(wf, parent, name, note)
+        if error:
+            raise RuntimeError(error)
+        return handle
+
+    def capture(self, parent, name, note) -> str:
+        return asyncio.run(self._capture(parent, name, note))
+
+    def validate_agent(self, agent: str) -> None:
+        import oc_backend
+        import oc_quick
+        import oc_seat
+        # No relay-owned agent roster. These are the existing admission paths.
+        if oc_seat.seat_backend(agent, None) == "claude":
+            try:
+                oc_seat.validate_claude_quick(agent)
+            except oc_backend.SeatError as exc:
+                if exc.exit_code not in (6, 7):
+                    raise
+                # Model/prompt identity was already checked. The actual start
+                # still runs the same quota/cap guard and reports start_refused.
+                print(f"Admission at start: {exc}")
+        else:
+            oc_quick.check_runtimes(agent, oc_seat.agent_model(agent), oc_seat.agent_variant(agent) or "")
+
+    def start_leg(self, agent, socket, program, role) -> str:
+        import oc_seat
+        return oc_seat.start_quick(agent=agent, socket=socket, program=program, launcher="oc_relay",
+                                   row="IMPL.step_up" if role == "step-up implementer" else "IMPL.primary")
+
+    def find_session(self, socket) -> Evidence:
+        import oc_seat
+        import oc_stamp
+        try:
+            target = oc_stamp.ap_handle(socket)
+            sessions = [s for s in oc_seat.oc_sessions()
+                        if oc_stamp.ap_handle((s.get("metadata") or {}).get("socket")) == target]
+            sessions += oc_seat.oc_claude.sessions_on_socket(socket)
+            def created(s):
+                return (s.get("time") or {}).get("created", 0) or s.get("created", 0) * 1000
+            newest = max(sessions, key=created, default={})
+            return known(newest.get("execution_id") or newest.get("id"))
+        except Exception as exc:
+            return Evidence("unknown", detail=f"Session lookup failed: {exc}")
+
+    def wait_leg(self, sid) -> tuple[int, str]:
+        import oc_seat
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                code = oc_seat.wait_any(sid, max_s=5, tail=0)
+            return code, output.getvalue()
+        except SystemExit as exc:
+            return (exc.code if isinstance(exc.code, int) else 1), output.getvalue() + str(exc)
+        except Exception as exc:
+            return 5, output.getvalue() + f"Seat observation failed: {exc}"
+
+    def stall(self, sid, minutes) -> Evidence:
+        import oc_seat
+        try:
+            if sid.startswith("cc-"):
+                import oc_claude_view
+                status = oc_seat.oc_claude.status(sid)
+                record = status["record"]
+                path = oc_claude_view.transcript_path(sid, record)
+                if path is None:
+                    raise OSError("The Claude transcript is unavailable")
+                records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                result = claude_stall(record, records, now=time.time(), minutes=minutes)
+                result["seat_phase"] = {"phase": status["phase"], "reasons": status["reasons"]}
+            else:
+                session = oc_seat.oc_get(f"/api/session/{sid}", timeout=20)
+                active = oc_seat.oc_get("/api/session/active", timeout=20)
+                if not isinstance(active, dict):
+                    raise ValueError("Unexpected active-session mapping")
+                result = opencode_stall(session, oc_seat.oc_messages(sid), active,
+                                        oc_seat.own_shells(sid, session), now=time.time(), minutes=minutes)
+                # Proxy facts are supporting evidence only, never the predicate.
+                if result["stalled"]:
+                    import oc_relay_marker
+                    try:
+                        result["relay_marker"] = oc_relay_marker.relay_marker(oc_seat.proxy_retry_state(sid), sid)
+                    except Exception as exc:
+                        result["relay_marker"] = f"unknown: proxy evidence read failed: {exc}"
+            return known(result)
+        except Exception as exc:
+            return Evidence("unknown", detail=f"Stall observation failed: {exc}")
+
+
+def agent_list(value: str) -> list[str]:
+    agents = [entry.strip() for entry in value.split(",") if entry.strip()]
+    require(bool(agents), "--agent must name an ordered list")
+    return agents
+
+
+def cast_from_args(args) -> dict:
+    return {"step_down": agent_list(args.agent), "step_up": None if args.step_up_agent in (None, "none") else args.step_up_agent,
+            "implementer": args.implementer_agent, "finder": args.finder_agent, "adjudicator": args.adjudicator_agent}
+
+
+def validate_cast(cast: dict, runtime: Runtime) -> None:
+    for agent in dict.fromkeys(cast["step_down"] + [
+            a for key, a in cast.items() if key != "step_down" and a is not None]):
+        runtime.validate_agent(agent)
+
+
+def validate_start(args, runtime: Runtime) -> dict:
+    """Read and validate every arming input before a leg can be started."""
+    require(bool(args.audit) != bool(args.round), "Give exactly one of --audit and --round")
+    require(1 <= args.legs <= 4, "--legs is between 1 and 4")
+    require(not (args.lump and args.lump_with), "--lump and --lump-with are alternatives")
+    require(bool(args.audit) or not (args.lump or args.lump_with or args.overlap),
+            "Lumping and overlap use --audit")
+    runtime.read(args.series)
+    children = runtime.children(args.series)
+    first = []
+    for child in children:
+        name, note = runtime.read(child["uuid"])
+        try:
+            block = parse_leg_header(note)
+        except FormError:
+            continue
+        if block["series_leg"]["leg"] == 1:
+            first.append((child["uuid"], name, block["series_leg"]))
+    require(len(first) == 1, "The series dock must contain its first leg header")
+    socket, _, h = first[0]
+    require(h["program"] == args.program, "The first leg header names a different program")
+    _, prompt = runtime.read(h["standing_prompt"]["ap"])
+    parsed = parse_piece_block(prompt)
+    standing_lines(prompt)
+    digest = prompt_sha256(prompt)
+    if digest != h["standing_prompt"]["sha256"]:
+        print(f"Standing prompt sha256: {digest}", flush=True)
+        raise FormError("The first header's standing prompt sha256 differs")
+    selected = next_seat(parsed["pieces"], set())
+    require(h["pieces"] == selected["pieces"] and h["role"] == selected["role"],
+            "The first header's pieces and role must equal the next-seat run")
+    cast = cast_from_args(args)
+    require(cast["implementer"] is not None or not any(p["id"] == "P0" or p["route"] == "frontier"
+                                                    for p in parsed["pieces"]),
+            "--implementer-agent is required for P0 or a frontier piece")
+    audit_sockets = {}
+    if args.audit:
+        require(bool(args.finder_agent and args.adjudicator_agent), "--audit needs both audit agents")
+        import oc_seat
+        runtime.read(args.audit)
+        for child in runtime.children(args.audit):
+            name, note = runtime.read(child["uuid"])
+            role = oc_seat.title_role(name, note)
+            key = {"FINDINGS AUDITOR": "finder", "ADJUDICATOR": "adjudicator"}.get(role)
+            if key:
+                require(all(token in note for token in ("‹relay:base›", "‹relay:head›", "‹relay:prescreen›")),
+                        f"The {key} socket is missing an audit slot token")
+                audit_sockets[key] = child["uuid"]
+        require(set(audit_sockets) == {"finder", "adjudicator"}, "The audit dock needs both prepared audit sockets")
+    if args.lump_with:
+        prior = SeriesStore(args.lump_with).read()
+        require(prior.get("audit", {}).get("verdict") == "deferred", "--lump-with requires a deferred series audit")
+    validate_cast(cast, runtime)
+    worktree = str(Path(args.worktree or os.getcwd()).expanduser().resolve())
+    base = git_facts(worktree, None)
+    options = vars(args).copy()
+    options["worktree"] = worktree
+    options["scratch"] = str(Path(args.scratch).expanduser()) if args.scratch else f"/tmp/opencode/{series_core(args.program)}"
+    return {"schema": "relay-series/1", "revision": 0, "series": f"[ap:{series_core(args.series)}]",
+            "program": args.program, "unit": h["unit"], "n": h["series"], "standing_prompt": h["standing_prompt"],
+            "clause": h["clause"], "plan": parsed, "options": options, "cast": cast, "audit_sockets": audit_sockets,
+            "base": base.value["head"] if base.status == "available" else None,
+            "head": base.value["head"] if base.status == "available" else None,
+            "initial_git": {"status": base.status, "detail": base.detail},
+            "acceptance_baselines": None, "audit": {"verdict": "none"}, "prescreen": None,
+            "done": [], "spills": {}, "pending": {}, "addenda": [], "flags": [],
+            "cancel_requested": False, "ruling": None, "outcome": None, "report": None, "created": utc_now(),
+            "ownerPid": None, "ownerStart": None,
+            "legs": [{"leg": 1, "socket": socket, "header": h, "session": None, "phase": "prepared",
+                      "prior_done": [], "prior_spills": {}, "prior_pending": {}, "agent": None,
+                      "start": None, "end": None, "checks": []}]}
+
+
+# @beacon[
+#   id=oc-relay@start,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Validates and arms one locked series then detaches its owner or runs it in the test foreground.,
+# ]
+def start(args, *, runtime: Runtime | None = None) -> int:
+    runtime = runtime or Runtime()
+    store = SeriesStore(args.series)
+    # Validation is read-only; the series lock serializes competing arms and resumes.
+    state = validate_start(args, runtime)
+    with store.locked() as lock:
+        require(store._load(lock) is None, "This series is already armed; use relay resume")
+        if args.foreground:
+            state["ownerPid"], state["ownerStart"] = os.getpid(), process_start(os.getpid())
+            store._save(lock, state)
+        else:
+            store._save(lock, state)
+            state["ownerPid"], state["ownerStart"] = spawn_owner(store)
+            store._save(lock, state)
+    if args.foreground:
+        return owner(store, runtime=runtime)
+    print(f'Relay armed: {store.series}\nbash {Path(__file__).with_name("oc.sh")} relay wait --series "{store.series}" --max 6900',
+          flush=True)
+    return 0
+
+
+def report_payload(state: dict, outcome: dict) -> dict:
+    legs = []
+    for leg in state["legs"]:
+        value = leg.get("addendum") or {}
+        facts = leg.get("git") or {}
+        legs.append({"leg": leg["leg"], "socket": leg["socket"], "session": leg["session"], "helpers": None,
+                     "agent": leg["agent"], "role": leg["header"]["role"], "start": leg["start"], "end": leg["end"],
+                     "calls": None, "tokens": None, "landing": leg.get("landing", value.get("landing")),
+                     "pieces_done": value.get("pieces_done"), "confidence": value.get("confidence"),
+                     "flag": value.get("flag"), "head": facts.get("head"), "tests": {"passed": None, "failed": None},
+                     "checks": leg["checks"]})
+    pieces = []
+    for piece in state["plan"]["pieces"]:
+        relevant = [leg.get("addendum") or {} for leg in state["legs"]
+                    if piece["id"] in (leg.get("addendum") or {}).get("pieces_done", [])]
+        pieces.append({"id": piece["id"], "risk": piece["risk"], "spills": state["spills"].get(piece["id"], 0),
+                       "confidence": relevant[-1]["confidence"] if relevant else None,
+                       "done_when_unsure": [item for value in relevant for item in value["done_when_unsure"]],
+                       "departures": sum(len(value["departures"]) for value in relevant),
+                       "step_up": piece["id"] in state["pending"], "verdict_findings": None, "departures_reversed": None})
+    judgment = []
+    for leg in state["legs"]:
+        if value := leg.get("addendum"):
+            judgment.append({"leg": leg["leg"], **{field: value[field] for field in (
+                "new_facts", "dead_ends", "stale", "doubts", "departures", "flag_detail")}})
+    facts = state.get("series_git") or {}
+    return {"series_report": {
+        "series": {"program": state["program"], "unit": state["unit"], "n": state["n"],
+                   "standing_prompt": state["standing_prompt"], "base": state["base"], "head": state["head"],
+                   "lumped_with": state["options"].get("lump_with")},
+        "cast": {**state["cast"], "step_down": state["cast"]["step_down"][0],
+                 "step_up": state["cast"]["step_up"] or "none",
+                 "implementer": state["cast"]["implementer"] or "none"}, "legs": legs, "pieces": pieces,
+        "totals": {"diff_stat": facts.get("diff_stat"), "files": facts.get("files"),
+                   "spills": state["spills"], "stale": [s for j in judgment for s in j["stale"]],
+                   "dead_ends": [s for j in judgment for s in j["dead_ends"]], "flags": state["flags"]},
+        "judgment": judgment, "prescreen": state["prescreen"], "clean": None,
+        "audit": {"verdict": state["audit"]["verdict"], "confidence": None, "work_order_items": None, "socket": None},
+        "exit": {"reason": outcome["reason"], "detail": outcome["detail"]}, "series_result": state.get("series_result"),
+        "pending_hand_up": state["pending"], "then": state["options"].get("then") or ""}}
+
+
+# @beacon[
+#   id=oc-relay@write_report,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Creates the series exit report inside its dock with unknown later-piece measurements left null.,
+# ]
+def write_report(store: SeriesStore, runtime: Runtime, outcome: dict) -> str:
+    state = store.read()
+    payload = report_payload(state, outcome)
+    title = f"📊 Series report · S{state['n']} · {outcome['reason']}"
+    note = "```yaml\n" + yaml.safe_dump(payload, sort_keys=False, allow_unicode=True) + "```\n"
+    # Recover a capture acknowledged just before an owner died, without editing any node.
+    for child in runtime.children(state["series"]):
+        if title in child["name"]:
+            _, existing = runtime.read(child["uuid"])
+            if existing.strip() == note.strip():
+                return child["uuid"]
+    return runtime.capture(state["series"], title, note)
+
+
+def finish(store: SeriesStore, runtime: Runtime, reason: str, detail: str = "", code: int = 3) -> int:
+    outcome = {"code": code, "reason": reason, "detail": detail}
+    state = store.read()
+    facts = git_facts(state["options"]["worktree"], state["base"])
+    def ending(current):
+        current["series_git"] = facts.value if facts.status == "available" else None
+        if facts.status == "unknown":
+            current["flags"].append({"id": "git", "status": "unknown", "detail": facts.detail})
+        current["outcome"] = outcome
+        current["ended"] = utc_now()
+    store.update(ending)
+    try:
+        handle = write_report(store, runtime, outcome)
+        store.update(lambda current: current.update(report=handle))
+    except Exception as exc:
+        # Preserve the intended exit, and the write failure, for a later re-attach.
+        store.update(lambda current: current.update(report_error=f"Series report capture failed: {exc}"))
+    store.update(lambda current: current.update(ownerPid=None, ownerStart=None))
+    print_report_head(store.read())
+    return code
+
+
+def print_report_head(state: dict) -> None:
+    outcome = state.get("outcome")
+    if outcome:
+        print(f"{outcome['reason']}: {outcome['detail']}", flush=True)
+        print(f"Series report: {state.get('report') or 'unknown'} · series {state['series']}", flush=True)
+        if state.get("report_error"):
+            print(state["report_error"], flush=True)
+
+
+def save_leg(store: SeriesStore, leg: dict, **fields) -> dict:
+    def edit(state):
+        state["legs"][-1] = copy.deepcopy(leg)
+        state.update(fields)
+    return store.update(edit)
+
+
+def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
+    state = store.read()
+    if state["cancel_requested"]:
+        return finish(store, runtime, "cancelled", "The running leg's landing was processed; no further start")
+    previous = state["legs"][-1]
+    value = previous["addendum"]
+    if value["landing"] == "done" or not ({p["id"] for p in state["plan"]["pieces"]} - set(state["done"])):
+        if value["landing"] == "next":
+            previous["landing"] = "next → done"
+            series_result = None if previous.get("has_series_result") else "missing"
+            save_leg(store, previous, series_result=series_result)
+        return finish(store, runtime, "not_built: prescreen and audit pair", "The series reached its end")
+    selected = next_seat(state["plan"]["pieces"], set(state["done"]), previous=previous["header"],
+                         addendum=value, pending=state["pending"])
+    if selected["role"] == "step-up implementer":
+        return finish(store, runtime, "not_built: STEP-UP", "A pending hand-up is ready")
+    h = {**state["legs"][0]["header"], **selected, "standing_prompt": state["standing_prompt"],
+         "leg": len(state["legs"]) + 1, "ruling": state["ruling"]}
+    title = f"⏳ {state['unit']} · S{state['n']} Leg {h['leg']} · {h['role']}"
+    note = leg_note(h, state["addenda"])
+    # A crash between creation and state publication is recovered by header identity.
+    socket = None
+    for child in runtime.children(state["series"]):
+        if title in child["name"]:
+            _, existing = runtime.read(child["uuid"])
+            try:
+                if parse_leg_header(existing)["series_leg"] == h:
+                    socket = child["uuid"]
+                    break
+            except FormError:
+                pass
+    socket = socket or runtime.capture(state["series"], title, note)
+    leg = {"leg": h["leg"], "socket": socket, "header": h, "session": None, "phase": "prepared",
+           "prior_done": state["done"], "prior_spills": state["spills"], "prior_pending": state["pending"],
+           "agent": None, "start": None, "end": None, "checks": []}
+    store.update(lambda current: current["legs"].append(leg))
+    return None
+
+
+# @beacon[
+#   id=oc-relay@owner,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Owns one leg at a time through oc_seat then processes its landing before selecting another or reporting.,
+# ]
+def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
+    runtime = runtime or Runtime()
+    import oc_backend
+    with store.locked() as lock:
+        state = store._load(lock)
+        require(state is not None, "The series has not been armed")
+        require(not owner_alive(state) or state["ownerPid"] == os.getpid(), "The series owner is already running")
+        state["ownerPid"], state["ownerStart"] = os.getpid(), process_start(os.getpid())
+        store._save(lock, state)
+    try:
+        while True:
+            state = store.read()
+            leg = copy.deepcopy(state["legs"][-1])
+            if leg["phase"] == "processed":
+                if (code := prepare_next(store, runtime)) is not None:
+                    return code
+                continue
+            if not leg["session"]:
+                if state["cancel_requested"]:
+                    return finish(store, runtime, "cancelled", "No leg is running; no further start")
+                if leg["phase"] == "starting":
+                    found = runtime.find_session(leg["socket"])
+                    if found.status == "unknown":
+                        now = time.time()
+                        mapped = wait_mapping(5, text=found.detail, now=now, unknown_since=leg.get("unknown_since"),
+                                              unknown_minutes=state["options"]["unknown_minutes"])
+                        leg["unknown_since"] = (mapped.data or {}).get("unknown_since", leg.get("unknown_since"))
+                        leg["checks"] = [mapped.record()]
+                        save_leg(store, leg)
+                        if mapped.status == "stop":
+                            return finish(store, runtime, mapped.reason, mapped.detail)
+                        time.sleep(1)
+                        continue
+                    leg["session"] = found.value
+                if not leg["session"]:
+                    # R2 replaces first-agent-only starts with the ordered fallback.
+                    role = leg["header"]["role"]
+                    def claim(current):
+                        nonlocal leg
+                        if current["cancel_requested"]:
+                            return
+                        agent = (current["cast"]["implementer"] if role == "implementer"
+                                 else current["cast"]["step_down"][0])
+                        leg.update(phase="starting", agent=agent, start=leg["start"] or utc_now())
+                        current["legs"][-1] = copy.deepcopy(leg)
+                    current = store.update(claim)
+                    if current["cancel_requested"]:
+                        return finish(store, runtime, "cancelled", "No further leg was started")
+                    agent = leg["agent"]
+                    output = io.StringIO()
+                    try:
+                        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                            leg["session"] = runtime.start_leg(agent, leg["socket"], state["program"], role)
+                    except (SystemExit, oc_backend.SeatError) as exc:
+                        leg["start_error"] = output.getvalue() + str(exc)
+                        save_leg(store, leg)
+                        return finish(store, runtime, "start_refused", leg["start_error"])
+                leg["phase"] = "running"
+                save_leg(store, leg)
+            if leg["phase"] != "landed":
+                code, text = runtime.wait_leg(leg["session"])
+                mapped = wait_mapping(code, text=text, unknown_since=leg.get("unknown_since"), now=time.time(),
+                                      unknown_minutes=state["options"]["unknown_minutes"])
+                if code == 5 and mapped.data:
+                    leg["unknown_since"] = mapped.data["unknown_since"]
+                elif code != 5:
+                    leg["unknown_since"] = None
+                stall = runtime.stall(leg["session"], state["options"]["stall_minutes"])
+                leg["last_wait"] = {"code": code, "text": text}
+                leg["stall"] = {"status": stall.status, "value": stall.value, "detail": stall.detail}
+                leg["checks"] = [mapped.record()]
+                if mapped.status == "stop":
+                    save_leg(store, leg)
+                    return finish(store, runtime, mapped.reason, mapped.detail)
+                stalled = unavailable("W2", stall) or (
+                    Check("W2", "stop", "stalled", str(stall.value)) if stall.value["stalled"] else Check("W2", "pass"))
+                leg["checks"].append(stalled.record())
+                if stalled.status == "unknown":
+                    observations = leg.setdefault("observation_flags", [])
+                    if stalled.record() not in observations:
+                        observations.append(stalled.record())
+                save_leg(store, leg)
+                if stalled.status == "stop":
+                    return finish(store, runtime, stalled.reason, stalled.detail)
+                if code != 0:
+                    continue
+                leg.update(phase="landed", end=utc_now())
+                save_leg(store, leg)
+            note, title, prompt = Evidence("unknown"), Evidence("unknown"), Evidence("unknown")
+            try:
+                name, body = runtime.read(leg["socket"])
+                title, note = known(name), known(body)
+            except Exception as exc:
+                note = title = Evidence("unknown", detail=f"Leg socket read failed: {exc}")
+            try:
+                _, body = runtime.read(state["standing_prompt"]["ap"])
+                prompt = known(body)
+            except Exception as exc:
+                prompt = Evidence("unknown", detail=f"Standing prompt read failed: {exc}")
+            previous_head = state["base"] if len(state["legs"]) == 1 else (state["legs"][-2].get("git") or {}).get("head")
+            facts = git_facts(state["options"]["worktree"], previous_head)
+            ctx = Landing(state["plan"], leg["header"], set(leg["prior_done"]), note, title, prompt, facts,
+                          known(Check("W", "pass")), Evidence(**leg.get("stall", {"status": "n/a",
+                              "detail": "A resumed landed leg needs no live stall observation"})),
+                          leg["prior_spills"], leg["prior_pending"], len(state["legs"]), state["options"]["legs"])
+            result = landing_check(ctx)
+            leg["checks"], leg["evaluation"] = result["checks"], result
+            leg["git"] = facts.value if facts.status == "available" else None
+            leg["has_series_result"] = bool(note.status == "available" and
+                                           re.search(r"(?im)^##\s+Series result\b", note.value))
+            fields = {}
+            if ctx.addendum:
+                leg["addendum"], leg["raw_addendum"] = ctx.addendum, ctx.raw_addendum
+            l2 = next((c for c in result["checks"] if c["id"] == "L2"), None)
+            if ctx.addendum and l2 and l2["status"] != "stop":
+                done = set(leg["prior_done"]) | set(ctx.addendum["pieces_done"])
+                pending = dict(leg["prior_pending"])
+                for check in result["checks"]:
+                    if check["id"] == "C12" and check["status"] in ("step_up", "pending"):
+                        pending[check["data"]["piece"]] = check["data"]["reason"]
+                pending = {pid: reason for pid, reason in pending.items() if pid not in done}
+                spills = next((c["data"] for c in result["checks"] if c["id"] == "C16"), leg["prior_spills"])
+                fields.update(done=sorted(done), pending=pending, spills=spills)
+                fields["addenda"] = [a for a in state["addenda"] if a["leg"] != leg["leg"]] + [
+                    {"leg": leg["leg"], "text": ctx.raw_addendum}]
+            fields["flags"] = [flag for flag in state["flags"] if flag.get("leg") != leg["leg"]] + [
+                {**flag, "leg": leg["leg"]} for flag in leg.get("observation_flags", []) + result["flags"]]
+            if facts.status == "available":
+                fields["head"] = facts.value["head"]
+            if result["action"] == "continue":
+                if not ctx.addendum:
+                    # No next-piece decision can be made from an unreadable landing.
+                    # A failed note read FLAGs; it is not a new timeout or a STOP.
+                    leg["phase"] = "landed"
+                    observed = leg.setdefault("observation_flags", [])
+                    for flag in result["flags"]:
+                        if flag not in observed:
+                            observed.append(flag)
+                    save_leg(store, leg, **fields)
+                    time.sleep(1)
+                    continue
+                leg["phase"] = "processed"
+            save_leg(store, leg, **fields)
+            if result["action"] == "stop":
+                return finish(store, runtime, result["reason"], result["detail"])
+    except Exception as exc:
+        return finish(store, runtime, "internal error", str(exc), code=1)
+
+
+def rearm_line(series: str, maximum: float = 6900) -> str:
+    return (f'bash {Path(__file__).with_name("oc.sh")} relay wait --series "{series}" --max {maximum:g}')
+
+
+# @beacon[
+#   id=oc-relay@wait,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Re-attaches to the series state and returns its report or a still-running rearm without owning a leg.,
+# ]
+def wait(args, *, clock=time.monotonic, sleep=time.sleep) -> int:
+    store = SeriesStore(args.series)
+    deadline = clock() + args.max
+    while True:
+        state = store.read()
+        # Publication is complete after capture (or after an explicit capture error).
+        if state.get("outcome") and (state.get("report") or state.get("report_error")):
+            print_report_head(state)
+            return state["outcome"]["code"]
+        if clock() >= deadline:
+            print(f"Still running: {store.series} · owner alive: {owner_alive(state)}", flush=True)
+            print(rearm_line(store.series, args.max), flush=True)
+            return 2
+        sleep(min(1, max(0, deadline - clock())))
+
+
+def status(args) -> int:
+    stores = [SeriesStore(args.series)] if args.series else [
+        SeriesStore(f"[ap:{path.stem}]") for path in sorted(state_root().glob("*.json"))]
+    result = []
+    for store in stores:
+        state = store.read()
+        leg = state["legs"][-1]
+        result.append({"series": state["series"], "owner_alive": owner_alive(state), "current_leg": leg["leg"],
+                       "session": leg["session"], "phase": leg["phase"], "last_landing": leg.get("landing") or
+                       (leg.get("addendum") or {}).get("landing"),
+                       "last_check": leg["checks"][-1] if leg["checks"] else None, "outcome": state.get("outcome")})
+    if args.json:
+        print(json.dumps(result[0] if args.series else result, ensure_ascii=False, indent=2))
+    else:
+        for row in result:
+            print(f"{row['series']} · owner alive: {row['owner_alive']} · leg {row['current_leg']} · "
+                  f"{row['phase']} · last landing: {row['last_landing']} · last check: {row['last_check']}")
+    return 0
+
+
+def apply_seats(state: dict, args) -> None:
+    if getattr(args, "agent", None) is not None:
+        state["cast"]["step_down"] = agent_list(args.agent)
+    for flag, key in (("step_up_agent", "step_up"), ("implementer_agent", "implementer"),
+                      ("finder_agent", "finder"), ("adjudicator_agent", "adjudicator")):
+        value = getattr(args, flag, None)
+        if value is not None:
+            state["cast"][key] = None if value == "none" else value
+
+
+def seats(args, *, runtime: Runtime | None = None) -> int:
+    runtime = runtime or Runtime()
+    store = SeriesStore(args.series)
+    proposed = store.read()
+    apply_seats(proposed, args)
+    validate_cast(proposed["cast"], runtime)
+    state = store.update(lambda current: apply_seats(current, args))
+    print(json.dumps(state["cast"], ensure_ascii=False))
+    return 0
+
+
+def cancel(args) -> int:
+    store = SeriesStore(args.series)
+    store.update(lambda state: state.update(cancel_requested=True))
+    print(f"Cancellation recorded: {store.series}; a running leg is not interrupted")
+    return 0
+
+
+def resume(args, *, runtime: Runtime | None = None) -> int:
+    runtime = runtime or Runtime()
+    store = SeriesStore(args.series)
+    proposed = store.read()
+    _, prompt = runtime.read(proposed["standing_prompt"]["ap"])
+    refreshed_plan = parse_piece_block(prompt)
+    standing_lines(prompt)
+    digest = prompt_sha256(prompt)
+    apply_seats(proposed, args)
+    validate_cast(proposed["cast"], runtime)
+    with store.locked() as lock:
+        state = store._load(lock)
+        require(not owner_alive(state), "The series owner is already running")
+        apply_seats(state, args)
+        old_outcome = state.get("outcome") or {}
+        state["standing_prompt"] = {**state["standing_prompt"], "sha256": digest}
+        state["plan"] = refreshed_plan
+        planned = {p["id"] for p in refreshed_plan["pieces"]}
+        state["pending"] = {pid: reason for pid, reason in state["pending"].items() if pid in planned}
+        state["spills"] = {pid: n for pid, n in state["spills"].items() if pid in planned}
+        last = state["legs"][-1]
+        # Re-arming after a ruled-on escalation advances an already evaluated
+        # landing. A running/unevaluated leg still goes through wait and the table.
+        if last["phase"] == "landed" and last.get("addendum") and old_outcome.get("reason") in {
+                "stale_binding", "spill_limit", "blocked", "low_confidence",
+                "check_failed: binding", "check_failed: prompt_changed"}:
+            last["phase"] = "processed"
+            last["resumed_after"] = old_outcome["reason"]
+        state["ruling"] = args.ruling or state.get("ruling")
+        state["options"]["audit_deferred"] = args.audit_deferred
+        state.update(outcome=None, report=None, cancel_requested=False)
+        state.pop("report_error", None)
+        # A landed socket is re-read, never started again. Processed legs stay processed.
+        store._save(lock, state)
+        state["ownerPid"], state["ownerStart"] = spawn_owner(store)
+        store._save(lock, state)
+    print(f"Relay resumed: {store.series}\n{rearm_line(store.series)}")
+    return 0
+
+
+def prescreen(args) -> int:
+    print("not_built: prescreen")
+    return 3
+
+
+def parser() -> argparse.ArgumentParser:
+    cli = argparse.ArgumentParser(description=__doc__)
+    commands = cli.add_subparsers(dest="command", required=True)
+    arm = commands.add_parser("start")
+    arm.add_argument("--series", required=True)
+    arm.add_argument("--program", required=True)
+    arm.add_argument("--agent", required=True)
+    arm.add_argument("--step-up-agent")
+    arm.add_argument("--implementer-agent")
+    arm.add_argument("--legs", type=int, default=4)
+    route = arm.add_mutually_exclusive_group(required=True)
+    route.add_argument("--audit")
+    route.add_argument("--round", action="store_true")
+    arm.add_argument("--finder-agent")
+    arm.add_argument("--adjudicator-agent")
+    lump = arm.add_mutually_exclusive_group()
+    lump.add_argument("--lump", choices=["first"])
+    lump.add_argument("--lump-with")
+    arm.add_argument("--overlap", action="store_true")
+    arm.add_argument("--worktree")
+    arm.add_argument("--scratch")
+    arm.add_argument("--then")
+    arm.add_argument("--stall-minutes", type=float, default=20)
+    arm.add_argument("--unknown-minutes", type=float, default=30)
+    arm.add_argument("--foreground", action="store_true", help=argparse.SUPPRESS)
+    observer = commands.add_parser("wait")
+    observer.add_argument("--series", required=True)
+    observer.add_argument("--max", type=float, default=6900)
+    inventory = commands.add_parser("status")
+    inventory.add_argument("--series")
+    inventory.add_argument("--json", action="store_true")
+    again = commands.add_parser("resume")
+    again.add_argument("--series", required=True)
+    again.add_argument("--ruling")
+    again.add_argument("--audit-deferred", action="store_true")
+    changing = commands.add_parser("seats")
+    changing.add_argument("--series", required=True)
+    for command in (again, changing):
+        for flag in ("agent", "step-up-agent", "finder-agent", "adjudicator-agent"):
+            command.add_argument(f"--{flag}")
+    changing.add_argument("--implementer-agent")
+    stopping = commands.add_parser("cancel")
+    stopping.add_argument("--series", required=True)
+    screen = commands.add_parser("prescreen")
+    screen.add_argument("--series", required=True)
+    screen.add_argument("--base")
+    screen.add_argument("--head")
+    return cli
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if argv and argv[0] == "--owner":
+            return owner(SeriesStore(argv[1]))
+        args = parser().parse_args(argv)
+        return {"start": start, "wait": wait, "status": status, "resume": resume, "cancel": cancel,
+                "seats": seats, "prescreen": prescreen}[args.command](args)
+    except FormError as exc:
+        print(f"Usage error: {exc}", file=sys.stderr)
+        return 1
+    except SystemExit as exc:
+        # argparse keeps the relay's stable usage exit 1 rather than its usual 2.
+        return 0 if exc.code == 0 else 1
+    except Exception as exc:
+        print(f"Internal error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
