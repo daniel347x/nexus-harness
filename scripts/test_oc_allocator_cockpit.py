@@ -675,7 +675,7 @@ def test_0230_status_publish_and_why_share_the_grouped_note_block(
     assert note_rows(text) == expected
     assert len(note_rows(text)) == 42
     assert "conductor: conductor" not in text
-    assert "conductor: claude-opus-5-5@xhigh (cast unreadable)" in text
+    assert "some cast identities are unreadable" in text and "--all" in text
     if surface == "publish":
         assert note_rows(published[0]) == expected
         assert (home / "cockpit.txt").read_text() == published[0]
@@ -697,7 +697,7 @@ def test_no_look_status_also_deduplicates_notes(tmp_path, monkeypatch, capsys):
     ("claude-opus-5-5@xhigh", "opus55-xhigh", "as written"),
     ("claude-opus-5-5@max", "opus55-max", "conductor: claude-opus-5-5@xhigh"),
     ("claude-opus-5-5@max", "conductor", "conductor: claude-opus-5-5@xhigh"),
-    ("None@default", None, "conductor: claude-opus-5-5@xhigh (cast unreadable)")])
+    ("None@default", None, "no proven seat changes (cast comparison unavailable; some cast identities are unreadable; selected seats: why PROGRAM --all)")])
 def test_conductor_alias_shows_actual_seat_only_when_cast_does_not_match(cast_seat, cast_agent, expected):
     row = {"seats": {"conductor": {"agent": "conductor", "seat": "claude-opus-5-5@xhigh"}}}
     compiled = {"cast": [{"role": "Conductor", "agent": cast_agent, "seat": cast_seat}],
@@ -869,6 +869,53 @@ def test_fix20_paragraph_and_row_use_observed_two_not_saved_zero(display_0245, s
     assert "2 lines · would run 1 line" in line
     assert "I would run daemon fixes at 1 line instead of 2 lines." in text
     assert f == before
+
+
+def test_fix20_solver_seat_summary_shows_only_proven_differences(display_0245):
+    f = display_0245
+    f["allocation"]["decider"] = "solver"
+    row = f["allocation"]["programs"][0]
+    program = f["programs"]["programs"][0]
+    program["cast"] = [
+        {"role": "Conductor", "seat": "claude-opus-5-5@xhigh"},
+        {"role": "prompt_author", "seat": "claude-opus-5-5@max"},
+        {"role": "findings_auditor", "seat": "gpt-6.1-sol-fast@max"},
+        {"role": "implementer", "seat": "gpt-6.1-sol-fast@xhigh"}]
+    program["ladders"] = {
+        name: {"roles": roles} for name, roles in (
+            ("conductor", ["Conductor"]), ("prompt_authors", ["prompt author"]),
+            ("findings", ["findings auditor"]), ("implementers", ["implementer"]),
+            ("planners", ["planner"]), ("helpers", ["helper"]))}
+    row["seats"] = {
+        "conductor": {"agent": "opus55-xhigh", "seat": "claude-opus-5-5@xhigh"},
+        "prompt_authors": {"agent": "opus55-max", "seat": "claude-opus-5-5@max"},
+        "findings": {"agent": "sol61-fast-max", "seat": "gpt-6.1-sol-fast@max"},
+        "implementers": [{"agent": "sol61-max", "seat": "gpt-6.1-sol@max", "lines": 2}],
+        "planners": {"agent": "opus55-max", "seat": "claude-opus-5-5@max"},
+        "helpers": {"agent": "ds41go-flash", "seat": "deepseek-v4.1-flash@max"}}
+    before = copy.deepcopy(f)
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    line = next(line for line in text.splitlines() if line.startswith("seat allocator · "))
+    assert "implementers: sol61-max ×2" in line
+    for name in ("conductor:", "prompt authors:", "findings:", "planners:", "helpers:"):
+        assert name not in line
+    assert line.count("cast comparison unavailable") == 1
+    assert "--all" in line
+    assert f == before
+
+
+def test_fix20_why_all_keeps_unknown_selected_seats_reachable(home, look, monkeypatch, capsys):
+    record = saved_record(home, look)
+    row = record["allocation"]["programs"][0]
+    row["seats"] = {"helpers": {"agent": "ds41go-flash", "seat": "deepseek-v4.1-flash@max"}}
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    forbid_commands(monkeypatch)
+    assert module().main(["why", "[ap:VIEW]"]) == 0
+    text = capsys.readouterr().out
+    assert "helpers: ds41go-flash" not in text
+    assert text.count("cast comparison unavailable") == 1
+    assert module().main(["why", "[ap:VIEW]", "--all"]) == 0
+    assert "helpers: ds41go-flash" in capsys.readouterr().out
 
 
 @pytest.fixture

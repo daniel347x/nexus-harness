@@ -108,31 +108,42 @@ def _cast_matches(seat, cast):
 #   id=oc-allocator-cockpit@seats,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compares recorded model and level before wrapper aliases; names actual seats behind generic role aliases and labels missing cast identities without inventing a difference.,
+#   comment=Shows only proven cast differences after normalizing role spellings; one unknown-comparison note covers the program and why --all retains every selected seat.,
 # ]
-def _seats(row, compiled):
-    """Show real differences, or the selected seat with an explicit unknown cast."""
+def _seats(row, compiled, *, all_seats=False):
+    """Separate proven changes from missing comparisons without hiding selected seats."""
     cast = compiled.get("cast", row.get("cast", []))
-    differences = []
+    differences, inventory, unknown = [], [], []
+    unreadable = False
+    norm = lambda role: " ".join(str(role).replace("_", " ").replace("-", " ").casefold().split())
     for role_local, selections in ((False, row.get("seats") or {}),
                                     (True, row.get("role_seats") or {})):
         for name, chosen in selections.items():
             ladder = (compiled.get("role_overrides", {}) if role_local else
                       compiled.get("ladders", {})).get(name, {})
             roles = [name] if role_local else ladder.get("roles", [])
-            own_cast = [s for s in cast if (s.get("role") or s.get("seat_role")) in roles]
+            own_cast = [s for s in cast if norm(s.get("role") or s.get("seat_role")) in {norm(r) for r in roles}]
             if not own_cast and ladder.get("strict"):
                 own_cast = ladder.get("seats", [])
             known_cast = [s for s in own_cast if s.get("agent") or
                           (s.get("seat") and s["seat"].partition("@")[0] not in ("None", "unknown"))]
+            inventory.append(f"{_words(name)}: " + ", ".join(_seat_text(s, name) for s in _rows(chosen)))
+            if not known_cast or len(known_cast) < len(own_cast):
+                unknown.append(name)
+                unreadable |= bool(own_cast)
+                continue
             changed = [s for s in _rows(chosen) if not _cast_matches(s, known_cast)]
             if changed:
-                differences.append(f"{_words(name)}: " + ", ".join(_seat_text(s, name) for s in changed) +
-                                   (" (cast unreadable)" if own_cast and not known_cast else
-                                    " (cast comparison unavailable)" if cast and not known_cast else ""))
-    if not differences:
-        return "as written" if cast or compiled.get("ladders") else "cast comparison unavailable"
-    return " and ".join(differences) + ("" if cast else " (cast comparison unavailable)")
+                differences.append(f"{_words(name)}: " + ", ".join(_seat_text(s, name) for s in changed))
+    text = " and ".join(inventory if all_seats else differences)
+    text = text or ("no proven seat changes" if unknown else "as written")
+    if unknown:
+        note = "cast comparison unavailable" + ("; some cast identities are unreadable" if unreadable else "")
+        if not all_seats:
+            target = json.dumps(_key(row)) if _key(row) else "PROGRAM"
+            note += f"; selected seats: why {target} --all"
+        text += f" ({note})"
+    return text
 
 
 def _finish(row):
@@ -650,7 +661,7 @@ def _find_program(program, allocation):
 #   id=oc-allocator-cockpit@why,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains a saved choice with its actual decider including rule-fill previews and causal readings; --all retains every reading without commands or writes.,
+#   comment=Explains proven seat changes and causal readings with the actual decider; --all exposes every selected seat and saved reading without commands or writes.,
 # ]
 def why(args):
     """Name the row's actual decider and causal readings; --all reaches every reading."""
@@ -673,7 +684,9 @@ def why(args):
               f" · {_wait_text(wait)}")
     print(f"Break-even: {row.get('break_even') or 'not recorded in this look'}")
     compiled = _program_index(record.get("compiled_programs") or record.get("problem") or {}).get(_key(row), {})
-    print("Seats different from cast: " + _seats(row, compiled))
+    show_all = getattr(args, "all", False)
+    print(("Selected seats: " if show_all else "Seats different from cast: ") +
+          _seats(row, compiled, all_seats=show_all))
     for name, block in (compiled.get("ladders") or {}).items():
         if block.get("strict"):
             print(f"Permitted {_words(name)}: strict keeps its cast as written")
@@ -805,7 +818,7 @@ def _price_text(tag):
 #   id=oc-allocator-cockpit@what_if,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Re-solves saved inputs with the current language solve budget and prices complete recorded casts; labels audit defaults and uses local human times without writes.,
+#   comment=Re-solves saved inputs with the current budget and prices recorded choices; the explicit counterfactual keeps every selected seat visible and labels audit defaults without writes.,
 # ]
 def what_if(args):
     """Re-solve saved choices with today's solve budget, without rebuilding live inputs."""
@@ -907,7 +920,7 @@ def what_if(args):
             for plan, (row, program) in zip(plans, pairs)]
     print(f"What if {before.get('words') or args.program} had {args.change}?"
           f" · same inputs as {_when(allocation.get('look'))} · nothing changed")
-    print(f"Decision: {_lines(after.get('lines', '?'))} · {_seats(after, changed)}"
+    print(f"Decision: {_lines(after.get('lines', '?'))} · {_seats(after, changed, all_seats=True)}"
           f" · why: {after.get('why', 'reason not recorded')}")
     for title, tag, plan, (row, program) in zip(("As recorded", "What if"), tags, plans, pairs):
         print(f"{title}: {_price_text(tag) if tag is not None else '0 lines; no active plan to price'}")
@@ -945,7 +958,7 @@ def correction(args):
 #   id=oc-allocator-cockpit@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Parses cockpit verbs with useful parent and per-verb help plus why --all for every saved reading; lazy gates still open no Workflowy client.,
+#   comment=Parses cockpit verbs with useful help and why --all for every saved reading and selected seat; lazy gates still open no Workflowy client.,
 # ]
 def main(argv=None):
     """Give each cockpit verb its own help description without importing its handler's dependencies."""
@@ -963,7 +976,7 @@ def main(argv=None):
     show.set_defaults(handler=status)
     explain = command("why", "the setting, rule, reading and break-even of a recorded choice")
     explain.add_argument("program")
-    explain.add_argument("--all", action="store_true", help="show every saved reading, not just binding windows")
+    explain.add_argument("--all", action="store_true", help="show every saved reading and selected seat")
     explain.set_defaults(handler=why)
     counter = command("what-if", "re-solve the recorded problem; change nothing anywhere")
     counter.add_argument("program")
