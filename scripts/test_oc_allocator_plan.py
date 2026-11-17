@@ -1,5 +1,6 @@
 """G3's /2 correctness fixtures and reproducible in-process timing inputs."""
 import copy
+import hashlib
 import importlib.util
 import json
 import math
@@ -1819,3 +1820,130 @@ def test_network_three_tier_continuous_product_and_role_override_parity(monkeypa
     record_property("three_tier_continuous", plan._json({
         name: {"shape": plan._shape(model, run), "criteria": run.phases, "timing": timing}
         for name, (model, run, timing) in zip(("network", "whole_teams"), results)}))
+
+
+EXACT_BYTE_BASELINE = json.loads((FIXTURES / "exact-byte-baseline-5e6226dc.json").read_text())
+
+
+@solver
+@pytest.mark.parametrize("factory,args,kwargs,expected", EXACT_BYTE_BASELINE["rows"])
+def test_quality_cap_preserves_leg4_exact_bytes(factory, args, kwargs, expected):
+    pr = globals()[factory](*args, **kwargs)
+    # Compare identical recorded inputs, not a newly compiled 600-second
+    # language block against the old 300-second input digest.
+    if pr["language"]["defaults"]["solve_seconds"] == 600:
+        pr["language"]["defaults"]["solve_seconds"] = 300
+    answer = plan.solve(pr, time_limit=300)
+    assert hashlib.sha256(plan._json(answer).encode()).hexdigest() == expected
+    assert "capped_cells" not in answer.get("solver", {})
+
+
+def quality_cap_problem(*, zero_exposure_override=False):
+    p = program(work=12, choices=[seat(SOL, "chatgpt")])
+    p["share"] = 1
+    for name, role in (("support", "navigator"), ("helpers", "helper"), ("authors", "prose writer")):
+        p["ladders"][name] = {
+            "roles": [role], "care": "flexible", "importance": 5, "exposure": .25,
+            "seats": [seat("claude-opus-5-5@max", "claude"),
+                      seat("deepseek-v4.1-flash@max", "go", tier="acceptable")]}
+    p["options"][0]["eta"] = {name: .1 for name in ("support", "helpers", "authors")}
+    if zero_exposure_override:
+        p["role_overrides"]["prose writer"] = {
+            **copy.deepcopy(p["ladders"]["authors"]), "ladder": "authors", "exposure": 0}
+    pr = problem([p], [window("chatgpt:personal", limit=10000),
+                       window("claude:personal", reset=24, limit=100, used=100),
+                       window("go:main", limit=10000)], horizon=6)
+    if zero_exposure_override:
+        for name in ("support", "helpers"):
+            pr["programs"][0]["prices"][f"claude-opus-5-5@max|{name}"]["claude:personal/weekly"].update(
+                mean=0, p90=0)
+    return pr
+
+
+@solver
+@pytest.mark.parametrize("zero_exposure_override", [False, True])
+def test_quality_cap_first_order_tail_and_complete_lesser_union(zero_exposure_override):
+    pr = quality_cap_problem(zero_exposure_override=zero_exposure_override)
+    model = plan._build_model(pr, relaxed=False, quality_state_cap=1)
+    run = plan._ordered_solve(model, time.perf_counter() + 30)
+    assert run.required_proved, run.phases
+    assert model.capped_cells
+    assert all(row["quality_states"] <= 1 for row in model.capped_cells.values())
+    output = plan._period_output(model, run.values, 0, 0)
+    expected_quality = 1 if zero_exposure_override else 1 - 3 * .05
+    expected = 12 * 2 ** (-3 / pr["programs"][0]["patience_hours"]) * expected_quality
+    assert output["value"] == pytest.approx(expected, rel=3e-6)
+    assert output["accepted_work"] == pytest.approx(12, rel=3e-6)
+    assert output["lesser_choice_work"] == pytest.approx(output["accepted_work"], abs=1e-8)
+    assert plan._dot(model.cap_penalties[0, 0], run.values) >= 0
+    # The native window rows, not a new approximation-specific refusal,
+    # keep all paid Claude work off the full allowance.
+    assert plan._dot(model.spend.get((0, "claude:personal/weekly", 0), {}), run.values) == pytest.approx(0, abs=1e-9)
+
+
+def quality_open_problem(count=None, claude_used=None):
+    """The study's open-care and running-clone transforms, on the saved look."""
+    real = network_real_problem()
+    pr = copy.deepcopy(real)
+    if count is not None:
+        base = [p for p in real["programs"] if p["state"] == "running"]
+        words = sorted(pr["language"]["classes"], key=lambda key: pr["language"]["classes"][key]["patience_hours"])
+        pr["programs"], pr["seed"] = [], 0
+        for i in range(count):
+            p = copy.deepcopy(base[i % len(base)])
+            word, key = words[i % len(words)], f"clone-{count}-0-{i}"
+            p.update(key=key, program=key, words=f"synthetic program {i + 1}", queue_place=i + 1,
+                     queue_weight=pr["language"]["defaults"]["queue_decay"] ** i,
+                     **{"class": word, "patience_hours": pr["language"]["classes"][word]["patience_hours"],
+                        "share": pr["language"]["classes"][word]["share"]})
+            pr["programs"].append(p)
+    donor = next(p for p in real["programs"] if p["care"] == "open")
+    recipe = json.loads((FIXTURES / "network-acceptance.json").read_text())
+    for p in pr["programs"]:
+        for name in ("ladders", "prices", "speed", "audit_levels", "options", "care", "importance"):
+            p[name] = copy.deepcopy(donor[name])
+        for option in p["options"]:
+            for name in p["ladders"]:
+                if (name != "implementers" and not option["eta"].get(name) and
+                        not p.get("overhead_seat_hours_per_hour", {}).get(name)):
+                    option["eta"][name] = recipe["support_eta_guess"].get(name, .02)
+    if claude_used is not None:
+        for w in pr["windows"]:
+            if w["pool"] == "claude" and w.get("scope", "account") == "account" and w["kind"] == "weekly":
+                w["used"] = claude_used
+                w["paced_room"] = [loop.paced_room(w, p["end"], pr["now"], pr["language"]["defaults"]["aim"])
+                                   for p in pr["periods"]]
+    return json.loads(plan._json(pr))
+
+
+@pytest.mark.parametrize("claude_used", [None, 45])
+def test_quality_cap_budget_keeps_five_open_programs_exact_between_five_and_ten_minutes(claude_used):
+    forecast = plan._quality_budget(quality_open_problem(claude_used=claude_used), 48, 600)
+    assert 300 < forecast["estimated_exact_seconds"] < 600
+    assert not forecast["use_cap"]
+
+
+def test_quality_cap_budget_selects_capped_form_only_past_ten_minutes():
+    forecast = plan._quality_budget(quality_open_problem(count=6), 48, 600)
+    assert forecast["estimated_exact_seconds"] > 600
+    assert forecast["count_is_lower_bound"] and forecast["use_cap"]
+    assert not plan._quality_budget(problem(), 48, 600)["use_cap"]
+
+
+def test_quality_cap_ten_minute_budget_and_existing_nonoverlap_owners(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    assert compiler.LANGUAGE["defaults"]["solve_seconds"] == 600
+    directory = tmp_path / "state"
+    monkeypatch.setattr(loop, "state_dir", lambda: directory)
+    monkeypatch.setattr(loop, "read_live", lambda *args: pytest.fail("A second look passed the flock"))
+    with loop.LookLock(directory):
+        assert loop.main_run([]) == 3
+    assert "another look holds the lock" in capsys.readouterr().out
+    monkeypatch.setattr(loop, "UNIT_DIR", tmp_path / "units")
+    monkeypatch.setattr(loop.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=0, stdout="", stderr=""))
+    assert loop.timer("install") == 0
+    service = (loop.UNIT_DIR / "opencode-allocator.service").read_text()
+    timer = (loop.UNIT_DIR / "opencode-allocator.timer").read_text()
+    assert "Type=oneshot" in service and "TimeoutStartSec=0" in service
+    assert "OnCalendar=*-*-* *:00,15,30,45:00" in timer and "Persistent=true" in timer

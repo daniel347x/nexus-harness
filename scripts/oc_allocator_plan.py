@@ -41,6 +41,10 @@ DEFAULT_METHOD = "two-stage"
 DEFAULT_EXTRAS_ORDER = "value"
 TIE_SECONDS = 10.0
 WHOLE_LINE_MIP_GAP = .01
+# Calibrated from the frozen open-care references at 5e6226dc: 424 / 465 s
+# for about 600K plan-plus-look columns. The ten-minute line is about 750K
+# flow columns, not a restriction on programs, seats, roles or windows.
+EXACT_SECONDS_PER_FLOW_COLUMN = .0008
 
 
 class PlanAnswer(dict):
@@ -465,6 +469,9 @@ class _Model:
     standing_logins: set = field(default_factory=set)
     cell_value: dict = field(default_factory=dict)
     cell_lesser: dict = field(default_factory=dict)
+    quality_state_cap: int = 48
+    capped_cells: dict = field(default_factory=dict)
+    cap_penalties: dict = field(default_factory=dict)
 
     def var(self, upper, name, integral=False):
         col = len(self.lower)
@@ -794,26 +801,140 @@ def _casts(problem, program, blocks, choices, option, start, end, index, *, prun
     return casts
 
 
+def _network_classes(program, blocks, allowed, primary_block, deciding, option, *, deadline=INF, model=None):
+    """The shared implementer classes used by construction and its size forecast."""
+    classes = {}
+    for maker in allowed[primary_block]:
+        _check_time(deadline, "building quality-product networks", model)
+        speed = program.get("speed", {}).get(maker["seat"], 1.0)
+        speed = speed.get("value", 1.0) if isinstance(speed, dict) else speed
+        speed = speed if _number(speed) and speed > 0 else 1.0
+        if speed * option.get("accepted_per_line_hour", 1.0) <= 0:
+            continue
+        compatible = {name: [seat for seat in allowed[name] if blocks[name]["ladder"] not in deciding or
+                             seat["family"] != maker["family"]] for name in blocks if name != primary_block}
+        if any(not seats for seats in compatible.values()):
+            continue
+        key = (maker["family"], speed, maker.get("tier"), maker["q"])
+        classes.setdefault(key, []).append((maker, compatible))
+    return classes
+
+
+# @beacon[
+#   id=oc-allocator-plan@quality_budget,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Forecasts exact network flow columns against the caller's solve allowance; the quality-state cap is selected only past the measured budget line and never changes permissions or limits.,
+# ]
+def _quality_budget(problem, state_cap, seconds, *, prune_seats=True, deadline=INF):
+    """Choose exact unless its calibrated flow-column forecast exceeds the budget.
+
+    Count the same class sources, quality arcs and tier seat splits as _arcflow,
+    without allocating a model or enumerating teams. Ordinary within-cap menus
+    take a cheap exact fast path. A partial count already beyond the line is
+    sufficient: it is a lower bound on size, not a claimed runtime certificate.
+    This is a measured size heuristic, not a wall-clock guarantee.
+    """
+    periods = _coalesced_periods(problem)
+    possible = False
+    for program in problem["programs"]:
+        if not any(_period_limit(problem, program, p["start"], p["end"], t)
+                   for t, p in enumerate(periods)):
+            continue
+        products = {()}
+        for name, block in _blocks(program).items():
+            if block["ladder"] == "implementers":
+                continue
+            factors = {_quality_factor({name: block}, name, seat) for seat in block.get("seats", [])}
+            products = {tuple(sorted((*product, factor))) if factor != 1 else product
+                        for product in products for factor in factors}
+            if len(products) > state_cap:
+                possible = True
+                break
+        if possible:
+            break
+    result = {"use_cap": False, "flow_columns": 0, "estimated_exact_seconds": 0.0,
+              "count_is_lower_bound": False, "seconds_per_flow_column": EXACT_SECONDS_PER_FLOW_COLUMN,
+              "budget_seconds": seconds}
+    if not possible:
+        return result
+    preferred = problem["language"]["tiers"]["preferred"]["q"]
+    counted = 0
+    for stage_periods in (periods, problem["periods"][:1]):
+        for program in problem["programs"]:
+            _check_time(deadline, "forecasting exact network size")
+            blocks = _blocks(program)
+            choices = {name: _routes(problem, program, block) for name, block in blocks.items()}
+            options = _options(program)
+            for t, period in enumerate(stage_periods):
+                start, end = period["start"], period["end"]
+                limit = _period_limit(problem, program, start, end, t)
+                if not limit:
+                    continue
+                for option in options:
+                    info = _admitted(problem, program, blocks, choices, option, start, end, t,
+                                     prune=prune_seats, first_limit=limit)
+                    if info is None:
+                        continue
+                    allowed, primary, deciding = info
+                    classes = _network_classes(program, blocks, allowed, primary, deciding, option,
+                                               deadline=deadline)
+                    for members in classes.values():
+                        maker, compatible = members[0]
+                        states = {((), maker["q"] < preferred)}
+                        counted += len(members)
+                        layers = []
+                        for name, seats in compatible.items():
+                            tiers = {}
+                            for seat in seats:
+                                tier = (_quality_factor(blocks, name, seat), seat["q"] < preferred)
+                                tiers.setdefault(tier, 0)
+                                tiers[tier] += 1
+                            layers.append((name, tiers))
+                        layers.sort(key=lambda layer: (len(layer[1]) > 1,
+                                                       min(key[0] for key in layer[1]), layer[0]))
+                        for _, tiers in layers:
+                            if len(tiers) > 1:
+                                counted += len(states) * len(tiers)
+                            counted += sum(count for count in tiers.values() if count > 1)
+                            states = {(tuple(sorted((*product, factor))) if factor != 1 else product,
+                                       was_lesser or is_lesser)
+                                      for product, was_lesser in states for factor, is_lesser in tiers}
+                            if counted * EXACT_SECONDS_PER_FLOW_COLUMN > seconds:
+                                result.update(use_cap=True, flow_columns=counted,
+                                              estimated_exact_seconds=counted * EXACT_SECONDS_PER_FLOW_COLUMN,
+                                              count_is_lower_bound=True)
+                                return result
+    result.update(flow_columns=counted, estimated_exact_seconds=counted * EXACT_SECONDS_PER_FLOW_COLUMN,
+                  use_cap=counted * EXACT_SECONDS_PER_FLOW_COLUMN > seconds)
+    return result
+
+
 # @beacon[
 #   id=oc-allocator-plan@arcflow,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Builds exact per-cell quality-product networks shared by implementer class; tier flows split among seats and terminal states count work with any lesser role once.,
+#   comment=Builds product networks shared by implementer class with a deterministic first-order tail beyond the quality-state cap; tier splits and the complete lesser-role union remain intact.,
 # ]
 def _arcflow(model, program, blocks, choices, option, start, end, t, i, limit, capacity, backlog,
              weight, discount, all_work, by_audit, by_primary, by_support, groups, *, prune, deadline):
-    """Replace whole-team enumeration without changing its projected feasible set.
+    """Keep exact product states up to the cap, then a conservative first-order tail.
 
     Each implementer class has one source, one layer per support role and a
     state for the quality product so far. Seats in one tier split that tier's
     flow. Every existing row sees only role-seat marginals, and value sees only
-    the terminal product, so network flows and mixtures of whole teams project
-    to the same rows and objectives. A state also remembers whether any role
-    is lesser, including zero-exposure roles, for the efficient set's union.
+    the terminal product. Below the cap, flows and mixtures of whole teams
+    project to the same rows and objectives. A state also remembers whether any
+    role is lesser, including zero-exposure roles, for the efficient set's union.
 
     A sorted multiset of factors keys each product: multiplication order never
-    creates duplicate states, and no rounding, state cap or additive loss is
-    used. Networks share only implementers with equal family, speed, tier and q.
+    creates duplicate states without rounding. Keep the existing layer order:
+    single-tier roles, then the largest exposed losses, then name order. Once
+    another layer would exceed the quality-state cap, its remaining roles are
+    first-order losses at the best remaining team. This keeps consequential
+    interactions exact first; it is not an optimal subset search. A separate
+    two-state tail preserves the lesser-role union without multiplying quality
+    states. Networks share implementers with equal family, speed, tier and q.
     """
     problem, level = model.problem, option["audit_level"]
     info = _admitted(problem, program, blocks, choices, option, start, end, t,
@@ -827,21 +948,8 @@ def _arcflow(model, program, blocks, choices, option, start, end, t, i, limit, c
     lesser = model.cell_lesser.setdefault((i, t), {})
     extra = model.group_routes.setdefault((i, t), [])
     preferred = problem["language"]["tiers"]["preferred"]["q"]
-    classes = {}
-    for maker in allowed[primary_block]:
-        _check_time(deadline, "building quality-product networks", model)
-        speed = program.get("speed", {}).get(maker["seat"], 1.0)
-        speed = speed.get("value", 1.0) if isinstance(speed, dict) else speed
-        speed = speed if _number(speed) and speed > 0 else 1.0
-        accepted = speed * option.get("accepted_per_line_hour", 1.0)
-        if accepted <= 0:
-            continue
-        compatible = {name: [seat for seat in allowed[name] if blocks[name]["ladder"] not in deciding or
-                             seat["family"] != maker["family"]] for name in blocks if name != primary_block}
-        if any(not seats for seats in compatible.values()):
-            continue
-        key = (maker["family"], speed, maker.get("tier"), maker["q"])
-        classes.setdefault(key, []).append((maker, compatible))
+    classes = _network_classes(program, blocks, allowed, primary_block, deciding, option,
+                               deadline=deadline, model=model)
     for (_, speed, _, _), members in classes.items():
         maker, compatible = members[0]
         accepted = speed * option.get("accepted_per_line_hour", 1.0)
@@ -902,8 +1010,15 @@ def _arcflow(model, program, blocks, choices, option, start, end, t, i, limit, c
         # Single-tier roles add no branching. Earlier large losses merge common
         # products sooner, exactly as in the study's network.
         layers.sort(key=lambda layer: (len(layer[1]) > 1, min(key[0] for key in layer[1]), layer[0]))
-        for name, tiers in layers:
+        capped = []
+        for position, (name, tiers) in enumerate(layers):
             _check_time(deadline, "building a quality-product layer", model)
+            if len(tiers) > 1:
+                projected = {tuple(sorted((*factors, factor))) if factor != 1 else factors
+                             for factors, _ in states for factor, _ in tiers}
+                if len(projected) > model.quality_state_cap:
+                    capped = layers[position:]
+                    break
             following = {}
             if len(tiers) == 1:
                 (factor, is_lesser), seats = next(iter(tiers.items()))
@@ -927,6 +1042,44 @@ def _arcflow(model, program, blocks, choices, option, start, end, t, i, limit, c
                 for tier, seats in tiers.items():
                     split(name, seats, inflow[tier])
             states = following
+        if capped:
+            # Only the objective is approximated. The role-seat marginals
+            # still feed the same selection, routing, window and p90 rows.
+            record = model.capped_cells.setdefault((i, t, level), {
+                "ladders": set(), "quality_states": 0})
+            record["ladders"].update(name for name, _ in capped)
+            record["quality_states"] = max(record["quality_states"], len({factors for factors, _ in states}))
+            best_product = math.prod(max(factor for factor, _ in tiers) for _, tiers in capped)
+            top = max(math.prod(factors) for factors, _ in states) * best_product
+            union = {}
+            for (factors, had_lesser), terms in states.items():
+                _add(model.primary[i], terms, scale * math.prod(factors) * best_product)
+                _add(cell, terms, scale * math.prod(factors) * best_product)
+                _add(union.setdefault(had_lesser, {}), terms)
+            penalties = model.cap_penalties.setdefault((i, t), {})
+            for name, tiers in capped:
+                _check_time(deadline, "building a first-order quality layer", model)
+                best = max(factor for factor, _ in tiers)
+                following, inflow = {}, {tier: {} for tier in tiers}
+                for had_lesser, terms in union.items():
+                    balance = {col: -coef for col, coef in terms.items()}
+                    for ti, (factor, is_lesser) in enumerate(tiers):
+                        col = model.var(upper, f"first order|{tag}|{name}|{int(had_lesser)}|{ti}")
+                        extra.append(col)
+                        balance[col] = 1.0
+                        inflow[factor, is_lesser][col] = 1.0
+                        following.setdefault(had_lesser or is_lesser, {})[col] = 1.0
+                        if factor < best:
+                            loss = scale * top * (1 - factor / best)
+                            model.primary[i][col] = -loss
+                            cell[col] = -loss
+                            penalties[col] = loss
+                    model.row(0, 0, balance, f"first-order balance|{tag}|{name}|{int(had_lesser)}")
+                for tier, seats in tiers.items():
+                    split(name, seats, inflow[tier])
+                union = following
+            _add(lesser, union.get(True, {}), accepted)
+            continue
         for (factors, had_lesser), terms in states.items():
             _add(model.primary[i], terms, scale * math.prod(factors))
             _add(cell, terms, scale * math.prod(factors))
@@ -1039,11 +1192,12 @@ def _reserve_preview(model, i, program, standing):
 
 
 def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats=True, deadline=INF,
-                 _whole_teams=False):
-    """Build exact role networks; whole teams remain an internal test reference."""
+                 _whole_teams=False, quality_state_cap=48):
+    """Build product networks with the requested state cap; whole teams are a test reference."""
     from oc_allocator_loop import capped_assignments, FillRoom
     periods = periods if periods is not None else _coalesced_periods(problem)
     model = _Model(problem, periods, relaxed)
+    model.quality_state_cap = quality_state_cap
     model.extras = _extras_pairs(problem)
     cfg = problem["language"]["defaults"]
     now = problem["now"]
@@ -1914,11 +2068,11 @@ def _period_output(model, values, i, t):
 
 
 def _stage(problem, deadline, *, relaxed, first_room=None, joined=False, canonical_origins=None,
-           extras_order=DEFAULT_EXTRAS_ORDER, prune_seats=True):
+           extras_order=DEFAULT_EXTRAS_ORDER, prune_seats=True, quality_state_cap=48):
     started = time.perf_counter()
     periods = None if relaxed or joined else problem["periods"][:1]
     model = _build_model(problem, relaxed=relaxed, periods=periods, first_room=first_room,
-                         prune_seats=prune_seats, deadline=deadline)
+                         prune_seats=prune_seats, deadline=deadline, quality_state_cap=quality_state_cap)
     model.canonical_origins = canonical_origins
     model.whole_line_step = not relaxed and not joined
     built = time.perf_counter()
@@ -2216,9 +2370,10 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
 #   id=oc-allocator-plan@solve,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Solves exact per-role quality-product networks for the continuous plan and whole line choices with explicit bounds; mixed-look previews stay greedy while standing work remains reserved.,
+#   comment=Solves product networks with a deterministic quality-state cap in both stages while preserving native window and proof policies; mixed-look previews stay greedy and standing work remains reserved.,
 # ]
-def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=None, prune_seats=True) -> dict:
+def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=None, prune_seats=True,
+          quality_state_cap: int = 48) -> dict:
     """Never raise at G1's seam or publish unproved required criteria.
 
     The continuous plan always proves its required stages. Whole line choices
@@ -2230,8 +2385,12 @@ def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=
     their actual running costs and slots remain fixed native commitments.
     ``prune_seats=False`` disables R2 dominance but retains the pre-R2
     coalescing of exact-equivalent free choices, with every incumbent kept.
-    Per-cell layered networks retain the whole-team quality product without
-    enumerating teams; there is no quality-state cap or additive approximation.
+    Per-cell layered networks retain the exact product up to quality_state_cap.
+    If the calibrated exact-size forecast exceeds this call's solve allowance,
+    remaining roles beyond quality_state_cap use conservative first-order
+    losses without changing any native constraint. Otherwise the network stays
+    exact, even above that state count. Both stages use the same chosen form;
+    within-cap answers remain byte-identical to the uncapped network.
     """
     started = time.perf_counter()
     timings = {}
@@ -2257,9 +2416,13 @@ def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=
         problem["programs"].sort(key=lambda p: (p.get("queue_place", 0), p["key"]))
         if not problem.get("periods"):
             return _status("infeasible", "The recorded problem has no periods")
+        quality_forecast = (_quality_budget(problem, quality_state_cap, time_limit,
+                                            prune_seats=prune_seats, deadline=deadline)
+                            if time.perf_counter() < deadline else {"use_cap": False})
+        effective_cap = quality_state_cap if quality_forecast["use_cap"] else INF
         plan, plan_run, timings["plan"] = _stage(
             problem, deadline, relaxed=method != "joined", joined=method == "joined",
-            extras_order=extras_order, prune_seats=prune_seats)
+            extras_order=extras_order, prune_seats=prune_seats, quality_state_cap=effective_cap)
         if not plan_run.required_proved:
             status = "infeasible" if plan_run.termination == "Infeasible" or (
                 plan_run.canonicalizations and not plan_run.canonicalizations[-1]["zeroed"]) else "timeout"
@@ -2275,7 +2438,7 @@ def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=
             origins = {i for i, value in plan_run.primary_work.items() if value == 0}
             look, look_run, timings["one_look"] = _stage(
                 problem, deadline, relaxed=False, first_room=room, canonical_origins=origins,
-                extras_order=extras_order, prune_seats=prune_seats)
+                extras_order=extras_order, prune_seats=prune_seats, quality_state_cap=effective_cap)
             if not look_run.required_accepted:
                 status = "infeasible" if look_run.termination == "Infeasible" or (
                     look_run.canonicalizations and not look_run.canonicalizations[-1]["zeroed"]) else "timeout"

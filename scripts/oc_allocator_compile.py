@@ -55,7 +55,7 @@ LANGUAGE = {
         "aim": 0.95, "hard_cap": 1.0, "window_watch": 0.9, "unfilled": 0.9,
         "throttle_hours": 4, "wait_hours": 3, "credit_hours": 24,
         "seat_stand_hours": 6, "dwell_minutes": 45, "kappa_line_hours": 0.25,
-        "near_tie": 0.01, "max_lines": 3, "look_minutes": 15, "solve_seconds": 300,
+        "near_tie": 0.01, "max_lines": 3, "look_minutes": 15, "solve_seconds": 600,
         "period_grid_hours": [6, 12, 18, 24, 36, 48, 72, 96, 120, 144, 168],
     },
 }
