@@ -10,7 +10,7 @@ import oc_allocator_statements as statements
 from test_oc_allocator_statements import FakeWorkflowy
 
 
-@pytest.mark.parametrize("unreadable", [False, True])
+@pytest.mark.parametrize("unreadable", [False, True, "malformed"])
 def test_p2_migrated_conductor_history_is_explicit_and_keeps_live_fallback(monkeypatch, capsys, unreadable):
     root, archive = "[ap:ROOT1]", "[ap:HIST1]"
     note = '''```yaml
@@ -34,7 +34,10 @@ program_interface:
 '''
     wf = FakeWorkflowy({root: note, archive: history})
     if unreadable:
-        wf.fail_on = archive
+        if unreadable == "malformed":
+            wf.notes[archive] = history.replace("    - number: 2\n      status: closed", "    - status: closed")
+        else:
+            wf.fail_on = archive
         wf.notes[root] = note.replace("status: live", "status: live\n      execution: {model: openai/from-live}")
     original = statements.extract_yaml_block
     reads = []

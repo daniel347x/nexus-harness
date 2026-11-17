@@ -86,7 +86,7 @@ def _required(note, key, where):
 #   id=oc-allocator-statements@program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads policy cast demand and fresh shared registry history while the independent running observation proceeds; unreadable history keeps live rows and Conductor precedence stays unchanged.,
+#   comment=Reads policy cast demand and fresh shared registry history while the running observation proceeds; unreadable or malformed history keeps the existing visible live-row fallback and Conductor precedence.,
 # ]
 async def _program(wf, root, running=None):
     """Read cast, demand and explicit registry history; keep model precedence.
@@ -94,8 +94,9 @@ async def _program(wf, root, running=None):
     Demand is carried verbatim, including unreadable values, for the compiler.
     No section adds no key. The living program_interface supplies only its
     existing seed pointer and sessions, never a demand home. History uses this
-    same client, not the YAML compatibility seam, with live-row fallback. An
-    awaitable running observation is joined only after the note reads finish.
+    same client, not the YAML compatibility seam, with its existing live-row
+    fallback for both read and parse errors. An awaitable running observation
+    is joined only after the note reads finish.
     """
     title, note = await wf.read_note(root)
     policy_block = extract_yaml_block(note, "policy") or {}
@@ -104,7 +105,9 @@ async def _program(wf, root, running=None):
     try:
         resolved, sessions = await oc_registry.read_registry(wf, note, history=True, cache=False)
         interface = resolved or {}
-    except oc_registry.RegistryError as error:
+    except Exception as error:
+        # The old compatibility reader also falls back on malformed row numbers,
+        # which the registry currently reports as KeyError or ValueError.
         sessions = interface.get("sessions") or []
         pointer = oc_registry.archive_handle(interface)
         print(f"Warning: registry history at {pointer} is unreadable; the compatibility reader returns live rows "
