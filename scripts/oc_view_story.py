@@ -36,7 +36,8 @@ import time
 from oc_archive_inventory import HandleIndex, inventory_from_scry, inventory_row
 from oc_binding import row_binding
 from oc_common import registry_from_note
-from oc_view import _record_briefs, _record_handle, _record_number, extract_yaml_block
+from oc_registry import ARCHIVE_KEY, live_registry, read_registry
+from oc_view import (_record_briefs, _record_handle, _record_number, extract_yaml_block, registry_pointer)
 
 
 POLICY = "boom-story-v3-4"
@@ -130,6 +131,27 @@ def _normal_registry(interface):
                      "sessionId": binding[1] if binding and binding[0] != "invalid" else None,
                      "reservation": binding is None})
     return sorted(rows, key=lambda row: (row["number"], row.get("sessionId") or ""))
+
+
+def _registry_fixture(row):
+    """True for the untagged Conductor sessions archive fixture child (bare `conductor_sessions_archive:` note).
+
+    It backs the registry whose closed rows it holds: rendered as a story working note it would duplicate every
+    Conductor row and make each compaction a packet change, so selection drops it. Its rows still reach the packet
+    through the shared reader's merged registry."""
+    note = row.get("note")
+    return isinstance(note, str) and note.lstrip().startswith(ARCHIVE_KEY + ":")
+
+
+async def _full_registry(wf, rows):
+    """(interface with archived rows, its rows) for the program's own root row in `rows`.
+
+    A complete scry already carries the untagged Conductor sessions archive fixture, so the merged registry costs
+    no second read; a root naming a fixture outside this inventory reads it once (`oc_registry.read_registry`,
+    revision-cached). A named archive that cannot be read raises `RegistryError`: callers must say so."""
+    root = rows[0] if rows else {}
+    root_note = (root or {}).get("note") or ""
+    return await read_registry(wf, root_note, inventory=rows)
 
 
 def _sessions(value):
@@ -621,7 +643,7 @@ def _consolidation_list(records, candidates, selected):
 #   id=oc-view-story@select_sources,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the table of contents describes; the current overlays are the live plan, scope, Ledger, ConductorState (the root's direct child carrying that record) and the seed's StageConfiguration, guaranteed; an earlier-record, archived, outside or completed plan/scope/Ledger is guaranteed history labelled not current, every other ConductorState copy soft history, Dan's Authorization (by title) guaranteed history; each selected block gets its id (B0001 …, the changes file C…), the first field of its heading; its orientation is the one frame every reader gets first (frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView, current Briefs and a quick assignment); a delta carries only records changed since the base cut (orientation and overlays only when they changed, the card always) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct.,
+#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the table of contents describes; the current overlays are the live plan, scope, Ledger, ConductorState (the root's direct child carrying that record) and the seed's StageConfiguration, guaranteed; an earlier-record, archived, outside or completed plan/scope/Ledger is guaranteed history labelled not current, every other ConductorState copy soft history, Dan's Authorization (by title) guaranteed history; each selected block gets its id (B0001 …, the changes file C…), the first field of its heading; its orientation is the one frame every reader gets first (frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView, current Briefs and a quick assignment); a delta carries only records changed since the base cut (orientation and overlays only when they changed, the card always) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct; the untagged Conductor sessions archive fixture is never selected as a soft working note, since the interface it backs already carries every row.,
 # ]
 def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None, block_prefix="B"):
     """Select an ordinary full/delta bundle from complete normalized self-note rows.
@@ -644,13 +666,19 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     selected item gets its block id (``block_prefix`` B, the changes file's C, then 0001 … in packet order), the
     first field of its heading.
     """
+    rows = [row for row in rows if not _registry_fixture(row)]
     rows = [inventory_row(dict(row), order) for order, row in enumerate(rows)]
     interface = interface.get("program_interface", interface) if isinstance(interface, dict) else {}
+    pointer = registry_pointer(interface)
+    archive_ids = HandleIndex(rows).candidates(pointer) if pointer else set()
+    rows = [row for row in rows if row["id"] not in archive_ids]
     row_ids = {row["id"] for row in rows}
     root = next((row for row in rows if row.get("parent_id") not in row_ids), rows[0] if rows else None)
     root_note = (root or {}).get("note") or ""
     if not interface:
-        interface = registry_from_note(root_note)[0] or {}
+        # history=False: the caller passes the shared reader's merged interface; a bare row list cannot read the
+        # archive, and a selection must never start I/O of its own.
+        interface = registry_from_note(root_note, history=False)[0] or {}
     registry = _normal_registry(interface)
     policy, quick = _block(root_note, "policy"), _block(root_note, "quick_state")
     # quick_state commonly shares policy's YAML fence; the shared reader handles either placement.
@@ -1650,7 +1678,7 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
 #   id=oc-view-story@gather_program,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows (its blocks C0001 …); earlier_records=True (both modes: tool mode and, by Dan's ruling 1, the standing account) also finds the program's earlier-record Docks (the cut ledger first, then the root note's own earlier-record lines, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history, each row marked with its Dock (never a current overlay; the table of contents' origin) (result["earlierRecords"]); False keeps the packet byte for byte.,
+#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows (its blocks C0001 …); earlier_records=True (both modes: tool mode and, by Dan's ruling 1, the standing account) also finds the program's earlier-record Docks (the cut ledger first, then the root note's own earlier-record lines, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history, each row marked with its Dock (never a current overlay; the table of contents' origin) (result["earlierRecords"]); False keeps the packet byte for byte; the registry is the shared full projection (live root rows merged with the untagged archive fixture the root names, taken from this same scry when it is there, else one revision-cached read; an unreadable fixture is a visible missing entry, never a partial registry).,
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
                          regather=False, delta=False, current=None, changes_cut=None, earlier_records=False):
@@ -1667,6 +1695,9 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
     earlier-record Docks `oc.sh archive_cut` left beside the root, as the
     program's own records placed after the root and before its live rows, with
     ``result["earlierRecords"]`` and one source-qualification line naming them.
+    The registry is the shared full projection: the root's live rows plus its
+    untagged Conductor sessions archive fixture, read from this same scry when the
+    root names it, so historical reports, Briefs and Conductor numbers stay whole.
     """
     if wf is None:
         from oc_seal import SealClient
@@ -1674,13 +1705,12 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
             return await gather_program(program, wf=client, card=card, sessions=sessions, previous_cut=previous_cut,
                                         packet=packet, regather=regather, delta=delta, current=current,
                                         changes_cut=changes_cut, earlier_records=earlier_records)
-    missing, rows, interface = [], [], {}
+    missing, rows = [], []
     try:
         reply = _json_reply(await wf.call("node", "scry", {"root_handle": program, "size_limit": 0,
                                                           "allow_anchor_dock": True, "include_archives": True}))
         inventory = inventory_from_scry(reply)
         rows = inventory["rows"]
-        interface = registry_from_note(inventory["root"].get("note") or "")[0] or {}
     except Exception as error:
         missing.append({"handle": program, "class": "program", "reason": f"Complete cached program inventory unavailable: {error}", "pending": True})
         # A useful root/card/current view can survive a source gap. It is not
@@ -1689,9 +1719,15 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
             root = await _read_reference(wf, program, 0)
             root["in_program"] = True
             rows = [root]
-            interface = registry_from_note(root.get("note") or "")[0] or {}
         except Exception as root_error:
             missing.append({"handle": program, "class": "program", "reason": str(root_error), "pending": True})
+    try:
+        interface, _all_rows = await _full_registry(wf, rows)
+        interface = interface or {}
+    except Exception as error:  # RegistryError included: a partial registry is never shown silently
+        interface = live_registry((rows[0] if rows else {}).get("note") or "")[0] or {}
+        missing.append({"handle": program, "class": "registry",
+                        "reason": f"Conductor sessions archive unreadable: {error}", "pending": True})
     earlier, earlier_notes = [], []
     if earlier_records and rows:
         known_ids = {row["id"] for row in rows}

@@ -279,6 +279,17 @@ def _weighted_median(values):
             return value
 
 
+def _weighted_quantile(values, fraction):
+    """The weighted median's first-reaching rule, at the requested fraction."""
+    if not values:
+        return None
+    total, cumulative = sum(w for _, w in values), 0
+    for value, weight in sorted(values):
+        cumulative += weight
+        if cumulative >= fraction * total:
+            return value
+
+
 def _rate_row(runs, until):
     sample = runs[0]
     row = {k: sample[k] for k in ("role", "block", "seat", "model", "level", "provider", "pool", "unit", "band")}
@@ -641,7 +652,7 @@ def seat_speed(db, since, until):
 #   id=allocator-telemetry@program_multipliers,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Backcasts the same program seats and hours at unadjusted fleet rates and returns weighted actual A forecast F one-day k and bounded m together without writing the ledger.,
+#   comment=Backcasts unchanged program seats and hours at unadjusted fleet rates through the shared calculation and returns weighted actual A forecast F one-day k and bounded m without writing the ledger.,
 # ]
 def program_multipliers(db, since, until, *, programs=(), pools=()):
     """Seed m from the ledger, preserving the unadjusted forecast for later checks.
@@ -652,13 +663,20 @@ def program_multipliers(db, since, until, *, programs=(), pools=()):
     one prior day, while an hour stays close to one. No evidence gives m=1.
     The backcast uses the current fleet table (program included), not a claim of
     out-of-sample prediction. Stage 2 must store each forecast before its spend.
-    With incomplete prices, retain independently known A and F and calibrate m
+    The shared calculation also serves the one-off demand derivation, without
+    changing this reader's partition or output. With incomplete prices, retain
+    independently known A and F and calibrate m
     only on their common completely priced runs; those calibration totals and
     their missing-call counts are explicit, never presented as the whole program.
     """
     fits = _pool_fits(quota_fits(db, since, until))
     calls = _priced(_rows(db, since, until), fits)
     rates, _ = _rates(db, calls, since, until, fits)
+    return _program_multipliers(calls, rates, since, until, programs=programs, pools=pools)
+
+
+def _program_multipliers(calls, rates, since, until, *, programs=(), pools=()):
+    """The multiplier calculation, shared without changing its historical runs."""
     runs = _runs(calls, since, until, conductor_cut=False)
     lookup = {_key(r): r for r in rates}
     grouped = defaultdict(list)
@@ -713,6 +731,202 @@ def program_multipliers(db, since, until, *, programs=(), pools=()):
                        "weighted_window_days": weighted_days, "weighted_evidence_days": evidence_days,
                        "forecast_basis": "unadjusted fleet backcast"})
     return _report("multipliers", since, until, rows=result, half_life_days=7)
+
+
+def _demand_role(role):
+    return " ".join((role or "").replace("_", " ").replace("-", " ").casefold().split())
+
+
+def _demand_stretches(run, idle_split_hours, until):
+    """Remove only long primary idle gaps; retain the original fleet key."""
+    members = run["members"]
+    groups, current = [], []
+    start = run["start"]
+    for member in members:
+        if current:
+            previous = current[-1]
+            end = previous["timestamp"] + max(0, previous["duration_ms"] or 0) / 1000
+            if member["timestamp"] - end > idle_split_hours * 3600:
+                groups.append((start, min(run["end"], end), current))
+                start, current = max(run["start"], member["timestamp"]), []
+        current.append(member)
+    if current:
+        last = current[-1]
+        end = last["timestamp"] + max(0, last["duration_ms"] or 0) / 1000
+        end = min(run["end"], end) if run["end"] - end > idle_split_hours * 3600 else run["end"]
+        groups.append((start, end, current))
+    return [{**run, "start": a, "end": b, "members": group,
+             "seat_hours": max(0, b - a) / 3600,
+             "weighted_seat_hours": _weighted_hours(a, b, until)}
+            for a, b, group in groups]
+
+
+def _demand_inputs(db, since, until, *, excluded=()):
+    """One native fleet table and the multiplier's own clamped figures."""
+    fits = _pool_fits(quota_fits(db, since, until))
+    read = _rows(db, since, until)
+    calls = _priced([r for r in read if r["program_root"] not in excluded and
+                     r["stamp_program"] not in excluded], fits)
+    rates, _ = _rates(db, calls, since, until, fits)
+    multipliers = _program_multipliers(calls, rates, since, until)["rows"]
+    return calls, _runs(calls, since, until, conductor_cut=False), {
+        _key(r): r["pool_units"]["pooled_mean"]["value"] for r in rates}, {
+        (r["program"], r["pool"]): r["m"] for r in multipliers}, {
+        "calls": len(read), "sessions": len({r["session_id"] for r in read}),
+        "roots": len({r["program"] for r in read if r["program"]}),
+        "excluded_calls": len(read) - len(calls)}
+
+
+def _demand_equivalents(run, rates, multipliers, until):
+    rate = rates.get(_key(run))
+    m = multipliers.get((run["program"], run["pool"]), 1.0)
+    cost, weighted = _total(run["members"], "cost"), _total(run["members"], "cost", until)
+    return {**run,
+            "equivalent_hours": weighted / (rate * m) if weighted is not None and rate else
+                                run["weighted_seat_hours"],
+            "plain_equivalent_hours": cost / (rate * m) if cost is not None and rate else run["seat_hours"]}
+
+
+def _demand_window_hours(runs, start, end, *, weighted=False):
+    field = "equivalent_hours" if weighted else "plain_equivalent_hours"
+    return sum(r[field] * max(0, min(r["end"], end) - max(r["start"], start)) /
+               (r["end"] - r["start"]) for r in runs if r["end"] > r["start"])
+
+
+def _demand_peak(runs, start, end):
+    events = []
+    for run in runs:
+        a, b = max(start, run["start"]), min(end, run["end"])
+        if b > a:
+            events.extend(((a, 1), (b, -1)))
+    count, peak = 0, 0
+    for _, change in sorted(events):
+        count += change
+        peak = max(peak, count)
+    return peak
+
+
+# This is the one-off population definition, not a look-time language table.
+DEMAND_DERIVATION = {
+    "since": "2026-11-03T00:00:00Z", "until": "2026-11-17T00:00:00Z",
+    "excluded_programs": ["[ap:SWSMP1]"],
+    "primary_roles": ["implementer", "quick worker", "repair leg", "spike"],
+    "bands": {"occasional": {"lower": 0, "upper": 0.5, "centre": 0.25},
+              "daily": {"lower": 0.5, "upper": 2, "centre": 1.0},
+              "working": {"lower": 2, "upper": 12, "centre": 6.0}},
+    "thin_band_size": 5,
+    "program_days": "UTC days with a primary call; equivalent hours divided by the peak of split primary spans.",
+    "windows": "Whole-hour windows wholly inside each UTC day; equal weights for the band's 90th percentile.",
+    "quick_life": "First call to last call timestamp over the whole ledger life before the range end.",
+}
+
+
+# @beacon[
+#   id=allocator-telemetry@derive_demand_language,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Derives fixed working daily and occasional duty and burst plus the quick Conductor prior from the fourteen-day population with primary idle gaps removed and full program-day evidence; never run at a look.,
+# ]
+def derive_demand_language(db):
+    """Reproduce the fixed rev 3 population, read-only; never tune to its result."""
+    from oc_allocator import DEFAULT_REMAINING_HOURS
+    from oc_allocator_compile import LANGUAGE
+    from oc_usage_db import stamp
+    import inspect
+    import re
+    import subprocess
+
+    definition = json.loads(json.dumps(DEMAND_DERIVATION))
+    idle = DEFAULT_REMAINING_HOURS
+    window = LANGUAGE["defaults"]["period_grid_hours"][0]
+    definition["values_used"] = {"idle_split_hours": idle, "burst_window_hours": window,
+                                 "quick_conductor_min": 0.10, "quick_conductor_max": 1,
+                                 "word_burst_cap": 1, "half_life_days": HALF_LIFE / DAY,
+                                 "fleet_conductor_since": iso(PRELOAD_REWRITE_AT)}
+    since, until = stamp(definition["since"], 0), stamp(definition["until"], 0)
+    excluded = definition["excluded_programs"]
+    calls, runs, rates, multipliers, counts = _demand_inputs(db, since, until, excluded=excluded)
+    primary_roles = set(definition["primary_roles"])
+    primary = [_demand_equivalents(stretch, rates, multipliers, until)
+               for run in runs if run["program"] and _demand_role(run["role"]) in primary_roles
+               for stretch in _demand_stretches(run, idle, until)]
+    grouped = defaultdict(list)
+    for run in primary:
+        grouped[run["program"]].append(run)
+    days = sorted({(r["program"], int(r["timestamp"] // DAY) * DAY) for r in calls
+                   if r["program"] and _demand_role(r["role"]) in primary_roles})
+    program_days = []
+    for program, day in days:
+        own = grouped[program]
+        peak = _demand_peak(own, day, day + DAY)
+        h = _demand_window_hours(own, day, day + DAY) / max(1, peak)
+        h6 = max(_demand_window_hours(own, s, s + window * 3600)
+                 for s in range(day, day + DAY - int(window * 3600) + 1, 3600)) / max(1, peak)
+        band = next((name for name, bounds in definition["bands"].items()
+                     if h > 0 and bounds["lower"] <= h < bounds["upper"]), None)
+        program_days.append({"program": program, "day": iso(day)[:10], "h": h, "h6": h6,
+                             "peak_count": peak, "band": band})
+    words = {"flat_out": {"program_days": 0, "median_h": 24, "p90_h6": window,
+                         "d": 1, "d90_uncapped": 1, "d90": 1, "label": "stated"}}
+    for word, bounds in sorted(definition["bands"].items()):
+        members = [r for r in program_days if r["band"] == word]
+        thin = len(members) < definition["thin_band_size"]
+        h = bounds["centre"] if thin else _median([r["h"] for r in members])
+        h6 = min(window, h) if thin else _weighted_quantile([(r["h6"], 1) for r in members], 0.9)
+        d, raw = h / 24, max(h / 24, h6 / window)
+        words[word] = {"program_days": len(members), "median_h": h, "p90_h6": h6,
+                       "d": d, "d90_uncapped": raw, "d90": min(1, raw),
+                       "label": "prior (thin band)" if thin else "stated"}
+
+    # The quick population is selected in P, but its life starts at its first
+    # ledger call, not at the beginning of P. The end stays fixed for reproduction.
+    first = db.execute("SELECT min(timestamp) FROM calls WHERE timestamp<?", (until,)).fetchone()[0]
+    life_calls = _rows(db, min(since, first), until) if first is not None else []
+    life_calls = _priced([r for r in life_calls if r["program_root"] not in excluded and
+                          r["stamp_program"] not in excluded], _pool_fits(quota_fits(db, since, until)))
+    roles = defaultdict(set)
+    for r in calls:
+        if r["program"]:
+            roles[r["program"]].add(_demand_role(r["role"]))
+    quick_roots = sorted(p for p, rs in roles.items() if "quick worker" in rs and "implementer" not in rs)
+    life_runs = _runs(life_calls, min(since, first) if first is not None else since, until, conductor_cut=False)
+    quick = []
+    for program in quick_roots:
+        own_calls = [r for r in life_calls if r["program"] == program]
+        life = (max(r["timestamp"] for r in own_calls) - min(r["timestamp"] for r in own_calls)) / 3600
+        conductors = [_demand_equivalents(r, rates, multipliers, until) for r in life_runs
+                      if r["program"] == program and _demand_role(r["role"]) == "conductor"]
+        hc = sum(r["plain_equivalent_hours"] for r in conductors)
+        quick.append({"program": program, "life_hours": life, "conductor_equivalent_hours": hc,
+                      "ratio": hc / life if life > 0 else None})
+    raw = _median([r["ratio"] for r in quick if r["ratio"] is not None])
+    prior = max(0.10, min(1, raw)) if raw is not None else 0.10
+    # Capture the actual two SQL texts from their owner rather than maintaining
+    # copies that could drift. Other reader queries and fits are recorded too.
+    queries = re.findall(r'"""(.*?)"""', inspect.getsource(_rows), re.S)
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
+                                     text=True).strip()
+    return {"schema": "allocator-demand-derivation/1", "since": definition["since"],
+            "until": definition["until"], "code_commit": commit, "definition": definition,
+            "queries": {"rows": [q.strip() for q in queries],
+                        "range_parameters": [since, until],
+                        "quick_life_start": "SELECT min(timestamp) FROM calls WHERE timestamp<?",
+                        "quick_life_parameters": [min(since, first) if first is not None else since, until],
+                        "quota_fits": "usage_db_report.quota_fits on the same fourteen-day snapshot"},
+            "counts": {**counts, "population_calls": len(calls),
+                       "population_sessions": len({r["session_id"] for r in calls}),
+                       "population_roots": len(roles), "program_days": len(program_days),
+                       "primary_calls": sum(_demand_role(r["role"]) in primary_roles and bool(r["program"])
+                                            for r in calls),
+                       "excluded_primary_role_calls": {
+                           role: sum(_demand_role(r["role"]) == role and bool(r["program"]) for r in calls)
+                           for role in ("prose worker", "repair")},
+                       "quick_life_calls": len(life_calls)},
+            "words": words, "program_days": program_days,
+            "quick_conductor": {"raw_median": raw, "prior": prior, "population_count": len(quick),
+                                "ratio_count": sum(r["ratio"] is not None for r in quick),
+                                "note": "The clamped prior is the figure A3 copies; the raw median is evidence.",
+                                "population": quick}}
 
 
 def _daily(db, since, until, *, outside=False):
@@ -875,7 +1089,7 @@ def _render(report, kind):
 #   id=allocator-telemetry@_command,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Opens one explicit read-only SQLite snapshot and dispatches the requested telemetry figure without invoking the ledger's migrating connection owner.,
+#   comment=Opens one explicit read-only SQLite snapshot for rates speed multipliers costs reserve blocks or the fixed demand derivation without invoking the ledger's migrating connection owner.,
 # ]
 def _command(args):
     from oc_usage_db import stamp
@@ -891,13 +1105,19 @@ def _command(args):
             db.execute("BEGIN")  # One read snapshot while the ledger builder continues.
             readers = {"rates": seat_rates, "speed": seat_speed, "blocks": role_blocks,
                        "multipliers": program_multipliers, "costs": program_daily_costs, "reserve": daily_reserve}
-            report = readers[args.figure](db, since, until)
+            if args.figure == "demand":
+                report = (derive_demand_language(db) if args.derive else
+                          _report("demand", since, until, programs={},
+                                  notes=["No program carries a demand: section yet."]))
+            else:
+                report = readers[args.figure](db, since, until)
     except (sqlite3.Error, OSError, ValueError) as exc:
         import sys
         print(f"oc.sh allocator telemetry: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) if args.json else
-          _render(report, args.figure), end="\n" if args.json else "")
+    as_json = args.json or (args.figure == "demand" and args.derive)
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) if as_json else
+          _render(report, args.figure), end="\n" if as_json else "")
     return 0
 
 
@@ -905,12 +1125,14 @@ def _command(args):
 #   id=allocator-telemetry@add_verb,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Registers allocator telemetry rates speed multipliers costs reserve and blocks as additive read-only verbs; existing pools and usage_db rates are unchanged.,
+#   comment=Registers allocator telemetry rates speed multipliers costs reserve blocks and demand with its fixed derivation as additive read-only verbs; existing pools and usage_db rates are unchanged.,
 # ]
 def add_verb(verbs, read_options):
     """The Stage 1 verb hook; no solver dependency or live read at import time."""
     parser = verbs.add_parser("telemetry", help="read-only prices, speed, program costs and the daily reserve")
-    parser.add_argument("figure", choices=("rates", "speed", "multipliers", "costs", "reserve", "blocks"))
+    parser.add_argument("figure", choices=("rates", "speed", "multipliers", "costs", "reserve", "blocks", "demand"))
+    parser.add_argument("--program", help="one program key or root for the demand figure")
+    parser.add_argument("--derive", action="store_true", help="derive the fixed demand words and quick Conductor prior as JSON")
     parser.add_argument("--json", action="store_true", help="print labelled figures and their evidence as JSON")
     parser.add_argument("--since", default="14d", help="duration or inclusive ISO timestamp (default 14d)")
     parser.add_argument("--until", help="exclusive ISO timestamp; default now")

@@ -1,9 +1,10 @@
 """The Claude Code Conductor (overnight build U2a), offline: the backend-neutral registry binding (decision D4) and every
 reader of it, oc_launch's Claude path end to end (reserve or adopt → launch with labels → verify before the ignition →
 acknowledged → bind `execution:`), self-resume (a new id under a new number) against crash resume (the host resumes the
-same id and the row stays bound), the one-active rule across both backends, and the old OpenCode rows and launches
-unchanged. A fake Workflowy holds the root note, a scripted fake host stands in for the Claude host, and OpenCode is
-patched: nothing reaches a live service."""
+same id and the row stays bound), the one-active rule across both backends, the closed rows leaving the live root for
+its writable sessions archive, and the old OpenCode rows and launches unchanged. A fake Workflowy holds the root note
+and that archive, a scripted fake host stands in for the Claude host, and OpenCode is patched: nothing reaches a live
+service."""
 import asyncio
 import functools
 import io
@@ -22,6 +23,7 @@ import oc_common
 import oc_doorbell
 import oc_launch
 import oc_quick
+import oc_registry
 from oc_pins import SessionPins
 import oc_seal
 import oc_steer
@@ -59,12 +61,22 @@ RESERVED_ROW = (
 
 
 class FakeWorkflowy:
-    """The program root as one note: read_note and exact single-hit search/replace edits, like node.edit."""
+    """The program root and its writable Conductor sessions archive.
+
+    `note` is always the ROOT note (tests read and assign it directly); `notes` holds every other node the registry
+    move touches, and `read_note` serves any handle. Edits are exact single-hit search/replace, like node.edit; the
+    archive is created by `point.capture` and grown with `node.append_note`, as the real registry does.
+    """
+
+    _archive_ids = 0
 
     def __init__(self, note: str):
         self.name = f"[name: not editable] {PROG} 🧪 PROGRAM: Claude Conductor test — scratch"
         self.note = note
+        self.notes = {}
         self.edits = []
+        self.writes = []
+        self.archive_handle = None
 
     async def __aenter__(self):
         return self
@@ -73,13 +85,44 @@ class FakeWorkflowy:
         return False
 
     async def read_note(self, handle):
-        return self.name, self.note
+        if self._is_root(handle):
+            return self.name, self.note
+        return f"{handle} {self.notes[handle]['name']}", self.notes[handle]['note']
+
+    @staticmethod
+    def _is_root(handle):
+        """The program root however its handle is cased ([ap:prog01] is the same node as [ap:PROG01])."""
+        return str(handle).upper() == PROG.upper()
+
+    async def children(self, handle):
+        if self._is_root(handle) and self.archive_handle:
+            return [{"uuid": self.archive_handle, "name": self.notes[self.archive_handle]["name"]}]
+        return []
 
     async def call(self, family, verb, params):
+        if (family, verb) == ("anchor", "point.capture"):
+            assert self._is_root(params["parent_handle"])
+            FakeWorkflowy._archive_ids += 1
+            handle = f"[ap:ARCV{FakeWorkflowy._archive_ids:02d}]"
+            self.notes[handle] = {"name": params["name"], "note": params["content"]}
+            self.archive_handle = handle
+            self.writes.append(("capture", handle))
+            return json.dumps({"success": True, "ap_id": handle, "detail": {"ap_id": handle}})
+        if (family, verb) == ("node", "append_note"):
+            self.notes[params["node_handle"]]["note"] += params.get("separator", "\n") + params["text"]
+            self.writes.append(("append_note", params["node_handle"]))
+            return json.dumps({"success": True})
         assert (family, verb) == ("node", "edit")
-        assert self.note.count(params["note_search"]) == 1
-        self.note = self.note.replace(params["note_search"], params["note_replace"], 1)
+        handle = params["node_handle"]
+        current = self.note if self._is_root(handle) else self.notes[handle]["note"]
+        assert current.count(params["note_search"]) == 1
+        updated = current.replace(params["note_search"], params["note_replace"], 1)
+        if self._is_root(handle):
+            self.note = updated
+        else:
+            self.notes[handle]["note"] = updated
         self.edits.append(params)
+        self.writes.append(("edit", handle))
         return json.dumps({"success": True})
 
 
@@ -95,10 +138,18 @@ class ConductorHost(FakeHost):
         return dict(self.records[eid])
 
 
+@pytest.fixture(autouse=True)
+def _clear_registry_cache():
+    """The full-history reader caches one archive note per (handle, revision); a test never reuses another's."""
+    oc_registry._cache.clear()
+    yield
+    oc_registry._cache.clear()
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    """One fake Workflowy root, one fake Claude host, OpenCode with no sessions; the creation calls refuse unless a
-    test installs them (a Claude launch must never create an OpenCode session)."""
+    """One fake Workflowy (root + its sessions archive), one fake Claude host, OpenCode with no sessions; the creation
+    calls refuse unless a test installs them (a Claude launch must never create an OpenCode session)."""
     host = ConductorHost(tmp_path)
     wf = FakeWorkflowy(root_note())
     star_path = tmp_path / 'library' / 'app-marks' / 'session-pins.json'
@@ -113,6 +164,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_claude, "start", functools.partial(oc_claude.start, sleep=lambda s: None))
     monkeypatch.setattr(oc_launch, "Workflowy", lambda: wf)
     monkeypatch.setattr(oc_common, "Workflowy", lambda: wf)
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: wf)   # the sync full reader stays offline too
     monkeypatch.setattr(oc_launch, "oc_sessions", lambda: ns.sessions)
     monkeypatch.setattr(oc_launch, "oc_status", lambda: (True, dict(ns.status)))
     monkeypatch.setattr(oc_common, "oc_sessions", lambda **k: ns.sessions)
@@ -221,10 +273,15 @@ def test_claude_conductor_launch_reserves_launches_verifies_ignites_and_binds(en
     line = oc_launch.binding_line(env.wf.note, 2)
     assert line.endswith("model anthropic/claude-opus-5-5 variant xhigh") and "execution: {backend: claude" in line
     assert oc_launch.model_from_binding(line) == ("anthropic/claude-opus-5-5", "xhigh")
-    assert before_old_row in env.wf.note                                               # the old row, byte for byte
+    assert before_old_row.rstrip("\n") in env.wf.notes[env.wf.archive_handle]["note"]   # the old row, byte for byte
+    assert before_old_row not in env.wf.note                                            # and it left the live root
     assert oc_quick.printed_sid(out) == eid and f"sid: {eid}" in out
     assert "VERIFY title ok" in out and "ignition acknowledged" in out and "Claude Code on Max" in out
-    assert len(env.wf.edits) == 2                                                      # reserve, bind
+    assert "1 closed registry row(s)" in out
+    writes = env.wf.writes
+    assert writes[0] == ("edit", PROG) and "reserved by oc_launch.py" in env.wf.edits[0]["note_replace"]
+    assert ("capture", env.wf.archive_handle) in writes              # the archive, before the bind
+    assert writes[-1] == ("edit", PROG) and "execution:" in env.wf.edits[-1]["note_replace"]
 
 
 @pytest.mark.parametrize("explicit", [False, True])
@@ -301,7 +358,7 @@ def test_self_resume_seats_a_new_claude_id_under_a_new_number_crash_resume_keeps
     rows = rows_of(env.wf.note)
     eid3 = oc_binding.row_session_id(rows[3])
     assert eid3.startswith("cc-") and eid3 != eid2 and oc_binding.row_backend(rows[3]) == "claude"
-    assert rows[2]["state"] == "stopped" and "handed off to -003" in env.wf.note
+    assert rows[2]["state"] == "stopped" and "handed off to -003" in env.wf.notes[env.wf.archive_handle]["note"]
     assert oc_binding.row_session_id(rows[2]) == eid2                                 # the predecessor stays bound
     p = env.host.launched
     assert (p["model"], p["effort"], p["context_target"]) == ("claude-opus-5-5", "xhigh", target)
@@ -553,7 +610,7 @@ def test_the_opencode_launch_still_binds_opencode_session_id(env, monkeypatch, l
     line = oc_launch.binding_line(env.wf.note, 2)
     assert re.search(r'opencode_session_id: "ses_new2"   # bound by oc_launch\.py \S+ · title and model verified by GET · '
                      r"ignition delivered · model openai/gpt-6\.1-sol variant high$", line)
-    assert "execution" not in env.wf.note and not env.host.records
+    assert 'execution: {backend: opencode' in env.wf.note and '"ses_new2"' in env.wf.note and not env.host.records
     assert oc_quick.printed_sid(out) == "ses_new2"
     md = calls[0]["metadata"]                       # labelled like a Claude Conductor (the pane places it by label)
     assert (md["kind"], md["program"], md["conductor_n"], md["quick_program"]) == ("conductor", PROG, 2, False)
@@ -847,11 +904,15 @@ class ReadError(Exception):
 
 class DroppingWorkflowy(FakeWorkflowy):
     """Counts sessions; once a call drops the connection, every later call in that session raises, as the real client's
-    dead session task does, until a new session opens. `drop` = the planned failures of bind edits, in order:
+    dead session task does, until a new session opens. `drop` = the planned failures of binding edits, in order:
     'before' (never reaches the daemon) or 'after' (the edit lands, its reply is lost)."""
 
-    def __init__(self, note: str, drop=()):
-        super().__init__(note)
+    def __init__(self, source, drop=()):
+        super().__init__(source.note)
+        self.name = source.name
+        self.notes = source.notes
+        self.writes = source.writes
+        self.archive_handle = source.archive_handle
         self.drop, self.sessions, self.dead, self.log = list(drop), 0, False, []
 
     async def __aenter__(self):
@@ -879,11 +940,11 @@ class DroppingWorkflowy(FakeWorkflowy):
 
 
 def dropping(env, monkeypatch, *drop):
-    wf = DroppingWorkflowy(env.wf.note, drop)
-    wf.name = env.wf.name
+    wf = DroppingWorkflowy(env.wf, drop)
     env.wf = wf
     monkeypatch.setattr(oc_launch, "Workflowy", lambda: wf)
     monkeypatch.setattr(oc_common, "Workflowy", lambda: wf)
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: wf)
     return wf
 
 
@@ -982,14 +1043,16 @@ def test_a_self_resume_whose_predecessor_mark_drops_still_lands_the_bound_succes
     wf = dropping(env, monkeypatch)
     real = wf.call
     async def drop_mark(family, verb, params):
-        if "handed off to" in params.get("note_replace", ""):
+        payload = params.get("note_replace", "") + params.get("text", "")
+        if "handed off to" in payload:
             raise ReadError("")
         return await real(family, verb, params)
     monkeypatch.setattr(wf, "call", drop_mark)
     code, out = launch(self_resume=True, model=None, variant=None, authority=None)
-    assert code == 0, out
+    assert code == 2, out                                   # the successor lands; the predecessor move is retryable
     assert oc_binding.row_backend(rows_of(wf.note)[3]) == "claude"
-    assert "could not mark predecessor row -002 stopped" in out and "ReadError" in out
+    assert "predecessor row -002 archival is incomplete" in out and "ReadError" in out
+    assert "oc.sh registry close" in out and "do not launch another successor" in out
 
 
 def test_oc_quick_names_the_created_conductor_and_the_one_command_that_finishes_it():

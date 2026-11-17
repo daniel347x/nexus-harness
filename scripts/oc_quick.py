@@ -129,12 +129,13 @@ def yq(value) -> str:
 #   role=root_note_text,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=A quick program's root note: the job is its contract/prompt/result; program_interface reserves row 001; policy.maps carries every Project Map with scalar map kept as the first; policy.row is the job's codebook row (--row), which the Conductor passes to the workers it starts; quick_state holds its one state, support runs and history summary.,
+#   comment=Creates the quick root with one live reservation and an unbound registry-archive pointer; oc_launch binds model and variant and registry close moves stopped rows. Policy maps, the job row and quick_state retain their existing meanings.,
 # ]
 def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles: list[str], worker: str,
                    fork_from: str | None, before: str | None, continuations: int, authority: str, state: str,
                    worker_sid: str | None, record: str | None, now: str, day: str, row: str | None = None) -> str:
-    """The root note oc_quick writes. program_interface and policy sit in separate fences: oc_launch edits the first
+    """The initial live-only root; the archive pointer is bound on its first close.
+    program_interface and policy sit in separate fences: oc_launch edits the first
     (registry), the Conductor the second (quick_state). quick_state starts with no support runs (`support: []`) and no
     history summary (`history_summary: null`); the Conductor fills both as it supplies support. policy.maps is the full
     ordered map list; policy.map keeps its first entry (or null) for scalar-reader compatibility. policy.row (when
@@ -164,6 +165,8 @@ def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles:
         "      state: registered\n"
         "      report: null\n"
         "      briefs: []\n"
+        "  sessions_archive: null\n"
+        "  sessions_archive_version: 0\n"
         "```\n\n"
         "```yaml\n"
         "policy:\n"

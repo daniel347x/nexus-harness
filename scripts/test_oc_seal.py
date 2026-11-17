@@ -2,8 +2,9 @@
 
 The fake models what the seal script relies on: node.read answers a live or archived handle (archived ones with the
 banner), an unknown handle 'did not resolve', a write to an archived node is refused `archived_node_read_only`
-before anything happens, and a lost reply can follow a write that DID land. No test touches live Workflowy, the real
-Library or scripts/.oc_config.json.
+before anything happens, and a lost reply can follow a write that DID land. Two nodes are read as a registry:
+the root and its writable Conductor sessions archive (`point.capture`, `node.append_note`). No test touches live
+Workflowy, the real Library or scripts/.oc_config.json.
 """
 import argparse
 import asyncio
@@ -16,10 +17,20 @@ import pytest
 
 import oc_seal
 import oc_seal_ledger
+import oc_seal_status
 import oc_history_settings
+import oc_registry
 
 CORE, DOCK, BOARD = 'PRG001', 'DOCK00', '[ap:BOARD1]'
 ARCH = 'archived_node_read_only'
+
+
+@pytest.fixture(autouse=True)
+def _clear_registry_cache():
+    """The full-history reader caches one archive note per (handle, revision); a test never reuses another's."""
+    oc_registry._cache.clear()
+    yield
+    oc_registry._cache.clear()
 
 
 def root_note(seal=None, quick='done', escaped=False):
@@ -46,14 +57,18 @@ class Lost(Exception):
 class FakeDaemon:
     def __init__(self):
         self.nodes, self.writes, self.next_id = {}, [], 0
-        self.fail = {}          # 'capture' | 'edit' -> list of ('error', text) | ('lost_after', None) | ('lost', None)
+        self.fail = {}          # 'capture' | 'edit' | 'append_note' -> list of ('error', text) | ('lost_after', None) | ('lost', None)
 
     def add(self, handle, name, note='', parent=None, archived=False):
         self.nodes[handle] = {'name': name, 'note': note, 'parent': parent, 'archived': archived}
         return handle
 
-    def children(self, handle):
+    def kids(self, handle):
         return [h for h, n in self.nodes.items() if n['parent'] == handle]
+
+    async def children(self, handle):
+        """What oc_registry reads: the direct children as [{uuid, name}]."""
+        return [{'uuid': h, 'name': self.nodes[h]['name']} for h in self.kids(handle)]
 
     async def __aenter__(self):
         return self
@@ -72,6 +87,20 @@ class FakeDaemon:
         banner = '⚠️⚠️⚠️ ARCHIVED NODE: NOT IN WORKFLOWY\n' if node['archived'] else ''
         return f"{banner}{handle} {node['name']}\n{node['note']}"
 
+    async def read_note(self, handle):
+        """(name line, note body) like Workflowy.read_note: an error reply raises, the banner is stripped."""
+        txt = await self.read_note_text(handle)
+        try:
+            j = json.loads(txt)
+        except json.JSONDecodeError:
+            j = None
+        if isinstance(j, dict) and (j.get('error') or j.get('success') is False):
+            raise RuntimeError(json.dumps(j['error'])[:300])
+        if txt.startswith('⚠️⚠️⚠️ ARCHIVED NODE'):
+            _, _, txt = txt.partition('\n')
+        first, _, rest = txt.partition('\n')
+        return first, rest
+
     def _hook(self, kind):
         queue = self.fail.get(kind) or []
         return queue.pop(0) if queue else None
@@ -83,7 +112,7 @@ class FakeDaemon:
             if node is None:
                 return self._missing(handle)
             kids = [{'id': h, 'name': f"{h} {self.nodes[h]['name']}", 'note': self.nodes[h]['note']}
-                    for h in self.children(handle)]
+                    for h in self.kids(handle)]
             body = {'success': True, 'root': {'id': handle, 'name': node['name'], 'note': node['note'],
                                               'parent_id': node['parent']}, 'children': kids}
             if node['archived']:
@@ -92,7 +121,7 @@ class FakeDaemon:
         if (family, verb) == ('glimpse', 'run'):
             handle = params['root_handle']
             rows = [{'depth': 0, 'uuid': handle, 'name': self.nodes[handle]['name']}]
-            rows += [{'depth': 1, 'uuid': h, 'name': f"{h} {self.nodes[h]['name']}"} for h in self.children(handle)]
+            rows += [{'depth': 1, 'uuid': h, 'name': f"{h} {self.nodes[h]['name']}"} for h in self.kids(handle)]
             return json.dumps({'success': True, 'rows': rows})
         if (family, verb) == ('anchor', 'point.capture'):
             parent = self.nodes.get(params['parent_handle'])
@@ -106,12 +135,13 @@ class FakeDaemon:
             if parent['archived']:
                 return json.dumps({'success': False, 'error': {'code': ARCH, 'message': 'No action was taken'}})
             self.next_id += 1
-            handle = f'[ap:SEAL{self.next_id:02d}]'
+            prefix = 'SEAL' if 'Program Seal' in str(params.get('name') or '') else 'ARCH'
+            handle = f'[ap:{prefix}{self.next_id:02d}]'
             self.add(handle, params['name'], params['content'], params['parent_handle'])
             self.writes.append(('capture', params['parent_handle'], handle))
             if hook and hook[0] == 'lost_after':
                 raise Lost('reply lost after the capture landed')
-            return json.dumps({'success': True, 'ap_id': handle})
+            return json.dumps({'success': True, 'ap_id': handle, 'detail': {'ap_id': handle}})
         if (family, verb) == ('node', 'edit'):
             node = self.nodes.get(params['node_handle'])
             hook = self._hook('edit')
@@ -128,6 +158,22 @@ class FakeDaemon:
             node['note'] = node['note'].replace(params['note_search'], params['note_replace'], 1)
             self.writes.append(('edit', params['node_handle']))
             return json.dumps({'success': True})
+        if (family, verb) == ('node', 'append_note'):
+            node = self.nodes.get(params['node_handle'])
+            hook = self._hook('append_note')
+            if hook and hook[0] == 'error':
+                return json.dumps({'success': False, 'error': {'message': hook[1]}})
+            if hook and hook[0] == 'lost':
+                raise Lost('append_note reply lost')
+            if node is None:
+                return self._missing(params['node_handle'])
+            if node['archived']:
+                return json.dumps({'success': False, 'error': {'code': ARCH, 'message': 'No action was taken'}})
+            node['note'] += params.get('separator', '\n') + params['text']
+            self.writes.append(('append_note', params['node_handle']))
+            if hook and hook[0] == 'lost_after':
+                raise Lost('reply lost after the append landed')
+            return json.dumps({'success': True})
         raise AssertionError(f'unexpected call {family}.{verb}')
 
 
@@ -140,6 +186,7 @@ def env(monkeypatch):
     wf.add(f'[ap:{CORE}]', '⚡ QUICK PROGRAM · Test program', root_note())
     state = {'quiet': (True, ['all quiet'], []), 'archives': []}
     monkeypatch.setattr(oc_seal, 'client', lambda: wf)
+    real_quiescence = oc_seal.quiescence
     monkeypatch.setattr(oc_seal, 'quiescence', lambda rows, program: state['quiet'])
     monkeypatch.setattr(oc_seal, 'start_archive_child', lambda core: state['archives'].append(core))
 
@@ -164,7 +211,7 @@ def env(monkeypatch):
         return guarded(oc_seal.parser().parse_args([CORE, '--authority', "Dan: 'seal it'", *extra]))
 
     return SimpleNamespace(wf=wf, state=state, run=run, manager=manager, guarded=guarded, root=f'[ap:{CORE}]',
-                           args=args)
+                           args=args, real_quiescence=real_quiescence)
 
 
 def reply(capsys):
@@ -182,15 +229,25 @@ def test_live_seal_writes_capture_then_pointer_then_line(env, capsys):
     assert env.run() == 0
     r = reply(capsys)
     assert (r['ok'], r['result'], r['placement'], r['root_archived']) == (True, 'sealed', 'root', False)
-    assert r['writes'] == ['capture', 'pointer', 'index', 'archive_child']
-    assert [w[0] for w in env.wf.writes] == ['capture', 'edit']
+    assert r['writes'] == ['capture', 'pointer', 'index', 'registry', 'archive_child']
+    kinds = [w[0] for w in env.wf.writes]
+    assert kinds[:2] == ['capture', 'edit']            # the seal note, then the root's seal pointer
+    assert kinds.count('capture') == 2                 # then the sessions archive it created, never a second seal
     seal = r['seal']
     assert f'seal: "{seal}"' in env.wf.nodes[env.root]['note']
     assert env.wf.nodes[seal]['name'] == f'Program Seal · Test program ([ap:{CORE}])'
+    assert env.wf.nodes[seal]['parent'] == env.root
     assert index()['seal'] == seal and index()['via'] == 'app:phone' and index()['outcome'] == r['outcome']
     assert env.state['archives'] == [CORE]
     assert 'Composed by the Manager App' in env.wf.nodes[seal]['note']
     assert 'actor: "Dan via the Manager App"' in env.wf.nodes[seal]['note']
+    # the sealed root keeps no session row; the row and its binding stay whole in the writable archive
+    interface, live = oc_registry.live_registry(env.wf.nodes[env.root]['note'])
+    assert live == [] and interface['sessions_archive'] and interface['sessions_archive_version'] == 1
+    archive = env.wf.nodes[interface['sessions_archive']]['note']
+    assert 'opencode_session_id: "ses_x"' in archive and 'state: stopped' in archive
+    rows = oc_registry.merged_registry(env.wf.nodes[env.root]['note'], archive)[1]
+    assert [row['number'] for row in rows] == [1] and rows[0]['opencode_session_id'] == 'ses_x'
 
 
 def test_outcome_rule_auto_and_app_completed_on_unfinished(env, capsys, monkeypatch):
@@ -254,7 +311,7 @@ def test_child_killed_at_every_step_then_one_press_finishes_with_one_seal(env, c
     # 4. the press after that adds only the line
     assert env.run() == 0
     r = reply(capsys)
-    assert (r['result'], r['writes']) == ('finished', ['index', 'archive_child'])
+    assert (r['result'], r['writes']) == ('finished', ['index', 'registry', 'archive_child'])
     seals = [h for h in env.wf.nodes if h.startswith('[ap:SEAL')]
     assert len(seals) == 1 and index()['seal'] == seals[0]
     assert env.run() == 0 and reply(capsys)['result'] == 'already_sealed'
@@ -376,7 +433,8 @@ def test_unseal_then_seal_again_reuses_the_same_note(env, capsys):
     assert env.run() == 0
     r = reply(capsys)
     assert (r['result'], r['seal'], r['writes'][0]) == ('resealed', seal, 'note_edit')
-    assert 'state: sealed' in env.wf.nodes[seal]['note'] and len([w for w in env.wf.writes if w[0] == 'capture']) == 1
+    assert 'state: sealed' in env.wf.nodes[seal]['note']
+    assert len([n for n in env.wf.nodes.values() if n['name'].startswith('Program Seal')]) == 1
     assert oc_seal_ledger.read()[CORE]['sealed_at'] >= sealed_at
     assert env.run('--reopen') == 0 and env.run('--reopen') == 0
     assert reply(capsys)['result'] == 'already_open'
@@ -567,7 +625,8 @@ def test_unexpected_errors_are_refusals_exit_3_after_writes(env, capsys, monkeyp
     monkeypatch.setattr(oc_seal, 'quiescence', quiet_then_broken)
     assert env.run() == 3
     r = one_json(capsys)
-    assert r['refusal']['class'] == 'uncertain' and r['writes'] == ['capture', 'pointer', 'index', 'archive_child']
+    assert r['refusal']['class'] == 'uncertain' and r['writes'] == ['capture', 'pointer', 'index', 'registry',
+                                                                    'archive_child']
     assert 'Press again to finish' in r['message']
     assert env.run() == 0 and one_json(capsys)['result'] == 'already_sealed'
 
@@ -663,3 +722,134 @@ def test_client_survives_the_daemons_idle_close(monkeypatch):
         server.server_close()
     assert answers == ('answer 3', 'answer 4')
     assert seen == ['initialize', 'notifications/initialized', 'tools/call', 'tools/call']
+
+
+# ----------------------------------------------------------------------------- the registry, whole
+
+def row_text(number, state='stopped', sid='null'):
+    """A canonical registry row at the archive's row indent."""
+    return ('    - number: ' + str(number) + '\n'
+            '      opencode_session_id: ' + ('null' if sid == 'null' else json.dumps(sid)) + '\n'
+            '      entry_action: resume\n'
+            '      human_present: false\n'
+            '      authority: "[ap:AUTH01]"\n'
+            f'      state: {state}\n'
+            '      report: null\n'
+            '      briefs: []\n')
+
+
+def archive_note(*rows):
+    return ('conductor_sessions_archive:\n  schema_version: 1\n  program: "[ap:PRG001]"\n  sessions:\n'
+            + ''.join(rows))
+
+
+def with_archive(note, handle='[ap:ARCH01]', version=1):
+    """The root's live rows plus the pointer to its writable sessions archive."""
+    return note.replace('  sessions:',
+                        f'  sessions_archive: "{handle}"\n  sessions_archive_version: {version}\n  sessions:', 1)
+
+
+def archive_of(env):
+    """The note of the archive the root currently points at, whatever handle the capture minted."""
+    interface, _ = oc_registry.live_registry(env.wf.nodes[env.root]['note'])
+    return env.wf.nodes.get(interface.get('sessions_archive'), {}).get('note', '')
+
+
+def test_quiescence_sees_archived_rows_and_their_descendants(env, capsys, monkeypatch):
+    """A row that left the root still owns its session tree: a live descendant blocks the seal."""
+    env.wf.add('[ap:ARCH01]', '🗃️ Conductor sessions archive',
+               archive_note(row_text(2, sid='ses_arch'), row_text(3, sid='ses_arch3')), env.root)
+    env.wf.nodes[env.root]['note'] = with_archive(root_note())
+    monkeypatch.setattr(oc_seal, 'quiescence', env.real_quiescence)       # the real OpenCode half
+    monkeypatch.setattr(oc_seal, 'claude_quiescence', lambda rows, program, ids: ([], []))
+    sessions = [{'id': 'ses_arch', 'parentID': None}, {'id': 'ses_kid', 'parentID': 'ses_arch'},
+                {'id': 'ses_arch3', 'parentID': None}]
+    monkeypatch.setattr(oc_seal, 'oc_sessions', lambda: sessions)
+    monkeypatch.setattr(oc_seal, 'oc_status', lambda: (True, {'ses_arch': 'idle', 'ses_kid': 'busy',
+                                                              'ses_arch3': 'idle'}))
+    assert env.run() == 1
+    r = reply(capsys)
+    assert r['refusal']['class'] == 'running'
+    assert 'registry -002 ses_arch idle but 1 worker(s) still live' in r['message'] and 'ses_kid' in r['message']
+    assert env.wf.writes == [] and index() is None
+    # every session quiet: the same seal goes through
+    monkeypatch.setattr(oc_seal, 'oc_status', lambda: (True, {'ses_arch': 'idle', 'ses_kid': 'idle',
+                                                              'ses_arch3': 'idle'}))
+    assert env.run() == 0
+    r = reply(capsys)
+    assert r['result'] == 'sealed'
+    assert any(n.startswith('registry -003 ses_arch3 idle') for n in r['notes'])   # the archived row was checked
+
+
+def test_a_seal_leaves_root_sessions_empty_and_history_keeps_every_row(env, capsys):
+    """The live root's rows close into the archive; the merged reader still returns every row whole."""
+    env.wf.add('[ap:ARCH01]', '🗃️ Conductor sessions archive', archive_note(row_text(3, sid='ses_three')), env.root)
+    note = root_note().replace('      report: null\n', '      report: null\n' + row_text(2, 'registered'), 1)
+    env.wf.nodes[env.root]['note'] = with_archive(note)
+    assert env.run() == 0
+    r = reply(capsys)
+    assert r['result'] == 'sealed' and 'registry' in r['writes']
+    root = env.wf.nodes[env.root]['note']
+    interface, live = oc_registry.live_registry(root)
+    assert live == [] and interface['sessions_archive'] == '[ap:ARCH01]'
+    assert interface['sessions_archive_version'] == 2
+    rows = oc_registry.merged_registry(root, archive_of(env))[1]
+    assert [row['number'] for row in rows] == [1, 2, 3]
+    assert all(row['state'] == 'stopped' for row in rows)
+    assert rows[0]['opencode_session_id'] == 'ses_x' and rows[2]['opencode_session_id'] == 'ses_three'
+
+
+def test_an_interrupted_registry_move_is_reported_and_finished_by_the_next_press(env, capsys, monkeypatch):
+    """The seal lands; a failed archive is a retryable refusal, and the next press (already_sealed) finishes it."""
+    async def broken(*a, **k):
+        raise oc_registry.RegistryError('the archive append lost its reply')
+    monkeypatch.setattr(oc_seal, 'move_closed_rows', broken)
+    assert env.run() == 3
+    r = reply(capsys)
+    assert (r['ok'], r['result'], r['refusal']['class']) == (False, 'refused', 'transient')
+    assert 'could not be archived' in r['message'] and 'Press again to finish' in r['message']
+    assert any('registry rows could not be archived' in w for w in r['warnings'])
+    assert 'registry' not in r['writes'] and index()['seal'] == r['seal']
+    assert oc_registry.live_registry(env.wf.nodes[env.root]['note'])[1]        # no row was lost
+    monkeypatch.setattr(oc_seal, 'move_closed_rows', oc_registry.move_closed_rows)
+    assert env.run() == 0
+    r = reply(capsys)
+    assert r['result'] == 'already_sealed' and 'registry' in r['writes']
+    assert oc_registry.live_registry(env.wf.nodes[env.root]['note'])[1] == []
+    rows = oc_registry.merged_registry(env.wf.nodes[env.root]['note'], archive_of(env))[1]
+    assert [row['number'] for row in rows] == [1] and rows[0]['opencode_session_id'] == 'ses_x'
+
+
+def test_a_registry_move_never_runs_on_a_dry_run_or_an_archived_root(env, capsys):
+    before = {h: n['note'] for h, n in env.wf.nodes.items()}
+    assert env.manager('--dry-run') == 0
+    assert {h: n['note'] for h, n in env.wf.nodes.items()} == before and env.wf.writes == []
+    env.wf.nodes[env.root]['archived'] = True
+    assert env.run() == 0 and reply(capsys)['placement'] == 'dock'
+    assert not any(n['name'] == oc_registry.ARCHIVE_TITLE for n in env.wf.nodes.values())
+    assert env.wf.nodes[env.root]['note'] == before[env.root]
+
+
+def test_an_unreadable_registry_archive_refuses_before_any_write(env, capsys):
+    env.wf.nodes[env.root]['note'] = with_archive(root_note(), handle='[ap:GONE00]')
+    assert env.run() == 1
+    r = reply(capsys)
+    assert r['refusal']['class'] == 'unreadable' and 'registry history could not be read' in r['message']
+    assert 'Nothing written' in r['message'] and env.wf.writes == [] and index() is None
+
+
+def test_a_root_missing_seal_never_touches_a_registry(env, capsys):
+    """A root in no store has no rows to read or move: the Dock note is the only write."""
+    env.wf.nodes.pop(env.root)
+    assert env.manager('--root-missing') == 0
+    out = capsys.readouterr().out
+    assert 'Sealed (stopped)' in out and 'could not be archived' not in out
+    assert env.wf.writes == [('capture', DOCK, '[ap:SEAL01]')]
+    assert not any(n['name'] == oc_registry.ARCHIVE_TITLE for n in env.wf.nodes.values())
+
+
+def test_parse_root_stays_pure_and_never_follows_the_archive():
+    note = with_archive(root_note())
+    parsed = oc_seal_status.parse_root(note)
+    assert [row['number'] for row in parsed['rows']] == [1]
+    assert parsed['pointer'] is None and parsed['program'] is True

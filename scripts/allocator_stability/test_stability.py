@@ -15,7 +15,7 @@ from allocator_stability.frozen import (canonical, compiled_programs, perturb,
                                         reconstruct_state, refresh_observations)
 from allocator_stability.metrics import compare_decisions, input_drift, pause_counts
 from allocator_stability.oracle import check_answer, nested_p90
-from allocator_stability.run import freeze, summarize
+from allocator_stability.run import collect_saved, freeze, report_exit, summarize
 
 
 def example():
@@ -261,7 +261,8 @@ def test_real_tiny_chain_is_read_only_and_carries_notice_state(tmp_path, monkeyp
     assert got["state_out"]["programs"] == state["programs"] or got["state_out"]["pools"]
 
 
-def test_freeze_exports_only_tracked_source_folders_and_accounts_for_controls(tmp_path):
+@pytest.mark.parametrize("variants", ["meter_plus,spend_plus", ""])
+def test_freeze_exports_only_tracked_source_folders_and_accounts_for_controls(tmp_path, variants):
     from types import SimpleNamespace
     repo, looks, output = tmp_path / "repo", tmp_path / "looks", tmp_path / "output"
     repo.mkdir()
@@ -276,14 +277,15 @@ def test_freeze_exports_only_tracked_source_folders_and_accounts_for_controls(tm
         subprocess.run(["git", "-C", str(repo), *arguments], check=True,
                        capture_output=True, timeout=15)
     record = example()
-    (looks / "one.json").write_text(json.dumps(record))
+    for name in ("one", "two", "three"):
+        (looks / f"{name}.json").write_text(json.dumps(record))
     args = SimpleNamespace(out=str(output), looks=str(looks), repo=str(repo), commit="HEAD",
                            only=None, meter=None, program=None, demand="off",
-                           variants="meter_plus,spend_plus", workers=8, demand_bundle=None,
+                           variants=variants, workers=8, demand_bundle=None,
                            captured_control=True)
     manifest, _ = freeze(args)
-    assert manifest["requested_executions"] == 3
-    assert manifest["requested_captured_controls"] == 1
+    assert manifest["requested_executions"] == 3 * (1 + (len(variants.split(",")) if variants else 0))
+    assert manifest["requested_captured_controls"] == 3
     assert (output / "snapshot/scripts/fixture.py").is_file()
     assert not (output / "snapshot/packages").exists()
     assert (output / "inputs/one.json").read_bytes() == (looks / "one.json").read_bytes()
@@ -315,6 +317,7 @@ def test_a_new_programs_post_debit_credit_is_seeded_once(monkeypatch):
     monkeypatch.setattr(chain, "_LOOP", loop)
     monkeypatch.setattr(chain, "_COMPILER", compiler)
     chain.prepare(record, state, True, "off", {})
+    assert state["programs"][p["key"]]["cap_spend"][wid] == 2
     state["last_look_at"] = record["problem"]["now"]
     later = copy.deepcopy(record)
     later["problem"]["now"] += 900
@@ -328,3 +331,89 @@ def test_a_new_programs_post_debit_credit_is_seeded_once(monkeypatch):
     chain.prepare(later, state, False, "off", {}, new_keys=new_keys)
     assert state["programs"]["new program"]["credit_hours"][wid] == 7
     assert state["programs"][p["key"]]["credit_hours"][wid] != 10
+
+
+def test_wait_only_changes_are_visible_and_arrivals_do_not_make_zero_denominators():
+    a = {"allocation": {"programs": [{"key": "p", "state": "paused", "lines": 0,
+                                      "wait": {"reason": "turn", "account": "one"}}]}}
+    b = copy.deepcopy(a)
+    b["allocation"]["programs"][0]["wait"] = {"reason": "hard_cap", "account": "two"}
+    comparison = compare_decisions(a, b)
+    assert comparison["any_flip"] and comparison["counts"]["wait"] == 1
+    assert comparison["counts"]["lines"] == 0
+    a["allocation"]["programs"][0]["state"] = "not_on_queue"
+    arrived = compare_decisions(a, b)
+    assert arrived["inventory_changes"] == ["p"]
+    assert arrived["counts"]["lines"] == 0
+    assert arrived["denominators"]["lines"] == 0
+
+
+def test_a_declared_cap_is_a_pause_event_but_not_a_false_pause_candidate():
+    p = example()["problem"]
+    program = p["programs"][0]
+    program["class"] = "critical"
+    program["rule"]["pause"] = "cap"
+    result = pause_counts(p, {"programs": [{
+        "key": program["key"], "state": "paused", "lines": 0,
+        "wait": {"reason": "cap"},
+    }]})
+    assert result["critical_pause"]
+    assert len(result["paused"]) == 1
+    assert not result["eligible_fundable_probes"]
+    assert "declared program cap" in result["excluded"][0]["excluded_because"]
+
+
+def report_fixture():
+    problem = example()["problem"]
+    key = problem["programs"][0]["key"]
+    record = {"allocation": {"programs": [{"key": key, "state": "running", "lines": 1}]}}
+    return {
+        "tag": "one", "variant": "original", "status": "completed",
+        "record": record, "problem": problem, "input_problem": problem,
+        "boundaries": {}, "whole_look_fallback": False, "decider": "solver",
+        "pauses": pause_counts(problem, record["allocation"]),
+        "candidate_fundable_pauses": 0, "confirmed_fundable_pauses": 0,
+        "unresolved_paused_programs": 0, "route_probes": [],
+        "oracle": {"status": "unchecked", "violations": [], "coverage_gaps": ["Fixture"]},
+        "final_oracle": {"status": "undecided"}, "native": [], "timings": {"total": 1},
+    }
+
+
+def test_best_found_and_unstaged_rejections_are_not_hidden_as_zero_statuses(tmp_path):
+    manifest = {"looks": [{"tag": "one"}], "variants": [], "requested_executions": 1,
+                "requested_captured_controls": 0, "allocator_commit": "commit",
+                "allocator_tree": "tree", "demand": "off", "provenance": {"missing": []}}
+    result = report_fixture()
+    result["native"] = [
+        {"allocation": True, "status": "best_found"},
+        {"allocation": False, "status": "infeasible", "stage": None},
+        {"allocation": False, "status": "native error"},
+    ]
+    summary = summarize(manifest, [result], tmp_path)
+    assert summary["totals"]["accepted_best_found_native_calls"] == 1
+    assert summary["totals"]["infeasible_without_stage"] == 1
+    assert summary["totals"]["native_errors"] == 1
+    assert summary["totals"]["timeout_native_calls"] == 0
+    summary["captured_controls"].update(requested=1, missing=1)
+    assert report_exit(summary) == 1
+
+
+def test_collection_reclassifies_counts_without_calling_an_allocator(tmp_path, monkeypatch):
+    from allocator_stability.frozen import dump
+    from allocator_stability import chain
+    manifest = {"looks": [{"tag": "one"}], "variants": [], "requested_executions": 1,
+                "requested_captured_controls": 0, "allocator_commit": "commit",
+                "allocator_tree": "tree", "demand": "off", "provenance": {"missing": []}}
+    result = report_fixture()
+    p = result["problem"]["programs"][0]
+    p["class"], p["rule"]["pause"] = "critical", "cap"
+    result["record"]["allocation"]["programs"][0].update(state="paused", lines=0, wait={"reason": "cap"})
+    result["route_probes"] = [{"key": p["key"], "status": "candidate"}]
+    dump(tmp_path / "manifest.json", manifest)
+    dump(tmp_path / "run-receipt.json", {"completed": True})
+    dump(tmp_path / "runs/one/original/result.json", result)
+    monkeypatch.setattr(chain, "execute", lambda *a, **k: pytest.fail("Collection called the allocator"))
+    report = collect_saved(tmp_path)
+    assert report["totals"]["critical_pause_executions"] == 1
+    assert report["totals"]["candidate_fundable_pauses"] == 0
+    assert (tmp_path / "collection-receipt.json").is_file()
