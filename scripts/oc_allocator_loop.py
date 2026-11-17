@@ -586,14 +586,27 @@ def landing(w, now):
     return w.get("lands")
 
 
+def unfilled(w, now, threshold):
+    """Use attach_pace's six-hour line, not the largest landing endpoint.
+
+    Cash has only the existing daily-burn range, not hourly lookbacks; retain
+    that reader's available basis rather than inventing a six-hour forecast.
+    """
+    middle = ((w.get("pace") or {}).get("projected_percent_at_reset") or {}).get("h6")
+    if w.get("kind") == "cash_day" and not number(middle):
+        projected = landing(w, now)
+        middle = projected[1] if projected else None
+    return number(middle) and middle < threshold * 100
+
+
 # @beacon[
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies measured rules with pause victims on observed or active accounts; retains admitted-account candidate limits and explains account-local bucket steps.,
+#   comment=Applies measured rules with account-local victims and bucket steps; Start counts two unfilled looks on the six-hour landing line rather than a hot endpoint.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
-    """Apply account-local pauses and buckets; keep candidate account limits."""
+    """Apply local pauses and buckets; Start uses two six-hour unfilled looks."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     for w in windows:
@@ -604,9 +617,8 @@ def apply_rules(problem, state, *, hard_accounts=None):
         ahead = window_ahead(w, now, cfg["aim"])
         if ahead is not None:
             cell["ahead"].append(ahead)
-        projected = landing(w, now)
         if dated(w):
-            cell["unfilled"].append(projected is not None and projected[1] < cfg["unfilled"] * 100)
+            cell["unfilled"].append(unfilled(w, now, cfg["unfilled"]))
         readable = number(w.get("used")) and number(w.get("limit")) and w["limit"] > 0
         if readable and not dated(w) and w["used"] >= cfg["window_watch"] * w["limit"]:
             watch.add(aid)
@@ -706,7 +718,7 @@ def apply_rules(problem, state, *, hard_accounts=None):
                                 f"{_number(abs(balance))} h {'behind' if balance < 0 else 'ahead of'} its share")
                     projected = landing(w, now)
                     pool_state = ("unknown" if projected is None else "free" if
-                                  projected[1] < cfg["unfilled"] * 100 else "on line")
+                                  unfilled(w, now, cfg["unfilled"]) else "on line")
                     facts.append(f"its {w['account']} bucket is {position}"
                                  f" ({'lands ' if projected is not None else ''}"
                                  f"{_landing_text(w, now)}; {pool_state})")
@@ -1322,15 +1334,14 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
 #   id=oc-allocator-loop@extras_pools,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Finds unfilled accounts unused by actionable queued starts or positive-cost account-local previews; a start elsewhere and a nonacting preview never close Extras here.,
+#   comment=Finds accounts unfilled on the six-hour landing line and unused by actionable account-local starts; a hot hour or a start elsewhere never closes Extras here.,
 # ]
 def extras_pools(problem, room, rows):
-    """Close Extras only for actionable queue work that actually uses the account."""
+    """Use six-hour spare room, closed only by actionable account-local work."""
     available = {}
     for account in sorted({w["account"] for w in problem["windows"]}):
         windows = [w for w in problem["windows"] if w["account"] == account and dated(w)]
-        if not windows or not all(landing(w, problem["now"]) is not None and
-                                  landing(w, problem["now"])[1] < problem["language"]["defaults"]["unfilled"] * 100
+        if not windows or not all(unfilled(w, problem["now"], problem["language"]["defaults"]["unfilled"])
                                   for w in windows):
             continue
         usable_queue = False
@@ -1362,10 +1373,10 @@ def extras_pools(problem, room, rows):
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Offers buckets then Extras in queue order; actionable positive-cost starts take only their own accounts' slots while previews retain their existing room reservations.,
+#   comment=Offers buckets then six-hour unfilled Extras in queue order; actionable positive-cost starts take only their own accounts' slots while previews retain their room reservations.,
 # ]
 def greedy_fill(problem, *, fresh_logins=None):
-    """Fill buckets then Extras with account-local actionable start slots."""
+    """Fill buckets then six-hour spare room with account-local start slots."""
     room = FillRoom(problem)
     fresh = {}
     rows, needs, started = [], [], set()
@@ -1409,8 +1420,8 @@ def greedy_fill(problem, *, fresh_logins=None):
                 own = [w for w in problem["windows"] if w["account"] == account and dated(w)]
                 if not own or any(landing(w, problem["now"]) is None for w in own):
                     reason = "its landing is unknown"
-                elif any(landing(w, problem["now"])[1] >=
-                         problem["language"]["defaults"]["unfilled"] * 100 for w in own):
+                elif any(not unfilled(w, problem["now"], problem["language"]["defaults"]["unfilled"])
+                         for w in own):
                     reason = "it has no unfilled room"
                 else:
                     reason = "queued work has first use of its room"
@@ -1494,8 +1505,8 @@ def greedy_fill(problem, *, fresh_logins=None):
         projected = landing(w, problem["now"])
         pools.append({"account": w["account"], "used": w.get("used"), "lands": projected or [None, None],
                        "lands_basis": _landing_basis(w, problem["now"]),
-                       "next_reset": w["resets_at"], "state": "free" if projected is not None and
-                       projected[1] < problem["language"]["defaults"]["unfilled"] * 100 else "on line",
+                       "next_reset": w["resets_at"], "state": "free" if
+                       unfilled(w, problem["now"], problem["language"]["defaults"]["unfilled"]) else "on line",
                       "binding": w["id"], "basis": w.get("basis"), "expiring": None})
     if fresh_logins is not None:
         fresh_logins.update(fresh)

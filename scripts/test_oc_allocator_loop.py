@@ -109,7 +109,7 @@ def test_real_pace_extras_when_nothing_queued(real_pace_fixture):
 
 @pytest.mark.parametrize("unit,limit", [("credits", 140000), ("usd", 20)])
 @pytest.mark.parametrize("high,expected", [(89.999, 2), (90, 0), (105, 0), (None, 0)])
-def test_real_pace_unfilled_is_high_percent_not_native_units(real_pace_fixture, unit, limit,
+def test_real_pace_unfilled_is_middle_percent_not_native_units(real_pace_fixture, unit, limit,
                                                            high, expected):
     f = real_pace_fixture
     w = f["windows"][1]
@@ -121,6 +121,27 @@ def test_real_pace_unfilled_is_high_percent_not_native_units(real_pace_fixture, 
     assert state["pools"][w["account"]]["unfilled_looks"] == expected
     pool = next(p for p in loop.greedy_fill(pr)["pools"] if p["account"] == w["account"])
     assert pool["lands"] == ([10, high] if high is not None else [None, None])
+
+
+@pytest.mark.parametrize("projections,open_room", [
+    ({"h1": 140, "h6": 60, "h24": 50}, True),
+    ({"h1": 50, "h6": 91, "h24": 60}, False),
+    ({"h1": 50, "h6": 60, "h24": 140}, True)])
+def test_ruling1_six_hour_line_owns_start_and_extras(fixture, projections, open_room):
+    free_preferred(fixture)
+    fixture["windows"] = fixture["windows"][:1]
+    fixture["windows"][0]["pace"]["projected_percent_at_reset"] = projections
+    fixture["programs"]["programs"][0]["hard"] = True
+    state = seeded(fixture)
+    state["pools"] = {}
+    first, _ = problem(fixture, state)
+    assert not first["programs"][0]["rule"]["start_pools"]
+    second, _ = problem(fixture, state)
+    assert bool(second["programs"][0]["rule"]["start_pools"]) is open_room
+    assert (loop.greedy_fill(second)["programs"][0]["state"] == "starting") is open_room
+    running, _ = problem(fixture, seeded(fixture, running=True))
+    assert bool(loop.extras_pools(running, loop.FillRoom(running), [])) is open_room
+    assert loop.greedy_fill(second)["pools"][0]["lands"] == [min(projections.values()), max(projections.values())]
 
 
 def test_cash_day_landing_reuses_daily_burn_reader(fixture):
@@ -1027,7 +1048,8 @@ def sweep_start_fixture(f):
     facts = json.loads(FIXTURE.with_name("sweep-start-0130.json").read_text())
     f["now"], f["windows"] = facts["now"], facts["windows"]
     for w in f["windows"]:
-        w["pace"] = {"projected_percent_at_reset": {"h1": w["lands"][0], "h24": w["lands"][1]}}
+        w["pace"] = {"projected_percent_at_reset": {
+            "h1": w["lands"][0], "h6": w["lands"][0], "h24": w["lands"][1]}}
     p = f["programs"]["programs"][0]
     old_key = p["key"]
     p.update(key=facts["key"], program=facts["key"], words=facts["words"],
