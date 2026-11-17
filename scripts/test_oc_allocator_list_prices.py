@@ -55,9 +55,11 @@ def test_prime27_cash_native_cell_and_all_windows_use_existing_prior_spread():
     assert (w, c, r, s) == before
 
 
-def test_prime27_option_bootstrap_and_native_join_agree_without_measured_calls():
+@pytest.mark.parametrize("route", ["openrouter", "openrouter:main"])
+def test_prime27_option_bootstrap_and_native_join_agree_without_measured_calls(route):
     w, c, r, _s = inputs()
     p = c["programs"][0]
+    p["ladders"]["implementers"]["seats"][0]["routes"][0]["pool"] = route
     result = evaluator.option_ratios(p, {"now": NOW, "windows": w, "rates": r["rates"], "runs": 2})
     native = result["prices"][f"{PRIME}|implementers"][CASH]
     assert native == {"mean": 10, "p90": 21.81, "label": "unmeasured"}
@@ -104,6 +106,31 @@ def test_prime27_points_conversion_and_block_profile_are_native_and_account_loca
     assert evaluator._rate("gpt-fixture@max", "quick worker", "implementers", child, {}, context)["mean"] == pytest.approx(.5)
     assert evaluator._rate("gpt-fixture@max", "implementer", "implementers",
                            {**w, "account": "chatgpt:work"}, {}, context)["mean"] is None
+
+
+@pytest.mark.parametrize("token_class", ["cache_write", "cache_read"])
+def test_prime27_unpublished_cache_class_uses_input_price_visibly(token_class):
+    w, c, r, s = inputs()
+    bootstrap = r["rates"]["bootstrap"]
+    profile = bootstrap["tokens_per_hour"]["implementer"]
+    profile.update(cache_read=0, cache_write=0)
+    profile[token_class] = 1000000
+    listing = bootstrap["list_prices"]["openrouter"]["z-ai/glm-5.3-prime"]["usd"]
+    listing.pop(token_class, None)
+    context = {"rates": r["rates"]}
+    rate = evaluator._rate(PRIME, "implementer", "implementers", w[0], {}, context)
+    assert rate["mean"] == pytest.approx(10)
+    assert rate["label"] == "unmeasured"
+    noun = "cache writes" if token_class == "cache_write" else "cache reads"
+    assert f"{noun} priced at the input rate" in rate["fallback"]
+    cell = loop.build_problem(w, c, r, s, NOW)["programs"][0]["prices"][f"{PRIME}|implementers"][CASH]
+    assert cell["mean"] == pytest.approx(10)
+    assert f"{noun} priced at the input rate" in cell["basis"]
+    # A published price wins, even if zero: this is not a new minimum price.
+    listing[token_class] = .1e-6
+    assert evaluator._rate(PRIME, "implementer", "implementers", w[0], {}, context)["mean"] == pytest.approx(7.3)
+    listing[token_class] = 0
+    assert evaluator._rate(PRIME, "implementer", "implementers", w[0], {}, context)["mean"] == pytest.approx(7.2)
 
 
 @pytest.mark.parametrize("engine", ["fill", "solver", "fits_now", "price"])

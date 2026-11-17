@@ -329,7 +329,7 @@ def _text(item):
 #   id=oc-allocator-cockpit@note_lines,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Groups pricing provenance and strict-role notes while counting unpriced selected seats once across the fleet; the single in-flight fleet note loses its storage program prefix and other facts remain verbatim.,
+#   comment=Groups pricing provenance including explicit cache-rate substitutions and counts unpriced selected seats once across the fleet; the single in-flight fleet note loses its storage program prefix and other facts remain verbatim.,
 # ]
 def _note_lines(notes, allocation=None, programs=None):
     """Project notes with one actual selected-seat price-gap count, never a gate."""
@@ -348,7 +348,7 @@ def _note_lines(notes, allocation=None, programs=None):
         seen.add(text)
         pricing = re.fullmatch(
             r"(\S+@\S+) in (.+): "
-            r"(priced from the same model in another role|list price times block tokens per hour; unmeasured)",
+            r"(priced from the same model in another role|list price times block tokens per hour; unmeasured(?:; .+)?)",
             text)
         unmapped = re.fullmatch(r"(.+): Unmapped role (.+): keeps its cast as written \(strict\)\.", text)
         if pricing:
