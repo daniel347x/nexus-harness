@@ -271,13 +271,13 @@ def _exceptions(policy, block, roles, groups):
 #   id=oc-allocator-compile@admit,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Admits cast or named seats through care and standing rules; reports when care empties a resolved only list without changing its permissions.,
+#   comment=A named only list overrides care including strict and carries that fact to the fit check; never entries and standing rules still filter it while unnamed blocks retain their exact output.,
 # ]
 def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
            where, company, deciding, cash_routes, sensitive=False, *, notes=None, program_words=None):
-    """Keep admission order; diagnose care-empty only lists before standing filters."""
+    """A named list binds under every care word; never and standing rules still win."""
     care, importance = care_value(exception.get("care", importance), where)
-    strict = importance == 10
+    strict = importance == 10 and "only" not in exception
     if sensitive:
         strict = False
         care, importance = "careful", LANGUAGE["care"]["careful"]["importance"]
@@ -304,13 +304,8 @@ def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
                 if "only" not in exception or key in seats:
                     seats.setdefault(key, row)
         seats = {key: row for key, row in seats.items() if key not in never}
-        before_care = any(row["rating"] < 10 for row in seats.values())
         seats = {key: row for key, row in seats.items()
-                 if row["rating"] < 10 and row["rating"] + importance <= 11}
-        if notes is not None and "only" in exception and before_care and not seats:
-            listed = json.dumps(exception["only"], ensure_ascii=False)
-            notes.append(f"{program_words} ({where}): care {care} (importance {importance}) "
-                         f"empties the named only list {listed}.")
+                 if row["rating"] < 10 and ("only" in exception or row["rating"] + importance <= 11)}
         if sensitive:
             seats = {key: row for key, row in seats.items() if rating_tier(row["rating"]) == "preferred"}
     out, removed = [], []
@@ -333,14 +328,15 @@ def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
         out.append(row)
     out.sort(key=lambda row: row["rating"])  # stable: page order wins inside a tier
     return {"roles": list(roles), "care": care, "importance": importance,
-            "strict": strict, "seats": out, "removed": removed}
+            "strict": strict, "seats": out, "removed": removed,
+            **({"named_only": True} if "only" in exception else {})}
 
 
 # @beacon[
 #   id=oc-allocator-compile@compile_programs,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compiles ladders and role overrides with per-key root queue and default class and care inheritance; preserves audit pins and reports care-empty named lists without changing admission.,
+#   comment=Compiles ladders and role overrides with per-key root queue and default label inheritance; named seat lists bind over care while audit pins sensitive pieces and standing rules remain intact.,
 # ]
 def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     """Compile §6.5.2. No clock read: compiled_at is the statements' read_at.
@@ -355,8 +351,9 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     Extra YAML dates and sets remain printable JSON text or data, never a
     reason to reject an otherwise readable page.
     Class and care inherit independently: root key, queue key, then default.
-    A correction's new fence never discards the queue's other label. Notes
-    name any block whose resolved only list is emptied by its effective care.
+    A correction's new fence never discards the queue's other label. A named
+    only list overrides its block's care, including strict, but never entries
+    and standing rules still remove seats.
     """
     statements = _jsonable(statements)
     block = statements.get("ladders", {}).get("block") or {}

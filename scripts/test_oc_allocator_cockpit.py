@@ -78,6 +78,96 @@ def test_render_is_pure_and_unbounded_at_twelve_programs(look):
     assert look == before and state == old_state and programs == old_programs
 
 
+@pytest.fixture
+def walkthrough23():
+    return json.loads((FIXTURES / "walkthrough23.json").read_text())
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "acting", "frozen"])
+@pytest.mark.parametrize("hours", [None, -1, 0, 1, 24, 24 + 1 / 3600])
+def test_walkthrough23_unused_room_is_one_would_help_line_not_attention(walkthrough23, mode, hours):
+    f = walkthrough23
+    allocation = {
+        "look": f["now"], "headline": "0 running, 0 waiting · 3 needs you",
+        "needs_you": [f["room_notice"], f["room_notice"], f["cap_notice"]],
+        "pools": [{"account": f["account"],
+                   "next_reset": None if hours is None else f["now"] + hours * 3600}],
+    }
+    before = copy.deepcopy(allocation)
+    state = {"mode": mode, "frozen": mode == "frozen", "acting_on": ["*"]}
+    text = module().render(allocation, state, {})
+    headline = text.splitlines()[0]
+    assert "1 needs you" in headline and "3 needs you" not in headline
+    needs = text.split("NEEDS YOU", 1)[1].split("LAST CHANGES", 1)[0]
+    assert f["cap_notice"] in needs and f["room_notice"] not in needs
+    help_lines = [line for line in text.splitlines() if line.startswith("Would help: ")]
+    assert len(help_lines) == int(hours is not None and 0 < hours <= 24)
+    if help_lines:
+        assert f["room_notice"] in help_lines[0]
+        assert module()._when(allocation["pools"][0]["next_reset"]) in help_lines[0]
+    assert allocation == before
+
+
+def test_walkthrough23_only_unused_room_leaves_nothing_needing_dan(walkthrough23):
+    f = walkthrough23
+    text = module().render({
+        "look": f["now"], "headline": "0 running, 0 waiting · 1 needs you",
+        "needs_you": [f["room_notice"]],
+        "pools": [{"account": f["account"], "next_reset": f["now"] + 3600}],
+    }, {"mode": "dry_run"}, {})
+    assert "nothing needs you" in text.splitlines()[0]
+    assert "NEEDS YOU · nothing" in text
+
+
+@pytest.mark.parametrize("recorded_notice", [False, True])
+def test_walkthrough23_fresh_pool_help_is_single_and_keeps_existing_forecast(
+        walkthrough23, usage, ledger, db_path, recorded_notice):
+    import allocator_status
+    f = walkthrough23
+    report = allocator_status.build_status(usage, {"sessions": []}, now=f["now"],
+                                           ledger_settings=ledger, ledger_path=db_path)
+    for w in report["windows"]:
+        w["reset"] = f["now"] + 48 * 3600
+    w = next(w for w in report["windows"] if w["enabled"] and w["kind"] == "weekly")
+    w.update(reset=f["now"] + 3600, lands=[20, 30])
+    notice = f["room_notice"].replace(f["account"], w["account"])
+    allocation = {
+        "look": f["now"], "headline": "0 running, 0 waiting · 1 needs you",
+        "needs_you": [notice] if recorded_notice else [],
+        "pools": [{"account": w["account"], "next_reset": w["reset"]}],
+    }
+    before = copy.deepcopy(report)
+    text = module().render(allocation, {"mode": "dry_run"}, {}, pools=report)
+    help_lines = [line for line in text.splitlines() if line.startswith("Would help: ")]
+    assert len(help_lines) == 1
+    assert help_lines[0].count(w["account"]) == 1
+    assert (notice in help_lines[0]) == recorded_notice
+    if not recorded_notice:
+        original = next(line for line in allocator_status.render_status(report).splitlines()
+                        if line.endswith(": at current burn; permissions not read"))
+        assert original in help_lines[0]
+    assert report == before
+
+
+@pytest.mark.parametrize("program_count", [9, 10, 12, 20])
+@pytest.mark.parametrize("mode", ["dry_run", "acting", "frozen"])
+def test_walkthrough23_why_lines_never_fold_at_ten_programs(walkthrough23, program_count, mode):
+    f = walkthrough23
+    rows = [{"key": f"fixture-{i}", "words": f"Fixture program {i}", "lines": 1,
+             "state": "running", "why": f"{f['why']} for program {i}",
+             "break_even": f["break_even"], "to_change_it": [f["to_change_it"]]}
+            for i in range(program_count)]
+    allocation = {"look": f["now"], "programs": rows, "notes": [f"Pricing note {i}" for i in range(40)]}
+    before = copy.deepcopy(allocation)
+    text = module().render(allocation, {"mode": mode, "frozen": mode == "frozen"}, {})
+    why_lines = [line for line in text.splitlines() if line.startswith("  why: ")]
+    assert len(why_lines) == program_count
+    for row, why in zip(rows, why_lines):
+        assert why == f"  why: {row['why']}; {f['break_even']} · to change it: {f['to_change_it']}"
+    assert "<details" not in text and "why lines folded" not in text
+    assert allocation == before
+
+
 @pytest.mark.parametrize(("state", "phrase"), [
     ({"frozen": True}, "frozen"), ({"mode": "acting", "acting_on": ["*"]}, "acting on all"),
     ({"mode": "dry_run"}, "dry run")])
@@ -94,8 +184,9 @@ def test_frozen_render_keeps_recorded_no_action_paragraph(look):
 
 
 def without_landing_labels(text):
-    """Only the new labels may differ from line A's pinned readings."""
-    return "\n".join(line.split(" · landing uses ", 1)[0] for line in text.splitlines()).replace(
+    """Only the added landing and since-reset labels may differ from line A."""
+    return "\n".join(re.split(r" · (?:landing uses |since reset: |pace since reset not recorded)",
+                             line, maxsplit=1)[0] for line in text.splitlines()).replace(
         "lands if recent burn continues", "lands if nothing changes") + "\n"
 
 
@@ -588,6 +679,73 @@ def test_cash_landing_label_reuses_line_a_daily_burn():
     assert module()._landing_basis(window, 0) == "1 day – 7 days burn"
 
 
+@pytest.fixture
+def pace_reset23():
+    return json.loads((FIXTURES / "pace-reset23.json").read_text())
+
+
+@pytest.mark.parametrize("case_index", [0, 1, 2])
+def test_walkthrough23_since_reset_average_uses_usage_units_and_words(pace_reset23, case_index):
+    from oc_usage_api import pace_line
+    f, case = pace_reset23, pace_reset23["cases"][case_index]
+    w = {"kind": "daily" if case["unit"] == "usd" else "weekly", "unit": case["unit"],
+         "used": case["used"], "seconds": case["seconds"],
+         "resets_at": f["now"] + case["seconds"] - case["elapsed_hours"] * 3600}
+    expected_usage = pace_line({
+        "unit": "percent" if case["unit"] == "points" else case["unit"],
+        "pace": {"burn_per_hour": {"h24": {"rate": case["used"] / case["elapsed_hours"],
+                                         "measured_over_hours": case["elapsed_hours"]}}}})
+    assert module()._since_reset_pace(w, f["now"]) == case["text"]
+    assert case["text"] == "since reset: " + expected_usage
+
+
+@pytest.mark.parametrize("change", [
+    {"seconds": None}, {"used": None},
+    {"resets_at": 1794902400}, {"resets_at": 1794902400 + 604800},
+])
+def test_walkthrough23_since_reset_unknowns_are_not_an_invented_rate(pace_reset23, change):
+    w = {"kind": "weekly", "used": 24, "unit": "points", "seconds": 604800,
+         "resets_at": pace_reset23["now"] + 156 * 3600, **change}
+    assert module()._since_reset_pace(w, pace_reset23["now"]) == "pace since reset not recorded"
+
+
+def test_walkthrough23_unknown_reset_has_no_since_reset_rate(pace_reset23):
+    assert module()._since_reset_pace(
+        {"kind": "weekly", "used": 24, "unit": "points", "seconds": 604800, "resets_at": None},
+        pace_reset23["now"]) is None
+
+
+@pytest.mark.parametrize("kind", ["five_hour", "rolling_5h", "wallet"])
+def test_walkthrough23_limit_only_windows_have_no_since_reset_pace(pace_reset23, kind):
+    w = {"kind": kind, "used": 24, "unit": "points", "seconds": 18000,
+         "resets_at": pace_reset23["now"] + 3600}
+    assert module()._since_reset_pace(w, pace_reset23["now"]) is None
+
+
+def test_walkthrough23_saved_and_fresh_pool_rows_show_same_reset_pace(pace_reset23, usage, ledger, db_path):
+    import allocator_status
+    f = pace_reset23
+    report = allocator_status.build_status(usage, {"sessions": []}, now=f["now"],
+                                           ledger_settings=ledger, ledger_path=db_path)
+    w = next(w for w in report["windows"] if w["enabled"] and w["kind"] == "weekly")
+    w.update(used=24, width=604800, reset=f["now"] + 156 * 3600, lands=[80, 120],
+             pace={"projected_percent_at_reset": {"h24": 80, "h6": 120}})
+    saved_window = {**w, "seconds": w["width"], "resets_at": w["reset"]}
+    allocation = {"look": f["now"], "headline": "0 running, 0 waiting · nothing needs you",
+                  "pools": [{"account": w["account"], "binding": w["id"], "used": 24,
+                             "lands": [80, 120], "next_reset": w["reset"]}]}
+    record = {"problem": {"windows": [saved_window]}, "allocation": allocation}
+    before = copy.deepcopy(record), copy.deepcopy(report)
+    view = module()._record_view(record, allocation)
+    saved = module().render(view, {}, {})
+    fresh = module().render(view, {}, {}, pools=report)
+    for text in (saved, fresh):
+        pool_line = next(line for line in text.splitlines()
+                         if line.startswith(w["account"]) and "80" in line and "120" in line)
+        assert f["cases"][0]["text"] in pool_line
+    assert record == before[0] and report == before[1]
+
+
 def test_fresh_pool_rows_label_each_actual_range_without_reforecast(look, usage, ledger, db_path):
     import allocator_status
     from test_allocator_status import running
@@ -674,7 +832,7 @@ def test_0230_shape_is_well_under_half_the_old_line_count(notes_0230):
     assert len(f["shared_notes"]) == 44 and len(f["single_notes"]) == 63
     assert len(f["allocation"]["notes"]) == f["original_note_count"] == 283
     text = module().render(f["allocation"], {}, f["programs"])
-    assert len(text.splitlines()) == 79  # one real audit-comparison pointer, not a fixture-only note
+    assert len(text.splitlines()) == 76  # three distant room notices are no longer attention
     assert len(text.splitlines()) < f["original_line_count"] / 2
     assert len(note_rows(text)) == 42
     assert text.splitlines()[-1] == module()._local_times(f["allocation"]["dry_run_paragraph"])

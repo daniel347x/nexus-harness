@@ -216,9 +216,30 @@ def _landing_text(window, now=None):
             f"% if recent burn continues ({_landing_basis(window, now)})")
 
 
+def _since_reset_pace(window, now):
+    """Format used divided by elapsed allowance hours with usage's units and words."""
+    from allocator_windows import has_paced_line
+    from oc_usage_api import pace_line
+    if not has_paced_line(window):
+        return None
+    reset = window.get("resets_at", window.get("reset"))
+    width = window.get("seconds", window.get("width"))
+    used = window.get("used")
+    if (any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v)
+            for v in (reset, width, used, now)) or width <= 0 or not reset - width < now < reset):
+        return "pace since reset not recorded"
+    hours = (now - (reset - width)) / 3600
+    fragment = pace_line({
+        "unit": "percent" if window.get("unit") == "points" else window.get("unit"),
+        "pace": {"burn_per_hour": {"h24": {"rate": used / hours, "measured_over_hours": hours}},
+                 "estimated": (window.get("pace") or {}).get("estimated") or window.get("basis") == "estimate"},
+    })
+    return "since reset: " + fragment
+
+
 def _pool_lines(report):
     from allocator_status import _window_text, render_status
-    # Keep line A's readings and states; add only the landing's burn provenance.
+    # Keep line A's readings and states; add landing provenance and since-reset pace.
     lines = render_status(report).splitlines()
     start = next(i for i, line in enumerate(lines) if line.startswith("POOLS"))
     end = next(i for i, line in enumerate(lines) if line.startswith("PROGRAM BURN"))
@@ -226,14 +247,20 @@ def _pool_lines(report):
     lines[0] = lines[0].replace("lands if nothing changes", "lands if recent burn continues")
     for account in report["accounts"]:
         for window in account["windows"]:
-            if (not window.get("lands") or not window["enabled"] or
+            if (not window["enabled"] or
                     (window["kind"] == "cash" and window["period"] == "lifetime")):
+                continue
+            labels = ([f"landing uses {_landing_basis(window, report['as_of'])}"]
+                      if window.get("lands") else [])
+            if pace := _since_reset_pace(window, report["as_of"]):
+                labels.append(pace)
+            if not labels:
                 continue
             marker = "*" if window["id"] == account["binding"] else " "
             prefix = f"{account['id']}{marker} · {_window_text(window)}"
             for i, line in enumerate(lines):
                 if line == prefix or line.startswith(prefix + " · "):
-                    lines[i] += f" · landing uses {_landing_basis(window, report['as_of'])}"
+                    lines[i] += " · " + " · ".join(labels)
                     break
     return lines
 
@@ -245,6 +272,7 @@ def _recorded_pools(allocation):
         landing = " – ".join(_number(v) for v in lands) + "%" if lands else "? not recorded"
         if lands and all(value is not None for value in lands):
             landing += f" ({pool.get('lands_basis') or 'burn lookbacks not recorded'})"
+        landing += " · " + (pool.get("since_reset_pace") or "pace since reset not recorded")
         text = (f"{pool.get('account', 'account not recorded')} · {_number(pool.get('used'))}"
                 f" · {landing} · {_when(pool.get('next_reset'))}"
                 f" · {pool.get('basis', 'basis not recorded')} · {_words(pool.get('state', 'unknown'))}")
@@ -258,6 +286,37 @@ def _recorded_pools(allocation):
     if len(lines) == 1:
         lines.append("Pool readings not recorded in this look; status reads the current meters.")
     return lines
+
+
+def _attention(allocation, pools=None):
+    """Move the loop's unused-room notices out of attention, in this view only."""
+    now = pools["as_of"] if pools is not None else allocation.get("look")
+    needs, room, seen = [], [], set()
+    for item in allocation.get("needs_you") or []:
+        match = re.fullmatch(r"(\S+): (.+ of room would expire; nothing queued can use it)", _text(item))
+        if not match:
+            needs.append(item)
+            continue
+        account = match[1]
+        if account in seen:
+            continue
+        seen.add(account)
+        # The loop's amount comes from the account's first dated window.
+        window = next((p for p in allocation.get("pools") or [] if p.get("account") == account), {})
+        reset = window.get("next_reset")
+        if now is not None and reset is not None and 0 < reset - now <= 86400:
+            room.append(f"{match[0]} (reset {_when(reset)})")
+    if pools is not None:
+        # Reuse the existing pool-render seam, forecast and one-day selection.
+        for line in _pool_lines(pools):
+            if line.endswith(": at current burn; permissions not read") and line.split(" · ", 1)[0] not in seen:
+                room.append(line)
+    view = {**allocation, "needs_you": needs}
+    if seen:
+        summary = f"{len(needs)} needs you" if needs else "nothing needs you"
+        view["headline"] = re.sub(r"(?:\d+ needs you|one thing needs you|nothing needs you)$",
+                                  summary, allocation.get("headline") or "")
+    return view, room
 
 
 def _text(item):
@@ -424,10 +483,11 @@ def _audit_comparison(program="PROGRAM"):
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Separates captured workers and legacy caps from proposals and counts unqueued work honestly; total credit names its window as over its share or in hand and unread casts stay explicit.,
+#   comment=Separates captured facts from proposals and keeps unused room out of attention; one would-help line appears only within a day of reset while every program keeps its why line.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render captured facts and source-labelled total credit in Dan's words."""
+    """Render captured facts, full reasons and one-day unused-room help in Dan's words."""
+    allocation, room_help = _attention(allocation, pools)
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
@@ -450,7 +510,10 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
     change = allocation.get("next_change") or {}
     lines.append(f"Next change expected: {_when(change.get('at'))}, {change.get('what', 'not recorded')}"
                  f" · why: {change.get('why', 'not recorded')}")
-    lines.extend(_pool_lines(pools) if pools is not None else _recorded_pools(allocation))
+    pool_lines = _pool_lines(pools) if pools is not None else _recorded_pools(allocation)
+    lines.extend(line for line in pool_lines if not line.endswith(": at current burn; permissions not read"))
+    if room_help:
+        lines.append("Would help: " + "; ".join(room_help))
     lines.append("PROGRAMS · class · care · lines · seats different from cast · pace · finishes")
     for row in allocation.get("programs") or []:
         key = _key(row)
@@ -608,9 +671,13 @@ def _statements_missing(receipt, verb):
 
 
 def _record_view(record, allocation):
-    """Project saved observations and known pace provenance without rewriting the record."""
+    """Project observations and both recent-burn and since-reset pace without record writes."""
     view = copy.deepcopy(allocation)
     problem_index = _program_index(record.get("problem") or {})
+    windows = {w["id"]: w for w in record.get("problem", {}).get("windows") or []}
+    for pool in view.get("pools") or []:
+        if window := windows.get(pool.get("binding")):
+            pool["since_reset_pace"] = _since_reset_pace(window, view.get("look"))
     for row in view.get("programs") or []:
         program = problem_index.get(_key(row), {})
         if program.get("current") is not None:
@@ -634,7 +701,7 @@ def _record_view(record, allocation):
 #   id=oc-allocator-cockpit@status,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads fresh line A pools and the latest look with once-only grouped notes even before a look exists; writes the local cockpit atomically and delegates explicit publication to the statements launcher.,
+#   comment=Reads fresh line A pools and the latest look with one-day room help outside attention and grouped notes even before a look exists; writes locally and delegates explicit publication to the statements launcher.,
 # ]
 def status(args):
     """The latest decision with current pools, even before any look exists."""
@@ -651,8 +718,11 @@ def status(args):
         view["notes"] = list(view.get("notes") or []) + gaps
         text = render(view, state, programs, pools=pools)
     else:
+        _, room_help = _attention({}, pools)
         text = (f"ALLOCATOR · {_when(pools['as_of'])} · no recorded look\n" +
-                "\n".join(_pool_lines(pools)) + "\n" +
+                "\n".join(line for line in _pool_lines(pools)
+                          if not line.endswith(": at current burn; permissions not read")) + "\n" +
+                ("Would help: " + "; ".join(room_help) + "\n" if room_help else "") +
                  "\n".join(f"Note: {note}" for note in _note_lines([*pools.get("notes", []), *gaps])) +
                 "\nno look has run yet: oc.sh allocator run\n")
     output = Path(args.out).expanduser() if args.out else directory

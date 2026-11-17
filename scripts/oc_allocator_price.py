@@ -398,10 +398,10 @@ def _refusal(window, rule, amount, until=None):
 #   id=oc-allocator-price@_seat_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Checks each selected block or role against its compiled care and admitted seats; company-facing deciding and family rules remain binding.,
+#   comment=Checks compiled membership and standing rules for every choice; a named-only block bypasses only the redundant care inequality while unflagged and legacy blocks retain their existing checks.,
 # ]
 def _seat_rules(plan, program):
-    """Apply each definition's compiled care, falling back to program care."""
+    """Apply compiled care except for binding named lists; membership and rules always stand."""
     deciding = program.get("rules", {}).get("deciding_ladders", [])
     chosen = {**plan.get("seats", {}), **plan.get("role_seats", {})}
     for role, override in program.get("role_overrides", {}).items():
@@ -428,7 +428,7 @@ def _seat_rules(plan, program):
                 listed = definition.get("ladder", name) in deciding and family != "claude"
                 return _refusal(None, "rule:deciding" if listed else "care", 1)
             rating = next((r["rating"] for r in definition.get("seats", []) if r["seat"] == row.get("seat")), row.get("rating", 1))
-            if importance != 10 and rating + importance > 11:
+            if not definition.get("named_only") and importance != 10 and rating + importance > 11:
                 return _refusal(None, "care", 1)
     makers = set()
     for event in ("implementation", "repair"):

@@ -36,6 +36,7 @@ if _SCRIPTS not in sys.path:
 import oc_history_settings  # noqa: E402  (the one settings loader: archive_path)
 
 import claude_launch  # noqa: E402  (apply_names: the one chosen-name rule)
+import conversation_rows  # noqa: E402  (the one row-contract owner)
 import item_keys  # noqa: E402  (the one ☆ item-key grammar)
 from claude_live import host_row_fields  # noqa: E402
 from claude_reader import ReaderError, folder_role, parse_record, preview_data  # noqa: E402
@@ -350,7 +351,7 @@ def _call(ref, index, tool) -> dict:
 #   id=opc-history@_event,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=One archived turn as a schema-1 conversation row: a task notification is a task row and an OpenCode notice (origin synthetic, V3) the live notice row (kind synthetic, OpenCode · synthetic text, meta, never starred); every other turn keeps its role, a mid-turn message (queued/steer/relay) a user row with that originKind. A stored end-of-turn marker (V3 `end`) rides along as turnEnd, never a receipt row, so no viewer or rounds list changes; tools are preview-only calls.,
+#   comment=One archived turn as a schema-1 conversation row: a task notification is a task row and an OpenCode notice (origin synthetic, V3) the live notice row (kind synthetic, OpenCode · synthetic text, meta, never starred); every other turn keeps its role, a mid-turn message (queued/steer/relay) a user row with that originKind. A stored end-of-turn marker (V3 `end`) rides along as turnEnd, never a receipt row, so no viewer or rounds list changes; tools are preview-only calls. conversation_rows.make_row_record merges the row's semantic facts (rowId, semanticKind, prose availability/hasProse) and forwards a stored native turn id as its alias — never an invented id.,
 # ]
 def _event(identity, seq, turn) -> dict:
     """One turn as a schema-1 conversation row (§3.8): read-only, its tools as preview-only calls."""
@@ -372,6 +373,8 @@ def _event(identity, seq, turn) -> dict:
            'agent': None, 'receipt': None}
     if isinstance(turn.get('end'), str):
         row['turnEnd'] = turn['end']    # V3: an OpenCode turn ended here (its idle outcome)
+    native_id = turn.get('id') if isinstance(turn.get('id'), str) else None
+    row.update(conversation_rows.make_row_record(row, alias=native_id))
     return row
 
 

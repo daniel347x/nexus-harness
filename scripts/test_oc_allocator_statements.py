@@ -314,7 +314,7 @@ def test_correction_compile_seam_preserves_unnamed_labels(case, agents, monkeypa
         assert wf.notes["p"].endswith("```\nAfter.\n")
 
 
-def test_astra_and_fable_only_list_reports_care_empty_deciding(agents):
+def test_astra_and_fable_only_list_admits_named_deciding_seat(agents):
     import oc_allocator_compile as compile
 
     for name, ref in CORRECTION_FIXTURE["agents"].items():
@@ -329,11 +329,10 @@ def test_astra_and_fable_only_list_reports_care_empty_deciding(agents):
         "programs": {"p": data},
     }, {}, str(agents))["programs"][0]
     assert p["ladders"]["findings"]["seats"][0]["agent"] == "astra-max"
-    assert p["ladders"]["deciding"]["seats"] == []
-    assert p["notes"] == [
-        'Astra and Fable fixture (p.deciding): care flexible (importance 5) '
-        'empties the named only list ["fable52-max"].'
-    ]
+    assert p["ladders"]["deciding"]["seats"][0]["agent"] == "fable52-max"
+    assert p["ladders"]["deciding"]["seats"][0]["tier"] == "last_resort"
+    assert p["ladders"]["deciding"]["named_only"]
+    assert p["notes"] == []
     assert not wf.calls
 
 

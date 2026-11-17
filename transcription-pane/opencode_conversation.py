@@ -20,6 +20,7 @@ from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from urllib.parse import quote, urlencode
 
+import conversation_rows
 import item_keys
 from opencode_programs import SESSION_ID, Unavailable, default_request
 from tool_diff import opencode_diff
@@ -309,7 +310,8 @@ def message_rows(session_id, source):
                 origin = "encrypted-reasoning" if redacted else "empty-reasoning" if not text else None
                 row.update(partial=streaming, originKind=origin, thinking=[{
                     "blockIndex": i, "availability": "redacted" if redacted else "stored",
-                    "streaming": streaming, "text": None if redacted else text}])
+                    "streaming": streaming, "text": None if redacted else text,
+                    "textBytes": None if redacted else text_bytes(text)}])
             elif typ == "tool" and isinstance(p.get("id"), str) and p["id"] and ids[p["id"]] == 1:
                 state = object_value(p.get("state"))
                 state_wire = raw_members(wire_parts[i]).get("state", "{}")
@@ -445,7 +447,7 @@ def receipt(steps, outcome):
 #   id=opc-pane@build_rows,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pure complete V2 message/part mapping: stable slots, visible unknowns and encrypted/empty blocks, exact tool snapshots, idle/legacy receipts and dense positions; message_rows stamps each settled user/assistant text row and each final-input tool call with its ☆ star key (item_keys).,
+#   comment=Pure complete V2 message/part mapping: stable slots, visible unknowns and encrypted/empty blocks (thinking carries textBytes, null when redacted), exact tool snapshots, idle/legacy receipts and dense positions; message_rows stamps each settled user/assistant text row and each final-input tool call with its ☆ star key (item_keys), then every row gains conversation_rows' semantic facts (rowId, semanticKind, prose availability/hasProse) beside its legacy fields.,
 # ]
 def build_rows(session_id, messages):
     """Every message and assistant slot is represented; no glance/valuable-text filter."""
@@ -465,6 +467,8 @@ def build_rows(session_id, messages):
         rows.extend(mapped)
     for seq, row in enumerate(rows):
         row["seq"] = seq
+    for row in rows:
+        row.update(conversation_rows.make_row_record(row))
     # An OpenCode ☆ ref is the ses_ id and the row's position alone, so the cached rows carry it as every page does.
     item_keys.stamp_refs({"events": rows}, "opencode", [session_id])
     return rows
@@ -606,9 +610,7 @@ class OpenCodeConversation:
             size = len(encoded(row))
             envelope_bytes = len(encoded(self._envelope(session["id"], sizing_index, [], [], i + 1, False)))
             if size + envelope_bytes > self.response_limit:
-                rows[i] = {**row, "status": "response-limit", "text": None, "bodyBytes": size,
-                           "limitBytes": self.response_limit, "thinking": [], "calls": [], "partial": False}
-                rows[i]["receipt"] = None
+                rows[i] = conversation_rows.limit_row(row, body_bytes=size, limit_bytes=self.response_limit)
         raw_bytes = meta_bytes + sum(len(m.wire.encode("utf-8")) for m in messages)
         # Serialized accounting units include the retained parsed records too,
         # not just their wire and browser projection. No middle-record eviction.

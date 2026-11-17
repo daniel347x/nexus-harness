@@ -1,0 +1,8 @@
+{
+  "now": 1794902400,
+  "cases": [
+    {"unit": "points", "used": 24, "seconds": 604800, "elapsed_hours": 12, "text": "since reset: burn 2/h (12 h)"},
+    {"unit": "credits", "used": 600, "seconds": 604800, "elapsed_hours": 12, "text": "since reset: burn 50 credits/h (12 h)"},
+    {"unit": "usd", "used": 8, "seconds": 86400, "elapsed_hours": 4, "text": "since reset: burn 2$/h (4 h)"}
+  ]
+}
