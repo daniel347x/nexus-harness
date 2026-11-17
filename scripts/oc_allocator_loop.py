@@ -559,10 +559,10 @@ def landing(w, now):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies measured pauses and active-account hysteresis and records every account causing a cut for the later Extras pass; two unfilled looks still gate Start only.,
+#   comment=Applies unchanged measured rules and active-account hysteresis; explains each bucket step with its causal account balances and recent-burn landings for the later Extras pass.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
-    """Apply bucket rules first and retain their account-local cut witnesses."""
+    """Apply bucket rules first; explain their account-local balances and burn."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     for w in windows:
@@ -655,14 +655,37 @@ def apply_rules(problem, state, *, hard_accounts=None):
             delta = {w["id"]: credit.get(w["id"], 0) - baseline.get(w["id"], 0)
                      for w in windows if dated(w) and w["account"] in binding_accounts
                      and saved.get("credit_rates", {}).get(w["id"], 0) > 0}
+            step = None
             if delta and min(delta.values()) <= -cfg["throttle_hours"]:
                 rule.update(lines=max(1, lines - 1),
                             throttle_accounts=sorted({w["account"] for w in windows
-                                                      if delta.get(w["id"], 0) <= -cfg["throttle_hours"]}),
-                            why=f"its bucket fell {cfg['throttle_hours']} h of pace since the last lines change")
+                                                      if delta.get(w["id"], 0) <= -cfg["throttle_hours"]}))
+                causes = [w for w in windows if delta.get(w["id"], 0) <= -cfg["throttle_hours"]]
+                step = "fell"
             elif delta and min(delta.values()) >= cfg["throttle_hours"]:
-                rule.update(lines=min(p["max_lines"], lines + 1),
-                            why=f"its bucket gained {cfg['throttle_hours']} h of pace since the last lines change")
+                rule.update(lines=min(p["max_lines"], lines + 1))
+                causes = [w for w in windows if w["id"] in delta]
+                step = "gained"
+            if step:
+                from oc_allocator_cockpit import _landing_text, _number
+                facts = []
+                for w in causes:
+                    balance = credit.get(w["id"], 0)
+                    position = ("on its share" if balance == 0 else
+                                f"{_number(abs(balance))} h {'behind' if balance < 0 else 'ahead of'} its share")
+                    projected = landing(w, now)
+                    pool_state = ("unknown" if projected is None else "free" if
+                                  projected[1] < cfg["unfilled"] * 100 else "on line")
+                    facts.append(f"its {w['account']} bucket is {position}"
+                                 f" ({'lands ' if projected is not None else ''}"
+                                 f"{_landing_text(w, now)}; {pool_state})")
+                proposed = min(rule["lines"], p["max_lines"])
+                action = ("loses a line" if proposed == lines - 1 else
+                          "gains a line" if proposed == lines + 1 else
+                          f"keeps {proposed} {'line' if proposed == 1 else 'lines'}")
+                rule["why"] = ("; ".join(facts) +
+                               f"; its bucket {step} at least {cfg['throttle_hours']} h since the last lines change,"
+                               f" so it {action}")
             if p.get("hold_lines") is not None:
                 rule.update(lines=p["hold_lines"], why="Dan holds these lines")
             rule["lines"] = min(rule["lines"], p["max_lines"])
@@ -1235,10 +1258,10 @@ def extras_pools(problem, room, rows):
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Offers buckets before Extras in queue order; unfilled accounts can restore a throttled running line on its current cast while new lines still pass the complete native fill.,
+#   comment=Offers unchanged buckets then Extras in queue order; names causal accounts that cannot restore a cut and records landing burn provenance without changing any fit.,
 # ]
 def greedy_fill(problem, *, fresh_logins=None):
-    """Fill buckets, then offer unused room without mistaking a share for a cap."""
+    """Fill buckets then Extras; explain refused restoration without a new rule."""
     room = FillRoom(problem)
     fresh = {}
     rows, needs, started = [], [], set()
@@ -1276,6 +1299,25 @@ def greedy_fill(problem, *, fresh_logins=None):
         row = next(r for r in rows if r["key"] == p["key"])
         cut = set(p["rule"].get("throttle_accounts", []))
         active = active_accounts(p, problem["windows"])
+        refused = cut - available.keys()
+        if (refused and p["state"] == row["state"] == "running" and
+                row["lines"] == p["current"]["lines"] - 1):
+            reasons = []
+            for account in sorted(refused):
+                own = [w for w in problem["windows"] if w["account"] == account and dated(w)]
+                if not own or any(landing(w, problem["now"]) is None for w in own):
+                    reason = "its landing is unknown"
+                elif any(landing(w, problem["now"])[1] >=
+                         problem["language"]["defaults"]["unfilled"] * 100 for w in own):
+                    reason = "it has no unfilled room"
+                else:
+                    reason = "queued work has first use of its room"
+                reasons.append(f"{account}: {reason}")
+            row["why"] += "; Extras cannot keep that line (" + "; ".join(reasons) + ")"
+            covered = sorted(cut & available.keys())
+            if covered:
+                row["why"] += ("; unused " + ", ".join(covered) +
+                               " room would cover only its own overrun, not " + ", ".join(sorted(refused)))
         if (not cut or not cut <= available.keys() or p["state"] != "running" or
                 row["state"] != "running" or p.get("hard") or p.get("hold_lines") is not None or
                 row["lines"] != p["current"]["lines"] - 1 or p["current"]["lines"] > p["max_lines"] or
@@ -1343,11 +1385,13 @@ def greedy_fill(problem, *, fresh_logins=None):
               if number(w.get("resets_at")) and w["resets_at"] > problem["now"]]
     next_event = min(dated_changes + resets, default=None)
     pools = []
+    from oc_allocator_cockpit import _landing_basis
     for w in problem["windows"]:
         if not dated(w):
             continue
         projected = landing(w, problem["now"])
         pools.append({"account": w["account"], "used": w.get("used"), "lands": projected or [None, None],
+                       "lands_basis": _landing_basis(w, problem["now"]),
                        "next_reset": w["resets_at"], "state": "free" if projected is not None and
                        projected[1] < problem["language"]["defaults"]["unfilled"] * 100 else "on line",
                       "binding": w["id"], "basis": w.get("basis"), "expiring": None})

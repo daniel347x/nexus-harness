@@ -10,8 +10,10 @@ import argparse
 import copy
 import importlib
 import json
+import math
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
@@ -130,20 +132,81 @@ def _mode(allocation, state, index):
     return "dry run"
 
 
+# @beacon[
+#   id=oc-allocator-cockpit@landing_basis,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Names the recent burn lookbacks at the unchanged landing endpoints including ties and cash-day burn; missing provenance stays explicit.,
+# ]
+def _landing_basis(window, now=None):
+    """Label line A's existing range, never substitute another projection."""
+    lands = window.get("lands")
+    pace = window.get("pace") or {}
+    projections = pace.get("projected_percent_at_reset") or {}
+    if not projections and pace.get("burn_per_day") and now is not None:
+        from allocator_status import _lands
+        source = {**window, "size": window.get("size", window.get("limit")),
+                  "reset": window.get("reset", window.get("resets_at"))}
+        if source.get("kind") == "cash_day":
+            source.update(kind="cash", period="daily")
+        projections = {}
+        for key, burn in pace["burn_per_day"].items():
+            point = _lands({**source, "pace": {"burn_per_day": {key: burn}}}, now)
+            if point:
+                projections[key] = point[0]
+    known = []
+    for key, value in projections.items():
+        match = re.fullmatch(r"([hd])(\d+)", key)
+        if (match and isinstance(value, (float, int)) and not isinstance(value, bool)
+                and math.isfinite(value)):
+            unit, count = match[1], int(match[2])
+            label = f"{count} h" if unit == "h" else f"{count} {'day' if count == 1 else 'days'}"
+            known.append((count * (24 if unit == "d" else 1), label, value))
+    if not lands or len(lands) != 2:
+        return "burn lookbacks not recorded"
+    ends = [" / ".join(label for _, label, value in sorted(known) if value == end) for end in lands]
+    if not all(ends):
+        return "burn lookbacks not recorded"
+    return (ends[0] if lands[0] == lands[1] else " – ".join(ends)) + " burn"
+
+
+def _landing_text(window, now=None):
+    lands = window.get("lands")
+    if not lands or any(value is None for value in lands):
+        return "landing unknown"
+    return ("–".join(_number(value) for value in lands) +
+            f"% if recent burn continues ({_landing_basis(window, now)})")
+
+
 def _pool_lines(report):
-    from allocator_status import render_status
-    # Keep line A's POOLS section byte-for-byte, but not its old headline or burn.
+    from allocator_status import _window_text, render_status
+    # Keep line A's readings and states; add only the landing's burn provenance.
     lines = render_status(report).splitlines()
     start = next(i for i, line in enumerate(lines) if line.startswith("POOLS"))
     end = next(i for i, line in enumerate(lines) if line.startswith("PROGRAM BURN"))
-    return lines[start:end]
+    lines = lines[start:end]
+    lines[0] = lines[0].replace("lands if nothing changes", "lands if recent burn continues")
+    for account in report["accounts"]:
+        for window in account["windows"]:
+            if (not window.get("lands") or not window["enabled"] or
+                    (window["kind"] == "cash" and window["period"] == "lifetime")):
+                continue
+            marker = "*" if window["id"] == account["binding"] else " "
+            prefix = f"{account['id']}{marker} · {_window_text(window)}"
+            for i, line in enumerate(lines):
+                if line == prefix or line.startswith(prefix + " · "):
+                    lines[i] += f" · landing uses {_landing_basis(window, report['as_of'])}"
+                    break
+    return lines
 
 
 def _recorded_pools(allocation):
-    lines = ["POOLS · used · lands if nothing changes · next reset · basis · state"]
+    lines = ["POOLS · used · lands if recent burn continues · next reset · basis · state"]
     for pool in allocation.get("pools") or []:
         lands = pool.get("lands")
         landing = " – ".join(_number(v) for v in lands) + "%" if lands else "? not recorded"
+        if lands and all(value is not None for value in lands):
+            landing += f" ({pool.get('lands_basis') or 'burn lookbacks not recorded'})"
         text = (f"{pool.get('account', 'account not recorded')} · {_number(pool.get('used'))}"
                 f" · {landing} · {_when(pool.get('next_reset'))}"
                 f" · {pool.get('basis', 'basis not recorded')} · {_words(pool.get('state', 'unknown'))}")
@@ -185,10 +248,10 @@ def _dry_paragraph(allocation):
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Renders the recorded allocation in Dan's words with every program waiting reason due boundary mode and dry-run or frozen paragraph; reuses the unchanged pools section when supplied.,
+#   comment=Renders recorded reasons and landing burn labels in Dan's words; program notes appear only in the Note block and live pool readings and states stay unchanged.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render §6.7.2 without I/O, preserving dry-run and frozen explanations."""
+    """Render §6.7.2 with burn provenance and one Note copy, without I/O."""
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
@@ -224,8 +287,6 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         reason = row.get("why") or "reason not recorded"
         if row.get("break_even"):
             reason += f"; {row['break_even']}"
-        if compiled.get("notes"):
-            reason += "; " + "; ".join(_text(n) for n in compiled["notes"])
         lines.append(f"  why: {reason} · to change it: {consequence}")
     if not allocation.get("programs"):
         lines.append("Program choices not recorded in this look.")

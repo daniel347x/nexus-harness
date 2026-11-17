@@ -1001,10 +1001,9 @@ def test_extras_only_when_no_queue_and_not_hard(fixture):
     assert loop.greedy_fill(p)["programs"][0]["lines"] == 1
 
 
-@pytest.fixture
-def daemon_extras_problem(fixture):
+def recorded_debt_problem(fixture, name):
     """Keep the recorded debt, meters and cast, with only the relevant routes."""
-    recorded = json.loads(FIXTURE.with_name("daemon-extras-0038.json").read_text())
+    recorded = json.loads(FIXTURE.with_name(name).read_text())
     fixture.update(now=recorded["now"], windows=recorded["windows"])
     template = fixture["programs"]["programs"][0]
     programs, state = [], loop.initial_state()
@@ -1012,6 +1011,7 @@ def daemon_extras_problem(fixture):
         p = copy.deepcopy(template)
         p.update({k: facts[k] for k in
                   ("key", "program", "words", "queue_place", "class", "share", "patience_hours")})
+        p["notes"] = facts.get("notes", [])
         p["start"] = None
         p["ladders"]["conductor"] = {
             "roles": ["Conductor"], "strict": True, "exposure": 1,
@@ -1039,6 +1039,104 @@ def daemon_extras_problem(fixture):
                             state, fixture["now"])
     loop.apply_rules(pr, state)
     return pr, state
+
+
+@pytest.fixture
+def daemon_extras_problem(fixture):
+    return recorded_debt_problem(fixture, "daemon-extras-0038.json")
+
+
+@pytest.fixture
+def recorded_why_problem(fixture):
+    return recorded_debt_problem(fixture, "why-0115.json")
+
+
+def test_recorded_0115_why_names_causal_accounts_without_changing_choices(recorded_why_problem):
+    pr, _ = recorded_why_problem
+    allocation = loop.greedy_fill(pr)
+    rows = {r["key"]: r for r in allocation["programs"]}
+    daemon, allocator = rows["[ap:GRC9YD]"], rows["[ap:MDQ6N8]"]
+    assert daemon["state"] == allocator["state"] == "running"
+    assert daemon["lines"] == 1 and allocator["lines"] == 2
+    assert not daemon.get("extras_restored") and not allocator.get("extras_restored")
+    assert "claude:third bucket is 4.21 h behind its share" in daemon["why"]
+    assert "zai:main bucket is 48.61 h behind its share" in daemon["why"]
+    assert "112.2–289.8% if recent burn continues (24 h – 6 h burn); on line" in daemon["why"]
+    assert "15.8–16% if recent burn continues (24 h – 1 h / 6 h burn); free" in daemon["why"]
+    assert "Extras cannot keep that line (claude:third: it has no unfilled room)" in daemon["why"]
+    assert "unused zai:main room would cover only its own overrun, not claude:third" in daemon["why"]
+    assert "chatgpt:personal bucket is 10.32 h behind its share" in allocator["why"]
+    assert "104.4–208.4% if recent burn continues (24 h – 6 h burn)" in allocator["why"]
+    assert "loses a line" in daemon["why"] and "loses a line" in allocator["why"]
+    for row in rows.values():
+        assert not any(key in row["why"] for key in ("throttle_accounts", "credit_hours", "/weekly"))
+
+
+def test_recorded_0115_reason_reaches_paragraph_steer_and_once_only_notes(recorded_why_problem):
+    import oc_allocator_cockpit as cockpit
+    pr, state = recorded_why_problem
+    allocation = loop.greedy_fill(pr)
+    allocation["notes"].extend(f"{p['words']}: {note}" for p in pr["programs"] for note in p["notes"])
+    actions = []
+    for row in allocation["programs"]:
+        p = next(p for p in pr["programs"] if p["key"] == row["key"])
+        loop.keep_stable(row, p, pr["language"]["defaults"], pr["now"])
+        change = loop.change_for(row, p, pr["now"])
+        assert change is not None
+        text = loop.compose_steer(change)
+        assert loop.parse_steer(text)["why"] == row["why"]
+        assert "why: " + row["why"] in text
+        actions.append({"kind": "steer", "words": row["words"], "why": change["why"]})
+    allocation["dry_run_paragraph"] = loop.plain_paragraph(allocation, actions, state)
+    rendered = cockpit.render(allocation, state, pr)
+    for row in allocation["programs"]:
+        assert row["why"] in allocation["dry_run_paragraph"]
+    assert "Unmapped role" not in "\n".join(line for line in rendered.splitlines() if line.startswith("  why:"))
+    for p in pr["programs"]:
+        for note in p["notes"]:
+            assert rendered.count(f"Note: {p['words']}: {note}\n") == 1
+    assert "112.2 – 289.8% (24 h – 6 h burn)" in rendered
+    assert "104.4 – 208.4% (24 h – 6 h burn)" in rendered
+
+
+@pytest.mark.parametrize("balance,baseline,expected_lines,position,step", [
+    (-8.75, -4.5, 1, "8.75 h behind", "fell"),
+    (7.25, 3, 3, "7.25 h ahead of", "gained"),
+    (2.75, 7, 1, "2.75 h ahead of", "fell")])
+def test_bucket_why_uses_actual_balance_not_hysteresis_band(fixture, balance, baseline,
+                                                          expected_lines, position, step):
+    free_preferred(fixture)
+    state = seeded(fixture, running=True)
+    wid = fixture["windows"][0]["id"]
+    fixture["windows"][0]["pace"]["projected_percent_at_reset"] = {"h1": 31, "h6": 55, "h24": 42}
+    state["programs"]["[ap:EXAMPLE]"].update(
+        lines=2, running_accounts=["chatgpt:personal"], credit_hours={wid: balance},
+        credit_rates={wid: 1}, credit_at_last_change={wid: baseline})
+    pr, _ = problem(fixture, state)
+    rule = pr["programs"][0]["rule"]
+    assert rule["lines"] == expected_lines
+    assert f"chatgpt:personal bucket is {position} its share" in rule["why"]
+    assert f"its bucket {step} at least 4 h since the last lines change" in rule["why"]
+    assert "31–55% if recent burn continues (1 h – 6 h burn)" in rule["why"]
+    assert ("gains a line" if step == "gained" else "loses a line") in rule["why"]
+
+
+@pytest.mark.parametrize("lines,balance", [(1, -4), (3, 4)])
+def test_bucket_why_does_not_invent_a_step_at_existing_line_bounds(fixture, lines, balance):
+    free_preferred(fixture)
+    state = seeded(fixture, running=True)
+    wid = fixture["windows"][0]["id"]
+    fixture["windows"][0]["pace"] = {}
+    fixture["programs"]["programs"][0]["max_lines"] = 3
+    state["programs"]["[ap:EXAMPLE]"].update(
+        lines=lines, running_accounts=["chatgpt:personal"], credit_hours={wid: balance},
+        credit_rates={wid: 1}, credit_at_last_change={wid: 0})
+    pr, _ = problem(fixture, state)
+    rule = pr["programs"][0]["rule"]
+    assert rule["lines"] == lines
+    assert f"keeps {lines} {'line' if lines == 1 else 'lines'}" in rule["why"]
+    assert "landing unknown" in rule["why"] and "lands landing" not in rule["why"]
+    assert "loses a line" not in rule["why"] and "gains a line" not in rule["why"]
 
 
 def test_recorded_daemon_debt_uses_extras_instead_of_a_cut(daemon_extras_problem):

@@ -92,7 +92,13 @@ def test_frozen_render_keeps_recorded_no_action_paragraph(look):
     assert text.count(look["dry_run_paragraph"]) == 1
 
 
-def test_pool_slice_is_exactly_line_a(look, usage, ledger, db_path):
+def without_landing_labels(text):
+    """Only the new labels may differ from line A's pinned readings."""
+    return "\n".join(line.split(" · landing uses ", 1)[0] for line in text.splitlines()).replace(
+        "lands if recent burn continues", "lands if nothing changes") + "\n"
+
+
+def test_pool_slice_keeps_line_a_readings_and_adds_burn_labels(look, usage, ledger, db_path):
     import allocator_status
     from test_allocator_status import running
     report = allocator_status.build_status(usage, running(), now=look["look"],
@@ -100,7 +106,9 @@ def test_pool_slice_is_exactly_line_a(look, usage, ledger, db_path):
     raw = allocator_status.render_status(report)
     expected = raw[raw.index("POOLS"):raw.index("PROGRAM BURN")]
     rendered = module().render(look, {}, {}, pools=report)
-    assert expected == rendered[rendered.index("POOLS"):rendered.index("PROGRAMS")]
+    actual = rendered[rendered.index("POOLS"):rendered.index("PROGRAMS")]
+    assert expected == without_landing_labels(actual)
+    assert "lands if recent burn continues" in actual
     assert "PROGRAM BURN" not in rendered
 
 
@@ -399,7 +407,7 @@ def test_missing_statements_script_reports_the_gate(monkeypatch, capsys):
     assert capsys.readouterr().out == "hold: not built yet (G2)\n"
 
 
-def test_line_a_pool_slice_is_pinned(tmp_path, ledger):
+def test_line_a_pool_readings_stay_pinned_with_landing_labels(tmp_path, ledger):
     import allocator_status
     previous = os.environ.get("TZ")
     try:
@@ -408,13 +416,70 @@ def test_line_a_pool_slice_is_pinned(tmp_path, ledger):
         report = allocator_status.build_status(
             json.loads((FIXTURES / "usage.json").read_text()), {"sessions": []}, now=1794816000,
             ledger_settings=ledger, ledger_path=tmp_path / "no-ledger")
-        assert module()._pool_lines(report) == (FIXTURES / "pools-utc.txt").read_text().splitlines()
+        text = "\n".join(module()._pool_lines(report)) + "\n"
+        assert without_landing_labels(text).splitlines() == (FIXTURES / "pools-utc.txt").read_text().splitlines()
+        assert "lands if recent burn continues" in text
     finally:
         if previous is None:
             os.environ.pop("TZ", None)
         else:
             os.environ["TZ"] = previous
         time.tzset()
+
+
+def test_unmapped_role_facts_appear_once_per_program_in_note_block_only(look):
+    compiled = compile_fixture(look)
+    note = "Unmapped role spec_auditor: keeps its cast as written (strict)."
+    for p in compiled["programs"]:
+        p["notes"] = [note]
+        look.setdefault("notes", []).append(f"{p.get('words') or p['key']}: {note}")
+    text = module().render(look, {}, compiled)
+    assert "Unmapped role" not in "\n".join(line for line in text.splitlines() if line.startswith("  why:"))
+    assert text.count(note) == len(compiled["programs"])
+    assert all(line.startswith("Note: ") for line in text.splitlines() if note in line)
+
+
+@pytest.mark.parametrize("projections,lands,basis", [
+    ({"h1": 271.3, "h24": 112.2, "h6": 289.8}, [112.2, 289.8], "24 h – 6 h burn"),
+    ({"h6": 60, "h1": 20, "h24": 40}, [20, 60], "1 h – 6 h burn"),
+    ({"h6": 16, "h24": 15.8, "h1": 16}, [15.8, 16], "24 h – 1 h / 6 h burn"),
+    ({"h24": 50, "h6": 50, "h1": 50}, [50, 50], "1 h / 6 h / 24 h burn"),
+    ({}, [20, 60], "burn lookbacks not recorded"),
+    ({"h6": 60, "h1": None, "h24": 40}, [40, 60], "24 h – 6 h burn")])
+def test_landing_labels_name_actual_endpoint_burns(projections, lands, basis):
+    window = {"lands": lands, "pace": {"projected_percent_at_reset": projections}}
+    before = copy.deepcopy(window)
+    assert module()._landing_basis(window) == basis
+    assert basis in module()._landing_text(window)
+    assert window == before
+
+
+def test_cash_landing_label_reuses_line_a_daily_burn():
+    from allocator_status import _lands
+    window = {"kind": "cash_day", "size": 20, "used": 2, "reset": 43200,
+              "pace": {"burn_per_day": {"d1": {"rate": 4}, "d7": {"rate": 8}}}}
+    window["lands"] = _lands({**window, "kind": "cash", "period": "daily"}, 0)
+    assert window["lands"] == [20, 30]
+    assert module()._landing_basis(window, 0) == "1 day – 7 days burn"
+
+
+def test_fresh_pool_rows_label_each_actual_range_without_reforecast(look, usage, ledger, db_path):
+    import allocator_status
+    from test_allocator_status import running
+    report = allocator_status.build_status(usage, running(), now=look["look"],
+                                           ledger_settings=ledger, ledger_path=db_path)
+    for window in report["windows"]:
+        if window["enabled"] and window.get("lands"):
+            window["lands"] = [112.2, 289.8]
+            window["pace"] = {"projected_percent_at_reset": {"h1": 271.3, "h6": 289.8, "h24": 112.2}}
+    before = copy.deepcopy(report)
+    text = "\n".join(module()._pool_lines(report))
+    assert "landing uses 24 h – 6 h burn" in text
+    assert report == before
+    assert without_landing_labels(text) == "\n".join(
+        allocator_status.render_status(report).splitlines()[1:
+            allocator_status.render_status(report).splitlines().index(
+                "PROGRAM BURN · totals over 1 / 6 / 24 h · role × model@level")]) + "\n"
 
 
 # Reuse line A's real fixtures rather than manufacturing a second windows builder.
