@@ -905,12 +905,14 @@ def overrun_seats(p, window, windows, saved):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Closes overrun logins rather than programs using account-only turn and start signals; scoped dated pace remains local while every hard wall and saved route closure still binds.,
+#   comment=Closes overrun routes rather than programs; ChatGPT turns and throttle use one combined fleet line and reset-local credit while other accounts and every native hard wall keep their rules.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
     """Close routes before either decider tries the other admitted logins and seats."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
+    fleet = ChatGPTFleet(problem)
+    fleet_ahead = fleet.ahead() if fleet.enabled else None
     watch_windows, hard_windows = [], []
     for w in windows:
         aid = w["account"]
@@ -921,7 +923,8 @@ def apply_rules(problem, state, *, hard_accounts=None):
             continue
         if number(w.get("resets_at")):
             cell["until"].append(w["resets_at"])
-        ahead = window_ahead(w, now, cfg["aim"]) if not scoped_window(w) else None
+        ahead = (fleet_ahead if fleet.applies(w) else
+                 window_ahead(w, now, cfg["aim"]) if not scoped_window(w) else None)
         if ahead is not None:
             cell["ahead"].append(ahead)
         if dated(w) and not scoped_window(w):
@@ -990,6 +993,8 @@ def apply_rules(problem, state, *, hard_accounts=None):
         if wait and wait.get("reason") in {"turn", "hard_cap"} and wait.get("account"):
             closures[wait["account"]] = wait["reason"]
         closures.update(victims.get(p["key"], {}))
+        if fleet.enabled and any(a in fleet.accounts and r == "turn" for a, r in closures.items()):
+            closures.update({a: "turn" for a in fleet.accounts})
         closures.update({aid: "hard_cap" for aid in accounts & hard})
         closed = {}
         for aid, reason in sorted(closures.items()):
@@ -1006,7 +1011,10 @@ def apply_rules(problem, state, *, hard_accounts=None):
                         (window_ahead(w, now, cfg["aim"]) == ahead if reason == "turn" else
                          number(w.get("used")) and number(w.get("limit")) and
                          w["used"] + w.get("in_flight_p90", 0) + w.get("committed_p90", 0) +
-                         reserve(w, now) > cfg["hard_cap"] * w["limit"])]
+                          reserve(w, now) > cfg["hard_cap"] * w["limit"])]
+            if fleet.enabled and aid in fleet.accounts and reason == "turn":
+                bindings = [w["id"] for w in fleet.funding]
+                text = f"ChatGPT's fleet ran {ahead:.2f} h ahead of its combined line; this program waits by rank there"
             closed[aid] = {"reason": reason, "until": until, "binding_windows": bindings,
                            "why": text + "; closed to new work for the first stretch"}
         if closed:
@@ -1033,7 +1041,17 @@ def apply_rules(problem, state, *, hard_accounts=None):
                       for w in windows if dated(w) and not window_stale(w, now) and w["account"] in binding_accounts
                       and saved.get("credit_rates", {}).get(w["id"], 0) > 0}
             delta = {wid: line_credit.get(wid, credit.get(wid, 0)) -
-                      line_baseline.get(wid, baseline.get(wid, 0)) for wid in total_delta}
+                       line_baseline.get(wid, baseline.get(wid, 0)) for wid in total_delta}
+            if fleet.enabled and set(fleet.accounts) & binding_accounts:
+                total = fleet.credit_hours({"credit_hours": credit}) - fleet.credit_hours({"credit_hours": baseline})
+                scaling = (fleet.credit_hours({"credit_hours": line_credit}) -
+                           fleet.credit_hours({"credit_hours": line_baseline}))
+                for w in fleet.funding:
+                    total_delta.pop(w["id"], None)
+                    delta.pop(w["id"], None)
+                if any(saved.get("credit_rates", {}).get(w["id"], 0) > 0 for w in fleet.funding):
+                    for w in fleet.funding:
+                        total_delta[w["id"]], delta[w["id"]] = total, scaling
             rule["overhead_balances"] = [
                 {"window": w["id"], "account": w["account"],
                  "balance_hours": total_delta[w["id"]], "bucket_hours": cfg["credit_hours"]}
@@ -1205,25 +1223,171 @@ def standing_allocation(p, current):
 
 
 # @beacon[
+#   id=oc-allocator-loop@ChatGPTFleet,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Owns ChatGPT reset-local funding components and the combined pace bucket and credit; physical accounts retain their own limits and standing future calls follow the selected fleet login.,
+# ]
+class ChatGPTFleet:
+    """One ChatGPT funding owner, not a provider-wide fleet setting.
+
+    A funding component has a physical source allowance and a fixed expiry.
+    Funding spent through another login never replenishes that allowance.
+    A single account deliberately keeps the original native kernel and rows.
+    """
+
+    def __init__(self, problem):
+        self.problem, self.now = problem, problem["now"]
+        from oc_allocator_compile import LANGUAGE
+        self.cfg = problem.get("language", {}).get("defaults") or LANGUAGE["defaults"]
+        self.windows = [w for w in problem.get("windows", []) if w.get("pool") == "chatgpt"]
+        self.accounts = sorted({w["account"] for w in self.windows})
+        self.enabled = len(self.accounts) > 1
+        self.funding = [w for w in self.windows if dated(w) and not scoped_window(w) and
+                        not window_stale(w, self.now) and number(w.get("used")) and
+                        number(w.get("limit"))]
+
+    def applies(self, window):
+        return self.enabled and window in self.funding
+
+    def components(self, end, program=None):
+        """Return each dated allowance separately, including future renewals."""
+        result = []
+        for w in self.funding:
+            start, reset, initial = self.now, w["resets_at"], True
+            while start < end and reset > start:
+                available = max(0, self.cfg["aim"] * w["limit"] -
+                                (w["used"] if initial else 0) -
+                                w.get("reserve_per_day", 0) * (reset - start) / 86400)
+                pace = available / ((reset - start) / 3600)
+                credit = (program or {}).get("credit_hours", {}).get(w["id"], 0) if initial else 0
+                credit = min(self.cfg["credit_hours"], max(-self.cfg["credit_hours"], credit))
+                result.append({
+                    "id": f"{w['id']}|{start}|{reset}", "window": w["id"], "account": w["account"],
+                    "unit": w["unit"], "kind": w["kind"], "start": start, "reset": reset,
+                    "initial": initial, "pace": pace, "room": available,
+                    "share": (program or {}).get("share", 1), "credit": credit * pace *
+                    (program or {}).get("share", 1)})
+                width = w.get("seconds")
+                if not number(width) or width <= 0:
+                    break
+                start, reset, initial = reset, reset + width, False
+        return result
+
+    def room_at(self, component, at):
+        """Honor captured pace in the initial allowance, never across a reset."""
+        if at <= component["start"]:
+            return 0
+        at = min(at, component["reset"])
+        if component["initial"]:
+            w = next(w for w in self.funding if w["id"] == component["window"])
+            previous_at, previous_room = self.now, 0
+            for period, amount in zip(self.problem.get("periods", []), w.get("paced_room", [])):
+                if period["end"] >= at:
+                    if number(amount) and number(previous_room):
+                        return previous_room + (amount - previous_room) * (
+                            at - previous_at) / (period["end"] - previous_at)
+                    break
+                previous_at, previous_room = period["end"], amount
+        return component["pace"] * (at - component["start"]) / 3600
+
+    def allowance(self, component, at, *, extra=False):
+        room = self.room_at(component, at)
+        return room if extra else component["share"] * room + component["credit"]
+
+    def credit_hours(self, program, field="credit_hours"):
+        """Rate-weighted hours, with every component's own reset provenance."""
+        components = self.components(self.now + 1)
+        rate = sum(c["pace"] for c in components)
+        return (sum(program.get(field, {}).get(c["window"], 0) * c["pace"] for c in components) /
+                rate if rate else 0)
+
+    def ahead(self):
+        readings = [(window_ahead(w, self.now, self.cfg["aim"]),
+                     self.cfg["aim"] * w["limit"] / (w["seconds"] / 3600))
+                    for w in self.funding if w.get("seconds")]
+        readings = [(hours, rate) for hours, rate in readings if hours is not None]
+        rate = sum(rate for _, rate in readings)
+        return sum(hours * rate for hours, rate in readings) / rate if rate else None
+
+    def unfilled(self, threshold):
+        projected = [((w.get("pace") or {}).get("projected_percent_at_reset") or {}).get("h6")
+                     for w in self.funding]
+        total = sum(w["limit"] for w in self.funding)
+        return bool(total and all(number(value) for value in projected) and
+                    sum(value * w["limit"] for value, w in zip(projected, self.funding)) <
+                    threshold * 100 * total)
+
+    def check(self, profiles, program=None, *, extra=False):
+        """Allocate mean funding earliest expiry first, with no reset refund.
+
+        This is the fill and evaluator's funding check. The solver uses these
+        same components, allowances and checkpoints as explicit funding rows.
+        Physical 95% room, hard caps and rolling windows are checked natively.
+        """
+        records = [(w, r) for w in self.funding for r in profiles.get(w["id"], [])
+                   if number(r.get("mean"))]
+        if not records:
+            return {"fits": True, "funded": {}}
+        end = max(r["end"] for _, r in records)
+        components = self.components(end, program)
+        cuts = sorted({self.now, end, *(r[k] for _, r in records for k in ("start", "end")),
+                       *(c[k] for c in components for k in ("start", "reset") if self.now < c[k] < end)})
+        spent = {c["id"]: 0 for c in components}
+        for start, at in zip(cuts, cuts[1:]):
+            for kind, unit in sorted({(w["kind"], w["unit"]) for w, _ in records}):
+                demand = sum(r["mean"] * max(0, min(at, r["end"]) - max(start, r["start"])) /
+                             max(1, r["end"] - r["start"]) for w, r in records
+                             if (w["kind"], w["unit"]) == (kind, unit))
+                active = [c for c in components if (c["kind"], c["unit"]) == (kind, unit) and
+                          c["start"] < at <= c["reset"]]
+                available = max(0, sum(self.allowance(c, at, extra=extra) - spent[c["id"]] for c in active))
+                if demand > available + 1e-9:
+                    return {"fits": False, "short_by": demand - available,
+                            "until": min((c["reset"] for c in active), default=None),
+                            "window": next((c["window"] for c in active), None), "funded": spent}
+                for c in sorted(active, key=lambda c: (c["reset"], c["account"], c["id"])):
+                    take = min(demand, max(0, self.allowance(c, at, extra=extra) - spent[c["id"]]))
+                    spent[c["id"]] += take
+                    demand -= take
+        return {"fits": True, "funded": spent}
+
+    def project(self, program, row, account):
+        """Move only later ChatGPT calls; in-flight calls retain their account."""
+        result = copy.deepcopy(row)
+        if not account:
+            return result
+        result.setdefault("logins", {})["chatgpt"] = account.split(":", 1)[-1]
+        for ladder, chosen, block, _roles in allocation_groups(program, result):
+            for assigned in chosen if isinstance(chosen, list) else [chosen]:
+                if any(route["pool"] == "chatgpt" for route in routes_for(
+                        program, ladder, self.problem["windows"], block) if route["seat"] == assigned.get("seat")):
+                    assigned["account"] = account
+        return result
+
+
+# @beacon[
 #   id=oc-allocator-loop@FillRoom,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps capped departures booked and scoped pace pool-wide; explicit model unavailability filters working and dormant choices while missing or stale facts stay open and native walls bind.,
+#   comment=Books standing ChatGPT calls on the selected fleet route and checks shared reset-local funding; capped departures scoped limits and every native hard wall retain their own bookings.,
 # ]
 class FillRoom:
-    """Keep captured native bookings separate from the one fresh ChatGPT account lock."""
+    """Keep native bookings, with all later GPT calls on one physical fleet route."""
 
-    def __init__(self, problem):
+    def __init__(self, problem, *, chatgpt_account=None):
         self.problem = problem
         self.used, self.own, self.counts, self.logins = {}, {}, {}, {}
         self.slots, self.account_choices = {}, {}
         self.cap_taken = {}
         self.standing_unknowns = {}
+        self.fleet = ChatGPTFleet(problem)
+        self.fleet_account = chatgpt_account or problem.get("chatgpt_fleet", {}).get("account")
+        self.standing_rows = {}
         for p in problem["programs"]:
             if p["state"] == "running":
                 reserve_current(self, p, p["current"], complete=True)
-        # Captured sessions and in-flight work retain their original native
-        # bookings. They are not choices for this look's new work.
+        # Standing future GPT calls follow the fleet. In-flight calls do not.
         self.account_choices.clear()
         self.logins.clear()
         self.external_committed = {}
@@ -1231,11 +1395,44 @@ class FillRoom:
             groups = [parts for (_program, wid), parts in self.own.items() if wid == w["id"]]
             known = combined_p90([(sum(mu for mu, _ in parts), combined_p90(parts, .5))
                                   for parts in groups], .25)
+            if self.fleet.enabled and w["pool"] == "chatgpt":
+                hours = (problem["periods"][0]["end"] - problem["now"]) / 3600
+                original = [cost_profile(p, standing_allocation(p, p["current"])[0], [w], hours).get(
+                    w["id"], []) for p in problem["programs"] if p["state"] == "running"]
+                known = combined_p90([(sum(mu for mu, _ in parts), combined_p90(parts, .5))
+                                     for parts in original if parts], .25)
             self.external_committed[w["id"]] = max(0, w.get("committed_p90", 0) - known)
+        self.original_external = copy.deepcopy(self.external_committed)
+        if self.fleet.enabled and self.fleet_account:
+            self.select_fleet(self.fleet_account)
+
+    def select_fleet(self, account):
+        """Reprice the remaining standing rows once the fresh fleet route is known."""
+        if not self.fleet.enabled:
+            return
+        self.fleet_account = account
+        ids = {w["id"] for w in self.fleet.windows}
+        self.own = {pair: parts for pair, parts in self.own.items() if pair[1] not in ids}
+        hours = (self.problem["periods"][0]["end"] - self.problem["now"]) / 3600
+        for key, row in self.standing_rows.items():
+            p = next(p for p in self.problem["programs"] if p["key"] == key)
+            projected = self.fleet.project(p, row, account)
+            for wid, parts in cost_profile(p, projected, self.fleet.windows, hours).items():
+                self.own[key, wid] = parts
+        for wid in ids:
+            self.used[wid] = sum(mu for (_key, window), parts in self.own.items() if window == wid
+                                 for mu, _ in parts)
+            self.external_committed[wid] = 0
+        for w in self.fleet.windows:
+            if w["account"] == account:
+                self.external_committed[w["id"]] = sum(self.original_external.get(source["id"], 0)
+                    for source in self.fleet.windows if (source["kind"], source["scope"], source["unit"]) ==
+                    (w["kind"], w["scope"], w["unit"]))
 
     def release(self, p):
         """Remove only this program before replacing its period-zero entry."""
         key = p["key"]
+        self.standing_rows.pop(key, None)
         self.standing_unknowns.pop(key, None)
         self.own = {pair: parts for pair, parts in self.own.items() if pair[0] != key}
         self.slots = {pair: count for pair, count in self.slots.items() if pair[0] != key}
@@ -1250,7 +1447,8 @@ class FillRoom:
         self.logins = {pool: account for (_program, pool), account in sorted(self.account_choices.items())}
 
     def adopt(self, trial):
-        for name in ("used", "own", "counts", "logins", "slots", "account_choices", "standing_unknowns", "cap_taken"):
+        for name in ("used", "own", "counts", "logins", "slots", "account_choices", "standing_unknowns",
+                     "cap_taken", "standing_rows", "fleet_account", "external_committed"):
             setattr(self, name, getattr(trial, name))
 
     def cap_counts(self):
@@ -1279,6 +1477,8 @@ class FillRoom:
         if pool == "chatgpt" and self.logins.get(pool) not in (None, seat.get("account")):
             return False, next((w for w in self.problem["windows"] if
                                 w["account"] == seat.get("account") and dated(w)), None)
+        if pool == "chatgpt" and self.fleet.enabled and not self.logins.get(pool):
+            self.select_fleet(seat["account"])
         blocked = p.get("rule", {}).get("watch", []) + p.get("rule", {}).get("hard", [])
         if seat.get("account") in blocked:
             closure = p.get("rule", {}).get("closed_routes", {}).get(seat["account"])
@@ -1325,13 +1525,29 @@ class FillRoom:
                 if w["used"] + w.get("in_flight_p90", 0) + self.external_committed.get(
                         wid, 0) + total_high + reserve(w, now) > cfg["hard_cap"] * w["limit"]:
                     return False, w
+                if self.fleet.applies(w) and (w["used"] + w.get("in_flight_p90", 0) +
+                        self.external_committed.get(wid, 0) + total_high + reserve(w, now) > cfg["aim"] * w["limit"]):
+                    return False, w
                 if not dated(w) and w["used"] >= cfg["window_watch"] * w["limit"]:
                     return False, w
                 if not dated(w):
                     if rolling_peak(w, total_mean, now, end) > w["limit"]:
                         return False, w
             paced = w.get("paced_room", [None])[0]
-            if dated(w) and number(paced):
+            if self.fleet.applies(w):
+                total_profiles, own_profiles = {}, {}
+                for candidate in self.fleet.funding:
+                    candidate_id = candidate["id"]
+                    total = total_mean if candidate_id == wid else self.used.get(candidate_id, 0)
+                    own_total = (sum(x[0] for x in own) if candidate_id == wid else
+                                 sum(x[0] for x in self.own.get((p["key"], candidate_id), [])))
+                    total_profiles[candidate_id] = [{"start": now, "end": end, "mean": total}]
+                    own_profiles[candidate_id] = [{"start": now, "end": end, "mean": own_total}]
+                above_share = extra is True or (isinstance(extra, set) and bool(set(self.fleet.accounts) & extra))
+                if not self.fleet.check(total_profiles)["fits"] or (
+                        not above_share and not self.fleet.check(own_profiles, p)["fits"]):
+                    return False, w
+            elif dated(w) and number(paced):
                 own_mean = sum(x[0] for x in own)
                 rate = max(0, line_rate(w, now, cfg["aim"]) or 0) * p["share"]
                 available = p["share"] * paced + p.get("credit_hours", {}).get(wid, 0) * rate
@@ -1701,12 +1917,15 @@ def forced_accounts(p, windows=(), after=None, *, now=None):
 #   id=oc-allocator-loop@reserve_current,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Replaces native costs and working slots with optional recorded-cast completion; capped standing slots remain booked across departures and dormant choices take no slot.,
+#   comment=Replaces native costs and working slots with recorded-cast completion; standing ChatGPT calls follow the fleet route while capped departures and dormant choices keep their native meaning.,
 # ]
 def reserve_current(room, p, row, *, complete=False):
     """Replace work; complete only retained standing facts, never a new proposed cast."""
     row, unknown = standing_allocation(p, row) if complete else (row, [])
     room.release(p)
+    if room.fleet.enabled:
+        room.standing_rows[p["key"]] = copy.deepcopy(row)
+        row = room.fleet.project(p, row, room.fleet_account)
     for name, pools in capped_bookings(room.problem, p, row)[0].items():
         for pool, count in pools.items():
             room.cap_taken[p["key"], name, pool] = count
@@ -2134,16 +2353,21 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
 #   id=oc-allocator-loop@extras_pools,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Finds accounts unfilled on the six-hour landing line and unused by actionable account-local starts; a hot hour or a start elsewhere never closes Extras here.,
+#   comment=Finds six-hour spare room unused by actionable starts; ChatGPT offers one combined fleet bucket while other providers keep account-local Extras and every scoped limit.,
 # ]
 def extras_pools(problem, room, rows):
     """Use six-hour spare room, closed only by actionable account-local work."""
     available = {}
+    fleet = ChatGPTFleet(problem)
     for account in sorted({w["account"] for w in problem["windows"]}):
         windows = [w for w in problem["windows"] if w["account"] == account and dated(w) and
                    not window_stale(w, problem["now"])]
-        if not windows or not all(unfilled(w, problem["now"], problem["language"]["defaults"]["unfilled"])
-                                  for w in windows):
+        fleet_account = fleet.enabled and account in fleet.accounts
+        threshold = problem["language"]["defaults"]["unfilled"]
+        unfilled_here = (fleet.unfilled(threshold) and all(unfilled(w, problem["now"], threshold)
+                         for w in windows if scoped_window(w)) if fleet_account else
+                         all(unfilled(w, problem["now"], threshold) for w in windows))
+        if not windows or not unfilled_here:
             continue
         usable_queue = False
         for queued in problem["programs"]:
@@ -2153,16 +2377,17 @@ def extras_pools(problem, room, rows):
                 continue
             actual = next((r for r in rows if r["key"] == queued["key"] and r["state"] == "starting"), None)
             if actual is not None:
-                if account in cost_accounts(queued, room):
+                if (bool(set(fleet.accounts) & cost_accounts(queued, room)) if fleet_account else
+                        account in cost_accounts(queued, room)):
                     usable_queue = True
                     break
                 continue
             probe = copy.deepcopy(queued)
-            probe["rule"]["start_pools"] = [account]
+            probe["rule"]["start_pools"] = fleet.accounts if fleet_account else [account]
             trial = copy.deepcopy(room)
             preview = fill_program(problem, probe, trial)
-            if (preview["state"] == "starting" and
-                    account in cost_accounts(probe, trial)):
+            if (preview["state"] == "starting" and (bool(set(fleet.accounts) & cost_accounts(probe, trial))
+                    if fleet_account else account in cost_accounts(probe, trial))):
                 usable_queue = True
                 break
         if not usable_queue:
@@ -2758,7 +2983,7 @@ def pool_login_room(problem, room, account, *, seat=None, new_work=None):
 #   id=oc-allocator-loop@apply_login_stands,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Records observed login stands and native p90 closures; Claude holds are compared by the decider rather than a full-line probe while the ChatGPT path stays unchanged.,
+#   comment=Records Claude stands for decider comparison and ChatGPT physical room for fleet selection; an account paced-line overrun or a six-hour stand never moves or holds the ChatGPT fleet.,
 # ]
 def apply_login_stands(problem, state, running):
     """Prepare login stability and native room constraints for the decider.
@@ -2789,14 +3014,6 @@ def apply_login_stands(problem, state, running):
             rule["binding_windows"] = sorted(set(rule.get("binding_windows", [])) | set(own))
             if text not in rule.get("why", ""):
                 rule["why"] = "; ".join(filter(None, [rule.get("why"), text]))
-    def fits(p, pool, label):
-        candidate = copy.deepcopy(p)
-        candidate.update(state="paused", hold=False, pinned_until=None, pinned_allocation=None)
-        candidate["rule"]["lines"] = 1
-        candidate["rule"]["hard"] = sorted(set(candidate["rule"].get("hard", [])) |
-            {w["account"] for w in windows if w["pool"] == pool and w["account"] != f"{pool}:{label}"})
-        row = fill_program(problem, candidate, FillRoom(problem))
-        return row["state"] == "running" and row["lines"] > 0
     for pool, field in (("claude", "claude_default_for_new_work"), ("chatgpt", "chatgpt_active")):
         accounts = sorted(a for a in readings if a.startswith(pool + ":"))
         if not accounts:
@@ -2816,6 +3033,16 @@ def apply_login_stands(problem, state, running):
         account = f"{pool}:{selected}"
         since = observed.get("since")
         until = since + cfg["seat_stand_hours"] * 3600 if number(since) else None
+        if pool == "chatgpt":
+            # The actual unheld plan supplies the new-work term in decide.
+            # Never use an account's paced share as a fleet switch threshold.
+            problem.setdefault("chatgpt_fleet", {})["selected"] = account
+            details[pool] = {
+                "selected": selected, "since": since, "until": until,
+                "held": False, "forced": not readings.get(account, {}).get("available", True),
+                "why": f"ChatGPT stays on {selected} while its coming-period fleet work fits its 95% line; "
+                       "a switch moves every running GPT session"}
+            continue
         own = [w for w in windows if w["account"] == account and not window_stale(w, now)]
         ahead = [w for w in own if (window_ahead(w, now, cfg["aim"]) or 0) > cfg["wait_hours"]]
         forced = None
@@ -2836,20 +3063,6 @@ def apply_login_stands(problem, state, running):
                 "comparison_accounts": [a for a in accounts if a != account],
                 "limit_why": forced}
             continue
-        if pool == "chatgpt" and not forced and account in readings and number(until) and now < until:
-            for p in problem["programs"]:
-                if (p["state"] not in {"running", "paused"} or p.get("hold") or
-                        p["rule"].get("pause") or account not in program_accounts(p, windows)):
-                    continue
-                if fits(p, pool, selected):
-                    continue
-                alternative = next((a for a in accounts if a != account and readings[a]["available"] and
-                                    fits(p, pool, a.split(":", 1)[1])), None)
-                if alternative:
-                    forced = (f"{p['words']} cannot fit one line inside {account}'s first-stretch paced bucket; "
-                              f"{alternative} fits, so the login stand yields")
-                    close(account, forced, reason="paced_bucket")
-                    break
         held = not forced and account in readings and number(until) and now < until
         reason = forced or (f"{account} keeps its six-hour login stand until {login_reset(until)}"
                             if held else "the login stand has elapsed or its age is not recorded; the plan chooses")
@@ -2868,12 +3081,15 @@ def apply_login_stands(problem, state, running):
 #   id=oc-allocator-loop@pool_login_targets,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads earliest aim-room targets and complete standing facts for explanations only; the new-work selector follows the decider rather than this reference reading.,
+#   comment=Reads physical aim-room targets with all standing GPT calls projected on each candidate; Claude remains a reference reading and ChatGPT selection also includes the actual coming-period plan.,
 # ]
 def pool_login_targets(problem, *, seat=None):
     """Read reference aim-room targets; these never override the period-zero plan."""
     room = FillRoom(problem)
-    states = {account: pool_login_room(problem, room, account, seat=seat) for account in sorted({
+    fleet = ChatGPTFleet(problem)
+    states = {account: pool_login_room(problem,
+        FillRoom(problem, chatgpt_account=account) if fleet.enabled and account in fleet.accounts else room,
+        account, seat=seat) for account in sorted({
         w["account"] for w in problem["windows"] if w["pool"] in {"claude", "chatgpt"}})}
     targets = {}
     for pool in ("claude", "chatgpt"):
@@ -2897,6 +3113,15 @@ def login_reset(reset):
 def login_pool_reason(pool, selected, target, states, *, planned_work=None, decider=None):
     """Explain a plan choice, or the reference mean-room comparison when read alone."""
     chosen = states[f"{pool}:{target}"]
+    if pool == "chatgpt" and planned_work is not None:
+        if selected == target:
+            return (f"it has room to its 95% line before its reset at {login_reset(chosen['reset'])}, "
+                    "and a switch moves every running GPT session")
+        current = states.get(f"{pool}:{selected}")
+        return (f"{current['reason'] if current else 'the current login is unreadable'}; "
+                f"{target} has the earliest reset with room for the coming period's fleet work "
+                f"and resets at {login_reset(chosen['reset'])}, "
+                "and a switch moves every running GPT session")
     if planned_work is not None:
         work = planned_work[target]
         why = f"the {decider or 'decider'} period-0 plan selects {pool}:{target} for {work:.6g} new seat-hours"
@@ -3303,6 +3528,29 @@ def planned_login_work(problem, allocation, fresh_logins):
                                 hours += duration * work_factor(p, row, ladder, seat, roles)
             if hours > 0:
                 work[pool][label] = work[pool].get(label, 0) + hours
+    fleet = ChatGPTFleet(problem)
+    if fleet.enabled:
+        standing = allocation.get("solver", {}).get("standing_profiles", {})
+        for p in problem["programs"]:
+            if not p.get("preview_only") or p.get("state") != "running":
+                continue
+            profiles = standing.get(p["key"], {})
+            account = next((w["account"] for w in fleet.windows
+                            if any(r.get("mean", 0) > 0 for r in profiles.get(w["id"], []))), None)
+            account = account or problem.get("chatgpt_fleet", {}).get("account") or \
+                problem.get("chatgpt_fleet", {}).get("selected")
+            if not account:
+                continue
+            duration = (problem["periods"][0]["end"] - problem["now"]) / 3600
+            hours = 0
+            for ladder, chosen, block, roles in allocation_groups(p, p["current"]):
+                for seat in chosen if isinstance(chosen, list) else [chosen]:
+                    if any(route["pool"] == "chatgpt" for route in routes_for(
+                            p, ladder, problem["windows"], block) if route["seat"] == seat.get("seat")):
+                        hours += duration * work_factor(p, p["current"], ladder, seat, roles)
+            if hours > 0:
+                label = account.split(":", 1)[-1]
+                work["chatgpt"][label] = work["chatgpt"].get(label, 0) + hours
     choices = {}
     for pool, amounts in work.items():
         if amounts:
@@ -3345,6 +3593,7 @@ def perform_login_switches(record, path, problem, running, state, history, last,
                 record["allocation"]["needs_you"].append(login_line(action))
             login_notice(record, path, action, known, history)
     _reference_targets, pool_states = pool_login_targets(problem)
+    pool_states.update(problem.get("chatgpt_fleet", {}).get("readings", {}))
     work, choices = planned_login_work(problem, allocation, fresh_logins)
     for window in problem["windows"]:
         daily = window.get("reserve_per_day", 0)
@@ -3602,11 +3851,117 @@ def _login_stand_losses(problem, held, unheld):
     return losses
 
 
+def _fleet_plan_room(problem, allocation, account):
+    """Reprice actual period-zero GPT work and real previews on one login."""
+    fleet, room = ChatGPTFleet(problem), FillRoom(problem, chatgpt_account=account)
+    forecasts = allocation.get("solver", {}).get("forecasts", {})
+    end = problem["periods"][0]["end"]
+    for row in allocation["programs"]:
+        p = next((p for p in problem["programs"] if p["key"] == row["key"]), None)
+        if p is None or row.get("preview_only") or row.get("lines", 0) <= 0:
+            continue
+        projected = fleet.project(p, row, account)
+        proposed = {}
+        first = next(iter(forecasts.get(row["key"], [])), None)
+        if first is None:
+            proposed = cost_profile(p, projected, fleet.windows, (end - problem["now"]) / 3600)
+        else:
+            for name, cells in first.get("seat_hours", {}).items():
+                ladder = p.get("role_overrides", {}).get(name.removeprefix("role:"), {}).get(
+                    "ladder", name) if name.startswith("role:") else name
+                for identity, hours in cells.items():
+                    key, source = identity.rsplit("|", 1)
+                    if not source.startswith("chatgpt:") or hours <= 0:
+                        continue
+                    for w in fleet.windows:
+                        if w["account"] != account or not window_scope_matches(w, key):
+                            continue
+                        cell = p.get("prices", {}).get(f"{key}|{ladder}", {}).get(w["id"], {})
+                        if number(cell.get("mean")):
+                            mean, high = cell["mean"], cell.get("p90")
+                            proposed.setdefault(w["id"], []).append((mean * hours,
+                                (high if number(high) else mean) * hours))
+        for w in fleet.windows:
+            if w["account"] != account:
+                continue
+            pair = p["key"], w["id"]
+            old, new = room.own.get(pair, []), proposed.get(w["id"], [])
+            # These are replacement calls, not a second copy of standing work.
+            if combined_p90(new, .5) > combined_p90(old, .5):
+                room.own[pair] = new
+    for w in fleet.windows:
+        room.used[w["id"]] = sum(mu for (_key, wid), parts in room.own.items() if wid == w["id"]
+                                 for mu, _ in parts)
+    return room
+
+
+def _fleet_decision(problem, allocation, fresh, last, deadline):
+    """Select ChatGPT from the actual unheld work, before any recommendation."""
+    fleet = ChatGPTFleet(problem)
+    selected = problem.get("chatgpt_fleet", {}).get("selected")
+    if not fleet.enabled or not selected:
+        return allocation, fresh
+    work, choices = planned_login_work(problem, allocation, fresh)
+    chosen = choices.get("chatgpt")
+    if chosen is None:
+        # A real preview still follows the observed fleet; it is not fresh advice.
+        problem["chatgpt_fleet"]["account"] = selected
+        return allocation, fresh
+    readings = {account: pool_login_room(problem, _fleet_plan_room(problem, allocation, account), account)
+                for account in fleet.accounts}
+    permitted = []
+    for account in fleet.accounts:
+        if not readings[account]["available"]:
+            continue
+        if any(account not in program_accounts(p, problem["windows"]) for p in problem["programs"]
+               if fresh.get(p["key"], {}).get("chatgpt")):
+            continue
+        permitted.append(account)
+    target = selected if selected in permitted else min(
+        permitted, key=lambda account: (readings[account]["expiry"], account), default=None)
+    problem["chatgpt_fleet"].update(account=target, readings=readings)
+    components = fleet.components(problem["periods"][0]["end"])
+    allocation["chatgpt_fleet"] = {
+        "selected": selected, "account": target, "readings": copy.deepcopy(readings),
+        "period_end": problem["periods"][0]["end"],
+        "paced_room": sum(fleet.room_at(c, problem["periods"][0]["end"]) for c in components),
+        "components": components}
+    stand = problem.setdefault("login_stability", {}).setdefault("chatgpt", {})
+    if target == selected:
+        why = (f"ChatGPT stays on {selected.split(':', 1)[1]}: it has room to its 95% line before "
+               f"its reset at {login_reset(readings[selected]['reset'])}, and a switch moves every running GPT session")
+    elif target:
+        why = (f"ChatGPT moves from {selected.split(':', 1)[1]} to {target.split(':', 1)[1]}: "
+               f"{readings[selected]['reason']}; {target.split(':', 1)[1]} has the earliest reset with room "
+               "for the fleet, and a switch moves every running GPT session")
+    else:
+        why = ("ChatGPT has no permitted account with room to its 95% line for the coming period's fleet work; "
+               "new work uses other admitted seats")
+    stand.update(held=target == selected, forced=target != selected, why=why)
+    different = target != (f"chatgpt:{chosen}" if chosen else None)
+    if different:
+        for p in problem["programs"]:
+            p["rule"]["hard"] = sorted(set(p["rule"].get("hard", [])) |
+                {account for account in fleet.accounts if account != target})
+        fresh = {}
+        allocation = _decide_once(problem, last, fresh_logins=fresh,
+                                 time_limit=max(0, deadline - time.perf_counter()))
+        allocation["chatgpt_fleet"] = {
+            "selected": selected, "account": target, "readings": copy.deepcopy(readings),
+            "period_end": problem["periods"][0]["end"],
+            "paced_room": sum(fleet.room_at(c, problem["periods"][0]["end"]) for c in components),
+            "components": components}
+    for row in allocation["programs"]:
+        row["why"] = "; ".join(filter(None, [row.get("why"), why]))
+    allocation.setdefault("notes", []).append(why)
+    return allocation, fresh
+
+
 # @beacon[
 #   id=oc-allocator-loop@decide,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compares Claude held and unheld period-zero placements when fresh work uses another route including mixed native account cells; only the remaining deadline and actual waits or lost lines govern a forced move.,
+#   comment=Prices the actual ChatGPT fleet on its physical route before Claude held and unheld comparison; all decider passes share one deadline and only native fleet room or actual Claude line losses move logins.,
 # ]
 def decide(problem, last, *, fresh_logins=None):
     """Resolve the Claude stand through the actual solver/fill, under one budget.
@@ -3616,7 +3971,8 @@ def decide(problem, last, *, fresh_logins=None):
     returned allocation is always the one priced by its own decider. Both
     passes use the same horizon and share the configured solve deadline.
     A native failure uses the existing fill and history rules, not another
-    full-line probe. ChatGPT's selection and stand policy are unchanged here.
+    full-line probe. ChatGPT uses the actual unheld work's physical room to
+    its 95% line, never an account-paced share or a six-hour stand.
     Native account cells, not just a row's summary login, determine whether
     the held input would remove any chosen work.
     """
@@ -3624,6 +3980,7 @@ def decide(problem, last, *, fresh_logins=None):
     unheld_fresh = {}
     unheld = _decide_once(problem, last, fresh_logins=unheld_fresh,
                           time_limit=max(0, deadline - time.perf_counter()))
+    unheld, unheld_fresh = _fleet_decision(problem, unheld, unheld_fresh, last, deadline)
     stand = problem.get("login_stability", {}).get("claude", {})
     accounts = stand.get("comparison_accounts")
     if accounts is None:

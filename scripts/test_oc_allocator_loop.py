@@ -2143,6 +2143,9 @@ def login_fixture(f, pool="claude", *, two=False):
          "pool": pool, "used": 10, "resets_at": f["now"] + hours * 3600,
          "reserve_per_day": 0, "pace": {"projected_percent_at_reset": {"h1": 50, "h6": 50}}}
         for label, hours in ((target, 24), ("personal", 96))]
+    if pool == "chatgpt":
+        # A fleet move needs a physical threshold, not an earlier expiry alone.
+        next(w for w in f["windows"] if w["account"] == "chatgpt:personal")["used"] = 95
     priced = f["prices"]["programs"][p["key"]]
     priced.update(backlog_line_hours=None, prices={seat["seat"] + "|implementers": {
         w["id"]: {"mean": .1, "p90": .1, "label": "measured"} for w in f["windows"]}})
@@ -2261,9 +2264,9 @@ def test_plan_selector_switches_to_decided_login_with_true_why(fixture, tmp_path
     field = "claude_default_for_new_work" if pool == "claude" else "chatgpt_active"
     data["running"][field] = selected
     data["fresh_logins"] = {"planned work": {pool: target}}
-    if case == "selected is empty":
+    if case == "selected is empty" or pool == "chatgpt":
         w = next(w for w in pr["windows"] if w["account"] == f"{pool}:{selected}" and loop.dated(w))
-        w["used"], w["paced_room"] = 100, [0]
+        w["used"], w["paced_room"] = (100 if case == "selected is empty" else 95), [0]
     record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch, mode=mode)
     assert len(calls) == (2 if mode == "acting" else 1)
     assert calls[-1][0][0:2] == ["steer", "--manager"]
@@ -2273,10 +2276,11 @@ def test_plan_selector_switches_to_decided_login_with_true_why(fixture, tmp_path
     notice = next(a for a in record["actions"] if a["kind"] == "login_notice")
     assert notice["pool"] == pool and notice["target"] == target
     assert f"{selected} → {target}" in notice["text"]
-    assert "pool room" in notice["why"]
+    assert ("fleet work" if pool == "chatgpt" else "pool room") in notice["why"]
     assert "resets at " + loop.login_reset(next(
         w["resets_at"] for w in pr["windows"] if w["account"] == f"{pool}:{target}" and loop.dated(w))) in notice["why"]
-    assert ("hard cap" if case == "selected is empty" else "period-0 plan") in notice["why"]
+    assert ("hard cap" if case == "selected is empty" else
+            "95% line" if pool == "chatgpt" else "period-0 plan") in notice["why"]
     assert notice["why"] in notice["text"]
 
 

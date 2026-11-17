@@ -317,11 +317,12 @@ def _expiry_weight(problem, route, start, end):
 
 def _availability(problem, program, route, start, end, period, needed_hours):
     """Solo room from current route-local readings; stale limits only warn."""
-    from oc_allocator_loop import rolling_peak
+    from oc_allocator_loop import rolling_peak, ChatGPTFleet
     from oc_allocator_price import window_stale
     rule = program.get("rule", {})
     cfg = problem["language"]["defaults"]
     releases = []
+    fleet = ChatGPTFleet(problem)
     forced_hard = start <= problem["now"] and route["account"] in rule.get("hard", [])
     forced_watch = start <= problem["now"] and route["account"] in rule.get("watch", [])
     def blocked(window):
@@ -356,7 +357,18 @@ def _availability(problem, program, route, start, end, period, needed_hours):
         mean, p90 = cell
         required = mean * needed_hours
         room, pace, _, initial = _room(problem, window, start, end, period)
-        if room is not None:
+        if fleet.applies(window):
+            profiles = {window["id"]: [{"start": start, "end": end, "mean": required}]}
+            if not fleet.check(profiles, program)["fits"]:
+                blocked(window)
+                continue
+            _, reset, initial = _segment(window, start, problem["now"])
+            physical = cfg["aim"] * window["limit"] - (window["used"] if initial else 0)
+            physical -= window.get("reserve_per_day", 0) * ((reset or end) - start) / 86400
+            if (p90 if period == 0 else mean) * needed_hours > max(0, physical) + VALUE_TOL:
+                blocked(window)
+                continue
+        elif room is not None:
             allowance = room
             if _bucket(window):
                 credit = program.get("credit_hours", {}).get(window["id"], 0) if initial else 0
@@ -1174,12 +1186,24 @@ def _extras_limit(problem, program, index, extras, limit):
 
 
 def _reserve_preview(model, i, program, standing):
-    """Keep real standing costs and slots, never a preview's proposed changes."""
+    """Keep real standing costs; ChatGPT follows the selector, not its old login."""
     if program.get("state") != "running":
         return
     fixed = model.var(1, f"standing preview|{i}")
     model.lower[fixed] = 1
     for window in model.problem["windows"]:
+        if getattr(model, "fleet", None) and model.fleet.enabled and window["pool"] == "chatgpt":
+            from oc_allocator_loop import FillRoom
+            projected = FillRoom(model.problem, chatgpt_account=window["account"])
+            parts = projected.own.get((program["key"], window["id"]), [])
+            selector = model.chatgpt_selectors[window["account"]]
+            if parts:
+                pair = i, window["id"], 0
+                model.spend[pair] = {selector: sum(mean for mean, _ in parts)}
+                model.atoms[pair] = {(component, "standing"): {selector: (high - mean) / 1.28}
+                                     for component, (mean, high) in enumerate(parts) if high > mean}
+                model.fleet_preview = True
+            continue
         parts = standing.own.get((program["key"], window["id"]), [])
         if not parts:
             continue
@@ -1191,14 +1215,14 @@ def _reserve_preview(model, i, program, standing):
         if key == program["key"] and slots:
             model.standing_slots.setdefault(pool, {})[fixed] = slots
     for (key, pool), account in standing.account_choices.items():
-        if key == program["key"] and pool == "chatgpt":
+        if key == program["key"] and pool == "chatgpt" and not model.fleet.enabled:
             model.standing_logins.add(account)
 
 
 def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats=True, deadline=INF,
                  _whole_teams=False, quality_state_cap=48):
     """Build product networks with the requested state cap; whole teams are a test reference."""
-    from oc_allocator_loop import capped_assignments, FillRoom
+    from oc_allocator_loop import capped_assignments, FillRoom, ChatGPTFleet
     periods = periods if periods is not None else _coalesced_periods(problem)
     model = _Model(problem, periods, relaxed)
     model.quality_state_cap = quality_state_cap
@@ -1206,6 +1230,14 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
     cfg = problem["language"]["defaults"]
     now = problem["now"]
     chatgpt = {}
+    model.fleet = ChatGPTFleet(problem)
+    model.chatgpt_selectors, model.fleet_preview = chatgpt, False
+    if model.fleet.enabled:
+        for account in model.fleet.accounts:
+            chatgpt[account] = model.var(1, f"ChatGPT selector|{account}", True)
+            target = problem.get("chatgpt_fleet", {}).get("account")
+            if target and account != target:
+                model.upper[chatgpt[account]] = 0
     starts = {}
     standing = FillRoom(problem) if any(p.get("preview_only") for p in problem["programs"]) else None
     for i, program in enumerate(problem["programs"]):
@@ -1476,7 +1508,8 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
             chatgpt[account] = model.var(1, f"ChatGPT selector|{account}", True)
         model.lower[chatgpt[account]] = 1
     if chatgpt:
-        model.row(-INF, 1, {col: 1 for col in chatgpt.values()}, "one global ChatGPT account in period zero")
+        model.row(1 if model.fleet_preview else -INF, 1, {col: 1 for col in chatgpt.values()},
+                  "one global ChatGPT account in period zero")
     for account, programs in starts.items():
         model.row(-INF, 1, {col: 1 for col in programs.values()}, f"one queued start per account|{account}")
     for pool, cap in problem.get("seat_caps", {}).items():
@@ -1550,6 +1583,9 @@ def _sum_spend(model, window, fractions, program=None):
 
 
 def _external_commitments(problem, window):
+    from oc_allocator_loop import ChatGPTFleet
+    if window["pool"] == "chatgpt" and ChatGPTFleet(problem).enabled:
+        return 0.0  # Residual standing p90 is attached to the fleet selector below.
     from oc_allocator_loop import combined_p90, cost_profile
     hours = (problem["periods"][0]["end"] - problem["now"]) / 3600
     pairs = []
@@ -1571,7 +1607,7 @@ def _overlap_fractions(periods, start, end):
 #   id=oc-allocator-plan@window_limits,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps every native reset and rolling breakpoint as a limit even inside merged plan periods; mean buckets and credit restart at the actual reset and p90 protects the acted stretch.,
+#   comment=Keeps every native reset and rolling breakpoint; ChatGPT uses shared reset-local funding rows while each selected physical account retains its 95% line and p90 hard wall.,
 # ]
 def _window_limits(model, first_room):
     """§6.11 at actual resets; stale meters warn without binding."""
@@ -1651,7 +1687,7 @@ def _window_limits(model, first_room):
                     mean, atoms = _sum_spend(model, window, fractions)
                     if not mean:
                         continue
-                    if room is not None:
+                    if room is not None and not model.fleet.applies(window):
                         model.row(-INF, room, mean, f"paced mean|{window['id']}|{at}", resource=True)
                         if _bucket(window):
                             for i, program in enumerate(problem["programs"]):
@@ -1671,6 +1707,20 @@ def _window_limits(model, first_room):
                     base = window["used"] if initial else 0
                     flying = float(window.get("in_flight_p90") or 0) if initial else 0
                     external = _external_commitments(problem, window) if initial else 0
+                    if model.fleet.enabled and window["pool"] == "chatgpt" and initial:
+                        from oc_allocator_loop import FillRoom
+                        booked = FillRoom(problem, chatgpt_account=window["account"])
+                        residue = booked.external_committed.get(window["id"], 0)
+                        if residue:
+                            mean = dict(mean)
+                            mean[model.chatgpt_selectors[window["account"]]] = residue
+                    if model.fleet.applies(window):
+                        physical = max(0.0, cfg["aim"] * limit - base - reserve - flying)
+                        if at <= periods[0]["end"]:
+                            model.risk(mean, atoms, physical, f"ChatGPT physical p90|{window['id']}|{begin}|0")
+                        else:
+                            model.row(-INF, physical, mean, f"ChatGPT physical mean|{window['id']}|{at}",
+                                      resource=True)
                     # The acted endpoint is never coalesced. An actual reset
                     # still separates commitments if it falls inside a profile.
                     if at <= periods[0]["end"]:
@@ -1700,6 +1750,77 @@ def _window_limits(model, first_room):
                 own, _ = _sum_spend(model, window, {t: 1 for t in range(len(periods))}, i)
                 if own:
                     model.row(-INF, max(0.0, value), own, f"Dan's program cap|{i}|{window['id']}", resource=True)
+    if model.fleet.enabled:
+        _fleet_limits(model)
+
+
+# @beacon[
+#   id=oc-allocator-plan@_fleet_limits,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Balances ChatGPT mean spend against nonnegative reset-local funding; both stages prove combined pace and program buckets without carrying unused funding or credit past its own reset.,
+# ]
+def _fleet_limits(model):
+    """Only ChatGPT funding columns; the quality network and objectives are unchanged."""
+    fleet, periods = model.fleet, model.periods
+    end = periods[-1]["end"]
+    components = fleet.components(end)
+    cuts = sorted({model.problem["now"], end, *(p["end"] for p in periods),
+                   *(c[k] for c in components for k in ("start", "reset")
+                     if model.problem["now"] < c[k] < end)})
+    funding = {}
+    groups = sorted({(c["kind"], c["unit"]) for c in components})
+    for begin, at in zip(cuts, cuts[1:]):
+        fractions = _overlap_fractions(periods, begin, at)
+        for i, program in enumerate(model.problem["programs"]):
+            for kind, unit in groups:
+                demand = {}
+                for w in fleet.funding:
+                    if (w["kind"], w["unit"]) == (kind, unit):
+                        own, _ = _sum_spend(model, w, fractions, i)
+                        _add(demand, own)
+                if not demand:
+                    continue
+                balance = {col: -coef for col, coef in demand.items()}
+                for c in components:
+                    if (c["kind"], c["unit"]) == (kind, unit) and c["start"] <= begin and at <= c["reset"]:
+                        col = model.var(INF, f"ChatGPT funding|{i}|{c['id']}|{begin}|{at}")
+                        funding[i, c["id"], begin, at] = col
+                        balance[col] = 1
+                model.row(0, 0, balance, f"ChatGPT fleet balance|{i}|{kind}|{unit}|{begin}|{at}",
+                          resource=True)
+        for c in components:
+            if not c["start"] < at <= c["reset"]:
+                continue
+            terms = {col: 1 for (_i, cid, _begin, finish), col in funding.items()
+                     if cid == c["id"] and finish <= at}
+            if terms:
+                model.row(-INF, fleet.room_at(c, at), terms, f"ChatGPT fleet pace|{c['id']}|{at}",
+                          resource=True)
+        for i, program in enumerate(model.problem["programs"]):
+            if program.get("preview_only"):
+                continue
+            own_components = fleet.components(end, program)
+            for kind, unit in groups:
+                active = [c for c in own_components if (c["kind"], c["unit"]) == (kind, unit)
+                          and c["start"] < at <= c["reset"]]
+                total, allowed = {}, 0
+                bucket = (i, f"chatgpt:fleet/{kind}/{unit}")
+                if any((i, w["id"]) in model.extras for w in fleet.funding):
+                    model.extras.add(bucket)
+                for c in active:
+                    own = {col: 1 for (pi, cid, _begin, finish), col in funding.items()
+                           if pi == i and cid == c["id"] and finish <= at}
+                    amount = fleet.allowance(c, at)
+                    allowed += amount
+                    _add(total, own)
+                    if own:
+                        model.row(-INF, max(0, amount), own,
+                                  f"ChatGPT fleet component bucket|{i}|{c['id']}|{at}",
+                                  bucket=bucket, resource=True)
+                if total:
+                    model.row(-INF, max(0, allowed), total, f"ChatGPT fleet bucket|{i}|{kind}|{unit}|{at}",
+                              bucket=bucket, resource=True)
 
 
 def _feasible(model, values, *, violations=None):

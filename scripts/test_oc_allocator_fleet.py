@@ -14,7 +14,7 @@ def fleet_problem(*, used=43, second=True):
     """Personal is ahead of its own line; the fleet is behind its combined line."""
     windows = [window("chatgpt:personal", reset=120, used=used)]
     if second:
-        windows.append(window("chatgpt:work", reset=160))
+        windows.append(window("chatgpt:work", reset=122))
     windows.append(window("zai:main", unit="credits"))
     programs = []
     for index in range(2):
@@ -40,6 +40,7 @@ def rule_state(pr):
             **copy.deepcopy(p["current"]), "state": "running",
             "credit_hours": {}, "credit_at_last_change": {}, "credit_rates": {}}
     state["login_stands"] = {"chatgpt": {"selected": "personal", "since": NOW - 60}}
+    state["pools"] = {w["account"]: {"ahead_hours_last": 1000} for w in pr["windows"]}
     return state
 
 
@@ -81,6 +82,38 @@ def test_fleet_f2_threshold_moves_all_standing_work_once(monkeypatch):
     assert pr["windows"][0]["in_flight_p90"] == .3
 
 
+def test_fleet_f2_preview_standing_calls_follow_the_same_selector():
+    pr = fleet_problem(used=95)
+    preview = pr["programs"][1]
+    preview["preview_only"] = True
+    prepare(pr)
+    answer = loop.decide(pr, None)
+    assert answer["decider"] == "solver"
+    profiles = answer["solver"]["standing_profiles"][preview["key"]]
+    assert sum(r["mean"] for r in profiles.get("chatgpt:personal/weekly", [])) == 0
+    assert sum(r["mean"] for r in profiles["chatgpt:work/weekly"]) == pytest.approx(1.44)
+
+
+def test_fleet_selector_holds_a_roomy_observed_account_even_after_six_hours(monkeypatch):
+    pr = fleet_problem()
+    state = rule_state(pr)
+    state["login_stands"]["chatgpt"] = {"selected": "work", "since": NOW - 24 * 3600}
+    loop.apply_rules(pr, state)
+    loop.apply_login_stands(pr, state, {"chatgpt_active": "work"})
+    actual = loop._decide_once
+    budgets = []
+    def counted(*args, **kwargs):
+        budgets.append(kwargs["time_limit"])
+        return actual(*args, **kwargs)
+    monkeypatch.setattr(loop, "_decide_once", counted)
+    answer = loop.decide(pr, None)
+    assert {r["logins"]["chatgpt"] for r in answer["programs"]} == {"work"}
+    assert pr["chatgpt_fleet"]["account"] == "chatgpt:work"
+    assert not pr["login_stability"]["chatgpt"]["forced"]
+    assert len(budgets) == 2 and 0 <= budgets[1] <= budgets[0]
+    assert "a switch moves every running GPT session" in answer["notes"][-1]
+
+
 def test_fleet_f3_solver_fill_and_kernel_share_the_combined_bucket():
     pr = fleet_problem()
     p = pr["programs"][0]
@@ -97,6 +130,13 @@ def test_fleet_f3_solver_fill_and_kernel_share_the_combined_bucket():
                           {"now": NOW, "windows": pr["windows"], "periods": pr["periods"], "program": p},
                           profiles)
     assert check["fits"], check
+    rates = {w["id"]: {"mean": .24 if w["id"] == personal["id"] else 0,
+                      "p90": .24 if w["id"] == personal["id"] else 0} for w in pr["windows"]}
+    envelope = price._capacity(p["current"], p,
+        {"now": NOW, "windows": pr["windows"], "horizon_hours": 12, "periods": pr["periods"]},
+        rates, 1, 6)
+    assert envelope[3] == pytest.approx(NOW + 6 * 3600)
+    assert envelope[4][personal["id"]][0]["mean"] == pytest.approx(1.44)
     answer = plan.solve(pr, time_limit=20)
     assert answer.get("schema") == "seat-allocation/2", answer
     first = answer["solver"]["forecasts"][p["key"]][0]
@@ -148,3 +188,16 @@ def test_fleet_f5_single_account_keeps_original_solver_rows():
     names = [r.name for r in model.rows]
     assert any(n.startswith("bucket mean|") and "chatgpt:personal/weekly" in n for n in names)
     assert not any(n.startswith("ChatGPT fleet") for n in names)
+
+
+def test_fleet_any_number_of_accounts_keeps_one_physical_route():
+    pr = fleet_problem()
+    third = {**copy.deepcopy(pr["windows"][1]), "id": "chatgpt:third/weekly",
+             "account": "chatgpt:third", "resets_at": NOW + 124 * 3600}
+    pr["windows"].append(third)
+    for p in pr["programs"]:
+        p["prices"][f"{SOL}|implementers"][third["id"]] = {"mean": .24, "p90": .24, "label": "measured"}
+    prepare(pr)
+    answer = loop.decide(pr, None)
+    assert {r["logins"]["chatgpt"] for r in answer["programs"]} == {"personal"}
+    assert len(loop.ChatGPTFleet(pr).accounts) == 3

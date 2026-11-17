@@ -525,7 +525,7 @@ def _uses_window(selected, seat, window, plan, context):
 #   id=oc-allocator-price@fits_now,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Checks role choices and mean buckets only on applicable model or product windows; correlated p90 protects period zero and near-term rolling or first-use breakpoints.,
+#   comment=Checks native limits and role choices with shared reset-local ChatGPT fleet funding; one-account and other-provider windows keep their original kernel and exact rolling breakpoints.,
 # ]
 def fits_now(plan, context, profiles=None):
     """Apply the contract's native-window kernel to a proposed spend profile.
@@ -552,6 +552,10 @@ def fits_now(plan, context, profiles=None):
     if rule:
         return rule
     profiles = profiles if profiles is not None else context.get("profiles", {})
+    from oc_allocator_loop import ChatGPTFleet
+    fleet = ChatGPTFleet(context)
+    if fleet.enabled:
+        program = {**program, "_chatgpt_fleet": fleet, "_chatgpt_profiles": profiles}
     cuts = _cuts(context)
     warnings = [f"{w['id']}: stale or past-reset reading; unmeasured, no decision uses it"
                 for w in context.get("windows", []) if window_stale(w, context["now"])]
@@ -572,7 +576,7 @@ def fits_now(plan, context, profiles=None):
 #   id=oc-allocator-price@_window_refusal,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Owns native refusals with mean budgets and near-term p90 walls; watch applies only without a paced line and Extras remains local to its original allowance.,
+#   comment=Owns native refusals and exact near-term p90 walls; multiple ChatGPT accounts use shared reset-local fleet funding but each physical 95% line hard cap and short window still binds.,
 # ]
 def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
     """Share native limits, unpaced watches and period-local Extras with fixed-prefix reuse."""
@@ -581,6 +585,12 @@ def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
     if not (_cache is not None and _cache.get("prices_known")) and not _readable_window(window, now):
         return None
     limit, used = window["limit"], window["used"]
+    fleet = program.get("_chatgpt_fleet")
+    fleet_window = fleet is not None and fleet.applies(window)
+    if fleet_window:
+        funding = fleet.check({**program.get("_chatgpt_profiles", {}), window["id"]: proposed}, program)
+        if not funding["fits"]:
+            return _refusal(window, "bucket", funding["short_by"], funding["until"])
     reset, width = window.get("resets_at"), window.get("seconds")
     if not has_paced_line(window) and LANGUAGE["defaults"]["window_watch"] * limit <= used < limit:
         return _refusal(window, "window_watch", used - LANGUAGE["defaults"]["window_watch"] * limit,
@@ -623,7 +633,16 @@ def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
         excess = base + reserve + flying + external + commitment - limit
         if excess > 1e-9:
             return _refusal(window, "hard_cap", excess, until)
-        if check["paced"] and "share" in program:
+        if fleet_window:
+            excess = base + reserve + flying + external + commitment - LANGUAGE["defaults"]["aim"] * limit
+            if excess > 1e-9:
+                return _refusal(window, "bucket", excess, until)
+            cap = (program.get("cap") or {}).get(window["pool"])
+            if cap is not None:
+                amount = float(cap[:-1]) / 100 * limit if isinstance(cap, str) and cap.endswith("%") else float(cap)
+                if mean > amount + 1e-9:
+                    return _refusal(window, "bucket", mean - amount, until)
+        elif check["paced"] and "share" in program:
             if "allowed" not in check:
                 room = max(0, LANGUAGE["defaults"]["aim"] * limit - base - reserve)
                 fraction = min(1, (at - start) / max(1, (until or at) - start))
@@ -858,7 +877,7 @@ def _quantile(values, fraction):
 #   id=oc-allocator-price@_capacity,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Defers work on unchanged native limits with exact component caches; records the envelope's actual limiting windows separately from the requested plan's fits_now refusal.,
+#   comment=Defers work through the native kernel with exact component caches and local ChatGPT fleet history; records actual limiting windows separately from the requested plan refusal.,
 # ]
 def _capacity(plan, program, context, rate_by_window, throughput, target, work_limits=None):
     """Price the work envelope across resets; do not solve for different seats.
@@ -879,6 +898,11 @@ def _capacity(plan, program, context, rate_by_window, throughput, target, work_l
     wait = max(now, plan.get("wait_until") or now)
     cuts = sorted({*cuts, *(t for t in (wait, now + NEAR_TERM_SECONDS) if now < t < cuts[-1])})
     spent, histories = {}, {w["id"]: [] for w in context.get("windows", [])}
+    from oc_allocator_loop import ChatGPTFleet
+    fleet = ChatGPTFleet(context)
+    if fleet.enabled:
+        # Context only: the native envelope and its bisection are unchanged.
+        program = {**program, "_chatgpt_fleet": fleet, "_chatgpt_profiles": histories}
     prefix_components = {w["id"]: {} for w in context.get("windows", [])}
     pending = done = deferred = arrived = 0.0
     finish, opens = None, []

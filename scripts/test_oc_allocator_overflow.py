@@ -48,6 +48,11 @@ def test_overflow_closes_route_not_program_and_lifts_stand(fixture, reason, alte
     pr, _ = problem(fixture, state)
     p = pr["programs"][0]
     assert not p["rule"].get("pause")
+    if reason == "turn" and alternative == "login":
+        # An individual account ahead of its share cannot move the fleet.
+        assert "chatgpt:personal" not in p["rule"]["hard"]
+        assert loop.fill_program(pr, p, loop.FillRoom(pr))["logins"]["chatgpt"] == "personal"
+        return
     assert "chatgpt:personal" in p["rule"]["hard"]
     assert p["rule"]["closed_routes"]["chatgpt:personal"]["reason"] == reason
     row = loop.fill_program(pr, p, loop.FillRoom(pr))
@@ -75,18 +80,26 @@ def test_overflow_saved_wait_closes_login_without_repausing(fixture, reason):
     state["pools"]["chatgpt:personal"]["ahead_hours_last"] = 1000
     pr, _ = problem(fixture, state)
     assert not pr["programs"][0]["rule"].get("pause")
+    if reason == "turn":
+        assert "chatgpt:personal" not in pr["programs"][0]["rule"]["hard"]
+        assert loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))["logins"]["chatgpt"] == "personal"
+        return
     assert "chatgpt:personal" in pr["programs"][0]["rule"]["hard"]
     assert loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))["logins"]["chatgpt"] == "work"
 
 
 def test_overflow_turn_closure_survives_a_flat_look_and_clears_on_line(fixture):
     state = overflow_fixture(fixture)
+    other = fixture["windows"][-1]
+    elapsed = other["seconds"] - (other["resets_at"] - fixture["now"])
+    other["used"] = .95 * other["limit"] * (elapsed + 4 * 3600) / other["seconds"]
     pr, _ = problem(fixture, state)
     assert "chatgpt:personal" in pr["programs"][0]["rule"]["hard"]
     pr, _ = problem(fixture, state)
     assert "chatgpt:personal" in pr["programs"][0]["rule"]["hard"]
     w = fixture["windows"][0]
     w["used"] = 0
+    other["used"] = 0
     pr, _ = problem(fixture, state)
     assert "chatgpt:personal" not in pr["programs"][0]["rule"]["hard"]
 
@@ -115,7 +128,7 @@ def test_overflow_waits_by_rank_only_after_all_routes_fail(fixture, monkeypatch,
 
 @pytest.mark.parametrize("decider", ["greedy", "solver"])
 def test_overflow_one_line_fits_before_any_pause(fixture, monkeypatch, decider):
-    state = overflow_fixture(fixture)
+    state = overflow_fixture(fixture, reason="hard_cap")
     fixture["programs"]["programs"][0]["max_lines"] = 3
     saved = state["programs"]["[ap:EXAMPLE]"]
     saved["lines"] = 3
@@ -140,7 +153,7 @@ def test_overflow_one_line_fits_before_any_pause(fixture, monkeypatch, decider):
 
 
 def test_overflow_fallback_never_restores_a_closed_historical_login(fixture):
-    state = overflow_fixture(fixture)
+    state = overflow_fixture(fixture, reason="hard_cap")
     pr, _ = problem(fixture, state)
     old = {"programs": [{**pr["programs"][0]["current"], "key": "[ap:EXAMPLE]", "state": "running"}]}
     fresh = {}
@@ -179,8 +192,11 @@ def test_overflow_selected_login_follows_plan_not_earliest_room(fixture, tmp_pat
                                 [], {}, fresh, set())
     assert record["login_comparisons"][pool]["target"] == "work"
     assert record["actions"][0]["target"] == "work"
-    assert "period-0 plan" in record["actions"][0]["why"]
-    assert f"{pool}:work" in record["actions"][0]["why"]
+    if pool == "claude":
+        assert "period-0 plan" in record["actions"][0]["why"]
+        assert f"{pool}:work" in record["actions"][0]["why"]
+    else:
+        assert "a switch moves every running GPT session" in record["actions"][0]["why"]
 
 
 @pytest.mark.parametrize("hours", [(2, 8), (5, 5)])
@@ -303,27 +319,29 @@ def test_overflow_two_standing_gpt_programs_do_not_pin_new_work(fixture):
     second = duplicate_program(fixture)
     state["programs"][second["key"]] = copy.deepcopy(state["programs"]["[ap:EXAMPLE]"])
     pr, _ = problem(fixture, state)
+    loop.apply_login_stands(pr, state, {"chatgpt_active": "personal"})
     fresh = {}
     answer = loop.decide(pr, None, fresh_logins=fresh)
     assert all(row["state"] == "running" and row["lines"] > 0 for row in answer["programs"])
     assert {row["logins"]["chatgpt"] for row in answer["programs"]} == {"work"}
     assert {logins["chatgpt"] for logins in fresh.values()} == {"work"}
-    # Old native bookings remain on their captured account; only the new lock is fresh.
+    # Every later GPT call follows the selected fleet route, not the old login.
     standing = loop.FillRoom(pr)
-    assert standing.used["chatgpt:personal/weekly"] > 0
+    assert standing.used.get("chatgpt:personal/weekly", 0) == 0
+    assert standing.used["chatgpt:work/weekly"] > 0
     assert standing.logins == {} and standing.account_choices == {}
 
 
 def test_overflow_retained_cast_cannot_split_the_fleet_account(fixture):
-    state = overflow_fixture(fixture)
+    state = overflow_fixture(fixture, reason="hard_cap")
     second = duplicate_program(fixture)
     state["programs"][second["key"]] = copy.deepcopy(state["programs"]["[ap:EXAMPLE]"])
     pr, _ = problem(fixture, state)
     first, second = pr["programs"]
     # First has to move; the second has only a full bucket on work, not another model.
     first["rule"].update(hard=["chatgpt:personal"], closed_routes={
-        "chatgpt:personal": {"reason": "turn", "until": pr["now"] + 3600,
-                             "binding_windows": ["chatgpt:personal/weekly"], "why": "personal is ahead"}})
+        "chatgpt:personal": {"reason": "hard_cap", "until": pr["now"] + 3600,
+                              "binding_windows": ["chatgpt:personal/weekly"], "why": "personal reached its hard cap"}})
     second["rule"].pop("closed_routes", None)
     second["rule"]["hard"] = []
     second["credit_hours"]["chatgpt:work/weekly"] = -24
@@ -401,11 +419,11 @@ def test_login_room_counts_p90_standing_and_inflight_not_mean(fixture):
 
 @pytest.mark.parametrize("current_state", ["running", "paused"])
 def test_overflow_an_open_route_keeps_the_positive_standing_floor(fixture, monkeypatch, current_state):
-    state = overflow_fixture(fixture)
+    state = overflow_fixture(fixture, reason="hard_cap")
     state["programs"]["[ap:EXAMPLE]"]["seats"] = {}
     if current_state == "paused":
         state["programs"]["[ap:EXAMPLE]"].update(
-            state="paused", lines=0, wait={"reason": "turn", "account": "chatgpt:personal",
+            state="paused", lines=0, wait={"reason": "hard_cap", "account": "chatgpt:personal",
                                          "until": fixture["now"] + 4 * 3600})
     p = fixture["programs"]["programs"][0]
     for name in ("findings", "support"):

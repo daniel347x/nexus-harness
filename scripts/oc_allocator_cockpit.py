@@ -288,6 +288,25 @@ def _recorded_pools(allocation):
     return lines
 
 
+def _fleet_pool_lines(allocation):
+    """Show the shared funding line beside each physical account's room."""
+    fleet = allocation.get("chatgpt_fleet")
+    if not fleet:
+        return []
+    components = fleet.get("components", [])
+    units = sorted({c["unit"] for c in components})
+    lines = ["ChatGPT fleet · one paced pool · room on its combined line to " +
+             _when(fleet.get("period_end")) + ": " + _number(fleet.get("paced_room")) +
+             " " + (units[0] if len(units) == 1 else "native units kept separately") +
+             " · every funding component expires at its own reset"]
+    for account, reading in sorted(fleet.get("readings", {}).items()):
+        for window in reading.get("readings", []):
+            lines.append(f"  {account} · {_number(window['room_to_aim'])} {window['unit']} "
+                         f"to its 95% line after p90 standing, in-flight and coming-period work"
+                         f" · resets {_when(reading.get('reset'))}")
+    return lines
+
+
 def _attention(allocation, pools=None):
     """Move the loop's unused-room notices out of attention, in this view only."""
     now = pools["as_of"] if pools is not None else allocation.get("look")
@@ -506,7 +525,7 @@ def _audit_comparison(program="PROGRAM"):
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Separates captured facts from proposals with one fleet price-gap note and full why lines; unused room stays outside attention and the one would-help line remains within a day of reset.,
+#   comment=Separates captured facts from proposals with full why lines and the ChatGPT combined funding line beside physical account room; unused room stays outside attention.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
     """Render captured facts, full reasons and fleet notes without changing choices."""
@@ -535,6 +554,7 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
                  f" · why: {change.get('why', 'not recorded')}")
     pool_lines = _pool_lines(pools) if pools is not None else _recorded_pools(allocation)
     lines.extend(line for line in pool_lines if not line.endswith(": at current burn; permissions not read"))
+    lines.extend(_fleet_pool_lines(allocation))
     if room_help:
         lines.append("Would help: " + "; ".join(room_help))
     lines.append("PROGRAMS · class · care · lines · seats different from cast · pace · finishes")
