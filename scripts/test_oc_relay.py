@@ -247,7 +247,7 @@ def test_unknown_waits_again_until_its_limit_and_does_not_reset_on_exit_two():
         piece_open="P1: decision needed", confidence="low"))), "low_confidence"),
     ("C16", lambda c: setattr(c, "note", R.known(result_note(landing="continues", pieces_done=[],
         piece_open="P1: halfway"))), "spill_limit"),
-    ("C17", lambda c: setattr(c, "legs_used", 4), "not_built: prescreen and audit pair"),
+    ("C17", lambda c: setattr(c, "legs_used", 4), "cap_reached"),
 ])
 def test_r1_stopping_rows_in_table_order(row, change, reason):
     ctx = landing()
@@ -288,7 +288,7 @@ def test_flags_accumulate_first_stop_ends_and_cap_wins_over_stepup():
                           step_up="P2", pieces_done=["P1"]))
     ctx.legs_used = 4
     result = R.landing_check(ctx)
-    assert result["reason"] == "not_built: prescreen and audit pair"
+    assert result["reason"] == "cap_reached"
     assert [c["id"] for c in result["flags"]] == ["C14", "C15"]
     assert result["step_up"]["piece"] == "P2"
     ctx.prompt = R.known("Changed standing prompt")
@@ -304,7 +304,7 @@ def test_a_later_row_can_fill_a_flag_and_stepup_slot_without_changing_the_table_
     assert result["action"] == "step_up" and result["flags"][0]["id"] == "C11"
     ctx = landing()
     ctx.legs_used = 4
-    assert R.landing_check(ctx)["reason"] == "not_built: prescreen and audit pair"
+    assert R.landing_check(ctx)["reason"] == "cap_reached"
 
 
 def test_l2_three_claim_fixtures_and_result_title():
@@ -535,6 +535,10 @@ class FakeRuntime:
         self.appends.append((handle, text))
         self.notes[handle] += "\n\n" + text
 
+    def replace_slots(self, handle, replacements):
+        for token, value in replacements.items():
+            self.notes[handle] = self.notes[handle].replace(token, value)
+
     def ledger(self, sid, started, worktree, scratch, **kw):
         return R.known({"sessions": [{"id": sid, "backend": "opencode", "agent": "fixture",
                                      "first_call": 1, "last_call": 2}],
@@ -592,7 +596,17 @@ def process_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(R, "git_facts", lambda worktree, previous, **kw: R.known({
         "base": previous, "head": "abcdef1", "tree": "tree", "pushed": True, "files": ["scripts/x.py"],
         "empty": False, "diff_stat": " scripts/x.py | 1 +"}))
+    monkeypatch.setattr(R, "build_prescreen", fake_prescreen)
     return tmp_path
+
+
+def fake_prescreen(state, runtime, **kw):
+    sections = {"done_when_trace": {"status": "available", "items": [
+        {**item, "status": "available", "result": "green" if item["kind"] != "review" else "review"}
+        for record in kw.get("records", [state]) for p in record["plan"]["pieces"] for item in p["done_when"]]}}
+    handle = runtime.capture(state["series"], "🔬 Pre-screen", fenced({"paths": {}}))
+    return {"handle": handle, "paths": {}, "base": kw.get("base") or state["base"], "head": state["head"],
+            "sections": sections, "worktrees": {"status": "available"}}
 
 
 def start_args(*flags):
@@ -602,23 +616,23 @@ def start_args(*flags):
 
 def test_owner_two_legs_one_at_a_time_and_report_has_no_invented_measurements(process_fixture):
     runtime = FakeRuntime()
-    assert R.start(start_args("--then", "Run the series audit"), runtime=runtime) == 3
+    assert R.start(start_args("--then", "Run the series audit"), runtime=runtime) == 0
     state = R.SeriesStore("[ap:SERIES]").read()
-    assert state["outcome"]["reason"] == "not_built: prescreen and audit pair"
+    assert state["outcome"]["reason"] == "series_done"
     assert len(runtime.started) == 2 and not runtime.running
     second = R.parse_leg_header(runtime.notes[runtime.started[1]["socket"]])["series_leg"]
     assert second["pieces"] == ["P2", "P3"] and second["leg"] == 2
     assert state["addenda"][0]["text"] in runtime.notes[runtime.started[1]["socket"]]
     report = yaml.safe_load(runtime.captures[-1][2].split("```yaml\n", 1)[1].rsplit("```", 1)[0])["series_report"]
     assert report["legs"][0]["calls"] == 1 and report["legs"][0]["tokens"] == 3
-    assert report["audit"]["work_order_items"] is None and report["prescreen"] is None
+    assert report["audit"]["work_order_items"] == 0 and report["prescreen"] is not None
     assert report["then"] == "Run the series audit"
     assert not R.owner_alive(state)
 
 
 def test_next_with_nothing_left_converts_to_done_without_another_start(process_fixture):
     runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
-    assert R.start(start_args(), runtime=runtime) == 3
+    assert R.start(start_args(), runtime=runtime) == 0
     state = R.SeriesStore("[ap:SERIES]").read()
     assert len(runtime.started) == 1 and state["legs"][-1]["landing"] == "next → done"
     assert state["series_result"] == "missing"
@@ -657,7 +671,7 @@ def test_seats_change_next_start_and_ruling_is_only_in_the_next_header(process_f
                 runtime=runtime)
         R.SeriesStore("[ap:SERIES]").update(lambda state: state.update(ruling="[ap:RULING]"))
     runtime.on_wait = switch
-    assert R.start(start_args(), runtime=runtime) == 3
+    assert R.start(start_args(), runtime=runtime) == 0
     assert [s["agent"] for s in runtime.started] == ["cheap-one", "new-cheap"]
     state = R.SeriesStore("[ap:SERIES]").read()
     assert state["cast"]["finder"] == "new-finder" and state["cast"]["adjudicator"] == "new-ruler"
@@ -669,7 +683,7 @@ def test_frontier_boundary_starts_the_implementer_seat_not_a_cheap_leg(process_f
     pieces = [piece(), piece("P2", risk="high", route="frontier"), piece("P3")]
     runtime = FakeRuntime(pieces=pieces, landings=[addendum(pieces_done=["P1"]),
         addendum(pieces_done=["P2"]), addendum(landing="done", pieces_done=["P3"])])
-    assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == 3
+    assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == 0
     assert [s["agent"] for s in runtime.started] == ["cheap-one", "frontier", "cheap-one"]
     assert [s["role"] for s in runtime.started] == ["step-down implementer", "implementer", "step-down implementer"]
 
@@ -695,7 +709,7 @@ def test_resume_never_restarts_a_landed_leg_and_finds_an_unpublished_session(pro
     args = R.parser().parse_args(["resume", "--series", "[ap:SERIES]", "--ruling", "[ap:RULING]",
                                  "--finder-agent", "finder", "--adjudicator-agent", "ruler"])
     assert R.resume(args, runtime=runtime) == 0
-    assert R.owner(store, runtime=runtime) == 3
+    assert R.owner(store, runtime=runtime) == 0
     assert len(runtime.started) == 1
     # Crash window after session creation but before its id was committed.
     for path in (store.path, store.lock_path):
@@ -706,7 +720,7 @@ def test_resume_never_restarts_a_landed_leg_and_finds_an_unpublished_session(pro
     sid = runtime.start_leg("cheap-one", "[ap:FIRSTL]", "[ap:PROG]", "step-down implementer")
     with store.locked() as lock:
         store._save(lock, state)
-    assert R.owner(store, runtime=runtime) == 3
+    assert R.owner(store, runtime=runtime) == 0
     assert runtime.waited == [sid] and len(runtime.started) == 1
 
 
@@ -817,7 +831,7 @@ from pathlib import Path
 sys.path[:0] = {sys.path!r}
 sys.path.insert(0, {source_dir!r})
 import oc_relay as R
-from test_oc_relay import FakeRuntime, addendum
+from test_oc_relay import FakeRuntime, addendum, fake_prescreen
 class DetachedRuntime(FakeRuntime):
     def __init__(self):
         super().__init__(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
@@ -825,6 +839,7 @@ class DetachedRuntime(FakeRuntime):
         time.sleep(1)
         return super().wait_leg(sid)
 R.Runtime = DetachedRuntime
+R.build_prescreen = fake_prescreen
 R.__file__ = {str(root / "oc_relay.py")!r}
 R.git_facts = lambda *a, **kw: R.known({{"base": "abcdef0", "head": "abcdef1", "tree": "tree",
     "pushed": True, "files": ["scripts/x.py"], "empty": False, "diff_stat": "one file"}})
@@ -843,8 +858,8 @@ raise SystemExit(R.main(sys.argv[1:]))
     assert state["ownerPid"] != os.getpid() and R.owner_alive(state)
     waited = subprocess.run(["bash", str(launcher), "relay", "wait", "--series", "[ap:SERIES]", "--max", "10"],
                             env=env, capture_output=True, text=True, timeout=20)
-    assert waited.returncode == 3, waited.stdout + waited.stderr
-    assert waited.stdout.startswith("not_built: prescreen and audit pair")
+    assert waited.returncode == 0, waited.stdout + waited.stderr
+    assert waited.stdout.startswith("series_done")
     state = json.loads((Path(env["HOME"]) / ".local/state/opencode-companion/relay/SERIES.json").read_text())
     assert len(state["legs"]) == 1 and state["report"]
 
@@ -879,7 +894,7 @@ def test_resume_amended_prompt_updates_only_the_next_header_and_keeps_the_old_ch
     monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
     args = R.parser().parse_args(["resume", "--series", "[ap:SERIES]", "--ruling", "[ap:RULING]"])
     assert R.resume(args, runtime=runtime) == 0
-    assert R.owner(store, runtime=runtime) == 3
+    assert R.owner(store, runtime=runtime) == 0
     after = store.read()
     assert after["legs"][0]["header"]["standing_prompt"]["sha256"] == old_hash
     assert after["legs"][0]["checks"] == before["legs"][0]["checks"]
@@ -896,7 +911,7 @@ def test_resume_processes_a_leg_that_landed_after_a_crashed_stop(process_fixture
     assert store.read()["outcome"]["reason"] == "crashed"
     monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
     assert R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime) == 0
-    assert R.owner(store, runtime=runtime) == 3
+    assert R.owner(store, runtime=runtime) == 0
     assert len(runtime.started) == 1
     assert store.read()["legs"][0]["landing"] == "next → done"
 
@@ -904,7 +919,7 @@ def test_resume_processes_a_leg_that_landed_after_a_crashed_stop(process_fixture
 def test_wait_exit_two_and_unknown_rearm_and_unknown_expiry(process_fixture, monkeypatch):
     runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
     runtime.wait_codes = [2, 5, 0]
-    assert R.start(start_args(), runtime=runtime) == 3
+    assert R.start(start_args(), runtime=runtime) == 0
     assert len(runtime.waited) == 3 and len(runtime.started) == 1
     store = R.SeriesStore("[ap:SERIES]")
     for path in (store.path, store.lock_path):
@@ -919,7 +934,7 @@ def test_owner_cap_still_precedes_a_ready_stepup(process_fixture):
     runtime = FakeRuntime(landings=[addendum(step_up="P2")])
     assert R.start(start_args("--legs", "1", "--step-up-agent", "strong"), runtime=runtime) == 3
     state = R.SeriesStore("[ap:SERIES]").read()
-    assert state["outcome"]["reason"] == "not_built: prescreen and audit pair"
+    assert state["outcome"]["reason"] == "cap_reached"
     assert state["pending"] == {"P2": "The leg requested a hand-up"}
     assert len(runtime.started) == 1
 
@@ -1037,7 +1052,7 @@ def test_r2_p0_acceptance_baseline_is_recorded_on_its_landing(process_fixture, m
     monkeypatch.setattr(R, "git_facts", lambda *a, **kw: R.known({
         "base": "base", "head": "frontier", "tree": "tree", "pushed": True, "files": ["scripts/x.py"],
         "empty": False, "diff_stat": "one file", "acceptance": {"test_acceptance.py": "digest"}}))
-    assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == 3
+    assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == 0
     baseline = R.SeriesStore("[ap:SERIES]").read()["acceptance_baselines"]
     assert baseline["value"]["test_acceptance.py"] == {"sha256": "digest", "commit": "frontier"}
 
@@ -1078,7 +1093,7 @@ class OwnerDied(BaseException):
 
 def test_r2_back_once_uses_scoped_wait_and_rewrites_the_same_result(process_fixture):
     runtime = BackRuntime()
-    assert R.start(start_args(), runtime=runtime) == 3
+    assert R.start(start_args(), runtime=runtime) == 0
     state = R.SeriesStore("[ap:SERIES]").read()
     assert len(runtime.started) == len(runtime.back_sends) == len(runtime.back_waits) == 1
     assert runtime.back_waits[0][1] == {"backend": "opencode", "after": 7}
@@ -1109,7 +1124,7 @@ def test_r2_back_owner_death_recovers_the_exported_scope_without_sending_again(p
     store.update(lambda state: state.update(ownerPid=None, ownerStart=None))
     monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
     assert R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime) == 0
-    assert R.owner(store, runtime=runtime) == 3
+    assert R.owner(store, runtime=runtime) == 0
     assert len(runtime.back_sends) == len(runtime.back_waits) == 1
     assert sum(text.startswith("## Relay · BACK") for _, text in runtime.appends) == 1
 
@@ -1388,14 +1403,14 @@ def test_r2_fact_append_recovery_never_duplicates_a_completed_evaluation(process
     store.update(lambda state: state.update(ownerPid=None, ownerStart=None))
     monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
     R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime)
-    assert R.owner(store, runtime=runtime) == 3
+    assert R.owner(store, runtime=runtime) == 0
     assert len(fact_blocks(runtime.notes["[ap:FIRSTL]"])) == 1 and len(runtime.started) == 1
 
 
 def test_r2_unknown_ledger_flags_and_internal_error_still_leave_a_fact_block(process_fixture, monkeypatch):
     runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
     runtime.ledger = lambda *a, **kw: R.Evidence("unknown", detail="A recorded refresh failure")
-    assert R.start(start_args(), runtime=runtime) == 3
+    assert R.start(start_args(), runtime=runtime) == 0
     blocks = fact_blocks(runtime.notes["[ap:FIRSTL]"])
     assert blocks[0]["ledger"]["status"] == "unknown"
     assert any(c["status"] == "unknown" for c in blocks[0]["checks"])
@@ -1476,7 +1491,7 @@ class FallbackRuntime(FakeRuntime):
 @pytest.mark.parametrize("mode", ["refused", "provider"])
 def test_r2_fallback_uses_the_same_socket_and_leg_and_records_the_switch(process_fixture, mode):
     runtime = FallbackRuntime(mode)
-    assert R.start(start_args(), runtime=runtime) == 3
+    assert R.start(start_args(), runtime=runtime) == 0
     state = R.SeriesStore("[ap:SERIES]").read()
     assert [row[0] for row in runtime.starts_seen] == ["cheap-one", "cheap-two"]
     assert len({row[1] for row in runtime.starts_seen}) == 1 and len(state["legs"]) == 1
@@ -1496,7 +1511,7 @@ def test_r2_fallback_exhaustion_and_unknown_evidence_do_not_create_extra_retries
     for path in (store.path, store.lock_path):
         path.unlink()
     runtime = FallbackRuntime("unknown")
-    assert R.start(start_args(), runtime=runtime) == 3
+    assert R.start(start_args(), runtime=runtime) == 0
     assert len(runtime.started) == 1
     assert any(flag["id"] == "start" and flag["status"] == "unknown" for flag in store.read()["flags"])
 
@@ -1564,7 +1579,7 @@ def test_r3_stepup_header_native_row_and_return_to_the_next_seat(process_fixture
                      "launcher": "oc_relay", "row": "IMPL.step_up"}]
     runtime = FakeRuntime(landings=[addendum(step_up="P2"), addendum(pieces_done=["P2"]),
                                     addendum(landing="done", pieces_done=["P3"])])
-    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 3
+    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 0
     assert [s["agent"] for s in runtime.started] == ["cheap-one", "strong", "cheap-one"]
     h = R.parse_leg_header(runtime.notes[runtime.started[1]["socket"]])["series_leg"]
     assert h["pieces"] == ["P2"] and h["role"] == "step-up implementer"
@@ -1581,14 +1596,14 @@ def test_r3_stepup_continues_on_stronger_seat_and_counts_toward_the_cap(process_
     state = R.SeriesStore("[ap:SERIES]").read()
     assert [s["agent"] for s in runtime.started] == ["cheap-one", "strong", "strong"]
     assert all(leg["header"]["pieces"] == ["P2"] for leg in state["legs"][1:])
-    assert state["outcome"]["detail"].startswith("cap_reached")
+    assert state["outcome"]["reason"] == "cap_reached"
 
 
 def test_r3_pending_future_handup_runs_prerequisite_then_stronger_piece_without_a_wake(process_fixture):
     pieces = [piece(), piece("P2"), piece("P3"), piece("P4", after=["P3"])]
     runtime = FakeRuntime(pieces=pieces, landings=[addendum(pieces_done=["P1", "P2"], step_up="P4"),
         addendum(pieces_done=["P3"]), addendum(landing="done", pieces_done=["P4"])])
-    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 3
+    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 0
     state = R.SeriesStore("[ap:SERIES]").read()
     assert [leg["header"]["pieces"] for leg in state["legs"][1:]] == [["P3"], ["P4"]]
     assert [s["agent"] for s in runtime.started] == ["cheap-one", "cheap-one", "strong"]
@@ -1644,14 +1659,14 @@ def test_r3_waiting_handup_seats_and_resume_starts_it_and_reuses_a_matching_refu
     R.seats(R.parser().parse_args(["seats", "--series", "[ap:SERIES]", "--step-up-agent", "strong"]), runtime=runtime)
     monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
     R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime)
-    assert R.owner(store, runtime=runtime) == 3
+    assert R.owner(store, runtime=runtime) == 0
     assert runtime.started[1]["socket"] == socket and runtime.started[1]["agent"] == "strong"
     assert [leg["leg"] for leg in store.read()["legs"]] == [1, 2, 3]
 
 
 def test_r3_finished_handup_never_starts_a_stronger_redo(process_fixture):
     runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"], step_up="P1")])
-    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 3
+    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 0
     state = R.SeriesStore("[ap:SERIES]").read()
     assert len(runtime.started) == 1 and not state["pending"]
     assert any(flag["id"] == "C14" for flag in state["flags"])
@@ -1808,3 +1823,207 @@ def test_r3_standalone_prescreen_on_a_stopped_or_live_series_never_changes_state
                        runtime=runtime) == 0
     assert store.path.read_bytes() == before and not runtime.started
     assert "Pre-screen: [ap:" in capsys.readouterr().out
+
+
+class AuditRuntime(FakeRuntime):
+    def __init__(self, *, finder_note="## Findings\nNone\n## Coverage\nAll pieces\n", verdict="GO", **kw):
+        super().__init__(landings=[addendum(landing="done", pieces_done=["P1", "P2", "P3"])], **kw)
+        self.finder_note, self.verdict = finder_note, verdict
+        self.audit_started, self.audit_waited, self.slot_edits = [], [], []
+        self.audit_codes = {}
+        self.on_audit_wait = None
+        self.notes["[ap:AUDIT]"] = "Audit dock"
+        self.child_rows["[ap:AUDIT]"] = [{"uuid": "[ap:FINDER]", "name": "Finder"},
+                                          {"uuid": "[ap:RULER]", "name": "Adjudicator"}]
+        for handle, role in (("[ap:FINDER]", "FINDINGS_AUDITOR"), ("[ap:RULER]", "ADJUDICATOR")):
+            self.notes[handle] = f"session_role: {role}\nKeep this text.\n‹relay:base› ‹relay:head› ‹relay:prescreen›\n‹relay:base› ‹relay:other›\n"
+
+    def replace_slots(self, handle, replacements):
+        self.slot_edits.append((handle, replacements))
+        super().replace_slots(handle, replacements)
+
+    def start_leg(self, agent, socket, program, role):
+        if role not in ("finder", "adjudicator"):
+            return super().start_leg(agent, socket, program, role)
+        assert not self.running, "An auditor started while another seat was running"
+        sid = "audit_" + role
+        self.audit_started.append({"session": sid, "agent": agent, "socket": socket, "role": role})
+        self.running.add(sid)
+        return sid
+
+    def find_session(self, socket):
+        return R.known(next((s["session"] for s in self.audit_started if s["socket"] == socket), None)) if socket in (
+            "[ap:FINDER]", "[ap:RULER]") else super().find_session(socket)
+
+    def wait_leg(self, sid):
+        if not sid.startswith("audit_"):
+            return super().wait_leg(sid)
+        role = sid.removeprefix("audit_")
+        self.audit_waited.append(role)
+        if self.on_audit_wait:
+            self.on_audit_wait(role)
+        codes = self.audit_codes.get(role, [])
+        if codes:
+            code = codes.pop(0)
+            if code:
+                return code, "Audit observation"
+        self.running.discard(sid)
+        if role == "finder":
+            self.notes["[ap:FINDER]"] += "\n" + self.finder_note
+        else:
+            name = f"⚖️ {self.verdict} · Unit @head · model · phase · ↑2 ↓0 · conf: med · halt: —"
+            self.child_rows["[ap:AUDIT]"] = [r for r in self.child_rows["[ap:AUDIT]"] if r["uuid"] != "[ap:VERDICT]"]
+            self.child_rows["[ap:AUDIT]"].append({"uuid": "[ap:VERDICT]", "name": name})
+            self.child_rows["[ap:VERDICT]"] = [{"uuid": "[ap:ORDER]", "name": "WorkOrder"}] if self.verdict == "AMEND" else []
+            self.notes["[ap:ORDER]"] = "1. First concrete repair\n2. Second concrete repair\n"
+        return 0, "Audit done"
+
+
+def audit_args(*flags):
+    return R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
+        "--agent", "cheap-one,cheap-two", "--audit", "[ap:AUDIT]", "--finder-agent", "finder",
+        "--adjudicator-agent", "ruler", "--foreground", *flags])
+
+
+def test_r3_audit_replaces_only_all_three_tokens_then_finder_and_adjudicator_without_socket_landed(process_fixture, monkeypatch):
+    import oc_socket_wait
+    runtime = AuditRuntime(verdict="AMEND")
+    originals = {handle: runtime.notes[handle] for handle in ("[ap:FINDER]", "[ap:RULER]")}
+    def audit_only(role):
+        monkeypatch.setattr(oc_socket_wait, "landed", lambda *a: pytest.fail("An audit used the leg marker reader"))
+    runtime.on_audit_wait = audit_only
+    assert R.start(audit_args(), runtime=runtime) == 0
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert [s["role"] for s in runtime.audit_started] == ["finder", "adjudicator"]
+    assert len(runtime.slot_edits) == 2
+    for handle, original in originals.items():
+        expected = original
+        for token, value in zip(R.AUDIT_TOKENS, (state["base"], state["head"], state["prescreen"])):
+            expected = expected.replace(token, value)
+        assert runtime.notes[handle].startswith(expected)
+        assert "‹relay:other›" in runtime.notes[handle] and not any(token in runtime.notes[handle] for token in R.AUDIT_TOKENS)
+    assert state["audit"] == {"verdict": "AMEND", "confidence": "med", "work_order_items": 2, "socket": "[ap:VERDICT]"}
+    report = yaml.safe_load(R.yaml_fences(runtime.captures[-1][2])[0].body)["series_report"]
+    assert report["audit"] == state["audit"] and report["cast"]["finder"] == "finder"
+    assert report["prescreen"] == state["prescreen"] and report["clean"] is True
+    assert state["outcome"]["reason"] == "series_done"
+
+
+@pytest.mark.parametrize("missing_role", ["finder", "adjudicator"])
+def test_r3_missing_slot_at_series_end_starts_no_auditor(process_fixture, missing_role):
+    runtime = AuditRuntime()
+    handle = "[ap:FINDER]" if missing_role == "finder" else "[ap:RULER]"
+    runtime.on_wait = lambda: runtime.notes.update({handle: runtime.notes[handle].replace("‹relay:head›", "")})
+    assert R.start(audit_args(), runtime=runtime) == 3
+    assert not runtime.audit_started and not runtime.slot_edits
+    assert R.SeriesStore("[ap:SERIES]").read()["outcome"]["reason"] == "check_failed: audit_slots"
+
+
+@pytest.mark.parametrize("note", ["## Findings\nOnly findings\n", "## Coverage\nOnly coverage\n",
+                                   "## Findings\nList\n## Coverage\nScope\n## PARTIAL\n",
+                                   "## Findings\nList\n## PARTIAL\n## Coverage\nScope\n"])
+def test_r3_incomplete_findings_never_start_adjudicator(process_fixture, note):
+    runtime = AuditRuntime(finder_note=note)
+    assert R.start(audit_args(), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["outcome"]["reason"] == "check_failed: audit_partial"
+    assert [s["role"] for s in runtime.audit_started] == ["finder"]
+
+
+def test_r3_findings_completion_ignores_fenced_partial_and_old_partial_before_the_complete_headings():
+    assert R.findings_complete("## PARTIAL\nOld stop\n## Findings\nList\n## Coverage\nScope\n```text\n## PARTIAL\n```\n")
+    assert not R.findings_complete("## Findings\n## Coverage\n### ⚖️ PARTIAL\n")
+
+
+@pytest.mark.parametrize("partial_role", ["finder", "adjudicator"])
+def test_r3_resume_continues_partial_audit_without_restarting_a_completed_finder(process_fixture, monkeypatch, partial_role):
+    runtime = AuditRuntime(finder_note="## Findings\n## Coverage\n## PARTIAL\n" if partial_role == "finder" else
+                            "## Findings\n## Coverage\n", verdict="PARTIAL" if partial_role == "adjudicator" else "GO")
+    assert R.start(audit_args(), runtime=runtime) == 3
+    store = R.SeriesStore("[ap:SERIES]")
+    assert store.read()["outcome"]["reason"] == "check_failed: audit_partial"
+    # The Conductor resumes the same seat in place; no new relay start.
+    runtime.notes["[ap:FINDER]"] = runtime.notes["[ap:FINDER]"].replace("## PARTIAL\n", "")
+    runtime.finder_note, runtime.verdict = "## Findings\n## Coverage\n", "GO"
+    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
+    assert R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime) == 0
+    assert R.owner(store, runtime=runtime) == 0
+    assert [s["role"] for s in runtime.audit_started] == ["finder", "adjudicator"]
+    assert len(runtime.started) == 1 and len(runtime.slot_edits) == 2
+    assert runtime.audit_waited.count("finder") == (2 if partial_role == "finder" else 1)
+    assert store.read()["audit"]["verdict"] == "GO"
+
+
+def test_r3_audit_native_rows_and_current_seats_at_each_start(process_fixture, monkeypatch):
+    import oc_seat
+    rows = []
+    monkeypatch.setattr(oc_seat, "start_quick", lambda **kw: rows.append(kw) or "fixture")
+    for role in ("finder", "adjudicator"):
+        R.Runtime().start_leg("agent", "[ap:AUDIT]", "[ap:PROG]", role)
+    assert [r["row"] for r in rows] == ["AUDIT_IMPL.findings", "AUDIT_IMPL.adjudicator"]
+    assert all(r["launcher"] == "oc_relay" for r in rows)
+    runtime = AuditRuntime()
+    def change(role):
+        if role == "finder":
+            R.seats(R.parser().parse_args(["seats", "--series", "[ap:SERIES]", "--adjudicator-agent", "new-ruler"]),
+                    runtime=runtime)
+    runtime.on_audit_wait = change
+    assert R.start(audit_args(), runtime=runtime) == 0
+    assert [s["agent"] for s in runtime.audit_started] == ["finder", "new-ruler"]
+
+
+@pytest.mark.parametrize("code", [4, 5])
+def test_r3_audit_wait_uses_row_w_and_never_a_stall_deadline(process_fixture, code):
+    runtime = AuditRuntime()
+    runtime.audit_codes["finder"] = [code]
+    original = runtime.stall
+    runtime.stall = lambda sid, minutes: pytest.fail("An auditor used W2") if sid.startswith("audit_") else original(sid, minutes)
+    assert R.start(audit_args("--unknown-minutes", "0"), runtime=runtime) == 3
+    assert R.SeriesStore("[ap:SERIES]").read()["outcome"]["reason"] == "crashed"
+    assert [s["role"] for s in runtime.audit_started] == ["finder"]
+
+
+def test_r3_audit_unknown_and_still_running_wait_again_and_refusal_has_no_fallback(process_fixture):
+    runtime = AuditRuntime()
+    runtime.audit_codes["finder"] = [5, 2, 0]
+    assert R.start(audit_args(), runtime=runtime) == 0
+    assert runtime.audit_waited.count("finder") == 3
+    store = R.SeriesStore("[ap:SERIES]")
+    for path in (store.path, store.lock_path):
+        path.unlink()
+    runtime = AuditRuntime()
+    native, starts = runtime.start_leg, []
+    def start(agent, socket, program, role):
+        if role == "finder":
+            starts.append(agent)
+            raise SystemExit(6)
+        return native(agent, socket, program, role)
+    runtime.start_leg = start
+    assert R.start(audit_args(), runtime=runtime) == 3
+    assert store.read()["outcome"]["reason"] == "start_refused" and starts == ["finder"]
+
+
+def test_r3_verdict_can_be_the_retitled_adjudicator_and_only_its_title_and_workorder_are_read(process_fixture):
+    runtime = AuditRuntime(verdict="AMEND")
+    native = runtime.wait_leg
+    def wait(sid):
+        result = native(sid)
+        if sid == "audit_adjudicator":
+            runtime.child_rows["[ap:AUDIT]"] = [
+                {"uuid": row["uuid"], "name": "⚖️ GO · own socket · conf: high"} if row["uuid"] == "[ap:RULER]" else row
+                for row in runtime.child_rows["[ap:AUDIT]"] if row["uuid"] != "[ap:VERDICT]"]
+        return result
+    runtime.wait_leg = wait
+    assert R.start(audit_args(), runtime=runtime) == 0
+    assert R.SeriesStore("[ap:SERIES]").read()["audit"]["socket"] == "[ap:RULER]"
+
+
+def test_r3_cap_runs_prescreen_and_pair_after_counting_stepup_legs(process_fixture):
+    runtime = AuditRuntime()
+    runtime.landings = [addendum(step_up="P2"), addendum(pieces_done=["P2"])]
+    assert R.start(audit_args("--legs", "2", "--step-up-agent", "strong"), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["outcome"]["reason"] == "cap_reached" and state["clean"] is False
+    assert len(state["legs"]) == 2 and state["legs"][1]["header"]["role"] == "step-up implementer"
+    assert [s["role"] for s in runtime.audit_started] == ["finder", "adjudicator"]
+    assert runtime.captures[-2][1].startswith("🔬") and runtime.captures[-1][1].endswith("cap_reached")

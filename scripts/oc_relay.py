@@ -1248,7 +1248,7 @@ def row_c17(ctx: Landing) -> Check:
         return Check("C17", "unknown", detail="The addendum could not be read")
     left = {p["id"] for p in ctx.plan["pieces"]} - ctx.done - set(ctx.addendum["pieces_done"])
     if ctx.legs_used >= ctx.leg_cap and left:
-        return Check("C17", "stop", "not_built: prescreen and audit pair", "cap_reached: pieces remain at the leg cap")
+        return Check("C17", "stop", "cap_reached", "Pieces remain at the leg cap")
     return Check("C17", "pass")
 
 
@@ -1451,6 +1451,19 @@ class Runtime:
     def append(self, handle, text):
         return asyncio.run(self._append(handle, text))
 
+    async def _replace_slots(self, handle, replacements):
+        from oc_common import WorkflowyHTTP
+        async with WorkflowyHTTP() as wf:
+            reply = await wf.call("node", "edit", {"node_handle": handle, "diff": "none",
+                "note_edits": [{"search": token, "replace": value, "replace_all": True}
+                               for token, value in replacements.items()]})
+        value = json.loads(reply) if isinstance(reply, str) else reply
+        if not isinstance(value, dict) or not value.get("success"):
+            raise RuntimeError(f"Audit slot replacement was not acknowledged: {reply}")
+
+    def replace_slots(self, handle, replacements):
+        return asyncio.run(self._replace_slots(handle, replacements))
+
     def validate_agent(self, agent: str) -> None:
         import oc_backend
         import oc_quick
@@ -1471,7 +1484,8 @@ class Runtime:
     def start_leg(self, agent, socket, program, role) -> str:
         import oc_seat
         return oc_seat.start_quick(agent=agent, socket=socket, program=program, launcher="oc_relay",
-                                   row="IMPL.step_up" if role == "step-up implementer" else "IMPL.primary")
+                                   row={"step-up implementer": "IMPL.step_up", "finder": "AUDIT_IMPL.findings",
+                                        "adjudicator": "AUDIT_IMPL.adjudicator"}.get(role, "IMPL.primary"))
 
     def find_session(self, socket) -> Evidence:
         import oc_seat
@@ -2017,8 +2031,9 @@ def report_payload(state: dict, outcome: dict) -> dict:
         "totals": {"diff_stat": facts.get("diff_stat"), "files": facts.get("files"),
                    "spills": state["spills"], "stale": [s for j in judgment for s in j["stale"]],
                    "dead_ends": [s for j in judgment for s in j["dead_ends"]], "flags": state["flags"]},
-        "judgment": judgment, "prescreen": state["prescreen"], "clean": None,
-        "audit": {"verdict": state["audit"]["verdict"], "confidence": None, "work_order_items": None, "socket": None},
+        "judgment": judgment, "prescreen": state["prescreen"], "clean": state.get("clean", False),
+        "audit": {"verdict": state["audit"]["verdict"], "confidence": state["audit"].get("confidence"),
+                  "work_order_items": state["audit"].get("work_order_items", 0), "socket": state["audit"].get("socket")},
         "exit": {"reason": outcome["reason"], "detail": outcome["detail"]}, "series_result": state.get("series_result"),
         "pending_hand_up": state["pending"], "then": state["options"].get("then") or ""}}
 
@@ -2027,7 +2042,7 @@ def report_payload(state: dict, outcome: dict) -> dict:
 #   id=oc-relay@write_report,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Creates the series exit report inside its dock with unknown later-piece measurements left null.,
+#   comment=Publishes the series report with measured legs pre-screen clean and title-only audit facts while recovering an acknowledged capture.,
 # ]
 def write_report(store: SeriesStore, runtime: Runtime, outcome: dict) -> str:
     state = store.read()
@@ -2051,6 +2066,9 @@ def finish(store: SeriesStore, runtime: Runtime, reason: str, detail: str = "", 
         current["series_git"] = facts.value if facts.status == "available" else None
         if facts.status == "unknown":
             current["flags"].append({"id": "git", "status": "unknown", "detail": facts.detail})
+        if code == 3:
+            current.setdefault("stops", []).append({**outcome, "at": utc_now()})
+            current["clean"] = False
         current["outcome"] = outcome
         current["ended"] = utc_now()
     store.update(ending)
@@ -2063,6 +2081,216 @@ def finish(store: SeriesStore, runtime: Runtime, reason: str, detail: str = "", 
     store.update(lambda current: current.update(ownerPid=None, ownerStart=None))
     print_report_head(store.read())
     return code
+
+
+AUDIT_TOKENS = ("‹relay:base›", "‹relay:head›", "‹relay:prescreen›")
+
+
+def findings_complete(note: str) -> bool:
+    rows = list(heading_rows(note))
+    starts = [line for line, level, name in rows if level == 2 and name.casefold() in ("findings", "coverage")]
+    names = {name.casefold() for _, level, name in rows if level == 2}
+    return {"findings", "coverage"} <= names and not any(
+        line > min(starts) and re.search(r"\bPARTIAL\b", name, re.I) for line, _, name in rows)
+
+
+def verdict_title(name: str) -> dict | None:
+    """Read only GO or AMEND and its confidence, never the findings or the bar."""
+    match = re.search(r"⚖️\s+(GO|AMEND)\b.*?\bconf:\s*(high|med|low)\b", name)
+    return {"verdict": match[1], "confidence": match[2]} if match else None
+
+
+def work_order_count(runtime: Runtime, verdict: str) -> int | str:
+    """Count direct item nodes, or explicit Markdown item rows, without judging."""
+    try:
+        orders = [child for child in runtime.children(verdict) if re.search(r"\bWorkOrder\b", child["name"], re.I)]
+        count = 0
+        for order in orders:
+            children = runtime.children(order["uuid"])
+            if children:
+                count += len(children)
+                continue
+            _, note = runtime.read(order["uuid"])
+            numbered = re.findall(r"(?m)^\d+[.)]\s+\S", note)
+            if numbered:
+                count += len(numbered)
+            else:
+                items = [level for _, level, title in heading_rows(note)
+                         if re.match(r"(?:[A-Z]+[-.]?\d+|\d+[.)]?)\b", title)]
+                if items:
+                    count += items.count(min(items))
+                elif note.strip():
+                    return "unknown"
+        return count
+    except Exception:
+        return "unknown"
+
+
+def fill_audit_slots(store: SeriesStore, runtime: Runtime) -> int | None:
+    state = store.read()
+    progress = state["audit_progress"]
+    if progress.get("slots_filled"):
+        return None
+    replacements = dict(zip(AUDIT_TOKENS, (state["prescreen_run"]["base"], state["prescreen_run"]["head"], state["prescreen"])))
+    if not progress.get("slots"):
+        slots = {}
+        # Read both before replacing anything; a missing token starts no auditor.
+        for role in ("finder", "adjudicator"):
+            handle = state["audit_sockets"][role]
+            _, note = runtime.read(handle)
+            if not all(token in note for token in AUDIT_TOKENS):
+                return finish(store, runtime, "check_failed: audit_slots", f"The {role} socket is missing an audit slot token")
+            after = note
+            for token, value in replacements.items():
+                after = after.replace(token, value)
+            slots[role] = {"handle": handle, "after": after, "done": False}
+        progress["slots"] = slots
+        store.update(lambda current: current.update(audit_progress=progress))
+    for role, slot in progress["slots"].items():
+        if slot["done"]:
+            continue
+        _, live = runtime.read(slot["handle"])
+        if live != slot["after"]:
+            if not all(token in live for token in AUDIT_TOKENS):
+                return finish(store, runtime, "check_failed: audit_slots", f"The {role} socket is missing an audit slot token")
+            # The daemon changes only these exact strings, preserving all other
+            # live text even if the author edited it since our first read.
+            runtime.replace_slots(slot["handle"], replacements)
+        slot["done"] = True
+        store.update(lambda current: current.update(audit_progress=progress))
+    progress["slots_filled"] = True
+    store.update(lambda current: current.update(audit_progress=progress))
+    return None
+
+
+def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
+    """The existing start and wait adapters, with row W only and no new deadline."""
+    import oc_backend
+    while True:
+        state = store.read()
+        progress = state["audit_progress"]
+        run = progress.setdefault(role, {"phase": "prepared", "session": None})
+        if run["phase"] == "done":
+            return None
+        if not run["session"] and run["phase"] in ("starting", "refused"):
+            found = runtime.find_session(state["audit_sockets"][role])
+            if found.status == "unknown":
+                mapped = wait_mapping(5, text=found.detail, now=time.time(), unknown_since=run.get("unknown_since"),
+                                      unknown_minutes=state["options"]["unknown_minutes"])
+                run["unknown_since"] = (mapped.data or {}).get("unknown_since", run.get("unknown_since"))
+                store.update(lambda current: current.update(audit_progress=progress))
+                if mapped.status == "stop":
+                    return finish(store, runtime, mapped.reason, mapped.detail)
+                time.sleep(1)
+                continue
+            run["session"] = found.value
+            if not run["session"]:
+                run["phase"] = "prepared"
+        if not run["session"]:
+            # Read the cast at this start's intent, just as the leg owner does.
+            def claim(current):
+                run.update(phase="starting", agent=current["cast"][role], start=utc_now())
+                current["audit_progress"] = copy.deepcopy(progress)
+            state = store.update(claim)
+            try:
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                    run["session"] = runtime.start_leg(run["agent"], state["audit_sockets"][role], state["program"], role)
+            except (SystemExit, oc_backend.SeatError) as exc:
+                run.update(phase="refused", detail=output.getvalue() + str(exc))
+                store.update(lambda current: current.update(audit_progress=progress))
+                return finish(store, runtime, "start_refused", run["detail"])
+            run["phase"] = "running"
+            store.update(lambda current: current.update(audit_progress=progress))
+        code, text = runtime.wait_leg(run["session"])
+        mapped = wait_mapping(code, text=text, now=time.time(), unknown_since=run.get("unknown_since"),
+                              unknown_minutes=state["options"]["unknown_minutes"])
+        run["unknown_since"] = (mapped.data or {}).get("unknown_since") if code == 5 else None
+        run["last_wait"] = {"code": code, "text": text, "check": mapped.record()}
+        if code == 0:
+            run.update(phase="done", end=utc_now())
+        store.update(lambda current: current.update(audit_progress=progress))
+        if mapped.status == "stop":
+            return finish(store, runtime, mapped.reason, mapped.detail)
+        if code == 0:
+            return None
+
+
+# @beacon[
+#   id=oc-relay@run_audit_pair,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Runs the finder then the adjudicator through native seats only after complete Findings and Coverage and reads the verdict title without judging.,
+# ]
+def run_audit_pair(store: SeriesStore, runtime: Runtime) -> int | None:
+    """Resume each completed stage, never restart a completed finder."""
+    if (terminal := fill_audit_slots(store, runtime)) is not None:
+        return terminal
+    if (terminal := wait_auditor(store, runtime, "finder")) is not None:
+        return terminal
+    state = store.read()
+    _, note = runtime.read(state["audit_sockets"]["finder"])
+    if not findings_complete(note):
+        store.update(lambda current: current["audit_progress"].update(partial="finder"))
+        return finish(store, runtime, "check_failed: audit_partial", "The finder has not left complete Findings and Coverage")
+    if (terminal := wait_auditor(store, runtime, "adjudicator")) is not None:
+        return terminal
+    state = store.read()
+    candidates = [(child, verdict_title(child["name"])) for child in runtime.children(state["options"]["audit"])]
+    parsed = next(((child, title) for child, title in reversed(candidates) if title), None)
+    if parsed is None:
+        store.update(lambda current: current["audit_progress"].update(partial="adjudicator"))
+        return finish(store, runtime, "check_failed: audit_partial", "No complete GO or AMEND verdict title is present")
+    child, title = parsed
+    count = work_order_count(runtime, child["uuid"])
+    def audited(current):
+        current["audit"] = {**title, "work_order_items": count, "socket": child["uuid"]}
+        current["audit_progress"]["complete"] = True
+        current["audit_progress"].pop("partial", None)
+        if count == "unknown":
+            current["flags"].append({"id": "audit", "status": "unknown", "detail": "The WorkOrder item count could not be read"})
+            current["clean"] = False
+    store.update(audited)
+    return None
+
+
+def contains_unknown(value) -> bool:
+    if isinstance(value, dict):
+        return value.get("status") == "unknown" or any(contains_unknown(item) for item in value.values())
+    return isinstance(value, list) and any(contains_unknown(item) for item in value)
+
+
+def series_clean(state: dict, screen: dict) -> bool:
+    if state.get("stops") or state["flags"] or (state.get("closing") or {}).get("code") == 3:
+        return False
+    if any((leg.get("addendum") or {}).get("confidence") == "low" for leg in state["legs"]):
+        return False
+    return not contains_unknown(screen) and all(item.get("result") == "green" for item in
+        screen["sections"]["done_when_trace"]["items"] if item["kind"] in ("test", "check"))
+
+
+# @beacon[
+#   id=oc-relay@close_series,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Journals the series end runs the pre-screen and its audit route then publishes series_done or the audited cap_reached stop.,
+# ]
+def close_series(store: SeriesStore, runtime: Runtime, *, reason="series_done", detail="The series reached its end", code=0) -> int:
+    state = store.read()
+    if not state.get("closing"):
+        store.update(lambda current: current.update(closing={"reason": reason, "detail": detail, "code": code},
+                                                    audit_progress={}))
+    state = store.read()
+    if not state.get("prescreen_run"):
+        result = build_prescreen(state, runtime)
+        store.update(lambda current: current.update(prescreen_run=result, prescreen=result["handle"],
+                                                    clean=series_clean(current, result)))
+    state = store.read()
+    if state["options"].get("audit") and not state["audit_progress"].get("complete"):
+        if (terminal := run_audit_pair(store, runtime)) is not None:
+            return terminal
+    closing = store.read()["closing"]
+    return finish(store, runtime, closing["reason"], closing["detail"], closing["code"])
 
 
 def print_report_head(state: dict) -> None:
@@ -2228,7 +2456,7 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
             previous["landing"] = "next → done"
             series_result = None if previous.get("has_series_result") else "missing"
             save_leg(store, previous, series_result=series_result)
-        return finish(store, runtime, "not_built: prescreen and audit pair", "The series reached its end")
+        return close_series(store, runtime)
     available = bool(state["cast"]["step_up"]) and not state.get("step_up_unavailable")
     request = (previous.get("evaluation") or {}).get("step_up")
     if request and request["piece"] not in state["done"] and available:
@@ -2271,7 +2499,7 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
 #   id=oc-relay@owner,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Owns one leg at a time through oc_seat with native fallback fresh facts scoped BACK and stronger-seat hand-ups without a cheap redo.,
+#   comment=Owns one leg at a time with native fallback facts BACK and hand-ups then resumes the journaled pre-screen and audit pair without rerunning landed work.,
 # ]
 def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
     runtime = runtime or Runtime()
@@ -2285,6 +2513,8 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
     try:
         while True:
             state = store.read()
+            if state.get("closing"):
+                return close_series(store, runtime)
             leg = copy.deepcopy(state["legs"][-1])
             if leg["phase"] == "processed":
                 if (code := prepare_next(store, runtime)) is not None:
@@ -2473,6 +2703,10 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                     return terminal
                 continue
             if result["action"] == "stop":
+                if result["reason"] == "cap_reached":
+                    leg["phase"] = "processed"
+                    save_leg(store, leg)
+                    return close_series(store, runtime, reason="cap_reached", detail=result["detail"], code=3)
                 return finish(store, runtime, result["reason"], result["detail"])
     except Exception as exc:
         return finish(store, runtime, "internal error", str(exc), code=1)
@@ -2552,6 +2786,12 @@ def cancel(args) -> int:
     return 0
 
 
+# @beacon[
+#   id=oc-relay@resume,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Rearms from the locked state with a refreshed prompt and cast continuing landed legs or an interrupted audit without another completed-finder start.,
+# ]
 def resume(args, *, runtime: Runtime | None = None) -> int:
     runtime = runtime or Runtime()
     store = SeriesStore(args.series)
@@ -2577,6 +2817,9 @@ def resume(args, *, runtime: Runtime | None = None) -> int:
             last.pop("evaluation_pending", None)
         if old_outcome.get("reason") == "start_refused":
             last["agent_index"] = 0
+        progress = state.get("audit_progress") or {}
+        if old_outcome.get("reason") == "check_failed: audit_partial" and progress.get("partial"):
+            progress[progress["partial"]]["phase"] = "running"
         # Re-arming after a ruled-on escalation advances an already evaluated
         # landing. A running/unevaluated leg still goes through wait and the table.
         if last["phase"] == "landed" and last.get("addendum") and old_outcome.get("reason") in {
