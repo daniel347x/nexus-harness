@@ -103,6 +103,16 @@ def test_integration4_extras_grant_does_not_repeat_after_its_allowance_reset():
     assert not kernel(w, [{"start": 0, "end": 3600, "mean": 101, "p90": 101}], p)["fits"]
 
 
+def test_integration4_selected_grant_reaches_a_recompiled_variant_without_mutation():
+    plan = {"program": "[ap:P]", "class": "important", "extras": {"pool:main/weekly": 3}}
+    variant = {"key": "[ap:P]", "class": "important", "care": "flexible", "share": .5}
+    context = {"program": {"key": "[ap:P]", "class": "ordinary", "care": "flexible"},
+               "program_variants": {price._canonical(["important", "flexible"]): variant}}
+    before = copy.deepcopy(context)
+    assert price._program(plan, context) == {**variant, "extras": plan["extras"]}
+    assert context == before
+
+
 def test_hard_cap_reserve_inflight_and_native_shortfall():
     profile = [{"start": 0, "end": 1800, "mean": 20, "p90": 30}]
     assert kernel(window(), profile)["fits"]

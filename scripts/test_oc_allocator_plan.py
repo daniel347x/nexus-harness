@@ -1145,7 +1145,7 @@ def test_ruling1_six_hour_line_owns_solver_extras_start_and_pool_state(projectio
     greedy = loop.greedy_fill(pr)
     answer = solved(pr)
     assert answer["programs"][0]["lines"] == greedy["programs"][0]["lines"] == (2 if open_room else 1)
-    assert all(row["state"] == ("free" if open_room else "on line") for row in answer["pools"])
+    assert [row["state"] for row in answer["pools"]] == [row["state"] for row in greedy["pools"]]
     assert all(row["lands"] == [min(projections.values()), max(projections.values())] for row in answer["pools"])
     queued = problem([program(work=None, choices=[seat(SOL, "chatgpt")])], pr["windows"][:1], horizon=6)
     queued["programs"][0].update(max_lines=1, share=1)
@@ -1369,6 +1369,7 @@ def test_integration4_binding_row_and_pool_use_shared_display_fields():
     assert 0 < row["lines"] < p["max_lines"]
     assert row["binding_windows"] == [w["id"]]
     assert row["break_even"] == loop.patience_words(p, pr["language"])
+    assert " h patience" not in row["why"]
     pool = next(pool for pool in answer["pools"] if pool["binding"] == w["id"])
     greedy_pool = next(pool for pool in loop.greedy_fill(pr)["pools"] if pool["binding"] == w["id"])
     assert pool["state"] == greedy_pool["state"] == "tight"

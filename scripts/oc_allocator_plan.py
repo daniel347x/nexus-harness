@@ -1920,7 +1920,7 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
                 rank = {s["seat"]: (-s["q"], order, s["seat"]) for order, s in enumerate(definitions)}
                 chosen.sort(key=lambda s: rank[s["seat"]])
             row["why"] = (rule.get("why") + "; " if rule.get("why") else "") + (
-                f"{program['class']} uses share {program['share']:.6g} and {program['patience_hours']:g} h patience; "
+                f"{program['class']} uses share {program['share']:.6g}; "
                 f"{program['care']} keeps the admitted tiers; plan value precedes expiry and tie preferences")
             if row["lines"] > rule.get("lines", row["lines"]):
                 accounts = sorted({w["account"] for w in problem["windows"] if (i, w["id"]) in look.extras})

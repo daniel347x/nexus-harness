@@ -90,8 +90,8 @@ def _program(plan, context):
         result = next((p for p in programs if p.get("key") == key), {}) if isinstance(programs, list) else programs.get(key, {})
     variant_key = _canonical([plan.get("class", result.get("class")), plan.get("care", result.get("care"))])
     if variant_key in context.get("program_variants", {}):
-        return context["program_variants"][variant_key]
-    if "class" in plan or "care" in plan:
+        result = context["program_variants"][variant_key]
+    elif "class" in plan or "care" in plan:
         result = copy.deepcopy(result)
         if "class" in plan:
             row = LANGUAGE["classes"][plan["class"]]
