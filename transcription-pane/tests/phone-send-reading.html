@@ -18,7 +18,7 @@
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const appPath=new URLSearchParams(location.search).get('app');
     const [html,css,draftsCss,...scripts]=await Promise.all(['m.html','m.css','drafts.css','vendor/marked.umd.js','vendor/purify.min.js',
-      'message-markdown.js','refine-defaults.js','refine-core.js','refine-view.js',
+      'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
       'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','drafts.js'].map(read));
     const app=appPath?await (await fetch(appPath)).text():await read('m.js'),safe=s=>s.replace(/<\/script/gi,'<\\/script');

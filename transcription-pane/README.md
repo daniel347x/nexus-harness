@@ -2433,11 +2433,24 @@ models/targets in another client during Send. Nothing edits CodeNomad's installe
 
 Ported from the TypingMind widget (`deepgram-typingmind-extension.js`, the "Transcription Control" widget):
 the four editable prompt parts with their anti-injection order (`static/refine-defaults.js`, now the source of truth, edited
-directly; it began as a verbatim copy of the widget's prompts), the dictionary protect-list, Anthropic / OpenRouter / DeepInfra, thinking
+directly; it began as a verbatim copy of the widget's prompts), Anthropic / OpenRouter / DeepInfra, thinking
 levels, retry, cancel and +30 s. Settings use the **same localStorage key names** as the widget, so they import
 1:1 (⚙ → Import settings; the panel shows the one-line console snippet to run in TypingMind). The shared
 provider/request engine is `static/refine-core.js` (`opcRefineCore`); `index.html` loads it after the defaults
 and before the PC page adapter, `app.js`, and other pages can load defaults + core without the PC page.
+
+**One settings resolver** (`static/refine-settings.js`, `opcRefineResolver`): every surface — the desktop main box,
+the phone, the Edit Note window, Reply and Read Aloud's rewrite — resolves provider, model, thinking, output cap,
+history mode, history budget and the four prompt parts through it, so the same saved values give the same effective
+settings everywhere. A fresh origin takes the shared default (Anthropic `claude-opus-5-5` at medium thinking), not the
+first catalogue entry; an explicitly saved model id is honored on every surface, in the catalogue or not. The one
+invalid-value policy: a saved value that is invalid (an output cap outside the model's range, a history budget outside
+5–400 KiB, a prompt override that lost its required placeholder) never blocks, throws or silently clamps anything — it is
+marked where it is edited, in *What Refine sends* and in the job's outcome line, and the job runs with that field's
+shared default. Import and export are the resolver's one codec: the old widget-compatible keys, minus the deprecated
+protected-terms list, which an old export may still carry — it is quietly ignored, and a saved old value stays inert.
+Unavailable browser storage resolves to the shared defaults and says so. The deprecated dictionary protect-list
+itself is gone (Dan's ruling, 2026-11-01).
 
 The default system prompt **requests document formatting** (section 5): a `#` lead heading summarizing anything
 meaningful (none for a short, in-passing message), `##`/`###` section headings where a long narration, brain dump,
@@ -2486,7 +2499,7 @@ included**: Anthropic flags tool inputs sent back inside a user message.
 
 **Chat history and the unsent draft are separate.** The request carries up to four read-only/target blocks in
 draft order: `<chat-history>` (earlier turns, already sent; the editable chat-history preamble), then for a
-selection `<draft-before>` (the edit box from its start up to the selection), the protected terms and the
+selection `<draft-before>` (the edit box from its start up to the selection) and the
 selected `<transcription>`, and `<draft-after>` (from the selection to the end of the box), then the final
 instruction fence. The two draft blocks have fixed wrappers (not editable parts), so they stay labelled even with
 older overrides; all of it is background only, never cleaned, echoed, moved or merged into the output. Only the
@@ -2499,8 +2512,8 @@ Refine entry point (the button, Alt+R / Alt+Shift+R and both ✨📤 RA&S choice
 **History choice:** ⚙ → **Refine context** defaults to **Whole conversation**, with no history crop on desktop,
 phone or the OpenCode path. **Budgeted history** switches back in one selection to today's newest-turn crop,
 using the desktop's saved budget (default 50 KiB). The shared/importable `refine_history_mode` setting defaults
-to `whole`; an older saved byte budget does not change that default. The phone honours the same choice in its
-own browser storage and uses its existing 50 KiB budget when explicitly set to `budgeted`. The history budget
+to `whole`; an older saved byte budget does not change that default. The phone honours the same choice and the
+same saved budget (default 50 KiB) in its own browser storage when explicitly set to `budgeted`. The history budget
 never includes the unsent draft. Each draft side is sent **whole** up to a **256 KiB** UTF-8 ceiling; past it, the side keeps
 the end nearest the selection (the before-side's tail, the after-side's head) with a `…` marker, counted in the
 bound and never splitting a Unicode code point. The selected transcription is always sent whole. The context row
@@ -2513,9 +2526,9 @@ two modes:
   **Draft after the selection**, each in its own pane, exactly as Refine sends them (cropped the same way). An
   empty side is one short line, and with no selection one line says the whole box is the passage.
 - **Full prompt:** the system prompt and the user message, start to finish, with the provider, model and thinking
-  level above them. The user message holds the filled-in context, the protected terms, the selected passage and
+  level above them. The user message holds the filled-in context, the selected passage and
   the final fence. They come from `refineRequest`, the same function whose output `refine()` sends, so the view
-  cannot drift from the request.
+  cannot drift from the request. An invalid saved setting shows here as the substitution the resolver made.
 
 The View reopens in the mode you last chose. When a required Claude context cannot be read, it shows why and
 offers no prompt, because Refine would not run. The phone page draws the same view through the shared
@@ -2529,7 +2542,7 @@ The `cache` row shows the last assistant turn's tokens and cache reads, straight
 one-hour cache breakpoints on the system prompt and the current history end; a small in-memory per-target
 memo also marks the previous Refine's history end, so it stays findable after more than 20 new prose blocks.
 Equal boundaries are deduplicated (at most three breakpoints). The history closing wrapper and changing
-dictionary protect-list, draft, transcription and final fence remain uncached at the end. Full prompt still
+draft, transcription and final fence remain uncached at the end. Full prompt still
 shows exactly the concatenated system/user text. The memo stores a boundary/checksum, not prose or keys;
 reload, expiry, edited history or changed model/thinking/prompts may cause a normal cache miss, never an
 automatic crop, extra paid request or refusal. OpenRouter/DeepInfra retain their string-message request shapes
@@ -2901,10 +2914,10 @@ desktop and phone) reads **that session's whole conversation** the same way (`ke
 reads its own: user and assistant prose only (no tool calls, no thinking, as the main Refine), this browser's Refine context
 choice and budget; it goes as the `<chat-history>` block, NOTE MODE names the session by its row's title, and the status
 line says the same "with 32 KB of its conversation" or "(conversation unavailable)" (then today's request, unchanged).
-`opcRefineCore.buildRequest` then sends this browser's saved Refine prompts and dictionary (overrides keep working) with
+`opcRefineCore.buildRequest` then sends this browser's saved Refine prompts (overrides keep working) with
 the read-only blocks in reading order: `<chat-history>` (the item's conversation before it) · **THE NOTED ITEM** · **CHAT
-AFTER THE NOTED ITEM** · **NOTE MODE** · the note before the selection · protected terms + `<transcription>` · the note after
-the selection · the final fence (`opcRefineCore.noteContext`; fixed wrappers in `refine-defaults.js`, not editable parts);
+AFTER THE NOTED ITEM** · **NOTE MODE** · the note before the selection · `<transcription>` · the note after the
+selection · the final fence (`opcRefineCore.noteContext`; fixed wrappers in `refine-defaults.js`, not editable parts);
 a session's note: `<chat-history>` (its whole conversation) · **NOTE MODE** · the note before · `<transcription>` · the note
 after · the fence, its one cache breakpoint at the end of the conversation exactly as the main Refine's.
 NOTE MODE, sent with every note, says the text is a note Dan writes for himself, not a message to another agent; the
@@ -3138,7 +3151,7 @@ in its pill or says so over the page, with Open.
 
 Each phase-3 Refine request contains the conversation before the turn, THE TURN (a message whole; a call's name/status,
 input and output), CHAT AFTER, REPLY MODE with that pill's summary, the draft before the passage, the selected/whole/After
-`---` passage, and any draft after it, plus this browser's four saved prompt parts and matching dictionary terms. The prefix
+`---` passage, and any draft after it, plus this browser's four saved prompt parts. The prefix
 before `---` is draft-before, not discarded; a selection's suffix is draft-after. The browser forwards every piece the
 reader returned. Existing reader bounds still apply: Budgeted history explicitly budgets the earlier prose; CHAT AFTER is
 at most 20% of the context budget and 10 KiB even in Whole mode, and a call's input/output retain the note reader's 8/16 KiB
@@ -3276,8 +3289,9 @@ and read by ElevenLabs in a pop-over player.
   Deleted old MP3s are not retained on the server. Late obsolete loads cannot take playback or accumulate URLs;
   closing releases the remaining player URLs.
 - **The rewrite is Refine's call** (`refine-core.js`: provider, model, key, thinking, output cap, retry, Anthropic prompt
-  caching under its own cache key `read-aloud:<backend>:<conversation>`), with the desktop editor's own Refine settings
-  (`opcRefineSettings` in `app.js`; the phone uses its own) and the same whole/budgeted history choice. **Context:** the
+  caching under its own cache key `read-aloud:<backend>:<conversation>`), with the one resolver's effective Refine
+  settings (`opcRefineResolver` everywhere; the desktop conversation frame passes the editor's own `opcRefineSettings`,
+  itself a delegate) and the same whole/budgeted history choice. **Context:** the
   conversation's prose **before** the clicked message (`GET /api/read-aloud/context`: Refine's own context readers with
   a `before` cut: `ClaudeReader.context`, `ClaudeFacade.context`, `OpenCodeManagers.history`), for any Claude main path
   (Managers, workers, quick workers, stored history) and any OpenCode session; a subagent's view has none and says so.
@@ -5015,7 +5029,7 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   iPhone's native Paste menu, which also auto-selects the passage (and, being a normal paste,
   replaces a selection).
 - **Refine** cleans the selected passage, or the whole box when nothing is selected, using that
-  Manager's own whole main prose conversation by default, your dictionary and the shared browser Refine engine.
+  Manager's own whole main prose conversation by default, and the shared browser Refine engine.
   It uses the default prompts, or imported
   prompt-part overrides with the PC's placeholder fallback rule; there is no phone prompt editor.
   **Pasting automatically selects exactly the newly pasted text**, including multiline text or a
@@ -5125,26 +5139,26 @@ Browser/profile/origin-local storage is not a server backup; quota
 failure prevents an unjournaled Send but keeps its full visible text. Refine can still run if
 its original backup fails, with the original retained on the page and a visible note.
 
-**Bring your existing PC Refine key, model and dictionary with one paste:**
+**Bring your existing PC Refine key, model and prompts with one paste:**
 
 1. On the **PC pane tab where your working Refine settings live**, open **⚙ → Import settings**
    and copy its one-line export snippet. Open that same tab's DevTools Console (F12 → Console),
    paste/run the snippet, and copy the resulting JSON (the snippet copies it to the clipboard).
    Alternatively run this equivalent in that PC pane Console:
 
-   ```js
-   copy(JSON.stringify(Object.fromEntries(Object.keys(localStorage).filter(k=>k.startsWith('refine_')).map(k=>[k,localStorage.getItem(k)]))))
-   ```
+    ```js
+    copy(JSON.stringify(Object.fromEntries(Object.keys(localStorage).filter(k=>opcRefineResolver.isImportable(k)).map(k=>[k,localStorage.getItem(k)]))))
+    ```
 
 2. Transfer that JSON privately to your phone: **it contains your API key**. In `/m`, unfold
-   **Refine setup → Import settings JSON**, paste once and leave the field. It imports/persists
-   provider, API keys, model/model lists, thinking, **`refine_dictionary`** (include this for your
-   AP-ID/symbol spellings), and prompt overrides; cost and all `pane_*` entries are ignored.
-   It never rewrites an override you did not import. No confirmation is needed.
-3. Or enter the provider, key, model and dictionary directly in the same disclosure; fields
-   save when changed. With no saved choice the default is Anthropic `claude-opus-5-5`, medium
-   thinking, model-default output allowance. A rejected key can be replaced there without
-   clearing other settings. Reading and Send already work before any of this.
+    **Refine setup → Import settings JSON**, paste once and leave the field. It imports/persists
+    provider, API keys, model/model lists, thinking, the cost counter and prompt overrides; the
+    deprecated protected-terms list is no longer used and is quietly ignored; `pane_*` entries are
+    ignored. It never rewrites an override you did not import. No confirmation is needed.
+3. Or enter the provider, key and model directly in the same disclosure; fields
+    save when changed. With no saved choice the default is Anthropic `claude-opus-5-5`, medium
+    thinking, model-default output allowance — the same shared default as the desktop. A rejected key can be replaced there without
+    clearing other settings. Reading and Send already work before any of this.
 
 To switch off, use **Turn guarded remote access OFF** and the exact Serve-off command above.
 The remote switch covers the guarded APIs, not generic static files; it is not an all-path firewall.

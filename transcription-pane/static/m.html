@@ -235,15 +235,14 @@
         </div>
         <div id="m-setup" class="m-extra-panel" hidden>
           <p id="m-last-refine" hidden></p>
-          <p>Only Refine needs a key, saved in this browser. Reading and Send already work. Paste your PC settings below to bring your key, model and dictionary here.</p>
+          <p>Only Refine needs a key, saved in this browser. Reading and Send already work. Paste your PC settings below to bring your key, model and prompts here.</p>
           <label for="m-provider">Provider</label>
           <select id="m-provider"><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="deepinfra">DeepInfra</option></select>
           <label for="m-key">API key</label><input id="m-key" type="password" autocomplete="off">
           <label for="m-model">Refine model</label><input id="m-model" type="text" autocapitalize="none" spellcheck="false">
           <label for="m-thinking">Thinking</label><select id="m-thinking"><option>low</option><option selected>medium</option><option>high</option><option>xhigh</option><option>max</option></select>
           <label class="m-check" for="m-no-context"><input id="m-no-context" type="checkbox"> Refine without conversation context</label>
-          <p class="m-new-hint">On: Refine sends only the passage and your dictionary; What Refine sends still shows the full prompt, with no history.</p>
-          <label for="m-dictionary">Dictionary (JSON array of spellings)</label><textarea id="m-dictionary" rows="3" spellcheck="false"></textarea>
+          <p class="m-new-hint">On: Refine sends only the passage; What Refine sends still shows the full prompt, with no history.</p>
           <label for="m-import">Import settings JSON (contains your API key)</label><textarea id="m-import" rows="3" autocapitalize="none" spellcheck="false" placeholder="Paste the PC export; leaving this field imports it"></textarea>
           <!-- 🔊 Read Aloud settings (read-aloud.js settingsPanel mounts here; read only when opened). -->
           <div id="m-read-aloud-settings" data-read-aloud-settings></div>
@@ -323,6 +322,7 @@
   <script src="/diff-view.js"></script>
   <script src="/refine-defaults.js"></script>
   <script src="/refine-core.js"></script>
+  <script src="/refine-settings.js"></script>
   <!-- U59 native long-source admission only; live View opening remains a separate consumer. -->
   <script src="/read-aloud-doc.js"></script>
   <script src="/read-aloud.js"></script>

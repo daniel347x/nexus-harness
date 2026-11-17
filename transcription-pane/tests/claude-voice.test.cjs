@@ -48,18 +48,24 @@ test('native Refine uses reader exact main prose, freezes identity, verifies ful
 test('required native context HTTP/malformed/budget/identity/epoch/count/limit failures NEVER call provider or silently omit context',async()=>{
   for(const mode of ['http','malformed','budget','identity','epoch','bytes','oversize']) {
     const f=native(); f.box.value=' full original '; const original=f.box.value;
-    if(mode==='budget') { f.storage.set('refine_history_mode','budgeted'); f.storage.set('pane_context_kb','401'); }
+    // A valid 5 KiB budget, and a reply whose UTF-8 length exceeds it. An out-of-range saved
+    // budget is substituted, not refused (C56TCG §6); this mode trips only the over-budget clause.
+    let budgetUrl='';
+    if(mode==='budget') { f.storage.set('refine_history_mode','budgeted'); f.storage.set('pane_context_kb','5'); }
     f.setRead(async url=>{
       if(url.includes('/events?')) return wire({...f.t,status:'complete',targetInfo:f.t}); // only the required context fails
+      if(mode==='budget' && url.includes('/context?')) budgetUrl=url;
       if(mode==='http') return {ok:false,status:502,text:async()=>JSON.stringify({error:'outage'})};
       if(mode==='malformed') return {ok:true,text:async()=>'{'};
       if(mode==='oversize') return {ok:true,text:async()=> 'x'.repeat(8*1024*1024+1)};
       const ctx={...f.t,status:'stored',targetRevision:0,text:'prose',bytes:5,turns:1,users:1,readAt:Date.now()};
       if(mode==='identity') ctx.sessionRef=ref('X'); if(mode==='epoch') ctx.fileEpoch=ref('X'); if(mode==='bytes') ctx.bytes=0;
+      if(mode==='budget') { const text='x'.repeat(5*1024+1); ctx.text=text; ctx.bytes=Buffer.byteLength(text); }
       return wire(ctx);
     });
     await f.api.refine(); assert.equal(f.providers.length,0,mode); assert.equal(f.box.value,original,mode);
     assert.equal(f.api.readOriginals()[0].text,original); assert.match(f.el('status').textContent,/failed/);
+    if(mode==='budget') assert.equal(new URL(budgetUrl,'http://fixture').searchParams.get('budgetBytes'), String(5*1024), mode);
   }
 });
 
