@@ -10,10 +10,10 @@
   const until=async(fn,what)=>{for(const end=Date.now()+5000;Date.now()<end;await sleep(5))if(fn())return;throw Error(what+' did not settle');};
   try{
     const base=new URL('../static/',location.href),read=async n=>(await fetch(new URL(n,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
-    const names=['index.html','app.js','refine-defaults.js','refine-core.js','refine-view.js','sessions.html','sessions.js','sessions.css',
+    const names=['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','sessions.html','sessions.js','sessions.css',
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','marks.js','seen-latest.js','item-stars.js','note-editor.js',
       '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'];
-    const [html,app,defaults,core,refineView,hhtml,hjs,hcss,marked,purify,markdown,marks,seen,stars,note,records,previews]=await Promise.all(names.map(read));
+    const [html,app,defaults,core,refineSettings,refineView,hhtml,hjs,hcss,marked,purify,markdown,marks,seen,stars,note,records,previews]=await Promise.all(names.map(read));
     const uuid='33333333-3333-4333-8333-333333333333',SK='claude:cc-'+uuid;
     const A={sessionRef:'s1',uuid,executionId:'cc-'+uuid,source:'host',role:'Manager',realRole:'manager',generation:1,title:'Rounds fixture',lifecycle:'live',
       capabilities:{history:true,nativeInput:false,controls:false,subagents:false},scopes:[{scopeRef:'scope-1',label:'main'}]};
@@ -75,7 +75,7 @@
       window.BroadcastChannel=class{constructor(){inert.channels.push(this);}postMessage(data){for(const c of inert.channels)if(c!==this)queueMicrotask(()=>c.onmessage?.({data}));}close(){}};`;
     const scripts=xs=>xs.map(x=>'<script>'+safe(x)+'<\/script>').join('');
     const editor=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>scripts([mock('editor'),defaults,core,refineView,app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
+      .replace('</body>',()=>scripts([mock('editor'),defaults,core,refineSettings,refineView,app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
     const viewer=hhtml.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+hcss+'</style><link rel="stylesheet" href="'+new URL('note-editor.css',base)+'"></head>')
       .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>scripts([mock('viewer'),records,previews,marked,purify,markdown,note,marks,stars,seen,hjs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
     const frame=document.getElementById('pane');let w,d,inner,hw,hd,api;

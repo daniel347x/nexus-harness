@@ -9,9 +9,9 @@
   try {
     const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async(name,root=base)=>(await fetch(new URL(name,root))).text();
-    const [html,css,marked,purify,markdown,defaults,core,refineView,app,manifest,reading,previews,records,seenLatest,highlighter,diffView,diffCss,statusToastCss,statusToast,quotaHalt,accountsJS,accountsCSS,teamsCss,glareCss,managerJs,teamsJs,handleLinks,managerOrder]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,refineSettings,refineView,app,manifest,reading,previews,records,seenLatest,highlighter,diffView,diffCss,statusToastCss,statusToast,quotaHalt,accountsJS,accountsCSS,teamsCss,glareCss,managerJs,teamsJs,handleLinks,managerOrder]=await Promise.all([
       read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),
-      read('refine-defaults.js'),read('refine-core.js'),read('refine-view.js'),read('m.js'),read('m.webmanifest'),read('tool-reading.js'),
+      read('refine-defaults.js'),read('refine-core.js'),read('refine-settings.js'),read('refine-view.js'),read('m.js'),read('m.webmanifest'),read('tool-reading.js'),
       read('tool-preview-core.js',shared),read('tool-record-text.js',shared),read('seen-latest.js'),read('vendor/highlight.min.js'),
       read('diff-view.js'),read('diff-view.css'),read('status-toast.css'),read('status-toast.js'),read('quota-halt.js'),
       read('account-switch.js'),read('account-switch.css'),read('teams-break.css'),read('glare.css'),read('opencode-manager.js'),read('teams-break.js'),read('handle-links.js'),read('manager-order.js')]);
@@ -235,7 +235,7 @@
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+teamsCss+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+glareCss+'</style>'+(withDrafts?'<style>'+draftsCSS+'</style>':'')+'</head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'')
-        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,accountsJS,teamsJs,handleLinks,...(withDrafts?[draftsJS]:[]),app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,accountsJS,teamsJs,handleLinks,...(withDrafts?[draftsJS]:[]),app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);
       w=frame.contentWindow;d=w.document;api=phoneOcFixture.api;
       await until(()=>api&&!api.state.listBusy&&!api.state.pollBusy,'phone start');
