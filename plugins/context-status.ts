@@ -4,7 +4,8 @@
  * Gives agents MEASURED context-window self-knowledge (the D2 item, [ap:IA0TO3] / [ap:EZ6JGQ]):
  * tokens used, the true window, percent occupied, remaining headroom, and a verdict against a
  * TARGET that depends on the MODEL and on the ROLE. Called with NO arguments by everyone:
- *   - conductor / primary session → the model's `handoff` fraction (normally HANDOFF verdict)
+ *   - conductor → the model's `conductor` fraction (default max(0.70, handoff); HANDOFF verdict)
+ *   - primary session → the model's `handoff` fraction (HANDOFF verdict)
  *   - worker (a child session, or a session whose metadata.kind is seat | helper — oc_seat.py)
  *                                 → the model's `land_by` fraction (normally LAND verdict)
  * Target precedence: the `threshold` argument (an override, normally never passed) › the session's
@@ -29,15 +30,17 @@ const REGIME_DEFAULT_WINDOW = 1_000_000 // fallback only, used when the catalog 
 
 /**
  * Per-model context profiles: fractions of the TRUE window. One row per model family in the cast.
- *   handoff: where a conductor / primary session aims to stop dispatching and hand off (a fraction).
+ *   conductor: a Conductor's handoff target (optional; defaults to max(0.70, handoff)).
+ *   handoff: a primary session's handoff target (a fraction).
  *   land_by: where a worker aims to stop taking on new work and land (output or PARTIAL; a fraction).
  *   handoff_tokens / land_by_tokens: optional ABSOLUTE token targets instead of fractions (no row uses them
  *            now); the fraction is then worked out at run time against the window.
  *   window:  the real ceiling in tokens, when the catalog's is wrong (optional; prefer the config limit).
  *   note:    shown to the agent in the output, to explain an unusual target (optional).
- * GPT hands off at 0.65 and lands by 0.70: the readable-prose rule, its late reminder and medium
+ * GPT primary sessions hand off at 0.65 and workers land by 0.70: the readable-prose rule, its late reminder and medium
  * verbosity, not an earlier cutoff, are what keep its long-context prose readable. These are advice, not a hard limit
- * or a guarantee of readable output. Other models retain 0.60 / 0.65. xAI caps
+ * or a guarantee of readable output. Other primary/worker targets remain 0.60 / 0.65.
+ * Conductors target 0.70 unless the row's handoff is higher. xAI caps
  * Grok 4.x at 500K where it is still reliable, so Grok runs close to its window.
  * First match wins (regex on the model id, case-insensitive); the last row is the fallback
  * for a model with no row of its own.
@@ -45,26 +48,27 @@ const REGIME_DEFAULT_WINDOW = 1_000_000 // fallback only, used when the catalog 
  */
 // <context-profiles>
 const CONTEXT_PROFILE_DATA = [
-  { "name": "GPT-6 / GPT-6.1 (Astra, Sol, Luna)", "match": "gpt-(6|5\\.6)", "handoff": 0.65, "land_by": 0.70 },
-  { "name": "grok-4.x (window already cut at the reliable point)", "match": "grok-4", "window": 500000, "handoff": 0.9, "land_by": 0.9 },
-  { "name": "Claude Opus 5.5", "match": "claude-opus-5[-.]5", "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Claude Opus 5", "match": "claude-opus-5(?![-.]5)", "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Claude Fable 5.1", "match": "claude-fable-5[-.]1", "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Claude Fable 5.2", "match": "claude-fable-5[-.]2", "window": 1000000, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Claude Haiku 5.5", "match": "claude-haiku-5[-.]5", "handoff": 0.60, "land_by": 0.65 },
-  { "name": "DeepSeek V4.1", "match": "deepseek-v4\\.1", "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Gemini 3.8", "match": "gemini-3\\.8", "handoff": 0.60, "land_by": 0.65 },
-  { "name": "GLM-5.3", "match": "glm-5\\.3", "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Kimi K3", "match": "kimi-k3", "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Kimi K3.1 Pro (Kimi Code plan)", "match": "k3\\.1-pro", "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Qwen 3.8 Max", "match": "qwen3\\.8", "handoff": 0.60, "land_by": 0.65 },
-  { "name": "fallback (a model with no row of its own)", "match": ".*", "handoff": 0.60, "land_by": 0.65, "fallback": true }
+  { "name": "GPT-6 / GPT-6.1 (Astra, Sol, Luna)", "match": "gpt-(6|5\\.6)", "conductor": 0.70, "handoff": 0.65, "land_by": 0.70 },
+  { "name": "grok-4.x (window already cut at the reliable point)", "match": "grok-4", "window": 500000, "conductor": 0.9, "handoff": 0.9, "land_by": 0.9 },
+  { "name": "Claude Opus 5.5", "match": "claude-opus-5[-.]5", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Claude Opus 5", "match": "claude-opus-5(?![-.]5)", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Claude Fable 5.1", "match": "claude-fable-5[-.]1", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Claude Fable 5.2", "match": "claude-fable-5[-.]2", "window": 1000000, "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Claude Haiku 5.5", "match": "claude-haiku-5[-.]5", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "DeepSeek V4.1", "match": "deepseek-v4\\.1", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Gemini 3.8", "match": "gemini-3\\.8", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "GLM-5.3", "match": "glm-5\\.3", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Kimi K3", "match": "kimi-k3", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Kimi K3.1 Pro (Kimi Code plan)", "match": "k3\\.1-pro", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Qwen 3.8 Max", "match": "qwen3\\.8", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "fallback (a model with no row of its own)", "match": ".*", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65, "fallback": true }
 ]
 // </context-profiles>
 
 interface ContextProfile {
   name: string
   match: string
+  conductor?: number
   handoff?: number
   land_by?: number
   handoff_tokens?: number
@@ -74,11 +78,13 @@ interface ContextProfile {
   fallback?: boolean
 }
 
-/** A profile's two targets as fractions of THIS window: absolute token targets are divided by it. */
-function targetFractions(p: ContextProfile, window: number): { handoff: number; land_by: number } {
+/** Role targets as fractions of THIS window; a missing Conductor target follows max(0.70, handoff). */
+function targetFractions(p: ContextProfile, window: number): { conductor: number; handoff: number; land_by: number } {
   const w = Math.max(1, window)
+  const handoff = p.handoff_tokens ? p.handoff_tokens / w : (p.handoff ?? 0.60)
   return {
-    handoff: p.handoff_tokens ? p.handoff_tokens / w : (p.handoff ?? 0.60),
+    conductor: p.conductor ?? Math.max(0.70, handoff),
+    handoff,
     land_by: p.land_by_tokens ? p.land_by_tokens / w : (p.land_by ?? 0.65),
   }
 }
@@ -132,7 +138,7 @@ function clockReading() {
 //   role=ContextStatusPlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Reports measured occupancy and advisory role targets from the shared table beside a current UTC and New York clock; explicit launch and argument overrides remain authoritative.,
+//   comment=Reports measured occupancy with distinct Conductor primary and worker targets from the shared table beside current UTC and New York clocks; explicit launch and argument overrides remain authoritative.,
 // ]
 const ContextStatusPlugin = {
   id: "opencode-companion.context-status",
@@ -193,14 +199,14 @@ const ContextStatusPlugin = {
           const providerID = String(last?.model?.providerID ?? session?.model?.providerID ?? "")
           const modelID = String(last?.model?.id ?? session?.model?.id ?? "")
 
-          // Role: a child session (parentID set) is a dispatched worker; otherwise conductor/primary.
-          // A seat (a top-level fork that fills a conductor's socket) or a helper is a worker too:
-          // oc_seat.py stamps metadata.kind on it.
-          const seatKind = String(session?.metadata?.kind ?? "")
-          const isWorker = Boolean(session?.parentID) || seatKind === "seat" || seatKind === "helper"
-          const role = isWorker ? "worker" : "conductor/primary"
-          const profile = resolveProfile(modelID)
-          if (profile.fallback) warnings.push(`no profile for model '${modelID}': using the fallback 60% / 65%`)
+           // Workers keep their landing profile even if their fork inherited a Conductor agent.
+           // oc_launch stamps kind=conductor; the agent also identifies legacy unstamped Conductors.
+           const seatKind = String(session?.metadata?.kind ?? "")
+           const isWorker = Boolean(session?.parentID) || seatKind === "seat" || seatKind === "helper"
+           const isConductor = !isWorker && (seatKind === "conductor" || context.agent === "conductor" || session?.agent === "conductor")
+           const role = isWorker ? "worker" : isConductor ? "conductor" : "primary"
+           const profile = resolveProfile(modelID)
+           if (profile.fallback) warnings.push(`no profile for model '${modelID}': using the fallback role targets`)
 
           // 3. Window: override > profile window > catalog (input budget, else context window) > regime default
           let window = 0
@@ -250,13 +256,14 @@ const ContextStatusPlugin = {
           const explicit = typeof args.threshold === "number" && args.threshold > 0 && args.threshold <= 1
           const stamped = Number(session?.metadata?.context_target)
           const hasStamp = Number.isFinite(stamped) && stamped > 0 && stamped <= 1
-          const threshold = explicit ? (args.threshold as number) : hasStamp ? stamped : isWorker ? fractions.land_by : fractions.handoff
-          const tokenTarget = isWorker ? profile.land_by_tokens : profile.handoff_tokens
+           const targetKey = isWorker ? "land_by" : isConductor ? "conductor" : "handoff"
+           const threshold = explicit ? (args.threshold as number) : hasStamp ? stamped : fractions[targetKey]
+           const tokenTarget = isWorker ? profile.land_by_tokens : isConductor ? undefined : profile.handoff_tokens
           const thresholdSource = explicit
             ? "threshold(arg)"
             : hasStamp
               ? "set for this session at launch (metadata.context_target)"
-              : `model profile '${profile.name}' — ${isWorker ? "land_by" : "handoff"}` +
+               : `model profile '${profile.name}' — ${targetKey}` +
                 (tokenTarget ? ` = ${n(tokenTarget)} tokens of the ${n(window)} window` : "")
 
           // 4. Threshold arithmetic against the TRUE window, with NO output reserve ([ap:EZ6JGQ]).
@@ -286,7 +293,7 @@ const ContextStatusPlugin = {
             `window: ${n(effectiveWindow)} — true window, no output reserve applied` +
               (contextLimit && contextLimit !== effectiveWindow ? ` (context window ${n(contextLimit)})` : "") +
               (outputLimit ? ` (model output ceiling ${n(outputLimit)}, informational only)` : ""),
-            `role: ${role} · model profile: ${profile.name} (handoff ${(fractions.handoff * 100).toFixed(0)}% · land_by ${(fractions.land_by * 100).toFixed(0)}%` +
+             `role: ${role} · model profile: ${profile.name} (conductor ${(fractions.conductor * 100).toFixed(0)}% · handoff ${(fractions.handoff * 100).toFixed(0)}% · land_by ${(fractions.land_by * 100).toFixed(0)}%` +
               (profile.handoff_tokens ? ` = ${n(profile.handoff_tokens)} · ${n(profile.land_by_tokens ?? 0)} tokens` : "") +
               ")",
             `occupancy: ${(pct * 100).toFixed(1)}% · your target: ${(threshold * 100).toFixed(0)}% (${n(thresholdTokens)} tokens) · source: ${thresholdSource}`,
@@ -314,7 +321,7 @@ const ContextStatusPlugin = {
               usedTokens,
               percentUsed: Number(pct.toFixed(4)),
               role,
-              profile: { name: profile.name, handoff: fractions.handoff, land_by: fractions.land_by, handoff_tokens: profile.handoff_tokens ?? null, land_by_tokens: profile.land_by_tokens ?? null },
+               profile: { name: profile.name, conductor: fractions.conductor, handoff: fractions.handoff, land_by: fractions.land_by, handoff_tokens: profile.handoff_tokens ?? null, land_by_tokens: profile.land_by_tokens ?? null },
               threshold,
               thresholdSource,
               thresholdTokens,

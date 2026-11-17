@@ -87,11 +87,11 @@ def unavailable(record, state, reason, provenance=None, *, now=None):
 #   id=opc@previous_call_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reports completed-call input and as-of age beside a separate current UTC and New York clock; shared role targets stay advisory and occupancy is never cumulative or exact tool-time.,
+#   comment=Reports completed-call input and as-of age beside current UTC and New York clocks; distinguishes Conductor primary and worker targets from the live table while launch overrides remain authoritative.,
 # ]
 def previous_call_report(record, usage, measured_at, window=None, source='native assistant usage', now=None):
-    """Present historical usage and a separate current clock on both observation surfaces."""
-    from oc_common import context_profile, profile_target
+    """Present historical usage, a separate current clock and the live role target on both surfaces."""
+    from oc_common import context_profile, context_role, profile_target
     now = time.time() if now is None else now
     used = input_tokens(usage)
     if used is None:
@@ -103,17 +103,19 @@ def previous_call_report(record, usage, measured_at, window=None, source='native
     label = f'measured: as of the previous model call ({as_of or "timestamp unavailable"}, {age_label})'
     model = record.get('context_model') or (record.get('controls_effective') or {}).get('model') or record.get('actual_model')
     profile = context_profile(model or '')
-    worker = record.get('role') in ('worker', 'helper', 'base')
+    role = context_role(record)
+    worker = role == 'worker'
     window = window if type(window) is int and window > 0 else None
     target = None
     advice = 'Measured input available; native window not yet available. Use the as-of number under supervision.'
     if window is not None:
         override = validate_target(record.get('context_target'))
-        fraction = override if override is not None else profile_target(profile, window, worker=worker)
+        fraction = override if override is not None else profile_target(profile, window, role=role)
         target_tokens = math.floor(window * fraction + .5)
         crossed = used >= target_tokens
         target = {'fraction': fraction, 'tokens': target_tokens, 'crossed': crossed,
-            'source': 'launch context_target' if override is not None else 'profile land_by' if worker else 'profile handoff',
+            'source': 'launch context_target' if override is not None else 'profile land_by' if worker else
+                      'profile conductor' if role == 'conductor' else 'profile handoff',
             'headroom_tokens': max(0, target_tokens-used)}
         action = 'LAND' if worker else 'HANDOFF'
         advice = (f'{action}: take on no new work; finish the current thing, then write output/PARTIAL.'
@@ -121,7 +123,7 @@ def previous_call_report(record, usage, measured_at, window=None, source='native
     return {'ok': True, 'state': 'measured', 'execution_id': record.get('execution_id'),
         'generation': record.get('generation'), 'role': record.get('role'), 'model': model,
         'clock': clock_reading(now),
-        'profile_role': 'worker' if worker else 'primary', 'profile': profile,
+        'profile_role': role, 'profile': profile,
         'profile_authority': 'plugins/context-status.ts via oc_common.context_profile/profile_target',
         'profile_fallback': bool(profile.get('fallback')), 'occupancy_tokens': used,
         'window_tokens': window, 'fraction_used': used/window if window else None,

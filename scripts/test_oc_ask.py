@@ -233,6 +233,50 @@ def test_the_context_guard_warns_at_handoff_and_refuses_at_land_by_unless_forced
     assert run(capsys, "cc-1", "--file", claude.question, "--no-record")[0] == 0
 
 
+@pytest.mark.parametrize("backend", ["claude", "opencode"])
+@pytest.mark.parametrize("role,expected", [("conductor", .70), ("primary", .65), ("worker", .65)])
+def test_context_reading_uses_the_targets_role_on_both_backends(monkeypatch, backend, role, expected):
+    import oc_seat
+    session = {"metadata": {"kind": {"conductor": "conductor", "primary": "primary", "worker": "seat"}[role]}}
+    if backend == "claude":
+        report = {"ok": True, "occupancy_tokens": 660000, "window_tokens": 1000000,
+                  "profile_role": role, "model": "claude-opus-5-5"}
+        reading = oc_ask.context_reading(report=report)
+    else:
+        monkeypatch.setattr(oc_seat, "seat_context", lambda *a, **k: (660000, 1000000, .65))
+        reading = oc_ask.context_reading(messages=[], model={"id": "claude-opus-5-5"}, session=session)
+    assert reading["land_by"] == expected
+    if role == "conductor":
+        assert reading["handoff"] == .70
+        oc_ask.context_guard("sid", reading)  # 66% is not past a Conductor's line
+    else:
+        assert reading["handoff"] == .60
+        with pytest.raises(oc_ask.Refused):
+            oc_ask.context_guard("sid", reading)
+
+
+@pytest.mark.parametrize("target", [.40, .60, .75])
+def test_question_guard_keeps_a_conductors_explicit_stamp(monkeypatch, target):
+    import oc_seat
+    report = {"ok": True, "occupancy_tokens": 650000, "window_tokens": 1000000,
+              "role": "conductor", "model": "claude-opus-5-5",
+              "target": {"fraction": target, "source": "launch context_target"}}
+    native = oc_ask.context_reading(report=report)
+    monkeypatch.setattr(oc_seat, "seat_context", lambda *a, **k: (650000, 1000000, .65))
+    opened = oc_ask.context_reading(messages=[], model={"id": "claude-opus-5-5"},
+                                  session={"metadata": {"kind": "conductor", "context_target": target}})
+    for reading in (native, opened):
+        assert reading["handoff"] == reading["land_by"] == target
+
+
+def test_conductor_question_guard_keeps_groks_cut_window(monkeypatch):
+    import oc_seat
+    monkeypatch.setattr(oc_seat, "seat_context", lambda *a, **k: (400000, 500000, .90))
+    reading = oc_ask.context_reading(messages=[], model={"id": "grok-4.7"},
+                                   session={"metadata": {"kind": "conductor"}})
+    assert reading == {"used": 400000, "window": 500000, "handoff": .90, "land_by": .90}
+
+
 def test_not_yet_rewaits_on_the_same_receipt_and_never_resends(claude, capsys):
     claude.receipts["m1"] = {"status": "acknowledged", "acknowledged": True, "completed": False, "results": []}
     code, out = run(capsys, "cc-1", "--file", claude.question, "--max", 0)
