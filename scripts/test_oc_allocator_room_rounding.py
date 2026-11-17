@@ -1,6 +1,7 @@
 """Whole-seat targets yield without changing native limits, buckets or feasible answers."""
 import copy
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -192,3 +193,26 @@ def test_shared_physical_room_keeps_the_earlier_rank_running():
     assert "waits by rank" in other["why"]
     assert "[ap:WHOLE]" not in answer["solver"]["forced_activity_yields"]
     assert answer["solver"]["forced_activity_yields"]["[ap:OTHER]"]["plan"]["to"] == 0
+
+
+@solver
+@pytest.mark.parametrize("later_phase", ["expiry", "ties (folded)"])
+def test_later_criterion_failure_is_not_a_plan_room_failure(monkeypatch, later_phase):
+    """A failed optional tie must not reopen an already accepted native answer."""
+    calls = []
+    result = SimpleNamespace(
+        termination="Infeasible", required_accepted=later_phase == "ties (folded)",
+        phases=[{"name": "buckets", "termination": "Optimal"},
+                {"name": later_phase, "termination": "Infeasible"}],
+        seconds={}, cuts=0)
+
+    def ordered(model, _deadline, **_kwargs):
+        calls.append(model)
+        return result
+
+    monkeypatch.setattr(plan, "_ordered_solve", ordered)
+    model, returned, _timing = plan._stage(
+        rounding_problem(), time.perf_counter() + 10, relaxed=False, first_room={})
+    assert returned is result
+    assert len(calls) == 1
+    assert not hasattr(model, "room_rounding")
