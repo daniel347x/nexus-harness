@@ -334,7 +334,7 @@ def chatgpt_same_plan_priors(prices, windows, programs=None):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins native list-price fallbacks without changing finite cells; records unpriced candidates for one selected-fleet note and emits the unmeasured in-flight count once while capped standing bookings remain intact.,
+#   comment=Joins native prices and raw flights then applies demand once per adapted copy before standing costs; absent sections preserve bytes and capped standing bookings remain intact.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -356,6 +356,8 @@ def build_problem(windows, programs, prices, state, now):
     spread, visibly unmeasured. Missing prices never remove an admitted seat.
     Candidate price gaps carry identities for the cockpit's selected-fleet
     count; an unknown in-flight count is one fleet fact, not a per-program fact.
+    Demand adapts only this call's copies, after raw flights and before standing
+    costs, so commitments and every reader share the same applied figures.
     """
     prices = chatgpt_same_plan_priors(prices, windows, programs)
     cfg = defaults(programs)
@@ -584,8 +586,6 @@ def build_problem(windows, programs, prices, state, now):
     # observed legs still landing are different native-unit commitments.
     # A missing or unmeasured cell is explicit, never a reason to pause.
     period_hours = (periods[0]["end"] - now) / 3600
-    current_costs = {p["key"]: cost_profile(p, p["current"], adapted, period_hours, trusted=True)
-                     for p in rows if p["state"] == "running"}
     flying, unknown_flights = {}, set()
     by_root = {root: p for p in rows for root in (p["key"], p.get("program")) if root}
     for session in prices.get("running", {}).get("sessions", []):
@@ -614,6 +614,13 @@ def build_problem(windows, programs, prices, state, now):
                 continue
             high = cell["p90"] if number(cell.get("p90")) else cell["mean"]
             flying.setdefault((p["key"], w["id"]), []).append((cell["mean"] * remaining, high * remaining))
+    for p in rows:
+        if "demand" in p:
+            importlib.import_module("oc_allocator_demand").adapt(
+                p, prices.get("demand", {}).get(p["key"]), now=now,
+                first_period_hours=period_hours, windows=adapted)
+    current_costs = {p["key"]: cost_profile(p, p["current"], adapted, period_hours, trusted=True)
+                     for p in rows if p["state"] == "running"}
     for w in adapted:
         for field, parts in (
                 ("committed_p90", [costs[w["id"]] for costs in current_costs.values() if w["id"] in costs]),

@@ -1,0 +1,10 @@
+{
+  "schema": "program-demand/1",
+  "source": "stage_configuration",
+  "shape": "full",
+  "cadence": "daily",
+  "lines_possible": null,
+  "work_left": null,
+  "prior": {"d": 0.041666666666666664, "d90": 0.16666666666666666, "conductor": 0.3, "label": "stated"},
+  "constants": {"burst_floor_hours": 2.25, "burst_window_hours": 6, "conductor_min": 0.1, "support_min": 0.01, "duty_min": 0.01}
+}
