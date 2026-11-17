@@ -95,7 +95,7 @@ def freeze(args):
         "schema": "allocator-stability-manifest/1",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "allocator_commit": commit, "allocator_tree": tree,
-        "runner_commit": git(args.repo, "rev-parse", "HEAD").decode().strip(),
+        "runner_commit": git(Path(__file__).resolve().parents[2], "rev-parse", "HEAD").decode().strip(),
         "runner_files": {p.name: file_hash(p) for p in Path(__file__).parent.glob("*.py")},
         "source_looks": str(looks), "inventory_cut": entries[-1]["tag"],
         "demand": args.demand, "variants": args.variants.split(",") if args.variants else [],
