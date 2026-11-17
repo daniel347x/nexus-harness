@@ -512,6 +512,7 @@ async def publish(wf, file, configured=None):
 
 
 async def _run(args):
+    """Run one slow-path command and receipt, including an explicit pin off."""
     if args.verb == "settings":
         settings(args.ladders, args.queue, args.cockpit_node)
         print("Allocator settings saved.")
@@ -544,8 +545,8 @@ async def _run(args):
             changed = await never(wf, args.seat, args.target)
         else:
             changed = await set(wf, args.program, args.key, args.value)
-        words = " ".join(str(getattr(args, k)) for k in ("program", "ladder", "seat", "target", "key", "value", "lines")
-                         if hasattr(args, k))
+        words = " ".join(str(getattr(args, k)) for k in ("program", "ladder", "off", "seat", "target", "key", "value", "lines")
+                         if getattr(args, k, None) is not None)
         print(f"{args.verb} {words}: {'changed' if changed else 'already as requested'}.")
         return 0
 

@@ -201,11 +201,83 @@ def test_missing_designation_is_reported_not_inferred(statements, agents):
     assert any("No rules.deciding_ladders" in note for note in p["notes"])
 
 
-def test_empty_policy_block_owns_defaults_over_queue_words(statements, agents):
+def test_empty_policy_block_inherits_each_queue_label(statements, agents):
     statements["queue"]["entries"][0].update(care="open", **{"class": "background"})
     statements["programs"]["[ap:P]"].update(policy={}, policy_present=True)
     p = run(statements, agents)["programs"][0]
-    assert p["care"] == "strict" and p["class"] == "ordinary"
+    assert p["care"] == "open" and p["class"] == "background"
+
+
+@pytest.mark.parametrize(("policy", "labels", "expected"), [
+    ({"hold_lines": 2}, {"class": "important", "care": "flexible"}, ("important", "flexible")),
+    ({"class": "critical"}, {"class": "background", "care": "open"}, ("critical", "open")),
+    ({"care": "careful"}, {"class": "background", "care": "open"}, ("background", "careful")),
+    ({"exceptions": {"judges": {"care": "strict"}}}, {}, ("ordinary", "strict")),
+    ({}, {"class": "important"}, ("important", "strict")),
+    ({}, {"care": "open"}, ("ordinary", "open")),
+    ({"class": "critical", "care": "careful"}, {"class": "background", "care": "open"}, ("critical", "careful")),
+])
+def test_policy_labels_inherit_per_key(statements, agents, policy, labels, expected):
+    statements["queue"]["entries"][0].update(labels)
+    statements["programs"]["[ap:P]"].update(policy=policy, policy_present=True)
+    before = copy.deepcopy(statements)
+    p = run(statements, agents)["programs"][0]
+    assert (p["class"], p["care"]) == expected
+    assert p["share"] == compile.LANGUAGE["classes"][expected[0]]["share"]
+    assert p["patience_hours"] == compile.LANGUAGE["classes"][expected[0]]["patience_hours"]
+    assert statements == before
+
+
+@pytest.mark.parametrize("key", ["class", "care"])
+def test_explicit_invalid_root_label_is_not_hidden_by_queue_fallback(statements, agents, key):
+    statements["queue"]["entries"][0].update({"class": "background", "care": "open"})
+    statements["programs"]["[ap:P]"].update(policy={key: None}, policy_present=True)
+    with pytest.raises(ValueError, match=rf"policy\.{key}"):
+        run(statements, agents)
+
+
+@pytest.mark.parametrize(("exception", "company", "expected_notes"), [
+    ({"only": ["grok"]}, False, 1),
+    ({"only": ["grok"], "care": 8}, False, 1),
+    ({"only": ["grok"], "care": "open"}, False, 0),
+    ({"only": ["sol", "grok"]}, False, 0),
+    ({"only": []}, False, 0),
+    ({"only": ["missing-seat"]}, False, 0),
+    ({"only": ["sol"], "never": ["sol"]}, False, 0),
+    ({"only": ["glm"]}, True, 0),
+    ({"only": ["grok"], "care": "strict"}, False, 0),
+])
+def test_care_empty_list_note_is_specific_to_its_cause(statements, agents, exception, company, expected_notes):
+    data = statements["programs"]["[ap:P]"]
+    data.update(company_facing=company)
+    data["policy"]["exceptions"] = {"builders": exception}
+    p = run(statements, agents)["programs"][0]
+    notes = [note for note in p["notes"] if "empties the named only list" in note]
+    assert len(notes) == expected_notes
+    if expected_notes:
+        assert notes == [
+            f"fixture ([ap:P].builders): care {p['ladders']['builders']['care']} "
+            f"(importance {p['ladders']['builders']['importance']}) empties the named only list [\"grok\"]."
+        ]
+        assert seats(p) == []
+
+
+def test_care_empty_role_list_note_names_the_role_and_effective_care(statements, agents):
+    statements["programs"]["[ap:P]"]["policy"].update(
+        care="open", exceptions={"implementer": {"only": ["grok"], "care": "careful"}})
+    p = run(statements, agents)["programs"][0]
+    assert p["notes"] == [
+        'fixture ([ap:P].implementer): care careful (importance 8) empties the named only list ["grok"].'
+    ]
+    assert p["role_overrides"]["implementer"]["seats"] == []
+    assert len(seats(p)) == 3
+
+
+def test_care_empty_note_does_not_blame_care_for_a_never_rating(statements, agents):
+    statements["ladders"]["block"]["seat_ladders"]["builders"]["ratings"] = {"grok": 10}
+    statements["programs"]["[ap:P]"]["policy"]["exceptions"] = {"builders": {"only": ["grok"]}}
+    p = run(statements, agents)["programs"][0]
+    assert seats(p) == [] and p["notes"] == []
 
 
 def test_unknown_ladder_key_is_recorded_as_text(statements, agents):

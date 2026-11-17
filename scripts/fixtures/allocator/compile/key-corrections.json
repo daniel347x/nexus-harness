@@ -1,0 +1,48 @@
+{
+  "description": "Offline correction and compile seam fixtures reduced from walkthrough glitches 1, 7 and 19; no live note is read or written.",
+  "agents": {
+    "astra-max": "openai/gpt-astra#max",
+    "fable52-max": "anthropic/claude-fable-5-2#max",
+    "opus55-max": "anthropic/claude-opus-5-5#max"
+  },
+  "ladders": {
+    "seat_ladders": {
+      "findings": {"preferred": ["astra-max"]},
+      "deciding": {"preferred": ["opus55-max"], "last_resort": ["fable52-max"]}
+    },
+    "roles": {"findings auditor": "findings", "adjudicator": "deciding"},
+    "rules": {"deciding_ladders": ["deciding"]},
+    "audit_levels": {"preferred": "thorough", "acceptable": "standard", "last_resort": "light"}
+  },
+  "cases": [
+    {
+      "name": "OpenCode stall keeps its queue labels through pin and off",
+      "words": "OpenCode stall",
+      "queue": {"class": "background", "care": "open"},
+      "note": "A full program.\n```yaml\nprogram_interface: {schema_version: 1}\n```\n",
+      "steps": [
+        {"args": ["pin", "p", "findings"], "policy": {"exceptions": {"findings": {"care": "strict"}}}, "class": "background", "care": "open"},
+        {"args": ["pin", "p", "findings", "off"], "policy": {"exceptions": {"findings": null}}, "class": "background", "care": "open"},
+        {"args": ["set", "p", "care", "careful"], "policy": {"exceptions": {"findings": null}, "care": "careful"}, "class": "background", "care": "careful"}
+      ]
+    },
+    {
+      "name": "Daemon fixes keeps its queue labels through a hold",
+      "words": "Daemon fixes",
+      "queue": {"class": "important", "care": "flexible"},
+      "note": "A full program.\n",
+      "steps": [
+        {"args": ["hold", "p", "2"], "policy": {"hold_lines": 2}, "class": "important", "care": "flexible"}
+      ]
+    },
+    {
+      "name": "A root class wins without discarding queue care",
+      "words": "Root class fixture",
+      "queue": {"class": "background", "care": "open"},
+      "note": "Before.\n```yaml\npolicy:\n  class: critical # Dan's root choice\n```\nAfter.\n",
+      "steps": [
+        {"args": ["pin", "p", "findings"], "policy": {"class": "critical", "exceptions": {"findings": {"care": "strict"}}}, "class": "critical", "care": "open"}
+      ]
+    }
+  ]
+}
