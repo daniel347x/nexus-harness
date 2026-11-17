@@ -16,6 +16,20 @@
     const encoded=typeof Buffer==='function'?Buffer.from(text,'utf8').toString('base64'):btoa(text);
     return 'r1.'+encoded.replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
   };
+  // Fixture wire encoding for Refine's frozen-context pin (execution, generation, epoch, boundary, revision),
+  // the same tuple claude_live.py mints into leafRef/contextIdentity; decodable so a pin read can re-derive it.
+  const tokenOf=value=>{
+    const text=JSON.stringify(value);
+    const encoded=typeof Buffer==='function'?Buffer.from(text,'utf8').toString('base64'):btoa(text);
+    return encoded.replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+  };
+  const tokenJson=ref=>{
+    try {
+      const b64=String(ref).replace(/-/g,'+').replace(/_/g,'/');
+      const text=typeof Buffer==='function'?Buffer.from(b64,'base64').toString('utf8'):atob(b64);
+      return JSON.parse(text);
+    } catch (_) { return null; }
+  };
 
   // @beacon[
   //   id=opc-pane-tests@makeClock,
@@ -198,9 +212,56 @@
       ['host-stored','host-replay'].includes(f.source) && (!q.sessionRef || q.sessionRef === f.descriptor.sessionRef) && (!q.executionId || q.executionId === f.descriptor.executionId));
     const protocol = (request,rule) => {
       const {path,query:q,method,body} = request, f = request.source && datasets.get(request.source);
+      if (path === '/api/claude/context') {
+        // Refine's frozen context read (claude_live.py context@3256): freezes the eligible prose, mints the
+        // leaf/fileEpoch/contextIdentity pin over this read's own tuple, and answers 'stored'.
+        const host=f || [...datasets.values()].find(x=>x.source==='host-stored');
+        const d=host?.descriptor;
+        if (!d || d.backend !== 'claude' || q.targetRef !== d.targetRef)
+          return response(env('claude',{status:'stale',error:'host handle expired; reselect'}),409);
+        const prose=host.events.filter(e=>e.text&&!e.isMeta&&(e.kind==='user'||e.kind==='assistant'));
+        const text=prose.map(e=>'['+(e.kind==='user'?'USER':'ASSISTANT')+']\n'+e.text).join('\n\n');
+        const tuple=[d.executionId,d.generation,host.epoch,host.events.length,host.revision];
+        return response(env('claude',{targetRef:q.targetRef,targetRevision:Number(q.targetRevision),storeRef:d.storeRef,
+          sessionRef:d.sessionRef,scopeRef:d.scopeRef,leafRef:'leaf.'+tokenOf(tuple),fileEpoch:host.epoch,leafUuid:null,
+          indexRevision:host.revision,executionId:d.executionId,generation:d.generation,source:'host',rowSource:'host',
+          authority:'live',archived:false,contextIdentity:'ctx.'+tokenOf(tuple),text,bytes:bytes(text),
+          turns:prose.length,users:prose.filter(e=>e.kind==='user').length,historyMode:q.historyMode||'budgeted',
+          historyBoundaries:[],readAt:stamp()/1000,exclusions:[],status:'stored'}));
+      }
       if (/^\/api\/(?:claude|opencode|history)\/events$/.test(path)) {
         if (!f) return response(env(path.includes('history')?'history':path.includes('opencode')?'opencode':'claude',{status:'missing',error:'fixture conversation missing'}),404);
         const d=f.descriptor;
+        if (q.targetRef) {
+          // A host targetRef read is the session's authority plus Refine's optional frozen pin, never mixed
+          // with session/scope (claude_live.py events@2447, _get_target@1840, target_info@2866): the pin's
+          // tuple is re-derived from the leaf token, so append-only growth keeps the identity while a replaced
+          // generation or epoch refuses with the real codes, and a handle a restart re-issued answers 409 stale.
+          if (q.sessionRef || q.scopeRef) return response(env(d.backend,{status:'schema',error:'mixed addressing forms'}),400);
+          if (d.backend !== 'claude' || q.targetRef !== d.targetRef)
+            return response(env('claude',{status:'stale',error:'host handle expired; reselect'}),409);
+          let tuple=null;
+          if (q.leafRef) {
+            tuple=tokenJson(String(q.leafRef).replace(/^leaf\./,''));
+            if (!tuple || tuple[0] !== d.executionId)
+              return response(env('claude',{status:'stale-epoch',error:'host frozen path identity changed; reselect'}),409);
+            if (tuple[1] !== d.generation)
+              return response(env('claude',{status:'stale-generation',error:'host process generation replaced; reselect'}),409);
+            if (String(tuple[2]) !== f.epoch)
+              return response(env('claude',{status:'stale-epoch',error:'host epoch changed; reselect'}),409);
+          }
+          if (q.fileEpoch && q.fileEpoch !== f.epoch)
+            return response(env('claude',{status:'stale-epoch',error:'host epoch changed; reselect'}),409);
+          const tail=Math.max(0,f.events.length-100), events=clone(f.events.slice(tail));
+          const info={schemaVersion:1,backend:'claude',source:d.source,role:d.role,uuid:d.uuid,scope:'main',
+            executionId:d.executionId,generation:d.generation,targetRef:q.targetRef,storeRef:d.storeRef,
+            sessionRef:d.sessionRef,scopeRef:d.scopeRef,fileEpoch:f.epoch,leafUuid:null,title:d.title,
+            cwd:d.cwd,capabilities:d.capabilities,lifecycle:d.lifecycle,
+            ...(tuple?{leafRef:q.leafRef,contextIdentity:'ctx.'+tokenOf(tuple)}:{})};
+          return response(env('claude',{...info,events,eventUpdates:[],summaryUpdates:[],branches:[],traces:[],diagnostics:[],
+            change:'snapshot',hasMore:false,nextCursor:null,deltaCursor:cursor(f,f.events.length,'delta'),rowsAhead:false,
+            liveState:{native_session_state:'idle',primary_turn_open:false},busy:false,targetInfo:info}));
+        }
         if (q.fileEpoch && q.fileEpoch !== f.epoch) return response(env(d.backend,{status:'stale-epoch',error:'fixture epoch renewed'}),409);
         const c=q.cursor && cursors.get(q.cursor);
         if (q.cursor && (!c || c.source !== f.source || c.epoch !== f.epoch)) return response(env(d.backend,{status:'stale',error:'fixture cursor renewed'}),409);
@@ -339,6 +400,13 @@
         f.revision++; f.epoch=epoch || 'fixture_epoch_'+source.replaceAll('-','_')+'_'+f.revision;
         if (generation !== undefined) f.descriptor.generation=generation;
         return clone({source,epoch:f.epoch,generation:f.descriptor.generation,revision:f.revision});
+      },
+      restart(source) {
+        // A pane-server restart (README@164): every handle is re-issued. Same execution and process
+        // generation — the host keeps the sessions — but a fresh targetRef the old pins cannot name.
+        const f=datasets.get(source); if (!f) throw Error('fixture source missing');
+        f.revision++; f.descriptor.targetRef=('fixture_target_restart_'+f.revision).padEnd(32,'r');
+        return clone({source,targetRef:f.descriptor.targetRef,generation:f.descriptor.generation,epoch:f.epoch});
       },
       change(source,{insert=[],remove=[],finalize=[]}={}) {
         const f=datasets.get(source); if (!f) throw Error('fixture source missing');
