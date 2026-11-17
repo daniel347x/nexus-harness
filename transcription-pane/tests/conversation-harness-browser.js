@@ -403,7 +403,7 @@
   //   id=opc-pane-tests@measureCapturedReadOperations,
   //   slice_labels=opc-pane,opc-conversation,opc-rounds,opc-marks,
   //   kind=ast,
-  //   comment=Actual-shell MN6 schedule: a 2001-key captured round-reads setMany whose first committed chunk is held, a disjoint second-tab marks.set and an unrelated held inert Refine beside a switch to a Manager B, then owner-bound receipt Undo from B; a later host generation renewal while a chunk is held proves the remaining chunk and a marks refresh, and a pane remount observes committed marks while explicitly not reusing the destroyed page receipt.,
+  //   comment=Actual-shell MN6 schedule: a 2001-key captured round-reads setMany whose first committed chunk is held, a disjoint second-tab marks.set and an unrelated held inert Refine beside a switch to a Manager B, then owner-bound receipt Undo from B; releasing that Refine saves the unrelated note through the ordinary setter on the captured wire (text, the base the buffer began from, operationId), leaving marks and B shards unchanged; a later host generation renewal while a chunk is held proves the remaining chunk and a marks refresh, and a pane remount observes committed marks while explicitly not reusing the destroyed page receipt.,
   // ]
   async function measureCapturedReadOperations(){
     const fixtures=H.SOURCES.map(source=>H.makeScaleFixture({source,rows:120})),library=await H.makeLibraryFixture({count:8,fixture:fixtures[0]}),
@@ -520,12 +520,16 @@
         phoneStore.explicit(absentKey)===null&&phoneStore.explicit(independentKey)?.read===true);
       window.conversationFixtureEvidence.phase='captured-read-operations:release-refine';
       const marksBeforeRefine=JSON.stringify({shard:shardSummary(),b:bPaint()});
+      const noteBeforeRelease=reader.library.entries[noteKey]?.note ?? null;
       reader.release('mn6-refine');
       await until(()=>reader.library.entries[noteKey].note===refined,'MN6 actual note save after inert Refine',6000);
       await sleep(10);
       const notePosts=reader.requests.filter(r=>r.method==='POST'&&r.path==='/api/item-stars'&&r.body?.key===noteKey);
+      const posted=notePosts.at(-1)?.body;
+      // U05 wire, not legacy {note}: the last setter POST for this key carries the refined words as text, the base this buffer began from, and an operationId.
       check('MN6 the released inert Refine saves the unrelated actual note through its ordinary setter',reader.library.entries[noteKey].note===refined&&
-        notePosts.at(-1)?.body?.note===refined);
+        posted?.key===noteKey&&posted.text===refined&&posted.base===noteBeforeRelease&&
+        typeof posted.operationId==='string'&&posted.operationId.length>0&&!Object.hasOwn(posted,'note'));
       check('MN6 the unrelated note save leaves every mark unchanged and writes no B shard',marksBeforeRefine===JSON.stringify({shard:shardSummary(),b:bPaint()})&&bWrites().length===0);
       window.conversationFixtureEvidence.phase='captured-read-operations:renewal-held';
       await desktop.dispatch({type:'open',source:'host-stored'});
@@ -584,7 +588,8 @@
       availability.push({measurement:'MN6',status:'partial',performed:'Actual desktop parent/sessions, a second same-origin desktop tab on shared makeStorage and the actual phone shell over the C13 in-memory fixture transport: held-after-commit 2001-key captured set, disjoint cross-tab set, held inert Refine, A to B switch, receipt Undo from B, actual presenter generation consumption, marks refresh and pane remount.',
         unperformed:'Fixture Chrome only: no native iPhone/WebKit, no production server or durable process-loss/publication claim; no receipt was durably persisted or recovered across the pane reset.'});
       return {counts,receiptDurability,commands:{marks:marksRows,notes:reader.requests.filter(r=>r.method==='POST'&&r.path==='/api/item-stars')
-          .map(r=>({request:r.id,tab:r.tab,host:r.host,key:r.body?.key || null,note:typeof r.body?.note==='string'?r.body.note.slice(0,80):null,status:r.status})),
+          .map(r=>({request:r.id,tab:r.tab,host:r.host,key:r.body?.key || null,text:typeof r.body?.text==='string'?r.body.text.slice(0,80):null,
+            base:typeof r.body?.base==='string'?r.body.base.slice(0,80):null,operationId:typeof r.body?.operationId==='string'?r.body.operationId:null,status:r.status})),
           refine:reader.requests.filter(r=>r.path==='/__fixture__/refine').map(r=>({request:r.id,tab:r.tab,host:r.host,status:r.status,delivered:Number.isFinite(r.deliveredAt)}))},
         receipts:{captured:receiptSummary(capturedReceipt),undo:receiptSummary(undoReceipt),renewal:receiptSummary(renewalReceipt)},
         namedChecks:checks.map(({name,passed})=>({name,passed})),
