@@ -24,6 +24,7 @@ def test_inputs24_scoped_dated_line_agrees_without_another_bucket(scope, kind, m
         account.update(id="claude:third/weekly", account="claude:third", pool="claude")
         chosen = f["programs"]["programs"][0]["ladders"]["implementers"]["seats"][0]
         chosen.update(seat="claude-fable-5-2@max", agent="fable52-max",
+                      tier="acceptable", q=.8, rating=4,
                       routes=[{"agent": "fable52-max", "pool": "claude"}])
     scoped = {**copy.deepcopy(account), "id": account["account"] + "/scoped",
               "kind": kind, "scope": scope, "model": model, "used": 89,
@@ -72,7 +73,8 @@ def test_inputs24_scoped_watch_solver_and_fill(kind, used, expected):
     import oc_allocator_plan as plan
     from test_oc_allocator_plan import NOW, SOL, problem, program, seat, window
     fable = "claude-fable-5-2@max"
-    p = program(choices=[seat(fable, "claude"), seat(SOL, "chatgpt", tier="acceptable")])
+    p = program(choices=[seat(fable, "claude", tier="acceptable"),
+                         seat(SOL, "chatgpt", tier="last_resort")])
     p.update(state="running", max_lines=1, patience_hours=1)
     p["rule"]["lines"] = 1
     p["current"].update(lines=1, seats={"implementers": [{
