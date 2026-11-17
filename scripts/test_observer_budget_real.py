@@ -111,7 +111,7 @@ def socket_observation(handle, cap):
 #   id=observer-budget-real@semantic-map-observations,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Drives the unchanged map consumer and adapters against genuine private Cartographer jobs; records one deliberately discarded adapter answer or an unparsed launch followed by real active-list adoption and actual symbol resolution without replacing job bodies status finalizers or cache publication.,
+#   comment=Drives the unchanged map consumer and adapters against genuine private FILE or FOLDER Cartographer jobs with supplied or automatic-probe sentinels; preserves the delivered lost-answer and active-list adoption cells while new folder cases use one launch real status finalizers and cache publication without replacing job bodies.,
 # ]
 class SemanticMapObservations:
     """A recording and delivery-fault fixture, never a semantic launch substitute."""
@@ -183,29 +183,34 @@ class SemanticMapObservations:
         self.patches.enter_context(patch.object(M, 'Workflowy', Peer))
         self.patches.enter_context(patch.object(M, 'print', output, create=True))
         self.patches.enter_context(patch.object(M, 'SENTINEL_POLL_S', .1))
+        # Deterministic probe name only: the real file write, refresh and cache
+        # sentinel path remain unchanged, and the pre-launch resolve is testable.
+        self.patches.enter_context(patch.object(M.secrets, 'token_hex', lambda count: 'c157c157'))
         return self
 
     def __exit__(self, *args):
         self.patches.close()
 
-    async def run(self, case, handle, symbol, cap):
+    async def run(self, case, handle, symbol, cap, *, mode='file', no_probe=True, repo_path=None):
         token = self.case.set(case)
         row = self.rows[case]
+        row.update(mode=mode, no_probe=no_probe, repo_path=repo_path)
         prior = I.current_observation_budget()
         started = time.monotonic()
         try:
-            row['exit'] = await M.main(argparse.Namespace(node=handle, mode='file', repo_path=None,
-                no_probe=True, expect_symbol=symbol, timeout=cap, poll=.1, dry_run=False))
+            row['exit'] = await M.main(argparse.Namespace(node=handle, mode=mode, repo_path=repo_path,
+                no_probe=no_probe, expect_symbol=symbol, timeout=cap, poll=.1, dry_run=False))
             row.update(context_restored=I.current_observation_budget() is prior,
                        elapsed_s=time.monotonic() - started, cap_s=cap)
             return row
         finally:
             self.case.reset(token)
 
-    async def start(self, case, handle, symbol, cap=180):
+    async def start(self, case, handle, symbol, cap=180, *, mode='file', no_probe=True, repo_path=None):
         self.rows[case] = dict(handle=handle, symbol=symbol, launches=0, lines=[], calls=[],
                                wire_attempts=[], _ready=asyncio.Event())
-        task = self.tasks[case] = asyncio.create_task(self.run(case, handle, symbol, cap))
+        task = self.tasks[case] = asyncio.create_task(self.run(
+            case, handle, symbol, cap, mode=mode, no_probe=no_probe, repo_path=repo_path))
         ready = asyncio.create_task(self.rows[case]['_ready'].wait())
         try:
             await asyncio.wait((ready, task), return_when=asyncio.FIRST_COMPLETED)
@@ -222,37 +227,60 @@ class SemanticMapObservations:
 
 
 def verify_semantic_map_observations(rows):
-    """Require actual keyed recovery, active-list adoption and resolved symbols separately."""
-    assert set(rows) == {'lost', 'adopt', 'failed'}
+    """Verify delivered FILE recovery or new FOLDER/probe jobs without conflating them."""
+    if set(rows) == {'lost', 'adopt', 'failed'}:
+        for case, row in rows.items():
+            assert row['launches'] == 1 and row['job_id'] and row['context_restored']
+            sends = [item for item in row['wire_attempts']
+                     if item['family'] == 'beacon' and item['arguments']['verb'] == 'map.refresh']
+            carriers = [item['arguments']['params']['_nexus'] for item in sends]
+            assert all(item['invocation_id'] == row['invocation_id'] for item in carriers)
+            assert all(item['deadline'] is None for item in sends)
+            assert [item['intent'] for item in carriers] == (['invoke', 'recover'] if case == 'lost' else ['invoke'])
+            text = '\n'.join(row['lines'])
+            if case == 'lost':
+                assert sends[0]['discarded_before_recovery_owner'] and sends[0]['transport_loss']
+                assert M._find_job_id(row['discarded_answer']) == row['job_id']
+                assert M._find_job_id(M._j(row['launch_reply'])) == row['job_id']
+                meta = sends[-1]['reply']['_meta']['workflowy-nexus/invocation']
+                assert meta['replayed'] and meta['retained']
+            elif case == 'adopt':
+                assert 'ADOPTED the active job ' + row['job_id'] in text
+                listed = [M._j(item['reply']) for item in row['calls']
+                          if item['verb'] == 'job.status' and not item['params'].get('job_id')]
+                assert any(candidate.get('job_id') == row['job_id'] and candidate.get('root_uuid') == row['handle']
+                           for reply in listed for key in ('detached_jobs', 'in_memory_jobs') for candidate in reply.get(key, []))
+            if case != 'failed':
+                assert row['exit'] == 0 and 'sentinel resolved yes' in text
+                assert any(item['verb'] == 'resolve' and M._j(item.get('reply', '')).get('match_count', 0) >= 1
+                           for item in row['calls'])
+            else:
+                assert row['exit'] == M.EXIT_FAILED and 'FAILED' in text and row['job_id'] in text
+                assert any(item['verb'] == 'job.status' and M._j(item.get('reply', '')).get('status') == 'failed'
+                           for item in row['calls'])
+        return rows
+    assert set(rows) in ({'folder', 'probe', 'folder-failed'}, {'folder'})
     for case, row in rows.items():
         assert row['launches'] == 1 and row['job_id'] and row['context_restored']
+        assert row['mode'] == 'folder' and row['no_probe'] is (case != 'probe')
         sends = [item for item in row['wire_attempts']
                  if item['family'] == 'beacon' and item['arguments']['verb'] == 'map.refresh']
-        carriers = [item['arguments']['params']['_nexus'] for item in sends]
-        assert all(item['invocation_id'] == row['invocation_id'] for item in carriers)
-        assert all(item['deadline'] is None for item in sends)
-        assert [item['intent'] for item in carriers] == (['invoke', 'recover'] if case == 'lost' else ['invoke'])
+        assert len(sends) == 1
+        carrier = sends[0]['arguments']['params']['_nexus']
+        assert carrier['invocation_id'] == row['invocation_id'] and carrier['intent'] == 'invoke'
+        assert sends[0]['deadline'] is None
         text = '\n'.join(row['lines'])
-        if case == 'lost':
-            assert sends[0]['discarded_before_recovery_owner'] and sends[0]['transport_loss']
-            assert M._find_job_id(row['discarded_answer']) == row['job_id']
-            assert M._find_job_id(M._j(row['launch_reply'])) == row['job_id']
-            meta = sends[-1]['reply']['_meta']['workflowy-nexus/invocation']
-            assert meta['replayed'] and meta['retained']
-        elif case == 'adopt':
-            assert 'ADOPTED the active job ' + row['job_id'] in text
-            listed = [M._j(item['reply']) for item in row['calls']
-                      if item['verb'] == 'job.status' and not item['params'].get('job_id')]
-            assert any(candidate.get('job_id') == row['job_id'] and candidate.get('root_uuid') == row['handle']
-                       for reply in listed for key in ('detached_jobs', 'in_memory_jobs') for candidate in reply.get(key, []))
-        if case != 'failed':
-            assert row['exit'] == 0 and 'sentinel resolved yes' in text
-            assert any(item['verb'] == 'resolve' and M._j(item.get('reply', '')).get('match_count', 0) >= 1
-                       for item in row['calls'])
-        else:
+        if case == 'folder-failed':
             assert row['exit'] == M.EXIT_FAILED and 'FAILED' in text and row['job_id'] in text
             assert any(item['verb'] == 'job.status' and M._j(item.get('reply', '')).get('status') == 'failed'
                        for item in row['calls'])
+            continue
+        assert row['exit'] == 0 and 'sentinel resolved yes' in text
+        assert any(item['verb'] == 'resolve' and M._j(item.get('reply', '')).get('match_count', 0) >= 1
+                   for item in row['calls'])
+        if case == 'probe':
+            assert row['symbol'] == 'oc_map_refresh_probe_c157c157'
+            assert 'probe written: zz_oc_map_refresh_probe.py · sentinel oc_map_refresh_probe_c157c157' in text
     return rows
 
 
@@ -985,6 +1013,28 @@ def test_semantic_map_consumer_delegates_keyed_recovery_adoption_and_terminal_fa
         assert state['launches'] == 3 and len(state['semantic_receipts']) == 3
         record_property('semantic_consumer_record', json.dumps(rows))
         record_property('scope', 'Scripted receipt peer and actual adapter recovery; actual semantic bodies are qualified separately.')
+
+
+def test_semantic_map_observations_forwards_folder_and_automatic_probe(monkeypatch):
+    """Construction red: the old file-only owner cannot represent this call."""
+    seen = {}
+
+    async def exercise():
+        async def fake_main(arguments):
+            seen.update(vars(arguments))
+            owner.rows['probe']['_ready'].set()
+            return 0
+
+        monkeypatch.setattr(M, 'main', fake_main)
+        with SemanticMapObservations() as owner:
+            await owner.start('probe', 'folder-id', 'oc_map_refresh_probe_c157c157',
+                              cap=10, mode='folder', no_probe=False)
+            return await owner.finish('probe')
+
+    row = asyncio.run(exercise())
+    assert seen['mode'] == 'folder' and seen['no_probe'] is False
+    assert seen['node'] == 'folder-id' and seen['expect_symbol'] == 'oc_map_refresh_probe_c157c157'
+    assert row['mode'] == 'folder' and row['no_probe'] is False and row['exit'] == 0
 
 
 @pytest.mark.parametrize('kind', ['http', 'sdk', 'fastmcp'])
