@@ -1013,7 +1013,7 @@
           mark(owned.key, '', run);
           const lost = !replyReceived(e);
           notify('Refine & Save · ' + owned.name + ': ' + (job.produce ? 'written' : 'refined') + ', but ' + (lost ? 'the reply did not arrive' : 'not saved') + ': ' + (e?.message || 'not saved') + '. ' +
-            (kept ? 'The text is kept on this device.' : 'The current result is not kept locally; this page still holds the complete edit. Your text from before is kept on this device.') +
+            (kept ? (job.produce ? 'The text is kept on this device.' : 'The refined text is kept on this device.') : 'The current result is not kept locally; this page still holds the complete edit. Your text from before is kept on this device.') +
             (lost ? ' Save again sends the same operation.' : ''),
             { error: true, reopen });
           return 'not saved';

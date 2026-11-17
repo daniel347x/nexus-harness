@@ -256,8 +256,9 @@
       openItem('Saved note before my edits');
       const before='My exact words\n\nAccepted block A\n\n---\n\nAccepted block B',n=writes.length;type(before);tap($('.opc-note-write'));await writesReach(n+1);
       reply(null,502,{schemaVersion:1,status:'route',error:'Claude Code did not prove the subscription login (apiKeySource must be none, never an API key); nothing was sent back'});await sleep(10);
+      const deviceDraft=[...Object.keys(localStorage)].map(key=>{try{return JSON.parse(localStorage.getItem(key));}catch(e){return null;}}).find(record=>record&&record.key===itemKey&&record.text===before);
       check('phone '+witness+' route error: no output picker or save, exact note and accepted blocks stay editable and saved as a device draft',editor().dataset.layout==='sheet'&&box().value===before&&!box().readOnly&&
-        !$('.opc-note-picker')&&status().includes('did not prove the subscription login')&&JSON.parse(localStorage.getItem('opc_note_draft_v1:'+itemKey)||'{}').text===before);
+        !$('.opc-note-picker')&&status().includes('did not prove the subscription login')&&deviceDraft&&deviceDraft.text===before);
       E.close();
     }
     // ---- ✍️ Full (or Short), then Save: RA&S's one tap, Claude's blocks written in the background exactly as ✍️ reads them,
