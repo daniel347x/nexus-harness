@@ -66,7 +66,15 @@ def allowed(sender, target, **kw):
     ("260-a", "260"),     # a sub-session → the current primary
     ("258-b", "260"),     # a closed sub-session of an older primary → the current primary
     ("260", "260-a"),     # the current primary → an open sub-session
-    ("259", "258-c"),     # an older primary → an open sub-session (only primary → primary is locked out)
+    ("259", "258-c"),     # an older primary → an open sub-session
+    ("259", "260"),       # an older primary → the current primary
+    ("260", "259"),       # the current primary → an older primary
+    ("259", "258"),       # an older primary → another older primary
+    ("258-b", "259"),     # a closed sub-session → an older primary
+    ("260-a", "259"),     # an open sub-session → an older primary
+    ("258-b", "259-a"),   # a closed sub-session → another closed sub-session
+    ("260-a", "259-a"),   # an open sub-session → a closed sub-session
+    ("259", "258-b"),     # an older primary → a closed sub-session
 ])
 def test_the_allowed_steers(sender, target):
     rule = allowed(sender, target)
@@ -78,18 +86,15 @@ def test_the_current_primary_steers_a_closed_sub_session_and_tells_it_to_reopen(
     assert rule["allowed"] and rule["reopen"] and "reopen" in rule["why"]
 
 
-@pytest.mark.parametrize("sender, target", [("259", "260"), ("260", "259"), ("259", "258")])
-def test_one_primary_never_steers_another(sender, target):
-    rule = allowed(sender, target)
-    assert not rule["allowed"] and rule["short"] == "lockout" and rule["instead"] is None
+def test_an_older_primary_target_is_allowed_with_its_status_and_the_current_manager_named():
+    rule = allowed("260", "259")
+    assert rule["allowed"] and rule["short"] == "older Manager"
+    assert rule["why"] == "Manager-Session-259 is no longer the current Manager (Manager-Session-260 is)"
 
 
 @pytest.mark.parametrize("sender, target, short", [
-    ("258-b", "259-a", "closed"),             # closed → closed
-    ("258-b", "259", "no longer current"),    # closed → an older primary
-    ("260-a", "259-a", "closed"),             # open → closed: the same refusal
-    ("260-a", "259", "no longer current"),    # open → an older primary
     ("260-a", "257-z", "folded"),             # a folded page cannot be reopened
+    ("258-b", "257-z", "folded"),
 ])
 def test_a_sub_session_is_pointed_at_the_current_manager_instead(sender, target, short):
     rule = allowed(sender, target)
@@ -100,7 +105,6 @@ def test_a_sub_session_is_pointed_at_the_current_manager_instead(sender, target,
 
 def test_the_other_refusals():
     assert allowed("260", "257-z")["short"] == "folded" and allowed("260", "257-z")["instead"] is None
-    assert "only the current Manager (260)" in allowed("259", "258-b")["why"]          # an older primary → closed
     assert allowed("260", "260")["short"] == "yourself" and allowed("260-a", "260-a")["short"] == "yourself"
     assert allowed("260-a", "261")["short"] == "no such session"
     assert allowed(None, "260")["short"] == "sender unknown"
@@ -167,7 +171,7 @@ def test_the_status_names_the_current_manager_its_sub_sessions_and_whom_the_call
     assert "  🔚 closed 258-b  of 258 · page [ap:PG258B] · cc-0258b (Claude Code) · idle — audit" in text
     assert "ses_0258c (OpenCode)" in text
     assert "You: Manager-Session-258-b, a sub-session, 🔚 closed (by --session)" in text
-    assert "You may steer: 260 ✅ · 258-c ✅ · 259-a ⛔ closed · 260-a ✅" in text
+    assert "You may steer: 260 ✅ · 258-c ✅ · 259-a ✅ · 260-a ✅" in text
     # the status and the steer read the same rule
     assert s["may_steer"]["259-a"] == oc_managers.steer_rule(s, "258-b", "259-a")
 
@@ -219,7 +223,7 @@ def test_manager_state_reads_the_caller_by_its_runtime(monkeypatch):
     monkeypatch.setattr(oc_managers, "read_conversations", lambda: (CONVS, {"claude": True, "opencode": True}, ["n1"]))
     s = asyncio.run(oc_managers.manager_state(env={"CC_CONTEXT_EXECUTION_ID": "cc-0258b"}, runtime="claude"))
     assert s["current"] == "260" and s["caller"]["id"] == "258-b" and s["notes"] == ["n1"]
-    assert s["may_steer"]["260"]["allowed"] and not s["may_steer"]["259-a"]["allowed"]
+    assert s["may_steer"]["260"]["allowed"] and s["may_steer"]["259-a"]["allowed"]
 
 
 # ------------------------------------------------------------------------------------ who is calling: identity
@@ -333,7 +337,9 @@ UNREAD = oc_managers.identity_of({**claude_caller(), "manager": None}, None)
     (CONDUCTOR, "258-b", False, "closed"),              # a closed one: pointed at the current Manager
     (CONDUCTOR, "259", False, "no longer current"),     # an older primary: the same
     (CONDUCTOR, "257-z", False, "folded"),
-    (FORK, "260", True, "current Manager"),             # a Manager's fork: a sub-session's rights
+    (FORK, "260", True, "current Manager"),             # a Manager's fork: current primary or open sub-sessions
+    (FORK, "258-b", False, "closed"),
+    (FORK, "259", False, "no longer current"),
     (DIRECT, "260-a", True, "open"),                    # a Manager-direct quick worker (no program): the same
     (WORKER, "260", True, "current Manager"),           # a program's worker, lead seat or helper: the same
     (WORKER, "260-a", True, "open"),
@@ -357,7 +363,7 @@ def test_an_unknown_sender_keeps_todays_rule_and_a_non_manager_status_shows_its_
     assert "You: Conductor -020 of [ap:PROG01] (cc-1234abcd-0000-4000-8000-000000000001, not a Manager)" in text
     assert s["may_steer"]["260"]["allowed"] and not s["may_steer"]["259-a"]["allowed"]
     w = oc_managers.render(state(caller=WORKER))
-    assert "You: worker on [ap:SOCK01]" in w and "a sub-session's rights toward Managers, never a ruling" in w
+    assert "You: worker on [ap:SOCK01]" in w and "current primary or open sub-sessions only, never a ruling" in w
     assert "You may steer: " in w and "260 ✅" in w
     u = oc_managers.render(state(caller=UNREAD))
     assert "You: session cc-1234abcd (" in u and "its own record could not be read" in u
