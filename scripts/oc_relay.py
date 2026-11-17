@@ -835,7 +835,8 @@ def claude_stall(record: dict, transcript: list[dict], *, now: float, minutes: f
             "turn_open": turn_open, "background_tasks": background, "open_tools": len(open_tools), "busy_reasons": reasons}
 
 
-def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_files=(), test_paths=()) -> Evidence:
+def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_files=(), test_paths=(),
+              baseline_worktree=False) -> Evidence:
     """Row F's sole git reader, including exact head bytes and test integrity."""
     def git(*args, check=True, binary=False):
         result = subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=not binary)
@@ -850,10 +851,18 @@ def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_fil
         return git("show", f"{commit}:{path}", binary=True).stdout if path in listed else None
     try:
         git("rev-parse", "--is-inside-work-tree")
+        baseline = None
+        if baseline_worktree:
+            baseline = {}
+            for path in acceptance_files:
+                target = Path(worktree) / path
+                if target.is_file():
+                    baseline[path] = hashlib.sha256(target.read_bytes()).hexdigest()
         head_result = git("rev-parse", "--verify", "HEAD", check=False)
         if head_result.returncode:
             return known({"base": previous_head, "head": None, "tree": None, "pushed": None,
-                          "files": [], "diff_stat": "", "empty": True})
+                          "files": [], "diff_stat": "", "empty": True,
+                          "acceptance": {}, "baseline_acceptance": baseline})
         head = head_result.stdout.strip()
         tree = git("rev-parse", "HEAD^{tree}").stdout.strip()
         args = [previous_head, head] if previous_head else ["--root", head]
@@ -876,7 +885,7 @@ def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_fil
         return known({"base": previous_head, "head": head, "tree": tree, "pushed": pushed,
                       "files": files, "diff_stat": stat, "empty": not files,
                       "clean": not git("status", "--porcelain").stdout.strip(),
-                      "acceptance": acceptance, "integrity": integrity})
+                      "acceptance": acceptance, "baseline_acceptance": baseline, "integrity": integrity})
     except (OSError, ValueError) as exc:
         return Evidence("unknown", detail=f"Git read failed: {exc}")
 
@@ -960,8 +969,10 @@ def acceptance_baselines(plan: dict, git: Evidence) -> dict:
     """A snapshot with an actual baseline commit, never a head-versus-itself check."""
     if git.status != "available":
         return {"status": git.status, "detail": git.detail, "value": None}
+    baseline = git.value.get("baseline_acceptance")
+    source = baseline if baseline is not None else git.value.get("acceptance", {})
     return {"status": "available", "value": {path: {"sha256": digest, "commit": git.value["head"]}
-            for path, digest in git.value.get("acceptance", {}).items() if digest is not None}, "detail": ""}
+            for path, digest in source.items() if digest is not None}, "detail": ""}
 
 
 def result_title(name: str) -> bool:
@@ -1767,7 +1778,8 @@ def validate_start(args, runtime: Runtime) -> dict:
         require(prior.get("audit", {}).get("verdict") == "deferred", "--lump-with requires a deferred series audit")
     validate_cast(cast, runtime)
     worktree = str(Path(args.worktree or os.getcwd()).expanduser().resolve())
-    base = git_facts(worktree, None, acceptance_files=parsed["series"]["acceptance_files"])
+    base = git_facts(worktree, None, acceptance_files=parsed["series"]["acceptance_files"],
+                     baseline_worktree=not any(p["id"] == "P0" for p in parsed["pieces"]))
     options = vars(args).copy()
     options["worktree"] = worktree
     options["scratch"] = str(Path(args.scratch).expanduser()) if args.scratch else f"/tmp/opencode/{series_core(args.program)}"

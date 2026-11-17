@@ -1542,3 +1542,19 @@ def test_r2_real_runtime_stall_adapter_remains_reachable_on_both_backends(tmp_pa
         monkeypatch.setattr(oc_claude_view, "transcript_path", lambda *a: transcript)
     result = R.Runtime().stall(sid, 20)
     assert result.status == "available" and result.value["stalled"] is True
+
+
+@pytest.mark.parametrize("unborn", [False, True])
+def test_r2_arming_baseline_includes_an_existing_untracked_acceptance_file(relay_git, unborn):
+    root, git, commit = relay_git
+    base = None if unborn else commit("source.py", "value = 1\n")
+    path = root / "test_acceptance.py"
+    path.write_text("def test_a():\n    assert work() == 1\n")
+    snapshot = R.git_facts(root, None, acceptance_files=["test_acceptance.py"], baseline_worktree=True)
+    baseline = R.acceptance_baselines(plan(), snapshot)
+    assert baseline["value"]["test_acceptance.py"]["commit"] == base
+    commit("test_acceptance.py", "def test_a():\n    assert work() == 2\n")
+    ctx = landing()
+    ctx.acceptance = R.Evidence(**baseline)
+    ctx.git = R.git_facts(root, base, acceptance_files=["test_acceptance.py"])
+    assert R.row_c4(ctx).reason == "check_failed: acceptance"
