@@ -3568,7 +3568,7 @@ def _login_stand_losses(problem, held, unheld):
 #   id=oc-allocator-loop@decide,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compares Claude held and unheld period-zero placements only when fresh work would leave the stand; both decider passes share one deadline and only actual waits or lost lines force a move.,
+#   comment=Compares Claude held and unheld period-zero placements only when fresh work would leave the stand; the held pass gets only the deadline remainder and actual waits or lost lines alone force a move.,
 # ]
 def decide(problem, last, *, fresh_logins=None):
     """Resolve the Claude stand through the actual solver/fill, under one budget.
@@ -3607,7 +3607,7 @@ def decide(problem, last, *, fresh_logins=None):
         held, held_fresh, losses = unheld, unheld_fresh, []
     comparison = {
         "held_decider": held["decider"], "unheld_decider": unheld["decider"],
-        "held_solved": different, "period_end": problem["periods"][0]["end"],
+        "held_evaluated": different, "period_end": problem["periods"][0]["end"],
         "horizon_hours": problem["horizon_hours"], "losses": losses}
     if losses:
         account = f"claude:{stand['selected']}"

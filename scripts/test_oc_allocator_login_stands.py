@@ -101,7 +101,7 @@ def test_stand_skips_second_solve_without_different_fresh_work(fixture, monkeypa
     install_solver(monkeypatch, solve)
     loop.decide(pr, None)
     assert len(calls) == 1
-    assert not pr["login_stability"]["claude"]["comparison"]["held_solved"]
+    assert not pr["login_stability"]["claude"]["comparison"]["held_evaluated"]
     assert "claude:third" in pr["programs"][0]["rule"]["hard"]
 
 
@@ -118,6 +118,41 @@ def test_stand_passes_share_one_deadline(fixture, monkeypatch):
     install_solver(monkeypatch, solve)
     loop.decide(pr, None)
     assert limits == [600, 475]
+
+
+def test_stand_exhausted_budget_uses_fill_without_another_native_budget(fixture, monkeypatch):
+    pr, _ = stand_problem(fixture, debt=-24, paused=True)
+    pr["language"]["defaults"]["solve_seconds"] = 600
+    clock, limits = [0], []
+    monkeypatch.setattr(loop.time, "perf_counter", lambda: clock[0])
+    def solve(candidate, *, time_limit):
+        limits.append(time_limit)
+        if time_limit <= 0:
+            return {"status": "timeout"}
+        clock[0] = 600
+        return solved(candidate, "third")
+    install_solver(monkeypatch, solve)
+    answer = loop.decide(pr, None)
+    assert limits == [600, 0]
+    assert answer["decider"] == "solver"
+    assert pr["login_stability"]["claude"]["forced"]
+    assert pr["login_stability"]["claude"]["comparison"]["held_decider"] == "greedy"
+
+
+def test_stand_expired_age_keeps_one_ordinary_decision(fixture, monkeypatch):
+    pr, state = stand_problem(fixture)
+    state["login_stands"]["claude"]["since"] = pr["now"] - 7 * 3600
+    loop.apply_login_stands(pr, state, {"claude_default_for_new_work": "personal"})
+    calls = []
+    def solve(candidate, **kwargs):
+        calls.append(candidate)
+        return solved(candidate, "third")
+    install_solver(monkeypatch, solve)
+    answer = loop.decide(pr, None)
+    assert len(calls) == 1
+    assert not pr["login_stability"]["claude"]["held"]
+    assert not pr["login_stability"]["claude"]["forced"]
+    assert answer["programs"][0]["logins"]["claude"] == "third"
 
 
 def test_stand_native_failure_uses_actual_held_fill(fixture, monkeypatch):
