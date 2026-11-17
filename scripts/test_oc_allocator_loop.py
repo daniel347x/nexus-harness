@@ -2519,6 +2519,96 @@ def test_role_seats_keep_role_exceptions_out_of_ladder_namespace(fixture):
     assert "implementer, quick worker" not in change["seats"]
 
 
+@pytest.fixture
+def occupancy_fixture(fixture):
+    """A free Kimi support choice beside one real ChatGPT implementer."""
+    f = free_preferred(fixture)
+    p = f["programs"]["programs"][0]
+    p.update(max_lines=1, hard=True)
+    p["ladders"]["implementers"]["seats"] = p["ladders"]["implementers"]["seats"][:1]
+    kimi = {"agent": "kimi31-max", "seat": "kimi-k3.1-pro@max", "tier": "preferred",
+            "rating": 1, "q": 1, "routes": [{"agent": "kimi31-max", "pool": "kimi"}]}
+    p["ladders"]["support"] = {"roles": ["test analyst", "navigator"], "strict": False,
+                                "exposure": .25, "seats": [kimi]}
+    w = {**f["windows"][1], "id": "kimi:main/monthly", "account": "kimi:main",
+         "pool": "kimi", "kind": "monthly", "seconds": 30 * 86400, "limit": 1000}
+    f["windows"].append(w)
+    prices = f["prices"]["programs"][p["key"]]
+    prices["prices"][kimi["seat"] + "|support"] = {
+        w["id"]: {"mean": 1, "p90": 1, "label": "measured"}}
+    return f
+
+
+@pytest.mark.parametrize("factor,overhead", [(0, 0), (.2, 0), (0, .2)])
+def test_zero_hour_support_choice_uses_no_cap_slot(occupancy_fixture, factor, overhead):
+    f = occupancy_fixture
+    key = f["programs"]["programs"][0]["key"]
+    f["prices"]["programs"][key]["options"][0]["eta"]["support"] = factor
+    f["prices"]["programs"][key]["overhead_seat_hours_per_hour"] = {"support": overhead}
+    f["prices"]["occupied_seats"] = {"kimi": 4}
+    pr, _ = problem(f)
+    row = loop.greedy_fill(pr)["programs"][0]
+    assert pr["seat_caps"]["kimi"] == 0
+    assert row["state"] == ("starting" if factor + overhead == 0 else "waiting")
+    if factor + overhead == 0:
+        assert row["seats"]["support"]["agent"] == "kimi31-max"
+        room = loop.FillRoom(pr)
+        loop.reserve_current(room, pr["programs"][0], row)
+        assert room.counts.get("kimi", 0) == 0
+        assert "kimi:main/monthly" not in loop.cost_profile(pr["programs"][0], row, pr["windows"])
+
+
+@pytest.mark.parametrize("role_local", [False, True])
+@pytest.mark.parametrize("factor,overhead,expected", [(0, 0, 0), (.2, 0, 1), (0, .2, 1)])
+def test_standing_support_slots_follow_work(occupancy_fixture, role_local, factor, overhead, expected):
+    f = occupancy_fixture
+    p = f["programs"]["programs"][0]
+    f["prices"]["programs"][p["key"]]["options"][0]["eta"]["support"] = factor
+    f["prices"]["programs"][p["key"]]["overhead_seat_hours_per_hour"] = {"support": overhead}
+    state = seeded(f, running=True)
+    saved = state["programs"][p["key"]]
+    chosen = {"agent": "kimi31-max", "seat": "kimi-k3.1-pro@max"}
+    if role_local:
+        p["role_overrides"] = {"navigator": {**copy.deepcopy(p["ladders"]["support"]),
+                                            "roles": ["navigator"], "ladder": "support"}}
+        saved["role_seats"] = {"navigator": [chosen]}
+    else:
+        saved["seats"]["support"] = chosen
+    pr, _ = problem(f, state)
+    room = loop.FillRoom(pr)
+    assert room.counts.get("kimi", 0) == expected
+    loop.reserve_current(room, pr["programs"][0], pr["programs"][0]["current"])
+    assert room.counts.get("kimi", 0) == expected
+
+
+def test_four_working_role_seats_refuse_fifth_kimi_start(occupancy_fixture):
+    f = occupancy_fixture
+    template = f["programs"]["programs"][0]
+    template["role_overrides"] = {"navigator": {
+        **copy.deepcopy(template["ladders"]["support"]), "roles": ["navigator"], "ladder": "support"}}
+    # The ladder choice is dormant because every role has its own override.
+    template["ladders"]["support"]["roles"] = ["navigator"]
+    f["prices"]["programs"][template["key"]]["options"][0]["eta"]["support"] = .2
+    state = seeded(f, running=True)
+    for index in range(1, 5):
+        p = template if index == 1 else duplicate_program(f, key=f"[ap:ROLE{index}]", place=index)
+        current = copy.deepcopy(state["programs"][template["key"]])
+        current["seats"] = {"implementers": [
+            {"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh", "lines": 1}]}
+        current["role_seats"] = {"navigator": [{"agent": "kimi31-max", "seat": "kimi-k3.1-pro@max"}]}
+        state["programs"][p["key"]] = current
+    queued = duplicate_program(f, key="[ap:FIFTH]", place=5)
+    kimi = copy.deepcopy(template["ladders"]["support"]["seats"][0])
+    queued.update(ladders={"implementers": {"roles": ["implementer"], "strict": False, "seats": [kimi]}},
+                  role_overrides={})
+    pr, _ = problem(f, state)
+    room = loop.FillRoom(pr)
+    assert room.counts["kimi"] == 4
+    fifth = pr["programs"][-1]
+    assert loop.fill_program(pr, fifth, room)["state"] == "waiting"
+    assert loop.greedy_fill(pr)["programs"][-1]["state"] == "waiting"
+
+
 def test_family_rule_and_seat_caps(fixture):
     free_preferred(fixture)
     program = fixture["programs"]["programs"][0]

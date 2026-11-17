@@ -768,10 +768,10 @@ def combined_p90(parts, rho):
 #   id=oc-allocator-loop@FillRoom,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Seeds every running period-zero commitment and replaces a refitted program transactionally; native room and correlated p90 include surviving neighbors.,
+#   comment=Seeds running native commitments and working ladder or role slots transactionally; zero-hour choices occupy no worker and surviving neighbors remain reserved.,
 # ]
 class FillRoom:
-    """A replaceable transaction of native costs, seeded with all running work."""
+    """Reserve running costs and working seats; zero-hour choices occupy nothing."""
 
     def __init__(self, problem):
         self.problem = problem
@@ -805,6 +805,9 @@ class FillRoom:
             setattr(self, name, getattr(trial, name))
 
     def take(self, p, ladder, seat, hours, *, slots=1, extra=False):
+        # A dormant support choice still binds quality and permission, not room.
+        if hours <= 0:
+            return True, None
         now = self.problem["now"]
         cfg = self.problem["language"]["defaults"]
         end = self.problem["periods"][0]["end"]
@@ -889,22 +892,34 @@ def clean_seat(seat, *, lines=None):
     return row
 
 
-def cost_profile(p, row, windows, hours=1, *, trusted=False):
-    """Price existing or proposed allocations in each window, never across units."""
-    costs = {}
-    option = next((o for o in p.get("options", []) if o["audit_level"] == row.get("audit_level")), {"eta": {}})
+def allocation_groups(p, row):
+    """Share role-local coverage between native pricing and standing occupancy."""
     groups = [(name, chosen, p["ladders"].get(name, {}),
-               [r for r in p["ladders"].get(name, {}).get("roles", []) if r not in row.get("role_seats", {})])
+                [r for r in p["ladders"].get(name, {}).get("roles", []) if r not in row.get("role_seats", {})])
               for name, chosen in row.get("seats", {}).items()]
     groups += [(p["role_overrides"][role]["ladder"], chosen, p["role_overrides"][role], [role])
                for role, chosen in (row.get("role_seats") or {}).items() if role in p.get("role_overrides", {})]
-    for ladder, chosen, block, roles in groups:
+    return groups
+
+
+def work_factor(p, row, ladder, seat, roles):
+    """Seat-hours per hour for this choice, including its covered role fraction."""
+    option = next((o for o in p.get("options", []) if o["audit_level"] == row.get("audit_level")), {"eta": {}})
+    factor = (seat.get("lines", 1) if ladder == "implementers" else
+              option.get("eta", {}).get(ladder, 0) * row.get("lines", 0) +
+              p.get("overhead_seat_hours_per_hour", {}).get(ladder, 0))
+    return factor * len(roles) / max(1, len(p["ladders"].get(ladder, {}).get("roles", [])))
+
+
+def cost_profile(p, row, windows, hours=1, *, trusted=False):
+    """Price working ladder and role choices in each window, never across units."""
+    costs = {}
+    for ladder, chosen, block, roles in allocation_groups(p, row):
         chosen = chosen if isinstance(chosen, list) else [chosen]
-        fraction = len(roles) / max(1, len(p["ladders"].get(ladder, {}).get("roles", [])))
         for seat in chosen:
-            factor = (seat.get("lines", 1) if ladder == "implementers" else
-                      option.get("eta", {}).get(ladder, 0) * row.get("lines", 0) +
-                      p.get("overhead_seat_hours_per_hour", {}).get(ladder, 0))
+            factor = work_factor(p, row, ladder, seat, roles)
+            if factor <= 0 or hours <= 0:
+                continue
             for w in windows:
                 login = (row.get("logins") or {}).get(w["pool"])
                 if login and w["account"] != f"{w['pool']}:{login}":
@@ -913,8 +928,8 @@ def cost_profile(p, row, windows, hours=1, *, trusted=False):
                 if (cell is not None and number(cell.get("mean")) and
                         not (trusted and cell.get("label") == "unmeasured")):
                     high = cell.get("p90") if number(cell.get("p90")) else cell["mean"]
-                    costs.setdefault(w["id"], []).append((cell["mean"] * hours * factor * fraction,
-                                                          high * hours * factor * fraction))
+                    costs.setdefault(w["id"], []).append((cell["mean"] * hours * factor,
+                                                          high * hours * factor))
     return costs
 
 
@@ -922,24 +937,27 @@ def cost_profile(p, row, windows, hours=1, *, trusted=False):
 #   id=oc-allocator-loop@reserve_current,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Replaces one program's standing native costs slots and login in the fill; a forecast failure cannot erase or duplicate its surviving commitment.,
+#   comment=Replaces standing native costs and working ladder or role slots and logins; dormant support choices take no slot and role overrides never disappear from the cap count.,
 # ]
 def reserve_current(room, p, row):
-    """Replace a standing reservation, including removal of obsolete windows."""
+    """Replace native costs and actual working slots, including role overrides."""
     room.release(p)
     hours = (room.problem["periods"][0]["end"] - room.problem["now"]) / 3600
     for wid, parts in cost_profile(p, row, room.problem["windows"], hours).items():
         room.own[(p["key"], wid)] = parts
         room.used[wid] = sum(x[0] for key, members in room.own.items() if key[1] == wid for x in members)
-    for ladder, chosen in row.get("seats", {}).items():
+    for ladder, chosen, block, roles in allocation_groups(p, row):
         chosen = chosen if isinstance(chosen, list) else [chosen]
         for assigned in chosen:
-            route = next((s for s in routes_for(p, ladder, room.problem["windows"])
+            if hours * work_factor(p, row, ladder, assigned, roles) <= 0:
+                continue
+            route = next((s for s in routes_for(p, ladder, room.problem["windows"], block)
                           if s["seat"] == assigned.get("seat")), None)
             if route:
-                room.counts[route["pool"]] = room.counts.get(route["pool"], 0) + assigned.get("lines", 1)
+                slots = assigned.get("lines", 1) if ladder == "implementers" else 1
+                room.counts[route["pool"]] = room.counts.get(route["pool"], 0) + slots
                 key = (p["key"], route["pool"])
-                room.slots[key] = room.slots.get(key, 0) + assigned.get("lines", 1)
+                room.slots[key] = room.slots.get(key, 0) + slots
                 if route["pool"] == "chatgpt":
                     room.logins["chatgpt"] = "chatgpt:" + row.get("logins", {}).get("chatgpt", route["account"].split(":")[-1])
                     room.account_choices[key] = room.logins["chatgpt"]
