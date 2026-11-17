@@ -12,8 +12,16 @@ STUB = r'''#!PYTHON
 import json, os, pathlib, sys
 root = pathlib.Path(os.environ['STUB_ROOT'])
 name, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
-with (root / 'argv.jsonl').open('a') as out:
-    out.write(json.dumps([name, args], ensure_ascii=False) + '\n')
+def record(name, args):
+    with (root / 'argv.jsonl').open('a') as out:
+        out.write(json.dumps([name, args], ensure_ascii=False) + '\n')
+record(name, args)
+if name == 'python3' and pathlib.Path(args[0]).name == 'service_env.py':
+    # The clean-identity wrapper (main's scripts/service_env.py) re-execs its argv tail;
+    # emulate the re-exec so the wrapped service still lights its port and the wire
+    # records both hops, as a process trace of the real wrapper would.
+    name, args = pathlib.Path(args[1]).name, args[2:]
+    record(name, args)
 scenario = os.environ['SCENARIO']
 if name == 'dirname': print(os.path.dirname(args[-1]))
 elif name == 'ip': print('default via 192.0.2.77 dev inert')
@@ -75,7 +83,7 @@ def boot_fixture(tmp_path, legacy, scenario='dark', unavailable=None):
     stub.write_text(STUB.replace('PYTHON', sys.executable, 1))
     stub.chmod(0o700)
     for name in ('dirname', 'ip', 'awk', 'curl', 'seq', 'sleep', 'rm', 'bash', 'grep', 'wslpath',
-                 'pwsh.exe', 'cmd.exe', 'powershell.exe', 'head'):
+                 'pwsh.exe', 'cmd.exe', 'powershell.exe', 'head', 'python3'):
         if name != unavailable:
             (bin_dir / name).symlink_to(stub)
     unrelated = tmp_path / 'unrelated'
@@ -98,7 +106,7 @@ def assert_later_components(wire):
     assert nested[3][1:] == ['call', 'health'] and nested[4][1:] == ['start']
     assert nested[5][1:] == ['call', 'health']
     curls = [args[-1] for name, args in wire if name == 'curl' and ':8766/' not in args[-1]]
-    assert curls == [f'http://127.0.0.1:{p}/' for p in (4097, 4096, 9899, 9911, 4097, 9899, 9911)]
+    assert curls == [f'http://127.0.0.1:{p}/' for p in (4097, 4096, 9899, 9911, 4097, 4096, 9899, 9911)]
 
 
 @pytest.mark.parametrize('legacy', [None, '', 'INERT-FIRST-LINE-DECOY\nNEVER-EXECUTE-SECOND\n'])

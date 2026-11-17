@@ -728,7 +728,7 @@ class RuntimeAdmission(unittest.TestCase):
              patch.object(oc_seat, "manager_session", return_value="213"), \
               patch.object(oc_seat, "wait_quick_mcp", side_effect=wait), \
              patch.object(oc_seat, "oc_create_session", side_effect=created), \
-             patch.object(oc_seat, "send", side_effect=lambda *a: order.append("send")) as send, \
+             patch.object(oc_seat, "send", side_effect=lambda *a, **k: order.append("send")) as send, \
              contextlib.redirect_stdout(io.StringIO()):
             oc_seat.start_quick(agent="quick-sol61-fast-xhigh", socket="[ap:S]", lookup_conductor=False)
         self.assertEqual(order, ["wait", "create", "send"], "the wait owns the one prompt, sent after it settles")
