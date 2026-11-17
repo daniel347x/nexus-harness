@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import types
 import time
@@ -92,7 +93,13 @@ def test_frozen_render_keeps_recorded_no_action_paragraph(look):
     assert text.count(look["dry_run_paragraph"]) == 1
 
 
-def test_pool_slice_is_exactly_line_a(look, usage, ledger, db_path):
+def without_landing_labels(text):
+    """Only the new labels may differ from line A's pinned readings."""
+    return "\n".join(line.split(" · landing uses ", 1)[0] for line in text.splitlines()).replace(
+        "lands if recent burn continues", "lands if nothing changes") + "\n"
+
+
+def test_pool_slice_keeps_line_a_readings_and_adds_burn_labels(look, usage, ledger, db_path):
     import allocator_status
     from test_allocator_status import running
     report = allocator_status.build_status(usage, running(), now=look["look"],
@@ -100,7 +107,9 @@ def test_pool_slice_is_exactly_line_a(look, usage, ledger, db_path):
     raw = allocator_status.render_status(report)
     expected = raw[raw.index("POOLS"):raw.index("PROGRAM BURN")]
     rendered = module().render(look, {}, {}, pools=report)
-    assert expected == rendered[rendered.index("POOLS"):rendered.index("PROGRAMS")]
+    actual = rendered[rendered.index("POOLS"):rendered.index("PROGRAMS")]
+    assert expected == without_landing_labels(actual)
+    assert "lands if recent burn continues" in actual
     assert "PROGRAM BURN" not in rendered
 
 
@@ -227,7 +236,7 @@ def test_why_reads_only_record_and_state(home, monkeypatch, look, capsys):
     assert "care flexible" in text and "6 more points" in text
     assert "Reading at" in text and "stale" in text
     assert "chatgpt:personal/weekly" in text
-    assert "measured" not in text
+    assert "measured" not in "\n".join(line for line in text.splitlines() if line.startswith("Reading at"))
 
 
 def gates(monkeypatch, look, seen):
@@ -399,7 +408,7 @@ def test_missing_statements_script_reports_the_gate(monkeypatch, capsys):
     assert capsys.readouterr().out == "hold: not built yet (G2)\n"
 
 
-def test_line_a_pool_slice_is_pinned(tmp_path, ledger):
+def test_line_a_pool_readings_stay_pinned_with_landing_labels(tmp_path, ledger):
     import allocator_status
     previous = os.environ.get("TZ")
     try:
@@ -408,13 +417,219 @@ def test_line_a_pool_slice_is_pinned(tmp_path, ledger):
         report = allocator_status.build_status(
             json.loads((FIXTURES / "usage.json").read_text()), {"sessions": []}, now=1794816000,
             ledger_settings=ledger, ledger_path=tmp_path / "no-ledger")
-        assert module()._pool_lines(report) == (FIXTURES / "pools-utc.txt").read_text().splitlines()
+        text = "\n".join(module()._pool_lines(report)) + "\n"
+        assert without_landing_labels(text).splitlines() == (FIXTURES / "pools-utc.txt").read_text().splitlines()
+        assert "lands if recent burn continues" in text
     finally:
         if previous is None:
             os.environ.pop("TZ", None)
         else:
             os.environ["TZ"] = previous
         time.tzset()
+
+
+def test_unmapped_role_facts_appear_once_per_program_in_note_block_only(look):
+    compiled = compile_fixture(look)
+    note = "Unmapped role spec_auditor: keeps its cast as written (strict)."
+    for p in compiled["programs"]:
+        p["notes"] = [note]
+        look.setdefault("notes", []).append(f"{p.get('words') or p['key']}: {note}")
+    text = module().render(look, {}, compiled)
+    assert "Unmapped role" not in "\n".join(line for line in text.splitlines() if line.startswith("  why:"))
+    assert text.count(note) == len(compiled["programs"])
+    assert all(line.startswith("Note: ") for line in text.splitlines() if note in line)
+
+
+@pytest.mark.parametrize("projections,lands,basis", [
+    ({"h1": 271.3, "h24": 112.2, "h6": 289.8}, [112.2, 289.8], "24 h – 6 h burn"),
+    ({"h6": 60, "h1": 20, "h24": 40}, [20, 60], "1 h – 6 h burn"),
+    ({"h6": 16, "h24": 15.8, "h1": 16}, [15.8, 16], "24 h – 1 h / 6 h burn"),
+    ({"h24": 50, "h6": 50, "h1": 50}, [50, 50], "1 h / 6 h / 24 h burn"),
+    ({}, [20, 60], "burn lookbacks not recorded"),
+    ({"h6": 60, "h1": None, "h24": 40}, [40, 60], "24 h – 6 h burn")])
+def test_landing_labels_name_actual_endpoint_burns(projections, lands, basis):
+    window = {"lands": lands, "pace": {"projected_percent_at_reset": projections}}
+    before = copy.deepcopy(window)
+    assert module()._landing_basis(window) == basis
+    assert basis in module()._landing_text(window)
+    assert window == before
+
+
+def test_cash_landing_label_reuses_line_a_daily_burn():
+    from allocator_status import _lands
+    window = {"kind": "cash_day", "size": 20, "used": 2, "reset": 43200,
+              "pace": {"burn_per_day": {"d1": {"rate": 4}, "d7": {"rate": 8}}}}
+    window["lands"] = _lands({**window, "kind": "cash", "period": "daily"}, 0)
+    assert window["lands"] == [20, 30]
+    assert module()._landing_basis(window, 0) == "1 day – 7 days burn"
+
+
+def test_fresh_pool_rows_label_each_actual_range_without_reforecast(look, usage, ledger, db_path):
+    import allocator_status
+    from test_allocator_status import running
+    report = allocator_status.build_status(usage, running(), now=look["look"],
+                                           ledger_settings=ledger, ledger_path=db_path)
+    for window in report["windows"]:
+        if window["enabled"] and window.get("lands"):
+            window["lands"] = [112.2, 289.8]
+            window["pace"] = {"projected_percent_at_reset": {"h1": 271.3, "h6": 289.8, "h24": 112.2}}
+    before = copy.deepcopy(report)
+    text = "\n".join(module()._pool_lines(report))
+    assert "landing uses 24 h – 6 h burn" in text
+    assert report == before
+    assert without_landing_labels(text) == "\n".join(
+        allocator_status.render_status(report).splitlines()[1:
+            allocator_status.render_status(report).splitlines().index(
+                 "PROGRAM BURN · totals over 1 / 6 / 24 h · role × model@level")]) + "\n"
+
+
+@pytest.fixture
+def notes_0230():
+    fixture = json.loads((FIXTURES / "notes-0230.json").read_text())
+    fixture["allocation"]["notes"] = (
+        fixture["shared_notes"] * fixture["program_count"] + fixture["single_notes"])
+    return fixture
+
+
+def note_rows(text):
+    return [line.removeprefix("Note: ") for line in text.splitlines() if line.startswith("Note: ")]
+
+
+def note_facts(notes):
+    """Independent expansion of old individual notes and new grouped notes."""
+    facts = []
+    for text in notes:
+        if match := re.fullmatch(r"(.+?) in (.+): (.+)", text):
+            seat, role, kind = match.groups()
+            if "@" in seat:
+                facts.append((kind, seat, role, ""))
+                continue
+        if match := re.fullmatch(
+                r"(Priced from the same model in another role|List price times block tokens per hour; unmeasured): "
+                r"(\S+@\S+) \((.+)\)", text):
+            kind, seat, roles = match.groups()
+            facts.extend((kind[0].lower() + kind[1:], seat, role, "") for role in roles.split(", "))
+        elif match := re.fullmatch(r"(.+): Unmapped roles? (.+): keeps its cast as written \(strict\)\.", text):
+            program, roles = match.groups()
+            facts.extend(("keeps its cast as written (strict)", "", role, program) for role in roles.split(", "))
+        else:
+            facts.append((text, "", "", ""))
+    return facts
+
+
+def test_0230_note_block_groups_each_kind_model_and_program_once(notes_0230):
+    f = notes_0230
+    text = module().render(f["allocation"], {}, f["programs"])
+    notes = note_rows(text)
+    expected = ("Priced from the same model in another role: claude-opus-5-5@max "
+                "(Conductor, consolidator, findings auditor, planner, prompt author, prose worker)")
+    assert notes.count(expected) == 1
+    assert notes.count("List price times block tokens per hour; unmeasured: "
+                       "glm-5.3-flash@high (helper, navigator)") == 1
+    unmapped = [note for note in notes if ": Unmapped " in note]
+    assert len(unmapped) == f["program_count"]
+    assert ("daemon fixes: Unmapped roles spec_auditor, whole_unit_auditor, spine_planner, "
+            "support_planner, verdict_reviewer, audit_challenge_reviewer: keeps its cast as written (strict)."
+            in unmapped)
+    assert "Unmapped role" not in "\n".join(line for line in text.splitlines() if line.startswith("  why:"))
+
+
+def test_0230_grouping_preserves_every_distinct_kind_model_role_and_program(notes_0230):
+    f = notes_0230
+    old = note_facts(f["allocation"]["notes"])
+    before = copy.deepcopy(f)
+    new = note_facts(note_rows(module().render(f["allocation"], {}, f["programs"])))
+    assert set(new) == set(old)
+    assert len(new) == len(set(old)), "every distinct fact must appear once, not once per program"
+    assert f == before
+
+
+def test_0230_shape_is_well_under_half_the_old_line_count(notes_0230):
+    f = notes_0230
+    assert len(f["allocation"]["programs"]) == f["program_count"] == 5
+    assert len(f["shared_notes"]) == 44 and len(f["single_notes"]) == 63
+    assert len(f["allocation"]["notes"]) == f["original_note_count"] == 283
+    text = module().render(f["allocation"], {}, f["programs"])
+    assert len(text.splitlines()) == 78
+    assert len(text.splitlines()) < f["original_line_count"] / 2
+    assert len(note_rows(text)) == 42
+    assert text.splitlines()[-1] == f["allocation"]["dry_run_paragraph"]
+
+
+def test_note_sources_dedupe_exact_text_without_swallowing_unknown_kinds(look):
+    pricing = "glm-5.3@max in implementer: list price times block tokens per hour; unmeasured"
+    unknown = {"text": "A distinct note keeps all of its words and its label: prior."}
+    look["notes"] = [pricing, unknown, pricing, "Unmeasured stays different from measured."]
+    compiled = compile_fixture(look)
+    compiled["unresolved"] = [unknown]
+    pools = {"notes": [pricing, unknown, "A distinct note keeps all of its words and its label: measured."]}
+    # Use the real render's merge without changing the separately pinned pool renderer.
+    original = module()._pool_lines
+    try:
+        module()._pool_lines = lambda report: []
+        notes = note_rows(module().render(look, {}, compiled, pools={"as_of": look["look"], **pools}))
+    finally:
+        module()._pool_lines = original
+    assert len(notes) == len(set(notes)) == 4
+    assert notes.count(unknown["text"]) == 1
+    assert "A distinct note keeps all of its words and its label: measured." in notes
+    assert "Unmeasured stays different from measured." in notes
+
+
+@pytest.mark.parametrize("surface", ["status", "publish", "why"])
+def test_0230_status_publish_and_why_share_the_grouped_note_block(
+        home, monkeypatch, notes_0230, capsys, surface):
+    f = notes_0230
+    record = {"allocation": f["allocation"], "compiled_programs": f["programs"]}
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    stub_pools(monkeypatch, f["allocation"]["look"])
+    import allocator_status
+    pools = allocator_status.build_status({}, {})
+    pools["notes"] = [f["shared_notes"][0]] * 2
+    published = []
+    def publish(arguments):
+        assert arguments == ["allocator_statements", "publish", "--file", str(home / "cockpit.txt")]
+        published.append(Path(arguments[-1]).read_text())
+        return {"exit_code": 0, "stdout": "Published the complete cockpit.\n"}
+    monkeypatch.setattr(module(), "_invoke", publish if surface == "publish" else
+                        lambda args: pytest.fail("a read-only surface called a command"))
+    before = snapshot(home)
+    args = ["why", "[ap:MDQ6N8]"] if surface == "why" else [
+        "status", *(["--publish"] if surface == "publish" else [])]
+    assert module().main(args) == 0
+    text = capsys.readouterr().out
+    expected = note_rows(module().render(f["allocation"], {}, f["programs"]))
+    assert note_rows(text) == expected
+    assert len(note_rows(text)) == 42
+    assert "conductor: conductor" not in text
+    assert "conductor: claude-opus-5-5@xhigh (cast unreadable)" in text
+    if surface == "publish":
+        assert note_rows(published[0]) == expected
+        assert (home / "cockpit.txt").read_text() == published[0]
+    elif surface == "why":
+        assert snapshot(home) == before
+
+
+def test_no_look_status_also_deduplicates_notes(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    (tmp_path / "state.json").write_text(json.dumps({"schema": "allocator-state/1", "mode": "dry_run"}))
+    stub_pools(monkeypatch, 1794816000)
+    import allocator_status
+    allocator_status.build_status({}, {})["notes"] *= 3
+    assert module().main(["status"]) == 0
+    assert note_rows(capsys.readouterr().out) == ["a stale meter still renders"]
+
+
+@pytest.mark.parametrize("cast_seat,cast_agent,expected", [
+    ("claude-opus-5-5@xhigh", "opus55-xhigh", "as written"),
+    ("claude-opus-5-5@max", "opus55-max", "conductor: claude-opus-5-5@xhigh"),
+    ("claude-opus-5-5@max", "conductor", "conductor: claude-opus-5-5@xhigh"),
+    ("None@default", None, "conductor: claude-opus-5-5@xhigh (cast unreadable)")])
+def test_conductor_alias_shows_actual_seat_only_when_cast_does_not_match(cast_seat, cast_agent, expected):
+    row = {"seats": {"conductor": {"agent": "conductor", "seat": "claude-opus-5-5@xhigh"}}}
+    compiled = {"cast": [{"role": "Conductor", "agent": cast_agent, "seat": cast_seat}],
+                "ladders": {"conductor": {"roles": ["Conductor"]}}}
+    assert module()._seats(row, compiled) == expected
 
 
 # Reuse line A's real fixtures rather than manufacturing a second windows builder.

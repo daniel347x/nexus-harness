@@ -1579,7 +1579,9 @@ binding of either kind). `--self-resume` (`oc_self_resume.sh`, unchanged) reads 
 target back (comment, else the host record) and seats a new Claude Conductor under the next number
 and a new id; a crash is the host's own same-id recovery, and the row stays bound. A busy, recovering,
 background-waiting or ownership-unknown Claude Conductor, or one whose host does not answer, refuses
-a second launch on either backend (`--force` overrides); title clashes are checked on the host's
+a second launch on either backend (`--force` overrides), except that a stopped predecessor whose own
+turn is closed and whose only work is background tasks warns instead, naming the tasks and the successor
+that owns its workers; preflight uses the same exception. Title clashes are checked on the host's
 labels too. The runtime tells the Conductor to dispatch every worker by script (`oc_seat.sh dispatch`
 for ordinary workers and fresh lead seats, `quick`, OpenCode seat bases; no `subagent`), to wait with
 background `oc_seat.sh wait … --max

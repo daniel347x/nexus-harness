@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+import oc_allocator_compile as compiler
 import oc_allocator_price as price
 
 
@@ -147,6 +148,140 @@ def test_p90_walls_still_refuse_when_mean_fits(kind, rule):
     assert result["short_by"] == {"amount": 1.0, "unit": "points", "label": "prior"}
 
 
+@pytest.mark.parametrize("later", [False, True])
+def test_dated_p90_wall_only_protects_period_zero(later):
+    native = window(resets_at=24 * 3600, seconds=24 * 3600)
+    profile = [{"start": (6 if later else 0) * 3600, "end": (12 if later else 6) * 3600,
+                "mean": 40, "p90": 60}]
+    before = copy.deepcopy((native, profile))
+    result = kernel(native, profile)
+    assert result["fits"] is later
+    assert result["rule"] == (None if later else "hard_cap")
+    if not later:
+        assert result["short_by"]["amount"] == 10
+    assert (native, profile) == before
+
+
+def test_whole_plan_keeps_later_mean_and_does_not_repeat_flying_commitments():
+    native = window(resets_at=24 * 3600, seconds=24 * 3600, in_flight_p90=10,
+                    committed_p90=10, other_commitments=[{"mean": 5, "p90": 10}])
+    profile = [{"start": 0, "end": 6 * 3600, "mean": 5, "p90": 10},
+               {"start": 6 * 3600, "end": 24 * 3600, "mean": 40, "p90": 70}]
+    assert kernel(native, profile)["fits"]
+    # The same standing commitments still protect the first period.
+    native["in_flight_p90"] = 40
+    assert kernel(native, profile)["rule"] == "hard_cap"
+    native.update(in_flight_p90=0, committed_p90=0, other_commitments=[])
+    profile[-1]["mean"] = 46
+    assert kernel(native, profile)["rule"] == "hard_cap"
+
+
+def test_explicit_solver_period_zero_is_not_the_default_six_hours():
+    native = window(used=0, resets_at=24 * 3600, seconds=24 * 3600)
+    context = {"now": 0, "windows": [native],
+               "periods": [{"start": 0, "end": 900}, {"start": 900, "end": 6 * 3600}]}
+    profile = {native["id"]: [{"start": 900, "end": 3600, "mean": 60, "p90": 120}]}
+    assert price.fits_now({}, context, profile)["fits"]
+    del context["periods"]
+    assert price.fits_now({}, context, profile)["rule"] == "hard_cap"
+    # A longer explicit period is not silently shortened to the default either.
+    context["periods"] = [{"start": 0, "end": 12 * 3600}]
+    profile[native["id"]][0].update(start=6 * 3600, end=7 * 3600)
+    assert price.fits_now({}, context, profile)["rule"] == "hard_cap"
+    del context["periods"]
+    assert price.fits_now({}, context, profile)["fits"]
+
+
+@pytest.mark.parametrize("mean", [90, 101])
+def test_later_dated_allowances_still_bind_at_mean(mean):
+    native = window(used=100, resets_at=6 * 3600, seconds=24 * 3600)
+    profile = [{"start": 6 * 3600, "end": 12 * 3600, "mean": mean, "p90": 120}]
+    result = kernel(native, profile)
+    assert result["fits"] is (mean <= 100)
+    assert result["rule"] == (None if mean <= 100 else "hard_cap")
+
+
+@pytest.mark.parametrize("first_use", [False, True])
+@pytest.mark.parametrize(("hour", "mean", "fits"), [(11, 60, False), (13, 60, True), (13, 101, False)])
+def test_rolling_and_first_use_p90_only_through_twelve_hours(first_use, hour, mean, fits):
+    native = window(kind="rolling_5h", resets_at=None, seconds=5 * 3600, used=0,
+                    opens_at_first_use=first_use)
+    profile = [{"start": hour * 3600, "end": (hour + 1) * 3600, "mean": mean, "p90": 120}]
+    result = kernel(native, profile)
+    assert result["fits"] is fits
+    assert result["rule"] == (None if fits else "hard_cap" if first_use else "five_hour")
+
+
+@pytest.mark.parametrize("first_use", [False, True])
+def test_near_term_boundary_checked_inside_a_long_profile_row(first_use):
+    native = window(kind="rolling_5h", resets_at=None, seconds=5 * 3600, used=0,
+                    opens_at_first_use=first_use)
+    # The endpoint is after twelve hours and its mean fits. At twelve hours,
+    # half the p90 is already 150, so omitting the switch breakpoint is wrong.
+    profile = [{"start": 11 * 3600, "end": 13 * 3600, "mean": 80, "p90": 300}]
+    result = kernel(native, profile)
+    assert not result["fits"]
+    assert result["short_by"]["amount"] == pytest.approx(50)
+
+
+def test_capacity_and_price_use_mean_buckets_in_every_period(monkeypatch):
+    native = window(used=0, limit=48 / .95, resets_at=24 * 3600, seconds=24 * 3600)
+    program = {"share": .5, "backlog_line_hours": 24}
+    context = {"now": 0, "horizon_hours": 24, "program": program, "windows": [native]}
+    rates = {native["id"]: {"mean": 1, "p90": 1.5}}
+    result = price._capacity({}, program, context, rates, throughput=1, target=24)
+    done, deferred, lost, finish, histories, _ = result
+    assert done == pytest.approx(24)
+    assert deferred == 0 and lost == pytest.approx(0)
+    assert finish == pytest.approx(24 * 3600)
+    assert sum(row["mean"] for row in histories[native["id"]]) == pytest.approx(24)
+    assert sum(row["p90"] for row in histories[native["id"]]) == pytest.approx(36)
+    assert price.fits_now({}, context, histories)["fits"]
+
+    # Controlled activity draws exercise the public tag as well as the envelope.
+    # Their native cost per primary work unit is mean 1, p90 1.5.
+    maker = selected("gpt-test@max", "pool")
+    program["ladders"] = {"implementers": {"roles": ["implementer"], "seats": [maker]}}
+    context.update(runs=2, rates=[{"seat": maker["seat"], "role": "implementer",
+                                  "pool": "pool:main", "unit": "points", "mean": 1, "seat_hours": 2}])
+    simulations = [{"hours": 24, "primary": 24, "accepted": 24, "defects": 0, "rounds": 0,
+                    "roles": {("implementer", maker["seat"], "implementers"): hours}}
+                   for hours in (12, 36)]
+    monkeypatch.setattr(price, "_simulation", lambda *args: simulations)
+    tag = price.price({"lines": 1, "seats": {"implementers": maker}}, context)
+    assert tag["fits_now"]["fits"]
+    assert tag["figures"]["work"]["done_line_hours"]["value"] == 24
+    assert tag["figures"]["work"]["lost_line_hours"]["value"] == 0
+    assert tag["windows"][0]["spend"]["mean"] == 24
+    assert tag["windows"][0]["spend"]["p90"] == 36
+
+
+@pytest.mark.parametrize(("hour", "expected"), [(0, 5), (6, 6)])
+def test_capacity_uses_p90_only_on_the_first_dated_wall(hour, expected):
+    native = window(used=90, resets_at=24 * 3600, seconds=24 * 3600)
+    context = {"now": 0, "horizon_hours": hour + 6, "windows": [native]}
+    program = {"backlog_line_hours": 6}
+    result = price._capacity({"wait_until": hour * 3600}, program, context,
+                             {native["id"]: {"mean": 1, "p90": 2}}, throughput=1, target=6)
+    assert result[0] == pytest.approx(expected)
+    assert result[2] == pytest.approx(6 - expected)
+    assert price.fits_now({}, {**context, "program": program}, result[4])["fits"]
+
+
+@pytest.mark.parametrize("first_use", [False, True])
+@pytest.mark.parametrize(("hour", "expected"), [(0, 5), (13, 6)])
+def test_capacity_uses_the_same_near_term_window_rule(first_use, hour, expected):
+    native = window(kind="rolling_5h", resets_at=None, seconds=5 * 3600, used=0,
+                    limit=10, opens_at_first_use=first_use)
+    context = {"now": 0, "horizon_hours": hour + 1, "windows": [native]}
+    program = {"backlog_line_hours": 6}
+    result = price._capacity({"wait_until": hour * 3600}, program, context,
+                             {native["id"]: {"mean": 1, "p90": 2}}, throughput=6, target=6)
+    assert result[0] == pytest.approx(expected)
+    assert result[2] == pytest.approx(6 - expected)
+    assert price.fits_now({}, {**context, "program": program}, result[4])["fits"]
+
+
 def test_rolling_breakpoints_catch_burst_and_aggregate_ages_evenly():
     rolling = window(kind="rolling_5h", resets_at=None, seconds=18000, used=50)
     # A burst between grid points. The maximum is at its endpoint, not 15 min.
@@ -184,6 +319,122 @@ def test_company_deciding_and_family_refusals(plan, context):
     context["program"]["ladders"]["deciding"]["seats"].append(plan["seats"]["deciding"])
     plan["seats"]["implementers"] = selected("gpt-test@max", "chatgpt")
     assert price.price(plan, context)["fits_now"]["rule"] == "rule:families"
+
+
+@pytest.fixture
+def compiled_care_program(tmp_path, monkeypatch):
+    """Exercise the real compiler's block and role care definitions offline."""
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    for name, model in {"sol": "openai/gpt-test#max", "grok": "xai/grok-test#high"}.items():
+        (agents / f"{name}.md").write_text(f"---\nmodel: {model}\n---\n", encoding="utf-8")
+    monkeypatch.setattr(compiler, "_ledger_settings", lambda: {})
+
+    def compile_program(care="careful", exceptions=None):
+        statements = {
+            "read_at": 0,
+            "ladders": {"block": {
+                "seat_ladders": {"implementers": {"preferred": ["sol"], "last_resort": ["grok"]}},
+                "roles": {"implementer": "implementers", "repair leg": "implementers"},
+                "rules": {"deciding_ladders": []},
+            }},
+            "queue": {"entries": [{"program": "[ap:P]", "words": "care fixture"}]},
+            "programs": {"[ap:P]": {
+                "policy": {"care": care, "exceptions": exceptions or {}},
+                "cast": [{"role": "implementer", "agent": "grok"},
+                         {"role": "repair leg", "agent": "grok"}],
+            }},
+        }
+        result = compiler.compile_programs(statements, {}, str(agents))
+        assert result["unresolved"] == []
+        return result["programs"][0]
+
+    return compile_program
+
+
+@pytest.mark.parametrize("target", ["implementers", "implementer"])
+@pytest.mark.parametrize("care", ["open", 2])
+def test_kernel_uses_compiled_care_exception(compiled_care_program, target, care):
+    program = compiled_care_program(exceptions={target: {"care": care}})
+    assert program["importance"] == 8
+    definition = (program["ladders"]["implementers"] if target == "implementers" else
+                  program["role_overrides"]["implementer"])
+    assert definition["importance"] == 2 and not definition["strict"]
+    last_resort = next(row for row in definition["seats"] if row["rating"] == 7)
+    plan = {"lines": 1, "seats": {"implementers": program["ladders"]["implementers"]["seats"][0]}}
+    if target == "implementers":
+        plan["seats"]["implementers"] = last_resort
+    else:
+        plan["role_seats"] = {"implementer": last_resort}
+    context = {"now": 0, "windows": [], "program": program}
+    before = copy.deepcopy((plan, context))
+    assert price.fits_now(plan, context)["fits"]
+    assert (plan, context) == before
+    # The exception changes care, not any native-window wall.
+    context["windows"] = [window(used=0)]
+    profile = {window()["id"]: [{"start": 0, "end": 3600, "mean": 101, "p90": 101}]}
+    assert price.fits_now(plan, context, profile)["rule"] == "hard_cap"
+
+
+def test_kernel_still_refuses_rating_seven_without_exception(compiled_care_program):
+    program = compiled_care_program()
+    permitted = compiled_care_program(care="open")["ladders"]["implementers"]["seats"]
+    last_resort = next(row for row in permitted if row["rating"] == 7)
+    assert last_resort["seat"] not in {row["seat"] for row in program["ladders"]["implementers"]["seats"]}
+    plan = {"lines": 1, "seats": {"implementers": last_resort}}
+    result = price.fits_now(plan, {"now": 0, "windows": [], "program": program})
+    assert not result["fits"] and result["rule"] == "care"
+
+
+@pytest.mark.parametrize("target", ["implementers", "implementer"])
+def test_kernel_keeps_tighter_care_exception_binding(compiled_care_program, target):
+    program = compiled_care_program(care="open", exceptions={target: {"care": "careful"}})
+    definition = (program["ladders"]["implementers"] if target == "implementers" else
+                  program["role_overrides"]["implementer"])
+    assert program["importance"] == 2 and definition["importance"] == 8
+    last_resort = compiled_care_program(care="open")["ladders"]["implementers"]["seats"][-1]
+    plan = {"lines": 1, "seats": {"implementers": program["ladders"]["implementers"]["seats"][0]}}
+    if target == "implementers":
+        plan["seats"]["implementers"] = last_resort
+    else:
+        plan["role_seats"] = {"implementer": last_resort}
+    result = price.fits_now(plan, {"now": 0, "windows": [], "program": program})
+    assert not result["fits"] and result["rule"] == "care"
+
+
+@pytest.mark.parametrize("target", [None, "implementers", "implementer"])
+def test_kernel_strict_still_keeps_only_the_compiled_cast(compiled_care_program, target):
+    program = compiled_care_program(
+        care="strict" if target is None else "careful",
+        exceptions={target: {"care": "strict"}} if target else None,
+    )
+    definition = (program["role_overrides"]["implementer"] if target == "implementer" else
+                  program["ladders"]["implementers"])
+    assert definition["importance"] == 10 and definition["strict"]
+    cast = definition["seats"][0]
+    assert cast["seat"] == "grok-test@high" and cast["source"] == "cast"
+    plan = {"lines": 1, "seats": {"implementers": program["ladders"]["implementers"]["seats"][0]}}
+    if target == "implementer":
+        plan["role_seats"] = {"implementer": cast}
+    context = {"now": 0, "windows": [], "program": program}
+    assert price.fits_now(plan, context)["fits"]
+    replacement = selected("gpt-other@max", "chatgpt")
+    if target == "implementer":
+        plan["role_seats"]["implementer"] = replacement
+    else:
+        plan["seats"]["implementers"] = replacement
+    assert price.fits_now(plan, context)["rule"] == "care"
+
+
+@pytest.mark.parametrize(("importance", "expected"), [(8, False), (2, True), (10, True)])
+def test_kernel_legacy_definition_falls_back_to_program_care(importance, expected):
+    admitted = selected("grok-test@high", "xai", rating=7)
+    program = {"importance": importance, "ladders": {"implementers": {"seats": [admitted]}}}
+    # The admitted rating wins over a different rating supplied in the plan.
+    plan = {"seats": {"implementers": {**admitted, "rating": 1}}}
+    result = price.fits_now(plan, {"now": 0, "windows": [], "program": program})
+    assert result["fits"] is expected
+    assert result["rule"] == (None if expected else "care")
 
 
 def test_rate_rows_use_roles_not_provisional_block_registry(plan, context):

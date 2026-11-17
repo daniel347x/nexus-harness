@@ -918,7 +918,9 @@ used to select or demote a primary. A primary newly recognized after skipping a 
 and never an inner anchor that makes another primary connective: old terminal subtree keeps are not softened.
 For handle-first entries, an unmarked enclosing primary, program root or global/local Dock is connective;
 a terminal primary is a subtree keep. `subtree(<handle>)` explicitly covers that target. Hard keeps
-override connective occurrences. Missing scopes report `active_scopes_missing` without refusing the run, and
+override connective occurrences. Beneath a non-Dock primary ancestor, the preview also requires the recheck's
+existing FINAL proof inside the candidate itself; another anchor elsewhere in the enclosing scope is not enough.
+Missing scopes report `active_scopes_missing` without refusing the run, and
 admit only accepted-FINAL-covered candidates. A FINAL must have its own accepted Consolidation/FINAL gate record,
 not merely a matching title/dispatch. A completed socket needs `## Result` with no later `## PARTIAL`.
 `close_at` is the maximum modified/fallback-created time over that terminal record, linked Decision certifications
@@ -946,7 +948,8 @@ the list names as placement, so its children are judged one by one (the handle m
 for unreadable state or a recorded-but-malformed list. Scopes, writers, fixtures and close evidence still apply.
 `--list` expands the Working-notes move list. An interrupted cut resumes into the same named sibling Dock; a repeat cut
 at the same `-NNN` whose archive file already exists gets the UTC date (then time) in its Dock name and file name.
-Each sequential move rereads a depth-two program projection, current role-identified state and referenced Q3
+The Dock and its Working-notes lane are created only after a candidate passes its recheck; if nothing moves,
+there is no cut ledger entry or export to perform. Each sequential move rereads a depth-two program projection, current role-identified state and referenced Q3
 history, plus markers-off ancestry. A fully visible candidate is reused only when every child-set stamp is complete;
 otherwise it gets its own complete scry. Its own timestamps come from its parent's child row, never the timestamp-less
 candidate wrapper. Every candidate record must match the frozen plan, including lineage records; changed, newly kept,
@@ -977,7 +980,8 @@ the printed delete step. Full procedure: Workflowy [ap:8Z49BK], *Archiving a liv
 `bash scripts/oc.sh archive_daily` plans every unsealed full program (`oc_seal_status`'s scan; `--program "[ap:X]"`
 repeatable restricts it) and prints one 📦 line each; it writes nothing. `--apply` cuts each clean plan and then archives
 every pending cut. Clean: ConductorState parses, its own live keep list is used, every keep handle resolves, no override,
-and at least `--min-mib` (default 1) would move. Otherwise the line says why it is held; a keep list naming a whole
+and at least `--min-mib` (default 1) would move. A plan whose candidates all stay at recheck is held, not recorded
+or exported as a cut. Otherwise the line says why it is held; a keep list naming a whole
 folder adds a ⚠️ note. The daily run never overrides a keep list. The archive step runs once for the batch: one
 `system.cache.refresh` only when something is pending (a failure stops the step), then per earlier-record Dock
 `node.export` to its ledger file (never overwriting a file), `node.delete` only on `verified: true` with the node count

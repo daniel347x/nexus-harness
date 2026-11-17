@@ -10,8 +10,10 @@ import argparse
 import copy
 import importlib
 import json
+import math
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
@@ -75,20 +77,31 @@ def _name(key, index):
     return row.get("words") or row.get("title") or str(key) or "program not named"
 
 
-def _seat_text(seat):
-    text = seat.get("agent") or seat.get("seat") or "seat not recorded"
+def _seat_text(seat, name=None):
+    """A generic role alias is not the model actually occupying that seat."""
+    agent = seat.get("agent")
+    text = (seat.get("seat") if agent and name and _words(agent).casefold() == _words(name).casefold()
+            else agent) or seat.get("seat") or "seat not recorded"
     if seat.get("lines") is not None:
         text += f" ×{seat['lines']}"
     return text
 
 
 def _cast_matches(seat, cast):
-    return any((seat.get("agent") and seat.get("agent") == item.get("agent")) or
-               (seat.get("seat") and seat.get("seat") == item.get("seat")) for item in cast)
+    """Compare model and thinking level first, using wrappers only when needed."""
+    # An alias shared by two levels or models does not make them the same seat.
+    return any(seat["seat"] == item["seat"] if seat.get("seat") and item.get("seat") else
+               bool(seat.get("agent") and seat["agent"] == item.get("agent")) for item in cast)
 
 
+# @beacon[
+#   id=oc-allocator-cockpit@seats,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Compares recorded model and level before wrapper aliases; names actual seats behind generic role aliases and labels missing cast identities without inventing a difference.,
+# ]
 def _seats(row, compiled):
-    """Only differences from the cast; role-local selections keep their names."""
+    """Show real differences, or the selected seat with an explicit unknown cast."""
     cast = compiled.get("cast", row.get("cast", []))
     differences = []
     for role_local, selections in ((False, row.get("seats") or {}),
@@ -100,9 +113,13 @@ def _seats(row, compiled):
             own_cast = [s for s in cast if (s.get("role") or s.get("seat_role")) in roles]
             if not own_cast and ladder.get("strict"):
                 own_cast = ladder.get("seats", [])
-            changed = [s for s in _rows(chosen) if not _cast_matches(s, own_cast)]
+            known_cast = [s for s in own_cast if s.get("agent") or
+                          (s.get("seat") and s["seat"].partition("@")[0] not in ("None", "unknown"))]
+            changed = [s for s in _rows(chosen) if not _cast_matches(s, known_cast)]
             if changed:
-                differences.append(f"{_words(name)}: " + ", ".join(_seat_text(s) for s in changed))
+                differences.append(f"{_words(name)}: " + ", ".join(_seat_text(s, name) for s in changed) +
+                                   (" (cast unreadable)" if own_cast and not known_cast else
+                                    " (cast comparison unavailable)" if cast and not known_cast else ""))
     if not differences:
         return "as written" if cast or compiled.get("ladders") else "cast comparison unavailable"
     return " and ".join(differences) + ("" if cast else " (cast comparison unavailable)")
@@ -130,20 +147,81 @@ def _mode(allocation, state, index):
     return "dry run"
 
 
+# @beacon[
+#   id=oc-allocator-cockpit@landing_basis,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Names the recent burn lookbacks at the unchanged landing endpoints including ties and cash-day burn; missing provenance stays explicit.,
+# ]
+def _landing_basis(window, now=None):
+    """Label line A's existing range, never substitute another projection."""
+    lands = window.get("lands")
+    pace = window.get("pace") or {}
+    projections = pace.get("projected_percent_at_reset") or {}
+    if not projections and pace.get("burn_per_day") and now is not None:
+        from allocator_status import _lands
+        source = {**window, "size": window.get("size", window.get("limit")),
+                  "reset": window.get("reset", window.get("resets_at"))}
+        if source.get("kind") == "cash_day":
+            source.update(kind="cash", period="daily")
+        projections = {}
+        for key, burn in pace["burn_per_day"].items():
+            point = _lands({**source, "pace": {"burn_per_day": {key: burn}}}, now)
+            if point:
+                projections[key] = point[0]
+    known = []
+    for key, value in projections.items():
+        match = re.fullmatch(r"([hd])(\d+)", key)
+        if (match and isinstance(value, (float, int)) and not isinstance(value, bool)
+                and math.isfinite(value)):
+            unit, count = match[1], int(match[2])
+            label = f"{count} h" if unit == "h" else f"{count} {'day' if count == 1 else 'days'}"
+            known.append((count * (24 if unit == "d" else 1), label, value))
+    if not lands or len(lands) != 2:
+        return "burn lookbacks not recorded"
+    ends = [" / ".join(label for _, label, value in sorted(known) if value == end) for end in lands]
+    if not all(ends):
+        return "burn lookbacks not recorded"
+    return (ends[0] if lands[0] == lands[1] else " – ".join(ends)) + " burn"
+
+
+def _landing_text(window, now=None):
+    lands = window.get("lands")
+    if not lands or any(value is None for value in lands):
+        return "landing unknown"
+    return ("–".join(_number(value) for value in lands) +
+            f"% if recent burn continues ({_landing_basis(window, now)})")
+
+
 def _pool_lines(report):
-    from allocator_status import render_status
-    # Keep line A's POOLS section byte-for-byte, but not its old headline or burn.
+    from allocator_status import _window_text, render_status
+    # Keep line A's readings and states; add only the landing's burn provenance.
     lines = render_status(report).splitlines()
     start = next(i for i, line in enumerate(lines) if line.startswith("POOLS"))
     end = next(i for i, line in enumerate(lines) if line.startswith("PROGRAM BURN"))
-    return lines[start:end]
+    lines = lines[start:end]
+    lines[0] = lines[0].replace("lands if nothing changes", "lands if recent burn continues")
+    for account in report["accounts"]:
+        for window in account["windows"]:
+            if (not window.get("lands") or not window["enabled"] or
+                    (window["kind"] == "cash" and window["period"] == "lifetime")):
+                continue
+            marker = "*" if window["id"] == account["binding"] else " "
+            prefix = f"{account['id']}{marker} · {_window_text(window)}"
+            for i, line in enumerate(lines):
+                if line == prefix or line.startswith(prefix + " · "):
+                    lines[i] += f" · landing uses {_landing_basis(window, report['as_of'])}"
+                    break
+    return lines
 
 
 def _recorded_pools(allocation):
-    lines = ["POOLS · used · lands if nothing changes · next reset · basis · state"]
+    lines = ["POOLS · used · lands if recent burn continues · next reset · basis · state"]
     for pool in allocation.get("pools") or []:
         lands = pool.get("lands")
         landing = " – ".join(_number(v) for v in lands) + "%" if lands else "? not recorded"
+        if lands and all(value is not None for value in lands):
+            landing += f" ({pool.get('lands_basis') or 'burn lookbacks not recorded'})"
         text = (f"{pool.get('account', 'account not recorded')} · {_number(pool.get('used'))}"
                 f" · {landing} · {_when(pool.get('next_reset'))}"
                 f" · {pool.get('basis', 'basis not recorded')} · {_words(pool.get('state', 'unknown'))}")
@@ -163,6 +241,53 @@ def _text(item):
     if isinstance(item, str):
         return item
     return item.get("text") or item.get("what") or item.get("detail") or json.dumps(item, ensure_ascii=False)
+
+
+# @beacon[
+#   id=oc-allocator-cockpit@note_lines,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Groups pricing provenance by kind and model with every role and unmapped strict roles by program; deduplicates exact text across sources while retaining all other notes verbatim.,
+# ]
+def _note_lines(notes):
+    """Project old and new looks alike, retaining every distinct note fact."""
+    groups, order, seen = {}, [], set()
+    for note in notes:
+        text = _text(note)
+        if text in seen:
+            continue
+        seen.add(text)
+        pricing = re.fullmatch(
+            r"(\S+@\S+) in (.+): "
+            r"(priced from the same model in another role|list price times block tokens per hour; unmeasured)",
+            text)
+        unmapped = re.fullmatch(r"(.+): Unmapped role (.+): keeps its cast as written \(strict\)\.", text)
+        if pricing:
+            seat, role, kind = pricing.groups()
+            key = ("pricing", kind, seat)
+        elif unmapped:
+            program, role = unmapped.groups()
+            key = ("unmapped", program)
+        else:
+            order.append(text)
+            continue
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        if role not in groups[key]:
+            groups[key].append(role)
+    result = []
+    for item in order:
+        if isinstance(item, str):
+            result.append(item)
+        elif item[0] == "pricing":
+            _, kind, seat = item
+            result.append(f"{kind[0].upper() + kind[1:]}: {seat} ({', '.join(groups[item])})")
+        else:
+            roles = groups[item]
+            result.append(f"{item[1]}: Unmapped {'role' if len(roles) == 1 else 'roles'} "
+                          f"{', '.join(roles)}: keeps its cast as written (strict).")
+    return result
 
 
 def _dry_paragraph(allocation):
@@ -185,10 +310,10 @@ def _dry_paragraph(allocation):
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Renders the recorded allocation in Dan's words with every program waiting reason due boundary mode and dry-run or frozen paragraph; reuses the unchanged pools section when supplied.,
+#   comment=Renders recorded reasons actual seat differences and landing burn labels; one grouped Note block retains every role model program and label while live pool readings and states stay unchanged.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render §6.7.2 without I/O, preserving dry-run and frozen explanations."""
+    """Render §6.7.2 with lossless grouped notes and actual seat identities, without I/O."""
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
@@ -224,8 +349,6 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         reason = row.get("why") or "reason not recorded"
         if row.get("break_even"):
             reason += f"; {row['break_even']}"
-        if compiled.get("notes"):
-            reason += "; " + "; ".join(_text(n) for n in compiled["notes"])
         lines.append(f"  why: {reason} · to change it: {consequence}")
     if not allocation.get("programs"):
         lines.append("Program choices not recorded in this look.")
@@ -254,12 +377,12 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         else:
             lines.append(f"{_when(item.get('at') or item.get('time'))} · {_name(_key(item), index)}"
                          f" · {_text(item)} · undo: oc.sh allocator undo {_key(item)}")
-    for note in [*(allocation.get("notes") or []), *((pools or {}).get("notes") or [])]:
-        if isinstance(note, str) and note.lower().startswith("dry run"):
+    notes = [*(allocation.get("notes") or []), *((pools or {}).get("notes") or []),
+             *(programs.get("unresolved", []) if isinstance(programs, dict) else [])]
+    for note in _note_lines(notes):
+        if note.lower().startswith("dry run"):
             continue
-        lines.append(f"Note: {_text(note)}")
-    for note in programs.get("unresolved", []) if isinstance(programs, dict) else []:
-        lines.append(f"Note: {_text(note)}")
+        lines.append(f"Note: {note}")
     mode = _mode(allocation, state, index)
     lines.append(f"MODE · {mode}")
     if mode in ("dry run", "frozen"):
@@ -360,7 +483,7 @@ def _record_view(record, allocation):
 #   id=oc-allocator-cockpit@status,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads fresh line A pools and the latest recorded look writes only the one local cockpit atomically and delegates explicit publication to the statements launcher.,
+#   comment=Reads fresh line A pools and the latest look with once-only grouped notes even before a look exists; writes the local cockpit atomically and delegates explicit publication to the statements launcher.,
 # ]
 def status(args):
     """The latest decision with current pools, even before any look exists."""
@@ -379,7 +502,7 @@ def status(args):
     else:
         text = (f"ALLOCATOR · {_when(pools['as_of'])} · no recorded look\n" +
                 "\n".join(_pool_lines(pools)) + "\n" +
-                "\n".join(f"Note: {note}" for note in [*pools.get("notes", []), *gaps]) +
+                 "\n".join(f"Note: {note}" for note in _note_lines([*pools.get("notes", []), *gaps])) +
                 "\nno look has run yet: oc.sh allocator run\n")
     output = Path(args.out).expanduser() if args.out else directory
     _atomic_text(output / "cockpit.txt", text)
@@ -412,10 +535,10 @@ def _find_program(program, allocation):
 #   id=oc-allocator-cockpit@why,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains one recorded choice from the look and state only including the setting rule reading time break-even and role-local seats without changing any file or calling a command.,
+#   comment=Explains one recorded choice with actual seat identities and the shared once-only grouped notes plus its setting rule reading time and break-even; no file writes or commands.,
 # ]
 def why(args):
-    """Explain the decision that was actually made, not today's reconstructed one."""
+    """Explain the recorded decision with the cockpit's same lossless Note block."""
     state, record, allocation, _, gaps = _latest(_directory())
     row = _find_program(args.program, allocation)
     if not row:
@@ -460,8 +583,8 @@ def why(args):
         print(f"Undo holds its previous allocation until {_when(saved['pinned_until'])}")
     print("To change it: " + ("; ".join(_text(v) for v in row.get("to_change_it") or []) or
                               "options not recorded"))
-    for gap in gaps:
-        print("Note: " + gap)
+    for note in _note_lines([*(allocation.get("notes") or []), *gaps]):
+        print("Note: " + note)
     return 0
 
 

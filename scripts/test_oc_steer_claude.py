@@ -636,6 +636,46 @@ def test_an_older_running_conductor_of_either_backend_is_found(env):
     assert found and "(Claude Code)" in found[0][0] and "background task" in found[0][1]
 
 
+@pytest.mark.parametrize("native", ["idle", "running", "requires_action"])
+def test_preflight_warns_for_stopped_background_waits_but_keeps_open_turn_failures(env, capsys, native):
+    eid, rec = conductor(env)
+    rec.update(native_session_state=native, background_tasks={"wait-a": {}, "wait-b": {}})
+    assert launch(self_resume=True)[0] == 0
+    rows = oc_common.registry_rows(env.wf.note)
+    newest = rows[-1]
+    capsys.readouterr()
+
+    assert oc_preflight.other_busy_conductors(rows, newest, {}, True, {}) == []
+    assert capsys.readouterr().out == (
+        f"⚠️ registry row -002 Claude Conductor {eid} has only 2 background task(s) (wait-a, wait-b); "
+        f"its own turn is closed; successor -003 ({oc_binding.row_session_id(newest)}) owns its workers\n")
+
+    rec.update(native_session_state="running", primary_turn_open=True)
+    found = oc_preflight.other_busy_conductors(rows, newest, {}, True, {})
+    assert len(found) == 1 and eid in found[0][0] and "native turn running" in found[0][1]
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("extra", [
+    {"pending_message_uuids": ["accepted-input"]},
+    {"pending_recovery": "recovery-1"},
+    {"native_retry_active": True},
+    {"native_queued_turns": 1},
+    {"native_wake_pending": True},
+    {"owner": "unknown", "state": "ownership_unknown"},
+])
+def test_stopped_background_waits_do_not_hide_other_existing_busy_reasons(env, capsys, extra):
+    eid, rec = conductor(env)
+    assert launch(self_resume=True)[0] == 0
+    rec.update(background_tasks={"wait-a": {}}, **extra)
+    rows = oc_common.registry_rows(env.wf.note)
+    capsys.readouterr()
+
+    found = oc_preflight.other_busy_conductors(rows, rows[-1], {}, True, {})
+    assert len(found) == 1 and eid in found[0][0]
+    assert capsys.readouterr().out == ""
+
+
 # ------------------------------------------------------------------------------------ the host gap (warm restart)
 
 class QueueHost:

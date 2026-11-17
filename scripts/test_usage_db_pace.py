@@ -3,6 +3,8 @@
 Offline tests only: every database is a temporary file, every clock a fixed stamp."""
 from __future__ import annotations
 
+import copy
+import json
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -159,12 +161,118 @@ def test_line_lands_the_window_on_the_aim():
 
 
 def test_credit_windows_project_in_percent_from_credit_burn():
-    segment = [(NOW - 24 * HOUR, 25.0, NOW + 60 * HOUR), (NOW, 25.0, NOW + 60 * HOUR)]
+    segment = [(NOW - 24 * HOUR, 1.0, NOW + 60 * HOUR), (NOW, 25.0, NOW + 60 * HOUR)]
     pace = quota._pace_from_segment(segment, now=NOW, resets_at=NOW + 60 * HOUR,
                                     percent_now=25.0, limit_value=140000.0, aim=quota.PACE_AIM_DEFAULT)
     assert pace["line_per_hour"] == pytest.approx((0.95 * 140000 - 0.25 * 140000) / 60, abs=1.0)
-    assert pace["projected_percent_at_reset"]["h24"] == 25.0
-    assert pace["state"] == "cold"
+    assert pace["burn_per_hour"]["h24"] == {"rate": 1400.0, "measured_over_hours": 24.0}
+    assert pace["projected_percent_at_reset"]["h24"] == 85.0
+    assert pace["state"] == "on_line"
+
+
+@pytest.mark.parametrize("limit,percent", [(40.0, 0.6), (140000.0, 0.001), (1_000_000.0, 0.001)])
+def test_native_burn_conversion_precedes_rate_rounding(limit, percent):
+    # Rounding a tiny points/hour rate first can erase substantial native spend.
+    segment = [(NOW - 24 * HOUR, 0.0, NOW + 60 * HOUR),
+               (NOW, percent, NOW + 60 * HOUR)]
+    pace = quota._pace_from_segment(segment, now=NOW, resets_at=NOW + 60 * HOUR,
+                                    percent_now=percent, limit_value=limit, aim=95.0)
+    assert pace["burn_per_hour"]["h24"]["rate"] == round(percent * limit / 100 / 24, 3)
+
+
+@pytest.mark.parametrize("limit,unit", [(140000.0, "credits"), (40.0, "usd"),
+                                       (200.0, "points"), (100.0, "percent")])
+def test_hot_hour_compares_native_burn_with_native_line(limit, unit):
+    # The 24 h trend lands at only 65%; the one-hour burst alone makes it hot.
+    # The credit case burns 9,800 credits/h against a 4,083 credits/h line.
+    resets = NOW + 12 * HOUR
+    segment = [(NOW - 24 * HOUR, 50.0, resets),
+               (NOW - HOUR, 53.0, resets), (NOW, 60.0, resets)]
+    pace = quota._pace_from_segment(segment, now=NOW, resets_at=resets,
+                                    percent_now=60.0, limit_value=limit, aim=95.0)
+    assert pace["state"] == "hot", unit
+    assert pace["burn_per_hour"]["h1"]["rate"] == round(7 * limit / 100, 3)
+    assert pace["line_per_hour"] == round(35 * limit / 100 / 12, 3)
+    assert pace["projected_percent_at_reset"]["h24"] == 65.0
+    assert pace["burn_per_hour"]["h1"]["rate"] > 2 * pace["line_per_hour"]
+
+
+def recorded_case(conn, name):
+    """Seed exact reduced meter rows; the current live observation stays separate."""
+    fixture = json.loads((Path(__file__).parent / "fixtures/usage-pace-0145.json").read_text())
+    case = fixture["cases"][name]
+    raw = case["window"]
+    for index, (observed, used, percent, resets) in enumerate(case["rows"]):
+        conn.execute(
+            "INSERT INTO quota_readings (id, sampled_at, observed_at, provider, account, window, unit,"
+            " used, limit_value, used_percent, resets_at, status, source, raw)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (f"recorded:{name}:{index}", observed, observed, case["provider"], case["account"],
+             raw["id"], raw["unit"], used, raw["limit"], percent, resets, "ok",
+             fixture["source"], "{}"))
+    conn.commit()
+    live = reading(case["provider"], label=case["account"], observed=case["observed_at"],
+                   windows=[raw])
+    return case, live
+
+
+@pytest.mark.parametrize("name", ["zai:weekly", "zai:5h"])
+def test_recorded_zai_native_burn_and_landing(tmp_path, name):
+    from allocator_status import _lands
+
+    path = tmp_path / "usage.sqlite"
+    conn = connect(path)
+    case, live = recorded_case(conn, name)
+    before = copy.deepcopy(live)
+    now = case["observed_at"]
+    quota.attach_pace(live, db=conn, now=now)
+    raw = live["windows"][0]
+    pace = raw["pace"]
+    # Independently compute native deltas from the percentage series that the
+    # existing reader owns. Its two-decimal meter precision is not changed here.
+    baseline_times = {"h1": 1794876287.8781924, "h6": 1794858225.0232773,
+                      "h24": 1794793359.8941593}
+    for key, baseline_time in baseline_times.items():
+        baseline = next(row for row in case["rows"] if row[0] == baseline_time)
+        hours = (now - baseline_time) / HOUR
+        expected_rate = round((raw["percent_used"] - baseline[2]) * raw["limit"] / 100 / hours, 3)
+        assert pace["burn_per_hour"][key] == {"rate": expected_rate,
+                                             "measured_over_hours": round(hours, 2)}
+        assert pace["projected_percent_at_reset"][key] == round(
+            raw["percent_used"] + expected_rate / raw["limit"] * 100 * pace["hours_left"], 1)
+    assert 900 < pace["burn_per_hour"]["h24"]["rate"] < 1100
+    assert 3500 < pace["burn_per_hour"]["h6"]["rate"] < 4500
+    assert 2000 < pace["burn_per_hour"]["h1"]["rate"] < 3000
+    lands = _lands(raw, now)
+    if name == "zai:weekly":
+        assert lands[0] > 110 and lands[1] > 400
+        assert pace["state"] == "hot"
+    else:
+        # This short window resets in 0.69 h. Keep the actual projection, not a
+        # newly invented wall or a forced state; the account's week is not free.
+        assert lands[0] == pytest.approx(86.6, abs=0.1)
+        assert lands[1] == pytest.approx(93.8, abs=0.1)
+    assert {k: v for k, v in raw.items() if k != "pace"} == before["windows"][0]
+    assert "credits/h" in api.pace_line(raw)
+    assert f"lands near {pace['projected_percent_at_reset']['h24']:.0f}%" in api.pace_line(raw)
+    # The database-only surface and the live-reading surface use the same owner.
+    quota.import_reading(conn, before, "recorded current observation", sampled_at=now)
+    reported = quota.pace_report(conn, now=now)
+    assert len(reported) == 1 and reported[0]["pace"] == pace
+    conn.close()
+
+
+@pytest.mark.parametrize("name", ["claude", "chatgpt", "kimi", "grok", "go"])
+def test_recorded_other_provider_pace_is_unchanged(tmp_path, name):
+    conn = connect(tmp_path / "usage.sqlite")
+    case, live = recorded_case(conn, name)
+    before = copy.deepcopy(live)
+    quota.attach_pace(live, db=conn, now=case.get("now", case["observed_at"]))
+    raw = live["windows"][0]
+    assert raw["pace"] == case["expected"]
+    assert {k: v for k, v in raw.items() if k != "pace"} == before["windows"][0]
+    assert api.pace_line(raw) == api.pace_line({**before["windows"][0], "pace": case["expected"]})
+    conn.close()
 
 
 def test_states_on_line_hot_and_dry():

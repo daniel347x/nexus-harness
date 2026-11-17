@@ -1,5 +1,6 @@
 """All corrections use a fake Workflowy. Nothing here can write a live note."""
 import asyncio
+import copy
 import json
 from pathlib import Path
 
@@ -95,6 +96,87 @@ def test_unknown_yaml_date_does_not_refuse_a_good_read(tmp_path, monkeypatch):
     assert result["ladders"]["block"]["reviewed"] == "2026-11-16"
 
 
+CONDUCTOR_CASES = json.loads(
+    (Path(__file__).parent / "fixtures/allocator/compile/conductor-envelope.json").read_text(encoding="utf-8")
+)["cases"]
+
+
+@pytest.mark.parametrize("case", CONDUCTOR_CASES, ids=lambda case: case["name"])
+def test_running_conductor_envelope_reaches_compiler_and_cockpit(case, agents):
+    import oc_allocator_compile as compile
+    import oc_allocator_cockpit as cockpit
+
+    # A wrapper with a different model and level must not supply a missing cast.
+    (agents / "conductor.md").write_text("---\nmodel: anthropic/claude-test#high\n---\n")
+    root = "[ap:P]"
+    running = {"sessions": [{"program": root, "role": "conductor", "agent": "conductor", **case["session"]}]}
+    original = copy.deepcopy(running)
+    wf = FakeWorkflowy({root: ""})
+    data = run(statements._program(wf, root, running))
+    assert data["conductor_model"] == case["expected_model"]
+    assert data["cast"] == [{"role": "Conductor", "model": case["expected_model"]}]
+    assert data["running_sessions"] == original["sessions"]
+    assert running == original and not wf.calls
+
+    compiled = compile.compile_programs({
+        "ladders": {"block": {
+            "seat_ladders": {"conductor": {"preferred": ["conductor"]}},
+            "roles": {"Conductor": "conductor"},
+        }},
+        "queue": {"entries": [{"program": root}]}, "programs": {root: data},
+    }, {}, str(agents))["programs"][0]
+    cast = compiled["cast"]
+    assert len(cast) == 1 and cast[0].get("seat") == case["expected_seat"]
+    selected = {"seats": {"conductor": {"agent": "conductor", "seat": "claude-opus-5-5@xhigh"}}}
+    display = cockpit._seats(selected, compiled)
+    if case["expected_seat"] is None:
+        assert "seat" not in cast[0] and not cast[0].get("routes")
+        assert display == "conductor: claude-opus-5-5@xhigh (cast unreadable)"
+    elif case["expected_seat"] == "claude-opus-5-5@xhigh":
+        assert cast[0]["routes"] == [{"agent": None, "pool": "claude"}]
+        assert display == "as written"
+    else:
+        assert display == "conductor: claude-opus-5-5@xhigh"
+
+
+@pytest.mark.parametrize("source", ["policy", "program interface"])
+def test_declared_conductor_model_still_precedes_running_fallback(source):
+    note = "```yaml\npolicy: {conductor_model: anthropic/declared-model#max}\n```\n"
+    if source == "program interface":
+        note += ("```yaml\nprogram_interface:\n  sessions:\n"
+                 "    - execution: {model: anthropic/interface-model, variant: high}\n```\n")
+    running = {"sessions": [{"program": "p", "role": "conductor", "model": {
+        "providerID": "anthropic", "id": "claude-opus-5-5", "variant": "xhigh",
+    }}]}
+    result = run(statements._program(FakeWorkflowy({"p": note}), "p", running))
+    expected = "anthropic/interface-model#high" if source == "program interface" else "anthropic/declared-model#max"
+    assert result["conductor_model"] == expected
+    assert result["cast"] == [{"role": "Conductor", "model": expected}]
+
+
+def test_running_conductor_fallback_keeps_last_matching_session():
+    def session(program, role, model_id, variant):
+        return {"program": program, "role": role, "model": {
+            "providerID": "anthropic", "id": model_id, "variant": variant,
+        }}
+
+    running = {"sessions": [
+        session("p", "conductor", "older-model", "high"),
+        session("p", "Conductor", "claude-opus-5-5", "xhigh"),
+        session("other", "conductor", "other-program", "max"),
+        session("p", "implementer", "worker-model", "max"),
+    ]}
+    result = run(statements._program(FakeWorkflowy({"p": ""}), "p", running))
+    assert result["conductor_model"] == "anthropic/claude-opus-5-5#xhigh"
+    assert result["running_sessions"] == [row for row in running["sessions"] if row["program"] == "p"]
+
+
+@pytest.mark.parametrize("running", [None, {"sessions": [{"program": "other", "role": "conductor"}]}])
+def test_no_observed_conductor_does_not_invent_a_cast_row(running):
+    result = run(statements._program(FakeWorkflowy({"p": ""}), "p", running))
+    assert result["conductor_model"] is None and result["cast"] == []
+
+
 @pytest.mark.parametrize("bad_key", ["seat_ladders", "allocator_queue"])
 def test_bad_statement_preserves_last_good(tmp_path, monkeypatch, bad_key):
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
@@ -186,6 +268,90 @@ def test_absent_policy_appends_only_the_minimal_block():
     assert wf.notes["p"] == note + "\n```yaml\npolicy:\n  hold_lines: 2\n```"
     assert extract_yaml_block(wf.notes["p"], "policy") == {"policy": {"hold_lines": 2}}
     assert wf.calls[0][1] == "append_note"
+
+
+CORRECTION_FIXTURE = json.loads(
+    (Path(__file__).parent / "fixtures/allocator/compile/key-corrections.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("case", CORRECTION_FIXTURE["cases"], ids=lambda case: case["name"])
+def test_correction_compile_seam_preserves_unnamed_labels(case, agents, monkeypatch, capsys):
+    import oc_allocator_compile as compile
+
+    for name, ref in CORRECTION_FIXTURE["agents"].items():
+        (agents / f"{name}.md").write_text(f"---\nmodel: {ref}\n---\n", encoding="utf-8")
+    wf = FakeWorkflowy({"p": case["note"]})
+
+    class Context:
+        async def __aenter__(self):
+            return wf
+
+        async def __aexit__(self, *args):
+            return None
+
+    monkeypatch.setattr(statements, "Workflowy", Context)
+    for step in case["steps"]:
+        assert statements.main(step["args"]) == 0
+        assert capsys.readouterr().out == " ".join(step["args"]) + ": changed.\n"
+        data = run(statements._program(wf, "p"))
+        assert data["policy"] == step["policy"]
+        p = compile.compile_programs({
+            "ladders": {"block": CORRECTION_FIXTURE["ladders"]},
+            "queue": {"entries": [{"program": "p", "words": case["words"], **case["queue"]}]},
+            "programs": {"p": data},
+        }, {}, str(agents))["programs"][0]
+        assert (p["class"], p["care"]) == (step["class"], step["care"])
+        assert p["hold_lines"] == step["policy"].get("hold_lines")
+        assert p["ladders"]["findings"]["strict"] == bool(
+            ((step["policy"].get("exceptions") or {}).get("findings") or {}).get("care") == "strict")
+    if "policy:" not in case["note"]:
+        assert wf.notes["p"].startswith(case["note"])
+        assert wf.calls[0][1] == "append_note"
+    else:
+        assert "class: critical # Dan's root choice" in wf.notes["p"]
+        assert wf.notes["p"].endswith("```\nAfter.\n")
+
+
+def test_astra_and_fable_only_list_reports_care_empty_deciding(agents):
+    import oc_allocator_compile as compile
+
+    for name, ref in CORRECTION_FIXTURE["agents"].items():
+        (agents / f"{name}.md").write_text(f"---\nmodel: {ref}\n---\n", encoding="utf-8")
+    wf = FakeWorkflowy({"p": "```yaml\npolicy:\n  care: flexible\n  exceptions:\n"
+                             "    findings: {only: [astra-max]}\n"
+                             "    deciding: {only: [fable52-max]}\n```\n"})
+    data = run(statements._program(wf, "p"))
+    p = compile.compile_programs({
+        "ladders": {"block": CORRECTION_FIXTURE["ladders"]},
+        "queue": {"entries": [{"program": "p", "words": "Astra and Fable fixture"}]},
+        "programs": {"p": data},
+    }, {}, str(agents))["programs"][0]
+    assert p["ladders"]["findings"]["seats"][0]["agent"] == "astra-max"
+    assert p["ladders"]["deciding"]["seats"] == []
+    assert p["notes"] == [
+        'Astra and Fable fixture (p.deciding): care flexible (importance 5) '
+        'empties the named only list ["fable52-max"].'
+    ]
+    assert not wf.calls
+
+
+def test_pin_off_receipt_distinguishes_changed_and_already_removed(monkeypatch, capsys):
+    wf = FakeWorkflowy({"p": "```yaml\npolicy: {exceptions: {findings: {care: strict}}}\n```\n"})
+
+    class Context:
+        async def __aenter__(self):
+            return wf
+
+        async def __aexit__(self, *args):
+            return None
+
+    monkeypatch.setattr(statements, "Workflowy", Context)
+    assert statements.main(["pin", "p", "findings", "off"]) == 0
+    assert capsys.readouterr().out == "pin p findings off: changed.\n"
+    assert statements.main(["pin", "p", "findings", "off"]) == 0
+    assert capsys.readouterr().out == "pin p findings off: already as requested.\n"
+    assert len(wf.calls) == 1
 
 
 @pytest.fixture

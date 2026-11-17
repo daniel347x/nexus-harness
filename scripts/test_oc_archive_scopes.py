@@ -81,6 +81,34 @@ def test_enclosing_scope_uses_accepted_final_anchors_without_title_words(scope_v
     assert "opened" in kept(output)
 
 
+def test_plain_scope_ancestor_does_not_offer_sockets_the_existing_recheck_would_keep():
+    rows = [node("wave"), node("opened", parent="wave"),
+            node("working", parent="wave", name="[ap:WORKING] 📁 Working notes #wfy-ns--local"),
+            node("socket", parent="working", note="## Result\ndone")]
+    output = plan(rows, active_scopes=["[ap:WAVE] workbench [ap:WORKING]", "[ap:OPENED]"])
+    assert output["scope_entries"][0]["classifications"][0]["extent"] == "connective"
+    assert not moved(output)
+    assert kept(output)["socket"]["reasons"] == ["active_scope_ancestor_not_proven_connective"]
+    assert kept(output)["socket"]["keeps"][0]["source"] == "wave"
+    assert output["summary"]["eligible"] == {"nodes": 0, "bytes": 0, "by_reason": {}}
+    assert output["summary"]["kept"]["nodes"] == len(rows) + 1
+
+
+def test_a_sibling_final_does_not_prove_a_leaf_but_a_candidate_local_final_still_does():
+    rows = [node("wave"), node("closed", parent="wave"), final("f", "closed"),
+            node("socket", parent="wave", note="## Result\ndone")]
+    output = plan(rows, active_scopes=["[ap:WAVE]"])
+    assert moved(output) == {"closed", "f"}
+    assert kept(output)["socket"]["reasons"] == ["active_scope_ancestor_not_proven_connective"]
+
+
+@pytest.mark.parametrize("primary", ["root", "dock"])
+def test_root_and_dock_scope_ancestors_still_allow_finished_sockets(primary):
+    rows = [node("dock", is_dock=True), node("socket", parent="dock", note="## Result\ndone")]
+    output = plan(rows, active_scopes=[f"[ap:{primary.upper()}]"])
+    assert moved(output) == {"socket"}
+
+
 def test_missing_scope_key_continues_only_final_covered_candidates_hard_keeps_first():
     rows = [node("closed"), final("f", "closed"), node("socket", note="## Result\ndone")]
     state = {"keep_writable": {"written": 2, "nodes": []}}

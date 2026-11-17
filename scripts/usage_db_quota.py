@@ -1186,10 +1186,11 @@ def _segments(points: list[tuple[float, float, float | None]]) -> list[list[tupl
 
 
 def _burns(segment: list[tuple[float, float, float | None]], now: float | None = None,
-           lookbacks=BURN_LOOKBACKS) -> dict[str, dict[str, float] | None]:
-    """Movement per hour over each lookback, from the newest point backwards. The baseline is the
-    last reading at or before ``now - lookback``; a period younger than the lookback measures over
-    the whole period, which is how whole-point meters report the interval they were measured over."""
+           lookbacks=BURN_LOOKBACKS, *, unit_scale: float = 1.0) -> dict[str, dict[str, float] | None]:
+    """Movement per hour over each lookback, scaled to native units before rounding. The baseline
+    is the last reading at or before ``now - lookback``; a period younger than the lookback measures
+    over the whole period. Stored percentages use ``limit / 100`` native units per point; percent
+    meters and callers measuring points keep the default scale of one."""
     t_now, pct_now = segment[-1][0], segment[-1][1]
     wall_now = t_now if now is None else now
     result: dict[str, dict[str, float] | None] = {}
@@ -1205,15 +1206,27 @@ def _burns(segment: list[tuple[float, float, float | None]], now: float | None =
             baseline = segment[0]
         hours = (t_now - baseline[0]) / 3600.0
         result[key] = (None if hours <= 0 else
-                       {"rate": round((pct_now - baseline[1]) / hours, 3),
-                        "measured_over_hours": round(hours, 2)})
+                       {"rate": round((pct_now - baseline[1]) * unit_scale / hours, 3),
+                         "measured_over_hours": round(hours, 2)})
     return result
 
 
+# @beacon[
+#   id=usage-db@_pace_from_segment,
+#   slice_labels=opc-basic,opc-allocator,
+#   kind=ast,
+#   comment=Converts stored percentage movement to native burn before rounding and shares that unit with the line and percent landing; lookbacks segmentation and state rules stay unchanged.,
+# ]
 def _pace_from_segment(segment, *, now: float, resets_at: float | None, percent_now: float,
                        limit_value: float | None, aim: float, estimated: bool = False) -> dict:
-    """The pace object for one current period: burns, hours left, the line to the aim, projections and state."""
-    burns = _burns(segment, now=now)
+    """One period's native-unit burn and line, percent projections and unchanged state rules.
+
+    The series is always in percentage points, including credit meters. Convert
+    its movement once, before rate rounding; the projection converts native burn
+    back to percent. A missing limit retains point burn and unknown projections.
+    """
+    unit_scale = limit_value / 100.0 if limit_value is not None and limit_value > 0 else 1.0
+    burns = _burns(segment, now=now, unit_scale=unit_scale)
     hours_left = round((resets_at - now) / 3600.0, 2) if resets_at is not None and resets_at > now else None
     line = None
     if hours_left and limit_value and limit_value > 0:

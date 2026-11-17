@@ -149,7 +149,7 @@ async def discover(wf):
 
 
 async def one_program(wf, program, args):
-    """Plan one program and, when clean and --apply, cut it; returns its report row."""
+    """Plan and cut a clean program; report an all-kept recheck as held, not a cut."""
     log, row = io.StringIO(), {"program": program}
     try:
         with redirect_stdout(log):
@@ -170,8 +170,12 @@ async def one_program(wf, program, args):
         else:
             with redirect_stdout(log):
                 receipt = await cut.apply_cut(wf, root, parent, plan, print_next=False)
-            row.update(outcome="cut", dock=receipt["dock_ap"] or receipt["dock"], moved=receipt["moved"],
-                       moved_bytes=receipt["bytes"], planned=row["moves"])
+            row.update(moved=receipt["moved"] if receipt else 0,
+                       moved_bytes=receipt["bytes"] if receipt else 0, planned=row["moves"])
+            if receipt:
+                row.update(outcome="cut", dock=receipt["dock_ap"] or receipt["dock"])
+            else:
+                row.update(outcome="held", holds=["all planned subtrees were kept by current evidence"])
     except (InventoryIncomplete, ValueError, RuntimeError, KeyError, OSError) as error:
         row.update(outcome="error", error=f"{type(error).__name__}: {str(error)[:300]}")
     row["log"] = log.getvalue()
