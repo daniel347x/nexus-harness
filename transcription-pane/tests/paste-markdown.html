@@ -12,8 +12,8 @@
   const waitFor = async (ok, tries = 100) => { for (let i = 0; i < tries && !ok(); i++) await sleep(20); return ok(); };
   try {
     const base = new URL('../static/', location.href), read = async name => (await fetch(new URL(name, base))).text();
-    const [html, app, defaults, refineCore, teams, paste] = await Promise.all(
-      ['index.html', 'app.js', 'refine-defaults.js', 'refine-core.js', 'teams-break.js', 'paste-markdown.js'].map(read));
+    const [html, app, defaults, refineCore, refineSettings, teams, paste] = await Promise.all(
+      ['index.html', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'teams-break.js', 'paste-markdown.js'].map(read));
 
     // ------------------------------------------------------------ the converter, on representative clipboard HTML
     const conv = new Function(paste + '\nreturn opcPasteMarkdown;')();
@@ -96,7 +96,7 @@
     const frame = document.getElementById('pane');
     frame.srcdoc = html.replace('<head>', `<head><base href="${base.href}">`)
       .replace(/  <script src="[^"]+"><\/script>/g, '')
-      .replace('</body>', () => [mock, defaults, refineCore, paste,
+      .replace('</body>', () => [mock, defaults, refineCore, refineSettings, paste,
         app.replace(/main\(\);\s*$/, '') + '\nfixture.api={state}; wire(); send=()=>{fixture.sends++;}; refine=()=>{fixture.refines++;}; refineAndSend=p=>{fixture.ras.push(p);}; controlClaude=op=>{fixture.controls.push(op);};', teams]
         .map(x => `<script>${safe(x)}<\/script>`).join('') + '</body>');
     await new Promise(resolve => { frame.onload = resolve; });

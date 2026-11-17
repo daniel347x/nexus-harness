@@ -4,6 +4,7 @@
 <div id="list"><p>a list the page redraws</p></div><button id="opener" type="button">Note</button><pre id="results">running…</pre>
 <script src="../static/refine-defaults.js"></script>
 <script src="../static/refine-core.js"></script>
+<script src="../static/refine-settings.js"></script>
 <script src="../static/note-editor.js"></script>
 <script src="startup-focus-browser.js"></script>
 <script>
@@ -16,9 +17,9 @@
   const $=sel=>editor()?.querySelector(sel),status=()=>$('.opc-note-status')?.textContent || '',type=text=>{box().value=text;box().dispatchEvent(new Event('input',{bubbles:true}));};
   const press=node=>{const e=new PointerEvent('pointerdown',{bubbles:true,cancelable:true});node.dispatchEvent(e);return e.defaultPrevented;};
   const tap=node=>{press(node);node.click();};
-  // The exact request Refine must send: the saved prompts (defaults here), the dictionary, the rest of the note as the note before/after,
+  // The exact request Refine must send: the saved prompts (defaults here), the rest of the note as the note before/after,
   // NOTE MODE (noteContext); a session's note has NO conversation, a starred item's note its item and its own conversation.
-  const expected=(transcription,draftBefore='',draftAfter='',context={kind:'session'},history='')=>globalThis.opcRefineCore.buildRequest({transcription,history,dictionaryTerms:['NEXUS'],draftBefore,draftAfter,
+  const expected=(transcription,draftBefore='',draftAfter='',context={kind:'session'},history='')=>globalThis.opcRefineCore.buildRequest({transcription,history,draftBefore,draftAfter,
     parts:{system:REFINE_DEFAULT_SYSTEM_PROMPT,context:REFINE_DEFAULT_CONTEXT_PREAMBLE,transcription:REFINE_DEFAULT_TRANSCRIPTION_PREAMBLE,finalfence:REFINE_DEFAULT_FINAL_FENCE},
     ...globalThis.opcRefineCore.noteContext(context)}).user;
   const realCore=globalThis.opcRefineCore,calls=[];
@@ -129,7 +130,6 @@
     check('Refine with no key says plainly that it is not set up and where the key goes; nothing changes, no call',calls.length===0&&box().value==='um so this is the note'&&
       /Refine isn’t set up on this device yet: enter your Refine key in Chat → Refine setup/.test(status())&&$('.opc-note-status').dataset.error==='true');
     localStorage.setItem('refine_provider','anthropic');localStorage.setItem('refine_anthropic_api_key','sk-test');localStorage.setItem('refine_think_level','max');
-    localStorage.setItem('refine_dictionary','["NEXUS"]');
     // The buttons never take the box's focus (the text box's guard: the iOS keyboard and the selection stay).
     check('Refine, After --- and Save presses keep the box\'s focus (their pointerdown is held)',press($('.opc-note-refine'))&&press($('.opc-note-after'))&&press($('.opc-note-save')));
     // ---- the whole note

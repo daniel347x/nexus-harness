@@ -9,7 +9,7 @@
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [desktop,phone,controller,claudeController,phoneApp]=await Promise.all(['index.html','m.html','chatgpt-accounts.js','account-switch.js','m.js'].map(read));
+    const [desktop,phone,controller,claudeController,phoneApp,defaults,core,settings]=await Promise.all(['index.html','m.html','chatgpt-accounts.js','account-switch.js','m.js','refine-defaults.js','refine-core.js','refine-settings.js'].map(read));
     const A='fixture-openai:family+one',B='fixture-openai:studio/two?x';
     const labels={[A]:'Family GPT · 雪',[B]:'Studio <literal label> & research · a longer saved native account'};
     const frame=document.getElementById('pane');let w,d,root,api;
@@ -23,7 +23,7 @@
     `;
     async function mount(kind,width) {
       frame.style.width=width+'px';const html=kind==='desktop'?desktop:phone;
-      const scripts=[mock,claudeController,controller,...(kind==='phone'?[phoneApp.replace(/phoneManager\.start\(\);\s*$/,'window.fixturePhone=phoneManager;')]:[])];
+      const scripts=[mock,claudeController,controller,...(kind==='phone'?[defaults,core,settings,phoneApp.replace(/phoneManager\.start\(\);\s*$/,'window.fixturePhone=phoneManager;')]:[])];
       const ready=new Promise(resolve=>frame.onload=resolve);
       frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/href="\/(?!\/)/g,'href="'+base.href)
         .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'')

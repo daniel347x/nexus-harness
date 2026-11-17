@@ -139,16 +139,27 @@ test('Claude whole history carries optional cache hints without blocking text, a
   await assert.rejects(f.api.buildContext(f.api.freezeRefineTarget()), /identity\/epoch\/schema/);
 });
 
-test('an old or invalid saved budget cannot block whole history; it still governs an explicit budgeted read', async () => {
+test('an old or invalid saved budget cannot block whole history; budgeted runs with the shared default and says so', async () => {
   const t = hostTarget(), text = 'whole prose';
   const context = {...t, status:'stored', targetRevision:0, contextIdentity:ref('C'), text, bytes:Buffer.byteLength(text),
     turns:1, users:0, readAt:10, historyMode:'whole'};
   const f = pane(); f.storage.set('pane_context_kb', '401'); // an invalid saved budget
-  f.ctx.fetch = async () => ({ok:true, text:async()=>JSON.stringify(context)});
+  f.ctx.fetch = async (url) => {
+    const query = new URL(url, 'http://fixture').searchParams;
+    return {ok:true, text:async()=>JSON.stringify({...context, historyMode:query.get('historyMode')})};
+  };
   f.api.state.backend = 'claude'; f.api.state.claudeTarget = t;
   assert.equal((await f.api.buildContext(f.api.freezeRefineTarget())).text, text, 'whole history ignores the saved budget');
+  // U32's one invalid-value policy: budgeted no longer throws on the invalid saved budget —
+  // the read runs with the shared 50 KiB default and the resolver marks the substitution.
   f.storage.set('refine_history_mode', 'budgeted');
-  await assert.rejects(f.api.buildContext(f.api.freezeRefineTarget()), /5–400 KiB/);
+  f.ctx.fetch = async (url) => {
+    const query = new URL(url, 'http://fixture').searchParams;
+    assert.equal(query.get('budgetBytes'), String(50 * 1024), 'the invalid budget resolves to the shared 50 KiB default');
+    return {ok:true, text:async()=>JSON.stringify({...context, historyMode:'budgeted'})};
+  };
+  assert.equal((await f.api.buildContext(f.api.freezeRefineTarget())).text, text);
+  assert.match(vm.runInContext('opcRefineResolver.budgetFor(settingsStorage).invalid', f.ctx), /5–400 KiB/);
 });
 
 test('the desktop selector defaults to whole, imports the shared key, and switches back in one click', () => {

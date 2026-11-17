@@ -157,8 +157,12 @@ test('model-specific default/UI ceiling, explicit override preservation, reset, 
   p.el('output-tokens').onchange({ target: { value: '96000' } }); assert.equal(p.api.getOutputTokens(), 96000);
   await p.api.refine(); assert.equal(p.requests[0][1].max_tokens, 96000); assert.equal(p.requests[0][1].output_config.effort, 'medium');
   p.storage.set('pane_refine_output_tokens', '128001');
-  assert.throws(() => p.api.getOutputTokens(), /1024–128000/);
-  assert.throws(() => p.api.getOutputTokens('openrouter', 'other'), /1024–65536/);
+  // U32's one invalid-value policy: an invalid saved cap never throws — it resolves to the
+  // model's own default, is marked where it is edited, and the outcome says so.
+  assert.equal(p.api.getOutputTokens(), 128000);
+  p.api.renderOutputSettings();
+  assert.match(p.el('output-note').textContent, /saved output cap "128001"/);
+  assert.equal(p.api.getOutputTokens('openrouter', 'other'), 8192);
 });
 
 test('unsupported HTTP allowance or non-SSE Anthropic success fails without fallback/partial overwrite', async () => {

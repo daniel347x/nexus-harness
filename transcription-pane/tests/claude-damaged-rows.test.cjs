@@ -11,6 +11,8 @@ const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirn
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const PHONE=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8');
+const REFINE_DEFAULTS=fs.readFileSync(path.join(__dirname,'../static/refine-defaults.js'),'utf8');
+const REFINE_SETTINGS=fs.readFileSync(path.join(__dirname,'../static/refine-settings.js'),'utf8');
 const DAMAGED='stored rows for this conversation are damaged; showing what the raw log allows';
 const env=x=>({schemaVersion:1,backend:'claude',...x});
 
@@ -254,7 +256,7 @@ function phoneFixture() {
       return new Response(JSON.stringify({schemaVersion:1,backend:'claude',status:'unavailable',error:'offline fixture: '+url}),{status:503});}};
   vm.createContext(ctx);
   vm.runInContext('globalThis.window=globalThis;',ctx);
-  vm.runInContext(PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
+  vm.runInContext(REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
   const phone=ctx.__phone;
   const settle=async(n=4)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
   const bindManagerChat=()=>{
