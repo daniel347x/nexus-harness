@@ -1076,3 +1076,29 @@ def test_g1_parity_queue_closes_only_positive_actionable_accounts(actionable, po
     answer = solved(pr)
     assert answer["programs"][0]["lines"] == (2 if not actionable else 1)
     assert answer["programs"][1]["state"] == "starting"
+
+
+@solver
+@pytest.mark.parametrize("projections,open_room", [
+    ({"h1": 140, "h6": 60, "h24": 50}, True),
+    ({"h1": 50, "h6": 91, "h24": 60}, False),
+    ({"h1": 50, "h6": 60, "h24": 140}, True)])
+def test_ruling1_six_hour_line_owns_solver_extras_start_and_pool_state(projections, open_room):
+    pr = parity_running_problem(cut=False)
+    for w in pr["windows"]:
+        w["pace"]["projected_percent_at_reset"] = projections
+        w["lands"] = [min(projections.values()), max(projections.values())]
+    greedy = loop.greedy_fill(pr)
+    answer = solved(pr)
+    assert answer["programs"][0]["lines"] == greedy["programs"][0]["lines"] == (2 if open_room else 1)
+    assert all(row["state"] == ("free" if open_room else "on line") for row in answer["pools"])
+    assert all(row["lands"] == [min(projections.values()), max(projections.values())] for row in answer["pools"])
+    queued = problem([program(work=None, choices=[seat(SOL, "chatgpt")])], pr["windows"][:1], horizon=6)
+    queued["programs"][0].update(max_lines=1, share=1)
+    state = loop.initial_state()
+    loop.apply_rules(queued, state)
+    assert not queued["programs"][0]["rule"]["start_pools"]
+    assert solved(queued)["programs"][0]["lines"] == 0
+    loop.apply_rules(queued, state)
+    assert bool(queued["programs"][0]["rule"]["start_pools"]) is open_room
+    assert (solved(queued)["programs"][0]["state"] == "starting") is open_room

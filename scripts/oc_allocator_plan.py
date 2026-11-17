@@ -1568,7 +1568,7 @@ def _stage_proof(model, run):
 
 
 def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", extras_order=DEFAULT_EXTRAS_ORDER):
-    from oc_allocator_loop import digest, landing, row_template, summary_headline
+    from oc_allocator_loop import digest, landing, row_template, summary_headline, unfilled
     now = problem["now"]
     rows, forecasts, needs = [], {}, []
     for i, program in enumerate(problem["programs"]):
@@ -1712,8 +1712,7 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
         projected = landing(window, now)
         pools.append({"account": window["account"], "used": window.get("used"),
                       "lands": projected or [None, None], "next_reset": window["resets_at"],
-                      "state": "free" if projected is not None and
-                      projected[1] < problem["language"]["defaults"]["unfilled"] * 100 else "on line",
+                      "state": "free" if unfilled(window, now, problem["language"]["defaults"]["unfilled"]) else "on line",
                       "binding": window["id"], "basis": window.get("basis"), "expiring": None})
     event = min(events, default=None)
     stages = (("joined", plan_run),) if method == "joined" else (("plan", plan_run), ("one look", look_run))
