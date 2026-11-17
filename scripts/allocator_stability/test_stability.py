@@ -118,6 +118,22 @@ def test_barely_changed_excludes_new_allowances_and_changed_permissions():
     assert not input_drift(a, b)["eligible"]
 
 
+def test_barely_changed_allows_small_price_drift_but_not_new_flight_or_cap():
+    a = example()["problem"]
+    b = copy.deepcopy(a)
+    b["now"] += 900
+    p = b["programs"][0]
+    cell = next(iter(next(iter(p["prices"].values())).values()))
+    cell["mean"] *= 1.005
+    cell["basis"] = "A newer measurement"
+    assert input_drift(a, b)["eligible"]
+    b["windows"][0]["in_flight_p90"] = 2
+    assert not input_drift(a, b)["eligible"]
+    b["windows"][0]["in_flight_p90"] = a["windows"][0]["in_flight_p90"]
+    p["cap"] = {"chatgpt": 3}
+    assert not input_drift(a, b)["eligible"]
+
+
 def test_mass_pause_excludes_dan_hold_and_counts_critical():
     p = example()["problem"]
     a = p["programs"][0]

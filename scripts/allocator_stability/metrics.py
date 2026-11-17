@@ -66,8 +66,9 @@ def input_drift(a, b):
         reasons.append("The native window inventory changed")
     for wid in sorted(wa.keys() & wb.keys()):
         left, right = wa[wid], wb[wid]
-        categorical = ("limit", "resets_at", "account", "kind", "scope", "enabled",
-                       "rolling", "opens_at_first_use", "stale", "unavailable")
+        categorical = ("limit", "resets_at", "account", "kind", "scope", "unit", "enabled",
+                       "rolling", "opens_at_first_use", "stale", "unavailable",
+                       "reserve_per_day", "calls", "in_flight_p90")
         changed = [name for name in categorical if left.get(name) != right.get(name)]
         if changed:
             reasons.append(f"{wid}: native allowance or availability changed")
@@ -89,10 +90,13 @@ def input_drift(a, b):
     for key in sorted(pa.keys() & pb.keys()):
         left, right = pa[key], pb[key]
         for field in ("ladders", "role_overrides", "queue_place", "class", "care", "hold",
-                      "hold_lines", "max_lines", "current", "state", "options", "prices",
-                      "speed", "overhead_seat_hours_per_hour", "demand"):
+                      "hold_lines", "max_lines", "current", "state", "cap", "audit_levels",
+                      "audit_level_fixed", "pinned_until", "pinned_allocation", "demand"):
             if canonical(left.get(field)) != canonical(right.get(field)):
                 reasons.append(f"{key}: {field} changed")
+        for field in ("prices", "options", "speed", "overhead_seat_hours_per_hour"):
+            if not small_coefficient_drift(left.get(field), right.get(field)):
+                reasons.append(f"{key}: {field} changed by more than one percent or changed shape")
         sa, sb = left.get("measured_spend") or {}, right.get("measured_spend") or {}
         for wid in sorted(sa.keys() | sb.keys()):
             x, y = sa.get(wid, 0), sb.get(wid, 0)
@@ -104,6 +108,19 @@ def input_drift(a, b):
                               "relative_change": relative})
     return {"eligible": not reasons, "reasons": sorted(set(reasons)),
             "elapsed_seconds": elapsed, "meters": windows, "spend": spend}
+
+
+def small_coefficient_drift(a, b):
+    """One-percent numeric drift; provenance prose does not change a coefficient."""
+    if number(a) and number(b):
+        return abs(a - b) <= .01 * abs(a) + 1e-12
+    if isinstance(a, dict) and isinstance(b, dict):
+        ignored = {"basis", "fallback", "notes"}
+        ka, kb = set(a) - ignored, set(b) - ignored
+        return ka == kb and all(small_coefficient_drift(a[k], b[k]) for k in ka)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(small_coefficient_drift(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def pause_counts(problem, allocation):
