@@ -421,10 +421,10 @@ def _audit_comparison(program="PROGRAM"):
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Separates captured workers and legacy caps from proposals and counts unqueued observations honestly; each total-credit pace names its source window while unread casts remain explicit.,
+#   comment=Separates captured workers and legacy caps from proposals and counts unqueued work honestly; total credit names its window as over its share or in hand and unread casts stay explicit.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render captured facts and source-labelled total pace without changing choices."""
+    """Render captured facts and source-labelled total credit in Dan's words."""
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
@@ -454,7 +454,7 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         compiled = compiled_index.get(key, {})
         pace = None if row.get("state") == "not_on_queue" else row.get("pace_hours")
         pace_text = ("pace not recorded" if pace is None else "on pace" if pace == 0 else
-                     f"{_number(abs(pace))} h {'ahead' if pace > 0 else 'behind'}")
+                     f"{_number(abs(pace))} h {'in hand' if pace > 0 else 'over its share'}")
         if pace is not None and row.get("pace_window"):
             account, _, window = row["pace_window"].partition("/")
             pace_text += f" on {account}" + (f" ({_words(window)})" if window else "")

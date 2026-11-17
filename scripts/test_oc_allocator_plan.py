@@ -1825,6 +1825,17 @@ def test_network_three_tier_continuous_product_and_role_override_parity(monkeypa
 EXACT_BYTE_BASELINE = json.loads((FIXTURES / "exact-byte-baseline-5e6226dc.json").read_text())
 
 
+def historical_exact_json(problem, answer):
+    """Verify Leg 21's additive display provenance, then keep every historical byte."""
+    legacy = copy.deepcopy(answer)
+    programs = {p["key"]: p for p in problem["programs"]}
+    for row in legacy.get("programs", []):
+        credits = programs[row["key"]].get("credit_hours", {})
+        source = min(credits, key=lambda wid: (credits[wid], wid), default=None)
+        assert row.pop("pace_window", None) == source
+    return plan._json(legacy)
+
+
 @solver
 @pytest.mark.parametrize("factory,args,kwargs,expected", EXACT_BYTE_BASELINE["rows"])
 def test_quality_cap_preserves_leg4_exact_bytes(factory, args, kwargs, expected):
@@ -1834,7 +1845,8 @@ def test_quality_cap_preserves_leg4_exact_bytes(factory, args, kwargs, expected)
     if pr["language"]["defaults"]["solve_seconds"] == 600:
         pr["language"]["defaults"]["solve_seconds"] = 300
     answer = plan.solve(pr, time_limit=300)
-    assert hashlib.sha256(plan._json(answer).encode()).hexdigest() == expected
+    # [ap:T3655D] allows only this verified display field; hashes remain unchanged.
+    assert hashlib.sha256(historical_exact_json(pr, answer).encode()).hexdigest() == expected
     assert "capped_cells" not in answer.get("solver", {})
 
 
@@ -1966,7 +1978,7 @@ def test_quality_cap_label_is_sparse_and_exact_json_stays_unchanged():
                 "quality_loss", "quality_cap_forecast"):
         assert key not in answer["solver"]
     assert not any("Solver quality product capped" in note for note in answer["notes"])
-    assert hashlib.sha256(plan._json(answer).encode()).hexdigest() == EXACT_BYTE_BASELINE["rows"][0][3]
+    assert hashlib.sha256(historical_exact_json(pr, answer).encode()).hexdigest() == EXACT_BYTE_BASELINE["rows"][0][3]
 
 
 @solver

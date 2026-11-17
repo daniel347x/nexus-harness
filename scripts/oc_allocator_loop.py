@@ -761,10 +761,10 @@ def overrun_seats(p, window, windows, saved):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps scoped walls and line gates unchanged while explaining line-scaling credit separately from total credit with overhead; signed Conductor notice balances retain their meaning.,
+#   comment=Keeps scoped walls and line gates unchanged while naming line and total credit as over its share or in hand; signed Conductor notice balances retain their meaning.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
-    """Keep every rule gate unchanged and name the balance that caused a line step."""
+    """Keep rule gates unchanged and explain line and total credit in Dan's words."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     watch_windows, hard_windows = [], []
@@ -922,12 +922,13 @@ def apply_rules(problem, state, *, hard_accounts=None):
                     balance = credit.get(w["id"], 0)
                     scaling = line_credit.get(w["id"], balance)
                     position = ("on its share" if scaling == 0 else
-                                f"{_number(abs(scaling))} h {'behind' if scaling < 0 else 'ahead of'} its share")
+                                f"{_number(abs(scaling))} h "
+                                f"{'over its share' if scaling < 0 else 'in hand'}")
                     total = ""
                     if not math.isclose(balance, scaling, rel_tol=1e-9, abs_tol=1e-9):
                         total_position = ("on its share" if balance == 0 else
                                           f"{_number(abs(balance))} h "
-                                          f"{'behind' if balance < 0 else 'ahead of'} its share")
+                                          f"{'over its share' if balance < 0 else 'in hand'}")
                         total = f"; total credit is {total_position}"
                     projected = landing(w, now)
                     state_word = pool_state(w, now, cfg)

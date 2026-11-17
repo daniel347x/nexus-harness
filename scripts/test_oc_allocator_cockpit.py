@@ -967,7 +967,7 @@ def test_fix21_pace_names_its_window_not_the_turn_wait(display_0245, source):
     assert view["programs"][3].get("pace_window") == example["pace_window"]
     text = module().render(view, {"mode": "dry_run"}, f["programs"])
     line = next(line for line in text.splitlines() if line.startswith("unified archiving · "))
-    assert "332.11 h behind on claude:third (weekly)" in line
+    assert "332.11 h over its share on claude:third (weekly)" in line
     assert "waits until" in text and "grok:main to return to its line" in text
     assert view["programs"][3]["wait"] == example["wait"]
     assert record == before
