@@ -90,7 +90,7 @@
       "source": "The saved look's original share_meter, before Stage 1's separate dollar display conversion. Ledger estimates are deliberately not sampled into quota_readings.",
       "window": {"id": "monthly", "label": "monthly", "kind": "monthly", "seconds": null, "unit": "percent", "used": 2.95, "limit": 100, "remaining": 97.05, "percent_used": 2.95, "resets_at": 1796878800.0, "scope": "account"},
       "rows": [],
-      "expected": {"burn_per_hour": {"h1": null, "h6": null, "h24": null}, "hours_left": 555.22, "line_per_hour": 0.166, "projected_percent_at_reset": {"h1": null, "h6": null, "h24": null}, "state": null, "estimated": false}
+      "expected": {"burn_per_hour": {"h1": null, "h6": null, "h24": null}, "hours_left": 555.22, "line_per_hour": 0.166, "projected_percent_at_reset": {"h1": null, "h6": null, "h24": null}, "state": null, "estimated": true}
     }
   }
 }
