@@ -242,7 +242,7 @@ def test_unknown_waits_again_until_its_limit_and_does_not_reset_on_exit_two():
     ("C3a", lambda c: setattr(c, "note", R.known(result_note(stale=["S1: out of date"]))), "stale_binding"),
     ("C5", lambda c: c.git.value.update(head=None), "check_failed: git"),
     ("C6", lambda c: c.git.value.update(files=["outside/seam.py"]), "check_failed: diff_outside"),
-    ("C12", lambda c: setattr(c, "note", R.known(result_note(step_up="P2"))), "not_built: STEP-UP"),
+    ("C12", lambda c: setattr(c, "note", R.known(result_note(step_up="P2"))), ""),
     ("C13", lambda c: setattr(c, "note", R.known(result_note(landing="blocked", pieces_done=[],
         piece_open="P1: decision needed", confidence="low"))), "low_confidence"),
     ("C16", lambda c: setattr(c, "note", R.known(result_note(landing="continues", pieces_done=[],
@@ -255,7 +255,8 @@ def test_r1_stopping_rows_in_table_order(row, change, reason):
         ctx.spills = {"P1": 1}
     change(ctx)
     result = R.landing_check(ctx)
-    assert result["action"] == ("back" if row in ("L2", "C5", "C6") else "stop") and result["reason"] == reason
+    assert result["action"] == ("back" if row in ("L2", "C5", "C6") else
+                                "step_up" if row == "C12" else "stop") and result["reason"] == reason
     # STEP-UP is deferred until C17 has had the last word.
     assert result["checks"][-1]["id"] == ("C17" if row == "C12" else row)
 
@@ -300,7 +301,7 @@ def test_a_later_row_can_fill_a_flag_and_stepup_slot_without_changing_the_table_
                                 step_up={"piece": "P2", "reason": "Finish the high-risk open piece"})
     monkeypatch.setattr(R, "CHECK_ROWS", tuple((row, effort if row == "C11" else run) for row, run in R.CHECK_ROWS))
     result = R.landing_check(landing())
-    assert result["reason"] == "not_built: STEP-UP" and result["flags"][0]["id"] == "C11"
+    assert result["action"] == "step_up" and result["flags"][0]["id"] == "C11"
     ctx = landing()
     ctx.legs_used = 4
     assert R.landing_check(ctx)["reason"] == "not_built: prescreen and audit pair"
@@ -351,7 +352,7 @@ def test_c6_declared_scope_flags_undeclared_backs_and_future_handup_is_not_a_wri
     result = R.landing_check(ctx)
     assert result["reason"] == "check_failed: diff_outside" and result["checks"][-1]["id"] == "C6"
     ctx.plan["series"]["allowed_paths"] = ["outside/*.py"]
-    assert R.landing_check(ctx)["reason"] == "not_built: STEP-UP"
+    assert R.landing_check(ctx)["action"] == "step_up"
     ctx.git.value["files"] = ["src/x.py", "scripts/test_new.py"]
     assert R.row_c6(ctx).status == "pass"
 
@@ -914,19 +915,13 @@ def test_wait_exit_two_and_unknown_rearm_and_unknown_expiry(process_fixture, mon
     assert store.read()["outcome"]["reason"] == "crashed" and len(runtime.waited) == 1
 
 
-def test_owner_cap_and_ready_stepup_use_exact_interim_stops(process_fixture):
-    for landing_value, flags, detail in [
-        (addendum(), ["--legs", "1"], "cap_reached"),
-        (addendum(step_up="P2"), [], "hand-up"),
-    ]:
-        runtime = FakeRuntime(landings=[landing_value])
-        store = R.SeriesStore("[ap:SERIES]")
-        for path in (store.path, store.lock_path):
-            path.unlink(missing_ok=True)
-        assert R.start(start_args(*flags), runtime=runtime) == 3
-        outcome = store.read()["outcome"]
-        assert outcome["reason"] == ("not_built: STEP-UP" if not flags else "not_built: prescreen and audit pair")
-        assert len(runtime.started) == 1
+def test_owner_cap_still_precedes_a_ready_stepup(process_fixture):
+    runtime = FakeRuntime(landings=[addendum(step_up="P2")])
+    assert R.start(start_args("--legs", "1", "--step-up-agent", "strong"), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["outcome"]["reason"] == "not_built: prescreen and audit pair"
+    assert state["pending"] == {"P2": "The leg requested a hand-up"}
+    assert len(runtime.started) == 1
 
 
 # Reuse the existing offline real-start fixture without changing its test file.
@@ -1226,7 +1221,7 @@ def test_r2_handup_with_in_piece_edits_and_no_test_gets_flags_then_stepup_not_ba
     ctx = ledger_context(value)
     ctx.ledger.value["tools"] = [tool("edit", edited_paths=["/work/tree/code.py"])]
     result = R.landing_check(ctx)
-    assert result["reason"] == "not_built: STEP-UP"
+    assert result["action"] == "step_up"
     assert next(c for c in result["checks"] if c["id"] == "C7")["status"] == "flag"
     assert all(c["status"] != "back" for c in result["checks"])
 
@@ -1558,3 +1553,105 @@ def test_r2_arming_baseline_includes_an_existing_untracked_acceptance_file(relay
     ctx.acceptance = R.Evidence(**baseline)
     ctx.git = R.git_facts(root, base, acceptance_files=["test_acceptance.py"])
     assert R.row_c4(ctx).reason == "check_failed: acceptance"
+
+
+def test_r3_stepup_header_native_row_and_return_to_the_next_seat(process_fixture, monkeypatch):
+    import oc_seat
+    seen = []
+    monkeypatch.setattr(oc_seat, "start_quick", lambda **kw: seen.append(kw) or "ses_step")
+    assert R.Runtime().start_leg("strong", "[ap:STEP]", "[ap:PROG]", "step-up implementer") == "ses_step"
+    assert seen == [{"agent": "strong", "socket": "[ap:STEP]", "program": "[ap:PROG]",
+                     "launcher": "oc_relay", "row": "IMPL.step_up"}]
+    runtime = FakeRuntime(landings=[addendum(step_up="P2"), addendum(pieces_done=["P2"]),
+                                    addendum(landing="done", pieces_done=["P3"])])
+    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 3
+    assert [s["agent"] for s in runtime.started] == ["cheap-one", "strong", "cheap-one"]
+    h = R.parse_leg_header(runtime.notes[runtime.started[1]["socket"]])["series_leg"]
+    assert h["pieces"] == ["P2"] and h["role"] == "step-up implementer"
+    assert h["step_up"] == {"piece": "P2", "reason": "The leg requested a hand-up"}
+    assert not R.SeriesStore("[ap:SERIES]").read()["pending"]
+
+
+def test_r3_stepup_continues_on_stronger_seat_and_counts_toward_the_cap(process_fixture):
+    pieces = [piece(f"P{i}") for i in range(1, 5)]
+    runtime = FakeRuntime(pieces=pieces, landings=[addendum(step_up="P2"),
+        addendum(landing="continues", pieces_done=[], piece_open="P2: halfway"),
+        addendum(pieces_done=["P2"])])
+    assert R.start(start_args("--step-up-agent", "strong", "--legs", "3"), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert [s["agent"] for s in runtime.started] == ["cheap-one", "strong", "strong"]
+    assert all(leg["header"]["pieces"] == ["P2"] for leg in state["legs"][1:])
+    assert state["outcome"]["detail"].startswith("cap_reached")
+
+
+def test_r3_pending_future_handup_runs_prerequisite_then_stronger_piece_without_a_wake(process_fixture):
+    pieces = [piece(), piece("P2"), piece("P3"), piece("P4", after=["P3"])]
+    runtime = FakeRuntime(pieces=pieces, landings=[addendum(pieces_done=["P1", "P2"], step_up="P4"),
+        addendum(pieces_done=["P3"]), addendum(landing="done", pieces_done=["P4"])])
+    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert [leg["header"]["pieces"] for leg in state["legs"][1:]] == [["P3"], ["P4"]]
+    assert [s["agent"] for s in runtime.started] == ["cheap-one", "cheap-one", "strong"]
+    assert len([c for c in runtime.captures if c[1].startswith("📊")]) == 1
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_r3_no_stronger_seat_runs_only_transitively_independent_pieces_then_waits(process_fixture, refused):
+    pieces = [piece(), piece("P2"), piece("P3", after=["P2"]), piece("P4", after=["P3"]),
+              piece("P5"), piece("P6")]
+    runtime = FakeRuntime(pieces=pieces, landings=[addendum(step_up="P2"),
+                                                  addendum(pieces_done=["P5", "P6"])])
+    native, attempts = runtime.start_leg, []
+    def start(agent, socket, program, role):
+        attempts.append((agent, role))
+        if role == "step-up implementer":
+            raise SystemExit(6)
+        return native(agent, socket, program, role)
+    runtime.start_leg = start
+    flags = ["--step-up-agent", "strong"] if refused else []
+    assert R.start(start_args(*flags), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["outcome"]["reason"] == "step_up_wait"
+    assert [leg["header"]["pieces"] for leg in state["legs"][1:]] == [["P5", "P6"]]
+    assert len(state["legs"]) == 2
+    assert sum(role == "step-up implementer" for _, role in attempts) == int(refused)
+    if refused:
+        assert len(state["unstarted_step_ups"]) == 1
+        assert state["unstarted_step_ups"][0]["attempts"][0]["status"] == "start_refused"
+
+
+def test_r3_waiting_handup_seats_and_resume_starts_it_and_reuses_a_matching_refused_socket(process_fixture, monkeypatch):
+    runtime = FakeRuntime(landings=[addendum(step_up="P2"),
+        addendum(pieces_done=["P2"]), addendum(landing="done", pieces_done=["P3"])])
+    native = runtime.start_leg
+    runtime.start_leg = lambda agent, socket, program, role: (
+        (_ for _ in ()).throw(SystemExit(6)) if role == "step-up implementer"
+        else native(agent, socket, program, role))
+    # P3 depends on P2, so there is no independent leg and the refused header
+    # still has the same number when the Conductor supplies a working seat.
+    runtime.plan["pieces"][2]["after"] = ["P2"]
+    runtime.prompt = "S1: [binding] Keep the API\n" + fenced(runtime.plan)
+    runtime.notes["[ap:SPROMP]"] = runtime.prompt
+    first = header(**R.next_seat(runtime.plan["pieces"], set()))
+    first["standing_prompt"]["sha256"] = R.prompt_sha256(runtime.prompt)
+    runtime.notes["[ap:FIRSTL]"] = R.leg_note(first, [])
+    assert R.start(start_args("--step-up-agent", "unavailable"), runtime=runtime) == 3
+    store = R.SeriesStore("[ap:SERIES]")
+    waiting = store.read()
+    assert waiting["outcome"]["reason"] == "step_up_wait"
+    socket = waiting["unstarted_step_ups"][0]["socket"]
+    runtime.start_leg = native
+    R.seats(R.parser().parse_args(["seats", "--series", "[ap:SERIES]", "--step-up-agent", "strong"]), runtime=runtime)
+    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
+    R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime)
+    assert R.owner(store, runtime=runtime) == 3
+    assert runtime.started[1]["socket"] == socket and runtime.started[1]["agent"] == "strong"
+    assert [leg["leg"] for leg in store.read()["legs"]] == [1, 2, 3]
+
+
+def test_r3_finished_handup_never_starts_a_stronger_redo(process_fixture):
+    runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"], step_up="P1")])
+    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert len(runtime.started) == 1 and not state["pending"]
+    assert any(flag["id"] == "C14" for flag in state["flags"])

@@ -377,11 +377,20 @@ def next_seat(pieces: list[dict], done: set[str], *, previous: dict | None = Non
     first = by_id[start] if start and any(p["id"] == start for p in candidates) else candidates[0]
     role = piece_role(first, pending)
     if role == "step-up implementer":
-        return {"role": role, "pieces": [first["id"]],
-                "step_up": {"piece": first["id"], "reason": pending[first["id"]]}}
+        if set(first["after"]) <= done:
+            return {"role": role, "pieces": [first["id"]],
+                    "step_up": {"piece": first["id"], "reason": pending[first["id"]]}}
+        # A pending piece whose prerequisites are later in plan order is still
+        # a seat boundary, not permission to start the stronger seat early.
+        candidates = [p for p in undone if not depends_on(p["id"], set(pending), pieces)]
+        if not candidates:
+            return {"role": "step-up implementer", "pieces": [], "step_up": None}
+        first = candidates[0]
+        role = piece_role(first, pending)
     run = []
-    begin = candidates.index(first)
-    for piece in candidates[begin:]:
+    sequence = candidates if not step_up_available else undone
+    begin = sequence.index(first)
+    for piece in sequence[begin:]:
         if piece_role(piece, pending) != role or depends_on(piece["id"], set(pending) - done, pieces):
             break
         run.append(piece["id"])
@@ -1234,10 +1243,10 @@ CHECK_ROWS = (
 #   id=oc-relay@landing_check,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Runs every fixed landing row in order with fresh F inputs accumulated FLAGs first BACK or STOP and deferred STEP-UP.,
+#   comment=Runs the fixed landing table with fresh F inputs accumulated FLAGs first BACK or STOP and STEP-UP only after the final row.,
 # ]
 def landing_check(ctx: Landing) -> dict:
-    """The relay's entire judgment: §6.4, with later-build checks explicit."""
+    """The relay's entire judgment: §6.4, with STEP-UP deferred until the end."""
     checks, flags = [], []
     step_up, waiting = None, None
     for row, evaluate in CHECK_ROWS:
@@ -1262,7 +1271,7 @@ def landing_check(ctx: Landing) -> dict:
         if check.status == "step_up":
             step_up = step_up or check.data
     if step_up:
-        return {"action": "stop", "reason": "not_built: STEP-UP", "detail": step_up["reason"],
+        return {"action": "step_up", "reason": "", "detail": step_up["reason"],
                 "checks": checks, "flags": flags, "step_up": step_up}
     return {"action": "continue", "reason": "", "detail": "", "checks": checks, "flags": flags, "step_up": None}
 
@@ -2081,6 +2090,9 @@ def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int 
             leg["agent_list"], leg["agent_index"] = agents, 0
         index = leg.get("agent_index", 0)
         if index >= len(agents):
+            if role == "step-up implementer":
+                defer_step_up(store, leg)
+                return None
             save_leg(store, leg)
             return finish(store, runtime, "start_refused", leg.get("start_error", "The armed agent list is exhausted"))
         def claim(current):
@@ -2124,7 +2136,31 @@ def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int 
         return None
 
 
+# @beacon[
+#   id=oc-relay@defer_step_up,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Keeps a refused stronger-seat attempt without charging a leg or cap slot and diverts independent work before step_up_wait.,
+# ]
+def defer_step_up(store: SeriesStore, leg: dict) -> None:
+    """A refused start is evidence, not a used leg; never retry it in this run."""
+    leg["phase"] = "step_up_deferred"
+    def deferred(state):
+        state.setdefault("unstarted_step_ups", []).append(copy.deepcopy(leg))
+        state["step_up_unavailable"] = {
+            "agent": state["cast"]["step_up"], "detail": leg.get("start_error", "No step-up seat is armed")}
+        state["legs"].pop()
+    store.update(deferred)
+
+
+# @beacon[
+#   id=oc-relay@prepare_next,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Prepares the next exact piece run including stronger-seat continuations pending hand-ups and independent no-seat diversion.,
+# ]
 def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
+    """Extend the one next-socket owner; no handed-up piece returns to cheap seats."""
     state = store.read()
     if state["cancel_requested"]:
         return finish(store, runtime, "cancelled", "The running leg's landing was processed; no further start")
@@ -2136,16 +2172,27 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
             series_result = None if previous.get("has_series_result") else "missing"
             save_leg(store, previous, series_result=series_result)
         return finish(store, runtime, "not_built: prescreen and audit pair", "The series reached its end")
-    selected = next_seat(state["plan"]["pieces"], set(state["done"]), previous=previous["header"],
-                         addendum=value, pending=state["pending"])
-    if selected["role"] == "step-up implementer":
-        return finish(store, runtime, "not_built: STEP-UP", "A pending hand-up is ready")
+    available = bool(state["cast"]["step_up"]) and not state.get("step_up_unavailable")
+    request = (previous.get("evaluation") or {}).get("step_up")
+    if request and request["piece"] not in state["done"] and available:
+        selected = {"role": "step-up implementer", "pieces": [request["piece"]], "step_up": request}
+    else:
+        selected = next_seat(state["plan"]["pieces"], set(state["done"]), previous=previous["header"],
+                             addendum=value, pending=state["pending"], step_up_available=available)
+    if selected["role"] == "step-up implementer" and not available:
+        # A stronger-seat continuation may not go down; only independent pieces
+        # are diverted, and the original piece remains in pending.
+        selected = next_seat(state["plan"]["pieces"], set(state["done"]),
+                             pending=state["pending"], step_up_available=False)
+    if not selected["pieces"]:
+        return finish(store, runtime, "step_up_wait", "Independent pieces are done; the handed-up work needs a step-up seat")
     h = {**state["legs"][0]["header"], **selected, "standing_prompt": state["standing_prompt"],
          "leg": len(state["legs"]) + 1, "ruling": state["ruling"]}
     title = f"⏳ {state['unit']} · S{state['n']} Leg {h['leg']} · {h['role']}"
     note = leg_note(h, state["addenda"])
     # A crash between creation and state publication is recovered by header identity.
-    socket = None
+    socket = next((item["socket"] for item in state.get("unstarted_step_ups", [])
+                   if item["header"] == h), None)
     for child in runtime.children(state["series"]):
         if title in child["name"]:
             _, existing = runtime.read(child["uuid"])
@@ -2167,7 +2214,7 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
 #   id=oc-relay@owner,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Owns one leg at a time through oc_seat with native fallback fresh machine facts one BACK per failed check and scoped recovery.,
+#   comment=Owns one leg at a time through oc_seat with native fallback fresh facts scoped BACK and stronger-seat hand-ups without a cheap redo.,
 # ]
 def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
     runtime = runtime or Runtime()
@@ -2206,6 +2253,8 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 if not leg["session"]:
                     if (terminal := start_with_fallback(store, runtime, leg)) is not None:
                         return terminal
+                    if leg["phase"] == "step_up_deferred":
+                        continue
                 leg["phase"] = "running"
                 own = leg.setdefault("own_sessions", [])
                 if leg["session"] not in own:
@@ -2347,7 +2396,7 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 {**flag, "leg": leg["leg"]} for flag in leg.get("observation_flags", []) + result["flags"]]
             if facts.status == "available":
                 fields["head"] = facts.value["head"]
-            if result["action"] == "continue":
+            if result["action"] in ("continue", "step_up"):
                 if not ctx.addendum:
                     # No next-piece decision can be made from an unreadable landing.
                     # A failed note read FLAGs; it is not a new timeout or a STOP.
@@ -2478,6 +2527,7 @@ def resume(args, *, runtime: Runtime | None = None) -> int:
             last["phase"] = "processed"
             last["resumed_after"] = old_outcome["reason"]
         state["ruling"] = args.ruling or state.get("ruling")
+        state.pop("step_up_unavailable", None)
         state["options"]["audit_deferred"] = args.audit_deferred
         state.update(outcome=None, report=None, cancel_requested=False)
         state.pop("report_error", None)
