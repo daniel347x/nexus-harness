@@ -101,6 +101,26 @@ of this leg.
   instrument; the runner does not set them or switch the allocator on.
 - `run-receipt.json`: time and manifest/report hashes.
 
+Count tables can be regenerated from completed receipts without spending any
+more solver time:
+
+```bash
+$PY -B scripts/allocator_stability/run.py --demand off --out "$OUT" --collect-only
+```
+
+The collector preserves the execution-time report as `summary.execution.*`,
+records its own source pin and file hashes, and links its report hash to the
+unchanged execution receipt. It can correct comparison and classification
+logic, not missing state or native answers. Wait and binding-window flips are
+reported separately from line, seat and login flips; changed program inventories
+never create a flip numerator with a zero comparison denominator.
+
+An API status of `infeasible` is not automatically a proof that the mathematical
+seat problem is infeasible. Unstaged rejections, native errors, accepted
+`best_found` calls and reported timeouts have separate counts, with native
+details retained. A failed or missing requested captured-input control makes
+the run incomplete, just as a missing chain does.
+
 ## What is exact, and what is not
 
 These are final-code experiments on recorded inputs, not exact reconstructions
@@ -109,6 +129,10 @@ documents that session identities, ledger call histories and some state-only
 baselines were not saved.
 
 The first captured total credit is post-debit, so it is not debited twice.
+The same rule applies when a program first appears later in the inventory.
+Its separate declared-cap accumulator still receives that look's observed
+debit. A declared-cap wait remains a mass/critical-pause event when applicable,
+but is excluded from false-pause candidate counts.
 Later credits, pool counters, login stands, prior allocation and simulated
 notice memory are carried. Captured observations are refreshed each look;
 proposed lines or login moves are never treated as completed actions. Recorded

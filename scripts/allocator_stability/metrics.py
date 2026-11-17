@@ -18,6 +18,8 @@ def decisions(record):
                       ("seats", "role_seats", "audit_level")},
             "logins": copy.deepcopy(row.get("logins") or {}),
             "state": row.get("state"),
+            "wait": copy.deepcopy(row.get("wait")),
+            "binding_windows": copy.deepcopy(row.get("binding_windows") or []),
         }
     return {
         "programs": programs,
@@ -36,18 +38,21 @@ def compare_decisions(a, b):
     program_keys = sorted(a["programs"].keys() | b["programs"].keys())
     for key in program_keys:
         left, right = a["programs"].get(key), b["programs"].get(key)
-        for field in ("lines", "seats", "logins", "state"):
+        for field in ("lines", "seats", "logins", "state", "wait", "binding_windows"):
             before = (left or {}).get(field)
             after = (right or {}).get(field)
+            comparable = left is not None and right is not None
             rows.append({"kind": field, "program": key, "before": before, "after": after,
-                         "changed": canonical(before) != canonical(after),
-                         "comparable": left is not None and right is not None})
+                         "changed": comparable and canonical(before) != canonical(after),
+                         "inventory_changed": not comparable,
+                         "comparable": comparable})
     for field in ("targets", "raw_notices", "settled_notices"):
         for key in sorted(a[field].keys() | b[field].keys()):
             before, after = a[field].get(key), b[field].get(key)
             rows.append({"kind": field, "key": key, "before": before, "after": after,
                          "changed": canonical(before) != canonical(after), "comparable": True})
     return {"rows": rows, "any_flip": any(r["changed"] for r in rows),
+            "inventory_changes": sorted({r["program"] for r in rows if r.get("inventory_changed")}),
             "counts": {kind: sum(r["changed"] for r in rows if r["kind"] == kind)
                        for kind in sorted({r["kind"] for r in rows})},
             "denominators": {kind: sum(r["comparable"] for r in rows if r["kind"] == kind)
@@ -125,7 +130,7 @@ def small_coefficient_drift(a, b):
 
 def pause_counts(problem, allocation):
     programs = {p["key"]: p for p in problem["programs"]}
-    paused, critical, excluded = [], [], []
+    paused, eligible, critical, excluded = [], [], [], []
     for row in allocation.get("programs", []):
         p = programs.get(row["key"])
         if p is None or row.get("lines", 0) > 0 or row.get("state") not in {"paused", "waiting"}:
@@ -138,17 +143,26 @@ def pause_counts(problem, allocation):
             reason = "The program is halted"
         elif p.get("state") not in {"running", "paused"}:
             reason = "This is an unstarted queue place"
+        elif (p.get("rule") or {}).get("pause") == "cap" or wait.get("reason") == "cap":
+            reason = "Dan's declared program cap has been reached"
         elif wait.get("reason") == "patience" or wait.get("kind") == "patience":
             reason = "The answer names a patience wait"
         item = {"key": row["key"], "words": row.get("words"), "wait": wait,
                 "why": row.get("why"), "class": p.get("class")}
-        if reason:
-            excluded.append({**item, "excluded_because": reason})
-        else:
+        # C3 counts the event even when a declared cap or a patience choice
+        # explains it. C2 excludes those reasons from false-pause candidates.
+        running_wait = (p.get("state") in {"running", "paused"} and
+                        not p.get("hold") and p.get("hold_lines") != 0)
+        if running_wait:
             paused.append(item)
             if p.get("class") == "critical":
                 critical.append(item)
-    return {"paused": paused, "critical": critical, "excluded": excluded,
+        if reason:
+            excluded.append({**item, "excluded_because": reason})
+        else:
+            eligible.append(item)
+    return {"paused": paused, "eligible_fundable_probes": eligible,
+            "critical": critical, "excluded": excluded,
             "mass_pause": len(paused) >= 2, "critical_pause": bool(critical)}
 
 
