@@ -621,7 +621,8 @@ def _prune_seats(program, blocks, name, seats, *, free, primary, deciding):
     return result
 
 
-def _casts(problem, program, blocks, choices, option, start, end, index, *, prune=True, deadline=INF, model=None):
+def _casts(problem, program, blocks, choices, option, start, end, index, *, prune=True, deadline=INF, model=None,
+           first_limit=None):
     """Exact complete-model casts; account routing is factored, not multiplied."""
     primary = [name for name, block in blocks.items() if block["ladder"] == "implementers"]
     if len(primary) != 1:
@@ -632,7 +633,8 @@ def _casts(problem, program, blocks, choices, option, start, end, index, *, prun
     allowed = {}
     for name in active:
         block = blocks[name]
-        lines = _period_limit(problem, program, start, end, index)
+        lines = first_limit if index == 0 and first_limit is not None else _period_limit(
+            problem, program, start, end, index)
         need = (end - start) / 3600 * (
             lines if name == primary else block["fraction"] * (
                 option.get("eta", {}).get(block["ladder"], 0) * lines +
@@ -703,32 +705,64 @@ def _charge(model, i, t, block, seat, route, hours):
         model.notes.add(f"{wid}: an unmeasured native price is not zero; its measured window watch still applies")
 
 
+# @beacon[
+#   id=oc-allocator-plan@_extras_pairs,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Uses the rule loop's Extras owner after bucket offers; only positive actionable queued use closes an account and every causal throttle account must qualify before restoration.,
+# ]
 def _extras_pairs(problem):
-    pairs = set()
-    cfg = problem["language"]["defaults"]
-    for window in problem["windows"]:
-        if not _bucket(window):
-            continue
-        lands = window.get("lands")
-        unfilled = lands and len(lands) > 1 and _number(lands[1]) and lands[1] < cfg["unfilled"] * 100
-        if not unfilled:
-            continue
-        queued = any(p.get("state") == "queued" and not p.get("hold") and p.get("start") and
-                     any(window["pool"] == route.get("pool") or window["account"] == route.get("pool")
-                         for block in _blocks(p).values() for seat in block.get("seats", [])
-                         for route in seat.get("routes", [])) for p in problem["programs"])
-        if queued:
-            continue
-        for i, program in enumerate(problem["programs"]):
+    """Ask G1's single Extras owner after its ordinary bucket offers.
+
+    The small bucket pass supplies the room and starting rows that extras_pools
+    needs. It does not allocate surplus or replace either solver objective.
+    In particular, merely admitting an account or booking a zero-cost support
+    choice is not a queued claim on that account.
+    """
+    from oc_allocator_loop import FillRoom, cost_accounts, extras_pools, fill_program, program_accounts
+    room, rows, started = FillRoom(problem), [], set()
+    for program in sorted(problem["programs"], key=lambda p: (p["queue_place"], p["key"])):
+        before = copy.deepcopy(room)
+        row = fill_program(problem, program, room)
+        if row["state"] == "starting":
+            used = cost_accounts(program, room) if program.get("can_act", True) else set()
+            if not program.get("start") or used & started:
+                row = {**row, "state": "waiting", "lines": 0}
+                room = before
+            else:
+                started.update(used)
+        rows.append(row)
+        if program.get("preview_only"):
+            room = before
+    available = extras_pools(problem, room, rows)
+    return {(i, window["id"]) for i, program in enumerate(problem["programs"])
             if (program.get("state") == "running" and not program.get("hard") and
-                    program.get("hold_lines") is None and not program.get("rule", {}).get("pause") and
-                    not ((program.get("pinned_until") or 0) > problem["now"])):
-                pairs.add((i, window["id"]))
-    return pairs
+                program.get("hold_lines") is None and not program.get("rule", {}).get("pause") and
+                not ((program.get("pinned_until") or 0) > problem["now"]))
+            for account in available.keys() & program_accounts(program, problem["windows"])
+            for window in available[account] if _bucket(window)}
+
+
+def _extras_limit(problem, program, index, extras, limit):
+    """Release a rule cut only when every causal account earns G1's Extras."""
+    from oc_allocator_loop import forbidden_assignments, forced_accounts
+    if (program.get("state") != "running" or not limit or
+            program.get("hard") or program.get("hold_lines") is not None or
+            program.get("rule", {}).get("pause") or
+            (program.get("pinned_until") or 0) > problem["now"] or
+            forced_accounts(program, problem["windows"]) or
+            forbidden_assignments(program, program.get("current") or {})):
+        return limit
+    accounts = {w["account"] for w in problem["windows"] if (index, w["id"]) in extras}
+    current = program.get("current", {}).get("lines", 0)
+    cut = set(program.get("rule", {}).get("throttle_accounts", []))
+    if limit == current - 1:
+        return current if cut and cut <= accounts and current <= program["max_lines"] else limit
+    return min(program["max_lines"], limit + 1) if limit >= current and accounts else limit
 
 
 def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats=True, deadline=INF):
-    """Build the plan LP or the exact one-look MILP from the same /2 inputs."""
+    """Build both stages with G1's causal restoration and bucket-first Extras."""
     periods = periods or problem["periods"]
     model = _Model(problem, periods, relaxed)
     model.extras = _extras_pairs(problem)
@@ -745,7 +779,8 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
         backlog = program.get("backlog_line_hours")
         current = (program.get("current") or {}) if program.get("state") == "running" else {}
         duration0 = (periods[0]["end"] - periods[0]["start"]) / 3600
-        limit0 = _period_limit(problem, program, periods[0]["start"], periods[0]["end"], 0)
+        rule_limit = _period_limit(problem, program, periods[0]["start"], periods[0]["end"], 0)
+        limit0 = _extras_limit(problem, program, i, model.extras, rule_limit)
         pinned = bool((program.get("pinned_until") or 0) > now and program.get("pinned_allocation") and
                       not _pin_is_forced(problem, program))
         if pinned:
@@ -759,9 +794,10 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
         if held_lines is not None or pinned:
             fixed = current.get("lines", 0) if pinned else min(limit0, held_lines)
             model.row(0, 0, {lines: 1, active: -fixed}, f"Dan fixes active lines|{i}")
-        # A rule's throttle is an input, not an invitation to undo its decision.
+        # The rule remains the floor for standing work. G1's Extras may give
+        # back a withheld line, or offer one more, without fixing the old cut.
         if program.get("state") == "running" and limit0:
-            model.row(limit0, limit0, {lines: 1}, f"rule lines|{i}")
+            model.row(min(rule_limit, limit0), limit0, {lines: 1}, f"rule lines with Extras|{i}")
         audit_terms = {}
         for option in options:
             level = option["audit_level"]
@@ -884,7 +920,7 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
             for option in options:
                 level = option["audit_level"]
                 casts = _casts(problem, program, blocks, choices, option, start, end, t,
-                               prune=prune_seats, deadline=deadline, model=model)
+                               prune=prune_seats, deadline=deadline, model=model, first_limit=limit0)
                 model.casts[i, t, level] = len(casts)
                 for ci, (assignment, quality, speed, primary_block) in enumerate(casts):
                     _check_time(deadline, "building complete-cast flows", model)
@@ -1608,6 +1644,12 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
             row["why"] = (rule.get("why") + "; " if rule.get("why") else "") + (
                 f"{program['class']} uses share {program['share']:.6g} and {program['patience_hours']:g} h patience; "
                 f"{program['care']} keeps the admitted tiers; plan value precedes expiry and tie preferences")
+            if row["lines"] > rule.get("lines", row["lines"]):
+                accounts = sorted({w["account"] for w in problem["windows"] if (i, w["id"]) in look.extras})
+                cut = set(rule.get("throttle_accounts", []))
+                row["extras_accounts"] = sorted(cut) if cut else accounts
+                row["extras_restored"] = bool(cut and row["lines"] == program["current"]["lines"])
+                row["why"] += "; Extras uses unfilled room that no actionable queued work uses"
             if program.get("care") == "strict":
                 row["why"] = "strict keeps the cast as written; " + row["why"]
             if period0["primary_hours"] == 0 and program.get("state") == "running":

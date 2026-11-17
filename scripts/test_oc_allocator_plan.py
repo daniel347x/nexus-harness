@@ -32,7 +32,8 @@ def window(account, *, reset=168, limit=100, used=0, kind="weekly", scope="accou
             "kind": kind, "scope": scope, "model": model, "unit": unit,
             "limit": limit, "used": used, "resets_at": NOW + reset * 3600 if reset is not None else None,
             "seconds": seconds, "reserve_per_day": 0, "in_flight_p90": 0, "committed_p90": 0,
-            "basis": "measured", "lands": [50, 50], "opens_at_first_use": False}
+            "basis": "measured", "lands": [50, 50], "opens_at_first_use": False,
+            "pace": {"projected_percent_at_reset": {"h1": 50, "h6": 50, "h24": 50}}}
 
 
 def seat(key, pool, *, tier="preferred", agent=None):
@@ -1015,3 +1016,63 @@ def test_only_the_whole_line_step_may_return_a_deadline_incumbent(monkeypatch):
     assert phase["gap"] is not None and "Time limit" in phase["termination"]
     assert "Time limit" in phase["native_termination"]
     assert "best found" in answer["programs"][0]["why"]
+
+
+def parity_running_problem(*, cut=True):
+    """A real rule cut with two independently causal accounts and ample walls."""
+    p = program(work=None, choices=[seat(SOL, "chatgpt")])
+    p.update(state="running", hard=False, max_lines=3, share=1 / 3)
+    p["ladders"]["support"] = {
+        "roles": ["navigator"], "seats": [seat(GLM, "zai")], "exposure": .25}
+    p["options"][0]["eta"] = {"support": .1}
+    p["current"].update(
+        lines=2 if cut else 1, logins={"chatgpt": "personal", "zai": "main"},
+        seats={"implementers": [{"agent": SOL, "seat": SOL, "lines": 2 if cut else 1}],
+               "support": {"agent": GLM, "seat": GLM}})
+    p["rule"].update(lines=1, throttle_accounts=["chatgpt:personal", "zai:main"] if cut else [])
+    pr = problem([p], [window("chatgpt:personal", reset=6, limit=10000),
+                       window("zai:main", reset=6, limit=10000)], horizon=6)
+    if cut:
+        pr["programs"][0]["credit_hours"] = {w["id"]: -4 for w in pr["windows"]}
+    return pr
+
+
+@solver
+@pytest.mark.parametrize("blocked", [None, "chatgpt:personal", "zai:main"])
+def test_g1_parity_every_causal_account_must_qualify_for_restoration(blocked):
+    pr = parity_running_problem()
+    if blocked:
+        w = next(w for w in pr["windows"] if w["account"] == blocked)
+        w["pace"]["projected_percent_at_reset"] = {"h1": 95, "h6": 95, "h24": 95}
+        w["lands"] = [95, 95]
+    expected = 1 if blocked else 2
+    greedy = loop.greedy_fill(pr)["programs"][0]
+    assert greedy["lines"] == expected
+    answer = solved(pr)
+    row = answer["programs"][0]
+    assert row["lines"] == expected
+    assert bool(row.get("extras_restored")) is (blocked is None)
+    assert row["lines"] <= pr["programs"][0]["current"]["lines"]
+
+
+@solver
+@pytest.mark.parametrize("actionable,positive", [(True, False), (False, True), (True, True)])
+def test_g1_parity_queue_closes_only_positive_actionable_accounts(actionable, positive):
+    pr = parity_running_problem()
+    queued = program("[ap:QUEUED]", work=None, choices=[seat(SOL, "chatgpt")])
+    queued.update(queue_place=2, can_act=actionable, share=1, max_lines=1)
+    queued["ladders"]["support"] = copy.deepcopy(pr["programs"][0]["ladders"]["support"])
+    queued["options"][0]["eta"] = {"support": .1 if positive else 0}
+    queued["rule"]["start_pools"] = ["chatgpt:personal"]
+    queued["prices"] = copy.deepcopy(pr["programs"][0]["prices"])
+    pr["programs"].append(queued)
+    expected = {"zai:main"} if not actionable or not positive else set()
+    # The real primary account is used whenever the queue can act.
+    if not actionable:
+        expected.add("chatgpt:personal")
+    pairs = plan._extras_pairs(pr)
+    accounts = {w["account"] for w in pr["windows"] if (0, w["id"]) in pairs}
+    assert accounts == expected
+    answer = solved(pr)
+    assert answer["programs"][0]["lines"] == (2 if not actionable else 1)
+    assert answer["programs"][1]["state"] == "starting"
