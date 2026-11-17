@@ -475,7 +475,7 @@ def test_claude_login_summary_is_first_expiring_work_not_last_role(fixture):
         {**fixture["windows"][0], "id": f"claude:{r['label']}/weekly",
          "account": f"claude:{r['label']}", "pool": "claude", "used": r["used"],
          "resets_at": r["resets_at"], "reserve_per_day": r["reserve_per_day"],
-         "pace": {"projected_percent_at_reset": {"1h": 50}}}
+             "pace": {"projected_percent_at_reset": {"h1": 50, "h6": 50}}}
         for r in readings["readings"]]
     p = fixture["programs"]["programs"][0]
     p.update({"class": "critical", "share": 1, "patience_hours": 12, "max_lines": 1})
@@ -1005,7 +1005,7 @@ def test_window_watch_no_pause_no_increase(fixture, used, watch):
     assert not p["programs"][0]["rule"].get("pause")
     fixture["windows"][0]["used"] = 95
     p, _ = problem(fixture, state)
-    assert not p["programs"][0]["rule"]["watch"] if not watch else True
+    assert p["programs"][0]["rule"]["watch"] == ["chatgpt:personal"]
 
 
 @pytest.mark.parametrize("commit,pauses", [(0, False), (.001, True)])
@@ -1310,7 +1310,7 @@ def test_sweep_pause_victim_falls_back_to_active_accounts(fixture, reason, activ
 
 @pytest.mark.parametrize("projected,expected", [(89.999, 2), (90, 0)])
 def test_unfilled_threshold(fixture, projected, expected):
-    fixture["windows"][1]["pace"]["projected_percent_at_reset"] = {"h1": projected}
+    fixture["windows"][1]["pace"]["projected_percent_at_reset"] = {"h1": projected, "h6": projected}
     p, state = problem(fixture)
     assert state["pools"]["zai:main"]["unfilled_looks"] == expected
 
@@ -1486,9 +1486,10 @@ def test_recorded_daemon_debt_uses_extras_instead_of_a_cut(daemon_extras_problem
     assert row["why"].startswith("Extras:")
     assert "measured room" in row["why"] and "some seat rates are unmeasured" in row["why"]
     assert row["extras_accounts"] == ["zai:main"]
-    # Unfilled z.ai is not a license to forgive the other program's ChatGPT debt.
-    assert rows["[ap:MDQ6N8]"]["lines"] == 2
-    assert "bucket fell" in rows["[ap:MDQ6N8]"]["why"]
+    # Ruling 1 also opens ChatGPT's own six-hour spare room, independently of z.ai.
+    assert rows["[ap:MDQ6N8]"]["lines"] == 3
+    assert rows["[ap:MDQ6N8]"]["extras_accounts"] == ["chatgpt:personal"]
+    assert rows["[ap:MDQ6N8]"]["why"].startswith("Extras:")
 
 
 def test_debt_extras_keep_the_current_cast_not_a_previous_refit(daemon_extras_problem):
@@ -1516,7 +1517,8 @@ def test_daemon_extras_do_not_override_other_rules(daemon_extras_problem, block)
     elif block == "busy_support":
         state["programs"][daemon["key"]]["credit_hours"]["claude:third/weekly"] = -4
     elif block == "unknown":
-        next(w for w in pr["windows"] if w["id"] == "zai:main/weekly")["lands"] = None
+        w = next(w for w in pr["windows"] if w["id"] == "zai:main/weekly")
+        w["lands"], w["pace"] = None, {}
     else:
         w = next(w for w in pr["windows"] if w["id"] == "zai:main/5h")
         if block == "commitments":
@@ -1621,7 +1623,7 @@ def test_restored_extras_credit_belongs_only_to_the_granted_account(fixture, tmp
         "seats": [{"agent": "glm53sub-max", "seat": "glm-5.3@max", "q": 1,
                    "tier": "acceptable", "routes": [{"agent": "glm53sub-max", "pool": "zai"}]}]}
     used, other = (w["id"] for w in fixture["windows"])
-    fixture["windows"][1]["pace"]["projected_percent_at_reset"] = {"h1": 95}
+    fixture["windows"][1]["pace"]["projected_percent_at_reset"] = {"h1": 95, "h6": 95}
     prices = fixture["prices"]["programs"][p["key"]]["prices"]
     prices["gpt-6.1-sol@xhigh|implementers"][used].update(mean=2, p90=2)
     prices["glm-5.3@max|conductor"] = {other: {"mean": 3, "p90": 3, "label": "measured"}}
@@ -1732,7 +1734,7 @@ def login_fixture(f, pool="claude", *, two=False):
     f["windows"] = [
         {**template, "id": f"{pool}:{label}/weekly", "account": f"{pool}:{label}",
          "pool": pool, "used": 10, "resets_at": f["now"] + hours * 3600,
-         "reserve_per_day": 0, "pace": {"projected_percent_at_reset": {"1h": 50}}}
+         "reserve_per_day": 0, "pace": {"projected_percent_at_reset": {"h1": 50, "h6": 50}}}
         for label, hours in ((target, 24), ("personal", 96))]
     priced = f["prices"]["programs"][p["key"]]
     priced.update(backlog_line_hours=None, prices={seat["seat"] + "|implementers": {
@@ -1885,8 +1887,9 @@ def test_pool_selector_respects_each_native_pool_constraint(fixture, tmp_path, m
     elif constraint == "reserve":
         w["reserve_per_day"] = 100
     elif constraint == "watch":
-        model = next(w for w in pr["windows"] if w["id"] == "claude:third/weekly:fable")
-        model["used"] = 90
+        pr["windows"].append({**w, "id": "claude:third/5h", "kind": "rolling_5h",
+                              "used": 90, "paced_room": [None], "seconds": 18000,
+                              "reserve_per_day": 0, "in_flight_p90": 0, "committed_p90": 0})
     else:
         pr["windows"].append({**w, "id": "claude:third/monthly", "kind": "monthly", "paced_room": [0]})
     record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
@@ -1895,6 +1898,121 @@ def test_pool_selector_respects_each_native_pool_constraint(fixture, tmp_path, m
     reason = record["actions"][0]["why"]
     assert ("window watch" if constraint == "watch" else
             "hard cap" if constraint in {"commitment", "in flight", "reserve"} else "paced pool room") in reason
+
+
+def ruling2_fixture(fixture, used=91, scope="model:Fable"):
+    """Line A's display-name allowance beside canonical Fable and Opus seats."""
+    free_preferred(fixture)
+    weekly = copy.deepcopy(fixture["windows"][0])
+    weekly.update(id="claude:third/weekly", account="claude:third", pool="claude", used=0)
+    allowance = {**weekly, "id": "claude:third/weekly:fable", "scope": scope, "model": "Fable",
+                 "used": used, "source_id": "weekly:fable"}
+    fixture["windows"] = [weekly, allowance]
+    p = fixture["programs"]["programs"][0]
+    p.update(patience_hours=0, hard=True)
+    seats = []
+    for model in ("claude-opus-5-5", "claude-fable-5-2"):
+        seats.append({"agent": model, "seat": model + "@max", "tier": "preferred", "q": 1,
+                      "rating": 1, "routes": [{"agent": model, "pool": "claude"}]})
+    p["ladders"]["implementers"]["seats"] = seats
+    native = fixture["prices"]["programs"][p["key"]]
+    native["backlog_line_hours"] = None
+    native["prices"] = {s["seat"] + "|implementers": {
+        w["id"]: {"mean": .001, "p90": .001, "label": "measured"}
+        for w in fixture["windows"]} for s in seats}
+    state = seeded(fixture, running=True)
+    saved = state["programs"][p["key"]]
+    saved.update(seats={"implementers": [{**seats[0], "lines": 2}]}, lines=2,
+                 logins={"claude": "third"}, running_accounts=["claude:third"])
+    return p, state, seats
+
+
+@pytest.mark.parametrize("scope", ["model:Fable", "model:claude-fable-5-2", "product"])
+def test_ruling2_watch_and_cap_leave_other_models_open(fixture, scope):
+    _, state, seats = ruling2_fixture(fixture, scope=scope)
+    pr, _ = problem(fixture, state)
+    p = pr["programs"][0]
+    assert not loop.forced_accounts(p, pr["windows"])
+    room = loop.FillRoom(pr)
+    room.release(p)
+    opus, fable = loop.routes_for(p, "implementers", pr["windows"])
+    assert room.take(p, "implementers", opus, 1)[0]
+    assert not room.take(p, "implementers", fable, 1)[0]
+    assert loop.pool_login_targets(pr)[0]["claude"] == "third"
+    assert "claude" not in loop.pool_login_targets(pr, seat=seats[1]["seat"])[0]
+    assert loop.pool_login_targets(pr, seat=seats[0]["seat"])[0]["claude"] == "third"
+    # An unrelated model can still increase, including through Extras.
+    p["hard"] = False
+    p["current"]["lines"] = 1
+    p["current"]["seats"]["implementers"][0]["lines"] = 1
+    p["rule"]["lines"] = 1
+    assert loop.greedy_fill(pr)["programs"][0]["lines"] == 2
+    fixture["windows"][1]["used"] = 100
+    capped, _ = problem(fixture, state)
+    assert not capped["programs"][0]["rule"].get("pause")
+    assert loop.fill_program(capped, capped["programs"][0], loop.FillRoom(capped))["state"] == "running"
+
+
+@pytest.mark.parametrize("replacement", [True, False])
+def test_ruling2_capped_fable_uses_withdrawn_seat_path(fixture, replacement):
+    compiled, state, seats = ruling2_fixture(fixture, used=100)
+    saved = state["programs"][compiled["key"]]
+    saved["seats"]["implementers"] = [{**seats[1], "lines": 2}]
+    if not replacement:
+        compiled["ladders"]["implementers"]["seats"] = seats[1:]
+    pr, _ = problem(fixture, state)
+    p = pr["programs"][0]
+    assert not p["rule"].get("pause")
+    assert loop.forced_accounts(p, pr["windows"]) == {"claude:third"}
+    row = loop.fill_program(pr, p, loop.FillRoom(pr))
+    assert row["state"] == ("running" if replacement else "waiting")
+    assert not any(s["seat"] == seats[1]["seat"] for s in row["seats"].get("implementers", []))
+    if replacement:
+        assert row["seats"]["implementers"][0]["seat"] == seats[0]["seat"]
+        assert "next boundary" in row["why"]
+    else:
+        assert row["wait"]["reason"] == "window_watch"
+
+
+def test_ruling2_pool_wide_weekly_watch_holds_every_model(fixture):
+    _, state, _ = ruling2_fixture(fixture, used=0)
+    fixture["windows"][0]["used"] = 91
+    pr, _ = problem(fixture, state)
+    p = pr["programs"][0]
+    assert p["rule"]["watch"] == ["claude:third"]
+    room = loop.FillRoom(pr)
+    room.release(p)
+    assert all(not room.take(p, "implementers", s, 1)[0]
+               for s in loop.routes_for(p, "implementers", pr["windows"]))
+    assert loop.pool_login_targets(pr)[0] == {}
+
+
+def test_ruling2_product_cap_does_not_withdraw_another_pool_seat(fixture):
+    compiled, state, seats = ruling2_fixture(fixture, used=0)
+    product = {**fixture["windows"][0], "id": "kimi:main/monthly:code", "account": "kimi:main",
+               "pool": "kimi", "scope": "product", "model": None, "kind": "monthly", "used": 100}
+    fixture["windows"] = fixture["windows"][:1] + [product]
+    kimi = {**seats[0], "seat": "kimi-k3.1@max", "agent": "kimi31-max",
+            "routes": [{"agent": "kimi31-max", "pool": "kimi"}]}
+    compiled["ladders"] = {
+        "implementers": {"roles": ["implementer"], "seats": [kimi]},
+        "conductor": {"roles": ["Conductor"], "seats": [seats[0]]}}
+    saved = state["programs"][compiled["key"]]
+    saved.update(seats={"implementers": [{**kimi, "lines": 2}], "conductor": seats[0]},
+                 logins={"claude": "third", "kimi": "main"})
+    price = fixture["prices"]["programs"][compiled["key"]]
+    price["prices"] = {
+        seat["seat"] + "|" + ladder: {w["id"]: {
+            "mean": .001 if w["pool"] == pool else 0, "p90": .001 if w["pool"] == pool else 0,
+            "label": "measured"} for w in fixture["windows"]}
+        for ladder, seat, pool in [("implementers", kimi, "kimi"), ("conductor", seats[0], "claude")]}
+    pr, _ = problem(fixture, state)
+    p = pr["programs"][0]
+    assert loop.capped_assignments(p, p["current"], pr["windows"]) == {("ladder", "implementers")}
+    room = loop.FillRoom(pr)
+    room.release(p)
+    conductor = loop.routes_for(p, "conductor", pr["windows"])[0]
+    assert room.take(p, "conductor", conductor, 1)[0]
 
 
 def test_pool_selector_forecast_and_bucket_debt_do_not_move_fleet(fixture, tmp_path, monkeypatch):
@@ -2501,17 +2619,17 @@ def shared_pool_fixture(f, deepseek_first):
     f["windows"] = [
         {**template, "id": "shared:main/weekly", "account": "shared:main", "pool": "shared",
          "used": 80, "resets_at": f["now"] + 86400,
-         "pace": {"projected_percent_at_reset": {"1h": 50}}},
+         "pace": {"projected_percent_at_reset": {"h1": 50, "h6": 50}}},
         {**template, "id": "shared:main/monthly", "account": "shared:main", "pool": "shared",
          "kind": "monthly", "unit": "credits", "limit": 1000, "used": 0,
          "resets_at": f["now"] + 30 * 86400, "seconds": 30 * 86400,
-         "pace": {"projected_percent_at_reset": {"1h": 50}}},
+         "pace": {"projected_percent_at_reset": {"h1": 50, "h6": 50}}},
         {**template, "id": "shared:main/5h", "account": "shared:main", "pool": "shared",
          "kind": "rolling_5h", "unit": "credits", "limit": 20, "used": 2,
          "resets_at": None, "seconds": 18000, "pace": {}},
         {**template, "id": "deepseek_only:main/weekly", "account": "deepseek_only:main",
          "pool": "deepseek_only", "used": 0, "resets_at": f["now"] + 2 * 86400,
-         "pace": {"projected_percent_at_reset": {"1h": 50}}}]
+         "pace": {"projected_percent_at_reset": {"h1": 50, "h6": 50}}}]
     for row, seat in ((p, glm), (second, ds)):
         f["prices"]["programs"][row["key"]].update(
             backlog_line_hours=None, prices={seat["seat"] + "|implementers": {

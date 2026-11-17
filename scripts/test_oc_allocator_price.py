@@ -258,11 +258,11 @@ def test_capacity_and_price_use_mean_buckets_in_every_period(monkeypatch):
 
 @pytest.mark.parametrize(("hour", "expected"), [(0, 5), (6, 6)])
 def test_capacity_uses_p90_only_on_the_first_dated_wall(hour, expected):
-    native = window(used=90, resets_at=24 * 3600, seconds=24 * 3600)
+    native = window(used=80, resets_at=24 * 3600, seconds=24 * 3600)
     context = {"now": 0, "horizon_hours": hour + 6, "windows": [native]}
     program = {"backlog_line_hours": 6}
     result = price._capacity({"wait_until": hour * 3600}, program, context,
-                             {native["id"]: {"mean": 1, "p90": 2}}, throughput=1, target=6)
+                             {native["id"]: {"mean": 2, "p90": 4}}, throughput=1, target=6)
     assert result[0] == pytest.approx(expected)
     assert result[2] == pytest.approx(6 - expected)
     assert price.fits_now({}, {**context, "program": program}, result[4])["fits"]
@@ -302,9 +302,9 @@ def test_meter_replaces_older_estimated_ledger_calls():
     assert not kernel(rolling, [{"start": 1, "end": 2, "mean": 1, "p90": 1}])["fits"]
 
 
-def test_window_watch_only_unpaced_and_first_use_not_rolling():
+def test_window_watch_includes_pool_wide_and_scoped_limits():
     profile = [{"start": 0, "end": 30, "mean": 1, "p90": 1}]
-    assert kernel(window(used=95), profile)["fits"]
+    assert kernel(window(used=95), profile)["rule"] == "window_watch"
     assert kernel(window(used=95, scope="model"), profile)["rule"] == "window_watch"
     assert kernel(window(kind="rolling_5h", used=95, resets_at=None, seconds=18000), profile)["rule"] == "window_watch"
 
@@ -590,6 +590,27 @@ def test_one_login_and_model_window_only_charge_the_matching_seat(plan, context)
     by_id = {w["window"]: w for w in tag["windows"]}
     assert by_id["chatgpt:other/weekly"]["spend"]["mean"] == 0
     assert by_id["claude:main/model"]["spend"]["mean"] == 0
+
+
+@pytest.mark.parametrize("scope", ["model:Fable", "model:claude-fable-5-2", "product"])
+def test_ruling2_canonical_fable_allowance_matches_prices_and_kernel(scope):
+    allowance = window(id="claude:third/weekly:fable", account="claude:third", pool="claude",
+                       scope=scope, model="Fable", used=91)
+    seats = [selected(model + "@max", "claude")
+             for model in ("claude-opus-5-5", "claude-fable-5-2")]
+    program = {"ladders": {"implementers": {"roles": ["implementer"], "seats": seats}}, "audit_levels": []}
+    context = {"now": 0, "windows": [allowance], "program": program,
+               "rates": [{"seat": s["seat"], "role": "implementer", "pool": "claude:third",
+                          "window": allowance["id"], "mean": .1, "p90": .1, "seat_hours": 100,
+                          "label": "measured"} for s in seats]}
+    ratios = price.option_ratios(program, context)["prices"]
+    assert ratios[seats[0]["seat"] + "|implementers"][allowance["id"]]["mean"] == 0
+    assert ratios[seats[1]["seat"] + "|implementers"][allowance["id"]]["mean"] == .1
+    profiles = {allowance["id"]: [{"start": 0, "end": 3600, "mean": .1, "p90": .1}]}
+    opus = {"lines": 1, "seats": {"implementers": seats[0]}, "logins": {"claude": "third"}}
+    fable = {**opus, "seats": {"implementers": seats[1]}}
+    assert price.fits_now(opus, context, profiles)["fits"]
+    assert price.fits_now(fable, context, profiles)["rule"] == "window_watch"
 
 
 def test_an_unrelated_exhausted_pool_cannot_refuse_the_plan(plan, context):

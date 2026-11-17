@@ -185,6 +185,22 @@ def _window_ref(ref, identifier):
     return bool(identifier) and ref is not None and ref in (identifier, identifier.rsplit("/", 1)[-1])
 
 
+def window_scope_matches(window, seat):
+    """Match the meter's model scope to a canonical seat id, not its display name.
+
+    Line A's existing Fable display alias names the allowance Dan identified as
+    claude-fable-5-2. Product windows without a model cover their product route;
+    route and account matching remain the caller's responsibility.
+    """
+    scope = str(window.get("scope", "account"))
+    model = scope.partition(":")[2] if scope.startswith("model:") else window.get("model")
+    if not model:
+        return True
+    model = str(model).casefold().replace(" ", "-").replace(".", "-")
+    model = {"fable": "claude-fable-5-2", "fable-5-2": "claude-fable-5-2"}.get(model, model)
+    return model == str(seat or "").partition("@")[0].rsplit("/", 1)[-1].casefold()
+
+
 def _readable_window(window):
     return _is_num(window.get("limit")) and _is_num(window.get("used"))
 
@@ -396,8 +412,7 @@ def _uses_window(selected, seat, window, plan, context):
             chosen = min(accounts, key=lambda account: (accounts[account], account))
     if chosen is not None and chosen != window["account"]:
         return False
-    model = window.get("model")
-    if model and seat and model != seat.partition("@")[0]:
+    if not window_scope_matches(window, seat):
         return False
     return True
 
@@ -406,7 +421,7 @@ def _uses_window(selected, seat, window, plan, context):
 #   id=oc-allocator-price@fits_now,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Checks role choices and mean buckets through the shared native-window check; correlated p90 protects period zero and rolling or first-use breakpoints through twelve hours only.,
+#   comment=Checks role choices and mean buckets only on applicable model or product windows; correlated p90 protects period zero and near-term rolling or first-use breakpoints.,
 # ]
 def fits_now(plan, context, profiles=None):
     """Apply the contract's native-window kernel to a proposed spend profile.
@@ -419,7 +434,8 @@ def fits_now(plan, context, profiles=None):
     windows compare p90 through twelve hours, then mean, at every breakpoint.
     Family checks use the event's effective role seats, never their union
     with unused ladder defaults.
-    A window the plan does not debit cannot refuse this plan.
+    A window the plan does not debit cannot refuse this plan. Model allowances
+    use canonical ids, including line A's Fable display alias.
     Omitting role_seats does not waive a role's admission constraint.
     Unknown native prices still allow the measured window watch; an unreadable
     meter supplies no made-up used amount or cap refusal.
@@ -432,6 +448,11 @@ def fits_now(plan, context, profiles=None):
     profiles = profiles if profiles is not None else context.get("profiles", {})
     cuts = _cuts(context)
     for window in context.get("windows", []):
+        chosen = [r for value in [*plan.get("seats", {}).values(), *plan.get("role_seats", {}).values()]
+                  for r in _choices(value)]
+        if window.get("scope", "account") != "account" and chosen and not any(
+                _uses_window(r, r.get("seat"), window, plan, context) for r in chosen):
+            continue
         refusal = _window_refusal(window, profiles.get(window["id"], []), program, context["now"], cuts)
         if refusal:
             return refusal
@@ -457,7 +478,7 @@ def _window_refusal(window, proposed, program, now, period_cuts):
     rolling = window.get("kind") == "rolling_5h" or first_use or (reset is None and width)
     paced = window.get("scope", "account") == "account" and not rolling \
         and window.get("kind") != "wallet" and reset is not None
-    if not paced and used >= LANGUAGE["defaults"]["window_watch"] * limit:
+    if LANGUAGE["defaults"]["window_watch"] * limit <= used < limit:
         return _refusal(window, "window_watch", used - LANGUAGE["defaults"]["window_watch"] * limit,
                         reset or now + (width or 0) or None)
     profile = [r for r in proposed if r.get("p90") is not None]
@@ -955,9 +976,10 @@ def sweep(plans: list, context: dict) -> dict:
 #   id=oc-allocator-price@option_ratios,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Supplies per-audit-level accepted shares and support hours plus per-seat native-window mean p90 prices and matched speed; maps roles only through the compiled page data.,
+#   comment=Supplies audit shares support hours and per-seat native prices; canonical model scope matching charges Fable only its own allowance and leaves other models at zero.,
 # ]
 def option_ratios(program: dict, context: dict) -> dict:
+    """Price each option on its own routes and canonical model allowances."""
     options, prices, speed, fallbacks = [], {}, {}, set()
     shared = {"draws": _Draws(context.get("seed", 1)), "simulations": {}}
     for level in program.get("audit_levels", []):
@@ -982,7 +1004,7 @@ def option_ratios(program: dict, context: dict) -> dict:
             for window in context.get("windows", []):
                 rate = _rate(seat["seat"], role, name, window, program, context)
                 pools = {r.get("pool") for r in seat.get("routes", [])}
-                if pools and window["pool"] not in pools or window.get("model") and window["model"] != seat["seat"].partition("@")[0]:
+                if pools and window["pool"] not in pools or not window_scope_matches(window, seat["seat"]):
                     rate.update(mean=0.0, p90=0.0, label="measured", fallback=None)
                 if rate["mean"] is not None and rate["p90"] is None:
                     # Telemetry without a dispersion has no measured p90.
