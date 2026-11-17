@@ -322,7 +322,7 @@ def test_self_resume_falls_back_to_the_host_record_when_the_comment_is_gone(env)
 
 @pytest.mark.parametrize("native", ["idle", "running", "requires_action"])
 def test_self_resume_warns_for_a_stopped_predecessors_background_waits(env, native):
-    """Two handoffs: the first predecessor keeps its waits, but only its successor has an open model turn."""
+    """Successive handoffs keep the old waits and name the current successor, not an intervening stopped row."""
     code, out = launch()
     assert code == 0 and "owns its workers" not in out
     eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
@@ -348,6 +348,14 @@ def test_self_resume_warns_for_a_stopped_predecessors_background_waits(env, nati
     assert rows[2]["state"] == rows[3]["state"] == "stopped" and oc_binding.row_session_id(rows[4])
     assert env.host.records[eid2]["background_tasks"] == tasks
     assert len(env.host.records) == 3 and len(env.host.sent) == 3 and not env.host.steered
+
+    env.host.records[eid3].update(pending_message_uuids=[], native_session_state="idle", primary_turn_open=False)
+    eid4 = oc_binding.row_session_id(rows[4])
+    code, out = launch(self_resume=True)
+    assert code == 0, out
+    warnings = [line for line in out.splitlines() if "owns its workers" in line]
+    assert len(warnings) == 1 and f"successor -004 ({eid4}) owns its workers" in warnings[0]
+    assert f"successor -003 ({eid3})" not in warnings[0]
 
 
 @pytest.mark.parametrize("native", ["running", "requires_action"])

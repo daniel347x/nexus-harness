@@ -317,13 +317,14 @@ def claude_records(host: "oc_backend.HostConnection | None", *, required: bool) 
 #   id=oc-launch@stopped_background_warning,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The shared launch/preflight exception for a stopped Claude predecessor busy only with background tasks: reuse the host's own-turn classifier and name the row, tasks and successor in one warning. An open turn or other existing busy reason keeps its refusal.,
+#   comment=The shared launch/preflight exception for a stopped Claude predecessor busy only with background tasks: reuse the host's own-turn classifier and name the row, tasks and newest bound successor in one warning, including after further handoffs. An open turn or other existing busy reason keeps its refusal.,
 # ]
 def stopped_background_warning(row: dict, record: dict, rows: list[dict]) -> str | None:
     """One warning for a stopped predecessor's background-only work, otherwise no exception to the busy check.
 
     Native running/requires_action can describe background work after the primary result; own_turn_busy is the
-    same classifier oc_steer uses, not a second interpretation of those native states."""
+    same classifier oc_steer uses, not a second interpretation of those native states. The newest bound successor
+    owns the workers after any further handoffs, not an intervening stopped row."""
     from claude_headless.host import own_turn_busy
 
     tasks = record.get("background_tasks") or {}
@@ -336,7 +337,7 @@ def stopped_background_warning(row: dict, record: dict, rows: list[dict]) -> str
                                               "native_queued_turns", "native_wake_pending"))):
         return None
     later = [r for r in rows if int(r.get("number") or 0) > int(row.get("number") or 0) and row_binding(r)]
-    successor = min(later, key=lambda r: int(r.get("number") or 0)) if later else None
+    successor = max(later, key=lambda r: int(r.get("number") or 0)) if later else None
     owner = (f"successor -{int(successor['number']):03d} ({row_session_id(successor)})"
              if successor else "the successor")
     count = f"{len(tasks)} background task(s) ({', '.join(tasks)})" if tasks else "background tasks (count unsettled)"
