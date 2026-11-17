@@ -12,6 +12,8 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -128,6 +130,25 @@ class ContextProfiles(unittest.TestCase):
             self.assertEqual(oc_seat.seat_context([], "grok-4.7", role="conductor")[1:], (500000, 0.90))
         finally:
             oc_seat.catalog_window = real
+
+    def test_resume_check_uses_the_sessions_role_and_preserves_its_stamp(self):
+        import oc_seat
+        messages = [{"type": "assistant", "time": {"completed": 1}, "tokens": {"input": 660000}}]
+        for kind, target, expected in [
+            ("conductor", None, 0), ("seat", None, 3), ("primary", None, 3),
+            ("conductor", .60, 3), ("conductor", .75, 0),
+        ]:
+            session = {"model": {"providerID": "mock", "id": "claude-opus-5-5"},
+                       "metadata": {"kind": kind, "context_target": target}}
+            args = SimpleNamespace(sid="ses_fixture", row=None, model=None, variant=None, window=None,
+                                   land_by=None, check_only=True, force=False, extend=False)
+            with patch.object(oc_seat, "checked_row", side_effect=lambda row, **kw: row), \
+                 patch.object(oc_seat, "resolve_sid", side_effect=lambda sid: sid), \
+                 patch.object(oc_seat, "oc_request", return_value=(200, session)), \
+                 patch.object(oc_seat, "oc_status", return_value=(True, {})), \
+                 patch.object(oc_seat, "oc_messages", return_value=messages), \
+                 patch.object(oc_seat, "catalog_window", return_value=1_000_000):
+                self.assertEqual(oc_seat.cmd_resume(args), expected)
 
 
 if __name__ == "__main__":
