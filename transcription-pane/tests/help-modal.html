@@ -7,7 +7,8 @@
 // row's existing order and the phone views' fit are checked as phone-glare.html and pane-toggles.html check them.
 // The modal: the organizing table on top, the tabs under it, the table of contents beside one section, the entries'
 // rows and what opens in them, the Seat allocator tab (its own organizing table, contents and sections, a worked example
-// shown as written), the Glossary and its terms' definitions, on the desktop (wide) and at phone width.
+// shown as written), the Glossary and its terms' definitions, on the desktop (wide) and at phone width. Each tab's
+// At a glance choice survives close/reopen and actual document reloads, independently even when tabs share a table.
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -26,6 +27,8 @@
       .replace('</head>',styles.map(s=>'<style>'+s+'</style>').join('')+(head&&'<script>'+safe(head)+'<\/script>')+'</head>')
       .replace('</body>','<script>'+safe(contentJs)+'<\/script><script>'+safe(helpJs)+'<\/script></body>');
     const load=async(frame,html)=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=html;await loaded;await sleep(30);return frame.contentWindow;};
+    const foldKey='pane_help_glance_v1';
+    const reload=async frame=>{const loaded=new Promise(r=>frame.onload=r);frame.contentWindow.location.reload();await loaded;await sleep(30);return frame.contentWindow;};
     if(SHOT){
       const frame=document.getElementById(SHOT==='phone'?'phone':'desk');
       document.getElementById(SHOT==='phone'?'desk':'phone').style.display='none';document.getElementById('results').style.display='none';
@@ -335,6 +338,7 @@
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
 
     // ---- desktop: the header's last element, the existing row untouched
+    localStorage.removeItem(foldKey);
     const dw=await load(document.getElementById('desk'),page(desk,[style,helpCss])),dd=dw.document,$=id=>dd.getElementById(id);
     const header=dd.querySelector('header'),help=$('help-open');
     check('desktop: ❓ Help is the header\'s last element; Status → Usage → the account group keep their order',header.lastElementChild===help&&
@@ -529,13 +533,14 @@
     q('.opc-help-close').dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
     check('desktop: Escape closes it and gives focus back to Help',ov().hidden&&dd.activeElement===help&&help.getAttribute('aria-expanded')==='false');
     help.click();await sleep(10);
-    check('desktop: reopened, the table is back on top, and the place is kept',!ov().hidden&&shown(glance())&&toggle.getAttribute('aria-expanded')==='true'&&current()==='questions'&&tool.open);
+    check('desktop: reopened, the table stays folded, and the place is kept',!ov().hidden&&!shown(glance())&&toggle.getAttribute('aria-expanded')==='false'&&current()==='questions'&&tool.open);
     ov().dispatchEvent(new dw.MouseEvent('click',{bubbles:true}));await sleep(10);
     check('desktop: a click on the backdrop closes it',ov().hidden);
     help.click();await sleep(10);q('.opc-help-box').dispatchEvent(new dw.MouseEvent('click',{bubbles:true}));await sleep(10);
     check('desktop: a click inside the box leaves it open; Help again closes it',!ov().hidden&&(help.click(),ov().hidden));
 
     // ---- phone: the row's last button, after ☀, every view still in view
+    localStorage.removeItem(foldKey);
     const frame=document.getElementById('phone'),pw=await load(frame,page(phone,[mcss,helpCss,glareCss],glareJs)),pd=pw.document,p=id=>pd.getElementById(id);
     const top=p('m-top'),ph=p('m-help');
     check('phone: ? is the top row\'s last button, right after ☀; the views keep their order',top.lastElementChild===ph&&ph.previousElementSibling===p('m-glare')&&
@@ -618,6 +623,62 @@
     pq('.opc-help-close').click();await sleep(10);
     check('phone: Close closes it, ? no longer expanded',pov.hidden&&ph.getAttribute('aria-expanded')==='false');
     frame.style.width='390px';
+
+    // ---- the same fold owner on both actual shells: all tabs, shared and tab-owned tables, real reloads, both directions
+    const foldMemory=async(frame,label)=>{
+      localStorage.removeItem(foldKey);
+      let w=await reload(frame),d=w.document;
+      const q=s=>d.querySelector(s),tabs=content.tabs.filter(t=>t.glance||content.glance),folded=new Set();
+      const expanded=(id,open)=>{
+        const toggle=q('.opc-help-glance-toggle'),box=toggle&&q('#'+toggle.getAttribute('aria-controls'));
+        return q('.opc-help-box').dataset.tab===id&&toggle.getAttribute('aria-expanded')===String(open)&&
+          !!box&&shown(box)===open&&d.querySelectorAll('.opc-help-glance:not([hidden])').length===(open?1:0);
+      };
+      for(const tab of tabs){
+        w.managerHelp.open(tab.id);
+        check(label+': untouched '+tab.title+' starts unfolded without writing a preference',expanded(tab.id,true)&&localStorage.getItem(foldKey)===null);
+      }
+      for(const tab of tabs){
+        w.managerHelp.open(tab.id);q('.opc-help-glance-toggle').click();folded.add(tab.id);
+        check(label+': folding '+tab.title+' saves its own choice',expanded(tab.id,false)&&JSON.parse(localStorage.getItem(foldKey))[tab.id]===false);
+        q('.opc-help-close').click();q('[data-opc-help]').click();
+        check(label+': '+tab.title+' stays folded after Close and the Help button reopens it',expanded(tab.id,false));
+        for(const other of tabs.filter(t=>t.id!==tab.id)){
+          q('[role="tab"][data-tab="'+other.id+'"]').click();
+          check(label+': changing '+tab.title+' leaves '+other.title+' as it was',expanded(other.id,!folded.has(other.id)));
+        }
+      }
+      w=await reload(frame);d=w.document;
+      for(const tab of tabs){
+        w.managerHelp.open(tab.id);
+        check(label+': a document reload keeps '+tab.title+' folded',expanded(tab.id,false));
+      }
+      const reopened=tabs[0];w.managerHelp.open(reopened.id);q('.opc-help-glance-toggle').click();
+      w=await reload(frame);d=w.document;
+      for(const tab of tabs){
+        w.managerHelp.open(tab.id);
+        check(label+': a second reload keeps the explicit unfold of '+reopened.title+' without changing '+tab.title,expanded(tab.id,tab.id===reopened.id));
+      }
+      // Bad or refused storage must never stop the Help from opening or its fold button from working.
+      for(const raw of ['not JSON','null','[]',JSON.stringify({[reopened.id]:'false'})]){
+        localStorage.setItem(foldKey,raw);w.managerHelp.hide();w.managerHelp.open(reopened.id);
+        check(label+': an unreadable or non-boolean preference starts unfolded ('+raw+')',expanded(reopened.id,true));
+        q('.opc-help-glance-toggle').click();
+        check(label+': the next toggle repairs that preference and still folds',expanded(reopened.id,false)&&JSON.parse(localStorage.getItem(foldKey))[reopened.id]===false);
+      }
+      const proto=w.Storage.prototype,get=proto.getItem,set=proto.setItem;
+      try{
+        proto.getItem=function(key){if(key===foldKey)throw new w.DOMException('Storage refused','SecurityError');return get.call(this,key);};
+        proto.setItem=function(key,value){if(key===foldKey)throw new w.DOMException('Storage refused','QuotaExceededError');return set.call(this,key,value);};
+        w.managerHelp.hide();w.managerHelp.open(reopened.id);
+        check(label+': refused storage leaves Help usable and unfolded',expanded(reopened.id,true));
+        q('.opc-help-glance-toggle').click();
+        check(label+': refused storage still allows a fold and an unfold',expanded(reopened.id,false)&&(q('.opc-help-glance-toggle').click(),expanded(reopened.id,true)));
+      }finally{proto.getItem=get;proto.setItem=set;}
+      w.managerHelp.hide();localStorage.removeItem(foldKey);
+    };
+    await foldMemory(document.getElementById('desk'),'desktop');
+    await foldMemory(frame,'phone');
   } catch(e) { if(e.shot)return; if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));

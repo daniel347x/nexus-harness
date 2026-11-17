@@ -8,6 +8,8 @@
 // window.opcHelpContent); this file only renders it, so a new entry, section, tab or term is a content edit, not code.
 // Escape, Close or the backdrop closes it.
 const managerHelp = (() => {
+  const GLANCE_KEY = 'pane_help_glance_v1';
+  // The current rendering only; saved choices are keyed by tab in GLANCE_KEY.
   let overlay = null, opener = null, terms = null, tip = null, pinned = null, glanceOpen = true;
   const content = () => window.opcHelpContent || {tabs: []};
   const plain = text => String(text).replace(/[`*]/g, '').trim().toLowerCase();
@@ -319,12 +321,22 @@ const managerHelp = (() => {
     for (const b of overlay.querySelectorAll('[role="tab"]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab.id));
     for (const pane of overlay.querySelectorAll('.opc-help-pane')) pane.hidden = pane.dataset.tab !== tab.id;
     overlay.querySelector('.opc-help-box').dataset.tab = tab.id;
-    setGlance(glanceOpen);
+    setGlance();
   }
 
-  // Shows or folds the organizing table of the tab on show (its own, else the Help's), and names it in the bar.
+  // Shows or folds the current tab's organizing table (its own, else the Help's), and names it in the bar. No argument
+  // reads that tab's saved choice, unfolded if untouched; an explicit toggle saves only that tab, preserving the others.
   function setGlance(open) {
-    const toggle = overlay.querySelector('.opc-help-glance-toggle'), mine = glanceOf(overlay.querySelector('.opc-help-box').dataset.tab);
+    const tabId = overlay.querySelector('.opc-help-box').dataset.tab, toggle = overlay.querySelector('.opc-help-glance-toggle'), mine = glanceOf(tabId);
+    let saved = {};
+    try {
+      const value = JSON.parse(localStorage.getItem(GLANCE_KEY));
+      if (value && typeof value === 'object' && !Array.isArray(value)) saved = value;
+    } catch (_) { /* A display preference: unavailable or unreadable storage starts unfolded. */ }
+    if (typeof open === 'boolean') {
+      saved[tabId] = open;
+      try { localStorage.setItem(GLANCE_KEY, JSON.stringify(saved)); } catch (_) { /* The fold still works without storage. */ }
+    } else open = saved[tabId] !== false;
     glanceOpen = open;
     for (const box of overlay.querySelectorAll('.opc-help-glance')) box.hidden = !open || box !== mine;
     if (!toggle) return;
@@ -418,13 +430,13 @@ const managerHelp = (() => {
   //   id=opc-pane@openHelp,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the ❓ Help modal (desktop header and /m top row): built once from window.opcHelpContent (help-content.js, data only) and kept as left (tab, each tab's section, open entries), the organizing table at its top (the open tab's own - else the Help's) shown again at each open, focus on Close; Escape, Close or the backdrop hides it and returns focus to the button. A tab id opens that tab.,
+  //   comment=Opens the ❓ Help modal (desktop header and /m top row): built once from window.opcHelpContent (help-content.js, data only) and kept as left (tab, each tab's section, open entries). Its organizing table (the open tab's own - else the Help's) restores that tab's browser-local fold across closes and reloads; untouched tabs start unfolded. Focus on Close; Escape, Close or the backdrop hides it and returns focus to the button. A tab id opens that tab.,
   // ]
   function openHelp(tabId) {
     if (!overlay) build();
     opener = document.activeElement;
     if (tabId) showTab(tabId);
-    setGlance(true);
+    setGlance();
     overlay.hidden = false;
     document.documentElement.classList.add('opc-help-open');
     for (const b of document.querySelectorAll('[data-opc-help]')) b.setAttribute('aria-expanded', 'true');

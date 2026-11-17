@@ -34,7 +34,9 @@ and GPT account widgets as a group: collapsed by default and remembered; hidden,
 Claude switch in progress marks the button (**· switching…**). **❓ Help**, the header's last button (on `/m`, **?** after ☀
 at the end of the top row), opens one wide modal (`static/help.js`, `help.css`); its content is data, `static/help-content.js`.
 At its top, always, the organizing table (*At a glance*): the selected tab's own `glance`, or the shared
-`window.opcHelpContent.glance` when it has none. It folds into the bar and returns at the next open.
+`window.opcHelpContent.glance` when it has none. It folds into the bar; each tab remembers its own open or folded
+choice in this browser across closes and page reloads (`pane_help_glance_v1`), on desktop and `/m`.
+Untouched tabs start unfolded; separate browsers keep separate choices.
 Three tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js`:
 - **Jobs · Questions · Messages** (`id: 'kinds'`, `sections`): a table of contents beside one section (Jobs, Questions or
   looks, Messages, The boom, stage by stage, then Doorbells and Edge cases). Its rows answer *the prompt goes in · the long
