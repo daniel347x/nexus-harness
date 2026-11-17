@@ -285,7 +285,8 @@ def gates(monkeypatch, look, seen):
         return {"programs": [{"program": "[ap:VIEW]", "key": "[ap:VIEW]", "words": "Conversation view",
                               **statements["programs"]["[ap:VIEW]"]["policy"],
                               "ladders": {"implementers": {"seats": [{"agent": "glm53sub-max"}]}}}]}
-    compiler = types.SimpleNamespace(LANGUAGE={"classes": {"important": {}}, "care": {"open": {}}},
+    compiler = types.SimpleNamespace(LANGUAGE={"classes": {"important": {}}, "care": {"open": {}},
+                                              "defaults": {"solve_seconds": 300}},
                                      compile_programs=compile_programs, care_value=lambda v: (v, 2))
     def option_ratios(program, context):
         return {"prices": {"recorded": {"value": 999}, "new seat": {"value": 2, "label": "unmeasured"}},
@@ -299,8 +300,9 @@ def gates(monkeypatch, look, seen):
                 "p90": 1795300000, "label": "prior"}, "work": {"deferred_line_hours":
                 {"value": 2, "label": "prior"}, "lost_line_hours": {"value": 0, "label": "measured"}}},
                 "fits_now": {"fits": True}}
-    def decide(problem):
+    def decide(problem, **kwargs):
         seen["problem"] = copy.deepcopy(problem)
+        seen["solve_arguments"] = kwargs
         result = copy.deepcopy(look)
         result["programs"][0]["lines"] = problem["programs"][0]["rule"]["lines"]
         return result
@@ -360,6 +362,21 @@ def test_what_if_reads_sibling_problem_not_rebuilt_inputs(home, monkeypatch, loo
     forbid_commands(monkeypatch)
     assert module().main(["what-if", "[ap:VIEW]", "lines=3"]) == 0
     assert seen["problem"]["windows"][0]["used"] == 17
+
+
+def test_integration4_what_if_uses_current_five_minute_budget(home, monkeypatch, look):
+    look["decider"] = "solver"
+    record = saved_record(home, look)
+    record["problem"]["language"] = {"defaults": {"solve_seconds": 10}}
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=3"]) == 0
+    assert seen["solve_arguments"] == {"time_limit": 300}
+    assert seen["problem"]["language"]["defaults"]["solve_seconds"] == 10
+    assert snapshot(home) == before
 
 
 @pytest.mark.parametrize("field", ["care", "class"])

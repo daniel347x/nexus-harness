@@ -797,10 +797,10 @@ def _price_text(tag):
 #   id=oc-allocator-cockpit@what_if,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Re-solves the saved problem and prices complete recorded casts plus observed and selected seats; labels compiled or standard audit fallbacks and uses local times and singular lines without writes.,
+#   comment=Re-solves saved inputs with the current language solve budget and prices complete recorded casts; labels audit defaults and uses local human times without writes.,
 # ]
 def what_if(args):
-    """Price complete saved choices and labelled audit defaults; never rebuild live inputs."""
+    """Re-solve saved choices with today's solve budget, without rebuilding live inputs."""
     _, record, allocation, path, _ = _latest(_directory())
     before = _find_program(args.program, allocation)
     if not before:
@@ -881,7 +881,11 @@ def what_if(args):
     solver = _gate(solver_name, "what-if", "G3" if solver_name.endswith("_plan") else "G1")
     if solver is None:
         return 2
-    result = solver.solve(problem) if allocation.get("decider") == "solver" else solver.greedy_fill(problem)
+    if allocation.get("decider") == "solver":
+        from oc_allocator_compile import LANGUAGE
+        result = solver.solve(problem, time_limit=LANGUAGE["defaults"]["solve_seconds"])
+    else:
+        result = solver.greedy_fill(problem)
     if result.get("schema") != "seat-allocation/2":
         print(f"what-if: {result.get('status', 'no allocation')} · {result.get('detail', 'reason not recorded')}")
         return 2

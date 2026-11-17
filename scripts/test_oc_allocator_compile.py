@@ -6,6 +6,11 @@ import subprocess
 import sys
 
 import pytest
+
+
+def test_integration4_solver_budget_is_five_minutes():
+    import oc_allocator_compile
+    assert oc_allocator_compile.LANGUAGE["defaults"]["solve_seconds"] == 300
 import yaml
 
 import oc_allocator_compile as compile
