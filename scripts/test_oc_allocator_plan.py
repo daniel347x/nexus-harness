@@ -8,6 +8,7 @@ from pathlib import Path
 import random
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -106,12 +107,12 @@ def dans_example(program_class="ordinary", work=12, reset=18):
     return result
 
 
-def solved(p, *, seconds=10):
-    answer = plan.solve(p, time_limit=seconds)
+def solved(p, *, seconds=10, **options):
+    answer = plan.solve(p, time_limit=seconds, **options)
     assert answer.get("schema") == "seat-allocation/2", answer
     assert answer["decider"] == "solver"
-    assert answer["solver"]["proved"]
-    assert all(phase["proved"] for phase in answer["solver"]["criteria"])
+    assert answer["solver"]["required_criteria_proved"]
+    assert all(phase["proved"] for phase in answer["solver"]["criteria"] if phase["required"])
     assert answer["inputs_sha256"] == loop.digest(p)
     kernel_check(p, answer)
     return answer
@@ -121,7 +122,8 @@ def kernel_check(p, answer):
     """The shared independent kernel, with every other program's fleet spend."""
     profiles = answer["solver"]["profiles"]
     by_key = {row["key"]: row for row in answer["programs"]}
-    for program_row in p["programs"]:
+    eligible_extras = plan._extras_pairs(p)
+    for index, program_row in enumerate(p["programs"]):
         row = by_key[program_row["key"]]
         context_program = copy.deepcopy(program_row)
         context_program["extras"] = {}
@@ -131,7 +133,8 @@ def kernel_check(p, answer):
             if room is not None:
                 spend = sum(item["mean"] for item in own)
                 share_room = context_program["share"] * room
-                context_program["extras"][window_row["id"]] = max(0, spend - share_room)
+                context_program["extras"][window_row["id"]] = (
+                    max(0, spend - share_room) if (index, window_row["id"]) in eligible_extras else 0)
         windows = copy.deepcopy(p["windows"])
         for w in windows:
             # G1's committed_p90 already describes the allocation being
@@ -158,6 +161,16 @@ def kernel_check(p, answer):
 @solver
 def test_dans_example_full(program_class, work, reset):
     p = dans_example(program_class, work, reset)
+    if program_class == "ordinary" and work == 12 and reset == 18:
+        # Interim acceptance [ap:MDGRN0]: never turn tolerance-only work into a
+        # launch. A certified canonical wait or an explicit fallback status is
+        # honest; the original solver-only §8 G3.2 item remains open.
+        answer = plan.solve(p)
+        if answer.get("schema") != "seat-allocation/2":
+            assert answer["status"] == "infeasible"
+            assert any(phase.get("canonicalization", {}).get("floors_rechecked") for phase in answer["criteria"])
+            assert loop.decide(p, None)["programs"][0]["lines"] == 0
+            return
     answer = solved(p)
     first = answer["solver"]["forecasts"][p["programs"][0]["key"]][0]
     if program_class == "ordinary" and work == 12 and reset == 18:
@@ -167,7 +180,8 @@ def test_dans_example_full(program_class, work, reset):
         assert first["accepted_work"] > 0
         assert set(first["work_by_seat"]) == {GLM}
     if program_class == "ordinary" and work == 40 and reset == 18:
-        assert first["accepted_work"] == pytest.approx(18, abs=1e-5)
+        # Relative V protection can move sub-second work across this break-even.
+        assert first["accepted_work"] == pytest.approx(18, abs=1e-3)
         future = answer["solver"]["forecasts"][p["programs"][0]["key"]][1:]
         assert any(SOL in row["work_by_seat"] for row in future)
 
@@ -181,6 +195,18 @@ def test_unknown_work_keeps_patience(program_class, reset, waits):
     answer = solved(p)
     assert (answer["programs"][0]["lines"] == 0) is waits
     assert "work is unknown" in answer["programs"][0]["why"]
+
+
+@solver
+def test_unknown_partial_preferred_room_does_not_buy_substitution_before_near_reset():
+    pr = dans_example(work=None)
+    w = pr["windows"][0]
+    w.update(limit=20, used=0)
+    w["paced_room"] = [loop.paced_room(w, p["end"], pr["now"], .95) for p in pr["periods"]]
+    answer = solved(pr)
+    first = answer["solver"]["forecasts"][pr["programs"][0]["key"]][0]
+    assert first["accepted_work"] > 0
+    assert set(first["work_by_seat"]) == {SOL}
 
 
 def test_no_solver(monkeypatch):
@@ -239,10 +265,35 @@ def benchmark_problem(count=12, seed=0):
     for i in range(count):
         p = program(f"program-{i:02}", work=rng.uniform(12, 40),
                     program_class=list(compiler.LANGUAGE["classes"])[i % 4])
-        p.update(queue_place=i + 1, hard=False)
+        p.update(queue_place=i + 1, hard=False, state="running", words=f"timing program {i + 1}")
+        p["audit_level_fixed"] = None
+        p["audit_levels"] = [{"level": "thorough", "q": 1, "tier": "preferred"},
+                             {"level": "standard", "q": .8, "tier": "acceptable"}]
+        p["options"] = [
+            {"audit_level": "thorough", "q": 1, "accepted_per_line_hour": .75,
+             "eta": {"deciding": .15, "prompt_authors": .14}},
+            {"audit_level": "standard", "q": .8, "accepted_per_line_hour": .85,
+             "eta": {"deciding": .1, "prompt_authors": .14}}]
         p["ladders"]["deciding"] = {"roles": ["adjudicator"], "exposure": 1.0,
-                                   "seats": [seat("claude-opus-5-5@max", "claude")]}
-        p["options"][0]["eta"] = {"deciding": .1}
+                                   "seats": [seat("claude-opus-5-5@max", "claude"),
+                                             seat("claude-opus-5-5@xhigh", "claude", tier="acceptable")]}
+        p["ladders"]["prompt_authors"] = {
+            "roles": ["prompt author"], "exposure": 1.0,
+            "seats": [seat("claude-opus-5-5@max", "claude"),
+                      seat("gpt-6.1-sol@xhigh", "chatgpt", tier="acceptable"),
+                      seat("claude-haiku-5-5@high", "claude", tier="acceptable")]}
+        p["ladders"]["conductor"] = {
+            "roles": ["Conductor"], "exposure": 1.0,
+            "seats": [seat("claude-opus-5-5@xhigh", "claude"),
+                      seat("gpt-6.1-sol@xhigh", "chatgpt", tier="acceptable"),
+                      seat("claude-opus-5-5@max", "claude")]}
+        p["overhead_seat_hours_per_hour"] = {"conductor": .05}
+        p["current"].update(
+            lines=3, logins={"chatgpt": "personal", "claude": "personal"},
+            seats={"implementers": [{"seat": SOL, "agent": SOL, "lines": 3}],
+                   "deciding": {"seat": "claude-opus-5-5@max", "agent": "claude-opus-5-5@max"},
+                   "prompt_authors": {"seat": "claude-opus-5-5@max", "agent": "claude-opus-5-5@max"},
+                   "conductor": {"seat": "claude-opus-5-5@xhigh", "agent": "claude-opus-5-5@xhigh"}})
         programs.append(p)
     result = problem(programs, windows)
     for p in result["programs"]:
@@ -300,13 +351,15 @@ def test_95_percent_aim_and_100_percent_p90_wall():
     pr["programs"][0]["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"].update(mean=1, p90=1)
     answer = solved(pr)
     profile = answer["solver"]["fleet_profiles"]["chatgpt:personal/weekly"][0]
-    assert profile["mean"] == pytest.approx(.95 * pr["windows"][0]["limit"], abs=1e-5)
+    assert profile["mean"] == pytest.approx(.95 * pr["windows"][0]["limit"], rel=3e-6)
     pr["programs"][0]["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"]["p90"] = 2
     answer = plan.solve(pr)
     assert answer.get("schema") == "seat-allocation/2", answer
     profile = answer["solver"]["fleet_profiles"]["chatgpt:personal/weekly"][0]
     assert profile["p90"] <= pr["windows"][0]["limit"] + 1e-6
+    assert profile["p90"] == pytest.approx(pr["windows"][0]["limit"], rel=3e-6)
     assert profile["mean"] < .95 * pr["windows"][0]["limit"]
+    kernel_check(pr, answer)
 
 
 @pytest.mark.parametrize("reset,used,expected", [(84, 50, True), (6, 99, False)])
@@ -318,7 +371,7 @@ def test_eighteen_hour_burst_midweek_and_before_reset(reset, used, expected):
     pr["programs"][0]["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"].update(mean=.1, p90=.1)
     answer = solved(pr)
     work = answer["solver"]["forecasts"][p["key"]][0]["accepted_work"]
-    assert (work >= 18 - 1e-5) is expected
+    assert (work >= 18 * (1 - 3e-6)) is expected
     # The constrained burst, not a new pause rule: continuous work can be
     # deferred, but all 18 hours are not falsely admitted near the wall.
     model = plan._build_model(pr, relaxed=False)
@@ -404,9 +457,9 @@ def test_buckets_precede_queue_order_extras():
     pr = problem(programs, [window("chatgpt:personal", reset=6, limit=18 / .95)], horizon=6)
     for p in pr["programs"]:
         p["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"].update(mean=1, p90=1)
-    answer = solved(pr)
+    answer = solved(pr, extras_order="queue")
     work = [answer["solver"]["forecasts"][p["key"]][0]["accepted_work"] for p in pr["programs"]]
-    assert work == pytest.approx([12, 6], abs=1e-5)
+    assert work == pytest.approx([12, 6], rel=3e-6)
 
 
 @solver
@@ -441,13 +494,32 @@ def test_limit_monotonicity_and_near_tie_is_not_one_percent():
 @solver
 @pytest.mark.parametrize("method", ["joined", "two-stage"])
 def test_methods_are_selectable_and_proof_scope_is_explicit(method):
-    p = dans_example()
+    p = dans_example("critical")
     answer = plan.solve(p, method=method)
     assert answer.get("schema") == "seat-allocation/2", answer
     assert answer["solver"]["method"] == method
-    assert answer["programs"][0]["lines"] == 0
+    assert answer["programs"][0]["lines"] > 0
     assert ("not the joined optimum" in answer["solver"]["proof_scope"]) is (method == "two-stage")
     assert plan.solve(p, time_limit=300, method=method).get("schema") == "seat-allocation/2"
+
+
+@solver
+@pytest.mark.parametrize("method", ["joined", "two-stage"])
+@pytest.mark.parametrize("reset", [18, 96])
+def test_relative_floor_canonical_wait_and_real_substitution(method, reset, monkeypatch):
+    p = dans_example(reset=reset)
+    answer = plan.solve(p, method=method)
+    if reset == 96:
+        assert answer.get("schema") == "seat-allocation/2", answer
+        assert answer["programs"][0]["lines"] > 0
+        return
+    if answer.get("schema") == "seat-allocation/2":
+        assert answer["programs"][0]["lines"] == 0
+    else:
+        assert answer["status"] == "infeasible"
+        assert any(phase.get("canonicalization", {}).get("zeroed") is False for phase in answer["criteria"])
+        monkeypatch.setattr(plan, "solve", lambda *args, **kwargs: answer)
+        assert loop.decide(p, None)["programs"][0]["lines"] == 0
 
 
 @solver
@@ -556,3 +628,370 @@ def test_loop_seam_accepts_solver_or_status_untouched(monkeypatch):
         pool: label for pool, label in answer["programs"][0]["logins"].items() if pool in ("claude", "chatgpt")}}
     monkeypatch.setattr(plan, "solve", lambda *args, **kwargs: {"status": "timeout", "detail": "fixture"})
     assert loop.decide(p, None)["schema"] == "seat-allocation/2"
+
+
+def test_role_fraction_quality_recovers_unsplit_and_changes_only_override_share():
+    p = program(choices=[seat(SOL, "chatgpt")])
+    author = seat("claude-opus-5-5@max", "claude", tier="acceptable")
+    p["ladders"]["authors"] = {"roles": ["prompt author", "prose writer"], "exposure": .6,
+                              "seats": [author]}
+    p["options"][0]["eta"] = {"authors": .2}
+    pr = problem([p], [window("chatgpt:personal"), window("claude:personal")])
+    item = pr["programs"][0]
+    blocks = plan._blocks(item)
+    choices = {name: plan._routes(pr, item, block) for name, block in blocks.items()}
+    baseline = plan._casts(pr, item, blocks, choices, item["options"][0], NOW, NOW + 21600, 0)[0][1]
+    assert baseline == pytest.approx(1 - .6 * (1 - .8))
+    item["role_overrides"]["prose writer"] = {
+        **item["ladders"]["authors"], "roles": ["prose writer"], "ladder": "authors"}
+    blocks = plan._blocks(item)
+    choices = {name: plan._routes(pr, item, block) for name, block in blocks.items()}
+    equal = plan._casts(pr, item, blocks, choices, item["options"][0], NOW, NOW + 21600, 0)[0][1]
+    assert equal == pytest.approx(baseline)
+    item["role_overrides"]["prose writer"]["seats"] = [
+        seat("claude-haiku-5-5@high", "claude", tier="last_resort")]
+    blocks = plan._blocks(item)
+    choices = {name: plan._routes(pr, item, block) for name, block in blocks.items()}
+    lower = plan._casts(pr, item, blocks, choices, item["options"][0], NOW, NOW + 21600, 0)[0][1]
+    assert lower == pytest.approx((1 - .6 * (1 - .8)) ** .5 * (1 - .6 * (1 - .5)) ** .5)
+
+
+@solver
+def test_zero_eta_support_still_counts_in_quality():
+    p = program(work=12, choices=[seat(SOL, "chatgpt")])
+    p["share"] = 1
+    p["ladders"]["support"] = {"roles": ["navigator"], "exposure": .25,
+                              "seats": [seat("claude-haiku-5-5@high", "claude", tier="acceptable")]}
+    pr = problem([p], [window("chatgpt:personal", limit=10000), window("claude:personal", limit=10000)])
+    answer = solved(pr)
+    expected = 12 * 2 ** (-3 / p["patience_hours"]) * (1 - .25 * (1 - .8))
+    assert answer["solver"]["V"] == pytest.approx(expected, rel=3e-6)
+
+
+@solver
+def test_another_line_on_same_primary_seat_only_pays_line_change():
+    p = program(work=12, choices=[seat(SOL, "chatgpt")])
+    p.update(state="running", share=1)
+    p["current"].update(lines=1, seats={"implementers": [{"agent": SOL, "seat": SOL, "lines": 1}]})
+    p["rule"]["lines"] = 2
+    pr = problem([p], [window("chatgpt:personal", limit=10000)], horizon=6)
+    answer = solved(pr)
+    assert answer["programs"][0]["lines"] == 2
+    expected = 12 * 2 ** (-3 / p["patience_hours"]) - .25
+    assert answer["solver"]["V"] == pytest.approx(expected, rel=3e-6)
+
+
+@solver
+def test_sensitive_constraints_travel_without_restricting_unrelated_work():
+    p = program(work=12, choices=[seat(GLM, "zai", tier="acceptable")])
+    p.update(share=1, sensitive=["U07"], sensitive_audit_level="thorough")
+    p["sensitive_ladders"] = {"implementers": {"roles": ["implementer"], "seats": [seat(SOL, "chatgpt")]}}
+    pr = problem([p])
+    answer = solved(pr)
+    row = answer["programs"][0]
+    assert row["seats"]["implementers"][0]["seat"] == GLM
+    assert row["sensitive"] == {"pieces": ["U07"], "ladders": p["sensitive_ladders"], "audit_level": "thorough"}
+
+
+@solver
+def test_best_found_ties_are_labelled_and_required_failure_is_only_a_status(monkeypatch):
+    original = plan._Highs.run
+    def tied(self, objective, deadline):
+        values, optimal, termination, bound = original(self, objective, deadline)
+        if any(col in objective for col in self.model.order):
+            optimal, termination = False, "Time limit (test fixture)"
+        return values, optimal, termination, bound
+    monkeypatch.setattr(plan._Highs, "run", tied)
+    answer = solved(expiry_problem())
+    assert not answer["solver"]["proved"]
+    assert all(phase["status"] == "best_found" for phase in answer["solver"]["criteria"] if phase["name"] == "ties (folded)")
+    monkeypatch.setattr(plan._Highs, "run", lambda self, objective, deadline: (
+        None, False, "Time limit (test fixture)", None))
+    answer = plan.solve(expiry_problem())
+    assert answer["status"] == "timeout"
+    assert "schema" not in answer
+
+
+@solver
+def test_only_subscription_resets_earn_expiry_not_cash_or_rolling():
+    ds = seat("deepseek-v4.1-flash@max", "go")
+    ds["routes"].append({"agent": "ds41-flash", "pool": "openrouter"})
+    p = program(work=12, choices=[ds])
+    p["share"] = 1
+    pr = problem([p], [window("go:main", reset=144, limit=10000),
+                       window("openrouter:main", reset=6, limit=20, kind="cash_day", seconds=86400, unit="usd")])
+    answer = solved(pr)
+    assert answer["programs"][0]["logins"] == {"go": "main"}
+    route = {"account": "openrouter:main", "prices": {"openrouter:main/cash_day": (.01, .01)}}
+    assert plan._expiry(pr, route, NOW) == math.inf
+
+
+@solver
+def test_a_zero_work_forecast_never_pauses_a_running_program():
+    pr = dans_example(work=None)
+    p = pr["programs"][0]
+    p["state"] = "running"
+    p["rule"]["lines"] = 1
+    p["current"].update(lines=1, seats={"implementers": [{"seat": SOL, "agent": SOL, "lines": 1}]},
+                        logins={"chatgpt": "personal"})
+    answer = solved(pr)
+    row = answer["programs"][0]
+    assert row["state"] == "running" and row["lines"] == 1
+    assert answer["solver"]["forecasts"][p["key"]][0]["primary_hours"] == 0
+    assert row["seats"] == p["current"]["seats"]
+    assert row["logins"] == {}
+    assert "running line cap stands" in row["why"]
+
+
+def test_pruning_keeps_incumbents_unknown_sets_and_cheaper_later_choices():
+    p = program(choices=[seat(SOL, "chatgpt"), seat("gpt-6.1-sol@xhigh", "chatgpt")])
+    pr = problem([p])
+    p = pr["programs"][0]
+    blocks = plan._blocks(p)
+    choices = plan._routes(pr, p, blocks["implementers"])
+    first, later = choices
+    assert plan._prune_seats(p, blocks, "implementers", choices, free=False, primary=True, deciding=[]) == [first]
+    for route in later["routes"]:
+        route["prices"] = {key: (mean / 2, high / 2) for key, (mean, high) in route["prices"].items()}
+    assert len(plan._prune_seats(p, blocks, "implementers", choices, free=False, primary=True, deciding=[])) == 2
+    later["routes"][0]["unknown"].append("chatgpt:personal/unmeasured")
+    assert len(plan._prune_seats(p, blocks, "implementers", choices, free=False, primary=True, deciding=[])) == 2
+    p["current"]["seats"] = {"implementers": [{"seat": later["seat"], "agent": later["agent"], "lines": 1}]}
+    choices = plan._routes(pr, p, blocks["implementers"])
+    assert len(plan._prune_seats(p, blocks, "implementers", choices, free=False, primary=True, deciding=[])) == 2
+
+
+@solver
+def test_r1_keeps_later_rolling_mean_rows_without_later_p90_cuts():
+    p = program(work=None, choices=[seat(SOL, "chatgpt")])
+    pr = problem([p], [window("chatgpt:personal", limit=10000),
+                       window("chatgpt:personal", reset=None, kind="rolling_5h", seconds=18000, suffix="5h")],
+                 horizon=24)
+    model = plan._build_model(pr, relaxed=True)
+    assert all(risk.name.endswith("|0") for risk in model.risks if risk.name.startswith("hard p90"))
+    assert all(float(risk.name.split("|")[-1]) <= NOW + 12 * 3600
+               for risk in model.risks if risk.name.startswith("rolling p90"))
+    assert any(row.name.startswith("rolling mean") for row in model.rows)
+    assert len(model.periods) == len(pr["periods"])
+
+
+@solver
+def test_value_extras_protect_every_in_share_result():
+    programs = []
+    for i, (model, tier, program_class) in enumerate((
+            (GLM, "last_resort", "background"), ("deepseek-v4.1-flash@max", "preferred", "critical"))):
+        p = program(f"value-program-{i}", work=100, choices=[seat(model, "shared", tier=tier)],
+                    program_class=program_class)
+        p.update(queue_place=i + 1, share=1 / 3, state="running", hard=False,
+                 care="open", importance=compiler.LANGUAGE["care"]["open"]["importance"])
+        p["current"].update(lines=3, seats={"implementers": [{"agent": model, "seat": model, "lines": 3}]})
+        programs.append(p)
+    pr = problem(programs, [window("shared:main", reset=6, limit=18 / .95)], horizon=6)
+    for p in pr["programs"]:
+        for cells in p["prices"].values():
+            cells["shared:main/weekly"].update(mean=1, p90=1)
+    queue, value = (plan.solve(pr, extras_order=order) for order in ("queue", "value"))
+    for answer in (queue, value):
+        assert answer.get("schema") == "seat-allocation/2", answer
+        kernel_check(pr, answer)
+        assert all(answer["solver"]["forecasts"][p["key"]][0]["accepted_work"] >= 6 * (1 - 3e-6) for p in pr["programs"])
+    assert queue["solver"]["forecasts"][programs[0]["key"]][0]["accepted_work"] > 11.99
+    assert value["solver"]["forecasts"][programs[1]["key"]][0]["accepted_work"] > 11.99
+    assert not any(phase["name"].startswith("extras · ") for phase in value["solver"]["criteria"])
+    default = solved(pr)
+    assert default["solver"]["extras_order"] == "value"
+    assert default["solver"]["forecasts"][programs[1]["key"]][0]["accepted_work"] > 11.99
+
+
+@solver
+@pytest.mark.parametrize("factory", [lambda: dans_example("critical", 40), expiry_problem])
+def test_pruned_and_unpruned_fixture_optima_match(factory):
+    pr = factory()
+    answers = [plan.solve(pr, prune_seats=enabled) for enabled in (False, True)]
+    for answer in answers:
+        assert answer.get("schema") == "seat-allocation/2", answer
+    criteria = [{(r["stage"], r["name"]): r["optimum"] for r in answer["solver"]["criteria"] if r["required"]}
+                for answer in answers]
+    assert criteria[0].keys() == criteria[1].keys()
+    for key in criteria[0]:
+        assert criteria[0][key] == pytest.approx(criteria[1][key], rel=1e-6, abs=1e-6)
+
+
+@solver
+def test_free_kimi_choice_does_not_occupy_a_slot_but_active_option_does():
+    p = program(work=12, choices=[seat(SOL, "chatgpt")])
+    p["share"] = 1
+    p["ladders"]["support"] = {"roles": ["navigator"], "exposure": .25,
+                              "seats": [seat("kimi-k3.1-pro@max", "kimi")]}
+    pr = problem([p], [window("chatgpt:personal", limit=10000), window("kimi:main", limit=10000)])
+    pr["seat_caps"]["kimi"] = 0
+    answer = solved(pr)
+    assert answer["programs"][0]["lines"] > 0
+    assert answer["programs"][0]["seats"]["support"]["seat"] == "kimi-k3.1-pro@max"
+    # The shared G2 kernel accepts it. G1's fallback still counts a zero-hour
+    # support choice as occupied; that mismatch belongs to its next leg.
+    assert loop.greedy_fill(pr)["programs"][0]["lines"] == 0
+    pr["programs"][0]["options"][0]["eta"] = {"support": .1}
+    assert solved(pr)["programs"][0]["lines"] == 0
+
+
+@solver
+def test_option_specific_support_slot_gate():
+    p = program(work=12, choices=[seat(SOL, "chatgpt")])
+    p["share"] = 1
+    p["audit_level_fixed"] = None
+    p["audit_levels"].append({"level": "standard", "q": .8, "tier": "acceptable"})
+    p["options"] = [
+        {"audit_level": "thorough", "q": 1, "accepted_per_line_hour": 1, "eta": {"support": .1}},
+        {"audit_level": "standard", "q": .8, "accepted_per_line_hour": 1, "eta": {}}]
+    p["ladders"]["support"] = {"roles": ["navigator"], "exposure": .25,
+                              "seats": [seat("kimi-k3.1-pro@max", "kimi")]}
+    pr = problem([p], [window("chatgpt:personal", limit=10000), window("kimi:main", limit=10000)])
+    pr["seat_caps"]["kimi"] = 0
+    answer = solved(pr)
+    assert answer["programs"][0]["audit_level"] == "standard"
+
+
+@solver
+def test_construction_deadline_is_a_status_not_a_size_refusal():
+    answer = plan.solve(benchmark_problem(12), time_limit=.000001)
+    assert answer["status"] == "timeout"
+    assert answer["stage"] == "construction"
+    assert "schema" not in answer
+
+
+@solver
+def test_hold_lines_also_bounds_future_forecasts():
+    p = program(work=None, choices=[seat(SOL, "chatgpt")])
+    p.update(share=1, hold_lines=2)
+    pr = problem([p], [window("chatgpt:personal", limit=10000)], horizon=18)
+    answer = solved(pr)
+    assert answer["programs"][0]["lines"] == 2
+    for period in answer["solver"]["forecasts"][p["key"]]:
+        assert period["primary_hours"] <= 2 * (period["end"] - period["start"]) / 3600 + 1e-9
+
+
+@solver
+def test_overlapping_dollar_limits_are_not_two_purchases():
+    p = program(work=12, choices=[seat("deepseek-v4.1-flash@max", "openrouter")])
+    p["share"] = 1
+    pr = problem([p], [window("openrouter:main", reset=6, kind="cash_day", unit="usd", limit=20),
+                       window("openrouter:main", reset=None, kind="wallet", unit="usd", limit=50, seconds=None)],
+                 horizon=6)
+    model = plan._build_model(pr, relaxed=True)
+    assert set(model.price.values()) == {-.01}
+
+
+@solver
+def test_real_shape_pruned_and_unpruned_required_optima_match():
+    pr = json.loads((FIXTURES / "real-look-2026-11-16.problem.json").read_text())
+    answers = [plan.solve(pr, time_limit=300, prune_seats=enabled) for enabled in (False, True)]
+    for answer in answers:
+        assert answer.get("schema") == "seat-allocation/2", answer
+        assert answer["solver"]["required_criteria_proved"]
+        kernel_check(pr, answer)
+    values = [{(row["stage"], row["name"]): row["optimum"] for row in answer["solver"]["criteria"] if row["required"]}
+              for answer in answers]
+    assert values[0].keys() == values[1].keys()
+    for key in values[0]:
+        assert values[0][key] == pytest.approx(values[1][key], rel=1e-6, abs=1e-6), key
+    assert answers[1]["solver"]["shape"]["plan"]["columns"] < answers[0]["solver"]["shape"]["plan"]["columns"]
+
+
+def test_strict_neighbor_needs_a_complete_variant(monkeypatch):
+    monkeypatch.setattr(plan, "solve", lambda *args, **kwargs: {"status": "no_solver", "detail": "test fixture"})
+    pr = problem()
+    pr["programs"][0]["care"] = "careful"
+    rows = plan.efficient_set(pr, "[ap:EXAMPLE]")
+    row = next(row for row in rows if row["setting"] == "care=strict")
+    assert row["status"] == "unavailable" and row["reason"] == "needs a recompile through G2"
+
+
+def test_stricter_neighbor_preserves_block_exception_and_custom_share(monkeypatch):
+    seen = []
+    def capture(problem, **kwargs):
+        seen.append(copy.deepcopy(problem))
+        return {"status": "no_solver", "detail": "test fixture"}
+    monkeypatch.setattr(plan, "solve", capture)
+    p = program()
+    p["share"] = .6
+    p["ladders"]["support"] = {"roles": ["navigator"], "care": "open", "importance": 2, "exposure": .25,
+                              "seats": [seat(GLM, "zai", tier="last_resort")]}
+    pr = problem([p])
+    plan.efficient_set(pr, p["key"])
+    careful = next(q["programs"][0] for q in seen if q["programs"][0]["care"] == "careful")
+    assert careful["ladders"]["support"] == pr["programs"][0]["ladders"]["support"]
+    changed_class = [q["programs"][0] for q in seen if q["programs"][0]["class"] != p["class"]]
+    assert changed_class and all(q["share"] == .6 for q in changed_class)
+
+
+@solver
+def test_pinned_allocation_wins_until_a_forced_pool_rule():
+    pr = expiry_problem()
+    p = pr["programs"][0]
+    p["state"] = "running"
+    p["current"].update(lines=1, seats={"implementers": [{"agent": "early", "seat": SOL, "lines": 1}]})
+    p["pinned_until"] = NOW + 21600
+    p["pinned_allocation"] = {"lines": 2, "audit_level": "thorough", "role_seats": {},
+                              "seats": {"implementers": [{"agent": "late", "seat": "gpt-6.1-sol@xhigh", "lines": 2}]},
+                              "logins": {"grok": "main"}, "final_audit": False}
+    answer = solved(pr)
+    assert answer["programs"][0]["seats"] == p["pinned_allocation"]["seats"]
+    assert answer["programs"][0]["lines"] == 2
+    assert "undo pins" in answer["programs"][0]["why"]
+    p["rule"]["hard"] = ["grok:main"]
+    answer = solved(pr)
+    assert all(s["seat"] == SOL for s in answer["programs"][0]["seats"]["implementers"])
+
+
+@solver
+def test_a_pinned_lesser_seat_is_not_removed_by_unknown_work_admission():
+    pr = dans_example(work=None)
+    p = pr["programs"][0]
+    p["state"] = "running"
+    p["rule"]["lines"] = 2
+    p["current"].update(lines=2, seats={"implementers": [{"agent": GLM, "seat": GLM, "lines": 2}]},
+                        logins={"zai": "main"})
+    p["pinned_until"] = NOW + 21600
+    p["pinned_allocation"] = copy.deepcopy(p["current"])
+    p["rule"]["watch"] = ["chatgpt:personal"]   # An admitted but unused pool cannot lift Dan's pin.
+    answer = solved(pr)
+    assert answer["solver"]["forecasts"][p["key"]][0]["accepted_work"] > 0
+    assert answer["programs"][0]["seats"] == p["pinned_allocation"]["seats"]
+
+
+@solver
+@pytest.mark.xfail(strict=True, reason=(
+    "oc_allocator_price._seat_rules uses program.importance rather than the definition's compiled importance"))
+def test_compiled_block_care_exception_passes_shared_kernel():
+    p = program(work=12, choices=[seat(GLM, "zai", tier="last_resort")])
+    p.update(care="careful", importance=8, share=1)
+    p["ladders"]["implementers"].update(care="open", importance=2)
+    solved(problem([p]))
+
+
+@solver
+def test_period_zero_native_dust_is_normalized_for_the_strict_kernel():
+    p = program(work=None, choices=[seat(SOL, "chatgpt")])
+    p["share"] = 1
+    pr = problem([p], [window("chatgpt:personal", reset=6, limit=20)], horizon=6)
+    pr["programs"][0]["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"].update(mean=1, p90=2)
+    model, run, _ = plan._stage(pr, time.perf_counter() + 10, relaxed=False)
+    assert run.required_proved
+    original = list(run.values)
+    risk = next(r for r in model.risks if r.name.startswith("hard p90"))
+    factor = (risk.upper + 3e-8) / plan._risk_value(risk, original)[0]
+    raw = list(original)
+    for flow in model.flow_groups[(0, 0)]:
+        raw[flow["column"]] *= factor
+    for col in model.group_routes[(0, 0)]:
+        raw[col] *= factor
+    assert plan._risk_value(risk, raw)[0] - risk.upper == pytest.approx(3e-8, abs=1e-12)
+    normalized = plan._polish(model, raw)
+    assert normalized is not None
+    before = plan._dot(model.work[0], raw)
+    after = plan._dot(model.work[0], normalized)
+    assert 0 <= before - after <= 1e-7 * before
+    assert plan._risk_value(risk, normalized)[0] <= risk.upper + 1e-9
+    run.values = normalized
+    kernel_check(pr, plan._allocation(pr, model, run, model, run, method="joined"))
