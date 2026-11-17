@@ -3384,10 +3384,16 @@ def remember_manager_notice(state, action):
 #   id=oc-allocator-loop@flush_manager_notices,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reports a changed recommendation after two consecutive looks or a five-percent credit-bucket margin for Conductor overruns; batches once and never resends an unchanged attempted set.,
+#   comment=Reports new Conductor overruns after two looks or a five-percent bucket margin but clears them only after two hours of observed recovery; other kinds keep two looks and one unchanged attempted set is never resent.,
 # ]
 def flush_manager_notices(record, path, state, history=(), *, crash=None):
-    """Settle noisy observations before the existing once-only journal and sender."""
+    """Hold Conductor recovery for two hours before the once-only batch sender.
+
+    Lumpy reload spend can jump across any useful bucket margin in one look.
+    New overruns retain their existing two-look or five-percent notice; only
+    their clearance must remain observed for two hours. A returning overrun
+    cancels that recovery candidate without changing allocation or spend.
+    """
     from oc_allocator_cockpit import _local_times
     for action in history:
         if action["kind"] == "manager_notice":
@@ -3409,23 +3415,28 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
             continue
         candidate = (prior.get("items") or {}).get(key) or {}
         count = 1
+        since = now
         if candidate and candidate.get("signature") == signature:
             before = prior.get("look")
             if before == now:
                 count = candidate["count"]
+                since = candidate.get("since", before)
             elif number(before) and now > before:
                 count = candidate["count"] + 1
+                since = candidate.get("since", before)
         kind = (target or old or {}).get("kind")
         margin = (record.get("manager_notice_margins", {}).get(key) or {}).get(
             "new" if target else "clear")
-        beyond_margin = kind == "overhead_notice" and number(margin) and margin >= .05
-        if count >= 2 or beyond_margin:
+        recovery = kind == "overhead_notice" and target is None
+        beyond_margin = kind == "overhead_notice" and not recovery and number(margin) and margin >= .05
+        settled = count >= 2 and (not recovery or now - since >= 2 * 3600)
+        if settled or beyond_margin:
             if target:
                 current[key] = copy.deepcopy(target)
             else:
                 current.pop(key, None)
         else:
-            pending[key] = {"signature": copy.deepcopy(signature), "count": count}
+            pending[key] = {"signature": copy.deepcopy(signature), "count": count, "since": since}
     state["manager_notice_candidates"] = {
         "schema": "allocator-manager-candidates/1", "look": now, "items": pending}
     record["manager_notice_pending"] = copy.deepcopy(pending)
