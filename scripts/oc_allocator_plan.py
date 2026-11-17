@@ -2353,7 +2353,7 @@ def _yield_forced_activity(model, deadline):
 
 def _stage(problem, deadline, *, relaxed, first_room=None, joined=False, canonical_origins=None,
            extras_order=DEFAULT_EXTRAS_ORDER, prune_seats=True, quality_state_cap=48):
-    """Keep feasible stages byte-identical; yield only an impossible forced-activity first phase."""
+    """Yield only an impossible first phase, never reopen later criteria or accepted ties."""
     started = time.perf_counter()
     periods = None if relaxed or joined else problem["periods"][:1]
     model = _build_model(problem, relaxed=relaxed, periods=periods, first_room=first_room,
@@ -2362,8 +2362,9 @@ def _stage(problem, deadline, *, relaxed, first_room=None, joined=False, canonic
     model.whole_line_step = not relaxed and not joined
     built = time.perf_counter()
     run = _ordered_solve(model, deadline, extras_order=extras_order)
-    if ((model.whole_line_step or relaxed) and run.termination == "Infeasible" and
-            run.phases and run.phases[0]["name"] == "buckets"):
+    if ((model.whole_line_step or relaxed) and not run.required_accepted and
+            run.termination == "Infeasible" and len(run.phases) == 1 and
+            run.phases[0]["name"] == "buckets"):
         failed = run
         if model.whole_line_step:
             _elastic_room_targets(model)
