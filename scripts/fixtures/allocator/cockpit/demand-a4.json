@@ -28,5 +28,6 @@
   },
   "measured_line": "  demand: full · working · duty 0.25 (measured; evidence 2 days) · burst 0.5 · effective burst 0.5 · the Conductor figure 0.4 · lines possible not recorded · work left 8 pieces (not fed)",
   "compiled_line": "  demand: full · working · duty not recorded (not recorded; evidence not recorded days) · burst not recorded · effective burst not recorded · the Conductor figure not recorded · lines possible not recorded · work left 8 pieces (not fed)",
-  "unadapted_render_sha256": "60541b7bcc34a28123574e2b24647379f7c9066925eca756bb337613d92bd503"
+  "unadapted_render_sha256": "60541b7bcc34a28123574e2b24647379f7c9066925eca756bb337613d92bd503",
+  "unadapted_what_if_sha256": "2a73786ee06922e16942df2f754d18ba1126232c834da41866129d133b16b1f8"
 }

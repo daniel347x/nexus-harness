@@ -1003,10 +1003,10 @@ def _price_text(tag):
 #   id=oc-allocator-cockpit@compiled_variant,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Recompiles one saved class or care variant through G2 and adds only recorded-context prices; ordinary what-if and efficient neighbors share this permission-authoritative path.,
+#   comment=Recompiles one saved class or care variant through G2 joins recorded-context prices and reapplies recorded demand once through its sole adapter; what-if and efficient neighbors share this path.,
 # ]
 def _compiled_variant(problem, statements, program_key, field, value, compiler, evaluator, context):
-    """Change one saved statement and let G2 own every resulting permission."""
+    """Recompile permissions and use the sole adapter once with this look's demand."""
     if not statements:
         return None
     candidate, statements = copy.deepcopy(problem), copy.deepcopy(statements)
@@ -1026,6 +1026,7 @@ def _compiled_variant(problem, statements, program_key, field, value, compiler, 
                     (root and p.get("program") == root) or p.get("words") == changed.get("words")), None)
     if updated is None:
         return None
+    original = copy.deepcopy(changed)
     for name, setting in updated.items():
         if name not in ("key", "program"):
             changed[name] = copy.deepcopy(setting)
@@ -1037,6 +1038,12 @@ def _compiled_variant(problem, statements, program_key, field, value, compiler, 
                                            if row["audit_level"] not in levels)
     for seat, speed in (ratios.get("speed") or {}).items():
         changed.setdefault("speed", {}).setdefault(seat, speed)
+    if "demand" in original and "demand" in changed:
+        from oc_allocator_demand import reapply_recorded
+        reapply_recorded(
+            original, changed, now=problem["now"],
+            first_period_hours=(problem["periods"][0]["end"] - problem["now"]) / 3600,
+            windows=problem["windows"])
     return candidate
 
 
