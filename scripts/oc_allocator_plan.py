@@ -1044,7 +1044,7 @@ def _external_commitments(problem, window):
 
 def _window_limits(model, first_room):
     """§6.11: local allowances, mean buckets, and exact-breakpoint p90 walls."""
-    from oc_allocator_price import _rolling_existing
+    from oc_allocator_price import _rolling_existing, NEAR_TERM_SECONDS
     problem, periods = model.problem, model.periods
     now, cfg = problem["now"], problem["language"]["defaults"]
     for window in problem["windows"]:
@@ -1056,7 +1056,7 @@ def _window_limits(model, first_room):
         rolling = not _dated(window) and _number(width) and width > 0
         if rolling and not window.get("opens_at_first_use"):
             cuts = {now, periods[-1]["end"]}
-            cuts.add(now + 12 * 3600)
+            cuts.add(now + NEAR_TERM_SECONDS)
             for period in periods:
                 cuts.update((period["start"], period["end"], period["start"] + width, period["end"] + width))
             for call in window.get("calls", []):
@@ -1067,7 +1067,7 @@ def _window_limits(model, first_room):
                 mean, atoms = _sum_spend(model, window, fractions)
                 if mean:
                     remaining = limit - _rolling_existing(window, now, at) - float(window.get("in_flight_p90") or 0)
-                    if at <= now + 12 * 3600:
+                    if at <= now + NEAR_TERM_SECONDS:
                         model.risk(mean, atoms, max(0.0, remaining), f"rolling p90|{window['id']}|{at}")
                     else:
                         model.row(-INF, max(0.0, remaining), mean,
@@ -1085,8 +1085,8 @@ def _window_limits(model, first_room):
                 model.notes.add(f"{window['id']}: first planned use opens its first-use allowance")
             end = periods[-1]["end"]
             cuts = {now, end, *(p["end"] for p in periods), *(p["start"] for p in periods)}
-            if now < now + 12 * 3600 < end:
-                cuts.add(now + 12 * 3600)
+            if now < now + NEAR_TERM_SECONDS < end:
+                cuts.add(now + NEAR_TERM_SECONDS)
             if reset is not None:
                 at = reset
                 while at < end:
@@ -1102,7 +1102,7 @@ def _window_limits(model, first_room):
                 if mean:
                     allowance = max(0.0, limit - (window["used"] + float(window.get("in_flight_p90") or 0)
                                                   if initial else 0))
-                    if at <= now + 12 * 3600:
+                    if at <= now + NEAR_TERM_SECONDS:
                         model.risk(mean, atoms, allowance, f"first-use p90|{window['id']}|{at}")
                     else:
                         model.row(-INF, allowance, mean, f"first-use mean|{window['id']}|{at}", resource=True)

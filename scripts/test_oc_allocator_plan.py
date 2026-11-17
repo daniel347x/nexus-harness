@@ -828,9 +828,9 @@ def test_free_kimi_choice_does_not_occupy_a_slot_but_active_option_does():
     answer = solved(pr)
     assert answer["programs"][0]["lines"] > 0
     assert answer["programs"][0]["seats"]["support"]["seat"] == "kimi-k3.1-pro@max"
-    # The shared G2 kernel accepts it. G1's fallback still counts a zero-hour
-    # support choice as occupied; that mismatch belongs to its next leg.
-    assert loop.greedy_fill(pr)["programs"][0]["lines"] == 0
+    # The shared G2 kernel and the rebased G1 fallback both accept the free
+    # choice. The same support choice with real hours still consumes a slot.
+    assert loop.greedy_fill(pr)["programs"][0]["lines"] > 0
     pr["programs"][0]["options"][0]["eta"] = {"support": .1}
     assert solved(pr)["programs"][0]["lines"] == 0
 
@@ -961,8 +961,6 @@ def test_a_pinned_lesser_seat_is_not_removed_by_unknown_work_admission():
 
 
 @solver
-@pytest.mark.xfail(strict=True, reason=(
-    "oc_allocator_price._seat_rules uses program.importance rather than the definition's compiled importance"))
 def test_compiled_block_care_exception_passes_shared_kernel():
     p = program(work=12, choices=[seat(GLM, "zai", tier="last_resort")])
     p.update(care="careful", importance=8, share=1)
