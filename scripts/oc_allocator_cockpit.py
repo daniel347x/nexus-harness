@@ -40,6 +40,16 @@ def _words(value):
     return str(value).replace("_", " ")
 
 
+def _lines(value):
+    return f"{value} {'line' if value in (1, '1') else 'lines'}"
+
+
+def _local_times(text):
+    """Project dated UTC display text locally; do not rewrite the saved look."""
+    return re.sub(r"\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})? UTC\b",
+                  lambda m: _when(m[0].replace(" UTC", "+00:00")), text)
+
+
 def _number(value):
     return "?" if value is None else f"{value:,.2f}".rstrip("0").rstrip(".")
 
@@ -290,18 +300,49 @@ def _note_lines(notes):
     return result
 
 
-def _dry_paragraph(allocation):
+# @beacon[
+#   id=oc-allocator-cockpit@dry_paragraph,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Summarizes observed-to-proposed changes in short sentences without repeating why lines; legacy prose keeps its facts with local timestamps and complete reasons remain above.,
+# ]
+def _dry_paragraph(allocation, compiled_index=None):
+    """Summarize proposals briefly; full reasons and login recommendations stay above."""
+    proposals = []
+    observed_any = False
+    for row in allocation.get("programs") or []:
+        observed = _observation(row, (compiled_index or {}).get(_key(row), {}))
+        if not observed.get("state") and observed.get("lines") is None:
+            continue
+        observed_any = True
+        name = row.get("words") or _key(row)
+        if _would(row, observed):
+            if row.get("state") == "running":
+                proposals.append(f"I would run {name} at {_lines(row.get('lines', '?'))}" +
+                                 (f" instead of {_lines(observed['lines'])}." if observed.get("lines") is not None else "."))
+            elif row.get("state") == "waiting":
+                wait = row.get("wait") or {}
+                proposals.append(f"I would wait to resume {name}" +
+                                 (f" until {_when(wait['until'])}." if wait.get("until") else "."))
+            else:
+                proposals.append(f"I {_would(row, observed)} {name}.")
+        elif (row.get("changes") or
+              any(k in observed and row.get(k) is not None and row.get(k) != observed[k]
+                  for k in ("seats", "role_seats", "audit_level", "final_audit"))):
+            proposals.append(f"I would change {name}'s seats or audit settings; the details are above.")
+    if observed_any and allocation.get("mode", "dry_run") in ("dry_run", "frozen"):
+        return "This is a dry run: nothing was sent or launched. " + (
+            " ".join(proposals) if proposals else "The recorded allocation would stay as it is.")
     paragraph = allocation.get("dry_run_paragraph") or allocation.get("dry_run")
     if isinstance(paragraph, str):
-        return " ".join(paragraph.split())
+        return _local_times(" ".join(paragraph.split()))
     for note in allocation.get("notes") or []:
         if isinstance(note, str) and note.lower().startswith("dry run"):
-            return " ".join(note.split())
+            return _local_times(" ".join(note.split()))
     changes = []
     for row in allocation.get("programs") or []:
         for change in row.get("changes") or []:
-            changes.append(f"{row.get('words') or _key(row)}: {_text(change)} because "
-                           f"{row.get('why') or 'the look did not record a reason'}")
+            changes.append(f"{row.get('words') or _key(row)}: {_text(change)}")
     return ("In this dry run, nothing was sent. It would change " + "; ".join(changes) + "."
             if changes else "In this dry run, nothing was sent. The look records no changes to send.")
 
@@ -319,7 +360,7 @@ def _would(row, observed):
     if state == observed.get("state") and lines == observed.get("lines"):
         return ""
     if state == "running":
-        return f"would run {lines} lines"
+        return f"would run {_lines(lines)}"
     return {"paused": "would pause", "waiting": "would wait", "held": "would hold",
             "queued": "would queue", "halted": "would halt"}.get(state, f"would be {_words(state)}")
 
@@ -336,19 +377,42 @@ def _dry_headline(allocation, compiled_index):
     return facts + " · dry run would leave " + proposal
 
 
+def _wait_text(wait):
+    """A saved wait is a sentence, not a clause pasted after an extra 'for'."""
+    target = wait.get("for") or _words(wait.get("reason", "reason not recorded"))
+    target = re.sub(r"(\S+)/(\w+) has room",
+                    lambda m: f"{m[1]}'s {_words(m[2])} room", target)
+    target = re.sub(r"(\S+)/(\w+)", lambda m: f"{m[1]}'s {_words(m[2])} window", target)
+    join = "because" if re.search(r"\bran\b|\bis lowest\b", target) else "for"
+    return (f"waits until {_when(wait.get('until'))} {join} {target.rstrip('.')}"
+            f" ({_words(wait.get('reason', 'reason not recorded'))}).")
+
+
+def _audit_comparison(program="PROGRAM"):
+    target = json.dumps(program) if program != "PROGRAM" else program
+    return f"Compare audits: oc.sh allocator price --program {target} --vary audit_level=light,standard,thorough"
+
+
 # @beacon[
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Separates observed lines and states from dry-run proposals while acting views stay unchanged; renders recorded reasons actual seat differences landing labels and all grouped note facts without I/O.,
+#   comment=Separates observed facts from dry-run proposals with singular lines sentence waits local display times and a short summary; retains every reason seat and grouped note fact plus one audit comparison pointer.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render observed facts beside nonacting proposals, with lossless notes and no I/O."""
+    """Render observed facts and proposals in local human wording, with lossless notes and no I/O."""
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
     age = max(0, pools["as_of"] - look) if pools and look is not None else 0
-    compiled_index = _program_index(programs)
+    compiled_index = {}
+    for key, compiled in _program_index(programs).items():
+        saved = state.get("programs", {}).get(key, {})
+        observed = compiled.get("current") or saved
+        if observed.get("observed_lines") is not None:
+            observed = {**observed, "lines": observed["observed_lines"]}
+        compiled_index[key] = {**compiled, "current": observed,
+                               "state": compiled.get("state") or saved.get("state")}
     dry = _mode(allocation, state, index) in ("dry run", "frozen")
     headline = (_dry_headline(allocation, compiled_index) if dry else
                 allocation.get("headline") or "the look did not record a headline")
@@ -370,11 +434,11 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         if row.get("final_audit"):
             audit_text += " and final"
         state_text = _words(row.get("state", "state not recorded"))
-        line_text = f"{row.get('lines', '?')} lines"
+        line_text = _lines(row.get("lines", "?"))
         if dry:
             observed = _observation(row, compiled)
             state_text = _words(observed.get("state") or "observed state not recorded")
-            line_text = f"{observed.get('lines', '?')} lines"
+            line_text = _lines(observed.get("lines", "?"))
             if would := _would(row, observed):
                 line_text += f" · {would}"
         lines.append(f"{_name(key, index)} · {row.get('class', compiled.get('class', 'class not recorded'))}"
@@ -391,11 +455,12 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         lines.append(f"  why: {reason} · to change it: {consequence}")
     if not allocation.get("programs"):
         lines.append("Program choices not recorded in this look.")
+    if not any("oc.sh allocator price" in _text(note) and "--vary audit_level=" in _text(note)
+               for note in allocation.get("notes") or []):
+        lines.append(_audit_comparison())
     lines.append("WAITING" + ("" if allocation.get("waiting") else " · none"))
     for wait in allocation.get("waiting") or []:
-        lines.append(f"{_name(_key(wait), index)} waits until {_when(wait.get('until'))}"
-                     f" for {wait.get('for') or _words(wait.get('reason', 'reason not recorded'))}"
-                     f" · {_words(wait.get('reason', 'reason not recorded'))}")
+        lines.append(f"{_name(_key(wait), index)} {_wait_text(wait)}")
     lines.append("DUE NEXT" + ("" if allocation.get("due_next") else " · none"))
     for due in allocation.get("due_next") or []:
         delivery = due.get("delivery_state") or (due.get("receipt") or {}).get("delivery_state")
@@ -404,7 +469,7 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         if not due.get("sent"):
             pending = "not sent"
         lines.append(f"{_name(_key(due), index)} · {due.get('change', 'change not recorded')}"
-                     f" · {due.get('at', 'boundary not recorded')} · {pending}"
+                     f" · {_when(due.get('at', 'boundary not recorded'))} · {pending}"
                      + (f" at {_when(due['sent'])}" if due.get("sent") else ""))
     lines.append("NEEDS YOU" + ("" if allocation.get("needs_you") else " · nothing"))
     lines.extend(_text(item) for item in allocation.get("needs_you") or [])
@@ -421,11 +486,11 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
     for note in _note_lines(notes):
         if note.lower().startswith("dry run"):
             continue
-        lines.append(f"Note: {note}")
+        lines.append(f"Note: {_local_times(note)}")
     mode = _mode(allocation, state, index)
     lines.append(f"MODE · {mode}")
     if mode in ("dry run", "frozen"):
-        lines.append(_dry_paragraph(allocation))
+        lines.append(_dry_paragraph(allocation, compiled_index))
     return "\n".join(lines) + "\n"
 
 
@@ -579,10 +644,10 @@ def _find_program(program, allocation):
 #   id=oc-allocator-cockpit@why,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains one recorded choice with actual seat identities and the shared once-only grouped notes plus its setting rule reading time and break-even; no file writes or commands.,
+#   comment=Explains a recorded choice with actual seat identities sentence waits local note times and one audit comparison pointer beside its corrections; keeps grouped notes and performs no writes or commands.,
 # ]
 def why(args):
-    """Explain the recorded decision with the cockpit's same lossless Note block."""
+    """Explain the recorded choice in local human wording with the same complete Note block."""
     state, record, allocation, _, gaps = _latest(_directory())
     row = _find_program(args.program, allocation)
     if not row:
@@ -592,12 +657,12 @@ def why(args):
     print(f"{row.get('words') or _key(row)} · look {_when(allocation.get('look'))}"
           f" · decided by {allocation.get('decider', 'not recorded')}")
     print(f"Your setting: class {row.get('class', 'not recorded')}"
-          f" · care {row.get('care', 'not recorded')} · {row.get('lines', '?')} lines")
+          f" · care {row.get('care', 'not recorded')} · {_lines(row.get('lines', '?'))}")
     print(f"Why: {row.get('why') or 'reason not recorded'}")
     wait = row.get("wait") or next((w for w in allocation.get("waiting") or [] if _key(w) == _key(row)), {})
     if wait:
         print(f"Rule: {_words(wait.get('reason', 'not recorded'))}"
-              f" · waits until {_when(wait.get('until'))} for {wait.get('for', 'reason not recorded')}")
+              f" · {_wait_text(wait)}")
     print(f"Break-even: {row.get('break_even') or 'not recorded in this look'}")
     compiled = _program_index(record.get("compiled_programs") or record.get("problem") or {}).get(_key(row), {})
     print("Seats different from cast: " + _seats(row, compiled))
@@ -627,8 +692,11 @@ def why(args):
         print(f"Undo holds its previous allocation until {_when(saved['pinned_until'])}")
     print("To change it: " + ("; ".join(_text(v) for v in row.get("to_change_it") or []) or
                               "options not recorded"))
+    if not any("oc.sh allocator price" in _text(note) and "--vary audit_level=" in _text(note)
+               for note in allocation.get("notes") or []):
+        print(_audit_comparison(_key(row)))
     for note in _note_lines([*(allocation.get("notes") or []), *gaps]):
-        print("Note: " + note)
+        print("Note: " + _local_times(note))
     return 0
 
 
@@ -715,7 +783,7 @@ def _price_text(tag):
 #   id=oc-allocator-cockpit@what_if,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Re-solves the saved problem with its original decider and prices complete recorded casts plus observed and selected seats; fills missing audits from compiled settings or a labelled standard default without writes.,
+#   comment=Re-solves the saved problem and prices complete recorded casts plus observed and selected seats; labels compiled or standard audit fallbacks and uses local times and singular lines without writes.,
 # ]
 def what_if(args):
     """Price complete saved choices and labelled audit defaults; never rebuild live inputs."""
@@ -813,7 +881,7 @@ def what_if(args):
             for plan, (row, program) in zip(plans, pairs)]
     print(f"What if {before.get('words') or args.program} had {args.change}?"
           f" · same inputs as {_when(allocation.get('look'))} · nothing changed")
-    print(f"Decision: {after.get('lines', '?')} lines · {_seats(after, changed)}"
+    print(f"Decision: {_lines(after.get('lines', '?'))} · {_seats(after, changed)}"
           f" · why: {after.get('why', 'reason not recorded')}")
     for title, tag, plan, (row, program) in zip(("As recorded", "What if"), tags, plans, pairs):
         print(f"{title}: {_price_text(tag) if tag is not None else '0 lines; no active plan to price'}")

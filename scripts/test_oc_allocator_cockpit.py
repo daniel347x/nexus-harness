@@ -536,7 +536,7 @@ def test_0230_note_block_groups_each_kind_model_and_program_once(notes_0230):
 
 def test_0230_grouping_preserves_every_distinct_kind_model_role_and_program(notes_0230):
     f = notes_0230
-    old = note_facts(f["allocation"]["notes"])
+    old = note_facts([module()._local_times(note) for note in f["allocation"]["notes"]])
     before = copy.deepcopy(f)
     new = note_facts(note_rows(module().render(f["allocation"], {}, f["programs"])))
     assert set(new) == set(old)
@@ -550,10 +550,10 @@ def test_0230_shape_is_well_under_half_the_old_line_count(notes_0230):
     assert len(f["shared_notes"]) == 44 and len(f["single_notes"]) == 63
     assert len(f["allocation"]["notes"]) == f["original_note_count"] == 283
     text = module().render(f["allocation"], {}, f["programs"])
-    assert len(text.splitlines()) == 78
+    assert len(text.splitlines()) == 79  # one real audit-comparison pointer, not a fixture-only note
     assert len(text.splitlines()) < f["original_line_count"] / 2
     assert len(note_rows(text)) == 42
-    assert text.splitlines()[-1] == f["allocation"]["dry_run_paragraph"]
+    assert text.splitlines()[-1] == module()._local_times(f["allocation"]["dry_run_paragraph"])
 
 
 def test_note_sources_dedupe_exact_text_without_swallowing_unknown_kinds(look):
@@ -743,6 +743,108 @@ def test_record_view_uses_the_looks_problem_observations_not_current_state(displ
     text = module().render(view, {"mode": "dry_run", "programs": {"[ap:6MU3WV]": {"lines": 0}}}, {})
     assert "3 lines · would pause" in text
     assert record == before
+
+
+def test_direct_loop_render_uses_observed_state_when_compiled_programs_have_no_current(display_0245):
+    f = display_0245
+    state = {"mode": "dry_run", "programs": {}}
+    for program in f["programs"]["programs"]:
+        state["programs"][program["key"]] = {
+            **program.pop("current"), "state": program["state"]}
+    state["programs"]["[ap:6MU3WV]"].update(lines=0, observed_lines=3)
+    text = module().render(f["allocation"], state, f["programs"])
+    assert "4 running, 1 waiting · dry run would leave 2 running, 3 waiting" in text
+    assert "3 lines · would pause" in text
+    assert "I would pause conversation view." in text
+
+
+@pytest.fixture
+def local_clock(monkeypatch):
+    with monkeypatch.context() as clock:
+        clock.setenv("TZ", "America/New_York")
+        time.tzset()
+        try:
+            yield
+        finally:
+            clock.undo()
+            time.tzset()
+
+
+def test_one_line_in_program_rows_decisions_and_settings(display_0245, home, monkeypatch, look, capsys):
+    f = display_0245
+    text = module().render(f["allocation"], {"mode": "acting"}, f["programs"])
+    daemon = next(line for line in text.splitlines() if line.startswith("daemon fixes · "))
+    assert " · 1 line · " in daemon and "1 lines" not in text
+    look["programs"][0]["lines"] = 1
+    record = saved_record(home, look)
+    assert module().main(["why", "[ap:VIEW]"]) == 0
+    assert " · 1 line\n" in capsys.readouterr().out
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=1"]) == 0
+    assert "Decision: 1 line · " in capsys.readouterr().out
+
+
+def test_waiting_sentences_have_no_internal_window_ids_or_for_clauses(display_0245, local_clock):
+    f = display_0245
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    waiting = text[text.index("WAITING"):text.index("DUE NEXT")]
+    assert ("unified archiving waits until Sun 22 Nov 02:00 EST "
+            "for claude:third's weekly room (patience).") in waiting
+    assert "because zai:main ran 9.22 h ahead of its line" in waiting
+    assert "for zai:main ran" not in waiting
+    assert "/weekly" not in waiting
+    assert text.count("  why:") == 5
+    assert f["allocation"]["programs"][2]["why"] in text  # loop why text is untouched
+
+
+def test_cockpit_formats_its_timestamps_locally_and_keeps_boundaries(display_0245, local_clock):
+    f = display_0245
+    f["allocation"]["due_next"] = [
+        {"key": "[ap:MDQ6N8]", "at": "2026-11-22T07:00:00Z", "change": "lines 3 → 2"},
+        {"key": "[ap:GRC9YD]", "at": "next launch", "change": "seats"}]
+    before = copy.deepcopy(f)
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    notes = "\n".join(note_rows(text))
+    assert "2026-11-22 07:00:00 UTC" not in notes
+    assert "resets at Sun 22 Nov 02:00 EST" in notes
+    assert "personal resets at Sun 22 Nov 16:00 EST" in notes
+    assert "resets at Sun 22 Nov 01:32 EST" in notes
+    assert " · Sun 22 Nov 02:00 EST · not sent" in text
+    assert " · next launch · not sent" in text
+    assert "UTC" not in text
+    assert f == before
+
+
+def test_dry_paragraph_is_a_short_summary_not_a_second_why_block(display_0245):
+    f = display_0245
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    paragraph = text.splitlines()[-1]
+    assert paragraph.startswith("This is a dry run: nothing was sent or launched.")
+    assert "I would run seat allocator at 2 lines instead of 3 lines." in paragraph
+    assert "I would run daemon fixes at 1 line instead of 2 lines." in paragraph
+    assert "I would pause conversation view." in paragraph
+    assert "I would wait to resume unified archiving until " in paragraph
+    for row in f["allocation"]["programs"]:
+        assert row["why"] in text
+        assert row["why"] not in paragraph
+    assert len(note_rows(text)) == len(f["allocation"]["notes"])
+
+
+def test_audit_comparison_pointer_is_real_once_and_beside_corrections(
+        display_0245, home, look, capsys):
+    f = display_0245
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    assert text.count("oc.sh allocator price") == 1
+    assert text.index("Compare audits:") < text.index("WAITING")
+    assert "--vary audit_level=light,standard,thorough" in text
+    record = saved_record(home, look)
+    record["allocation"]["notes"] = []
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    assert module().main(["why", "[ap:VIEW]"]) == 0
+    why = capsys.readouterr().out
+    assert why.count('oc.sh allocator price --program "[ap:VIEW]"') == 1
+    assert why.index("To change it:") < why.index("Compare audits:")
 
 
 # Reuse line A's real fixtures rather than manufacturing a second windows builder.
