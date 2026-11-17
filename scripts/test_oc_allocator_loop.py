@@ -234,6 +234,42 @@ def native_look(f, state, directory, paths):
     return loop.perform_look(windows, programs, prices, running, state, directory, now, counts=counts)
 
 
+def test_five_program_intake_collects_shared_pricing_notes_once_at_source(fixture, tmp_path, monkeypatch):
+    """Exercise the collection loop, not just the text renderer's old-look repair."""
+    f = fixture
+    notes_fixture = json.loads((FIXTURE.parent.parent / "cockpit" / "notes-0230.json").read_text())
+    for index in range(2, 6):
+        duplicate_program(f, key=f"[ap:PROGRAM{index}]", place=index)
+    for p in f["programs"]["programs"]:
+        p["hold"] = True  # This fixture checks notes, never sends or starts work.
+    paths = native_inputs(f, tmp_path)
+    telemetry = copy.deepcopy(f["prices"])
+    shared = notes_fixture["shared_notes"]
+    telemetry["notes"] = [shared[0], "Telemetry keeps its distinct unmeasured label."]
+    monkeypatch.setattr(loop, "read_telemetry", lambda *args: copy.deepcopy(telemetry))
+    evaluator = importlib.import_module("oc_allocator_price")
+    calls = []
+    def ratios(program, context):
+        calls.append(program["key"])
+        return {**copy.deepcopy(telemetry["programs"][program["key"]]),
+                "fallbacks": [*shared, f"{program['key']}: a distinct pricing detail; unmeasured"]}
+    monkeypatch.setattr(evaluator, "option_ratios", ratios)
+    args = types.SimpleNamespace(now=f["now"], prices=None, usage=None, statements=None, **paths)
+    windows, programs, prices, running, counts, now = loop.read_live(args, seeded(f))
+    assert len(calls) == 5
+    expected = list(dict.fromkeys([*telemetry["notes"], *shared, *(
+        f"{p['key']}: a distinct pricing detail; unmeasured" for p in programs["programs"])]))
+    assert len(prices["notes"]) == len(set(prices["notes"]))
+    assert set(prices["notes"]) == set(expected)
+    for p in programs["programs"]:
+        assert prices["programs"][p["key"]] == telemetry["programs"][p["key"]]
+    record, _, cockpit = loop.perform_look(windows, programs, prices, running, seeded(f),
+                                          tmp_path / "result", now, counts=counts)
+    recorded = record["allocation"]["notes"]
+    assert all(recorded.count(note) == 1 for note in expected)
+    assert "Priced from the same model in another role: claude-opus-5-5@max (" in cockpit
+
+
 @pytest.mark.parametrize("commit_timing", ["after_look", "during_snapshot"])
 def test_late_ledger_call_debits_credit_and_cap_once(real_pace_fixture, native_ledger,
                                                    tmp_path, monkeypatch, commit_timing):
@@ -1361,8 +1397,15 @@ def test_recorded_0115_reason_reaches_paragraph_steer_and_once_only_notes(record
         assert row["why"] in allocation["dry_run_paragraph"]
     assert "Unmapped role" not in "\n".join(line for line in rendered.splitlines() if line.startswith("  why:"))
     for p in pr["programs"]:
+        roles = [note.removeprefix("Unmapped role ").split(":", 1)[0]
+                 for note in p["notes"] if note.startswith("Unmapped role ")]
+        if roles:
+            grouped = (f"Note: {p['words']}: Unmapped {'role' if len(roles) == 1 else 'roles'} "
+                       f"{', '.join(roles)}: keeps its cast as written (strict).\n")
+            assert rendered.count(grouped) == 1
         for note in p["notes"]:
-            assert rendered.count(f"Note: {p['words']}: {note}\n") == 1
+            if not note.startswith("Unmapped role "):
+                assert rendered.count(f"Note: {p['words']}: {note}\n") == 1
     assert "112.2 – 289.8% (24 h – 6 h burn)" in rendered
     assert "104.4 – 208.4% (24 h – 6 h burn)" in rendered
 

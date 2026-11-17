@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import types
 import time
@@ -235,7 +236,7 @@ def test_why_reads_only_record_and_state(home, monkeypatch, look, capsys):
     assert "care flexible" in text and "6 more points" in text
     assert "Reading at" in text and "stale" in text
     assert "chatgpt:personal/weekly" in text
-    assert "measured" not in text
+    assert "measured" not in "\n".join(line for line in text.splitlines() if line.startswith("Reading at"))
 
 
 def gates(monkeypatch, look, seen):
@@ -479,7 +480,156 @@ def test_fresh_pool_rows_label_each_actual_range_without_reforecast(look, usage,
     assert without_landing_labels(text) == "\n".join(
         allocator_status.render_status(report).splitlines()[1:
             allocator_status.render_status(report).splitlines().index(
-                "PROGRAM BURN · totals over 1 / 6 / 24 h · role × model@level")]) + "\n"
+                 "PROGRAM BURN · totals over 1 / 6 / 24 h · role × model@level")]) + "\n"
+
+
+@pytest.fixture
+def notes_0230():
+    fixture = json.loads((FIXTURES / "notes-0230.json").read_text())
+    fixture["allocation"]["notes"] = (
+        fixture["shared_notes"] * fixture["program_count"] + fixture["single_notes"])
+    return fixture
+
+
+def note_rows(text):
+    return [line.removeprefix("Note: ") for line in text.splitlines() if line.startswith("Note: ")]
+
+
+def note_facts(notes):
+    """Independent expansion of old individual notes and new grouped notes."""
+    facts = []
+    for text in notes:
+        if match := re.fullmatch(r"(.+?) in (.+): (.+)", text):
+            seat, role, kind = match.groups()
+            if "@" in seat:
+                facts.append((kind, seat, role, ""))
+                continue
+        if match := re.fullmatch(
+                r"(Priced from the same model in another role|List price times block tokens per hour; unmeasured): "
+                r"(\S+@\S+) \((.+)\)", text):
+            kind, seat, roles = match.groups()
+            facts.extend((kind[0].lower() + kind[1:], seat, role, "") for role in roles.split(", "))
+        elif match := re.fullmatch(r"(.+): Unmapped roles? (.+): keeps its cast as written \(strict\)\.", text):
+            program, roles = match.groups()
+            facts.extend(("keeps its cast as written (strict)", "", role, program) for role in roles.split(", "))
+        else:
+            facts.append((text, "", "", ""))
+    return facts
+
+
+def test_0230_note_block_groups_each_kind_model_and_program_once(notes_0230):
+    f = notes_0230
+    text = module().render(f["allocation"], {}, f["programs"])
+    notes = note_rows(text)
+    expected = ("Priced from the same model in another role: claude-opus-5-5@max "
+                "(Conductor, consolidator, findings auditor, planner, prompt author, prose worker)")
+    assert notes.count(expected) == 1
+    assert notes.count("List price times block tokens per hour; unmeasured: "
+                       "glm-5.3-flash@high (helper, navigator)") == 1
+    unmapped = [note for note in notes if ": Unmapped " in note]
+    assert len(unmapped) == f["program_count"]
+    assert ("daemon fixes: Unmapped roles spec_auditor, whole_unit_auditor, spine_planner, "
+            "support_planner, verdict_reviewer, audit_challenge_reviewer: keeps its cast as written (strict)."
+            in unmapped)
+    assert "Unmapped role" not in "\n".join(line for line in text.splitlines() if line.startswith("  why:"))
+
+
+def test_0230_grouping_preserves_every_distinct_kind_model_role_and_program(notes_0230):
+    f = notes_0230
+    old = note_facts(f["allocation"]["notes"])
+    before = copy.deepcopy(f)
+    new = note_facts(note_rows(module().render(f["allocation"], {}, f["programs"])))
+    assert set(new) == set(old)
+    assert len(new) == len(set(old)), "every distinct fact must appear once, not once per program"
+    assert f == before
+
+
+def test_0230_shape_is_well_under_half_the_old_line_count(notes_0230):
+    f = notes_0230
+    assert len(f["allocation"]["programs"]) == f["program_count"] == 5
+    assert len(f["shared_notes"]) == 44 and len(f["single_notes"]) == 63
+    assert len(f["allocation"]["notes"]) == f["original_note_count"] == 283
+    text = module().render(f["allocation"], {}, f["programs"])
+    assert len(text.splitlines()) == 78
+    assert len(text.splitlines()) < f["original_line_count"] / 2
+    assert len(note_rows(text)) == 42
+    assert text.splitlines()[-1] == f["allocation"]["dry_run_paragraph"]
+
+
+def test_note_sources_dedupe_exact_text_without_swallowing_unknown_kinds(look):
+    pricing = "glm-5.3@max in implementer: list price times block tokens per hour; unmeasured"
+    unknown = {"text": "A distinct note keeps all of its words and its label: prior."}
+    look["notes"] = [pricing, unknown, pricing, "Unmeasured stays different from measured."]
+    compiled = compile_fixture(look)
+    compiled["unresolved"] = [unknown]
+    pools = {"notes": [pricing, unknown, "A distinct note keeps all of its words and its label: measured."]}
+    # Use the real render's merge without changing the separately pinned pool renderer.
+    original = module()._pool_lines
+    try:
+        module()._pool_lines = lambda report: []
+        notes = note_rows(module().render(look, {}, compiled, pools={"as_of": look["look"], **pools}))
+    finally:
+        module()._pool_lines = original
+    assert len(notes) == len(set(notes)) == 4
+    assert notes.count(unknown["text"]) == 1
+    assert "A distinct note keeps all of its words and its label: measured." in notes
+    assert "Unmeasured stays different from measured." in notes
+
+
+@pytest.mark.parametrize("surface", ["status", "publish", "why"])
+def test_0230_status_publish_and_why_share_the_grouped_note_block(
+        home, monkeypatch, notes_0230, capsys, surface):
+    f = notes_0230
+    record = {"allocation": f["allocation"], "compiled_programs": f["programs"]}
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    stub_pools(monkeypatch, f["allocation"]["look"])
+    import allocator_status
+    pools = allocator_status.build_status({}, {})
+    pools["notes"] = [f["shared_notes"][0]] * 2
+    published = []
+    def publish(arguments):
+        assert arguments == ["allocator_statements", "publish", "--file", str(home / "cockpit.txt")]
+        published.append(Path(arguments[-1]).read_text())
+        return {"exit_code": 0, "stdout": "Published the complete cockpit.\n"}
+    monkeypatch.setattr(module(), "_invoke", publish if surface == "publish" else
+                        lambda args: pytest.fail("a read-only surface called a command"))
+    before = snapshot(home)
+    args = ["why", "[ap:MDQ6N8]"] if surface == "why" else [
+        "status", *(["--publish"] if surface == "publish" else [])]
+    assert module().main(args) == 0
+    text = capsys.readouterr().out
+    expected = note_rows(module().render(f["allocation"], {}, f["programs"]))
+    assert note_rows(text) == expected
+    assert len(note_rows(text)) == 42
+    assert "conductor: conductor" not in text
+    assert "conductor: claude-opus-5-5@xhigh (cast unreadable)" in text
+    if surface == "publish":
+        assert note_rows(published[0]) == expected
+        assert (home / "cockpit.txt").read_text() == published[0]
+    elif surface == "why":
+        assert snapshot(home) == before
+
+
+def test_no_look_status_also_deduplicates_notes(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    (tmp_path / "state.json").write_text(json.dumps({"schema": "allocator-state/1", "mode": "dry_run"}))
+    stub_pools(monkeypatch, 1794816000)
+    import allocator_status
+    allocator_status.build_status({}, {})["notes"] *= 3
+    assert module().main(["status"]) == 0
+    assert note_rows(capsys.readouterr().out) == ["a stale meter still renders"]
+
+
+@pytest.mark.parametrize("cast_seat,cast_agent,expected", [
+    ("claude-opus-5-5@xhigh", "opus55-xhigh", "as written"),
+    ("claude-opus-5-5@max", "opus55-max", "conductor: claude-opus-5-5@xhigh"),
+    ("claude-opus-5-5@max", "conductor", "conductor: claude-opus-5-5@xhigh"),
+    ("None@default", None, "conductor: claude-opus-5-5@xhigh (cast unreadable)")])
+def test_conductor_alias_shows_actual_seat_only_when_cast_does_not_match(cast_seat, cast_agent, expected):
+    row = {"seats": {"conductor": {"agent": "conductor", "seat": "claude-opus-5-5@xhigh"}}}
+    compiled = {"cast": [{"role": "Conductor", "agent": cast_agent, "seat": cast_seat}],
+                "ladders": {"conductor": {"roles": ["Conductor"]}}}
+    assert module()._seats(row, compiled) == expected
 
 
 # Reuse line A's real fixtures rather than manufacturing a second windows builder.

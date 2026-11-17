@@ -2693,10 +2693,10 @@ def read_statements(directory):
 #   id=oc-allocator-loop@read_live,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads live or labelled fixture inputs; native spend includes the previous look interval plus the named overlap and fresh states read a nonempty bootstrap interval.,
+#   comment=Reads live or labelled fixture inputs and collects shared pricing provenance once across programs; native spend keeps the overlapped ledger cursor and nonempty bootstrap interval.,
 # ]
 def read_live(args, state):
-    """Keep the native ledger cursor overlapped without changing B's SQL or pricing."""
+    """Join inputs with unique pricing notes and the overlapped native ledger cursor."""
     now = args.now if args.now is not None else time.time()
     statements = read_json(args.statements) if args.statements else None
     if args.programs:
@@ -2791,7 +2791,12 @@ def read_live(args, state):
                 inputs = evaluator.option_ratios(p, context)
                 prices.setdefault("programs", {}).setdefault(p["key"], {}).update(
                     {k: inputs[k] for k in ("options", "prices", "speed")})
-                prices.setdefault("notes", []).extend(inputs.get("fallbacks", []))
+                # These describe role by model pricing, not a program-specific
+                # decision. Shared ladders must not repeat them for every program.
+                notes = prices.setdefault("notes", [])
+                for note in inputs.get("fallbacks", []):
+                    if note not in notes:
+                        notes.append(note)
     prices["input_basis"] = {
         "windows": str(args.windows) if args.windows else "live Stage 1 windows",
         "programs": str(args.programs) if args.programs else "live statements compiled by G2",
