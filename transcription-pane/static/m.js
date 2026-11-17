@@ -4577,6 +4577,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (!omit && !registered(t) && !ocReady(t)) return stop('Refine reads the selected Manager’s conversation as its context: choose a validated Manager, or Refine without conversation context (Refine setup) · your words are kept.');
     if (backendOf(t) === 'opencode' && !omit && !ocReady(t)) return stop('This OpenCode Manager is not validated yet · your words are kept.');
     const resolved=phoneResolved(), p=resolved.provider, apiKey=setting('refine_'+p+'_api_key','').trim(), thinking=resolved.thinking;
+    const sub=opcRefineResolver.substitutionNote(resolved), stated=text=>sub ? text+' · '+sub : text;
     if (!apiKey) return stop('Refine needs its key: Chat → Refine setup (under the text box) · your words are kept.');
     const controller=new AbortController(), what=passage.sinceBreak ? 'the part after the last ---' : usingSelection ? 'the selection' : host.what;
     addedRuns.set(which,{controller,mode,chained}); renderNewManager();
@@ -4622,20 +4623,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (stalePin || (!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || changed) {
         // The existing park: edits stay, or the words stay, and the finished result waits in ⋯. Never applied.
         addedAlt.set(which,{text:next,kind:'refined'}); outcome='discarded';
-        addedSay(which,stopped+(changed
+        addedSay(which,stated(stopped+(changed
           ? 'Refined, but '+host.what+' changed meanwhile: your edits stay, and the result waits in ⋯ → Use Refine result.'
-          : 'Refined, but the selected Manager or its frozen context changed: your words are kept, and the result waits in ⋯ → Use Refine result.')+after,true);
+          : 'Refined, but the selected Manager or its frozen context changed: your words are kept, and the result waits in ⋯ → Use Refine result.')+after),true);
       } else {
         box.value=next; addedAlt.set(which,{text:original,kind:'original'});
         if (end === original.length || passage.sinceBreak) { box.setSelectionRange(next.length,next.length); box.scrollTop=box.scrollHeight; }
         else box.setSelectionRange(start,start+cleaned.length);
-        addedSay(which,lead+'Refined '+what+'.'+(cache ? ' '+cache : '')+(chained ? ' Starting…' : ' ⋯ → Undo Refine puts back your words.'));
+        addedSay(which,stated(lead+'Refined '+what+'.'+(cache ? ' '+cache : '')+(chained ? ' Starting…' : ' ⋯ → Undo Refine puts back your words.')));
       }
       const warn=opcRefineCore.thinkingReminder(thinking); if (warn) $(host.status).append(element('span',warn,'m-think-warn'));
       return outcome;
     } catch (e) {
       if (controller.signal.aborted) { addedSay(which,lead+'Refine cancelled; your words are kept.'+after); return 'cancelled'; }
-      addedSay(which,stopped+'Refine failed: '+e.message+' · your words are kept.'+after,true);
+      addedSay(which,stated(stopped+'Refine failed: '+e.message+' · your words are kept.'+after),true);
       return 'failed';
     } finally { addedRuns.delete(which); renderNewManager(); }
   }
@@ -4796,11 +4797,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefineView,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone Refine-context View (⋯ → What Refine sends): a full-screen sheet drawn by the shared refine-view.js over this Manager's context read exactly as Refine reads it (whole/budgeted guarded prose for either backend), or the same full prompt with no history under an explicit no-context choice; a failed read shows why and offers no prompt; opens at the end and sends nothing.,
+  //   comment=The phone Refine-context View (⋯ → What Refine sends): a full-screen sheet drawn by the shared refine-view.js over this Manager's context read exactly as Refine reads it (whole/budgeted guarded prose for either backend), or the same full prompt with no history under an explicit no-context choice; a failed read shows why and offers no prompt; opens at the end and sends nothing. The detail line shows the resolved model and thinking, and any substitution the resolver made.,
   // ]
   async function phoneRefineView() {
     setMoreMenu(false);
-    const box=$('draft'), passage=refinePassage(box), t=state.target, revision=state.selectionRevision, seq=++state.refineViewSeq, p=provider();
+    const box=$('draft'), passage=refinePassage(box), t=state.target, revision=state.selectionRevision, seq=++state.refineViewSeq, resolved=phoneResolved(), p=resolved.provider;
+    const sub=opcRefineResolver.substitutionNote(resolved);
     $('refine-sheet').hidden=false; document.body.classList.add('m-sheet-open'); box.blur(); // reading, not typing
     text($('rv-for'),t?.title || '');
     const label=$('provider').querySelector('option[value="'+p+'"]')?.textContent || p;
@@ -4813,7 +4815,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         draftBefore:built ? built.draftBefore : passage.original.slice(0,passage.start),draftAfter:built ? built.draftAfter : passage.original.slice(passage.end),
         // An explicit no-context Refine still has a full prompt to show; a failed read does not run at all.
         request:(ctx || omitted) ? built : null,promptNote:(ctx || omitted) ? failure : note,
-        promptDetail:label+' · '+model(p)+' · thinking '+setting('refine_think_level','medium')+(passage.transcription.trim() ? '' : ' · nothing to refine yet')},
+        promptDetail:label+' · '+resolved.model+' · thinking '+resolved.thinking+(sub ? ' · '+sub : '')+(passage.transcription.trim() ? '' : ' · nothing to refine yet')},
         {onMode:mode=>{state.refineViewMode=mode;}});
     };
     if (noContext()) return paint(null,'Conversation context omitted by explicit choice; Close returns to the same draft.',true);

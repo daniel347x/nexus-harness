@@ -2290,6 +2290,8 @@ async function refineAdded(which, mode = 'refine', chained = false) {
   if (!full.trim()) return stop('Nothing to Refine yet.', chained);
   if (!target.trim()) return stop((sinceBreak ? 'Nothing after the last ---' : 'The selection is empty') + '; your words are kept.');
   const p = getProvider(), model = getModel(p), apiKey = ensureKey(p);
+  const substitutions = opcRefineResolver.substitutionNote(refineResolved());
+  const stated = text => substitutions ? text + ' · ' + substitutions : text;
   if (!apiKey) return stop('Refine needs its key (⚙ Refine settings under the main box) · your words are kept.');
   if (!retainOriginal(full, 'Refine of ' + host.what)) return stop('Your words could not be kept in ↩ Originals (browser storage), so Refine did not run · they stay in the box.');
   const ctrl = new AbortController(), lead = chained ? 'Refine & ' + host.start + ' · ' : '', stopped = chained ? 'Refine & ' + host.start + ' stopped · ' : '';
@@ -2315,12 +2317,12 @@ async function refineAdded(which, mode = 'refine', chained = false) {
     if (box.value !== full) {
       // Edited while it ran: the edits stay, and the finished result waits in ⋯.
       addedAlt.set(which, {text: next, kind: 'refined'});
-      newManagerStatus(stopped + 'Refined, but ' + host.what + ' changed meanwhile: your edits stay, and the result waits in ⋯ → Use Refine result' + paid + (chained ? '. Nothing started.' : '.'), true);
+      newManagerStatus(stated(stopped + 'Refined, but ' + host.what + ' changed meanwhile: your edits stay, and the result waits in ⋯ → Use Refine result' + paid + (chained ? '. Nothing started.' : '.')), true);
       outcome = 'discarded';
     } else {
       box.value = next; addedAlt.set(which, {text: full, kind: 'original'});
       try { if (b === full.length || sinceBreak) box.setSelectionRange(next.length, next.length); else box.setSelectionRange(a, a + cleaned.length); } catch (_) { /* not focusable */ }
-      newManagerStatus(lead + '✨ Refined ' + what + paid + (chained ? ' · starting…' : ' · ⋯ → Undo Refine puts back your words; ' + host.start + ' when ready.'));
+      newManagerStatus(stated(lead + '✨ Refined ' + what + paid + (chained ? ' · starting…' : ' · ⋯ → Undo Refine puts back your words; ' + host.start + ' when ready.')));
       outcome = 'applied';
     }
     const warn = opcRefineCore.thinkingReminder(think), line = nm('claude-new-status');
@@ -2328,7 +2330,7 @@ async function refineAdded(which, mode = 'refine', chained = false) {
   } catch (err) {
     if (err.userCanceled || ctrl.signal.aborted) { newManagerStatus(lead + 'Refine cancelled · your words are kept' + (chained ? '. Nothing started.' : '.')); outcome = 'cancelled'; }
     else if (err.status === 401 || err.status === 403) { ls.del(K.key[p]); newManagerStatus(stopped + 'API key rejected (' + err.status + '): cleared; Refine again to enter it · your words are kept' + (chained ? '. Nothing started.' : '.'), true); }
-    else newManagerStatus(stopped + 'Refine failed: ' + err.message + ' · your words are kept' + (chained ? '. Nothing started.' : '.'), true);
+    else newManagerStatus(stated(stopped + 'Refine failed: ' + err.message + ' · your words are kept' + (chained ? '. Nothing started.' : '.')), true);
   } finally {
     addedRuns.delete(which); renderNewManager();
   }
