@@ -16,7 +16,8 @@ It changes nothing.
 
 Look the provider up in OpenCode 2.3's v2 catalog (`https://models.opencode.ai/experimental/v2.0/api.json`, or
 `opencode models | grep ‹name›` on the live service): its id, package, endpoint and models. The old
-`~/.cache/opencode/models.json` is only a fallback, with a warning.
+`~/.cache/opencode/models.json` is only a fallback, with a warning. The shared reader keeps a six-hour snapshot
+at `~/.cache/opencode-companion/models-v2.json`.
 
 | Shape | Examples | Config entry | Credential |
 |---|---|---|---|

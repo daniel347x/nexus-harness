@@ -1,6 +1,8 @@
 """Usage-database prices: OpenCode Go's DeepSeek list price, doubled in DeepSeek's peak hours by call time."""
 from __future__ import annotations
 
+import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +17,13 @@ import usage_db_store  # noqa: E402
 MON_PEAK = datetime(2026, 11, 16, 7, 30, tzinfo=timezone.utc).timestamp()      # Monday 07:30 UTC: peak
 MON_OFF = datetime(2026, 11, 16, 12, 0, tzinfo=timezone.utc).timestamp()       # Monday noon UTC: off-peak
 SAT_PEAK_HOUR = datetime(2026, 11, 14, 7, 30, tzinfo=timezone.utc).timestamp()  # Saturday: off-peak all day
+# OpenCode 2.3's v2 catalog shape: the price lives under cost.text, the package and endpoint on the model's API.
+V2_CATALOG = {"example": {"id": "example", "models": {"m1": {
+    "id": "m1",
+    "cost": {"text": {"input": {"price": 2, "cache": {"read": 0.2, "write": 2.5}}, "output": {"price": 8}}},
+    "limit": {"context": 1000000},
+    "api": {"chat-completions": {"base_url": "https://api.example.com/v1",
+                                 "sdk": {"aisdk": "@ai-sdk/openai-compatible"}}}}}}}
 
 
 @pytest.mark.parametrize("stamp,peak", [(MON_PEAK, True), (MON_OFF, False), (SAT_PEAK_HOUR, False),
@@ -82,8 +91,6 @@ def test_peak_multipliers_are_data_for_actual_calls(tmp_path, monkeypatch):
     ("anthropic", "claude-sonnet-5-5", 2 + 0.10 + 2.5 + 10),
 ])
 def test_reviewed_exact_model_prices_override_missing_or_stale_catalog_entries(tmp_path, provider, model, expected):
-    import json
-
     catalog = tmp_path / "models.json"
     catalog.write_text(json.dumps({provider: {"models": {model: {"cost": {
         "input": 100, "cache_read": 100, "cache_write": 100, "output": 100}}}}}))
@@ -106,3 +113,78 @@ def test_go_cache_writes_use_the_miss_price_instead_of_leaving_the_whole_call_un
     prices.seed_prices(db, tmp_path / "missing-catalog")
     prices.price_calls(db)
     assert db.execute("SELECT api_proxy_usd FROM calls").fetchone()[0] == pytest.approx(0.15)
+
+
+@pytest.mark.parametrize("cid,provider,model,expected", [
+    ("ollama", "ollama-cloud", "deepseek-v4.1-flash", 0.30 + 0.006 + 1.20),
+    ("ollama1017", "ollama-cloud", "deepseek-v4.1-flash:1017", 0.30 + 0.006 + 1.20),
+    ("cmdcode", "commandcode", "deepseek/deepseek-v4.1-flash", 0.30 + 0.006 + 1.20),
+    ("cmdcodefast", "commandcode", "deepseek/deepseek-v4.1-flash-fast", 0.32 + 0.016 + 1.16),
+    ("opendesign", "opendesign", "deepseek-v4.1-flash", 0.15 + 0.003 + 0.60),
+])
+def test_the_deepseek_subscription_plans_are_stored_at_their_full_rate(tmp_path, cid, provider, model, expected):
+    """No peak clock doubles these pools yet, so the stored row is what a call costs at any hour."""
+    db = usage_db_store.connect(tmp_path / "usage.sqlite")
+    db.execute("INSERT INTO calls (id,session_id,timestamp,provider,model,usage_known,input_uncached,"
+               "cache_read,output) VALUES (?,'s',?,?,?,1,1000000,1000000,1000000)",
+               (cid, MON_PEAK, provider, model))
+    prices.seed_prices(db, tmp_path / "no-catalog.json")
+    prices.price_calls(db)
+    assert db.execute("SELECT api_proxy_usd FROM calls").fetchone()[0] == pytest.approx(expected)
+
+
+def test_a_v2_catalog_entry_prices_a_model_no_list_row_covers(tmp_path):
+    catalog = tmp_path / "api.json"
+    catalog.write_text(json.dumps(V2_CATALOG), encoding="utf-8")
+    db = usage_db_store.connect(tmp_path / "usage.sqlite")
+    db.execute("INSERT INTO calls (id,session_id,timestamp,provider,model,usage_known,input_uncached,"
+               "cache_read,cache_write,output) VALUES ('c','s',?,'example','m1',1,1000000,1000000,1000000,1000000)",
+               (MON_OFF,))
+    prices.seed_prices(db, catalog)
+    prices.price_calls(db)
+    assert db.execute("SELECT api_proxy_usd FROM calls").fetchone()[0] == pytest.approx(2 + 0.2 + 2.5 + 8)
+
+
+def test_the_live_v2_catalog_is_normalized_and_snapshotted(tmp_path):
+    live = tmp_path / "api.json"
+    live.write_text(json.dumps(V2_CATALOG), encoding="utf-8")
+    snapshot = tmp_path / "cache" / "models-v2.json"
+    catalog = prices.load_catalog(snapshot=snapshot, legacy=tmp_path / "no-legacy.json", url=live.as_uri())
+    assert not catalog.degraded and "v2 catalog" in catalog.source
+    assert catalog["example"]["models"]["m1"]["cost"] == {"input": 2, "cache_read": 0.2, "cache_write": 2.5,
+                                                         "output": 8}
+    assert json.loads(snapshot.read_text(encoding="utf-8"))["catalog"]["example"]["models"]["m1"]["cost"]["output"] == 8
+    again = prices.load_catalog(snapshot=snapshot, legacy=tmp_path / "no-legacy.json",
+                                url=(tmp_path / "gone.json").as_uri())
+    assert not again.degraded and "snapshot" in again.source       # the snapshot spares the download
+    assert again["example"]["api"] == "https://api.example.com/v1"  # the derived endpoint survives the round trip
+    assert again["example"]["api_derived"] is True
+
+
+def test_a_stale_snapshot_is_used_but_marked(tmp_path):
+    snapshot = tmp_path / "models-v2.json"
+    snapshot.write_text(json.dumps({"version": prices.CATALOG_SNAPSHOT_VERSION, "url": "…", "catalog": V2_CATALOG}),
+                        encoding="utf-8")
+    os.utime(snapshot, (0, 0))
+    catalog = prices.load_catalog(snapshot=snapshot, legacy=tmp_path / "no-legacy.json",
+                                  url=(tmp_path / "unreachable.json").as_uri())
+    assert catalog.degraded and "stale v2" in catalog.source
+    assert catalog["example"]["models"]["m1"]["cost"]["output"] == 8
+
+
+def test_the_legacy_v1_file_is_only_a_warned_fallback(tmp_path):
+    legacy = tmp_path / "models.json"
+    legacy.write_text(json.dumps({"anthropic": {"models": {"claude-haiku-5-5": {"cost": {
+        "input": 0.1, "cache_read": 0.01, "cache_write": 0.125, "output": 0.5}}}}}), encoding="utf-8")
+    catalog = prices.load_catalog(snapshot=tmp_path / "no-snapshot.json", legacy=legacy,
+                                  url=(tmp_path / "unreachable.json").as_uri())
+    assert catalog.degraded and "legacy v1 catalog" in catalog.source
+    assert catalog["anthropic"]["models"]["claude-haiku-5-5"]["cost"]["input"] == 0.1
+
+
+def test_seed_prices_says_out_loud_when_only_a_fallback_answered(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(prices, "load_catalog", lambda path=None: prices.Catalog(
+        {}, source="legacy v1 catalog ~/.cache/opencode/models.json (written 2026-10-07)", degraded=True))
+    db = usage_db_store.connect(tmp_path / "usage.sqlite")
+    prices.seed_prices(db)
+    assert "legacy v1 catalog" in capsys.readouterr().err

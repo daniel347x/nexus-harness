@@ -2,8 +2,9 @@
 """Dry-run check that a subscription provider is fully hooked up: `oc.sh provider_check PROVIDER`.
 
 PROVIDER is an OpenCode provider id (`opencode-go`, `zai-coding-plan` …). The check reads the
-repository's config, proxy routes, agent files and context profiles, the local model catalog,
-the subscriptions registry and the usage database, and says for each piece of the recipe
+repository's config, proxy routes, agent files and context profiles, OpenCode 2.3's model catalog
+(the v2 feed, snapshot-cached, with the legacy v1 file only as a warned fallback), the
+subscriptions registry and the usage database, and says for each piece of the recipe
 (docs/subscription-providers.md) whether it is in place. `--live` also reads OpenCode's public
 integration list (never a credential value) and the proxy's status. It changes nothing.
 Exit 0 when nothing required is missing, 1 otherwise.
@@ -20,6 +21,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -32,10 +34,27 @@ MARK = {"ok": "✅", "warn": "⚠️", "fail": "❌", "info": "·"}
 
 
 def _catalog(path: Path | None = None) -> dict:
+    """OpenCode's model catalog: the v2 feed through a local snapshot, an explicit file when one is named.
+
+    When only a fallback answered, the running service's integration list still names the providers it serves, so a
+    built-in provider added after the legacy file stopped being written (CommandCode) is not called unsupported.
+    """
+    from usage_db_prices import load_catalog
+    catalog = load_catalog(path)
+    if path is None and getattr(catalog, "degraded", False):
+        for provider in _live_providers():
+            catalog.setdefault(provider, {"id": provider, "models": {}, "from_integration": True})
+    return catalog
+
+
+def _live_providers() -> list[str]:
+    """Provider ids the running OpenCode service lists as integrations; [] when it is not answering."""
     try:
-        return json.loads((path or Path.home() / ".cache/opencode/models.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+        import oc_client
+        rows = oc_client.oc_get("/api/integration", timeout=2)
+    except Exception:  # noqa: BLE001 - a fallback of a fallback: its answer alone must never fail the check
+        return []
+    return [row["id"] for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)]
 
 
 def _proxy_routes(path: Path | None = None) -> dict[str, str]:
@@ -115,7 +134,7 @@ def _usage_rows(provider: str, db: Path) -> tuple[int, int] | None:
 #   id=oc-provider-check@check_provider,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One row per OpenCode provider recipe piece including distinct Conductor primary and worker profile targets; catalog config routes agents readers and prices stay file-only checks.,
+#   comment=One row per OpenCode provider recipe piece including distinct Conductor primary and worker profile targets; reads the OpenCode 2.3 v2 model catalog, says so when only a legacy or live-integration fallback answered, and otherwise stays a file-only check.,
 # ]
 def check_provider(provider: str, *, config: dict | None = None, catalog: dict | None = None,
                    routes: dict | None = None, agents: list | None = None, profiles: list | None = None,
@@ -133,7 +152,13 @@ def check_provider(provider: str, *, config: dict | None = None, catalog: dict |
     canonical = (entry or {}).get("canonical")
     source = catalog.get(canonical or provider) or {}
     if catalog.get(provider):
-        add("ok", "catalog", f"catalog provider · {source.get('npm') or 'package ?'} · {source.get('api') or 'no api URL'}")
+        if source.get("from_integration"):
+            add("ok", "catalog", "a live OpenCode integration (the model catalog read failed, so its models and "
+                                 "prices are unknown)")
+        elif source.get("api_derived") and source.get("api"):
+            add("ok", "catalog", f"catalog provider · chat-completions {source['api']}")
+        else:
+            add("ok", "catalog", f"catalog provider · {source.get('npm') or 'package ?'} · {source.get('api') or 'no api URL'}")
     elif canonical and source:
         add("ok", "catalog", f"twin of catalog provider {canonical} (its own credential and integration id {provider})")
     elif entry and entry.get("package") and entry.get("models"):
@@ -141,6 +166,8 @@ def check_provider(provider: str, *, config: dict | None = None, catalog: dict |
     else:
         add("fail", "catalog", "not in OpenCode's catalog: define it in config/opencode.json with package, "
                                "settings.baseURL and models (or canonical: ‹catalog id› for a second account)")
+    if getattr(catalog, "degraded", False):
+        add("warn", "catalog-src", catalog.source)
 
     if entry is None:
         add("fail", "config", f"no providers.{provider} entry in config/opencode.json")
@@ -174,9 +201,14 @@ def check_provider(provider: str, *, config: dict | None = None, catalog: dict |
     elif base:
         add("warn", "route", f"baseURL {base} bypasses the proxy (no backoff, request log or cache control)")
     expected = source.get("api")
-    if upstream and expected and upstream.rstrip("/") != expected.rstrip("/"):
-        add("warn", "upstream", f"the proxy forwards to {upstream}, the catalog's endpoint is {expected}: "
-                                "confirm the plan's own endpoint (z.ai's plan has its own path)")
+    if upstream and expected:
+        # A v2 catalog names an endpoint per protocol, so only its origin is comparable: opencode-go serves the same
+        # models at /zen/go/v1 and /inference/go/openai/v1, both right, and a path comparison would cry wolf.
+        same = (urlsplit(upstream).netloc == urlsplit(expected).netloc) if source.get("api_derived") else (
+            upstream.rstrip("/") == expected.rstrip("/"))
+        if not same:
+            add("warn", "upstream", f"the proxy forwards to {upstream}, the catalog's endpoint is {expected}: "
+                                    "confirm the plan's own endpoint (z.ai's plan has its own path)")
 
     agents = agents if agents is not None else _agents(provider)
     if not agents:
