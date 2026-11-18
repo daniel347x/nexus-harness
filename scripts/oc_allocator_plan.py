@@ -2531,14 +2531,16 @@ def _label_formulation(answer, stages, forecast=None):
 #   id=oc-allocator-plan@publish_dormant_choices,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Publishes current admitted open choices for zero-work programs and zero-hour blocks; withdrawn choices use tier expiry speed ladder order and name without changing solved work or logins.,
+#   comment=Publishes current admitted open dormant choices and ranks free fallbacks; a positive-hour block without a usable incumbent keeps its already funded native choice and no work or login is re-solved.,
 # ]
 def _publish_dormant_choices(row, program, model, i, period0):
     """Canonicalize only period-zero choices that the priced work does not use.
 
     Forecast columns remain untouched: an audit shared with future periods is
     not a decision to change today's dormant program. Unknown current audits
-    stay unknown. This projection neither spends work nor chooses a login.
+    stay unknown. A funded block's fallback stays native, never a free ranking
+    that could not carry its funded hour. This projection chooses no new work
+    or login.
     """
     if program.get("state") != "running":
         return
@@ -2547,6 +2549,9 @@ def _publish_dormant_choices(row, program, model, i, period0):
     blocks = model.blocks[i]
     dormant = [name for name in blocks if idle or not any(
         period0["seat_hours"].get(name, {}).values())]
+    native = {name: copy.deepcopy(
+        row["role_seats"].get(name.removeprefix("role:")) if blocks[name]["override"] else
+        row["seats"].get(blocks[name]["ladder"])) for name in dormant}
     deciding = program.get("rules", model.problem.get("rules", {})).get("deciding_ladders", [])
 
     def assigned(name):
@@ -2626,6 +2631,11 @@ def _publish_dormant_choices(row, program, model, i, period0):
         prior_rows = prior if isinstance(prior, list) else [prior] if prior else []
         if prior_is_open(name, prior_rows, candidates) and permitted(name, prior_rows):
             chosen = copy.deepcopy(prior)
+        elif any(period0["seat_hours"].get(name, {}).values()):
+            # There is no usable incumbent, and this is not a free choice:
+            # the native point already ranks only rungs that carry the hour.
+            publish(name, native[name])
+            continue
         else:
             best = next(((s, route) for s, route in candidates if permitted(name, [s])), None)
             if best is None:
