@@ -71,7 +71,7 @@
       await until(()=>w.page?.drafts()&&(!isPhone||w.page.state.target),'page startup');
       // Observe the real store's stage without changing its result, persistence, active draft or host Send callback.
       const store=w.page.drafts(),stage=store.stage;
-      store.stage=function(text){const draft=stage.call(this,text);fx.stages.push({id:draft.id,text:draft.text,active:store.activeId(),rev:draft.rev,persisted:[...fx.store.values()].includes(JSON.stringify(draft))});return draft;};
+      store.stage=function(text){const draft=stage.call(this,text);fx.stages.push({id:draft.id,text:draft.text,active:store.activeId(),rev:draft.rev,persisted:[...fx.store.values()].some(v=>{try{const r=JSON.parse(v);return r.text===draft.text&&(r.id===draft.id||r.key===draft.id);}catch(_){return false;}})});return draft;};
       return {w,d,fx,store,box:d.getElementById(isPhone?'m-draft':'transcript'),$:s=>d.querySelector('.opc-reply '+s)};
     }
     for(const device of ['phone','desktop'])for(const backend of ['claude','opencode'])for(const main of ['','UNSENT MAIN DRAFT'])for(const closedAt of ['open','refine','writer'])for(const blocks of [1,2]){

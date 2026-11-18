@@ -283,7 +283,7 @@ function phoneRules(server,{storage=new Storage(),dom=false,ownership=false,draf
   vm.runInContext('globalThis.window=globalThis; window.matchMedia=()=>({matches:false,addEventListener(){},addListener(){}});',ctx);
   vm.runInContext(SHARED,ctx);
   vm.runInContext(ORDER,ctx);
-  if(drafts)vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/drafts.js'),'utf8'),ctx);
+  if(drafts){vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/edit-records.js'),'utf8'),ctx);vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/drafts.js'),'utf8'),ctx);}
   // Boot/exposure only: return references to the existing private owners without changing any handler body.
   let source=PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n');
   if(ownership){assert.equal(source.split('  return {start:phoneStart,').length,2);source=source.replace('  return {start:phoneStart,','  return {fixture:{opening:phoneSendOpeningOpenCode,send:phoneSend,renderJournals},start:phoneStart,');}

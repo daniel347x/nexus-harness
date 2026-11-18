@@ -30,6 +30,7 @@ function desktop() {
   const A = hostManager('a', 'Manager-Session-305'), B = hostManager('b', 'Manager-Session-305-a');
   const managers = [A, B], byRef = r => managers.find(m => m.targetRef === r);
   const f = pane();
+  vm.runInContext(read('edit-records.js'), f.ctx);
   vm.runInContext(read('drafts.js'), f.ctx);
   f.box.style.setProperty = () => {};
   f.run = code => vm.runInContext(code, f.ctx);
@@ -242,7 +243,7 @@ function phone() {
       return json({schemaVersion:1, backend:'claude', events:[], sessions:[]});
     } };
   vm.createContext(ctx);
-  vm.runInContext(read('drafts.js') + '\n' + read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' +
+  vm.runInContext(read('edit-records.js') + '\n' + read('drafts.js') + '\n' + read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' +
     read('refine-settings.js') + '\n' + read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', ctx);
   const p = ctx.phone, drafts = p.drafts();
   drafts.load('');

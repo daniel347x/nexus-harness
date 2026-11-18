@@ -298,7 +298,9 @@ function clearSentDraft(frozen, original) {
   if (drafts && frozen?.draftId) {
     const id = frozen.draftId;
     if (id === drafts.activeId() && $('transcript').value !== original) return false;
-    if (!drafts.sent(id, frozen.draftRev, original)) return false;
+    const witness = { ...(frozen.draftWitness || {}), release: words => words.every(text => retainOriginal(text, 'Send')) };
+    if (!frozen.draftWitness) { delete witness.key; delete witness.value; }
+    if (!drafts.sent(id, frozen.draftRev, original, witness)) return false;
     showActiveDraft();
     return true;
   }
@@ -350,12 +352,12 @@ function draftChanged() {
 //   id=opc-pane@freezeRefineTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Freeze the selected backend-qualified Manager or legacy target with monotonic target/page/draft revisions (with drafts, also the draft and its own text revision) before awaits; context outages never imply deliberate no-context. origin=true (with drafts: a background Refine, RA&S's Send, a session-start box's Refine) marks the witness as bound to this conversation: sameRefineTarget then never asks whether it is still the selection.,
+//   comment=Freeze the selected backend-qualified Manager or legacy target with monotonic target/page/draft revisions (with drafts, also the draft, its own text revision and the persisted version's key and bytes) before awaits; context outages never imply deliberate no-context. origin=true (with drafts: a background Refine, RA&S's Send, a session-start box's Refine) marks the witness as bound to this conversation: sameRefineTarget then never asks whether it is still the selection. An old journal without that version witness still clears once.,
 // ]
 function freezeRefineTarget(id = drafts ? drafts.activeId() : null, origin = false) {
   return Object.freeze({backend: state.backend, targetRevision: state.targetRevision,
     draftRevision: state.draftRevision, pageEpoch: state.pageEpoch,
-    ...(drafts ? {draftId: id, draftRev: drafts.get(id)?.rev ?? -1} : {}),
+    ...(drafts ? {draftId: id, draftRev: drafts.get(id)?.rev ?? -1, draftWitness: drafts.witnessOf?.(id) || null} : {}),
     ...(origin && drafts ? {origin: true} : {}),
     noContext: state.backend === 'claude' && ls.get(K.nativeNoContext, 'false') === 'true',
     target: state.backend === 'claude' ? (state.ocManagerTarget ? Object.freeze({...state.ocManagerTarget}) : state.claudeTarget ? Object.freeze({...state.claudeTarget}) : null) :
@@ -375,7 +377,7 @@ function selectedNow(frozen) {
 function originWitness(origin, id) {
   const fresh = selectedNow(origin) ? (origin.backend !== 'claude' ? state.target : origin.target?.backend === 'opencode' ? state.ocManagerTarget : state.claudeTarget) : null;
   return Object.freeze({...origin, origin: true, target: fresh ? Object.freeze({...fresh}) : origin.target,
-    ...(drafts ? {draftId: id, draftRev: drafts.get(id)?.rev ?? -1} : {})});
+    ...(drafts ? {draftId: id, draftRev: drafts.get(id)?.rev ?? -1, draftWitness: drafts.witnessOf?.(id) || null} : {})});
 }
 // That origin conversation's own Send still in flight or unresolved, as the selected one's is for an ordinary Send.
 function originPending(frozen) {
@@ -1466,7 +1468,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: bound to the Manager selected at its start, so selecting another Manager meanwhile neither stops nor retargets it and RA&S's Send goes there (chainFocus.origin); its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Result focus leaves Reply, either note host and a newer focused control alone. When RA&S passes a holder, the focus captured after the synchronous button replacement is recorded there so the following Send does not recapture a newer field. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
+//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: bound to the Manager selected at its start, so selecting another Manager meanwhile neither stops nor retargets it and RA&S's Send goes there (chainFocus.origin); its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result, both in one verified write of the current text and its original or parked result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Result focus leaves Reply, either note host and a newer focused control alone. When RA&S passes a holder, the focus captured after the synchronous button replacement is recorded there so the following Send does not recapture a newer field. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
 // ]
 async function refine(mode, passage, chainFocus) {
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
@@ -1544,7 +1546,7 @@ async function refine(mode, passage, chainFocus) {
     if (edited() || draftText(id) !== full) {
       // Edited while it ran: the edits stay; with drafts the finished result waits in that draft's menu (Use Refine result).
       let parked = false;
-      if (drafts?.get(id)) try { drafts.setAlt(id, next, 'refined'); drafts.mark(id, 'failed', 'Refine finished after an edit: its result is in the menu'); parked = true; } catch (_) {}
+      if (drafts?.get(id)) try { drafts.transition(id, { alt: { text: next, kind: 'refined' } }); drafts.mark(id, 'failed', 'Refine finished after an edit: its result is in the menu'); parked = true; } catch (_) {}
       status(who() + 'input changed meanwhile: original/result not applied' + (copied ? '; result on clipboard' : here() ? '; clipboard unavailable' : '')
         + (parked ? '; the result waits in the draft’s menu (hold its chip): Use Refine result' : '') + unsent, 'err');
       remindThinking(think);
@@ -1552,12 +1554,12 @@ async function refine(mode, passage, chainFocus) {
     } else {
       let draftSaved = true;
       if (here()) {
-        box.value = next; draftChanged();
+        box.value = next; state.draftRevision++;
         if (!windowOverBox() && document.activeElement === focused) box.focus({ preventScroll: true });
         box.setSelectionRange(a, a + cleaned.length);
         draftSaved = saveDraft();
-      } else try { drafts.setText(id, next); } catch (_) { draftSaved = false; }
-      if (drafts) try { drafts.setAlt(id, full, 'original'); drafts.mark(id, chained ? null : 'refined'); } catch (_) { draftSaved = false; }
+      }
+      if (drafts) try { drafts.transition(id, { text: next, alt: { text: full, kind: 'original' } }); drafts.mark(id, chained ? null : 'refined'); } catch (_) { draftSaved = false; }
       status(who() + '✨ refined ✓ · original ' + (drafts ? 'kept with the draft (hold its chip: Undo Refine)' : 'in recovery') + (copied || !here() ? '' : ' · clipboard unavailable')
         + (draftSaved ? '' : ' · refined draft NOT saved; keep page open/save externally'), draftSaved ? 'ok' : 'err', null, draftSaved && (copied || !here()));
       remindThinking(think);
@@ -3671,9 +3673,10 @@ function wire() {
     },
     // The selected target frozen as a chain's origin (with drafts): its Send then goes there whatever is selected later.
     origin() { return drafts ? freezeRefineTarget(null, true) : null; },
-    send(text, {automatic=false, origin=null} = {}) {
+    send(text, {automatic=false, origin=null, originals=null} = {}) {
       if (!drafts) throw new Error('drafts are unavailable on this page');
-      const d = drafts.stage(text);
+      const alt = originals && originals.length ? { text: originals.join('\n\n'), kind: 'original' } : null;
+      const d = drafts.stage(text, alt);
       // Said once as its chip appears: it is its own draft, sent by id, so the box, ＋ and dictation cannot touch it (drafts.stage).
       status('↩ Reply sending by itself from its ' + drafts.nameOf(d.id) + ' chip · the box is untouched: keep dictating, ＋ is safe', 'info');
       void send(d.id,automatic,undefined,origin); return d.id;

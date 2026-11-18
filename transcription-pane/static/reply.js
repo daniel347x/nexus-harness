@@ -40,6 +40,9 @@
   // selected when → Send or RA&S was pressed (host.target / host.origin), so that Send goes there whatever is selected later.
   const origins = new Map();
   const seen = new Map(), carets = new WeakMap();  // seen: the exact entry this page last read or wrote; carets: each target's selection, page memory only
+  // What this page last took in from each other owner, per key: an unchanged other-owner version is not re-merged
+  // over this page's newer words. Without it, a version both tabs have long moved past keeps looking new.
+  const ownerSeen = new Map();
   let view = null, shelfRow = null, loaded = false, lastWrite = null;
 
   const engine = () => globalThis.opcNoteEditor.engine;
@@ -63,6 +66,9 @@
   const running = r => jobs.has('i:' + r.key) || writers.has(r.key) || r.pills.some(p => jobs.has(p.id));
   // Blocks waiting on the sheet (r.sheet) and a writer still on its way are work too, so a reply closed mid-chain stays in the store.
   const hasWork = r => !!r.pills.length || !!r.instruction.text.trim() || !!r.holding?.text.trim() || !!r.sheet || writers.has(r.key);
+  // The words a reply holds, as one comparable value: instruction, holding box, every pill. A durable claim that
+  // carries these has everything the memory copy has, so collecting the memory copy loses nothing.
+  const wordsOf = rr => JSON.stringify([rr.instruction.text, rr.holding?.text ?? null, ...(rr.pills || []).map(p => [p.id, p.text, p.ticked ?? false, p.unread ?? false])]);
   const blank = () => ({ text: '', alt: null, refined: '' });
   const targetId = (r, target) => target === r.instruction ? 'i:' + r.key : target === r.holding ? 'h:' + r.key : target.id;
   // The holding box comes first while it exists: words waiting for a block are always the ones on screen (hold).
@@ -89,8 +95,162 @@
   // ---- the store: one verified entry per turn; what is empty or old goes. Tabs share it: anything there but what seen holds was
   // written by another tab, and sync takes that in, at once on a storage event and always before anything is written over it.
   function emit() { for (const fn of [...listeners]) { try { fn(); } catch (_) { listeners.delete(fn); } } paintShelf(); }
-  function forget(key) { replies.delete(key); seen.delete(key); try { store()?.removeItem(config.prefix + key); } catch (_) { /* a stale entry goes at the next load */ } }
-  const stored = key => { try { return store()?.getItem(config.prefix + key) ?? null; } catch (_) { return null; } };
+  let replyRecords = null, replyPrefix = null, replyTab = null;
+  function replyOwner() {
+    // Per document, not sessionStorage: two frames in one tab share sessionStorage and would look like one owner.
+    if (!replyTab) replyTab = 'reply-' + Date.now().toString(36) + Math.random().toString(36).slice(2);
+    return replyTab;
+  }
+  function legacyReply(key, value, parsed) {
+    if (!parsed || typeof parsed !== 'object' || String(key).includes('~')) return null;
+    if (parsed.schemaVersion !== 1 || key !== config.prefix + parsed.key) return null;
+    if (!parsed.turn || typeof parsed.turn.session !== 'string' || typeof parsed.turn.excerpt !== 'string') return null;
+    if (!parsed.instruction || typeof parsed.instruction.text !== 'string' || !Number.isFinite(parsed.at)) return null;
+    if (parsed.holding && typeof parsed.holding.text !== 'string') return null;
+    if (Array.isArray(parsed.pills) && parsed.pills.some(pill => !pill || typeof pill.text !== 'string' || typeof pill.id !== 'string' || typeof pill.summary !== 'string' || !Number.isSafeInteger(pill.color) || pill.color < 0)) return null;
+    const alt = parsed.instruction.alt;
+    return {
+      targetKind: 'replyInstruction', key: parsed.key, id: 'i:' + parsed.key, text: parsed.instruction.text, base: null, keep: true,
+      original: alt && alt.kind !== 'refined' && typeof alt.text === 'string' ? alt.text : null,
+      parked: alt && alt.kind === 'refined' && typeof alt.text === 'string' ? alt.text : null,
+      meta: { reply: parsed },
+    };
+  }
+  function replyEdits() {
+    if (replyRecords && replyPrefix === config.prefix) return replyRecords;
+    const api = globalThis.opcEditRecords;
+    if (!api || typeof api.create !== 'function') throw new Error('edit records are unavailable');
+    replyPrefix = config.prefix;
+    replyRecords = api.create({ prefix: config.prefix, storage: store, tabId: replyOwner(), legacy: legacyReply });
+    return replyRecords;
+  }
+  function targetWords(target) {
+    const alt = target && target.alt && typeof target.alt.text === 'string' ? target.alt : null;
+    return {
+      text: target && typeof target.text === 'string' ? target.text : '',
+      original: alt && alt.kind !== 'refined' ? alt.text : null,
+      parked: alt && alt.kind === 'refined' ? alt.text : null,
+    };
+  }
+  // Another owner may already hold the wanted id, so the owner's collision rule allocates a free one: each target's
+  // own record is found by the wanted id it carries (meta.wanted), never by the id it asked for. Without this, a
+  // second tab's every save begins a fresh random-id record and the drop loop below clears it in the same task.
+  const targetIds = new Map();
+  function publishTarget(id, key, kind, target, meta) {
+    const words = targetWords(target);
+    const edits = replyEdits();
+    let existing = null;
+    const memo = targetIds.get(id);
+    if (memo) { const byId = edits.read(memo); if (byId && byId.record.owner === replyOwner() && byId.record.key === key) existing = byId; }
+    if (!existing) existing = edits.read({ includeResolved: true }).find(entry => entry.record.owner === replyOwner() && entry.record.key === key &&
+      entry.record.targetKind === kind && (entry.record.meta?.wanted ?? entry.record.id) === id);
+    const patch = { ...words, meta: { ...meta, wanted: id } };
+    if (existing) { targetIds.set(id, existing.record.id); return edits.transition(existing.record.id, patch); }
+    const began = edits.begin({ targetKind: kind, key, id, base: null, keep: true, ...patch });
+    targetIds.set(id, began.record.id);
+    return began;
+  }
+  function publishReply(r) {
+    const shell = JSON.parse(JSON.stringify(r));
+    const instruction = publishTarget('i:' + r.key, r.key, 'replyInstruction', r.instruction, { reply: shell });
+    if (!instruction || instruction.outcome === 'memoryOnly') return false;
+    if (r.holding) {
+      const held = publishTarget('h:' + r.key, r.key, 'replyInstruction', r.holding, { holding: true });
+      if (!held || held.outcome === 'memoryOnly') return false;
+    }
+    const liveIds = new Set(['i:' + r.key, ...(r.holding ? ['h:' + r.key] : []), ...r.pills.map(pill => pill.id)]);
+    try {
+      for (const entry of replyEdits().read({ key: r.key, includeResolved: true })) {
+        if (entry.record.owner !== replyOwner() || !entry.witness) continue;
+        if (liveIds.has(entry.record.meta?.wanted ?? entry.record.id)) continue;
+        replyEdits().clear(entry.record.id, entry.witness, { released: true });
+      }
+    } catch (_) { /* a dropped target's version remains until the next save; the logical reply no longer shows it */ }
+    for (const pill of r.pills) {
+      const saved = publishTarget(pill.id, r.key, 'replyPill', pill, {
+        summary: pill.summary, color: pill.color, ticked: pill.ticked, unread: pill.unread, refined: pill.refined || '',
+      });
+      if (!saved || saved.outcome === 'memoryOnly') return false;
+    }
+    const legacyKey = config.prefix + r.key, legacy = storedLegacy(legacyKey);
+    if (legacy !== null && replyEdits().read(instruction.record.id)?.outcome === 'kept') {
+      try { if (store()?.getItem(legacyKey) === legacy) store().removeItem(legacyKey); } catch (_) { /* the versioned copy is the authority */ }
+    }
+    return true;
+  }
+  function storedLegacy(key) { try { return store()?.getItem(key) ?? null; } catch (_) { return null; } }
+  function logicalOf(entry, entries) {
+    if (!entry?.record.meta?.reply) return null;
+    const reply = JSON.parse(JSON.stringify(entry.record.meta.reply));
+    const alt = entry.record.original != null ? { text: entry.record.original, kind: 'original' } : entry.record.parked != null ? { text: entry.record.parked, kind: 'refined' } : null;
+    reply.instruction = { ...(reply.instruction || { refined: '' }), text: entry.record.text, alt };
+    const pills = new Map((reply.pills || []).map(pill => [pill.id, { ...pill }]));
+    const mine = entries.filter(item => item.record.owner === entry.record.owner && item.record.targetKind === 'replyPill' && item.record.key === entry.record.key);
+    const newest = new Map();
+    for (const pill of mine) {
+      const prev = newest.get(pill.record.id);
+      if (!prev || pill.record.at > prev.record.at || (pill.record.at === prev.record.at && pill.record.rev > prev.record.rev)) newest.set(pill.record.id, pill);
+    }
+    for (const pill of newest.values()) {
+      const meta = pill.record.meta || {}, pid = meta.wanted ?? pill.record.id;
+      const prior = pills.get(pid) || { id: pid, summary: meta.summary || '', color: meta.color || 0 };
+      const pillAlt = pill.record.original != null ? { text: pill.record.original, kind: 'original' } : pill.record.parked != null ? { text: pill.record.parked, kind: 'refined' } : null;
+      const { wanted, ...fields } = meta;
+      // The instruction's shell and the pill's own record each snapshot this pill: words and alt from the record,
+      // its per-pill state from whichever snapshot is newer (a shell another tab wrote can be newer than the
+      // pill records this page last saved).
+      const shell = (reply.pills || []).find(item => item.id === pid);
+      const state = pill.record.at >= entry.record.at || !shell ? fields
+        : { ...fields, unread: shell.unread, ticked: shell.ticked, summary: shell.summary, color: shell.color };
+      pills.set(pid, { ...prior, ...state, id: pid, text: pill.record.text, alt: pillAlt });
+    }
+    reply.pills = [...pills.values()];
+    return JSON.stringify(reply);
+  }
+  function ownerVersions(key) {
+    let entries = [];
+    try { entries = replyEdits().read({ key, includeResolved: true }); } catch (_) { return []; }
+    const byOwner = new Map();
+    for (const entry of entries) {
+      if (entry.record.key !== key || entry.record.meta?.holding || !entry.record.meta?.reply) continue;
+      const prev = byOwner.get(entry.record.owner);
+      if (!prev || entry.record.at > prev.record.at || (entry.record.at === prev.record.at && entry.record.rev > prev.record.rev)) byOwner.set(entry.record.owner, entry);
+    }
+    return [...byOwner.values()].map(entry => ({ owner: entry.record.owner, at: entry.record.at, raw: logicalOf(entry, entries) })).filter(item => item.raw);
+  }
+  // Every other owner's newest instruction and pills, through the existing merge, before this page writes.
+  function absorbOthers(key) {
+    for (const item of ownerVersions(key)) {
+      if (item.owner === replyOwner()) continue;
+      const mark = item.owner + '\u0000' + key;
+      if (ownerSeen.get(mark) === item.raw) continue;  // already taken in; this page has since said its own words over it
+      if (item.raw !== (seen.get(key) ?? null)) reconcile(key, item.raw);
+      ownerSeen.set(mark, item.raw);
+    }
+    const legacy = storedLegacy(config.prefix + key);
+    if (legacy && legacy !== (seen.get(key) ?? null)) reconcile(key, legacy);
+  }
+  function assembled(key) {
+    const versions = ownerVersions(key);
+    if (!versions.length) return null;
+    versions.sort((a, b) => {
+      let left = 0, right = 0;
+      try { left = JSON.parse(a.raw).at || 0; right = JSON.parse(b.raw).at || 0; } catch (_) { /* keep zero */ }
+      return right - left;
+    });
+    return versions[0].raw;
+  }
+  function forget(key) {
+    const seenRaw = seen.get(key) ?? null;
+    replies.delete(key); seen.delete(key);
+    try {
+      const entries = replyEdits().read({ key, includeResolved: true }).filter(entry => entry.record.owner === replyOwner());
+      for (const entry of entries) replyEdits().clear(entry.record.id, entry.witness, { released: true });
+    } catch (_) { /* a missing owner leaves the legacy key to the exact check below */ }
+    const legacyKey = config.prefix + key;
+    try { if (seenRaw != null && store()?.getItem(legacyKey) === seenRaw) store().removeItem(legacyKey); } catch (_) { /* a stale entry goes at the next load */ }
+  }
+  const stored = key => assembled(key) || storedLegacy(config.prefix + key);
   const held = r => view?.reply.key === r.key || running(r);
   const newest = () => [...replies.values()].sort((a, b) => b.at - a.at);
   // GC's one rule.
@@ -99,10 +259,14 @@
   //   id=opc-pane@replyCollect,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The reply store's garbage collection, on every load and save: an entry untouched for GC_AGE (36 hours) goes, and only the GC_COUNT (12) newest stay (stale); the reply on screen and one with a Refine running are spared until they settle (held), and so is an entry another tab wrote since this page last looked, which sync takes in instead. A tab cannot see what is open in another, so a held reply collected elsewhere goes back into the store with a fresh age (reconcile). Unsent pills are per device and never pile up.,
+  //   comment=The reply store's garbage collection, on every load, save and return to the tab: an entry untouched for GC_AGE (36 hours) goes, and only the GC_COUNT (12) newest stay (stale); the reply on screen and one with a Refine running are spared until they settle (held). A copy collects only when no owner's version is still waiting to be taken in (sync runs first): aged words are collectible by design, whoever holds them, and each owner's records are its own to clear. A tab cannot see what is open in another, so a held reply collected elsewhere goes back into the store with a fresh age (reconcile). Unsent pills are per device and never pile up.,
   // ]
   function collect() {
-    for (const r of newest()) if (!held(r) && stale(r) && stored(r.key) === (seen.get(r.key) ?? null)) forget(r.key);
+    // Collected when no owner's version is waiting to be taken in (sync ran just before), and the copy is stale and
+    // unheld: aged words are collectible by design, whoever holds them. Another owner's records are not this page's
+    // to clear and stay; a newer own claim reached the copy in sync, so it is never stale underneath newer words.
+    const ingested = r => ownerVersions(r.key).every(item => item.owner === replyOwner() || ownerSeen.get(item.owner + '\u0000' + r.key) === item.raw);
+    for (const r of newest()) if (!held(r) && stale(r) && ingested(r)) forget(r.key);
   }
   // Every field a painter, a Send or a merge reads, so a record that passes can stop nothing.
   const isObject = o => !!o && typeof o === 'object' && !Array.isArray(o);
@@ -158,7 +322,7 @@
       if (theirs[field] && !r[field] && !base?.[field]) r[field] = theirs[field];
       else if (!theirs[field] && r[field] && base?.[field]) r[field] = null;
     }
-    r.pills = pills; r.ref ||= theirs.ref; r.at = Math.max(r.at, theirs.at);
+    r.pills = pills; r.ref ||= theirs.ref;
     if (r.active && !pills.some(p => p.id === r.active)) r.active = pills[0]?.id || null;
     return change;
   }
@@ -166,7 +330,7 @@
   //   id=opc-pane@replyReconcile,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=How tabs share the reply store: the store's copy of one turn (raw, null when gone) into this page, from a storage event or the look before every write (sync, save). Compared with what this page last saw (seen), merge keeps what changed on one side and both texts where both changed, in place, so the view and a running Refine hold their objects; clean entries simply follow, so the gold ↩, the ↩ chip and GC stay true. A vanished entry is never classified, because why it went cannot be known here: sent, emptied or collected. Words this page holds (a held reply, or an unsaved copy) stay, go back into the store and are said; only a clean copy nobody is using follows. A visible leftover costs a glance, and a Send in that same tap stops (vanished), so a pill sent elsewhere is not sent again by accident. While a reply is open no path empties the box without a word. A damaged record becomes a reply holding its raw text (mended). Writes back only when this page now says more than the store, so tabs never bounce writes between them.,
+  //   comment=How tabs share the reply store: each owner's newest version of one turn (raw) into this page, from a storage event or the look before every write (sync, save). A version already taken in from its owner (ownerSeen) is not re-merged over this page's newer words; merge keeps what changed on one side and both texts where both changed, in place, so the view and a running Refine hold their objects; clean entries simply follow. A version that changed no words does not make the copy fresh, while an open view stays as fresh as its own durable claim, so an untouched reply still collects and a read one never does. This page republishes its own claim whenever it lags what the page holds (converged tabs write no key, so no bounce) but never republishes a copy past its age: collection has judged those words and a straggler event must not resurrect them, while his own edits always save. A Send in the same tap stops when an owner that held its pills has no claim left (vanished), so a pill sent elsewhere is not sent again; a page's own claim it has not taken in reaches it in sync too. Words this page holds stay, go back into the store and are said; while a reply is open no path empties the box without a word. A damaged record becomes a reply holding its raw text (mended).,
   // ]
   function reconcile(key, raw) {
     const r = view?.reply.key === key ? view.reply : replies.get(key), before = seen.get(key) ?? null, good = read(raw, key);
@@ -179,9 +343,22 @@
       else if (hasWork(r)) { write(r); say(r, 'Another tab sent, emptied or cleaned up this reply. Your words are kept here.'); }
       return;
     }
-    const had = view?.reply === r ? view.box.value : '', change = merge(r, base, theirs);
+    const entryWords = wordsOf(r), had = view?.reply === r ? view.box.value : '', change = merge(r, base, theirs);
+    // A version that changed no words does not make this copy fresh: another tab re-publishing what this page already
+    // holds must not reset its age, or an untouched reply never grows old enough to collect. An open view, though,
+    // stays as fresh as its own durable claim, so what he is reading now is never garbage ahead of him.
+    let own = null;
+    try { own = ownerVersions(key).find(item => item.owner === replyOwner()) || null; } catch (_) { own = null; }
+    if (wordsOf(r) !== entryWords) r.at = Math.max(r.at, theirs.at || 0);
+    else if (held(r) && own) r.at = Math.max(r.at, own.at || 0);
     if (hasWork(r)) replies.set(key, r); else replies.delete(key);
-    if (hasWork(r) && (change.ours || (raw !== null && !good))) write(r);
+    // This page's own durable claim must say what it now holds, or another tab absorbs our stale words over its
+    // newer ones. An unchanged claim writes no key, so converged tabs cannot bounce writes between them. A copy
+    // past its age is not republished: garbage collection has already judged those words, and a straggler event
+    // after it must not give them a fresh lease. His own edits always save.
+    let lags = false;
+    try { lags = !own ? hasWork(r) : wordsOf(r) !== wordsOf(JSON.parse(own.raw)); } catch (_) { lags = hasWork(r); }
+    if (hasWork(r) && (change.ours || (!stale(r) && lags) || (raw !== null && !good))) write(r);
     if (view?.reply !== r) return;
     const shown = shownTarget(r);
     if (view.shown === shown && view.box.value !== shown.text) {
@@ -194,14 +371,52 @@
     paint();
   }
   // Takes the store in, and says whether this reply had left it: a Send in that tap stops, because its pills may already have gone from another tab.
-  function vanished(r) { const gone = seen.has(r.key) && stored(r.key) === null; sync(); return gone; }
+  function vanished(r) {
+    // The old single key's disappearance, per owner: an owner whose claim this page took in held any pill this Send
+    // would send, and no other owner's claim is left (sent, emptied or collected there). An owner that never held
+    // these pills going missing — its own garbage collection, say — is not this Send's stop.
+    const ids = new Set(r.pills.map(p => p.id));
+    const knew = [...ownerSeen.keys()].some(mark => {
+      if (!mark.endsWith('\u0000' + r.key) || mark.startsWith(replyOwner() + '\u0000')) return false;
+      try { return (JSON.parse(ownerSeen.get(mark)).pills || []).some(pill => ids.has(pill.id)); } catch (_) { return false; }
+    });
+    const gone = knew && !ownerVersions(r.key).some(item => item.owner !== replyOwner());
+    sync();
+    return gone;
+  }
   // The store as it stands into this page: every entry it has not seen, any it has seen go.
   function sync() {
     const s = store(), keys = new Set(replies.keys());
     if (view) keys.add(view.reply.key);
-    try { if (s) for (let i = s.length - 1; i >= 0; i--) { const key = s.key(i); if (key?.startsWith(config.prefix)) keys.add(key.slice(config.prefix.length)); } } catch (_) { /* what this page holds stays */ }
+    try {
+      if (s) for (let i = s.length - 1; i >= 0; i--) {
+        const key = s.key(i);
+        if (!key?.startsWith(config.prefix) || key.includes('~')) continue;
+        keys.add(key.slice(config.prefix.length));
+      }
+      for (const entry of replyEdits().read({ includeResolved: true })) if (typeof entry.record.key === 'string') keys.add(entry.record.key);
+    } catch (_) { /* what this page holds stays */ }
     let moved = false;
-    for (const key of keys) { const raw = stored(key); if (raw !== (seen.get(key) ?? null)) { moved = true; reconcile(key, raw); } }
+    for (const key of keys) {
+        const before = seen.get(key) ?? null;
+        absorbOthers(key);
+        // This page's own claim (a conversion of legacy bytes, or what a reload lost) is not "another tab": when it
+        // is at least as new as the memory copy and says something the copy has not taken in, it reaches the copy
+        // here. An older own claim never rolls a newer merge back; the lag-write keeps the claim true to the copy,
+        // so an equal moment is the conversion's intake, not a rollback.
+        const own = ownerVersions(key).find(item => item.owner === replyOwner());
+        const held = view?.reply.key === key ? view.reply : replies.get(key);
+        if (own && held && own.raw !== (seen.get(key) ?? null) && own.at >= held.at) reconcile(key, own.raw);
+        // Our own older version is not a second "theirs". Reconciling it after absorb puts this page's last text back over the merge.
+        if (!seen.has(key)) {
+          const raw = stored(key);
+          if (raw) reconcile(key, raw);
+        }
+        // The store's whole durable presence for this key went (collected or cleaned up elsewhere): reconcile its
+        // disappearance as before — a held reply goes back into the store and says so, a clean copy nobody uses follows.
+        if (seen.has(key) && stored(key) === null) reconcile(key, null);
+        if ((seen.get(key) ?? null) !== before) moved = true;
+      }
     if (moved) emit();
   }
   // Nothing in the store may stop a page: it is read here, during the page's own startup.
@@ -212,17 +427,19 @@
   // The reply into the store, read back; true once it reads back. seen takes what the store then holds, so a failed write stays this page's own.
   function write(r) {
     r.at = Date.now(); replies.set(r.key, r);
-    const entry = JSON.stringify(r);
-    try { store()?.setItem(config.prefix + r.key, entry); } catch (_) { /* the read below says so */ }
+    let kept = false;
+    try { kept = publishReply(r); } catch (_) { kept = false; }
     const back = stored(r.key);
     if (back === null) seen.delete(r.key); else seen.set(r.key, back);
-    return back === entry;
+    return kept && back !== null;
   }
   // True once it reads back; false says the words are only on this page (the status line says so). Another tab's write comes in first, so
   // an unchanged stale copy publishes nothing over it. A reply this page has since started again (a Refine landing on the emptied one) writes nothing.
   function save(r) {
-    const current = view?.reply.key === r.key ? view.reply : replies.get(r.key), raw = stored(r.key);
+    const current = view?.reply.key === r.key ? view.reply : replies.get(r.key);
     if (current && current !== r) return true;
+    absorbOthers(r.key);
+    const raw = stored(r.key);
     if (raw !== (seen.get(r.key) ?? null)) reconcile(r.key, raw);
     if (!hasWork(r)) { forget(r.key); collect(); emit(); return true; }
     const kept = write(r);
@@ -525,7 +742,8 @@
     // An automatic chain's Send goes to the Manager selected when it was started (bound); a tap on Send, to the one selected now.
     const target = bound?.target || host?.target?.();
     if (!target) { away(r, 'Choose a Manager first; nothing was sent and your words are kept.', true); return 'refused'; }
-    try { host.send(chosen.map(p => section(r, p, target)).join('\n\n---\n\n'), {automatic: !!only, ...(bound?.origin ? {origin: bound.origin} : {})}); }
+    const kept = chosen.flatMap(pill => pill.alt && typeof pill.alt.text === 'string' && pill.alt.text ? [pill.alt.text] : []);
+    try { host.send(chosen.map(p => section(r, p, target)).join('\n\n---\n\n'), {automatic: !!only, ...(bound?.origin ? {origin: bound.origin} : {}), originals: kept }); }
     catch (e) { away(r, 'Not sent: ' + (e.message || 'unknown error') + ' · your words are kept here.', true); return 'failed'; }
     r.pills = r.pills.filter(p => !chosen.includes(p));
     if (r.active && !r.pills.some(p => p.id === r.active)) r.active = r.pills[0]?.id || null;
@@ -981,7 +1199,9 @@
   // Other tabs write the store: its storage event says so at once; a page that slept may have missed it.
   globalThis.addEventListener?.('storage', event => { if (loaded && (event.key === null || event.key?.startsWith(config.prefix))) sync(); });
   globalThis.addEventListener?.('pageshow', () => { if (loaded) sync(); });
-  globalThis.document?.addEventListener?.('visibilitychange', () => { if (loaded && !document.hidden) sync(); });
+  // Returning to the tab is a load's twin for collection: with per-owner versions only this tab can retire its own
+  // records, so an entry that aged while the tab was away is collected here, not only in the other tab.
+  globalThis.document?.addEventListener?.('visibilitychange', () => { if (loaded && !document.hidden) { sync(); collect(); emit(); } });
   globalThis.opcReply = Object.freeze({
     open, close, isOpen: () => !!view,
     // A shortcut of the page's while the view owns the screen (app.js wire): 'refine' is its Refine, anything else its go action.
@@ -991,7 +1211,7 @@
     // page) takes the focus back as the view closes.
     configure({ sheet, setup, prefix, host } = {}) {
       if (typeof sheet === 'boolean') config.sheet = sheet; if (typeof setup === 'string' && setup) config.setup = setup;
-      if (typeof prefix === 'string' && prefix) { config.prefix = prefix; loaded = false; replies.clear(); seen.clear(); } if (host) config.host = host;
+      if (typeof prefix === 'string' && prefix) { config.prefix = prefix; replyRecords = null; replyPrefix = null; loaded = false; replies.clear(); seen.clear(); ownerSeen.clear(); targetIds.clear(); } if (host) config.host = host;
       load(); paintShelf();
     },
     shelf(row) { shelfRow = row; load(); paintShelf(); },

@@ -10,6 +10,7 @@ const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
 const { pane, streamResponse, messageEvents } = require('./pane-fixture.cjs');
 const src = fs.readFileSync(path.join(__dirname, '../static/drafts.js'), 'utf8');
+const recordsSrc = fs.readFileSync(path.join(__dirname, '../static/edit-records.js'), 'utf8');
 
 function memory(map = new Map()) {
   return { map, get length() { return map.size; }, key: i => [...map.keys()][i] ?? null, getItem: k => map.get(k) ?? null,
@@ -17,6 +18,7 @@ function memory(map = new Map()) {
 }
 function store(storage = memory(), page = 'tab-a') {
   const ctx = vm.createContext({ crypto: webcrypto, setTimeout: () => 0 });
+  vm.runInContext(recordsSrc, ctx);
   vm.runInContext(src, ctx);
   const timers = [];
   const s = ctx.opcDrafts.create({ prefix: 'p', storage, page, later: fn => timers.push(fn) });
@@ -107,6 +109,7 @@ function desktop() {
     resolve(streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text }] }))))) });
   f.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
   vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', f.ctx);
+  vm.runInContext(recordsSrc, f.ctx);
   vm.runInContext(src, f.ctx);
   f.box.style.setProperty = (name, value) => { f.box.style[name] = value; };  // the fixture's element has no CSSStyleDeclaration
   f.run = code => vm.runInContext(code, f.ctx);
