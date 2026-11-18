@@ -342,8 +342,11 @@
     for (const key of keys) {
         const before = seen.get(key) ?? null;
         absorbOthers(key);
-        const raw = stored(key);
-        if (raw && raw !== (seen.get(key) ?? null)) reconcile(key, raw);
+        // Our own older version is not a second "theirs". Reconciling it after absorb puts this page's last text back over the merge.
+        if (!seen.has(key)) {
+          const raw = stored(key);
+          if (raw) reconcile(key, raw);
+        }
         if ((seen.get(key) ?? null) !== before) moved = true;
       }
     if (moved) emit();
