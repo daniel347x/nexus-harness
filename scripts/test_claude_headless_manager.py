@@ -118,13 +118,22 @@ def test_current_prompt_residual_scan_is_clean_and_runtime_is_excluded():
     assert '--fork-from' in manager.NATIVE_RUNTIME
 
 
-def test_native_prompt_prefers_warm_forks_and_documents_the_local_login_override():
+def test_manager_prompts_say_warm_forks_cost_nothing_extra_and_keep_the_login_override():
+    for prompt in (SOURCE.read_text(encoding='utf-8'), manager.NATIVE_RUNTIME):
+        text = ' '.join(prompt.split())
+        for words in ('A warm, same-model fork costs nothing you would not pay anyway.',
+                      'Its calls read the same cached conversation your own calls would read',
+                      'branching does not break that cache', '304 of 304', 'none of 5,527',
+                      '[ap:6A8WFV]', 'The only extra cost is the forklift call itself and your short reply',
+                      'well under one percent of a month', 'you are back with Dan at once while the fork works',
+                      'whenever a job fits a fork, fork it; never weigh the size of this conversation against it.',
+                      'A fresh, focused worker is still the better fit for long, self-contained work',
+                      'especially on a cheaper model', 'Only three things make a fork cold',
+                      'a different model (`--model`), a different login, or a conversation idle for about an hour'):
+            assert words in text
+        assert 'Count inherited history as cheap cached reads' not in text
     text = ' '.join(composed()['text'].split())
-    for words in ('Prefer a same-model, same-login fork', 'several Manager round trips',
-                  'fresh focused worker for longer self-contained work', 'cheaper model',
-                  'cheap cached reads on every call, not fresh input on every call',
-                  'avoided preparation, waiting time and Manager context',
-                  '--login parent|default|LABEL', '`--login parent` is the default',
+    for words in ('--login parent|default|LABEL', '`--login parent` is the default',
                   'below 90% and at most 2 hours old', 'programs a forklift launches',
                   'not a default-login switch'):
         assert words in text

@@ -1503,7 +1503,8 @@ below, which takes the same `--model`). Labels `kind: fork`, `seat_base: cc-…`
 labels a Claude lead seat `pre_pass: true` (an OpenCode agent refuses); `resume` refuses a pre-pass unless
 `--extend`. Author jobs fork the completed pre-pass; resume --extend deliberately extends its reading.
 `info` and `wait`'s done line print `🍴 forked from cc-… · first-turn cache HIT|MISS: read X KT of the
-base's Y KT (Z%), wrote W KT`: HIT when the fork's first completed call read at least 95% of the base's last
+base's Y KT (Z%), wrote W KT`, with ` · warm: no extra cost` appended on HIT: the fork's first completed
+call read at least 95% of the base's last
 occupancy (input + cache read + cache write of the base's last completed call when it was forked), else MISS
 (cold after an hour, or another model); `not measured yet` before that call. A host without `seat_fork` refuses
 (exit 8) until Dan's guarded host restart.
@@ -1515,6 +1516,10 @@ included, no cut, warm on the same model and login — into a
 top-level quick fork worker: an ordinary `cc-…` seat (role `worker`, the Manager's cwd, model and level
 unless `--variant` changes the fork's launch effort, cache kept,
 its stored system prompt and agent definitions) with no socket, whose job is the conversation.
+**A warm, same-model Manager fork costs nothing you would not pay anyway.** Its calls read the same
+cached conversation the Manager's own calls would read if it did the job itself, and branching does
+not break that cache ([ap:6A8WFV]). Whenever a job fits a fork, fork it; never weigh the conversation's
+size against it. Only a different model, a different login or about an hour idle makes it cold.
 `--model anthropic/M[#V]` (Claude only; an OpenCode Manager's fork refuses it) runs the fork on another Claude
 model through the same native fork, Opus → Fable 5.2 say, at the Manager's level unless `#V` or `--variant`;
 the launch prints one cold-cache line, since its first call writes the whole conversation again (MISS). A quick

@@ -185,21 +185,30 @@ def test_fork_cache_verdicts():
     assert oc_claude.fork_cache(live()) is None                                   # not a fork
     hit = oc_claude.fork_cache(fork_record(2, {"cache_read_input_tokens": 69_700, "cache_creation_input_tokens": 80}))
     assert hit["verdict"] == "HIT" and hit["line"] == (f"🍴 forked from {eid_of(1)} · first-turn cache HIT: read "
-                                                       "69.7 KT of the base's 69.8 KT (100%), wrote 0.1 KT")
+                                                       "69.7 KT of the base's 69.8 KT (100%), wrote 0.1 KT"
+                                                       " · warm: no extra cost")
     edge = 0.95 * 69_802
     assert oc_claude.fork_cache(fork_record(2, {"cache_read_input_tokens": int(edge) + 1}))["verdict"] == "HIT"
     assert oc_claude.fork_cache(fork_record(2, {"cache_read_input_tokens": int(edge) - 1}))["verdict"] == "MISS"
     miss = oc_claude.fork_cache(fork_record(2, {"cache_read_input_tokens": 2_300, "cache_creation_input_tokens": 69_500}))
-    assert miss["verdict"] == "MISS" and "written again" in miss["line"]
-    assert oc_claude.fork_cache(fork_record(2, None))["verdict"] == "PENDING"
-    assert oc_claude.fork_cache(fork_record(2, {"cache_read_input_tokens": 5}, base=None))["verdict"] == "UNKNOWN"
+    assert miss["verdict"] == "MISS" and miss["line"] == (
+        f"🍴 forked from {eid_of(1)} · first-turn cache MISS: read 2.3 KT of the base's 69.8 KT (3%), "
+        "wrote 69.5 KT (the base was written again: cold after an hour, or another model)")
+    pending = oc_claude.fork_cache(fork_record(2, None))
+    assert pending["verdict"] == "PENDING" and pending["line"] == (
+        f"🍴 forked from {eid_of(1)} · first-turn cache: not measured yet (no completed model call)")
+    unknown = oc_claude.fork_cache(fork_record(2, {"cache_read_input_tokens": 5}, base=None))
+    assert unknown["verdict"] == "UNKNOWN" and unknown["line"] == (
+        f"🍴 forked from {eid_of(1)} · first-turn cache UNKNOWN: read 0.0 KT, wrote 0.0 KT "
+        "(the base's last call was not recorded)")
 
 
 def test_info_and_the_wait_done_line_show_the_base_and_the_cache(host, monkeypatch):
     rec = fork_record(2, {"cache_read_input_tokens": 69_700, "cache_creation_input_tokens": 80})
     host.records[rec["execution_id"]] = rec
     done_receipt(host, rec["execution_id"], text="PROMPT WRITTEN")
-    line = f"🍴 forked from {eid_of(1)} · first-turn cache HIT"
+    line = (f"🍴 forked from {eid_of(1)} · first-turn cache HIT: read "
+            "69.7 KT of the base's 69.8 KT (100%), wrote 0.1 KT · warm: no extra cost")
     code, out = cli(monkeypatch, "info", rec["execution_id"])
     assert code == 0 and line in out and "seat_base=" in out
     code, out = cli(monkeypatch, "wait", rec["execution_id"])
@@ -227,12 +236,14 @@ def test_a_real_host_forks_a_base_and_reports_a_hit(tmp_path, monkeypatch):
                                labels={"kind": "fork", "seat_base": base}, fork_from=base, **kw)["execution_id"]
         lines.clear()
         assert oc_claude.wait(fork, max_s=30, host=host, out=lines.append, poll=0.05) == 0
-        assert any(f"🍴 forked from {base} · first-turn cache HIT" in line for line in lines)
+        hit_line = (f"🍴 forked from {base} · first-turn cache HIT: read "
+                    "69.7 KT of the base's 69.8 KT (100%), wrote 0.1 KT · warm: no extra cost")
+        assert hit_line in lines
         record = host.call("state", execution_id=fork)
         assert record["forked_from"] == base and record["labels"]["kind"] == "fork"
         lines.clear()
         oc_claude.info(fork, host=host, out=lines.append)
-        assert any("first-turn cache HIT" in line for line in lines)
+        assert hit_line in lines
         assert host.call("state", execution_id=base)["generation"] == 1
         with pytest.raises(SeatError, match="cwd"):
             oc_claude.start(model="claude-haiku-5-5", effort="low", system_prompt=None, prompt="x", role="worker",

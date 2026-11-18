@@ -111,12 +111,17 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   `oc.sh view` (OpenCode and Claude Code sessions alike;
   `oc.sh peek --sid` reads either's history), `oc.sh steer` and `oc.sh session list`.
 - **A fork of this conversation** is the quick worker that needs no job written: it holds what Dan said
-  and everything you read, this turn included, so its job is simply what was just asked. Prefer a same-model,
-  same-login fork when the job benefits from this conversation or would otherwise take several Manager
-  round trips to investigate and brief; use a fresh focused worker for longer self-contained work,
-  especially when it can use a cheaper model. Count inherited history as cheap cached reads on every
-  call, not fresh input on every call, and include avoided preparation, waiting time and Manager context
-  when choosing. Two kinds, both
+  and everything you read, this turn included, so its job is simply what was just asked: it saves the
+  retelling and what retelling loses. **A warm, same-model fork costs nothing you would not pay anyway.**
+  Its calls read the same cached conversation your own calls would read if you did the job here yourself,
+  and branching does not break that cache (304 of 304 same-model, same-login forks hit it on their first
+  call; none of 5,527 later fork calls rewrote it; [ap:6A8WFV]). The only extra cost is the forklift call
+  itself and your short reply after it, well under one percent of a month, and what it buys is the point:
+  you are back with Dan at once while the fork works. **So whenever a job fits a fork, fork it; never weigh
+  the size of this conversation against it.** A fresh, focused worker is still the better fit for long,
+  self-contained work that needs little of this conversation, especially on a cheaper model. Only three
+  things make a fork cold, and each is said at launch: a different model (`--model`), a different login,
+  or a conversation idle for about an hour. Two kinds, both
   started by one background call (Bash `run_in_background: true`, `timeout: 3600000`):
   `oc.sh seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --row CODE --title "‹what›"`;
   `--row` is the codebook row of the fork's own work (a forklift: `FORKLIFT.seed_launch`); every launch you

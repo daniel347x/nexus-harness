@@ -515,13 +515,14 @@ def _kt(n: int | float) -> str:
 #   id=oc-claude@fork_cache,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A fork's first-turn cache verdict from its host record: HIT when its first completed call's cache read is ≥ 95% of the base's last occupancy (input + cache read + cache write of the base's last call when it was forked), else MISS; not yet / unknown when either call is missing.,
+#   comment=A fork's first-turn cache verdict from its host record: HIT when its first completed call's cache read is ≥ 95% of the base's last occupancy (input + cache read + cache write of the base's last call when it was forked), marked warm: no extra cost; else MISS; not yet / unknown when either call is missing.,
 # ]
 def fork_cache(record: dict) -> dict | None:
     """None for a session that is not a fork; else {"verdict": HIT · MISS · PENDING · UNKNOWN, "read", "wrote",
     "base", "line"}. The base's occupancy is the same count basis as context_status (input + cache read + cache
     creation of one call); the fork's first call reads that prefix back when the cache is warm (Part A: 69.7 of
-    69.8 KT) and writes it again when cold or on another model."""
+    69.8 KT) and writes it again when cold or on another model. Only HIT adds "warm: no extra cost":
+    that inherited read is the same read the base would pay for doing the work itself."""
     base_id = record.get("forked_from")
     if not base_id:
         return None
@@ -537,7 +538,7 @@ def fork_cache(record: dict) -> dict | None:
         return {"verdict": "UNKNOWN", "read": read, "wrote": wrote,
                 "line": f"{head} UNKNOWN: read {_kt(read)}, wrote {_kt(wrote)} (the base's last call was not recorded)"}
     verdict = "HIT" if read >= FORK_HIT * occupancy else "MISS"
-    why = "" if verdict == "HIT" else " (the base was written again: cold after an hour, or another model)"
+    why = " · warm: no extra cost" if verdict == "HIT" else " (the base was written again: cold after an hour, or another model)"
     return {"verdict": verdict, "read": read, "wrote": wrote, "base": occupancy,
             "line": f"{head} {verdict}: read {_kt(read)} of the base's {_kt(occupancy)} ({read / occupancy:.0%}), "
                     f"wrote {_kt(wrote)}{why}"}

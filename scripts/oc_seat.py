@@ -186,7 +186,7 @@ The base is untouched and must have finished its turn. The fork's one message na
 that the base's socket is not its to write; labels kind fork, seat_base cc-…. --variant changes the level on the
 launch line (cache kept); --model warns (the cache is per model: the base is written again). `info` and `wait`'s done
 line show `forked_from` and the fork's first-turn cache: HIT when its first call read ≥ 95% of the base's last
-occupancy, else MISS. `dispatch --lead --pre-pass` labels a Claude lead seat a pre-pass: author jobs fork it
+occupancy (warm: no extra cost), else MISS. `dispatch --lead --pre-pass` labels a Claude lead seat a pre-pass: author jobs fork it
 (`fork --base cc-…`), and `resume` refuses it without `--extend`. A fork that ended before its first message is forked
 again by `resume`.
 

@@ -555,11 +555,17 @@ role worker in the Manager's cwd at its model and level (`--variant` changes onl
 cache kept), with its stored system prompt and agent definitions; it works by `quick-worker/AGENTS.md`.
 `--model anthropic/M[#V]` runs it on another Claude model instead (e.g. `--model anthropic/claude-fable-5-2`),
 at your level unless given: a cold cache, so its first call writes the whole conversation again.
-Prefer a same-model, same-login fork when the job benefits from this conversation or would otherwise
-take several Manager round trips to investigate and brief; use a fresh focused worker for longer
-self-contained work, especially when it can use a cheaper model. Count inherited history as cheap
-cached reads on every call, not fresh input on every call, including avoided preparation, waiting time
-and Manager context in the choice.
+A **fork** is a copy of this conversation, for a job that depends on what Dan explained and what you
+read here: it saves the retelling and what retelling loses. **A warm, same-model fork costs nothing you
+would not pay anyway.** Its calls read the same cached conversation your own calls would read if you
+did the job here yourself, and branching does not break that cache (304 of 304 same-model, same-login
+forks hit it on their first call; none of 5,527 later fork calls rewrote it; [ap:6A8WFV]). The only extra
+cost is the forklift call itself and your short reply after it, well under one percent of a month, and
+what it buys is the point: you are back with Dan at once while the fork works. **So whenever a job fits
+a fork, fork it; never weigh the size of this conversation against it.** A fresh, focused worker is
+still the better fit for long, self-contained work that needs little of this conversation, especially
+on a cheaper model. Only three things make a fork cold, and each is said at launch: a different model
+(`--model`), a different login, or a conversation idle for about an hour.
 
 **Fork login:** `--login parent` is the default for a Claude self-fork, including a forklift. It keeps
 the Manager's recorded login only for the same model, with that identity's latest recorded weekly
