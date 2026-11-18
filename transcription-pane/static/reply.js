@@ -89,14 +89,11 @@
   // ---- the store: one verified entry per turn; what is empty or old goes. Tabs share it: anything there but what seen holds was
   // written by another tab, and sync takes that in, at once on a storage event and always before anything is written over it.
   function emit() { for (const fn of [...listeners]) { try { fn(); } catch (_) { listeners.delete(fn); } } paintShelf(); }
-  let replyRecords = null, replyPrefix = null;
+  let replyRecords = null, replyPrefix = null, replyTab = null;
   function replyOwner() {
-    const sk = config.prefix + 'tab';
-    try {
-      const ss = globalThis.sessionStorage;
-      if (ss) { let id = ss.getItem(sk); if (!id) { id = 'reply-' + Date.now().toString(36); ss.setItem(sk, id); } return id; }
-    } catch (_) { /* private mode */ }
-    return 'reply-tab';
+    // Per document, not sessionStorage: two frames in one tab share sessionStorage and would look like one owner.
+    if (!replyTab) replyTab = 'reply-' + Date.now().toString(36) + Math.random().toString(36).slice(2);
+    return replyTab;
   }
   function legacyReply(key, value, parsed) {
     if (!parsed || typeof parsed !== 'object' || String(key).includes('~')) return null;
@@ -164,23 +161,55 @@
     return true;
   }
   function storedLegacy(key) { try { return store()?.getItem(key) ?? null; } catch (_) { return null; } }
-  function assembled(key) {
-    let entries = [];
-    try { entries = replyEdits().read({ key, includeResolved: true }); } catch (_) { return null; }
-    const instruction = entries.filter(entry => entry.record.targetKind === 'replyInstruction' && entry.record.meta?.reply && entry.record.key === key)
-      .sort((a, b) => b.record.at - a.record.at || b.record.rev - a.record.rev)[0];
-    if (!instruction?.record.meta?.reply) return null;
-    const reply = JSON.parse(JSON.stringify(instruction.record.meta.reply));
-    reply.instruction = { ...(reply.instruction || {}), text: instruction.record.text, alt: instruction.record.original != null ? { text: instruction.record.original, kind: 'original' } : instruction.record.parked != null ? { text: instruction.record.parked, kind: 'refined' } : null };
-    const pills = new Map((reply.pills || []).map(pill => [pill.id, pill]));
-    for (const entry of entries) {
-      if (entry.record.targetKind !== 'replyPill' || entry.record.key !== key) continue;
-      const pill = pills.get(entry.record.id) || { id: entry.record.id, summary: '', color: 0 };
-      const meta = entry.record.meta || {};
-      pills.set(entry.record.id, { ...pill, ...meta, text: entry.record.text, alt: entry.record.original != null ? { text: entry.record.original, kind: 'original' } : entry.record.parked != null ? { text: entry.record.parked, kind: 'refined' } : null });
+  function logicalOf(entry, entries) {
+    if (!entry?.record.meta?.reply) return null;
+    const reply = JSON.parse(JSON.stringify(entry.record.meta.reply));
+    const alt = entry.record.original != null ? { text: entry.record.original, kind: 'original' } : entry.record.parked != null ? { text: entry.record.parked, kind: 'refined' } : null;
+    reply.instruction = { ...(reply.instruction || { refined: '' }), text: entry.record.text, alt };
+    const pills = new Map((reply.pills || []).map(pill => [pill.id, { ...pill }]));
+    const mine = entries.filter(item => item.record.owner === entry.record.owner && item.record.targetKind === 'replyPill' && item.record.key === entry.record.key);
+    const newest = new Map();
+    for (const pill of mine) {
+      const prev = newest.get(pill.record.id);
+      if (!prev || pill.record.at > prev.record.at || (pill.record.at === prev.record.at && pill.record.rev > prev.record.rev)) newest.set(pill.record.id, pill);
+    }
+    for (const pill of newest.values()) {
+      const meta = pill.record.meta || {}, prior = pills.get(pill.record.id) || { id: pill.record.id, summary: meta.summary || '', color: meta.color || 0 };
+      const pillAlt = pill.record.original != null ? { text: pill.record.original, kind: 'original' } : pill.record.parked != null ? { text: pill.record.parked, kind: 'refined' } : null;
+      pills.set(pill.record.id, { ...prior, ...meta, text: pill.record.text, alt: pillAlt });
     }
     reply.pills = [...pills.values()];
     return JSON.stringify(reply);
+  }
+  function ownerVersions(key) {
+    let entries = [];
+    try { entries = replyEdits().read({ key, includeResolved: true }); } catch (_) { return []; }
+    const byOwner = new Map();
+    for (const entry of entries) {
+      if (entry.record.key !== key || entry.record.meta?.holding || !entry.record.meta?.reply) continue;
+      const prev = byOwner.get(entry.record.owner);
+      if (!prev || entry.record.at > prev.record.at || (entry.record.at === prev.record.at && entry.record.rev > prev.record.rev)) byOwner.set(entry.record.owner, entry);
+    }
+    return [...byOwner.values()].map(entry => ({ owner: entry.record.owner, raw: logicalOf(entry, entries) })).filter(item => item.raw);
+  }
+  // Every other owner's newest instruction and pills, through the existing merge, before this page writes.
+  function absorbOthers(key) {
+    for (const item of ownerVersions(key)) {
+      if (item.owner === replyOwner()) continue;
+      if (item.raw !== (seen.get(key) ?? null)) reconcile(key, item.raw);
+    }
+    const legacy = storedLegacy(config.prefix + key);
+    if (legacy && legacy !== (seen.get(key) ?? null)) reconcile(key, legacy);
+  }
+  function assembled(key) {
+    const versions = ownerVersions(key);
+    if (!versions.length) return null;
+    versions.sort((a, b) => {
+      let left = 0, right = 0;
+      try { left = JSON.parse(a.raw).at || 0; right = JSON.parse(b.raw).at || 0; } catch (_) { /* keep zero */ }
+      return right - left;
+    });
+    return versions[0].raw;
   }
   function forget(key) {
     const seenRaw = seen.get(key) ?? null;
@@ -310,7 +339,13 @@
       for (const entry of replyEdits().read({ includeResolved: true })) if (typeof entry.record.key === 'string') keys.add(entry.record.key);
     } catch (_) { /* what this page holds stays */ }
     let moved = false;
-    for (const key of keys) { const raw = stored(key); if (raw !== (seen.get(key) ?? null)) { moved = true; reconcile(key, raw); } }
+    for (const key of keys) {
+        const before = seen.get(key) ?? null;
+        absorbOthers(key);
+        const raw = stored(key);
+        if (raw && raw !== (seen.get(key) ?? null)) reconcile(key, raw);
+        if ((seen.get(key) ?? null) !== before) moved = true;
+      }
     if (moved) emit();
   }
   // Nothing in the store may stop a page: it is read here, during the page's own startup.
@@ -330,8 +365,10 @@
   // True once it reads back; false says the words are only on this page (the status line says so). Another tab's write comes in first, so
   // an unchanged stale copy publishes nothing over it. A reply this page has since started again (a Refine landing on the emptied one) writes nothing.
   function save(r) {
-    const current = view?.reply.key === r.key ? view.reply : replies.get(r.key), raw = stored(r.key);
+    const current = view?.reply.key === r.key ? view.reply : replies.get(r.key);
     if (current && current !== r) return true;
+    absorbOthers(r.key);
+    const raw = stored(r.key);
     if (raw !== (seen.get(r.key) ?? null)) reconcile(r.key, raw);
     if (!hasWork(r)) { forget(r.key); collect(); emit(); return true; }
     const kept = write(r);

@@ -238,6 +238,13 @@
         try { persist(d); } catch (_) {}
       }
       if (!drafts.size) { const d = make(String(legacyText || '')); active = d.id; }
+      else if (writing && legacyText && ![...drafts.values()].some(d => d.text === legacyText)) {
+        const here = drafts.get(active);
+        if (here && !here.text) { here.text = String(legacyText); here.rev++; try { persist(here); } catch (_) { /* the page marker still holds the words */ } }
+      } else if (writing && legacyText) {
+        const match = [...drafts.values()].find(d => d.text === legacyText);
+        if (match && drafts.get(active)?.text !== legacyText) active = match.id;
+      }
       sweep(active);
       persistIndex();
       return api.active();

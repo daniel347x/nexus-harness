@@ -175,6 +175,32 @@ test('total-count retirement leaves no eligible residue and keeps a protected or
   assert.equal(eligible.length, 0);
 });
 
+test('MN1 refined send and reply cycles: raw key counts and bytes', () => {
+  const storage = memory();
+  const s = open(storage, 'tab-mn');
+  const kept = s.load('unsent draft that must stay');
+  const protectedText = kept.text;
+  const holder = [];
+  for (let i = 0; i < 12; i++) {
+    const d = s.add('cycle ' + i);
+    s.transition(d.id, { text: 'refined ' + i, alt: { text: 'before ' + i, kind: 'original' } });
+    const witness = s.witnessOf(d.id);
+    assert.equal(s.sent(d.id, s.get(d.id).rev, 'refined ' + i, { ...witness, release: words => { holder.push(...words); return true; } }), true);
+  }
+  const keys = [...storage.map.keys()];
+  const versioned = keys.filter(key => key.includes('~'));
+  const bytes = versioned.reduce((sum, key) => sum + storage.getItem(key).length, 0);
+  const records = versioned.map(key => JSON.parse(storage.getItem(key)));
+  const protectedRecords = records.filter(record => record.original != null || record.parked != null || record.text === protectedText);
+  const eligible = records.filter(record => record.text === record.base && record.original == null && record.parked == null);
+  console.log(JSON.stringify({
+    totalKeys: keys.length, versionedKeys: versioned.length, serializedBytes: bytes,
+    protectedRecords: protectedRecords.length, eligibleResolved: eligible.length,
+  }));
+  assert.equal(eligible.length, 0);
+  assert.ok(protectedRecords.length > 0 || holder.length === 12);
+});
+
 test('R1 hand-off failure keeps the refined version', () => {
   const storage = memory();
   const s = open(storage, 'tab-h');
