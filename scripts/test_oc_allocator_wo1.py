@@ -239,3 +239,24 @@ def test_wo1_funded_stand_does_not_redecide_a_dormant_role_choice():
     assert row["seats"] == p["current"]["seats"]
     assert row["role_seats"]["navigator"][0]["agent"] == "open-route"
     assert row["audit_level"] == "standard"
+
+
+def test_wo1_indexed_audit_transition_starts_stand_at_the_change(tmp_path):
+    pr = running_choice(work=3)
+    before = copy.deepcopy(pr["programs"][0]["current"])
+    standard = loop.allocation_fields(before)
+    thorough = {**standard, "audit_level": "thorough"}
+    actions = [{
+        "kind": "steer", "id": f"action-{i}", "key": "example", "at": NOW + i,
+        "attempted": True, "after": copy.deepcopy(after), "wait": None}
+        for i, after in enumerate((standard, thorough, thorough))]
+    for i, action in enumerate(actions):
+        loop.atomic_json(tmp_path / "looks" / f"look-{i}.json", {"actions": [action]})
+    state = loop.initial_state()
+    state["programs"] = {"example": copy.deepcopy(before)}
+    expected = copy.deepcopy(state)
+    loop.reconcile_actions(expected, actions)
+    loop.reconcile_actions(state, loop.attempted_actions(tmp_path))
+    assert state == expected
+    assert state["programs"]["example"]["since"] == NOW + 1
+    assert state["programs"]["example"]["last_steer_at"] == NOW + 2

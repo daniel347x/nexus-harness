@@ -23,7 +23,9 @@ import sys
 import tempfile
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timezone
+import sqlite3
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2942,17 +2944,251 @@ def semantic_action(kind, key, after, arguments):
     return digest({"kind": kind, "key": key, "after": after, "arguments": arguments})
 
 
+_ACTION_ORDER = "at, rank, ident, look, slot"
+_ACTION_DESC = "at DESC, rank DESC, ident DESC, look DESC, slot DESC"
+
+
+def _action_payload(db, row):
+    return json.loads(db.execute("SELECT payload FROM journal WHERE event = ?",
+                                 (row["event"],)).fetchone()[0]) if row else None
+
+
+def _action_head(db, family, subject):
+    return db.execute("SELECT * FROM heads WHERE family = ? AND subject = ?",
+                      (family, subject)).fetchone()
+
+
+def _refresh_action_head(db, family, subject):
+    """Maintain a bounded lookup, without discarding its historical facts."""
+    db.execute("DELETE FROM heads WHERE family = ? AND subject = ?", (family, subject))
+    db.execute("INSERT INTO heads SELECT * FROM facts WHERE family = ? AND subject = ? "
+               f"ORDER BY {_ACTION_DESC} LIMIT 1", (family, subject))
+
+
+def _action_fact(db, family, subject, row, rank=0):
+    db.execute("INSERT OR REPLACE INTO facts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+               (family, subject, row["look"], row["slot"], row["event"],
+                row["at"], rank, row["ident"]))
+    _refresh_action_head(db, family, subject)
+
+
+def _action_seat_change(after, before):
+    """The shared seat/audit stand transition, under the journal's existing index name."""
+    return bool(seat_choices(after.get("seats")) - seat_choices(before.get("seats")) or
+                seat_choices(after.get("role_seats")) - seat_choices(before.get("role_seats")) or
+                after.get("audit_level") != before.get("audit_level"))
+
+
+def _refresh_action_transitions(db, key, order):
+    """Only an edited steer and its successor can change an adjacent transition."""
+    rows = db.execute("SELECT * FROM facts WHERE family = 'steer' AND subject = ? "
+                      "AND (at, rank, ident, look, slot) >= (?, ?, ?, ?, ?) "
+                      f"ORDER BY {_ACTION_ORDER} LIMIT 2", (key, *order)).fetchall()
+    for row in rows:
+        previous = db.execute("SELECT * FROM facts WHERE family = 'steer' AND subject = ? "
+                              "AND (at, rank, ident, look, slot) < (?, ?, ?, ?, ?) "
+                              f"ORDER BY {_ACTION_DESC} LIMIT 1",
+                              (key, *(row[k] for k in ("at", "rank", "ident", "look", "slot")))).fetchone()
+        for family in ("line_transition", "seat_transition"):
+            db.execute("DELETE FROM facts WHERE family = ? AND subject = ? AND look = ? AND slot = ?",
+                       (family, key, row["look"], row["slot"]))
+        if previous:
+            after, before = _action_payload(db, row)["after"], _action_payload(db, previous)["after"]
+            if after.get("lines") != before.get("lines"):
+                _action_fact(db, "line_transition", key, row)
+            if _action_seat_change(after, before):
+                _action_fact(db, "seat_transition", key, row)
+        for family in ("line_transition", "seat_transition"):
+            _refresh_action_head(db, family, key)
+
+
+def _store_action(db, look, slot, action):
+    """Append an exact snapshot and update only its transactional lookup indexes."""
+    if not action.get("attempted"):
+        return
+    payload = canonical(action)
+    old = db.execute("SELECT * FROM facts WHERE family = 'key' AND look = ? AND slot = ?",
+                     (look, slot)).fetchone()
+    if old and db.execute("SELECT payload FROM journal WHERE event = ?",
+                          (old["event"],)).fetchone()[0] == payload:
+        return
+    old_tags = db.execute("SELECT family, subject FROM facts WHERE look = ? AND slot = ?",
+                         (look, slot)).fetchall()
+    db.execute("DELETE FROM facts WHERE look = ? AND slot = ?", (look, slot))
+    event = db.execute("INSERT INTO journal (look, slot, payload) VALUES (?, ?, ?)",
+                       (look, slot, payload)).lastrowid
+    row = {"look": look, "slot": slot, "event": event, "at": action["at"], "ident": action["id"]}
+    kind, key = action["kind"], action["key"]
+    tags = [("key", key, 0), ("known", action["id"], 0)]
+    if kind == "steer":
+        tags.append(("steer_attempt", key, 0))
+        if action.get("receipt", {}).get("delivery_state") != "not sent":
+            tags.append(("steer", key, 0))
+            tags.extend(("after:" + field, key, 0) for field in action["after"])
+            if action.get("before") is not None:
+                tags.append(("before", key, 0))
+            if (action.get("before") or {}).get("lines") != action["after"].get("lines"):
+                tags.append(("line_change", key, 0))
+    if kind == "start" and action.get("real_attempt"):
+        tags.append(("start", key, 0))
+        if action.get("started_root") or started_root(action):
+            tags.append(("start_root", key, 0))
+    if kind == "manager_notice":
+        tags.extend(("known", item["id"], 0)
+                    for item in action.get("recommendations", {}).values())
+        if action.get("notice_schema") == "allocator-manager-notice/1":
+            tags.append(("manager", "", action.get("sequence") or 0))
+    if kind == "login_switch" or kind == "login_notice" and action.get("decision_kind") == "recommendation":
+        tags.append(("login", action["pool"], action.get("decision_sequence", 0)))
+    if kind == "login_switch":
+        if number(action.get("edge_anchor")):
+            tags.append(("edge", "", 0))
+        if not _action_head(db, "known", "notice:" + action["id"]):
+            tags.append(("pending_switch", canonical([look, slot]), 0))
+    for family, subject, rank in tags:
+        _action_fact(db, family, subject, row, rank)
+    for family, subject in old_tags:
+        _refresh_action_head(db, family, subject)
+    # A covering notice resolves an indexed pending switch, not its journal.
+    for family, subject, _rank in tags:
+        if family == "known" and subject.startswith("notice:"):
+            pending = db.execute("SELECT * FROM heads WHERE family = 'pending_switch' AND ident = ?",
+                                 (subject.removeprefix("notice:"),)).fetchall()
+            for item in pending:
+                db.execute("DELETE FROM facts WHERE family = 'pending_switch' AND subject = ?",
+                           (item["subject"],))
+                _refresh_action_head(db, "pending_switch", item["subject"])
+    if kind == "steer":
+        _refresh_action_transitions(db, key, (action["at"], 0, action["id"], look, slot))
+
+
+# @beacon[
+#   id=oc-allocator-loop@open_action_journal,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Backfills existing attempted actions once under the caller's look lock and opens the sole SQLite recovery owner; snapshots are append-only and look records stay untouched.,
+# ]
+def open_action_journal(directory):
+    """Open the durable journal; callers already own LookLock.
+
+    The ready marker and the complete backfill commit together. An interrupted
+    migration rolls back and can be repeated; an existing journal never falls
+    back to look records. SQLite's FULL synchronous rollback journal supplies
+    the attempt's atomic commit on the allocator's ext4 state directory.
+    Facts and heads are indexes of immutable snapshots, not another history.
+    """
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(directory / "actions.sqlite3", timeout=0)
+    db.row_factory = sqlite3.Row
+    try:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS journal (
+                event INTEGER PRIMARY KEY, look TEXT NOT NULL, slot INTEGER NOT NULL, payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS facts (
+                family TEXT, subject TEXT, look TEXT, slot INTEGER, event INTEGER,
+                at REAL, rank INTEGER, ident TEXT, PRIMARY KEY (family, subject, look, slot));
+            CREATE INDEX IF NOT EXISTS facts_order ON facts
+                (family, subject, at, rank, ident, look, slot);
+            CREATE INDEX IF NOT EXISTS facts_occurrence ON facts (look, slot);
+            CREATE TABLE IF NOT EXISTS heads (
+                family TEXT, subject TEXT, look TEXT, slot INTEGER, event INTEGER,
+                at REAL, rank INTEGER, ident TEXT, PRIMARY KEY (family, subject));
+            CREATE INDEX IF NOT EXISTS heads_subject ON heads (subject, family);
+            CREATE INDEX IF NOT EXISTS heads_ident ON heads (family, ident);
+        """)
+        if not db.execute("SELECT 1 FROM metadata WHERE name = 'backfilled'").fetchone():
+            with db:
+                for path in sorted((directory / "looks").glob("*.json")):
+                    if not path.name.endswith(".problem.json"):
+                        for slot, action in enumerate(read_json(path, {}).get("actions", [])):
+                            _store_action(db, path.name, slot, action)
+                db.execute("INSERT INTO metadata VALUES ('backfilled')")
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+# @beacon[
+#   id=oc-allocator-loop@ActionHistory,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reads indexed action boundaries and unresolved login notices rather than historical looks; exact replay retains line transitions and the shared seat or audit stand without pruning history.,
+# ]
+class ActionHistory(list):
+    """A small indexed history view with the same seat/audit stand transitions as delivery."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        with closing(open_action_journal(directory)) as db:
+            rows = db.execute("SELECT * FROM heads WHERE family IN "
+                              "('key', 'steer_attempt', 'line_change', 'login', 'manager', 'pending_switch')").fetchall()
+            # A latest switch can already have been covered by an older batch.
+            for row in list(rows):
+                action = _action_payload(db, row)
+                if action["kind"] == "login_switch":
+                    cover = _action_head(db, "known", "notice:" + action["id"])
+                    if cover:
+                        rows.append(cover)
+            selected = {(row["look"], row["slot"]): row for row in rows}
+            super().__init__(_action_payload(db, selected[key]) for key in sorted(selected))
+
+    def recovery(self, state):
+        """Read only each replay field's applicable boundary, in original order."""
+        with closing(sqlite3.connect(f"{(self.directory / 'actions.sqlite3').as_uri()}?mode=ro",
+                                    uri=True, timeout=0)) as db:
+            db.row_factory = sqlite3.Row
+            plans = []
+            for head in db.execute("SELECT * FROM heads WHERE family = 'steer'").fetchall():
+                key = head["subject"]
+                saved = state["programs"].setdefault(key, {})
+                floor = saved.get("last_steer_at", 0)
+                first = db.execute("SELECT * FROM facts WHERE family = 'steer' AND subject = ? AND at >= ? "
+                                   f"ORDER BY {_ACTION_ORDER} LIMIT 1", (key, floor)).fetchone()
+                if not first:
+                    continue
+                start = _action_payload(db, first)
+                updates = {}
+                for field in db.execute("SELECT * FROM heads WHERE subject = ? AND family LIKE 'after:%'",
+                                        (key,)).fetchall():
+                    if field["at"] >= floor:
+                        name = field["family"].removeprefix("after:")
+                        updates[name] = _action_payload(db, field)["after"][name]
+                deltas = {}
+                for family in ("line_transition", "seat_transition", "before"):
+                    row = _action_head(db, family, key)
+                    if row and tuple(row[k] for k in ("at", "rank", "ident", "look", "slot")) > tuple(
+                            first[k] for k in ("at", "rank", "ident", "look", "slot")):
+                        deltas[family] = _action_payload(db, row)
+                plans.append((key, start, _action_payload(db, head), updates, deltas))
+            starts = []
+            for row in db.execute("SELECT * FROM heads WHERE family IN ('start', 'start_root')").fetchall():
+                starts.append(_action_payload(db, row))
+            manager = _action_payload(db, _action_head(db, "manager", ""))
+            edge = _action_payload(db, _action_head(db, "edge", ""))
+            return plans, starts, manager, edge
+
+
+# @beacon[
+#   id=oc-allocator-loop@attempted_actions,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Recovers the small indexed action view from the sole journal with one-time locked backfill; saved look count never enters steady-state recovery.,
+# ]
 def attempted_actions(directory):
-    """Replay only the local write-ahead record, never the external command."""
-    actions = []
-    for path in sorted((Path(directory) / "looks").glob("*.json")):
-        if path.name.endswith(".problem.json"):
-            continue
-        record = read_json(path, {})
-        for action in record.get("actions", []):
-            if action.get("attempted"):
-                actions.append(action)
-    return actions
+    """Read indexed action boundaries, never reparse saved looks after migration."""
+    return ActionHistory(directory)
+
+
+def journal_actions(record, path):
+    """Commit changed attempted snapshots before the corresponding look projection."""
+    path = Path(path)
+    directory = path.parent.parent if path.parent.name == "looks" else path.parent
+    with closing(open_action_journal(directory)) as db, db:
+        for slot, action in enumerate(record["actions"]):
+            _store_action(db, path.name, slot, action)
 
 
 def started_root(action):
@@ -2969,10 +3205,50 @@ def started_root(action):
 #   id=oc-allocator-loop@reconcile_actions,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Recovers intentions login edges and Manager memory without resending; seat or audit changes start the shared stand and a definite not-sent steer changes nothing.,
+#   comment=Recovers intentions login edges and Manager memory through indexed boundaries; seat or audit changes start the shared stand and a definite not-sent steer changes nothing.,
 # ]
 def reconcile_actions(state, actions):
-    """Recover intentions and the shared seat/audit stand without repeating a call."""
+    """Recover exact replay fields without scanning attempted-action history.
+
+    Production receives ActionHistory. Ordinary lists retain the original
+    replay as the migration-equivalence test oracle, not a runtime fallback.
+    Both paths share the delivered seat/audit stand transition predicate.
+    """
+    if isinstance(actions, ActionHistory):
+        plans, starts, manager, edge = actions.recovery(state)
+        for key, first, last, updates, deltas in plans:
+            p = state["programs"][key]
+            line = deltas.get("line_transition")
+            if line is None and p.get("lines") != first["after"].get("lines"):
+                line = first
+            if line:
+                p["credit_at_last_change"] = copy.deepcopy(line.get("credit_at_change", p.get("credit_hours", {})))
+                p["line_credit_at_last_change"] = copy.deepcopy(
+                    line.get("line_credit_at_change", p.get("line_credit_hours", {})))
+                p["line_change_at"] = line["at"]
+            seat = deltas.get("seat_transition")
+            if seat is None and _action_seat_change(first["after"], p):
+                seat = first
+            if seat:
+                p["since"] = seat["at"]
+            previous = deltas.get("before") or (first if first.get("before") is not None else None)
+            if previous:
+                p["previous_allocation"] = copy.deepcopy(previous["before"])
+            p.update(copy.deepcopy(updates))
+            p.update(last_steer_at=last["at"], wait=copy.deepcopy(last.get("wait")),
+                     last_action_id=last["id"])
+        for action in starts:
+            p = state["programs"].setdefault(action["key"], {})
+            p["start_attempted"] = True
+            root = action.get("started_root") or started_root(action)
+            if root:
+                p["started_root"] = root
+        if manager:
+            remember_manager_notice(state, manager)
+        if (edge and state["mode"] == "acting" and not state.get("frozen") and
+                edge["at"] > max(state.get("last_look_at", 0), state.get("chatgpt_edge_reset_at", 0))):
+            state["chatgpt_edge_anchor"] = edge["edge_anchor"]
+        return
     for action in sorted(actions, key=lambda a: (a["at"], a["id"])):
         if action["kind"] == "manager_notice":
             remember_manager_notice(state, action)
@@ -2993,9 +3269,7 @@ def reconcile_actions(state, actions):
                 p["line_credit_at_last_change"] = copy.deepcopy(
                     action.get("line_credit_at_change", p.get("line_credit_hours", {})))
                 p["line_change_at"] = action["at"]
-            if (seat_choices(action["after"].get("seats")) - seat_choices(p.get("seats")) or
-                    seat_choices(action["after"].get("role_seats")) - seat_choices(p.get("role_seats")) or
-                    action["after"].get("audit_level") != p.get("audit_level")):
+            if _action_seat_change(action["after"], p):
                 p["since"] = action["at"]
             if action.get("before") is not None:
                 p["previous_allocation"] = copy.deepcopy(action["before"])
@@ -3014,11 +3288,16 @@ def reconcile_actions(state, actions):
 #   id=oc-allocator-loop@record_action,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Writes program actions login switches and Manager notices before their sole launcher call; preserves exact results and parses steer or Manager receipts without retrying.,
+#   comment=Atomically journals attempted actions before their look projection and sole launcher call; appends exact results and receipts afterward without retrying or changing what is recorded.,
 # ]
 def record_action(record, path, action, *, execute):
-    """Persist intent before the only possible send; persist the result after."""
+    """Commit intent before the sole send and its exact receipt afterward.
+
+    The SQLite transaction is the write-ahead commit. The unchanged full look
+    is an audit projection; a crash before that projection never permits resend.
+    """
     record["actions"].append(action)
+    journal_actions(record, path)
     atomic_json(path, record)
     if not execute:
         return action
@@ -3032,6 +3311,7 @@ def record_action(record, path, action, *, execute):
             action["receipt"] = importlib.import_module("allocator_actuation")._steer_receipt(result, True)
         except (ImportError, KeyError):
             action["receipt"] = {"delivery_state": "unknown", "error": "receipt unavailable; never resend"}
+    journal_actions(record, path)
     atomic_json(path, record)
     return action
 
@@ -4407,7 +4687,7 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Preserves joins decisions timings and exposure with current-seat-only notices; delivered audit changes start the same stand as delivered seat changes.,
+#   comment=Preserves joins decisions timings exposure and notices with indexed action recovery; delivered audit changes start the shared seat stand and final action annotations commit before the look projection.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
     """Commit spend and structured Extras with actionable starts and local forced changes.
@@ -4424,6 +4704,8 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     Delivered audit-only changes start the same stand clock as seat changes.
     Overrun notices share that live identity test and require a current seat on
     the account; historical balances and every rule input remain unchanged.
+    Action recovery uses the indexed journal; final start roots and login
+    outcomes join it before the complete audit look is saved.
     """
     state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
     timings = {"basis": "Wall seconds; nested and concurrent intervals overlap, with no per-thread CPU claim.",
@@ -4601,9 +4883,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                 saved["credit_at_last_change"] = copy.deepcopy(saved.get("credit_hours", {}))
                 saved["line_credit_at_last_change"] = copy.deepcopy(saved.get("line_credit_hours", {}))
                 saved["line_change_at"] = now
-            if (seat_choices(after.get("seats")) - seat_choices(saved.get("seats")) or
-                    seat_choices(after.get("role_seats")) - seat_choices(saved.get("role_seats")) or
-                    after.get("audit_level") != saved.get("audit_level")):
+            if _action_seat_change(after, saved):
                 saved["since"] = now
             saved.update(after, last_steer_at=now, wait=copy.deepcopy(action["wait"]))
             if saved.get("pinned_until") and saved["pinned_until"] > now and forced:
@@ -4668,6 +4948,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
         cockpit = cockpit.rstrip() + "\n\n" + record["paragraph"] + "\n"
     (Path(directory) / "cockpit.txt").write_text(cockpit, encoding="utf-8")
     state.update(last_allocation=str(relative), last_look_at=now)
+    journal_actions(record, path)
     atomic_json(path, record)
     if crash:
         crash("before_state")
@@ -4988,7 +5269,7 @@ def timer(action):
 #   id=oc-allocator-loop@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies modes and six-hour undo under the lock with the shared capped-seat recheck; full pools use admitted overflow and a definitely unsent undo preserves the serving allocation.,
+#   comment=Applies modes and six-hour undo under the existing look lock with indexed action recovery and the shared capped-seat recheck; a definitely unsent undo preserves the serving allocation.,
 # ]
 def main(argv=None):
     """Mode commands and journaled undo; freeze leaves only login recommendations.
@@ -4996,6 +5277,8 @@ def main(argv=None):
     Clearing the ChatGPT anchor makes the next acting look a first period edge,
     even if freeze and go occur between timer looks. A definitely unsent undo
     keeps Dan's requested pin but does not claim its allocation was delivered.
+    Recovery backfills once under this lock, then never opens historical looks;
+    undo alone still reads the latest allocation for its existing decision.
     """
     parser = argparse.ArgumentParser(prog="oc.sh allocator")
     verbs = parser.add_subparsers(dest="verb", required=True)
