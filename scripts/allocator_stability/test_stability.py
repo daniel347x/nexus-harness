@@ -256,6 +256,10 @@ def test_real_tiny_chain_is_read_only_and_carries_notice_state(tmp_path, monkeyp
                          "meter": "chatgpt:personal/weekly", "program": "unused"})
     assert got["status"] == "completed", got.get("traceback")
     assert got["native"]
+    timings = got["native"][0]["solver_timings"]
+    assert timings["total_seconds"] >= 0
+    assert any(name.startswith("ties · ") for stage in ("plan", "one_look")
+               for name in timings.get(stage, {}).get("phases", {}))
     assert got["record"]["allocation"]["mode"] == "dry_run"
     assert "manager_notice_candidates" in got["state_out"]
     assert got["state_out"]["programs"] == state["programs"] or got["state_out"]["pools"]

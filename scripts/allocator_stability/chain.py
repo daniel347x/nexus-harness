@@ -255,6 +255,9 @@ def execute(task):
                 "whole_line_best_found": solver.get("whole_line_best_found"),
                 "stage": answer.get("stage"), "detail": answer.get("detail"),
                 "seconds": time.perf_counter() - begin,
+                # Diagnostic attributes are outside canonical allocator bytes.
+                # Keep phase clocks so WO-1's tie budget can be measured.
+                "solver_timings": copy.deepcopy(getattr(answer, "timings", {})),
                 "time_limit": kwargs.get("time_limit"),
                 "stage_proofs": answer.get("stage_proofs", solver.get("stage_proofs")),
                 "forced_activity_yields": copy.deepcopy(solver.get("forced_activity_yields") or {}),
