@@ -143,3 +143,16 @@ def test_wo1_recovered_audit_change_starts_the_same_stand_as_a_seat():
         "kind": "steer", "id": "audit change", "key": "example", "at": NOW,
         "after": after, "before": before, "wait": None}])
     assert state["programs"]["example"]["since"] == NOW
+
+
+def test_wo1_audit_stand_does_not_change_an_independent_line_decision():
+    pr = running_choice(work=None)
+    p = pr["programs"][0]
+    p["current"]["since"] = NOW - 3600
+    row = loop.row_template(p)
+    row.update(state="running", lines=2, audit_level="thorough",
+               seats={"implementers": [{"agent": OTHER, "seat": OTHER, "lines": 2}]})
+    loop.keep_stable(row, p, pr["language"]["defaults"], NOW)
+    assert row["audit_level"] == "standard"
+    assert row["lines"] == 2
+    assert row["seats"]["implementers"][0]["lines"] == 2

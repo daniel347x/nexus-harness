@@ -2819,22 +2819,23 @@ def keep_stable(row, p, cfg, now, *, windows=()):
                      p["care"] != "strict" and not p.get("audit_strict"))
     if forbidden_assignments(p, current):
         return row
-    changed = (bool(seat_choices(row["seats"]) - seat_choices(current.get("seats"))) or
-               bool(seat_choices(row.get("role_seats")) - seat_choices(current.get("role_seats"))) or
-               (row.get("audit_level") != current.get("audit_level") and not audit_removed))
+    seat_changed = (bool(seat_choices(row["seats"]) - seat_choices(current.get("seats"))) or
+                    bool(seat_choices(row.get("role_seats")) - seat_choices(current.get("role_seats"))))
+    audit_changed = row.get("audit_level") != current.get("audit_level") and not audit_removed
     forced = row["state"] == "paused" or bool(forced_accounts(p, windows, row, now=now))
-    if changed and current.get("seats") and row["state"] == "running":
+    restore_seats = seat_changed and bool(current.get("seats"))
+    if (restore_seats or audit_changed) and row["state"] == "running":
         since = current.get("since")
         stand = number(since) and now - since < cfg["seat_stand_hours"] * 3600
         gain = seat_value(row, p, cfg["seat_stand_hours"]) - seat_value(current, p, cfg["seat_stand_hours"])
         if not forced and (stand or gain <= cfg["kappa_line_hours"]):
-            row["lines"] = min(row["lines"], max(1, current["lines"]) if
-                               p["state"] == "running" else current["lines"])
-            row.update(seats=copy.deepcopy(current["seats"]))
+            if restore_seats:
+                row["lines"] = min(row["lines"], max(1, current["lines"]) if
+                                   p["state"] == "running" else current["lines"])
+                row["seats"] = fit_line_counts(current["seats"], row["lines"])
+                row["role_seats"] = copy.deepcopy(current.get("role_seats") or {})
             if not audit_removed:
                 row["audit_level"] = current.get("audit_level")
-            row["seats"] = fit_line_counts(row["seats"], row["lines"])
-            row["role_seats"] = copy.deepcopy(current.get("role_seats") or {})
             row["why"] += "; its seat choice stands until the six-hour stand and payback test allow a change"
     return row
 
