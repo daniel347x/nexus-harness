@@ -1,6 +1,6 @@
 // The desktop's Send state on the text box, through the actual app.js with drafts.js and status-toast.js's own cue (offline VM;
 // inert Claude host, OpenCode Manager and provider): the routine Refine and Send notes reach the status line marked quiet (Status
-// messages, no toast; status-toast.test.cjs shows the toast honouring it), errors and kept drafts never quiet, and the
+// messages; since 2026-11-18 no note pops up, quiet or not: status-toast.test.cjs), errors and kept drafts never quiet, and the
 // costly-thinking reminder (xhigh/max) never un-quiets the line it sits beneath; the box wears
 // data-send-state="sending" from the press until the Send's acknowledgement (or a busy Manager's queued steer), then
 // "delivered" until its timer, then nothing, and the draft's colour ring is never touched. On the code before it: no quiet mark

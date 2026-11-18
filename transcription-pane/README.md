@@ -88,23 +88,21 @@ single-line buttons; the cost totals wrap to their own line when narrow.
 A status set while a Send or control is uncertain names its
 subject; the confirming receipt replaces it (accepted, then delivered, saying whether the
 retained draft was sent) unless a newer line already did.
-Statuses are layout-free toasts on both editor pages (`static/status-toast.js/.css`): notes fade
-after three seconds; errors are red and stay until × or a replacement. The routine Refine and Send
-progress notes (reading context, refining, refined, reconnecting, accepted and waiting for the
-acknowledgement, queued for a busy Manager, delivered with the draft cleared) raise **no toast**: the
-page marks them quiet (`data-toast="quiet"`) and the text box shows a Send's state instead. From the
-press until the Manager's acknowledgement (or a busy Manager's queued steer) light dashes march along
-the box's inner bottom edge; then the edge turns solid green for two seconds; then nothing (`sendCue`,
-following Send's own hold and its receipts, never a timer, on both backends; still dashes with reduced
-motion). It is a background layer inside the border, so the draft's colour ring and its refining pulse
-are untouched and nothing moves. Errors and anything to act on still toast: a refused, failed,
-uncertain, released or cancelled Send, a delivered Send whose draft was kept (it WAS sent), a cancelled
-or failed Refine, a settings warning, every RA&S stop. The costly-thinking reminder (xhigh/max) goes the
-way of the note it sits beneath: quiet under a refined or Send note, in the toast of a caveat or an error.
-**Status** in the desktop header, or **⋯ → Status messages** on the phone, retains the full notes
-for this page load, quiet ones included; a quiet note that replaces an error leaves it red. **History**
-on a toast opens the same log. This changes presentation only, not receipt ownership, draft clearing or
-Send/Refine behavior.
+**No status note ever pops up**, on either editor page (`static/status-toast.js/.css`; Dan, 2026-11-18:
+no toast, no fading note, no badge, nothing at the upper left over the Programs button). The page's
+status node is held out of the page, and every note (Refine and Send progress, a Manager switch or
+reselection, a caveat, a settings warning, an error) goes to the page-local **Status messages** log:
+**Status** in the desktop header, **⋯ → Status messages** on the phone. The routine Refine and Send
+progress notes are still marked quiet (`data-toast="quiet"`), which no longer changes what shows; the
+text box shows a Send's state. From the press until the Manager's acknowledgement (or a busy Manager's
+queued steer) light dashes march along the box's inner bottom edge; then the edge turns solid green for
+two seconds; then nothing (`sendCue`, following Send's own hold and its receipts, never a timer, on both
+backends; still dashes with reduced motion). It is a background layer inside the border, so the draft's
+colour ring and its refining pulse are untouched and nothing moves. **An error turns Status red** (on the
+phone, the ⋯ that holds Status messages too): a refused, failed, uncertain, released or cancelled Send, a
+cancelled or failed Refine, every RA&S stop. The mark covers nothing and stays, whatever notes follow,
+until Status messages is opened. The costly-thinking reminder (xhigh/max) is logged with the note it sits
+beneath. This changes presentation only, not receipt ownership, draft clearing or Send/Refine behavior.
 
 Host-registered Manager/Conductor/worker/helper/base sessions use the independent
 headless host's **durable conversation rows** through `claude_live.py` when complete; missing,
@@ -574,14 +572,16 @@ Every card has **Keep** (tap again to remove the mark) and **Clear** (unstar, ne
 with nothing owed, else `stopped`, then unstarred); a card with Owed lines offers **Accept it** (`completed`) or **Just
 stop it** (`stopped`) instead, and the *Finished and forgettable* group has **Seal & clear all N** beside *Clear all N
 forgettable*. A press is queued on the server (*Queued*, with Cancel, then *Sealing…*) and runs `oc.sh seal` there,
-one program at a time; it toasts once on the device that pressed it, *Sealed (stopped) · trims in 7 days*, with
-**Undo** (an Unseal, then the star put back). A sealed program shows **🔒 sealed Oct 28 · stopped · trims from Nov 4**
-on its heading and card. A refusal stays on its program's row in plain words (*Running: … Can't seal while it runs.
+one program at a time. Nothing pops up when it finishes (Dan, 2026-11-18): the row says *Queued*, then *Sealing…*, then
+the program shows **🔒 sealed Oct 28 · stopped · trims from Nov 4** on its heading and card. The seal's Undo is the row's
+**⋯ → 🔓 Unseal**: when that seal cleared the program's ★ (Seal & clear, Accept it, Just stop it, Seal & clear all),
+the item reads **Unseal and restore ★** and puts the star back once the unseal is saved (a program whose ★ is gone is
+listed under **Show → 🔒 Sealed**). A refusal stays on its program's row in plain words (*Running: … Can't seal while it runs.
 Ask a Manager to stop it.*; *This seal was archived with the program and can't be changed. Star it to keep its
 conversations.*) until its ✕. A Workflowy account refusal, two seals in a row past their 10-minute deadline, or two
 refusals from an unwritable seals Dock pause every seal, with one bar and **Resume**. 📦 History shows the 🔒 marker
-but never Seal or Unseal; to unseal a trimmed program, ask a Manager. While a program keeps its ★ the marker and toast
-say *kept while ★* instead of a trim date, since a program ★ holds trimming.
+but never Seal or Unseal; to unseal a trimmed program, ask a Manager. While a program keeps its ★ the marker shows
+no trim date, since a program ★ holds trimming.
 **Show's three seal filters** (live list) cover every program the app knows, whatever the time window: the live
 program rows plus the server's status scan (every unsealed program's root, read by handle every ten minutes,
 archived roots included), minus the sealed ones. **⏳ Not finished** lists *Running* (from live evidence), *Halted*,
@@ -2826,7 +2826,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   is opened, whether the item moved earlier or later by any distance, including when the other reader's copy is
   already on screen. Only the row (or tool bar) carrying that stamped key is flashed, never a neighbour. The saved
   position is not transferred between live host, native transcript and History readers; a whole-conversation scan
-  has no page or elapsed-time cutoff. If the item is truly absent, it says so (on the desktop in the page's toast too, for Programs hidden); a conversation no longer live (including
+  has no page or elapsed-time cutoff. If the item is truly absent, it says so (on the desktop in Status messages too, for Programs hidden); a conversation no longer live (including
   a still-listed Claude trim tombstone) opens its 📦 History copy. Found nowhere, the saved copy remains.
 - **Activation:** server routes and stamping need the pane-server restart; the page parts need a reload.
 
@@ -4847,24 +4847,19 @@ An iPad Mini or larger layout keeps growing with its text up to about a third of
 The keyboard's smaller **visual viewport** does not decide this breakpoint. Maximize is still the way
 to see more of a long draft; there is no text-length limit.
 
-**Status never takes space from the conversation or editor.** The routine Refine and Send notes
-(reading context, refining, refined, reconnecting, accepted and waiting for the acknowledgement, queued
-for a busy Manager, delivered), with the costly-thinking reminder beneath them at xhigh or max, never
-pop up over what you read: they go to **⋯ → Status messages**
-only, and the text box itself shows the Send. From the press until the Manager acknowledges it (or a
+**Status never takes space from the conversation or editor, and never pops up.** Every note (the
+routine Refine and Send notes, a Manager switch, a caveat, an error), with the costly-thinking reminder
+beneath it at xhigh or max, goes to **⋯ → Status messages** only, and the text box itself shows the
+Send. From the press until the Manager acknowledges it (or a
 busy Manager's queued steer is in), light dashes march along the box's inner bottom edge; then the edge
 is solid green for two seconds; then nothing. It follows the Send's real receipt (a lost reply keeps it
 on until the receipt is found), shows whichever draft is in the box (the chips' → and ✓ say which draft
 went), and works with the keyboard up or down and maximized, moving nothing and never touching the
-draft's colour ring or its refining pulse. Other notes appear over the visible conversation, fading
-after about three seconds; repeated identical polling notes do not keep them alive. Red errors stay
-until × or a replacement; a refused, failed, uncertain or released Send, a delivered one whose draft
-was kept, a cancelled or failed Refine and every RA&S stop still toast (with the reminder beneath, if any). The
-full text is scrollable inside the toast, and **History** or **⋯ → Status messages** opens every note
-from this page load, quiet ones included. The log is page-local, not saved across a reload. With the text
-box maximized, the toast is an **i** (or red **!**) in its non-editable thumb margin; tap it for the full
-notes, so an automatic notice never covers dictated text or the action buttons. In Programs, View and
-Context the notes show the same way over that view's panel, above the text box under it.
+draft's colour ring or its refining pulse. An error (a refused, failed, uncertain or released Send, a
+cancelled or failed Refine, every RA&S stop) turns the **⋯** red, and **Status messages** inside it,
+until you open that log, whatever notes follow; the mark covers nothing, maximized too, where ⋯ stays
+beside the box. **⋯ → Status messages** opens every note from this page load, quiet ones included. The
+log is page-local, not saved across a reload. Programs, View and Context behave the same way.
 These browser-only changes activate with a page reload after merge, no server restart.
 
 **The text box under every view.** The one text box (the same box, drafts, chips and buttons) is the last block
@@ -5389,8 +5384,8 @@ View/conversation/history side effect, all 25 favorites, compact expansion, Keep
 exact-rendered-list Clear all, original-timestamp Undo (also after closing), failed writes,
 touch-lift targets, finger-held refreshes, reading anchors and glare. Their inert server also fakes
 `/api/program-seal`: every seal press's exact body (⋯ Seal, Seal and accept, Seal again, Finish, Unseal; Seal &
-clear, Accept it, Just stop it, Seal & clear all N; Seal all shown and its batch Cancel), the marker and *kept while
-★*, Queued/Sealing rows, one toast with Undo, refusal rows, the paused bar and Resume, the three seal filters'
+clear, Accept it, Just stop it, Seal & clear all N; Seal all shown and its batch Cancel), the marker without a trim date
+while ★, Queued/Sealing rows, no seal toast ever, ⋯ Unseal and restore ★ as the seal's Undo, refusal rows, the paused bar and Resume, the three seal filters'
 membership, status words, 🗄️, the preview line and the A8/C8 rows, 🔒's one tap to Everything live for a program sealed
 outside the window, and each ⋯ seal item's visible words (its text and the menu's `::after`) said once. `history-marks` checks that 📦 History offers
 only the read-only 🔒 Sealed filter and never a seal press. `tests/test_seal_queue.py` holds the queue (a part-run
@@ -5458,7 +5453,7 @@ grip; one continuous drag from home up through the conversation's history to its
 each part handing over to the next exactly; a small drag into the history ending following so a poll leaves it there; history
 scrolled by touch carried on from where it was; the strip, the frame and the document never moving; a viewport shift mid-drag
 not feeding back; a flick's glide, and a downward flick coming to rest at home; a tap blurring; a finger on a text-box
-button holding the shell still (status toasts taking no layout, a keyboard resize and a blur waiting for the tap, ⋯ acting on its lift
+button holding the shell still (status notes taking no layout, a keyboard resize and a blur waiting for the tap, ⋯ acting on its lift
 and the late click swallowed; a cancelled touch or a touch elsewhere letting go); ⋯ → Strip diagnostics recording
 and copying its log), the View tab (lazy, unsandboxed, loaded once,
 Chat and draft kept, only receipts/controls polled while shown) and the Context view (the sliding four-tab row, gauges
@@ -5746,7 +5741,7 @@ as on iOS. `?app=`/`?css=` load another `m.js`/`m.css`: the code before this rul
 `phone-composer` uses actual markup/modules with isolated Chrome CDP device metrics and touch emulation:
 390×844, rotated 844×390 and iPad Mini 744×1133. A mocked 450px visual viewport stands in for the keyboard,
 without shrinking the layout viewport. It checks the compact phone versus growing tablet draft, keyboard-shell
-home and visible conversation room, maximize/restore, layout-free toasts, three-second fading, sticky errors and
+home and visible conversation room, maximize/restore, no status pop-up (no badge maximized), errors marking ⋯ red until read and
 the full-note log, retaining numbered JSON checks. It also checks ⌨ (in the reserved column, not over the text;
 a trusted CDP touch tap, with the draft kept focused after a measured dismissal and with it blurred: every focus()
 made inside a trusted event of that tap on ⌨, the first in its pointerup, on a focusable visible draft, never a blur of
@@ -5757,7 +5752,7 @@ the box home again and his own touch lets that go; hidden while the keyboard is 
 alone, the keyboard bringing it home with the frame exactly above the composer and its top line unchanged, ⌄ and the
 measured dismissal, ⌨ there) and the actual `glimpse.css` short-frame fold. `phone-manager` checks the composer under
 Programs, View and Context (the same node and draft, the target chip, Send from Programs and View and Refine from View
-reaching the selected Manager with the exact request, the toast over that view, Interrupt following that Manager's
+reaching the selected Manager with the exact request, no note popping up over that view, Interrupt following that Manager's
 state outside Chat); `phone-viewer` the box staying writable while a session is viewed, its Send going to the
 selected Manager; `phone-no-microphone.test.cjs` that no script the page or its frames load references
 `getUserMedia` or `MediaRecorder`. Normal and maximized draft checks also model a stale inner
@@ -5780,21 +5775,22 @@ Send's hold for an unresolved earlier Send; a session read meanwhile not stoppin
 trusted touch on RA&S opening its choices once on its lift and a second on a choice running it once, the keyboard
 and a selection kept; and the wake lock held, taken again after the page was hidden, and released by every outcome.
 `phone-send-state` runs the same way at 428×751 (the actual `/m` page with `drafts.js`/`drafts.css` and
-`status-toast.js`/`.css`; inert Claude host, OpenCode and provider; every toast shown recorded on the toast itself): a
-Refine's notes and a Send's (accepted, waiting, queued, delivered) reach the status node and Status messages and raise no
-toast; the box wears `data-send-state="sending"` (its dashed band) from the Send until the exact ACK, through a three-second
+`status-toast.js`/`.css`; inert Claude host, OpenCode and provider; any pop-up recorded by an observer on the status node): a
+Refine's notes and a Send's (accepted, waiting, queued, delivered) reach the status node and Status messages and pop
+nothing up; the box wears `data-send-state="sending"` (its dashed band) from the Send until the exact ACK, through a three-second
 wait and a receipt poll, then `delivered` (green), then nothing, the draft ring (colour, border, box-shadow) and the box's
 geometry unchanged throughout; an RA&S from one draft while another is in the box, that draft's own refining pulse beside
 the band; a busy Manager's queued steer; a Refine and an RA&S at max thinking, the reminder in the status node and Status
-messages with no toast, and beneath a refused RA&S Send in its error toast; an empty RA&S, a refused Send and a lost reply
-(the band kept until its receipt) still toasting; the keyboard up and maximized; an OpenCode Manager's Send held for its
+messages, and beneath a refused RA&S Send's logged error; an empty RA&S, a refused Send and a lost reply (the band kept
+until its receipt) logged as errors that turn ⋯ red until Status messages is read, never a pop-up; the keyboard up and maximized; an OpenCode Manager's Send held for its
 native evidence; the reduced-motion rule. `send-state.test.cjs` (`node --test`, the actual `app.js` with `drafts.js` and the
 real cue) holds the desktop's: the quiet mark on each routine Refine and Send note and never on an error, a kept draft or an
 uncertain reply, the costly-thinking reminder keeping its line's mark (a clean Refine and an OpenCode Manager's RA&S at max
-quiet, a caveat and an edited draft toasting), the cue from the press to the ACK (Claude, a busy Manager's steer, an
-OpenCode Manager's RA&S), the ring untouched; `status-toast.test.cjs` the toast honouring the mark, each page's own
-`remindThinking` under a quiet note, an error and a caveat, and the cue's own states; `desktop-toast` the band on the actual
-`#transcript` beside the ring.
+quiet, a caveat and an edited draft plain), the cue from the press to the ACK (Claude, a busy Manager's steer, an
+OpenCode Manager's RA&S), the ring untouched; `status-toast.test.cjs` no note ever popping up (quiet or not, a Manager
+switch, an error, maximized), an error's unread mark on History (and the phone's ⋯) until the log opens, each page's own
+`remindThinking` logged under a quiet note, an error and a caveat, and the cue's own states; `desktop-toast` the actual
+header with nothing popping up, Status turning red, and the band on the actual `#transcript` beside the ring.
 The desktop's ✨📤 RA&S is `refine-and-send.test.cjs` (`node --test`, the actual `app.js` offline): the button beside
 Send with its menu (opened by a click, closed by a click outside, Escape or RA&S again, a click while a Refine runs
 cancelling it) and following Send's availability, one send of the refined box by either choice (the passage each

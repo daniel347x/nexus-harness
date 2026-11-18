@@ -1,4 +1,5 @@
-// Focused, deterministic DOM/timer tests for the real toast controller; no browser, server or transport.
+// Focused, deterministic DOM/timer tests for the real status controller; no browser, server or transport.
+// Since 2026-11-18 (Dan: "there's never been a pop-up that's been useful") no note pops up, on either page.
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,'../static/status-toast.js'),'utf8');
@@ -20,10 +21,7 @@ function fixture(phone=true) {
   const make=id=>{const node=new Node();node.id=id;ids.set(id,node);return node;};
   const status=make(phone?'m-status':'status'),recall=make(phone?'m-status-history':'status-history'),originalParent=new Node(),body=new Node();
   originalParent.append(status);body.append(originalParent);
-  const conv=make('m-conversation'),margin=make('m-draft-margin'),draft=make('m-draft');make('m-chat-view');make('m-composer');make('m-app');
-  make('m-programs').hidden=true;make('m-programs-frame').rect={left:10,right:338,top:60,bottom:500,width:328,height:440};
-  conv.rect={left:10,right:338,top:-400,bottom:330,width:328,height:730};
-  margin.rect={left:346,right:390,top:8,bottom:360,width:44,height:352};
+  const draft=make('m-draft'),more=make('m-more');make('m-conversation');make('m-draft-margin');make('m-chat-view');make('m-composer');make('m-app');
   const doc={body,activeElement:draft,getElementById:id=>ids.get(id)||null,createElement:tag=>new Node(tag),createTextNode:text=>new Node('#text',text),events:{},
     addEventListener(k,fn){(this.events[k] ||= []).push(fn);}};
   const win={innerWidth:390,innerHeight:844,visualViewport:{offsetTop:0,offsetLeft:0,height:450,width:390,addEventListener(){}},
@@ -33,119 +31,109 @@ function fixture(phone=true) {
     MutationObserver:class {constructor(fn){this.fn=fn;observers.push(this);}observe(node){this.node=node;}},ResizeObserver:class {observe(){}}};
   doc.defaultView=win;
   const sandbox={document:doc};vm.runInNewContext(source,sandbox);
-  const toast=body.childNodes.find(n=>n.className==='pane-toast'),log=body.childNodes.find(n=>n.className==='pane-status-log');
-  const capture=()=>observers.find(o=>o.node===status).fn(),layout=()=>{observers.find(o=>o.node===body).fn();for(const fn of frames.splice(0))fn();};
+  const holder=body.childNodes.find(n=>n.className==='pane-status-holder'),log=body.childNodes.find(n=>n.className==='pane-status-log');
+  const capture=()=>observers.find(o=>o.node===status).fn();
   const set=(text,error=false)=>{status.textContent=text;status.dataset.error=String(error);capture();};
   // A page's routine progress note: m.js notice(…,quiet) / app.js status(…,quiet) mark the same node data-toast="quiet".
   const quiet=text=>{status.textContent=text;status.dataset.error='false';status.dataset.toast='quiet';capture();delete status.dataset.toast;};
   const tick=ms=>{now+=ms;for(const [id,t] of [...timers])if(t.at<=now){timers.delete(id);t.fn();}};
-  return {doc,win,status,recall,toast,log,conv,margin,draft,set,quiet,tick,capture,layout,originalParent,timers,api:sandbox.opcStatusToast};
+  const entries=()=>log.childNodes[1].childNodes;
+  // Nothing may appear over the page: the body holds only the page, the hidden holder and the closed-by-default log.
+  const popups=()=>body.childNodes.filter(n=>n!==originalParent && n!==holder && n!==log).length+(holder.hidden?0:1);
+  return {doc,win,status,recall,more,holder,log,draft,set,quiet,tick,capture,entries,popups,originalParent,timers,api:sandbox.opcStatusToast};
 }
 
-test('same status node and full text survive fading; identical polling notes do not renew or reopen it',()=>{
-  const f=fixture();assert.equal(f.status.parentNode,f.toast);assert.equal(f.originalParent.childNodes.length,0);
-  f.set('Delivered. Unchanged draft cleared; original retained.');assert.equal(f.toast.dataset.visible,'true');
-  f.tick(2000);f.set(f.status.textContent);f.tick(1000);assert.equal(f.toast.dataset.visible,'false');
-  assert.match(f.status.textContent,/original retained/);f.set(f.status.textContent);assert.equal(f.toast.dataset.visible,'false');
-  assert.equal(f.log.childNodes[1].childNodes.length,1);
+test('the same status node moves into a hidden holder; no note ever pops up, and identical polling notes are logged once',()=>{
+  for (const phone of [true,false]) {
+    const f=fixture(phone);assert.equal(f.status.parentNode,f.holder);assert.equal(f.originalParent.childNodes.length,0);assert.equal(f.holder.hidden,true);
+    assert.equal(f.log.hidden,true);assert.equal(f.popups(),0);
+    f.set('Delivered. Unchanged draft cleared; original retained.');f.set(f.status.textContent);f.tick(10000);f.set(f.status.textContent);
+    assert.equal(f.entries().length,1,'an identical note is logged once');assert.match(f.status.textContent,/original retained/);
+    f.set('Connecting to the selected Manager · Claude · Manager-Session-305-a');f.set('Current Manager reselected here · generation 4 · draft retained');
+    assert.equal(f.entries().length,3);assert.equal(f.popups(),0,'a Manager switch note pops nothing');assert.equal(f.holder.hidden,true);
+    assert.equal(f.timers.size,0,'no fade timer: nothing shows to fade');assert.equal(f.recall.dataset.error,undefined);
+  }
 });
-test('errors cancel an older expiry and stay until dismissed or replaced, not overwritten by a stale timer',()=>{
-  const f=fixture();f.set('Refining…');f.tick(2500);f.set('Provider failed; draft kept.',true);f.tick(10000);
-  assert.equal(f.toast.dataset.error,'true');assert.equal(f.toast.dataset.visible,'true');assert.equal(f.recall.dataset.error,'true');
-  f.toast.childNodes[2].fire('click');assert.equal(f.toast.dataset.visible,'false');assert.match(f.status.textContent,/draft kept/);
-  f.set('Provider failed; draft kept.',true);assert.equal(f.toast.dataset.visible,'false');
-  f.set('Sent successfully');assert.equal(f.toast.dataset.error,'false');f.tick(3000);assert.equal(f.toast.dataset.visible,'false');
+test('an error marks History red (and the phone ⋯) until Status messages is opened; later notes, quiet or not, never clear it',()=>{
+  for (const phone of [true,false]) {
+    const f=fixture(phone),marked=()=>[f.recall.dataset.error,f.more.dataset.error];
+    f.set('Refining…');assert.deepEqual(marked(),[undefined,undefined]);
+    f.set('Manager Send not submitted: refused · draft retained',true);
+    assert.deepEqual(marked(),['true',phone?'true':undefined],'History red; on the phone ⋯ too, since Status messages lives inside it');
+    assert.equal(f.popups(),0,'an error pops nothing either');assert.match(f.entries().at(-1).textContent,/^.*Error · Manager Send not submitted/);
+    f.set('Settings re-checked: claude-opus-5-5 · thinking high');f.quiet('Durably accepted; awaiting exact replay ACK.');f.tick(60000);
+    assert.deepEqual(marked(),['true',phone?'true':undefined],'unread: a later note never clears it');
+    f.recall.fire('click',{detail:1});assert.equal(f.log.hidden,false);
+    assert.deepEqual(marked(),['false',phone?'false':undefined],'opening Status messages reads it');
+    f.log.childNodes[0].childNodes[1].fire('click');assert.equal(f.log.hidden,true);
+    f.status.className='err';f.set('Uncertain Send; querying receipt.');assert.equal(f.recall.dataset.error,'true','a desktop .err marks it too');
+  }
 });
 test('the full page-local safe-text log retains notes and appended thinking reminders without changing status authority',()=>{
   const f=fixture(false),long='<script>untrusted</script> '+ 'Full original retained. '.repeat(300);
   f.set(long);const warning=f.doc.createElement('span');warning.textContent='Reminder: you are currently set to max';f.status.append(warning);f.capture();
-  const entries=f.log.childNodes[1];assert.equal(entries.childNodes.length,2);assert.ok(entries.textContent.includes(long));assert.match(entries.textContent,/Reminder:/);
+  const entries=f.entries();assert.equal(entries.length,2);assert.ok(f.log.childNodes[1].textContent.includes(long));assert.match(f.log.childNodes[1].textContent,/Reminder:/);
   f.tick(3000);f.recall.fire('click',{detail:0});assert.equal(f.log.hidden,false);assert.equal(f.status.textContent,long+warning.textContent);
   f.log.childNodes[0].childNodes[1].fire('click');assert.equal(f.log.hidden,true);
 });
-test('phone toast uses only the visible panel (the conversation, or another view\'s panel); maximized draft badge lives in its non-editable margin',()=>{
-  const f=fixture();f.set('Ready');assert.equal(f.toast.style['--toast-top'],'8px');assert.equal(f.toast.style['--toast-left'],'18px');
-  assert.equal(f.toast.style['--toast-width'],'312px');assert.equal(f.toast.style.maxHeight,'318px');
-  f.doc.body.dataset.maximized='draft';f.layout();assert.equal(f.toast.dataset.compact,'true');
-  assert.equal(f.toast.style['--toast-width'],'34px');assert.equal(f.toast.style['--toast-left'],'351px');assert.equal(f.toast.childNodes[1].textContent,'i');
-  f.set('Send failed',true);assert.equal(f.toast.childNodes[1].textContent,'!');
-  // Another view: the composer sits under it, so its notes show over that view's visible panel (here Programs' frame).
-  f.doc.body.dataset.maximized='';f.doc.getElementById('m-chat-view').hidden=true;f.doc.getElementById('m-programs').hidden=false;f.layout();
-  assert.notEqual(f.toast.style.display,'none');assert.equal(f.toast.dataset.compact,'false');assert.equal(f.toast.style['--toast-top'],'68px');
-  assert.equal(f.toast.style['--toast-left'],'18px');assert.equal(f.toast.style['--toast-width'],'312px');assert.equal(f.toast.style.maxHeight,'378px');
+test('the open log covers the visible screen (keyboard up or not); a maximized draft gets no badge',()=>{
+  const f=fixture();f.win.visualViewport.offsetTop=120;f.win.visualViewport.height=380;
+  f.set('Ready');f.doc.body.dataset.maximized='draft';f.set('Send failed',true);assert.equal(f.popups(),0,'no badge in the thumb margin');
+  f.recall.fire('click',{detail:1});assert.equal(f.log.style['--status-screen-top'],'120px');assert.equal(f.log.style['--status-screen-height'],'380px');
 });
 test('phone touch controls keep dictation focus; keyboard history activation has a focusable Close and restores it',()=>{
   const f=fixture();f.set('Reading context…');let prevented=false;
-  f.toast.childNodes[1].fire('pointerdown',{preventDefault(){prevented=true;}});assert.equal(prevented,true);
-  f.toast.childNodes[1].fire('click',{detail:1});assert.equal(f.doc.activeElement,f.draft);assert.equal(f.log.hidden,false);
+  f.recall.fire('pointerdown',{preventDefault(){prevented=true;}});assert.equal(prevented,true);
+  f.recall.fire('click',{detail:1});assert.equal(f.doc.activeElement,f.draft);assert.equal(f.log.hidden,false);
   f.log.childNodes[0].childNodes[1].fire('click');
   f.recall.fire('click',{detail:0});assert.equal(f.doc.activeElement,f.log.childNodes[0].childNodes[1]);
   f.doc.events.keydown[0]({key:'Escape',preventDefault(){},stopImmediatePropagation(){}});
   assert.equal(f.log.hidden,true);assert.equal(f.doc.activeElement,f.draft);
 });
-test('safe-area placement reuses the shell top inset and excludes the margin right inset from the badge target',()=>{
-  const f=fixture();f.doc.getElementById('m-app').computed={paddingTop:'47px'};
-  f.set('Not under the notch');assert.equal(f.toast.style['--toast-top'],'47px');assert.equal(f.toast.style.maxHeight,'279px');
-  f.margin.rect={left:302,right:390,top:8,bottom:360,width:88,height:352};f.margin.computed={paddingRight:'44px'};
-  f.doc.body.dataset.maximized='draft';f.layout();assert.equal(f.toast.style['--toast-top'],'47px');
-  assert.equal(f.toast.style['--toast-left'],'307px');assert.equal(f.toast.style['--toast-width'],'34px');
-});
-test('desktop .err is sticky and fading is presentation only, never a receipt/status subject clear',()=>{
+test('desktop .err is logged as an error and the status class/text stay the page’s own (no receipt/status subject clear)',()=>{
   const f=fixture(false);f.status.className='status err';f.set('Uncertain Send; querying receipt.');f.tick(8000);
-  assert.equal(f.toast.dataset.visible,'true');assert.equal(f.toast.dataset.error,'true');
+  assert.equal(f.entries().at(-1).dataset.error,'true');assert.equal(f.recall.dataset.error,'true');
   f.status.className='status ok';f.set('Delivered: exact replay ACK.');f.tick(3000);
-  assert.equal(f.toast.dataset.visible,'false');assert.equal(f.status.className,'status ok');assert.equal(f.status.textContent,'Delivered: exact replay ACK.');
+  assert.equal(f.status.className,'status ok');assert.equal(f.status.textContent,'Delivered: exact replay ACK.');assert.equal(f.popups(),0);
 });
-test('a quiet routine note is logged and stays in the status node but never toasts, on either page; errors still toast',()=>{
+test('quiet and plain notes alike are logged and stay in the status node, on either page; none pops up',()=>{
   for (const phone of [true,false]) {
     const f=fixture(phone);
     f.quiet('Reading this Manager’s context…');
-    assert.equal(f.toast.dataset.visible,'false','a quiet progress note raises no toast');
     f.quiet('Durably accepted; awaiting exact replay ACK.');f.quiet('Delivered (exact replay ACK). Unchanged draft cleared; original retained in the journal.');
-    assert.equal(f.toast.dataset.visible,'false');assert.match(f.status.textContent,/^Delivered \(exact replay ACK\)/);
-    const entries=f.log.childNodes[1].childNodes.map(n=>n.textContent);
+    assert.match(f.status.textContent,/^Delivered \(exact replay ACK\)/);
+    const entries=f.entries().map(n=>n.textContent);
     assert.equal(entries.length,3,'each one is in Status messages');assert.ok(entries.some(t=>t.includes('Durably accepted')));
     // An error is never quiet, even with the mark left on the node.
-    f.status.dataset.toast='quiet';f.set('Host refused: busy · draft kept',true);
-    assert.equal(f.toast.dataset.visible,'true');assert.equal(f.toast.dataset.error,'true');assert.equal(f.recall.dataset.error,'true');
+    f.status.dataset.toast='quiet';f.set('Host refused: busy · draft kept',true);assert.equal(f.recall.dataset.error,'true');
     delete f.status.dataset.toast;
-    // A quiet note after it hides the toast (its text left the node) but leaves History red: the error is unread in the log.
-    f.quiet('Accepted by the pane; waiting for exact native evidence (this operation only).');
-    assert.equal(f.toast.dataset.visible,'false');assert.equal(f.recall.dataset.error,'true');
-    // A plain note still toasts as before (the costly-thinking reminder beneath a quiet note: the next test).
-    f.set('Settings re-checked: claude-opus-5-5 · thinking high');assert.equal(f.toast.dataset.visible,'true');f.tick(3000);
+    f.quiet('Accepted by the pane; waiting for exact native evidence (this operation only).');assert.equal(f.recall.dataset.error,'true');
+    f.set('Settings re-checked: claude-opus-5-5 · thinking high');assert.equal(f.entries().length,6);assert.equal(f.popups(),0);
   }
 });
-// Each page's own remindThinking (app.js, m.js) against the real controller: the costly-thinking reminder (xhigh/max) goes the
-// way of its line. Beneath a quiet Refined or Send note (every Refine and RA&S at Dan's max) it is logged with it and pops
-// nothing; beneath an error or a caveat it is in that note's toast. Before, it cleared the quiet mark and always toasted.
-test('the costly-thinking reminder: quiet beneath a quiet note, in the toast of an error or a caveat, on either page',()=>{
+// Each page's own remindThinking (app.js, m.js) against the real controller: the costly-thinking reminder (xhigh/max) is
+// logged with the line it sits beneath, quiet or not, and never pops up.
+test('the costly-thinking reminder is logged with its line on either page, and pops nothing',()=>{
   const app=fs.readFileSync(path.join(__dirname,'../static/app.js'),'utf8'),m=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8');
   const pages={desktop:app.slice(app.indexOf('function remindThinking(level) {'),app.indexOf('function restoreRefineButton(')),
     phone:m.slice(m.indexOf('  function remindThinking(level) {'),m.indexOf('  // The passage Refine cleans'))};
   const reminders={max:'Reminder: you are currently set to max',xhigh:'Reminder: you are currently set to extra high'};
   for (const [page,fn] of Object.entries(pages)) {
     assert.match(fn,/thinkingReminder\(level\)/,page+': its remindThinking was read');
-    const f=fixture(page==='phone'),entries=()=>f.log.childNodes[1].childNodes;
+    const f=fixture(page==='phone'),entries=f.entries;
     const element=(tag,text,cls)=>{const n=f.doc.createElement(tag);n.textContent=text;n.className=cls;return n;};
     const ctx={opcRefineCore:{thinkingReminder:level=>reminders[level] || ''},$:()=>f.status,document:f.doc,element};
     vm.runInNewContext(fn,ctx);
     const remind=level=>{ctx.remindThinking(level);f.capture();};
     f.status.dataset.toast='quiet';f.set('Refined. Full original is in Last original. Sending…');remind('max');
-    assert.equal(f.toast.dataset.visible,'false',page+': beneath a quiet Refined note the reminder pops no toast');
     assert.equal(f.status.dataset.toast,'quiet');assert.match(f.status.textContent,/Sending….*Reminder: you are currently set to max$/);
     assert.match(entries().at(-1).textContent,/Refined\.[^]*Reminder: you are currently set to max/,page+': both in Status messages');
-    f.status.dataset.toast='quiet';f.set('Durably accepted; awaiting exact replay ACK.');remind('xhigh');
-    assert.equal(f.toast.dataset.visible,'false',page+': beneath a quiet Send note too');assert.match(entries().at(-1).textContent,/extra high/);
+    f.status.dataset.toast='quiet';f.set('Durably accepted; awaiting exact replay ACK.');remind('xhigh');assert.match(entries().at(-1).textContent,/extra high/);
     const count=entries().length;remind('high');assert.equal(entries().length,count,'high or lower adds nothing');
-    // Beneath an error: in that error's toast, sticky and red.
     delete f.status.dataset.toast;f.set('Host refused: busy · draft kept',true);remind('max');
-    assert.equal(f.toast.dataset.visible,'true');assert.equal(f.toast.dataset.error,'true');
-    assert.match(f.status.textContent,/^Host refused.*Reminder: you are currently set to max$/);f.tick(10000);assert.equal(f.toast.dataset.visible,'true');
-    f.toast.childNodes[2].fire('click');
-    // Beneath a caveat that toasts (not an error): in its toast as well.
-    f.set('✨ refined ✓ · original kept with the draft · clipboard unavailable');remind('max');
-    assert.equal(f.toast.dataset.visible,'true',page+': beneath a caveat the reminder shows in its toast');assert.equal(f.toast.dataset.error,'false');
+    assert.match(f.status.textContent,/^Host refused.*Reminder: you are currently set to max$/);assert.match(entries().at(-1).textContent,/^.*Error · Host refused[^]*Reminder/);
+    f.set('✨ refined ✓ · original kept with the draft · clipboard unavailable');remind('max');assert.match(entries().at(-1).textContent,/clipboard unavailable[^]*Reminder/);
+    assert.equal(f.popups(),0,page+': the reminder pops nothing, beneath any line');
   }
 });
 test('the box’s Send cue: sending while held, delivered on the receipt for a moment, never ended by a timer while waiting',()=>{

@@ -123,8 +123,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // Each draft's running Refine (key: draft id; null without drafts): its controller and the button that shows Cancel.
   const jobs=new Map();
 
-  // quiet: a routine Refine/Send progress note, kept in the status node and Status messages but never a toast over the
-  // conversation (status-toast.js); the box shows the Send's state instead (sendCue). An error is never quiet.
+  // quiet: a routine Refine/Send progress note (data-toast="quiet"). No note pops up, quiet or not: status-toast.js keeps
+  // each in the hidden status node and ⋯ → Status messages, an error marking ⋯ red; the box shows a Send (sendCue).
   function notice(text, error=false, id='status', quiet=false) {
     const node=$(id); node.textContent = text; node.dataset.error = String(error);
     if (quiet && !error) node.dataset.toast='quiet'; else delete node.dataset.toast;

@@ -126,7 +126,7 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 .phone-programs .program-card-part > h3 { font-size:14px; }
 .phone-programs :is(.program-card-status,.program-card-stamp,.program-card-source,.program-cards-asof) { font-size:12.5px; }
 .phone-programs .program-card.collapsed .program-card-name { font-size:14px; }
-.phone-programs :is(.program-card-actions,.program-cards-top,.program-card-undo,.program-seal-toast,.program-seal-paused,.program-seal-line,.seal-filter-head) button { min-width:48px; min-height:44px; font-size:15px; }
+.phone-programs :is(.program-card-actions,.program-cards-top,.program-card-undo,.program-seal-paused,.program-seal-line,.seal-filter-head) button { min-width:48px; min-height:44px; font-size:15px; }
 .phone-programs .seal-filter-head { font-size:13px; }
 .phone-programs .program-card.collapsed .program-card-actions button { min-width:48px; min-height:44px; font-size:14px; }
 .phone-programs .program-toasts { bottom:max(10px,env(safe-area-inset-bottom)); }

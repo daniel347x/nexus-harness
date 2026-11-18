@@ -615,36 +615,33 @@
     check('the whole dictation scrolls inside the box, the conversation still keeping its screenful',box.scrollHeight-box.clientHeight-box.scrollTop<2&&
       el('conversation').clientHeight===convoShort);
     edit('Draft survives a stale read.');check('a short draft keeps the same fixed height',Math.abs(box.getBoundingClientRect().height-shortHeight)<=1&&box.scrollHeight<=box.clientHeight+1);
-    // The status line is a fixed toast over the conversation now: no layout space, errors visibly errors, and the full
-    // note kept in the page-local log behind ⋯ → Status messages. The owner node and its text/class semantics are unchanged.
-    const noticeNode=el('status'),pane=d.querySelector('.pane-toast'),statusLog=d.querySelector('.pane-status-log');
-    // A note that toasts, as notice() writes one (it drops a quiet routine note's mark).
+    // The status line pops up nothing at all now (Dan, 2026-11-18): the owner node is held out of the page, every note goes
+    // to the page-local log behind ⋯ → Status messages, and an unread error turns ⋯ red. Its text/class semantics are unchanged.
+    const noticeNode=el('status'),holder=d.querySelector('.pane-status-holder'),statusLog=d.querySelector('.pane-status-log');
+    const popups=()=>[holder,...holder.querySelectorAll('*')].filter(n=>n.getClientRects().length).length+d.querySelectorAll('.pane-toast').length;
+    // A plain note, as notice() writes one (it drops a quiet routine note's mark).
     const registerNote=async(text,error)=>{delete noticeNode.dataset.toast;noticeNode.textContent=text;noticeNode.dataset.error=String(error);await sleep(40);};
     const composerBox=()=>el('composer').getBoundingClientRect(),convoBox=()=>el('conversation').getBoundingClientRect();
     const beforeLayout=[composerBox().height,convoBox().height,el('actions').getBoundingClientRect().top];
-    check('the status line is a zero-layout toast over the conversation, moved out of the composer',!!pane&&pane.contains(noticeNode)&&w.getComputedStyle(pane).position==='fixed'&&
-      !el('composer').contains(noticeNode)&&!pane.hidden&&pane.dataset.compact==='false');
+    check('the status line is held out of the page in a hidden holder, moved out of the composer',!!holder&&holder.contains(noticeNode)&&
+      w.getComputedStyle(holder).display==='none'&&!el('composer').contains(noticeNode)&&popups()===0);
     const success='Delivered · exact replay acknowledgement, unchanged draft cleared, original retained in the journal.';
     await registerNote(success,false);
-    const sToast=pane.getBoundingClientRect(),sConvo=convoBox(),sDraft=box.getBoundingClientRect(),sActions=el('actions').getBoundingClientRect();
-    check('a success/progress note shows as a toast within the conversation, never over the dictation or its buttons; the composer keeps its exact size ['+
-      [sToast.top,sToast.bottom,sConvo.bottom,sDraft.top,sActions.top].map(Math.round).join(' / ')+']',
-      pane.dataset.visible==='true'&&pane.dataset.error==='false'&&noticeNode.textContent===success&&sToast.top>=sConvo.top-1&&sToast.bottom<=sConvo.bottom+1&&
-      sToast.bottom<=sDraft.top+1&&sToast.bottom<=sActions.top+1&&Math.abs(composerBox().height-beforeLayout[0])<=1&&Math.abs(convoBox().height-beforeLayout[1])<=1&&
-      Math.abs(el('actions').getBoundingClientRect().top-beforeLayout[2])<=1);
+    check('a success/progress note pops nothing up; the composer keeps its exact size',popups()===0&&noticeNode.textContent===success&&
+      Math.abs(composerBox().height-beforeLayout[0])<=1&&Math.abs(convoBox().height-beforeLayout[1])<=1&&Math.abs(el('actions').getBoundingClientRect().top-beforeLayout[2])<=1);
     const failure='Send refused: the host is holding settings; the full draft is retained.';
     await registerNote(failure,true);
-    check('a failure is visibly an error and stays a toast, still taking no layout',pane.dataset.visible==='true'&&pane.dataset.error==='true'&&
-      w.getComputedStyle(pane).borderTopColor==='rgb(255, 129, 120)'&&composerBox().height===beforeLayout[0]&&convoBox().height===beforeLayout[1]);
+    check('a failure pops nothing up either: ⋯ turns red, taking no layout',popups()===0&&el('more').dataset.error==='true'&&
+      composerBox().height===beforeLayout[0]&&convoBox().height===beforeLayout[1]);
     el('more').click();el('status-history').click();await sleep(20);
     const noteEntries=[...statusLog.querySelectorAll('.pane-status-entry')].map(n=>n.textContent);
-    check('⋯ → Status messages opens the page-local log with the full notes, success and error both ['+noteEntries.length+' notes]',
+    check('⋯ → Status messages opens the page-local log with the full notes, success and error both, and reads the error ['+noteEntries.length+' notes]',
       !statusLog.hidden&&statusLog.getAttribute('role')==='dialog'&&el('more-menu').hidden&&
-      noteEntries.some(n=>n.includes(success))&&noteEntries.some(n=>n.includes('Error · '+failure))&&
+      noteEntries.some(n=>n.includes(success))&&noteEntries.some(n=>n.includes('Error · '+failure))&&el('more').dataset.error==='false'&&
       Math.abs(composerBox().height-beforeLayout[0])<=1&&box.value==='Draft survives a stale read.');
     statusLog.querySelector('header button').click();
     await registerNote('',false);
-    check('closing the log and clearing the note hides the toast without touching the page',statusLog.hidden&&pane.dataset.visible==='false'&&
+    check('closing the log and clearing the note touches nothing on the page',statusLog.hidden&&popups()===0&&
       noticeNode.textContent===''&&composerBox().height===beforeLayout[0]&&convoBox().height===beforeLayout[1]);
     check('390px production layout has 16px inputs and no page overflow',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&parseFloat(w.getComputedStyle(box).fontSize)>=16&&
       html.includes('viewport-fit=cover')&&css.includes('100svh')&&css.includes('safe-area-inset-bottom'));
@@ -724,19 +721,15 @@
       !jThumb.style.getPropertyValue('--m-thumb-split')&&jAtHome());
     // A finger on one of the text box's buttons holds the shell still until its click. Dan's Refine tap with the keyboard up
     // sometimes only hid the keyboard: the button moved between the touch and iOS's click, which iOS hit-tests where the
-    // finger lifts. The status line is now a zero-layout toast, so even a three-line note moves nothing.
-    const paneToast=()=>d.querySelector('.pane-toast'),toastVisible=()=>paneToast()?.dataset.visible==='true';
+    // finger lifts. The status line pops nothing up and takes no layout, so even a three-line note moves nothing.
+    const heldNote=()=>d.querySelector('.pane-status-holder');
     const hBtn=el('more'),hAt=()=>Math.round(hBtn.getBoundingClientRect().top*10)/10,hTop=hAt();
     const hComposer=el('composer').getBoundingClientRect(),hConvo=el('conversation').getBoundingClientRect();
     const hPtr=(type,target=hBtn)=>target.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerId:41,pointerType:'touch',isPrimary:true}));
     hPtr('pointerdown');delete el('status').dataset.toast;el('status').textContent='A Refine or Send note\nthree lines\ntall';el('status').dataset.error='false';await sleep(40);
-    const hToast=paneToast()?.getBoundingClientRect(),hDraft=box.getBoundingClientRect(),hActions=el('actions').getBoundingClientRect();
     const hComposerHeld=el('composer').getBoundingClientRect().height,hConvoHeld=el('conversation').getBoundingClientRect().height;
-    check('the note itself is a toast over the conversation, never over the dictation or its buttons, and the composer did not move ['+
-      [hToast?.top,hToast?.bottom,hConvo.top,hConvo.bottom,hDraft.top,hActions.top].map(v=>Math.round(v??-1)).join(' / ')+']',
-      toastVisible()&&paneToast().contains(el('status'))&&hToast&&hToast.top>=hConvo.top-1&&hToast.bottom<=hConvo.bottom+1&&
-      hToast.bottom<=hDraft.top+1&&hToast.bottom<=hActions.top+1&&
-      Math.abs(hComposerHeld-hComposer.height)<=1&&Math.abs(hConvoHeld-hConvo.height)<=1);
+    check('the note itself shows nowhere (held, unrendered), and the composer did not move',heldNote().contains(el('status'))&&
+      !el('status').getClientRects().length&&Math.abs(hComposerHeld-hComposer.height)<=1&&Math.abs(hConvoHeld-hConvo.height)<=1);
     phoneFixture.viewport.height=600;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));await sleep(40);
     const hMoved=hAt();box.blur();await sleep(20);
     check('held under the finger: a three-line status note takes no layout, the keyboard resizing the frame and a blur move nothing; the shell stays until the tap is done ['+[hTop,hMoved,hAt()]+']',
@@ -1137,8 +1130,8 @@
     edit('Send needs no Refine key.');await click('send',()=>!api.state.sending&&box.value==='');
     check('actual Send works before any Refine key or setup',phoneFixture.posts.at(-1).body.original==='Send needs no Refine key.'&&!phoneFixture.store.has('refine_openrouter_api_key'));
     // The one composer under every view ([ap:BT7Y7E] §1): the same node and draft, the target chip naming the selected Manager
-    // (hidden in Chat), Send from Programs and from View reaching that Manager with the exact request, its note over that view.
-    const composerNode=el('composer'),targetChip=el('target'),toastNode=d.querySelector('.pane-toast');
+    // (hidden in Chat), Send from Programs and from View reaching that Manager with the exact request; no note pops up over the view.
+    const composerNode=el('composer'),targetChip=el('target'),noteHolder=d.querySelector('.pane-status-holder');
     check('in Chat the composer is the last block of the page and the target chip is hidden',composerNode.parentNode===el('app')&&el('app').lastElementChild===composerNode&&targetChip.hidden);
     for (const view of ['programs','glimpse','context']) {
       el('view-'+view).click();await until(()=>!api.state.pollBusy);
@@ -1149,18 +1142,17 @@
     }
     for (const view of ['programs','glimpse']) {
       el('view-'+view).click();await until(()=>!api.state.pollBusy);
-      // A note identical to the last one never renews the toast (status-toast.js): another note first, as a real Send's would be.
+      // Another note first, as a real Send's would be.
       delete el('status').dataset.toast;el('status').textContent='About to send from '+view+'.';await sleep(40);
       edit('Sent from '+view+' 雪.');await click('send',()=>!api.state.sending&&box.value==='');
       const sent=phoneFixture.posts.at(-1).body;
-      // The Send's own delivered note is routine: the status node and Status messages, no toast; the box shows it delivered.
-      const quietSend=toastNode.dataset.visible==='false'&&/^Delivered/.test(el('status').textContent)&&box.dataset.sendState==='delivered';
-      // A note that does toast (an error, a stop) still shows over that view's frame.
+      // The Send's own delivered note: the status node and Status messages; the box shows it delivered.
+      const quietSend=/^Delivered/.test(el('status').textContent)&&box.dataset.sendState==='delivered';
+      // A plain note (once a toast over that view's frame) pops nothing up either.
       delete el('status').dataset.toast;el('status').textContent='A note for Dan, from '+view+'.';await sleep(40);
-      const top=parseFloat(toastNode.style.getPropertyValue('--toast-top')),frameBox=el(view+'-frame').getBoundingClientRect();
-      check('Send from '+view+' reaches the selected Manager with the exact request; its delivered note raises no toast (the box shows it), and a toasting note shows over '+view+'\'s frame',api.state.view===view&&
+      check('Send from '+view+' reaches the selected Manager with the exact request; the box shows it delivered, and no note pops up over '+view+'\'s frame',api.state.view===view&&
         sent.original==='Sent from '+view+' 雪.'&&sent.executionId===A.executionId&&sent.targetRef===api.state.target.targetRef&&quietSend&&
-        toastNode.dataset.visible==='true'&&w.getComputedStyle(toastNode).display!=='none'&&top>=frameBox.top&&top<frameBox.bottom);
+        noteHolder.contains(el('status'))&&!el('status').getClientRects().length&&!d.querySelector('.pane-toast'));
     }
     targetChip.click();await until(()=>!api.state.pollBusy);
     check('a tap on the target chip goes to Chat, where it hides again',api.state.view==='chat'&&!el('chat-view').hidden&&targetChip.hidden);

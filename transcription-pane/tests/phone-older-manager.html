@@ -202,15 +202,16 @@
     await section('a failure keeps the words',async()=>{
       await select(OLDER);await edit('the host refuses this');const posts=fx.claudePosts.length;fx.claudeRefuse=true;
       await tap(move);await until(()=>fx.claudePosts.length>posts,'the refused Send');await settle();await sleep(120);
-      record('a refused Send keeps the text in the box and says so ['+status()+']',box.value==='the host refuses this'&&/Host refused/.test(status())&&/draft kept/.test(status())&&el('status').dataset.error==='true');
+      record('a refused Send keeps the text in the box and says so in Status messages, ⋯ red and nothing popped up ['+status()+']',box.value==='the host refuses this'&&/Host refused/.test(status())&&
+        /draft kept/.test(status())&&el('status').dataset.error==='true'&&el('more').dataset.error==='true'&&!el('status').getClientRects().length&&!d.querySelector('.pane-toast'));
       record('the failed Send made one attempt and resent nothing',fx.claudePosts.length===posts+1);
-      fx.claudeRefuse=false;d.querySelector('.pane-toast-dismiss')?.click();await edit('');
+      fx.claudeRefuse=false;await edit('');
       await select(OLDER);await edit('first delivered, then refused');el('send').click();await until(()=>box.value==='','the Send to the older Manager');await settle();await sleep(60);
       const sent=fx.claudePosts.length;
       fx.claudeRefuse=true;await tap(move);await until(()=>fx.claudePosts.length>sent,'the refused move');await settle();await sleep(120);fx.claudeRefuse=false;
       const kept=api.drafts().list().filter(x=>x.text==='first delivered, then refused'&&x.mark==='failed');
       record('just-sent text refused at the current Manager stays on a chip of its own, marked, the box as it was',kept.length===1&&box.value==='');
-      api.drafts().remove(kept[0].id);await edit('');d.querySelector('.pane-toast-dismiss')?.click();
+      api.drafts().remove(kept[0].id);await edit('');
     });
 
     await section('going without words',async()=>{

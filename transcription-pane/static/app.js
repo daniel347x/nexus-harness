@@ -92,12 +92,12 @@ const ls = {
 //   id=opc-pane@paneStatusSubjects,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=One status line with an owner: a line set while a Send/control is uncertain names its subject, and the confirming receipt replaces it (resolveStatus) unless a newer line already did; uncertainty never sticks after the evidence arrives. A quiet line (a routine Refine/Send progress note, never an err) goes to the status line and Status messages without a toast (status-toast.js).,
+//   comment=One status line with an owner: a line set while a Send/control is uncertain names its subject, and the confirming receipt replaces it (resolveStatus) unless a newer line already did; uncertainty never sticks after the evidence arrives. Every line goes to the hidden status node and Status messages, never a pop-up (status-toast.js); an err line turns Status red until it is read. A quiet line (a routine Refine/Send progress note, never an err) keeps its data-toast mark.,
 // ]
 // `subject` ties an uncertain line to the operation it is about ('send:<uuid>', 'control:<id>').
 // Any newer line clears the tie, so evidence only ever replaces the line it is about.
-// `quiet` marks a routine Refine/Send progress note: Status messages, never a toast over the page (the text box shows a
-// Send's state instead: sendCue). An error is never quiet.
+// `quiet` marks a routine Refine/Send progress note (data-toast="quiet"). No line pops up, quiet or not: all go to Status
+// messages, and the text box shows a Send's state (sendCue). An error is never quiet.
 let statusSubject = null;
 function status(msg, kind = '', subject = null, quiet = false) {
   const el = $('status'); el.textContent = msg; el.className = 'status ' + kind; statusSubject = subject;

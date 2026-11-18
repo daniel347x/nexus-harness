@@ -28,9 +28,10 @@
   // A 📦 History session key (history_archive.SESSION_KEY): a Claude session or subagent, or an OpenCode ses_ id.
   const HISTORY_KEY = /^(?:claude:cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\/agent-[A-Za-z0-9_-]{1,256})?|opencode:ses_[A-Za-z0-9]{8,64})$/;
   const SIDEBAR_SECTIONS = 'pane_sidebar_sections';
-  // Sealing from the app: the seal entries this browser has already toasted (never twice, across reloads), newest kept;
-  // a toast only for this device's own press finished within SEAL_TOAST_FRESH seconds; trims start 7 days after a seal.
-  const SEAL_SEEN = 'pane_seal_seen', SEAL_SEEN_MAX = 400, SEAL_TOAST_FRESH = 15 * 60, SEAL_TRIM_MS = 7 * 86400000;
+  // Sealing from the app: the finished seal entries this browser has already seen (never twice, across reloads), newest
+  // kept; no seal ever toasts (the row's 🔒 is the feedback); trims start 7 days after a seal.
+  const SEAL_SEEN = 'pane_seal_seen', SEAL_SEEN_MAX = 400, SEAL_TRIM_MS = 7 * 86400000;
+  // A finished seal entry whose reply says it sealed: the seal ⋯ Unseal undoes, its cleared ★ included.
   const SEAL_UNDOABLE = new Set(['sealed', 'resealed', 'finished']);
   // The Show menu's sealing entries (live list; 📦 History keeps only its read-only 🔒 Sealed).
   const SEAL_FILTERS = Object.freeze({'seal:unfinished': '⏳ Not finished', 'seal:finished': '🔓 Finished, not sealed', 'seal:sealed': '🔒 Sealed'});
@@ -112,7 +113,7 @@
       showcase:{},
       bookmarks:{}, sessionNotes:{}, sessionNotesAvailable:null,
       cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
-      seals:{data:null,seen:new Set(storedList(SEAL_SEEN)),pending:new Set(),toasts:[],
+      seals:{data:null,seen:new Set(storedList(SEAL_SEEN)),pending:new Set(),
         scan:null,scanRows:new Map(),notes:new Map(),scanTried:undefined,scanBusy:false,scanAgain:false,scanError:null,showStarred:false,preview:null},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
@@ -1253,7 +1254,7 @@
     // its exact entries either way. No second store or JS grouping rule.
     async function changeProgramCards(action,cores,cleared=null) {
       if(state.archive || !marks)return;
-      const cards=state.cards,keys=cores.map(core=>'program:'+core),cardUndo=action==='restore' && cards.undo.includes(cleared); // not a seal's Undo
+      const cards=state.cards,keys=cores.map(core=>'program:'+core),cardUndo=action==='restore' && cards.undo.includes(cleared); // not ⋯ Unseal's ★
       for(const core of cores)cards.pending.add(core);paintProgramCards(true);
       try {
         if(action==='keep') {
@@ -1281,7 +1282,7 @@
       const undo=cardButton('Undo','program-card-undo-button',()=>{if(state.archive || cards.undoBusy)return;cards.undoBusy=true;undo.disabled=true;void changeProgramCards('restore',cleared.map(p=>p.core),cleared);});
       undo.disabled=cards.undoBusy;toast.append(element('span','Cleared '+cleared.length+' star'+(cleared.length===1?'':'s')),undo);toastStack().append(toast);
     }
-    // The one bottom-centre stack for the card Undo and the seal toasts, so they never cover each other.
+    // The one bottom-centre stack for the card Undo (seals never toast).
     function toastStack() {
       let stack=$('program-toasts');
       if(!stack){stack=element('div',undefined,'program-toasts');stack.id='program-toasts';doc.body.append(stack);}
@@ -1308,7 +1309,7 @@
     //   id=opc-pane@sealControl,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one seal control of a program: its row's ⋯ items (Seal / Seal again / Finish / Seal and accept when its card or scan row says finished / Unseal, withheld when the seal note is missing or archived; each button holds only its glyph and data-menu-label its words, which the menu prints once), its 📇 card's buttons (Seal & clear, or Accept it / Just stop it with Owed lines) and its line (🔒 marker without trims while ★, the A8/C8 seal-record rows, 🗄️ record archived, in a seal filter the status word · as of and Owed, Queued + Cancel or Sealing…, refusal rows with ✕). Presses are live only (never in 📦 History) and need the server's running queue.,
+    //   comment=The one seal control of a program: its row's ⋯ items (Seal / Seal again / Finish / Seal and accept when its card or scan row says finished / Unseal, withheld when the seal note is missing or archived, and the seal's only Undo: "Unseal and restore ★" when that seal cleared a ★ the program still lacks (sealUnseal); each button holds only its glyph and data-menu-label its words, which the menu prints once), its 📇 card's buttons (Seal & clear, or Accept it / Just stop it with Owed lines) and its line (🔒 marker without trims while ★, the A8/C8 seal-record rows, 🗄️ record archived, in a seal filter the status word · as of and Owed, Queued + Cancel or Sealing…, refusal rows with ✕). Presses are live only (never in 📦 History) and need the server's running queue.,
     // ]
     function sealControl(core,place,program=state.cards.byCore.get(core),inList=false) {
       // Presses need the live list and a running server queue; the marker shows either way.
@@ -1324,13 +1325,14 @@
         if(place==='menu')button.dataset.menuLabel=words;if(place==='card')button.dataset.cardAction=cls;if(title)button.title=title;return button;
       };
       const seal=(outcome,clear=false)=>()=>void sealPost({action:'seal',via:SEAL_VIA,items:[{core,outcome,clear_star:clear}]},[core]);
-      const unseal=()=>void sealPost({action:'unseal',via:SEAL_VIA,cores:[core]},[core]);
       if(place==='menu') {
         if(!live || facts.active)return [];
         if(facts.sealed) {
           if(note?.state==='lost')return [press('🔒 Seal again','program-seal',seal('stopped'),'Its seal record was lost with the archived program: seal it again, with a new record')];
           if(note?.state==='missing' || note?.note_archived)return []; // Ask a Manager, or it can't be unsealed: its line says which
-          return [press('🔓 Unseal','program-unseal',unseal,'Reopen this program: it can be resumed again, and its conversations no longer trim')];
+          const star=sealClearedStar(core);
+          return [press(star?'🔓 Unseal and restore ★':'🔓 Unseal','program-unseal',()=>void sealUnseal(core,star),
+            'Reopen this program: it can be resumed again, and its conversations no longer trim'+(star?'. The ★ its seal cleared comes back.':''))];
         }
         if(row?.finish)return [press('Finish','program-seal',seal('auto'),'Sealed in Workflowy, but the seal index has no line for it: finish that seal')];
         return [press(facts.reopened?'🔒 Seal again':'🔒 Seal','program-seal',seal('stopped'),'Seal it as stopped (no verdict): its legs stop, and its live conversations trim from 7 days on'),
@@ -1386,26 +1388,25 @@
       finally {for(const core of cores)seals.pending.delete(core);sealRepaint();}
     }
     function sealRepaint() {paintProgramCards(true);inventory();}
-    // The seals block (cards answer or a seal POST): keep it, toast this device's newly finished presses once (a Seal all
-    // once, when all of it has finished), re-read stars a seal cleared, and refresh the paused bar. A server without the
-    // block shows no seal control.
+    // The seals block (cards answer or a seal POST): keep it, re-read stars once a newly finished seal cleared one, and
+    // refresh the paused bar. No seal ever toasts: the row's own Queued / Sealing… / 🔒 line is the feedback, and ⋯ Unseal
+    // is the Undo (sealUnseal). A server without the block shows no seal control.
     function sealUpdate(block) {
       const seals=state.seals;
       if(!block || !block.sealed || typeof block.sealed!=='object' || !Array.isArray(block.reopened)){seals.data=null;paintSealPaused();return;}
       seals.data={sealed:block.sealed,reopened:block.reopened,queue:block.queue || null}; // null: the server's queue isn't running
-      const entries=seals.data.queue?.entries || [],open=e=>e.state==='queued' || e.state==='running',now=Date.now()/1000,fresh=new Map();let stars=false;
+      const entries=seals.data.queue?.entries || [],open=e=>e.state==='queued' || e.state==='running';let stars=false,fresh=false;
       for(const e of entries) {
         if(open(e) || seals.seen.has(e.id) || e.batch && entries.some(x=>x.batch===e.batch && open(x)))continue;
-        seals.seen.add(e.id);
+        seals.seen.add(e.id);fresh=true;
         if(e.state==='done' && e.reply?.star)stars=true;
-        if(e.state==='done' && e.via===SEAL_VIA && now-(e.ended_at || 0)<SEAL_TOAST_FRESH)fresh.set(e.batch || e.id,[...(fresh.get(e.batch || e.id) || []),e]);
       }
       if(seals.seen.size>SEAL_SEEN_MAX)seals.seen=new Set([...seals.seen].slice(-SEAL_SEEN_MAX));
-      if(fresh.size){storeList(SEAL_SEEN,[...seals.seen]);for(const [key,done] of fresh)seals.toasts.push(sealToast(key,done));}
+      if(fresh)storeList(SEAL_SEEN,[...seals.seen]);
       if(stars)void loadStars();
       // A newer status scan finished on the server: read it once (a failed read waits for the next newer scan).
       if(block.scan_as_of && block.scan_as_of!==seals.scanTried && !seals.scanBusy){seals.scanTried=block.scan_as_of;void loadSealScan();}
-      paintSealPaused();paintSealToasts();
+      paintSealPaused();
     }
     // @beacon[
     //   id=opc-pane@loadSealScan,
@@ -1511,50 +1512,22 @@
       box.append(head);const line=sealControl(row.core,'line',undefined,true);if(line)box.append(line);
       return box;
     }
-    // One toast's words: Sealed (stopped) · trims in 7 days (with Undo), Unsealed (the reply's own words), or a Seal all's count.
-    function sealToast(key,done) {
-      const reply=e=>e.reply || {},first=done[0],undoable=done.filter(e=>e.action==='seal' && SEAL_UNDOABLE.has(reply(e).result));
-      const name=state.cards.byCore.get(first.core)?.title || state.tree?.programs?.find(p=>p.core===first.core)?.title || first.core;
-      if(first.action==='reopen')return {key,name:done.length===1?name:'',text:done.length===1?reply(first).message || 'Unsealed':'Unsealed '+done.length,undo:[]};
-      if(!undoable.length)return {key,name:done.length===1?name:'',text:done.length===1?first.message || reply(first).message || 'Already sealed':done.length+' already sealed',undo:[]};
-      const outcome=e=>reply(e).outcome || e.outcome,count=what=>undoable.filter(e=>outcome(e)===what).length;
-      // A program ★ the seal left in place holds trimming: kept while ★, not "trims in 7 days".
-      const kept=undoable.filter(e=>!reply(e).star && Object.hasOwn(state.stars,'program:'+e.core)).length;
-      const trims=kept===undoable.length?'kept while ★':'trims in 7 days'+(kept?' · '+kept+' kept while ★':'');
-      const text=done.length===1?'Sealed ('+outcome(first)+') · '+trims:
-        'Sealed '+undoable.length+' ('+[['completed',count('completed')],['stopped',count('stopped')]].filter(([,n])=>n).map(([w,n])=>n+' '+w).join(', ')+') · '+trims;
-      // An unfinished program (no Result or scan saying done) may have legs still to come: say what the seal does to them.
-      const more=done.length===1 && outcome(first)==='stopped' && state.cards.byCore.get(first.core)?.result?.state!=='done' &&
-        !state.seals.scanRows.get(first.core)?.finished?'If it has more legs, they won’t start until you Unseal.':'';
-      return {key,name:done.length===1?name:'',text,more,undo:undoable};
-    }
-    // Undo: Unseal what the toast sealed (behind a seal still running), then put back each star the seal cleared.
-    async function sealUndo(toast) {
-      if(state.archive || toast.busy)return;
-      toast.busy=true;paintSealToasts();
-      const cores=toast.undo.map(e=>e.core),answer=await sealPost({action:'unseal',via:SEAL_VIA,cores},cores);
-      if(answer) {
-        state.seals.toasts=state.seals.toasts.filter(t=>t!==toast);
-        const cleared=toast.undo.filter(e=>e.reply?.star?.entry).map(e=>({...e.reply.star.entry,core:e.core}));
-        if(cleared.length)await changeProgramCards('restore',cleared.map(p=>p.core),cleared);
-      } else toast.busy=false;
-      paintSealToasts();
-    }
-    // Rebuilt only when the toasts change, so the ten-second answer never replaces an Undo under a finger.
-    function paintSealToasts() {
-      const stack=toastStack(),toasts=state.archive?[]:state.seals.toasts,shown=JSON.stringify(toasts.map(t=>[t.key,!!t.busy]));
-      if(stack.dataset.seals===shown)return;stack.dataset.seals=shown;
-      for(const node of stack.querySelectorAll('.program-seal-toast'))node.remove();
-      for(const toast of toasts) {
-        const node=element('div',undefined,'program-seal-toast');node.setAttribute('role','status');node.dataset.toast=toast.key;
-        if(toast.name)node.append(element('span',toast.name,'program-seal-toast-name'));
-        node.append(element('span',toast.text,'program-seal-toast-text'));
-        if(toast.undo.length){const undo=cardButton('Undo','program-seal-undo',()=>void sealUndo(toast));undo.disabled=!!toast.busy;node.append(undo);}
-        const close=cardButton('✕','program-seal-toast-close',()=>{state.seals.toasts=state.seals.toasts.filter(t=>t!==toast);paintSealToasts();});
-        close.setAttribute('aria-label','Close');node.append(close);
-        if(toast.more)node.append(element('span',toast.more,'program-seal-toast-more'));
-        stack.insertBefore(node,$('program-card-undo'));
+    // The ★ entry this program's newest seal cleared, from its finished queue entry (the queue keeps its last 400), while the
+    // program has no ★ now; null when it cleared none, or an unseal finished after it. What ⋯ Unseal puts back.
+    function sealClearedStar(core) {
+      if(Object.hasOwn(state.stars,'program:'+core))return null;
+      for(const e of [...(state.seals.data?.queue?.entries || [])].reverse()) {
+        if(e.core!==core || e.state!=='done')continue;
+        if(e.action==='reopen')return null;
+        if(e.action==='seal' && SEAL_UNDOABLE.has(e.reply?.result))return e.reply?.star?.entry?{...e.reply.star.entry,core}:null;
       }
+      return null;
+    }
+    // ⋯ Unseal, the seal's only Undo now that no seal toasts: the unseal through the queue, then, once it is saved, the ★
+    // the seal cleared (sealClearedStar, read when the menu was built) restored through the card route.
+    async function sealUnseal(core,star) {
+      const answer=await sealPost({action:'unseal',via:SEAL_VIA,cores:[core]},[core]);
+      if(answer && star && !Object.hasOwn(state.stars,'program:'+core))await changeProgramCards('restore',[core],[star]);
     }
     // The queue's pause (an account refusal, two deadlines, the seals Dock unwritable): its own words and Resume.
     function sealPausedBar() {
@@ -4534,7 +4507,7 @@
     //   id=opc-pane@useSource,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The ONE live/History source switch freezes also-live identities supersedes reads and clears row/detail caches and open menus/cards. History shares session stars, session notes and bookmarks but keeps program stars Undo Pinned-only seal toasts/paused bar the ⏳/🔓 seal filters (History keeps its read-only 🔒 Sealed) and cards live-only/read-only; marks and local cards refresh without live reads. Conversation/Send unchanged.,
+    //   comment=The ONE live/History source switch freezes also-live identities supersedes reads and clears row/detail caches and open menus/cards. History shares session stars, session notes and bookmarks but keeps program stars Undo Pinned-only the seal paused bar the ⏳/🔓 seal filters (History keeps its read-only 🔒 Sealed) and cards live-only/read-only; marks and local cards refresh without live reads. Conversation/Send unchanged.,
     // ]
     function useSource(history) {
       closeActionMenu();closeProgramCards();
@@ -4554,7 +4527,7 @@
       // 📦 History keeps only its read-only 🔒 Sealed of the seal filters.
       for(const value of ['seal:unfinished','seal:finished']){const option=$('sessions-role').querySelector('option[value="'+value+'"]');if(option){option.hidden=!!history;option.disabled=!!history;}}
       state.seals.preview=null;
-      paintCardUndo();paintSealToasts();paintSealPaused();favoritesLabel();
+      paintCardUndo();paintSealPaused();favoritesLabel();
       paintHostLoad(null);
       const native=$('sessions-native-history');if(native)native.hidden=!!history; // unmanaged transcripts of the live stores only
       inventory();sidebarFreshness();

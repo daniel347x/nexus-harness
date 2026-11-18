@@ -6,12 +6,12 @@
 // acknowledgement, queued, delivered) popped a toast over the conversation Dan was reading. They now go only to the status
 // node and Status messages, and the text box itself shows a Send on its way (data-send-state="sending": light dashes along
 // its inner bottom edge) until the Manager's acknowledgement or a busy Manager's queued steer, then "delivered" (a green edge)
-// a moment, then nothing; errors and anything Dan must act on still toast. The costly-thinking reminder (xhigh/max) goes the
-// way of the line it sits beneath: quiet under a Refined or Send note, in an error's toast. The draft's colour ring and its refining pulse are
-// never touched. The actual m.html/m.css/m.js with drafts.js/drafts.css and status-toast.js/.css at Dan's 428×751; the Claude
-// host, OpenCode and the Refine provider are inert fixtures (each provider call held until answered). Every toast shown is
-// recorded by an observer on the toast itself. The code before this rule fails: its routine notes toast and the box has no
-// data-send-state.
+// a moment, then nothing. Since 2026-11-18 nothing pops up at all (Dan: "there's never been a pop-up that's been useful"):
+// errors and anything Dan must act on go to Status messages too, and turn the ⋯ that holds it red until it is read. The
+// costly-thinking reminder (xhigh/max) is logged with the line it sits beneath. The draft's colour ring and its refining pulse
+// are never touched. The actual m.html/m.css/m.js with drafts.js/drafts.css and status-toast.js/.css at Dan's 428×751; the
+// Claude host, OpenCode and the Refine provider are inert fixtures (each provider call held until answered). Any pop-up
+// (the held note rendered, or a toast element) is recorded by an observer on the status node: there must be none.
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what,n=240)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw Error(what+' did not settle');};
@@ -123,10 +123,10 @@
     const chip=key=>el('managers').querySelector('[data-execution-id="'+key+'"]');
     await until(()=>el('managers').children.length===2,'two Manager chips');
     chip(A.executionId).click();await until(()=>api.state.target?.executionId===A.executionId&&el('messages').querySelectorAll('article').length>=6,'Manager A');
-    // Every toast the page shows, as Dan would see it; every Send state the box wears.
-    const toast=d.querySelector('.pane-toast');
-    new w.MutationObserver(()=>{if(toast.dataset.visible==='true')fx.toasts.push({text:el('status').textContent,error:toast.dataset.error==='true'});})
-      .observe(toast,{attributes:true,attributeFilter:['data-visible']});
+    // Any pop-up the page shows, as Dan would see it (there must be none); every Send state the box wears.
+    const holder=d.querySelector('.pane-status-holder');
+    new w.MutationObserver(()=>{if(el('status').getClientRects().length||d.querySelector('.pane-toast'))fx.toasts.push({text:el('status').textContent});})
+      .observe(el('status'),{childList:true,subtree:true,characterData:true,attributes:true});
     new w.MutationObserver(()=>fx.states.push(box.dataset.sendState||'')).observe(box,{attributes:true,attributeFilter:['data-send-state']});
     const edit=async text=>{box.value=text;box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));await sleep(30);};
     const status=()=>el('status').textContent;
@@ -135,6 +135,9 @@
     const answer=(call,text)=>call.resolve({text,cost:0.001,estimated:true,cache:{read:0,write:0}});
     const ras=async(mode='refine')=>{el('refine-send').click();await until(()=>!el('ras-menu').hidden,'the RA&S choices');el(mode==='refine'?'ras-refine':'ras-break').click();};
     const logged=()=>[...d.querySelectorAll('.pane-status-log .pane-status-entry')].map(n=>n.textContent);
+    // Errors as Status messages keeps them, ⋯ red until read, and reading it (⋯ → Status messages, then Close).
+    const errors=()=>logged().filter(t=>t.includes('Error · ')),unread=()=>el('more').dataset.error==='true';
+    const readLog=()=>{el('more').click();el('status-history').click();d.querySelector('.pane-status-log header button').click();};
     const cs=()=>w.getComputedStyle(box);
     // The ring: the box's border colour and box-shadow (drafts.css), its draft colour and name; the geometry the keyboard shell relies on.
     const ring=()=>({draft:box.dataset.draftColor,color:box.style.getPropertyValue('--dr-box'),border:cs().borderTopColor,shadow:cs().boxShadow});
@@ -143,7 +146,7 @@
     const sameRing=(a,b)=>a.draft===b.draft&&a.color===b.color&&a.border===b.border&&a.shadow===b.shadow;
     const band=()=>cs().backgroundImage;
     const chipMark=()=>d.querySelector('.dr-chip[aria-pressed="true"]')?.dataset.mark;
-    record('actual /m markup with drafts and the status-toast module at 428×751',innerWidth===428&&innerHeight===751&&app.length>1000&&!!d.querySelector('#m-drafts .dr-chip')&&!!toast);
+    record('actual /m markup with drafts and the status-toast module at 428×751',innerWidth===428&&innerHeight===751&&app.length>1000&&!!d.querySelector('#m-drafts .dr-chip')&&!!holder&&holder.contains(el('status')));
 
     await section('Refine',async()=>{
       fx.toasts.length=0;await edit('um so the release, uh, is on friday');const n=fx.calls.length;el('refine').click();const c=await held(n+1);
@@ -201,7 +204,7 @@
       record('its ACK: delivered on the box, this draft’s text and pulse untouched, no toast',box.value==='second thread, dictating'&&box.dataset.draftRefining==='true'&&
         cs().animationName==='dr-box-pulse'&&fx.toasts.length===0);
       el('refine').click();await settle();await sleep(150);
-      record('its own Refine cancelled: that one still toasts (text kept), as before ['+JSON.stringify(fx.toasts.at(-1))+']',fx.toasts.some(t=>/Refine cancelled; text kept\./.test(t.text)));
+      record('its own Refine cancelled: in Status messages (text kept), no pop-up',logged().some(t=>/Refine cancelled; text kept\./.test(t))&&fx.toasts.length===0);
       await until(()=>!box.dataset.sendState,'the cue ending',200);await edit('');await sleep(100);
     });
 
@@ -235,26 +238,28 @@
       fx.toasts.length=0;fx.claudeRefuse=true;await edit('refuse this at max');const refused=fx.claudePosts.length;n=fx.calls.length;
       await ras('refine');answer(await held(n+1),'Refuse this at max.');await until(()=>fx.claudePosts.length===refused+1,'the refused RA&S Send');await settle();await sleep(200);
       fx.claudeRefuse=false;
-      record('beneath an error it still shows, in that error’s toast, sticky and red ['+status()+' · '+JSON.stringify(fx.toasts.at(-1))+']',/^Host refused: /.test(status())&&warn()===max&&
-        toast.dataset.visible==='true'&&toast.dataset.error==='true'&&fx.toasts.some(t=>t.error&&/^Host refused: /.test(t.text)));
-      d.querySelector('.pane-toast-dismiss').click();api.state.config.delete('refine_think_level');await edit('');
+      record('beneath an error it is logged with that error, which turns ⋯ red; nothing pops up ['+status()+' · '+JSON.stringify(errors().at(-1))+']',/^Host refused: /.test(status())&&warn()===max&&
+        unread()&&errors().some(t=>/Error · Host refused: [^]*Reminder: you are currently set to max/.test(t))&&fx.toasts.length===0);
+      readLog();api.state.config.delete('refine_think_level');await edit('');
     });
 
-    await section('errors still toast',async()=>{
-      fx.toasts.length=0;await edit('');await ras('refine');await settle();await sleep(150);
-      record('RA&S on an empty box: its stop is an error toast, the box shows no Send ['+JSON.stringify(fx.toasts)+']',
-        fx.toasts.some(t=>t.error&&t.text==='Refine & Send stopped · Nothing to Refine. Nothing sent.')&&!box.dataset.sendState);
-      d.querySelector('.pane-toast-dismiss').click();fx.toasts.length=0;fx.claudeRefuse=true;await edit('refuse this one');let posts=fx.claudePosts.length;
+    await section('errors turn ⋯ red, no pop-up',async()=>{
+      fx.toasts.length=0;let seen=errors().length;await edit('');await ras('refine');await settle();await sleep(150);
+      record('RA&S on an empty box: its stop is an error in Status messages and ⋯ turns red; the box shows no Send ['+JSON.stringify(errors().slice(seen))+']',
+        errors().slice(seen).some(t=>t.includes('Error · Refine & Send stopped · Nothing to Refine. Nothing sent.'))&&unread()&&!box.dataset.sendState&&fx.toasts.length===0);
+      readLog();record('reading Status messages clears the red ⋯',!unread());
+      seen=errors().length;fx.claudeRefuse=true;await edit('refuse this one');let posts=fx.claudePosts.length;
       el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the refused Send');await settle();await sleep(150);fx.claudeRefuse=false;
-      record('a refused Send: an error toast, the text kept, no band ['+JSON.stringify(fx.toasts)+']',fx.toasts.some(t=>t.error&&/^Host refused: /.test(t.text))&&
-        box.value==='refuse this one'&&!box.dataset.sendState&&!el('send').disabled);
-      d.querySelector('.pane-toast-dismiss').click();fx.toasts.length=0;fx.claudeLose=true;posts=fx.claudePosts.length;
+      record('a refused Send: an error in Status messages, ⋯ red, the text kept, no band, no pop-up ['+JSON.stringify(errors().slice(seen))+']',errors().slice(seen).some(t=>/Error · Host refused: /.test(t))&&
+        unread()&&box.value==='refuse this one'&&!box.dataset.sendState&&!el('send').disabled&&fx.toasts.length===0);
+      readLog();seen=errors().length;fx.claudeLose=true;posts=fx.claudePosts.length;
       el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the uncertain Send');await settle();await sleep(150);fx.claudeLose=false;
-      record('a lost reply: the uncertainty is an error toast, and the box keeps saying it is on its way (its receipt is still awaited) ['+JSON.stringify(fx.toasts)+']',
-        fx.toasts.some(t=>t.error&&/Reply uncertain; querying same UUID only/.test(t.text))&&box.dataset.sendState==='sending');
+      record('a lost reply: the uncertainty is an error in Status messages with ⋯ red, and the box keeps saying it is on its way (its receipt is still awaited) ['+JSON.stringify(errors().slice(seen))+']',
+        errors().slice(seen).some(t=>/Reply uncertain; querying same UUID only/.test(t))&&unread()&&box.dataset.sendState==='sending'&&fx.toasts.length===0);
       const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
       fx.toasts.length=0;await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','the delivered cue after the lost reply');
-      record('its receipt found: delivered on the box, and that evidence raises no toast',fx.toasts.length===0&&box.value==='');
+      record('its receipt found: delivered on the box, and that evidence pops nothing up (⋯ stays red until read)',fx.toasts.length===0&&box.value===''&&unread());
+      readLog();
       await until(()=>!box.dataset.sendState,'the cue ending',200);
     });
 

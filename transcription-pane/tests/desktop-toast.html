@@ -2,10 +2,11 @@
 <style>html,body{margin:0;background:#0b0d12}iframe{display:block;width:1400px;height:1000px;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
 <iframe id="pane" title="Actual desktop editor markup"></iframe><pre id="results">running…</pre>
 <script>
-// The desktop editor's status line used to hold a row in the header; it is now the shared zero-layout toast, with the
-// header's Status button opening the page-local log. This mounts the ACTUAL index.html and status-toast.js/.css (no app.js
-// is needed to own the status node: its text/class authority is the same, and app.js's subjects/resolveStatus are covered
-// by status-toast.test.cjs). Runs through the real-time CDP driver (run_tap_browser.cjs) so the 3 s/error timing is real.
+// The desktop editor's status line used to hold a row in the header, then a toast at the upper left; since 2026-11-18 it pops
+// up nothing at all (Dan: "there's never been a pop-up that's been useful"): the node is held out of the page, every note goes
+// to the header Status button's page-local log, and an unread error turns Status red. This mounts the ACTUAL index.html and
+// status-toast.js/.css (no app.js is needed to own the status node: its text/class authority is the same, and app.js's
+// subjects/resolveStatus are covered by status-toast.test.cjs). Runs through the real-time CDP driver (run_tap_browser.cjs).
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -20,47 +21,44 @@
       .replace('</body>',()=>[mock,toastJs].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);await sleep(200);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id),rect=n=>n.getBoundingClientRect();
-    const statusNode=el('status'),toast=d.querySelector('.pane-toast'),log=d.querySelector('.pane-status-log'),history=el('status-history');
-    await until(()=>toast&&log&&statusNode&&toast.contains(statusNode),'the status-toast module');
-    const overlaps=(a,b)=>!(a.right<=b.left+.5||a.left>=b.right-.5||a.bottom<=b.top+.5||a.top>=b.bottom-.5);
-    const geo=()=>['transcript','refine-btn','send-btn','pane-layout'].map(id=>{const r=rect(el(id));
+    const statusNode=el('status'),holder=d.querySelector('.pane-status-holder'),log=d.querySelector('.pane-status-log'),history=el('status-history');
+    await until(()=>holder&&log&&statusNode&&holder.contains(statusNode),'the status-toast module');
+    const geo=()=>['transcript','refine-btn','send-btn','pane-layout','status-history'].map(id=>{const r=rect(el(id));
       return [Math.round(r.top),Math.round(r.height),Math.round(r.left),Math.round(r.right)].join(',');}).join('|');
+    // A pop-up would be the held status note rendered anywhere, or any toast element: none may be shown.
+    const popups=()=>[holder,...holder.querySelectorAll('*')].filter(n=>n.getClientRects().length).length+d.querySelectorAll('.pane-toast').length;
     const setStatus=async(text,kind)=>{statusNode.textContent=text;statusNode.className='status '+kind;await sleep(120);};
-    check('actual index.html: the status owner is moved out of the header into the shared fixed toast, with its Status button',!!toast&&toast.contains(statusNode)&&
-      w.getComputedStyle(toast).position==='fixed'&&!d.querySelector('header').contains(statusNode)&&!!history);
+    check('actual index.html: the status owner is moved out of the header into a hidden holder, with its Status button',holder.contains(statusNode)&&
+      w.getComputedStyle(holder).display==='none'&&!d.querySelector('header').contains(statusNode)&&!!history&&!d.querySelector('.pane-toast'));
     const before=geo();
     const success='Delivered · exact replay acknowledgement; the full original is retained.';
     await setStatus(success,'ok');
-    const tr=rect(el('transcript')),sb=rect(el('send-btn')),tb=rect(toast);
-    check('a desktop success note shows as a toast over the page, never over the dictation or its actions, and moves no editor geometry',
-      toast.dataset.visible==='true'&&toast.dataset.error==='false'&&statusNode.textContent===success&&
-      tb.top>=0&&tb.bottom<=w.innerHeight&&!overlaps(tb,tr)&&!overlaps(tb,sb)&&geo()===before);
-    await sleep(3250);
-    check('a desktop success/progress note fades after about three seconds; the transcript and actions stayed exactly put and the full text is kept',
-      toast.dataset.visible==='false'&&statusNode.textContent===success&&geo()===before);
+    check('a success note pops nothing up and moves no geometry; the node keeps its text',statusNode.getClientRects().length===0&&popups()===0&&
+      statusNode.textContent===success&&geo()===before&&history.dataset.error!=='true');
+    const switching='Current Manager reselected here · generation 4 · draft retained';
+    await setStatus(switching,'');
+    check('a Manager switch note pops nothing over the Programs button (the upper left) either',statusNode.getClientRects().length===0&&popups()===0&&geo()===before);
     const failure='Send refused: the host is holding settings; the full original is retained.';
     await setStatus(failure,'err');
-    check('a desktop .err failure is visibly an error and stays a toast, taking no layout',toast.dataset.visible==='true'&&toast.dataset.error==='true'&&
-      w.getComputedStyle(toast).borderTopColor==='rgb(255, 129, 120)'&&geo()===before);
-    await sleep(3250);
-    check('the .err stays after three seconds (only success/progress fades) and the editor geometry is untouched',
-      toast.dataset.visible==='true'&&toast.dataset.error==='true'&&statusNode.textContent===failure&&geo()===before);
+    check('a .err failure pops nothing up, and turns the header Status button red, covering nothing',statusNode.getClientRects().length===0&&popups()===0&&
+      history.dataset.error==='true'&&w.getComputedStyle(history).color==='rgb(255, 159, 149)'&&geo()===before);
+    await setStatus('Settings re-checked: claude-opus-5-5 · thinking high','ok');await sleep(3250);
+    check('the red mark stays through later notes (unread) and nothing has appeared',history.dataset.error==='true'&&popups()===0&&geo()===before);
     history.click();await sleep(80);
     const entries=[...log.querySelectorAll('.pane-status-entry')].map(n=>n.textContent);
-    check('the header Status button opens the page-local log with the full success and error notes ['+entries.length+' notes]',
-      !log.hidden&&entries.some(n=>n.includes(success))&&entries.some(n=>n.includes('Error · '+failure))&&geo()===before);
+    check('the header Status button opens the page-local log with every note, and opening it reads the error ['+entries.length+' notes]',
+      !log.hidden&&entries.some(n=>n.includes(success))&&entries.some(n=>n.includes(switching))&&entries.some(n=>n.includes('Error · '+failure))&&history.dataset.error==='false');
     log.querySelector('header button').click();statusNode.textContent='';statusNode.className='status';
-    check('the same status node, its text and its class authority survived every toast (app.js subjects/resolveStatus are its own)',el('status')===statusNode&&
-      toast.contains(statusNode)&&statusNode.className==='status'&&statusNode.textContent==='');
-    // A routine Send/Refine note, as app.js status(…, quiet) writes it: the status line and the log, never a toast.
-    let shown=0;new w.MutationObserver(()=>{if(toast.dataset.visible==='true')shown++;}).observe(toast,{attributes:true,attributeFilter:['data-visible']});
+    check('the same status node, its text and its class authority survived (app.js subjects/resolveStatus are its own)',el('status')===statusNode&&
+      holder.contains(statusNode)&&statusNode.className==='status'&&statusNode.textContent===''&&log.hidden);
+    // A routine Send/Refine note, as app.js status(…, quiet) writes it: the log, nothing shown.
     const routine='Manager Send receipt: durably accepted; draft kept until exact replay ACK';
     statusNode.dataset.toast='quiet';await setStatus(routine,'ok');
-    check('a quiet routine note (data-toast="quiet") stays in the status node and goes to the log, and no toast shows',
-      shown===0&&toast.dataset.visible==='false'&&statusNode.textContent===routine&&[...log.querySelectorAll('.pane-status-entry')].some(n=>n.textContent.includes(routine)));
+    check('a quiet routine note (data-toast="quiet") stays in the status node and goes to the log, nothing shown',
+      popups()===0&&statusNode.textContent===routine&&[...log.querySelectorAll('.pane-status-entry')].some(n=>n.textContent.includes(routine)));
     statusNode.dataset.toast='';await setStatus('Manager Send not submitted: refused · draft retained','err');
-    check('an error after it still toasts, sticky and red',shown===1&&toast.dataset.visible==='true'&&toast.dataset.error==='true');
-    toast.querySelector('.pane-toast-dismiss').click();statusNode.textContent='';statusNode.className='status';
+    check('an error after it marks Status red and still pops nothing',popups()===0&&history.dataset.error==='true');
+    history.click();await sleep(40);log.querySelector('header button').click();statusNode.textContent='';statusNode.className='status';
     // The box's Send band on the actual #transcript, with the draft ring as app.js paints it (drafts.css).
     const box=el('transcript'),cs=()=>w.getComputedStyle(box);
     box.style.setProperty('--dr-box','#22c7e8');box.dataset.draftColor='cyan';await sleep(400);
