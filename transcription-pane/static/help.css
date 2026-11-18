@@ -78,8 +78,8 @@
 .opc-help-overlay [data-cat="ask"] { --c: #4fd0e0; }
 .opc-help-overlay [data-cat="boom"] { --c: #e6c65c; }
 .opc-help-overlay [data-cat="steer"] { --c: #5cc8bb; }
-/* The Seat allocator tab's categories: stated once, stated per program, a correction, a question that changes nothing,
-   a layer, a format, a command. */
+/* The allocator tab's categories: your words, the reading (code), the allocator's judgment, what reaches a program,
+   the machine and its record, a page, a command. */
 .opc-help-overlay [data-cat="al-once"] { --c: #6fb1ff; }
 .opc-help-overlay [data-cat="al-program"] { --c: #5fd39a; }
 .opc-help-overlay [data-cat="al-correct"] { --c: #f5a55c; }
@@ -194,6 +194,11 @@
 .opc-help-gloss-none { color: var(--h-faint); }
 .opc-help-term { border-bottom: 1px dotted var(--h-faint); cursor: help; }
 .opc-help-term:hover { border-bottom-color: var(--h-accent); }
+/* A link to another section, or to one entry in it ({{id|words}} in the content): underlined solid where a term is
+   dotted, and an arrow that says it goes somewhere. */
+.opc-help-go { color: var(--h-accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
+.opc-help-go::after { content: "\2009→"; display: inline-block; text-decoration: none; }
+.opc-help-go:hover { color: #fff; }
 .opc-help-tip { position: fixed; z-index: 4; max-width: min(440px, calc(100vw - 12px)); padding: 8px 12px 9px; border: 1px solid #56627a; border-radius: 8px; background: #0f141c;
   font-size: 13.5px; line-height: 1.45; box-shadow: 0 8px 26px rgba(0, 0, 0, .6); pointer-events: none; }
 .opc-help-tip b { display: block; margin-bottom: 2px; color: var(--h-accent); }

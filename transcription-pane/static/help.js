@@ -6,6 +6,7 @@
 // whose expandable rows repeat that tab's three columns; in a tab that asks for it, a row of chips that jump to the
 // section's group headings) and the Glossary. The content is data (help-content.js,
 // window.opcHelpContent); this file only renders it, so a new entry, section, tab or term is a content edit, not code.
+// A link in the text ({{id|words}}) opens another section, or one entry in it, in whichever tab holds it.
 // Escape, Close or the backdrop closes it.
 const managerHelp = (() => {
   const GLANCE_KEY = 'pane_help_glance_v1';
@@ -24,8 +25,13 @@ const managerHelp = (() => {
     return terms;
   }
 
-  // `code`, **bold**, *italic* and [[term]] (or [[term|shown]]: a Glossary term, defined on hover or tap) on escaped text:
-  // the content's only markup. Code spans are set aside first, so bold may wrap one and an asterisk inside one stays literal.
+  // A section by its id, in whichever tab holds it (ids are unique across tabs).
+  const sectionById = id => (content().tabs || []).flatMap(tab => tab.sections || []).find(sec => sec.id === id);
+
+  // `code`, **bold**, *italic*, [[term]] (or [[term|shown]]: a Glossary term, defined on hover or tap) and {{id|shown}}
+  // (or {{id/entry|shown}}: a link to that section, or to one entry in it; without `shown`, the section's title) on
+  // escaped text: the content's only markup. Code spans are set aside first, so bold may wrap one and an asterisk inside
+  // one stays literal. A link to a section that does not exist is plain text (tests/help-modal.html fails it).
   function inline(text) {
     const codes = [], code = s => s.replace(/\u0000(\d+)\u0000/g, (_, n) => `<code>${codes[n]}</code>`);
     return code(esc(text)
@@ -33,6 +39,10 @@ const managerHelp = (() => {
       .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, key, shown) => {
         const name = plain(key.replace(/\u0000(\d+)\u0000/g, (__, n) => codes[n]).replace(/&(amp|lt|gt|quot);/g, (__, c) => ({amp: '&', lt: '<', gt: '>', quot: '"'}[c])));
         return glossary().has(name) ? `<span class="opc-help-term" data-term="${esc(name)}">${shown || key}</span>` : shown || key;
+      })
+      .replace(/\{\{([\w-]+)(?:\/([\w-]+))?(?:\|([^}]+))?\}\}/g, (_, id, item, shown) => {
+        const sec = sectionById(id);
+        return sec ? `<a class="opc-help-go" href="#" data-go="${id}"${item ? ` data-entry="${item}"` : ''}>${shown || esc(sec.title)}</a>` : shown || id;
       })
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/\*([^*\s][^*]*)\*/g, '<em>$1</em>'));
   }
@@ -398,10 +408,15 @@ const managerHelp = (() => {
     tip = overlay.appendChild(el('div', 'opc-help-tip'));
     tip.setAttribute('role', 'tooltip');
     tip.hidden = true;
-    // A tap on a term shows its definition and never folds the row it sits in; a tap anywhere else puts it away.
+    // A tap on a term shows its definition and never folds the row it sits in; a tap on a link opens its section (and
+    // entry) the same way, never following its href; a tap anywhere else puts a definition away.
     overlay.addEventListener('click', e => {
-      const term = e.target.closest('.opc-help-term');
-      if (term) {
+      const term = e.target.closest('.opc-help-term'), go = e.target.closest('.opc-help-go');
+      if (go) {
+        e.preventDefault();
+        hideTip();
+        showSection(go.dataset.go, go.dataset.entry);
+      } else if (term) {
         e.preventDefault();
         if (pinned === term) hideTip(); else showTip(term, true);
       } else {
