@@ -20,7 +20,7 @@
     const [html,css,draftsCss,...scripts]=await Promise.all(['m.html','m.css','drafts.css','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
-      'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','drafts.js'].map(read));
+      'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','edit-records.js','drafts.js'].map(read));
     const app=appPath?await (await fetch(appPath)).text():await read('m.js'),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const uuid='55555555-5555-4555-8555-555555555555',other='66666666-6666-4666-8666-666666666666';
     const fx=window.sendFixture={errors:[],requests:[],unknown:[],calls:[],posts:[],receipts:new Map(),total:300,tail:100,epoch:'epoch-1',gen:1,extra:new Map(),
