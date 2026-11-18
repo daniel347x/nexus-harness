@@ -43,7 +43,7 @@ def _get_json(url: str, headers: dict) -> Any:
     from oc_usage import UsageHTTPError, _retry_after
     try:
         request = urllib.request.Request(url, headers=headers, method="GET")
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=api.API_TIMEOUT) as response:
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=api.API_TIMEOUT) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as error:
         status, retry = error.code, _retry_after((error.headers or {}).get("Retry-After"))
@@ -215,6 +215,9 @@ def _read_control(*, credential_id=None, fetch=None, now=None, cache_dir=api._CA
     """Reuse the shared last-good cache and backoff, isolated by the saved control credential."""
     spec = api.PROVIDERS["opendesign"]
     public = api._account(identity="local Vela prod profile", binding="saved Vela prod control login")
+    if account not in (None, "main"):
+        return api._base_reading(spec, api._account(label=account),
+                                 "that Open Design account is not configured; the saved control profile is prod")
     current = time.time() if now is None else now
     path = identity = None
     try:
@@ -288,7 +291,7 @@ def opendesign_usage(**kwargs: Any) -> dict:
 
 api.register_provider({
     "id": "opendesign", "integration_id": "opendesign", "url": CURRENT_URL, "read": _read_control,
-    "registry_only": True,  # The local login is read only when its registry account is requested.
+    "registry_only": True,  # This local login has no implicit OpenCode active-credential reading.
     "headers": lambda key: {"Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": USER_AGENT},
     "parse": parse_opendesign, "render": render_opendesign,
     "source": "Open Design funding-check + billing summary · saved Vela control login",

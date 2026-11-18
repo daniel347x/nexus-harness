@@ -241,6 +241,12 @@ def test_workspace_mismatch_never_becomes_a_current_quota():
     assert "wrong-private-workspace" not in json.dumps(reading)
 
 
+def test_unknown_account_never_returns_another_profiles_quota():
+    reading = design.opendesign_usage(account="unknown", now=NOW, force=True)
+    assert not reading["ok"] and not reading["windows"]
+    assert "not configured" in reading["error"]
+
+
 def test_stale_transient_read_uses_generic_wake_and_429_uses_shared_backoff(monkeypatch):
     design.opendesign_usage(fetch=fetcher(), now=NOW, force=True)
     def failed(*args):
