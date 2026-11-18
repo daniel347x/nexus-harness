@@ -2050,12 +2050,14 @@ the old rule (a target change cancels its read-only Refine). Checks: `tests/back
 `app.js` and `m.js`: the worked case 305 → 305-a → ＋, plain Refine, two Managers finishing out of order, RA&S waiting for a
 Send in flight, the session-start box) and `reply-send-activity`'s `retarget` case.
 
-Storage is per browser profile and origin, as the one draft was (no sync between devices yet): one key per draft
-(`pane_drafts_v1:<id>`, phone `pane_m_v1:drafts:<id>`) plus an order/active index; a draft key the index misses (another
-tab's) is added back on load. The old single draft becomes the first (yellow) draft. Each draft keeps one alternate
-version (its text before its last applied Refine, or a parked result). Checks: `tests/drafts.test.cjs` (the store, and the
-desktop's actual `app.js` refining one draft in the background while another is sent, RA&S from the background, an edit
-during Refine). Activation: a page reload (desktop and `/m`).
+Storage is per browser profile and origin, as the one draft was (no sync between devices yet). Each draft's current
+text, the words from before its last Refine, and a parked result are one verified version under the existing prefix
+(`pane_drafts_v1:<id>~<owner>~<rev>`, phone `pane_m_v1:drafts:<id>~<owner>~<rev>`). The index only orders and names;
+colour travels on the version. A version another tab wrote is its own key, so a late receipt cannot erase it, and load
+adds a key the index misses. An old single-key draft is read before the first new write. A Send receipt removes only
+the version it acknowledged; the words from before Refine, and a result still waiting in the menu, go to the bounded
+originals list first (desktop ↩ originals, phone `pane_m_v1:original`) and stay if that write does not stick. Checks:
+`tests/drafts.test.cjs` and `tests/u07-exact.test.cjs`. Activation: a page reload (desktop and `/m`).
 
 ### The banner on an older Manager (desktop and phone)
 
@@ -2638,8 +2640,9 @@ or the entire box if no selection.
 
 **↩ originals** opens full, read-only previews and restores recent originals into the box. Before each Refine
 request and Send submission, the full **untrimmed box** is saved and read back from browser-local storage. **With
-drafts** (*Several drafts* above) only what was submitted (Send) goes into this list; a Refine's original stays with
-its own draft as that draft's Undo Refine (listed here per draft too), no unbounded per-original OpenCode slot is made,
+drafts** (*Several drafts* above) a Refine's original stays with its own draft as that draft's Undo Refine until that
+draft's Send receipt, which then copies it into this list (and a result still waiting in the menu) before the version
+is removed. No unbounded per-original OpenCode slot is made,
 and Restore (and ↩ last sent) puts the text into a draft of its own, never over a draft. This
 also preserves unselected text when refining a selection. Clipboard before/after remains supplemental; denied
 clipboard access is shown, but does not jeopardize recovery, and a clipboard write the browser never settles

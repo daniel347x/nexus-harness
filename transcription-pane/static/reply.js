@@ -89,8 +89,107 @@
   // ---- the store: one verified entry per turn; what is empty or old goes. Tabs share it: anything there but what seen holds was
   // written by another tab, and sync takes that in, at once on a storage event and always before anything is written over it.
   function emit() { for (const fn of [...listeners]) { try { fn(); } catch (_) { listeners.delete(fn); } } paintShelf(); }
-  function forget(key) { replies.delete(key); seen.delete(key); try { store()?.removeItem(config.prefix + key); } catch (_) { /* a stale entry goes at the next load */ } }
-  const stored = key => { try { return store()?.getItem(config.prefix + key) ?? null; } catch (_) { return null; } };
+  let replyRecords = null, replyPrefix = null;
+  function replyOwner() {
+    const sk = config.prefix + 'tab';
+    try {
+      const ss = globalThis.sessionStorage;
+      if (ss) { let id = ss.getItem(sk); if (!id) { id = 'reply-' + Date.now().toString(36); ss.setItem(sk, id); } return id; }
+    } catch (_) { /* private mode */ }
+    return 'reply-tab';
+  }
+  function legacyReply(key, value, parsed) {
+    if (!parsed || typeof parsed !== 'object' || String(key).includes('~')) return null;
+    if (parsed.schemaVersion !== 1 || !parsed.instruction || typeof parsed.instruction.text !== 'string') return null;
+    if (key !== config.prefix + parsed.key) return null;
+    const alt = parsed.instruction.alt;
+    return {
+      targetKind: 'replyInstruction', key: parsed.key, id: 'i:' + parsed.key, text: parsed.instruction.text, base: null, keep: true,
+      original: alt && alt.kind !== 'refined' && typeof alt.text === 'string' ? alt.text : null,
+      parked: alt && alt.kind === 'refined' && typeof alt.text === 'string' ? alt.text : null,
+      meta: { reply: parsed },
+    };
+  }
+  function replyEdits() {
+    if (replyRecords && replyPrefix === config.prefix) return replyRecords;
+    const api = globalThis.opcEditRecords;
+    if (!api || typeof api.create !== 'function') throw new Error('edit records are unavailable');
+    replyPrefix = config.prefix;
+    replyRecords = api.create({ prefix: config.prefix, storage: store, tabId: replyOwner(), legacy: legacyReply });
+    return replyRecords;
+  }
+  function targetWords(target) {
+    const alt = target && target.alt && typeof target.alt.text === 'string' ? target.alt : null;
+    return {
+      text: target && typeof target.text === 'string' ? target.text : '',
+      original: alt && alt.kind !== 'refined' ? alt.text : null,
+      parked: alt && alt.kind === 'refined' ? alt.text : null,
+    };
+  }
+  function publishTarget(id, key, kind, target, meta) {
+    const words = targetWords(target);
+    const existing = replyEdits().read({ includeResolved: true }).find(entry => entry.record.id === id && entry.record.owner === replyOwner());
+    const patch = { ...words, meta };
+    if (existing) return replyEdits().transition(existing.record.id, patch);
+    return replyEdits().begin({ targetKind: kind, key, id, base: null, keep: true, ...patch });
+  }
+  function publishReply(r) {
+    const shell = JSON.parse(JSON.stringify(r));
+    const instruction = publishTarget('i:' + r.key, r.key, 'replyInstruction', r.instruction, { reply: shell });
+    if (!instruction || instruction.outcome === 'memoryOnly') return false;
+    if (r.holding) {
+      const held = publishTarget('h:' + r.key, r.key, 'replyInstruction', r.holding, { holding: true });
+      if (!held || held.outcome === 'memoryOnly') return false;
+    }
+    const liveIds = new Set(['i:' + r.key, ...(r.holding ? ['h:' + r.key] : []), ...r.pills.map(pill => pill.id)]);
+    try {
+      for (const entry of replyEdits().read({ key: r.key, includeResolved: true })) {
+        if (entry.record.owner !== replyOwner() || liveIds.has(entry.record.id) || !entry.witness) continue;
+        replyEdits().clear(entry.record.id, entry.witness, { released: true });
+      }
+    } catch (_) { /* a dropped target's version remains until the next save; the logical reply no longer shows it */ }
+    for (const pill of r.pills) {
+      const saved = publishTarget(pill.id, r.key, 'replyPill', pill, {
+        summary: pill.summary, color: pill.color, ticked: pill.ticked, unread: pill.unread, refined: pill.refined || '',
+      });
+      if (!saved || saved.outcome === 'memoryOnly') return false;
+    }
+    const legacyKey = config.prefix + r.key, legacy = storedLegacy(legacyKey);
+    if (legacy !== null && replyEdits().read(instruction.record.id)?.outcome === 'kept') {
+      try { if (store()?.getItem(legacyKey) === legacy) store().removeItem(legacyKey); } catch (_) { /* the versioned copy is the authority */ }
+    }
+    return true;
+  }
+  function storedLegacy(key) { try { return store()?.getItem(key) ?? null; } catch (_) { return null; } }
+  function assembled(key) {
+    let entries = [];
+    try { entries = replyEdits().read({ key, includeResolved: true }); } catch (_) { return null; }
+    const instruction = entries.filter(entry => entry.record.id === 'i:' + key).sort((a, b) => b.record.rev - a.record.rev)[0]
+      || entries.find(entry => entry.record.targetKind === 'replyInstruction' && entry.record.meta?.reply);
+    if (!instruction?.record.meta?.reply) return null;
+    const reply = JSON.parse(JSON.stringify(instruction.record.meta.reply));
+    reply.instruction = { ...(reply.instruction || {}), text: instruction.record.text, alt: instruction.record.original != null ? { text: instruction.record.original, kind: 'original' } : instruction.record.parked != null ? { text: instruction.record.parked, kind: 'refined' } : null };
+    const pills = new Map((reply.pills || []).map(pill => [pill.id, pill]));
+    for (const entry of entries) {
+      if (entry.record.targetKind !== 'replyPill' || entry.record.key !== key) continue;
+      const pill = pills.get(entry.record.id) || { id: entry.record.id, summary: '', color: 0 };
+      const meta = entry.record.meta || {};
+      pills.set(entry.record.id, { ...pill, ...meta, text: entry.record.text, alt: entry.record.original != null ? { text: entry.record.original, kind: 'original' } : entry.record.parked != null ? { text: entry.record.parked, kind: 'refined' } : null });
+    }
+    reply.pills = [...pills.values()];
+    return JSON.stringify(reply);
+  }
+  function forget(key) {
+    const seenRaw = seen.get(key) ?? null;
+    replies.delete(key); seen.delete(key);
+    try {
+      const entries = replyEdits().read({ key, includeResolved: true }).filter(entry => entry.record.owner === replyOwner());
+      for (const entry of entries) replyEdits().clear(entry.record.id, entry.witness, { released: true });
+    } catch (_) { /* a missing owner leaves the legacy key to the exact check below */ }
+    const legacyKey = config.prefix + key;
+    try { if (seenRaw != null && store()?.getItem(legacyKey) === seenRaw) store().removeItem(legacyKey); } catch (_) { /* a stale entry goes at the next load */ }
+  }
+  const stored = key => assembled(key) || storedLegacy(config.prefix + key);
   const held = r => view?.reply.key === r.key || running(r);
   const newest = () => [...replies.values()].sort((a, b) => b.at - a.at);
   // GC's one rule.
@@ -199,7 +298,14 @@
   function sync() {
     const s = store(), keys = new Set(replies.keys());
     if (view) keys.add(view.reply.key);
-    try { if (s) for (let i = s.length - 1; i >= 0; i--) { const key = s.key(i); if (key?.startsWith(config.prefix)) keys.add(key.slice(config.prefix.length)); } } catch (_) { /* what this page holds stays */ }
+    try {
+      if (s) for (let i = s.length - 1; i >= 0; i--) {
+        const key = s.key(i);
+        if (!key?.startsWith(config.prefix) || key.includes('~')) continue;
+        keys.add(key.slice(config.prefix.length));
+      }
+      for (const entry of replyEdits().read({ includeResolved: true })) if (typeof entry.record.key === 'string') keys.add(entry.record.key);
+    } catch (_) { /* what this page holds stays */ }
     let moved = false;
     for (const key of keys) { const raw = stored(key); if (raw !== (seen.get(key) ?? null)) { moved = true; reconcile(key, raw); } }
     if (moved) emit();
@@ -212,11 +318,11 @@
   // The reply into the store, read back; true once it reads back. seen takes what the store then holds, so a failed write stays this page's own.
   function write(r) {
     r.at = Date.now(); replies.set(r.key, r);
-    const entry = JSON.stringify(r);
-    try { store()?.setItem(config.prefix + r.key, entry); } catch (_) { /* the read below says so */ }
+    let kept = false;
+    try { kept = publishReply(r); } catch (_) { kept = false; }
     const back = stored(r.key);
     if (back === null) seen.delete(r.key); else seen.set(r.key, back);
-    return back === entry;
+    return kept && back !== null;
   }
   // True once it reads back; false says the words are only on this page (the status line says so). Another tab's write comes in first, so
   // an unchanged stale copy publishes nothing over it. A reply this page has since started again (a Refine landing on the emptied one) writes nothing.
@@ -525,7 +631,8 @@
     // An automatic chain's Send goes to the Manager selected when it was started (bound); a tap on Send, to the one selected now.
     const target = bound?.target || host?.target?.();
     if (!target) { away(r, 'Choose a Manager first; nothing was sent and your words are kept.', true); return 'refused'; }
-    try { host.send(chosen.map(p => section(r, p, target)).join('\n\n---\n\n'), {automatic: !!only, ...(bound?.origin ? {origin: bound.origin} : {})}); }
+    const kept = chosen.flatMap(pill => pill.alt && typeof pill.alt.text === 'string' && pill.alt.text ? [pill.alt.text] : []);
+    try { host.send(chosen.map(p => section(r, p, target)).join('\n\n---\n\n'), {automatic: !!only, ...(bound?.origin ? {origin: bound.origin} : {}), originals: kept }); }
     catch (e) { away(r, 'Not sent: ' + (e.message || 'unknown error') + ' · your words are kept here.', true); return 'failed'; }
     r.pills = r.pills.filter(p => !chosen.includes(p));
     if (r.active && !r.pills.some(p => p.id === r.active)) r.active = r.pills[0]?.id || null;
@@ -991,7 +1098,7 @@
     // page) takes the focus back as the view closes.
     configure({ sheet, setup, prefix, host } = {}) {
       if (typeof sheet === 'boolean') config.sheet = sheet; if (typeof setup === 'string' && setup) config.setup = setup;
-      if (typeof prefix === 'string' && prefix) { config.prefix = prefix; loaded = false; replies.clear(); seen.clear(); } if (host) config.host = host;
+      if (typeof prefix === 'string' && prefix) { config.prefix = prefix; replyRecords = null; replyPrefix = null; loaded = false; replies.clear(); seen.clear(); } if (host) config.host = host;
       load(); paintShelf();
     },
     shelf(row) { shelfRow = row; load(); paintShelf(); },

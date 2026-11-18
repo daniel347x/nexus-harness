@@ -104,10 +104,10 @@
   //   id=opc-pane@createEditRecords,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. A legacy draft's editId becomes the record id when that id is free, so a restored save keeps the same identity. A copy, restore or switch stores that edit's take-over set on its own tuple as identities only: each version's id, owner, revision and a digest of its exact stored bytes, plus the sets those versions already carried. It does not store another record's bytes. A deliberate finish ends exactly that set after the adopter's durable tuple with the recovered base is verified, or, when the captured source's exact text is the base this copy now stands on, after a durable tuple standing on that note or a resolved copy with no protected words. A captured source whose key is positively absent, on that same resolved copy with no protected words, is already done and is not reported as not kept locally; an unreadable store is not that absence, and a key that still exists is not removed. It writes text-equals-base evidence under the settling tab before any removal, never another tab's next physical key. A version whose stored bytes no longer match the digest is not removed. A base moved to any other note, or unsaved words that storage did not keep, does not finish the source. Records without the field settle as before. A newer or untaken version keeps its own key. Failed persistence keeps the complete memory record and the source. A never-durable original or parked string is retained until a verified recovery owner holds those exact words. Clear never treats an unavailable read as verified removal and never deletes an arbitrary foreign version. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals, parked results and other owners remain protected.,
+  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. An optional legacy codec replaces note-shaped discovery for another family; omitted, notes convert as before and optional meta, keep and clear's released flag stay unused. A legacy draft's editId becomes the record id when that id is free, so a restored save keeps the same identity. A copy, restore or switch stores that edit's take-over set on its own tuple as identities only: each version's id, owner, revision and a digest of its exact stored bytes, plus the sets those versions already carried. It does not store another record's bytes. A deliberate finish ends exactly that set after the adopter's durable tuple with the recovered base is verified, or, when the captured source's exact text is the base this copy now stands on, after a durable tuple standing on that note or a resolved copy with no protected words. A captured source whose key is positively absent, on that same resolved copy with no protected words, is already done and is not reported as not kept locally; an unreadable store is not that absence, and a key that still exists is not removed. It writes text-equals-base evidence under the settling tab before any removal, never another tab's next physical key. A version whose stored bytes no longer match the digest is not removed. A base moved to any other note, or unsaved words that storage did not keep, does not finish the source. Records without the field settle as before. A newer or untaken version keeps its own key. Failed persistence keeps the complete memory record and the source. A never-durable original or parked string is retained until a verified recovery owner holds those exact words. Clear never treats an unavailable read as verified removal and never deletes an arbitrary foreign version. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals, parked results and other owners remain protected.,
   // ]
   function create({ prefix = 'opc_note_draft_v1:', storage = () => root.localStorage, now = () => Date.now(), tabId = uuid(), random = uuid,
-    referenced = () => false } = {}) {
+    referenced = () => false, legacy = null } = {}) {
     const live = new Map(), conversions = new Map();
     const owner = String(tabId);
     const component = value => encodeURIComponent(value).replace(/~/g, '%7E');
@@ -190,28 +190,37 @@
       }
       const record = { id, owner, targetKind: fields.targetKind || 'note', key: String(fields.key ?? ''), base: fields.base ?? null,
         text: String(fields.text ?? fields.base ?? ''), original: fields.original ?? null, parked: fields.parked ?? null, rev: 0, at: now() };
+      if (fields.meta && typeof fields.meta === 'object') record.meta = copy(fields.meta);
       const carried = storedSet(fields);
       if (carried) record.takenOver = carried;
       const state = { record, kept: false, witness: null };
       live.set(id, state);
       return state;
     }
-    // Read the legacy {text,base,at} family before publishing any new edit. Conversion and the old-key removal are
+    // The note family's legacy {text,base,at} shape. A supplied legacy codec replaces this for another family
+    // (drafts, Reply). Omitted, notes convert exactly as before and no other family's keys are visited:
+    // discovery only enumerates this prefix.
+    function noteLegacy(key, value, parsed) {
+      if (!parsed || typeof parsed.text !== 'string' || Object.hasOwn(parsed, 'owner')) return null;
+      return { targetKind: 'note', key: key.slice(prefix.length), text: parsed.text,
+        base: typeof parsed.base === 'string' ? parsed.base : null, original: typeof parsed.original === 'string' ? parsed.original : null,
+        parked: typeof parsed.parked === 'string' ? parsed.parked : null,
+        id: parsed.editId == null ? null : String(parsed.editId) };
+    }
+    // Read the legacy family before publishing any new edit. Conversion and the old-key removal are
     // separate: only a durable full copy plus the exact legacy bytes permits removal. A failing conversion stays in memory.
     function discover() {
       for (const key of keys()) {
         const value = get(key);
-        let legacy;
-        try { legacy = JSON.parse(value); } catch (_) { continue; }
-        if (valid(legacy) && physical(legacy) === key) continue;
+        let parsed;
+        try { parsed = JSON.parse(value); } catch (_) { continue; }
+        if (valid(parsed) && physical(parsed) === key) continue;
         if (value === 'null') { remove({ key, value }); continue; } // The retired editor's empty bookkeeping slot.
-        if (!legacy || typeof legacy.text !== 'string' || Object.hasOwn(legacy, 'owner')) continue;
+        const fields = legacy ? legacy(key, value, parsed) : noteLegacy(key, value, parsed);
+        if (!fields) continue;
         let conversion = conversions.get(key);
         if (!conversion || conversion.value !== value) {
-          conversion = { value, state: fresh({ targetKind: 'note', key: key.slice(prefix.length), text: legacy.text,
-            base: typeof legacy.base === 'string' ? legacy.base : null, original: typeof legacy.original === 'string' ? legacy.original : null,
-            parked: typeof legacy.parked === 'string' ? legacy.parked : null,
-            id: legacy.editId == null ? null : String(legacy.editId) }) };
+          conversion = { value, state: fresh(fields) };
           conversions.set(key, conversion);
         }
         const state = conversion.state;
@@ -240,14 +249,14 @@
         const i = found.findIndex(entry => entry.record.id === state.record.id && entry.record.owner === owner && entry.record.rev === state.record.rev);
         if (i >= 0) found[i] = outcome(state); else found.push(outcome(state));
       }
-      return found.filter(entry => recoverable(entry.record) && (selector.key === undefined || entry.record.key === selector.key) &&
+      return found.filter(entry => (selector.includeResolved || recoverable(entry.record)) && (selector.key === undefined || entry.record.key === selector.key) &&
         (selector.targetKind === undefined || entry.record.targetKind === selector.targetKind))
         .sort((a, b) => b.record.at - a.record.at || b.record.rev - a.record.rev || a.record.id.localeCompare(b.record.id));
     }
     function begin(fields = {}) {
       discover();
       const state = fresh(fields);
-      return recoverable(state.record) ? publish(state) : { outcome: 'unchanged', record: copy(state.record), witness: null };
+      return recoverable(state.record) || fields.keep ? publish(state) : { outcome: 'unchanged', record: copy(state.record), witness: null };
     }
     const protectedWords = record => [record.original, record.parked].filter(text => text != null);
     // Another living record holds these words only in a protected field, or as current text of a verified
@@ -295,8 +304,13 @@
       const fields = {};
       for (const key of ['base', 'text', 'original', 'parked']) if (Object.hasOwn(patch, key)) fields[key] = patch[key];
       const next = { ...state.record, ...fields };
+      if (Object.hasOwn(patch, 'meta')) {
+        if (patch.meta && typeof patch.meta === 'object') next.meta = copy(patch.meta);
+        else delete next.meta;
+      }
       if (!valid(next)) throw new TypeError('Invalid edit record transition');
-      const changed = Object.keys(fields).some(key => fields[key] !== state.record[key]);
+      const metaChanged = Object.hasOwn(patch, 'meta') && JSON.stringify(next.meta ?? null) !== JSON.stringify(state.record.meta ?? null);
+      const changed = metaChanged || Object.keys(fields).some(key => fields[key] !== state.record[key]);
       if (!changed && ((state.kept && get(state.witness?.key) === state.witness?.value) || !recoverable(next))) {
         retire(); return { ...outcome(state), outcome: 'unchanged' };
       }
@@ -611,14 +625,16 @@
     }
     // Explicit settlement/discard removes only the captured version. A unique full original or parked result cannot
     // disappear with it: the editor settles that tuple against the saved/base text and keeps its recovery controls.
-    function clear(id, witness) {
+    function clear(id, witness, options) {
       const state = live.get(id);
       let record;
       try { record = witness ? JSON.parse(witness.value) : state?.record; } catch (_) { return false; }
       if (!valid(record) || record.id !== id || record.owner !== owner || (witness && physical(record) !== witness.key)) return false;
       const successor = stored().find(e => recoverable(e.record) && e.record.id === id && e.record.owner === owner && e.record.rev > record.rev &&
         [record.original, record.parked].every(text => text == null || words(e.record).includes(text)));
-      if ((record.original !== null || record.parked != null) && !successor) return false;
+      // released is the caller's verified hand-off of these exact words to an existing recovery holder.
+      // Notes never pass it: a unique original or parked result still refuses, as before.
+      if ((record.original !== null || record.parked != null) && !successor && !(options && options.released)) return false;
       let removed = !witness && !recoverable(record);
       if (witness) {
         try { removed = store().getItem(witness.key) === null || remove(witness); } catch (_) { removed = false; }
