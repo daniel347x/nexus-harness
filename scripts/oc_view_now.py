@@ -193,13 +193,14 @@ def program_sessions(handles, claude=(), *, window=None) -> list[dict]:
 #   id=oc-view-now@window_inventory,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The shared NOW inventory: read-only OpenCode window with API fallback and all-age named programs plus Claude inventory and both live-status sources; retain per-backend coverage and unreadable busy rows explicitly so text and JSON never infer idle from an unavailable source.,
+#   comment=The shared NOW inventory: read-only OpenCode window with API fallback and all-age named programs plus Claude inventory foreground status and one shared loaded-location shell read; idle shell owners join as bg-wait. Retain per-backend coverage and unreadable busy rows so text and JSON never infer idle from an unavailable source.,
 # ]
 def window_inventory(cut_ms: float, *, programs=()) -> Window:
     """Every session updated since cut_ms on both backends, plus anything busy now, plus (for named programs) the
-    program's sessions of any age. Each backend's inventory/status coverage is explicit; unavailable is not idle."""
+    program's sessions of any age. Idle owners of running own shells are bg-wait; each backend's inventory/status
+    coverage is explicit, including unreadable shell coverage, which is not idle."""
     from oc_claude_view import inventory as claude_inventory
-    from oc_client import oc_session, oc_status
+    from oc_client import oc_running_shells, oc_session, oc_status
     notes, source, inventory_ok = [], "database", True
     sessions = db_sessions("time_updated >= ?", (int(cut_ms),))
     if sessions is None:
@@ -213,6 +214,13 @@ def window_inventory(cut_ms: float, *, programs=()) -> Window:
     status_ok, status = oc_status()
     if not status_ok:
         notes.append("OpenCode busy list unreadable: OpenCode states UNKNOWN")
+    shells_ok = True
+    try:
+        for sid in oc_running_shells():
+            status.setdefault(sid, "bg-wait")
+    except Exception as error:  # noqa: BLE001 — shell coverage is unknown, never an idle or live claim
+        shells_ok = False
+        notes.append(f"OpenCode shell registry unreadable ({brief(error, 120)}); background waits UNKNOWN")
     claude = claude_inventory()
     if claude["note"]:
         notes.append(claude["note"])
@@ -222,7 +230,7 @@ def window_inventory(cut_ms: float, *, programs=()) -> Window:
             sessions.append(s)
     status = {**status, **claude["status"]}
     window = Window(sessions, status, status_ok, notes, source, claude["sessions"],
-                    {"opencode": "ok" if inventory_ok and status_ok else "unavailable",
+                    {"opencode": "ok" if inventory_ok and status_ok and shells_ok else "unavailable",
                      "claude": "ok" if claude["ok"] else "unavailable"})
     sessions += program_sessions(programs, claude["sessions"], window=window)
     known = {s.get("id") for s in sessions}

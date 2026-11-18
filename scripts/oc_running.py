@@ -484,7 +484,8 @@ def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=Non
             continue
         lines.extend(render_lean_entry(inventory, entry, True, status, proxy=proxy, active_only=True, pools=pools))
     if not status:
-        lines.append("No jobs running (Manager conversations omitted)." if omitted else "No sessions running.")
+        lines.append("No running sessions observed; unavailable sources may hide background work." if notes else
+                     "No jobs running (Manager conversations omitted)." if omitted else "No sessions running.")
     else:
         from oc_relay_marker import relay_footer
         lines.extend(relay_footer(lines, proxy))
@@ -496,14 +497,14 @@ def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=Non
 #   id=oc-running@collect_running,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One server-wide running observation shared by the text and JSON projections: patient reads (30 s active list; sessions from OpenCode's database, the API within 30 s as fallback) so a loaded server answers, UNKNOWN only when it does not; the Claude host's live sessions join, with one proxy batch; no rendering, histories or modal push. An unreadable active list is {'error': …}, never a zero-running claim.,
+#   comment=One server-wide running observation shared by text and JSON: foreground turns plus OpenCode own-shell bg-wait from one bounded loaded-location registry read and the Claude host's unchanged live states. Patient inventory reads and one proxy batch remain; unreadable shell coverage is a note not a zero-running claim and an unreadable active list stays an error.,
 # ]
 async def collect_running(no_workflowy=False, verify_programs=False):
     """The running observation both projections share; nothing prints here.
 
     Returns {'active', 'sessions', 'inventory', 'roots', 'proxy', 'notes', 'empty', 'exit'}, or
     {'error': …} when the active list is unreadable (the caller reports UNKNOWN, not empty). `empty`
-    short-circuits the session inventory and the proxy batch exactly as the text view always has."""
+    short-circuits the session inventory and proxy batch only after checking both backends' background work."""
     try:
         active = oc_get("/api/session/active", timeout=ACTIVE_SECONDS)
         if not isinstance(active, dict):
@@ -515,12 +516,17 @@ async def collect_running(no_workflowy=False, verify_programs=False):
     from oc_claude_view import inventory as claude_inventory
     claude = claude_inventory()
     notes = [claude["note"]] if claude["note"] else []
-    empty = not active and not claude["status"]
-    active = {**active, **{sid: {"type": token} for sid, token in claude["status"].items()}}
-    if empty:
-        return {"active": {}, "sessions": [], "inventory": ViewEntries([], {}), "roots": {},
-                "proxy": None, "notes": notes, "empty": True, "exit": 0}
+    from oc_client import oc_running_shells
     result = 0
+    try:
+        active = {**{sid: {"type": "bg-wait"} for sid in oc_running_shells()}, **active}
+    except Exception as error:  # noqa: BLE001 — keep observed turns, without claiming full shell coverage
+        notes.append(f"OpenCode shell registry unreadable ({brief(error, 120)}); background waits UNKNOWN")
+        result = 2
+    active = {**active, **{sid: {"type": token} for sid, token in claude["status"].items()}}
+    if not active:
+        return {"active": {}, "sessions": [], "inventory": ViewEntries([], {}), "roots": {},
+                "proxy": None, "notes": notes, "empty": True, "exit": result}
     from oc_view_now import db_sessions
     sessions = db_sessions("1 = 1", ())  # OpenCode's own database, read-only: milliseconds under any load
     if sessions is None:
@@ -571,7 +577,7 @@ async def run_running(no_workflowy=False, verify_programs=False):
         return 2
     if data["empty"]:
         print(render_running({}, [], notes=data["notes"]))
-        return 0
+        return data["exit"]
     print(render_running(data["active"], data["sessions"], data["roots"], data["proxy"], data["notes"],
                          running_pool_labels(data["sessions"])))
     from oc_doorbell import ONLY_LOOKS, SEAT, WAKE_MAX, wake_line

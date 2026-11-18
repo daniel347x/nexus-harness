@@ -200,6 +200,7 @@ def test_database_unreadable_falls_back_to_the_api(monkeypatch, tmp_path):
     import oc_claude_view
     monkeypatch.setattr(N, "api_window", lambda cut, deadline: [session("ses_x", "[ap:XXXXXX]-001 · P", NOW)])
     monkeypatch.setattr(oc_client, "oc_status", lambda: (True, {}))
+    monkeypatch.setattr(oc_client, "oc_running_shells", lambda: {})
     monkeypatch.setattr(oc_claude_view, "inventory", lambda: {"ok": True, "sessions": [], "status": {}, "note": ""})
     w = N.window_inventory(NOW - HOUR)
     assert w.source == "api" and [s["id"] for s in w.sessions] == ["ses_x"]

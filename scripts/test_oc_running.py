@@ -276,6 +276,7 @@ class Reads(unittest.TestCase):
              patch.object(R, "verify_running_roots", new_callable=AsyncMock, return_value=({}, [])) as roots, \
              patch.object(R, "proxy_states", return_value={}), \
              patch.object(R, "running_pool_labels", return_value={}), \
+             patch.object(C, "oc_running_shells", return_value={}), \
              patch.object(oc_view_now, "db_sessions", return_value=db), \
              patch.object(V, "oc_messages", side_effect=AssertionError("history forbidden")), \
              patch.object(V, "push_modal", side_effect=AssertionError("modal forbidden")), \
@@ -306,7 +307,7 @@ class Reads(unittest.TestCase):
         self.assertEqual(code, 0)
         listing.assert_not_called()
         roots.assert_not_called()
-        self.assertIn("No sessions running", out)
+        self.assertIn("No running sessions observed", out)  # The fixture's Claude host is unavailable.
 
     def test_default_no_workflowy_and_verification_is_opt_in(self):
         active = {"c": {"type": "running"}}

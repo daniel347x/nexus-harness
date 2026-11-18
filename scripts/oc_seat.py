@@ -3463,26 +3463,16 @@ def outcome_of(msgs: list[dict]) -> str:
 
 def own_shells(sid: str, session: dict | None = None) -> list[dict]:
     """The session's own RUNNING background shells (OpenCode's shell tool with `background: true`, which resumes the
-    session when one ends), read only in a folder OpenCode has loaded: `GET /api/debug/location` never boots an
-    evicted folder (the pane's rule), and an evicted folder runs no shell. [] when none; raises when unreadable."""
-    import urllib.parse
+    session when one ends), through oc_client's shared loaded-location registry read. An evicted folder is never
+    booted and runs no shell. [] when none; raises when unreadable."""
+    from oc_client import oc_running_shells
     if session is None:
         session = oc_get(f"/api/session/{sid}", timeout=20)
     location = session.get("location") if isinstance(session, dict) else None
     directory = location.get("directory") if isinstance(location, dict) else None
     if not directory:
         return []
-    loaded = oc_get("/api/debug/location", timeout=10)
-    loaded = loaded.get("data") if isinstance(loaded, dict) and "data" in loaded else loaded
-    if not isinstance(loaded, list):
-        raise ValueError("unexpected loaded-location list")
-    if directory not in {ref.get("directory") for ref in loaded if isinstance(ref, dict)}:
-        return []
-    shells = oc_get("/api/shell?" + urllib.parse.urlencode({"location[directory]": directory}), timeout=10)
-    if not isinstance(shells, list):
-        raise ValueError("unexpected shell list")
-    return [sh for sh in shells if isinstance(sh, dict) and sh.get("status") == "running"
-            and (sh.get("metadata") or {}).get("sessionID") == sid]
+    return oc_running_shells(directories=[directory], timeout=10, get=oc_get).get(sid, [])
 
 
 def shell_reason(shells: list[dict]) -> str:

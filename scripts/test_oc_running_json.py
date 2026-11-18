@@ -13,6 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_claude_view
+import oc_client
 import oc_running as R
 import oc_running_accounts as A
 import oc_view as V
@@ -332,3 +333,61 @@ def test_running_json_arguments_reach_the_json_entry_point(monkeypatch):
     with pytest.raises(SystemExit) as rejected:
         V.main(["--json", "--running", "--records"])
     assert rejected.value.code == 2
+
+
+@pytest.fixture
+def shell_running_world(monkeypatch):
+    """Keep the real collector and both projections, with only their external sources replaced."""
+    import oc_view_now
+    sessions = [session("ses_wait", "[ap:PROG01]-189 · Work", agent="conductor")]
+    monkeypatch.setattr(R, "oc_get", lambda path, timeout: {})
+    monkeypatch.setattr(oc_client, "oc_running_shells", lambda: {"ses_wait": [{"id": "sh_wait"}]})
+    monkeypatch.setattr(oc_view_now, "db_sessions", lambda *a: list(sessions))
+    monkeypatch.setattr(oc_claude_view, "inventory", lambda: {"ok": True, "sessions": [], "status": {}, "note": ""})
+    monkeypatch.setattr(R, "proxy_states", lambda: {})
+    monkeypatch.setattr(R, "running_pool_labels", lambda sessions: {})
+    monkeypatch.setattr(A, "resolve_pool_context", lambda: {"chatgpt_active": "work", "plan_labels": {}})
+    monkeypatch.setattr(A, "usage_facts", lambda sids, db=None: ({}, None, False))
+    monkeypatch.setattr(A, "claude_default_label", lambda: "personal")
+    return sessions
+
+
+@pytest.mark.parametrize("machine", [False, True])
+def test_idle_opencode_shell_owner_is_listed_as_running_bg_wait(shell_running_world, monkeypatch, capsys, machine):
+    calls = []
+    monkeypatch.setattr(oc_client, "oc_running_shells",
+                        lambda: calls.append("shells") or {"ses_wait": [{"id": "sh_wait"}]})
+    run = R.run_running_json if machine else R.run_running
+    assert asyncio.run(run()) == 0
+    out = capsys.readouterr().out
+    if machine:
+        wire = json.loads(out)
+        assert wire["status"] == "ok" and wire["sessions"][0]["sid"] == "ses_wait"
+        assert wire["sessions"][0]["status"] == "bg-wait"
+    else:
+        assert "1 active sessions" in out and "ses_wait ·" in out and "bg-wait" in out
+    assert calls == ["shells"]
+
+
+def test_running_own_shell_does_not_overwrite_an_active_turn(shell_running_world, monkeypatch):
+    monkeypatch.setattr(R, "oc_get", lambda path, timeout: {"ses_wait": {"type": "retry"}})
+    data = asyncio.run(R.collect_running())
+    assert data["active"] == {"ses_wait": {"type": "retry"}}
+
+
+@pytest.mark.parametrize("machine", [False, True])
+def test_running_unreadable_shell_registry_is_a_note_not_an_empty_success(shell_running_world, monkeypatch, capsys, machine):
+    def unavailable():
+        raise TimeoutError("fixture shell registry timeout")
+    monkeypatch.setattr(oc_client, "oc_running_shells", unavailable)
+    run = R.run_running_json if machine else R.run_running
+    assert asyncio.run(run()) == 2
+    out = capsys.readouterr().out
+    if machine:
+        wire = json.loads(out)
+        assert wire["status"] == "partial" and wire["sessions"] == []
+        assert any("shell registry unreadable" in note and "UNKNOWN" in note for note in wire["notes"])
+    else:
+        assert "shell registry unreadable" in out and "UNKNOWN" in out
+        assert "No sessions running." not in out and "No running sessions observed" in out
+    assert "bg-wait" not in out

@@ -49,7 +49,7 @@ def world(monkeypatch, tmp_path):
     data = SimpleNamespace(sessions=[], status={}, status_ok=True, claude=[], claude_status={}, claude_ok=True,
                            cards={}, pins={}, seals={}, histories={}, records=[], reads=[], writer_calls=[],
                            completed_accounts={}, summary_notes=[], summary_status=None, observations=[],
-                           tool_observations=[], tool_prompts=[], history={}, roots={}, history_note=None)
+                           tool_observations=[], tool_prompts=[], history={}, roots={}, history_note=None, shells={})
 
     def db(where, params):
         data.reads.append((where, params))
@@ -108,6 +108,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(N, "db_sessions", db)
     monkeypatch.setattr(N, "api_window", lambda *a: (_ for _ in ()).throw(AssertionError("No live API listing")))
     monkeypatch.setattr(oc_client, "oc_status", lambda: (data.status_ok, dict(data.status)))
+    monkeypatch.setattr(oc_client, "oc_running_shells", lambda: copy.deepcopy(data.shells))
     monkeypatch.setattr(oc_client, "oc_session", lambda sid: next(copy.deepcopy(s) for s in data.sessions if s["id"] == sid))
     monkeypatch.setattr(oc_claude_view, "inventory", lambda: {"ok": data.claude_ok, "sessions": copy.deepcopy(data.claude),
                                                            "status": dict(data.claude_status),
@@ -338,6 +339,57 @@ def test_unavailable_liveness_is_not_evidence_of_stuck_or_idle(world):
     wire = N.snapshot_wire(build())
     assert wire["status"] == "partial" and wire["entries"][0]["lead"]["status"] is None
     assert wire["entries"][0]["reason"] == "no result yet", "Unknown liveness must not assert a stuck program"
+
+
+@pytest.mark.parametrize("hours_old", [0.5, 60])
+def test_idle_opencode_own_shell_is_bg_wait_in_compact_json_and_verbose_not_stuck(world, monkeypatch, hours_old):
+    """Even a Conductor older than the window joins from its own shell, without rereading it for any projection."""
+    import oc_client
+    world.sessions = [session("ses_wait", "[ap:AAAAAA]-189 · PROGRAM · Alpha", NOW - hours_old * HOUR)]
+    world.cards = {"AAAAAA": card("running")}
+    reads = []
+    monkeypatch.setattr(oc_client, "oc_running_shells", lambda: reads.append("shells") or {"ses_wait": [{"id": "sh_wait"}]})
+    snapshot = build(verbose=True, summary=False)
+    wire = N.snapshot_wire(snapshot)
+    row = wire["entries"][0]
+    assert wire["status"] == "ok" and wire["counts"]["running"] == 1 and wire["counts"]["needs_you"] == 0
+    assert row["lead"]["status"] == "bg-wait" and row["group"] == "running" and row["reason"] != "stuck"
+    assert row["busyCount"] == 1 and row["detail"]["conductors"][-1]["status"] == "bg-wait"
+    text = "\n".join(N.render_now(snapshot))
+    assert "C-189 bg-wait" in text and "Conductor -189 · ses_wait · bg-wait" in text
+    assert reads == ["shells"]
+
+
+def test_opencode_own_shell_never_overwrites_busy_or_changes_claude_background_wait(world):
+    world.sessions = [session("ses_busy", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR)]
+    world.status = {"ses_busy": "busy"}
+    world.shells = {"ses_busy": [{"id": "sh_busy"}]}
+    world.claude = [session("cc-wait", "[ap:BBBBBB]-001 · PROGRAM · Beta", NOW - HOUR)]
+    world.claude_status = {"cc-wait": "bg-wait"}
+    world.cards = {"AAAAAA": card(), "BBBBBB": card()}
+    wire = N.snapshot_wire(build())
+    assert {row["lead"]["sid"]: row["lead"]["status"] for row in wire["entries"]} == {
+        "ses_busy": "busy", "cc-wait": "bg-wait"}
+    assert wire["counts"]["running"] == 2
+
+
+def test_unreadable_shell_registry_is_unknown_coverage_not_idle_live_or_stuck(world, monkeypatch):
+    import oc_client
+    world.sessions = [session("ses_wait", "[ap:AAAAAA]-189 · PROGRAM · Alpha", NOW - HOUR)]
+    world.cards = {"AAAAAA": card("running")}
+
+    def unavailable():
+        raise TimeoutError("fixture shell registry timeout")
+    monkeypatch.setattr(oc_client, "oc_running_shells", unavailable)
+    snapshot = build(verbose=True, summary=False)
+    wire = N.snapshot_wire(snapshot)
+    row = wire["entries"][0]
+    assert wire["status"] == "partial" and wire["sourceStatus"]["opencode"] == "unavailable"
+    assert row["lead"]["status"] is None and row["busyCount"] == 0 and row["reason"] != "stuck"
+    assert row["detail"]["conductors"][-1]["status"] is None
+    text = "\n".join(N.render_now(snapshot))
+    assert "shell registry unreadable" in text and "background waits UNKNOWN" in text
+    assert "C-189 UNKNOWN" in text and "C-189 idle" not in text and "bg-wait" not in text
 
 
 def test_missing_history_is_per_conductor_data_and_retains_card(world):

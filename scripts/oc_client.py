@@ -164,13 +164,57 @@ def oc_children(parent_sid: str) -> list[dict]:
 
 
 def oc_status() -> tuple[bool, dict[str, str]]:
-    """(ok, {session_id: "busy"}) — the server lists only running sessions: absent == idle."""
+    """(ok, {session_id: "busy"}) — foreground turns only; an absent session may still own a running shell."""
     try:
         d = oc_get("/api/session/active", timeout=20) or {}
     except Exception as e:  # noqa: BLE001
         print(f"  (note: /api/session/active unavailable: {str(e)[:160]})")
         return False, {}
     return True, {sid: "busy" for sid in (d if isinstance(d, dict) else {})}
+
+
+# @beacon[
+#   id=oc_client@oc_running_shells,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One bounded read of loaded locations then each selected location's live shell registry; group running shells by their owning session for the boom and seat waits without booting evicted folders. Unreadable coverage raises rather than claiming idle or live.,
+# ]
+def oc_running_shells(*, directories=None, timeout: float = 5.0, get=None) -> dict[str, list[dict]]:
+    """Running own shells by session, shared by NOW, --running and oc_seat. No session or history reads.
+
+    Read /api/debug/location once, then /api/shell once per loaded directory (or its intersection with
+    `directories`, for a seat's own folder), within one total timeout. An evicted location has no running
+    shells and is never booted by this observer. An unreadable registry raises; absence is not then idle.
+    """
+    get = get or oc_get
+    deadline = time.monotonic() + timeout
+
+    def read(path):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("OpenCode shell registry deadline exceeded")
+        return _unwrap(get(path, timeout=remaining))
+
+    loaded = read("/api/debug/location")
+    if not isinstance(loaded, list) or any(not isinstance(ref, dict) or not isinstance(ref.get("directory"), str)
+                                           or not ref["directory"] for ref in loaded):
+        raise ValueError("unexpected loaded-location list")
+    locations = {ref["directory"] for ref in loaded}
+    if directories is not None:
+        locations.intersection_update(directories)
+    owners = {}
+    for directory in sorted(locations):
+        shells = read("/api/shell" + _query({"location[directory]": directory}))
+        if not isinstance(shells, list):
+            raise ValueError("unexpected shell list")
+        for shell in shells:
+            if not isinstance(shell, dict) or shell.get("status") != "running":
+                continue
+            md = shell.get("metadata")
+            sid = md.get("sessionID") if isinstance(md, dict) else None
+            if isinstance(sid, str) and sid:
+                owners.setdefault(sid, []).append(shell)
+    return owners
 
 
 def oc_messages(sid: str, type: str | None = None) -> list[dict]:

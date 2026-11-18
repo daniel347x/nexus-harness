@@ -309,7 +309,11 @@ first Owed item; idle Manager jobs collapse into one count line (`--all` lists e
 halted beyond the window get one line. Sessions and messages come from OpenCode's own database read-only (the
 API when it cannot be read); cards, seals and stars from their local stores; History's program units, through
 `--find`'s index, keep a program whose conversations were all trimmed in the list under its real name, marked
-`📦 trimmed (in History)` (in `--json`, one of its `markers`); no Workflowy call. `--records`
+`📦 trimmed (in History)` (in `--json`, one of its `markers`); no Workflowy call.
+An idle OpenCode session with its own running shell is `bg-wait`, like Claude background waits: it counts as
+live in NOW, `--running` and their JSON/detail views, not as idle or stuck after the ten-minute quiet grace.
+One bounded shell-registry read covers only loaded directories, never booting evicted folders; unreadable
+coverage is a note and UNKNOWN, not evidence of idle or live. Card verdicts and the quiet-grace rule are unchanged. `--records`
 adds each listed program's cache-only records line. `-v` expands every running or needs-you program (or each
 `oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Result | Owed, the records pointers,
 the current Conductor's newest five assistant messages (and every one of its newest round) and latest tool call,
