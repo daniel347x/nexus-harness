@@ -100,8 +100,11 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   doorbell wakes only this conversation: at curation, TaskStop it and list it in the doorbell
   Anchor Point (Manager Sessions description, *⏰ Doorbells and the handoff*). There is no OpenCode `subagent` tool in Claude Code. A `manager-quick`
   child's authorized helpers use `oc.sh seat quick --helper --no-wait`: the helper default is
-  `quick-ds41go-flash` (DeepSeek on Dan's OpenCode Go; `quick-ds41-flash` on OpenRouter is its
-  fallback) for quick helpers and seat helpers in every program, quick job,
+  `quick-ds41go-flash` (DeepSeek on Dan's OpenCode Go), then `quick-ds41ollama-flash` (Ollama Cloud Max),
+  `quick-ds41cmdcode-flash` (Command Code GOAT), `quick-ds41opendesign-flash` (Open Design Go Max), then
+  `quick-ds41-flash` on OpenRouter and CAST's remaining outage fallbacks [ap:DDXU5A]. Each step is for
+  an outage or provider refusal only, including a later provider error, on the same socket.
+  This applies to quick helpers and seat helpers in every program, quick job,
   fork, forklift and Manager-direct job. `quick-haiku55-high` (Claude Code on Max) is the exception
   for restricted/company-facing programs carrying `rule:no_chinese`, where no
   Chinese model may run there; a job inspecting a restricted program from outside is not part of it. Dan may

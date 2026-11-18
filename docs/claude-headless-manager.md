@@ -522,7 +522,11 @@ silently downgraded). An isolated loopback probe confirmed the child's requests 
 (`scripts/fixtures/claude-agent-session-state-2.1.299.json`). Never use `general-purpose` or
 another agent type for real work. Native subagents cannot start subagents. Authorized helpers are
 `oc.sh seat quick --helper …` top-level sessions: the helper default is `quick-ds41go-flash`
-(DeepSeek on OpenCode Go; `quick-ds41-flash` on OpenRouter its fallback) for quick helpers and seat helpers in every program, quick job, fork, forklift and
+(DeepSeek on OpenCode Go), then `quick-ds41ollama-flash` (Ollama Cloud Max),
+`quick-ds41cmdcode-flash` (Command Code GOAT), `quick-ds41opendesign-flash` (Open Design Go Max),
+then `quick-ds41-flash` on OpenRouter and CAST's remaining outage fallbacks [ap:DDXU5A].
+Each step is outage-only, including a later provider-error refusal, on the same socket.
+This applies to quick helpers and seat helpers in every program, quick job, fork, forklift and
 Manager-direct job. `quick-haiku55-high` (Claude Code on Max, a `cc-…` id collected with
 `oc.sh seat wait`) is the exception for restricted/company-facing programs carrying `rule:no_chinese`
 where no Chinese model may run; a job inspecting a restricted program from

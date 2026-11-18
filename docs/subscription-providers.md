@@ -92,8 +92,12 @@ quick-worker body. Name files for model and route (`ds41go-flash`, `quick-ds41go
   `provider_check` fails a model that only reaches the fallback row, and so does `scripts/test_context_profiles.py`.
 - **CAST** [ap:DDXU5A]: its table, the count, and its ➕ recipe steps 4–7 (check, commit, restart, prove).
 - **Helper default and fallbacks:** changed only on Dan's word; then CAST's helper paragraph and
-  `quick-worker/AGENTS.md` §6 (the quick-worker repository), and the strings in `scripts/oc_seat.py` that name the
-  default (`grep -n quick-ds41go-flash scripts/oc_seat.py`).
+  `quick-worker/AGENTS.md` §6 (the quick-worker repository), then the copies in `scripts/oc_seat.py`,
+  `scripts/claude_headless/manager.py`, `scripts/claude_headless/quick_agent.py`, agent descriptions and their
+  maintained docs. Regenerate `agents/agent/manager-quick.md` with `scripts/build_manager_quick_agent.py`.
+  The order is Go → Ollama → Command Code → Open Design → OpenRouter, then CAST's remaining outage fallbacks;
+  it does not balance work while Go has room. Relay step-down defaults live in the Workflowy templates,
+  not in `scripts/oc_relay.py`.
 - **Company-facing programs** (rule:no_chinese): no Chinese model on any provider.
 
 ## 4 · The `oc.sh usage` reader

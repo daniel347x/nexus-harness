@@ -42,7 +42,7 @@ OPENCODE GO (route `go`, Dan's Go Plus) reads the body of every error reply (ROU
 its DeepSeek cell refuses "at capacity" with an HTTP 400 that OpenCode never retries. Such a refusal, and any other
 retryable status, is retried like a 429 (its "retry shortly (after N s)" honoured) but only within
 `route_retry_budget_s` (150 s from the request's arrival); then it passes to OpenCode with `x-should-retry: false`, so
-the helper's fallback (OpenRouter) takes over instead of a 25-minute wait. A used-up Go window (GoUsageLimitError) and
+the helper's next outage fallback takes over instead of a 25-minute wait. A used-up Go window (GoUsageLimitError) and
 the other typed account limits pass at once the same way.
 OLLAMA CLOUD, COMMAND CODE and OPEN DESIGN use the same every-error mechanism and 150 s / 6-retry budgets.
 Account limits pass at once; capacity refusals (Open Design's HTTP 400 included) retry on that budget.

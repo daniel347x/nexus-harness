@@ -1446,8 +1446,11 @@ or any quick agent with `--model anthropic/…`, starts a Claude quick
 worker or helper: role `worker`/`helper`, cwd the quick-worker folder, labels mirroring OpenCode's
 metadata (`title`, `kind`, `quick`, `manager_session`, `parent_seat`, `conductor_id`/`_n`,
 `variant`), and it prints `⚡ QUICK WORKER cc-…` the moment the host registers it. A helper's agent
-follows the helper default: `quick-ds41go-flash` (DeepSeek on OpenCode Go; `quick-ds41-flash` on OpenRouter
-its fallback) everywhere, `quick-haiku55-high` only for
+follows the helper default: `quick-ds41go-flash` (DeepSeek on OpenCode Go), then
+`quick-ds41ollama-flash` (Ollama Cloud Max), `quick-ds41cmdcode-flash` (Command Code GOAT),
+`quick-ds41opendesign-flash` (Open Design Go Max), then `quick-ds41-flash` on OpenRouter
+and CAST's remaining outage fallbacks [ap:DDXU5A], everywhere. Each step is outage-only,
+including a later provider-error refusal, on the same socket. `quick-haiku55-high` is only for
 a company-facing program Dan identifies — restricted programs carrying `rule:no_chinese`, because no
 Chinese model may run there — unless Dan names a different helper. On both backends,
 program worker/lead starts (quick, dispatch and forks) keep the existing ownership prefix, then
