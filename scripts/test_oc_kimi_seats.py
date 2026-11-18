@@ -307,6 +307,7 @@ def test_reusing_an_existing_base_is_not_a_start(starters, monkeypatch):
 def test_inherited_and_resumed_native_kimi_are_gated(starters, monkeypatch, path):
     effects, calls = starters
     source = session("ses_source", seat_role="lead", role="lead", socket="[ap:BASE01]", model=MODEL, agent="kimi31-max")
+    source["time"] = {"created": 1}
     source["metadata"].update(variant="max")
     monkeypatch.setattr(S, "base_session", lambda _: source)
     monkeypatch.setattr(S, "session_of", lambda _: source)
