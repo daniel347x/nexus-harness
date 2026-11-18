@@ -5154,7 +5154,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns the phone keyboard shell and strip, in every view: in Chat as before, outside Chat as the dock (m.css: the same lifecycle, the page keeps its width with no strip, the view's panel exactly filling the screen above the composer at home from the composer block fit() publishes, ⌄ blurring; no strip drag, reading-line hold or frame scroll writes there). ⌨ (resume, synchronously inside its tap's own trusted pointerup and click, its pointerdown cancelled so the draft keeps any focus it has): never a blur, the caret and the box's inner scroll go to the draft's end, then focus() for WebKit to raise the keyboard; the shell follows the measured keyboard, not any focus (the dismissal stays remembered, so iOS's own refocus at the tap moves nothing, until fit() sees the visual viewport shrink below its height at the tap, then opens at home with the end pinned), so a tap that brings no keyboard leaves ⌨ and no strip. Focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses, a conversation ☆ or ● and the ★ sheet's keep geometry through blur and viewport changes until their tap is done, and whatever ends the tap always ends the press: its click (heard in the capture phase, before a handler such as ●'s or ☆'s can stop it), the action row's lift (wireTapOnLift acts there or declines it, and a declined lift gets no click), any touch lift beyond a tap's slop (liftStayed, the keyboard's pan reset allowed for), cancellation or the next press elsewhere; so a press whose click never comes no longer holds the keyboard-up frame after the keyboard has gone. A blur during the press that no focus followed ends the shell at its release, even with the draft still reported active. wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. A change of the page's own width (a rotation, an iPad's window; never a height, never the shell's narrowing) makes the line last remembered as the conversation scrolled the held line (widthChanged), kept through every later resize with no timer, unless Following or Dan's own scroll is moving (nothing written then); a conversation off the screen waits for Chat's return. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press (its control and age)/home/hold and scroll writers.,
+  //   comment=Owns the phone keyboard shell and strip, in every view: in Chat as before, outside Chat as the dock (m.css: the same lifecycle, the page keeps its width with no strip, the view's panel exactly filling the screen above the composer at home from the composer block fit() publishes, ⌄ blurring; no strip drag, reading-line hold or frame scroll writes there). ⌨ (resume, synchronously inside its tap's own trusted pointerup and click, its pointerdown cancelled so the draft keeps any focus it has): never a blur, the caret and the box's inner scroll go to the draft's end, then focus() for WebKit to raise the keyboard; the shell follows the measured keyboard, not any focus (the dismissal stays remembered, so iOS's own refocus at the tap moves nothing, until fit() sees the visual viewport shrink below its height at the tap, then opens at home with the end pinned), so a tap that brings no keyboard leaves ⌨ and no strip. Focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. Home reached with the keyboard (an opening at home, ⌨'s included, or a tap's shell meeting it as the frame resizes) holds through the keyboard's settling until Dan's own press, wheel or touch (homePin): a scroll of the frame he did not make (iOS's own as the keyboard rises) no longer takes it off home, so every later resize brings the box home, as the reply sheet follows the visual viewport. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses, a conversation ☆ or ● and the ★ sheet's keep geometry through blur and viewport changes until their tap is done, and whatever ends the tap always ends the press: its click (heard in the capture phase, before a handler such as ●'s or ☆'s can stop it), the action row's lift (wireTapOnLift acts there or declines it, and a declined lift gets no click), any touch lift beyond a tap's slop (liftStayed, the keyboard's pan reset allowed for), cancellation or the next press elsewhere; so a press whose click never comes no longer holds the keyboard-up frame after the keyboard has gone. A blur during the press that no focus followed ends the shell at its release, even with the draft still reported active. wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. A change of the page's own width (a rotation, an iPad's window; never a height, never the shell's narrowing) makes the line last remembered as the conversation scrolled the held line (widthChanged), kept through every later resize with no timer, unless Following or Dan's own scroll is moving (nothing written then); a conversation off the screen waits for Chat's return. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press (its control and age)/home/hold and scroll writers.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -5171,6 +5171,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // keyboard); press: a finger on one of the text box's buttons, holding the shell still (below); hold: the line at the
     // top of what Dan sees of the conversation, kept the top line as the keyboard comes and goes (below).
     let shell=false, home=true, drag=null, glide=0, glideRun=0, carry=0, pageScroll=0, settle=null, press=null, hold=null;
+    // homePin: the shell came home with the keyboard (it opened there, ⌨ included, or a tap's shell met it as the frame resized)
+    // and stays home through the keyboard's settling, until Dan's own press, wheel or touch (letLineGo) or the shell's next change
+    // (stop): a scroll of its frame he did not make (iOS's own, as the keyboard rises) leaves home as it is, so every later resize
+    // brings the box home, as the reply sheet, which IS the visual viewport, follows it. Without it one such scroll left the box
+    // below the keyboard for good: the chat is one screen tall, so each later resize kept it exactly as far below (303).
+    let homePin=false;
     // Focus is not keyboard visibility on iOS: hide can retain activeElement, emit blur, or later re-emit focus.
     // Remember a MEASURED contraction/full-height return, not event order or a guessed keyboard-size threshold.
     // Only a fresh press in the draft (before caret placement) or another contraction starts it again.
@@ -5202,11 +5208,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     box.addEventListener('select',draftSelection); document.addEventListener('selectionchange',draftSelection);
     box.addEventListener('input',()=>{ if (box.selectionEnd !== box.value.length) releaseDraftEnd(); },{capture:true});
     function goHome() {
-      const was=view.scrollTop; view.scrollTop=homeAt(); home=true;
+      const was=view.scrollTop; view.scrollTop=homeAt(); home=homePin=true;
       if (view.scrollTop !== was) stripLog?.record('go-home',undefined,{from:was,to:view.scrollTop});
     }
     function stop() {
-      glideRun++; cancelAnimationFrame(glide); glide=0; carry=0; drag=null; settle=null; delete strip.dataset.pressed; state.stripDriving=false;
+      glideRun++; cancelAnimationFrame(glide); glide=0; carry=0; drag=null; settle=null; homePin=false; delete strip.dataset.pressed; state.stripDriving=false;
     }
     // The reading line. Opening or closing the shell narrows or widens the content by the strip's width (every row
     // rewraps, about 13 % taller or shorter) and moves the chat (one screen tall, home), and the keyboard then shrinks
@@ -5276,7 +5282,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         const at=view.scrollTop;
         view.scrollTop+=box.getBoundingClientRect().top-was;
         if (view.scrollTop !== at) stripLog?.record('sync-keep',undefined,{from:at,to:view.scrollTop});
-        home=Math.abs(view.scrollTop-homeAt()) < 2; if (!home) settle=view.clientHeight;
+        home=homePin=Math.abs(view.scrollTop-homeAt()) < 2; if (!home) settle=view.clientHeight;
       }
       keepReading();
     }
@@ -5407,12 +5413,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     strip.addEventListener('pointerup',event=>end(event,false)); strip.addEventListener('pointercancel',event=>end(event,true));
     // Belt and braces for WebKit: the strip's own touch never pans anything underneath (its drags are routed above).
     strip.addEventListener('touchmove',event=>event.preventDefault(),{passive:false});
-    // A touch on the shell's content scrolls it natively; home is wherever that leaves it.
-    view.addEventListener('scroll',()=>{ if (shell && !drag && !glide) home=Math.abs(view.scrollTop-homeAt()) < 2; },{passive:true});
-    // Dan's own doing lets the reading line go: a press anywhere in the page (a tap into the box comes before its focus,
-    // which takes the line afresh), the wheel, a touch moving, a key in the conversation; the next opening or closing
-    // holds the line he is on then.
-    const letLineGo=()=>{ hold=null; };
+    // A touch on the shell's content scrolls it natively; home is wherever that leaves it. A scroll he did not make while
+    // the keyboard settles (homePin) leaves home as it is.
+    view.addEventListener('scroll',()=>{ if (shell && !drag && !glide && !homePin) home=Math.abs(view.scrollTop-homeAt()) < 2; },{passive:true});
+    // Dan's own doing lets the reading line go, and the home the keyboard's settling keeps (homePin): a press anywhere in the
+    // page (a tap into the box comes before its focus, which takes the line afresh), the wheel, a touch moving, a key in the
+    // conversation; the next opening or closing holds the line he is on then.
+    const letLineGo=()=>{ hold=null; homePin=false; };
     for (const kind of ['pointerdown','wheel']) document.addEventListener(kind,letLineGo,{capture:true,passive:true});
     conv.addEventListener('touchstart',letLineGo,{passive:true}); view.addEventListener('touchmove',letLineGo,{passive:true}); conv.addEventListener('keydown',letLineGo);
     // Kept in place as the layout changes: home stays home (the keyboard arriving or leaving, the text box growing, a
@@ -5447,7 +5454,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       // The dock's panel height (m.css): the composer, the gap above it and home's 8 px. Not under a pressed button.
       const block=Math.round($('composer').getBoundingClientRect().height+16)+'px', root=document.documentElement.style;
       if (root.getPropertyValue('--m-composer-block') !== block) root.setProperty('--m-composer-block',block);
-      if (shell && settle !== null && Math.abs(view.clientHeight-settle) > .5) { settle=null; home=true; }
+      if (shell && settle !== null && Math.abs(view.clientHeight-settle) > .5) { settle=null; home=homePin=true; }
       if (shell && home && !drag && !glide) {
         const at=homeAt();
         if (Math.abs(view.scrollTop-at) > .5) {
@@ -5537,7 +5544,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // line held through the keyboard's coming and going is the one at the top now.
     return {sync:()=>{ stripLog?.record('shell-sync'); sync(document.activeElement === box); },fit,held:()=>!!press,resume,
       part:seenPart,reading:()=>{ if (hold) hold=readingLine(); },
-      diagnostics:()=>({shell,home,settle,pageScroll,press:press ? (press.blurred ? 'blurred' : 'held') : '-',pressOn:press?.target ?? null,
+      diagnostics:()=>({shell,home,homePin,settle,pageScroll,press:press ? (press.blurred ? 'blurred' : 'held') : '-',pressOn:press?.target ?? null,
         pressMs:press ? Math.round(performance.now()-press.at) : null,hold:!!hold,draftEnd,keyboardSeen,keyboardHidden,resumed,resumeFrom})};
   }
   // Where the screen sat in the page at a press (the visual viewport's offsetTop and pageTop, and window.scrollY), so its

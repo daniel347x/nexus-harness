@@ -4893,7 +4893,10 @@ shrunk below its height at the tap, never on a focus alone: on Dan's iPhone iOS 
 by itself just after the tap, and that focus used to hide ⌨ under the finger, so iOS sent no click and no keyboard came
 (his capture, 2026-11-01). A tap that brings no keyboard leaves ⌨ in place. (Chrome on iOS shrinks `innerHeight` with
 the keyboard, so the shell's usual comparison with `innerHeight` does not see it there; ⌨ measures against the height
-at its own tap.) A finger tap in the box still places
+at its own tap.) Once the box is home with the keyboard (⌨'s opening, or a tap's shell meeting home as the frame
+resizes), it stays home through the keyboard's settling until his own press, wheel or touch: a scroll of the shell he did
+not make (iOS's own, as Wispr's keyboard rises or grows) no longer leaves the box below the keyboard, so every later
+resize brings it home, as the reply sheet follows the visual viewport (`homePin`). A finger tap in the box still places
 the caret where it lands. **Keyboard-free dictation:** tap ⌨ (or the box) and start Wispr's mic; hide the keyboard
 (the strip in Chat, ⌄ elsewhere) and read or scroll any view while you talk, since Wispr's recording lives in the
 Wispr app, not in its keyboard; tap ⌨ and Wispr's ✓ types the transcript at the end. The page never opens the
@@ -5749,7 +5752,8 @@ a trusted CDP touch tap, with the draft kept focused after a measured dismissal 
 made inside a trusted event of that tap on ⌨, the first in its pointerup, on a focusable visible draft, never a blur of
 it, the tap hitting ⌨ and not the strip, the caret and the box at the end, ⌨ and no strip until a keyboard is measured
 (iOS's own re-sent focus moving nothing), then the shell at home with the end kept, also with `innerHeight` shrinking
-along with the keyboard as on Chrome for iOS; hidden while the keyboard is up and in the maximized box) and the dock under View against a stand-in document (focus leaving the box and the frame's width
+along with the keyboard as on Chrome for iOS, where a scroll of the shell he did not make followed by a further resize brings
+the box home again and his own touch lets that go; hidden while the keyboard is up and in the maximized box) and the dock under View against a stand-in document (focus leaving the box and the frame's width
 alone, the keyboard bringing it home with the frame exactly above the composer and its top line unchanged, ⌄ and the
 measured dismissal, ⌨ there) and the actual `glimpse.css` short-frame fold. `phone-manager` checks the composer under
 Programs, View and Context (the same node and draft, the target chip, Send from Programs and View and Refine from View

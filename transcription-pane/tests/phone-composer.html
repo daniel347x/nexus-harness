@@ -311,6 +311,18 @@
     w.__keyboard(true,420);await sleep(180);
     check('Chrome on iOS · the visual viewport shrinking below its height at the tap opens the shell at home with the end in view, and a later resize keeps it ['+[w.visualViewport.height,w.innerHeight,d.body.dataset.thumb].join(' / ')+']',
       criosOpen&&d.body.dataset.thumb==='on'&&!shown(kbd));
+    // Dan's main box after ⌨ (303): the keyboard settles in more than one resize (Wispr's can grow after it appears), and a scroll of
+    // the shell's frame he did not make can come between them (iOS's own as the keyboard rises). Home holds through it, so the next
+    // resize brings the box home above the keyboard, as the reply sheet (the visual viewport itself) follows it; his own touch lets it go.
+    // (This fixture's Chrome viewport is min(asked, innerHeight − 80) with innerHeight following it, so each later resize is 80 px less.)
+    const homeGap=()=>Math.round(rect(composer()).bottom-(w.visualViewport.height-8));
+    el('scroll').scrollTop-=40;await sleep(120);
+    const strayGap=homeGap();w.__keyboard(true,400);await sleep(180);
+    check('Chrome on iOS · a scroll of the shell he did not make, then the keyboard settling further: the box comes home above the keyboard, the end in view ['+[strayGap,homeGap(),w.visualViewport.height].join(' / ')+']',
+      strayGap>=30&&d.body.dataset.thumb==='on'&&Math.abs(homeGap())<=1&&atDraftEnd());
+    conversation().dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true}));el('scroll').scrollTop-=40;await sleep(120);
+    w.__keyboard(true,380);await sleep(180);
+    check('Chrome on iOS · after his own touch, a scroll stays where it took the shell through the next resize ['+[homeGap(),w.visualViewport.height].join(' / ')+']',d.body.dataset.thumb==='on'&&homeGap()>=30);
     box.blur();await sleep(60);if(innerOwn)Object.defineProperty(w,'innerHeight',innerOwn);else delete w.innerHeight;w.__keyboard(false);await sleep(150);
     check('Chrome on iOS · the blur ends the shell, ⌨ back',d.body.dataset.thumb!=='on'&&shown(kbd));
     delete box.focus;delete box.blur;
