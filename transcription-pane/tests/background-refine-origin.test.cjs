@@ -180,3 +180,134 @@ test('desktop · the session-start box’s Refine (↳ / ＋ New Manager) keeps 
   assert.equal(await refining, 'applied');
   assert.equal(box.value, 'Extra words for the new sub-session.');
 });
+
+// ---- Phone: the actual m.js with drafts, the same two Managers, the provider held until the test releases it.
+function memoryStorage() {
+  const m = new Map();
+  return { map: m, get length() { return m.size; }, key: i => [...m.keys()][i] ?? null,
+    getItem: k => (m.has(k) ? m.get(k) : null), setItem: (k, v) => { m.set(k, String(v)); }, removeItem: k => { m.delete(k); } };
+}
+function phone() {
+  const A = {...hostManager('a', 'Manager-Session-305'), lifecycle:'live'}, B = {...hostManager('b', 'Manager-Session-305-a'), lifecycle:'live'};
+  const managers = [A, B], byRef = r => managers.find(m => m.targetRef === r);
+  const elements = new Map(), ls = memoryStorage();
+  ls.setItem('refine_anthropic_api_key', 'offline-not-a-key');
+  const el = id => {
+    if (!elements.has(id)) elements.set(id, { id, value: '', dataset: {}, style: { setProperty() {}, removeProperty() {} }, textContent: '',
+      hidden: false, disabled: false, selectionStart: 0, selectionEnd: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 0, childElementCount: 0,
+      children: [], classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      setAttribute(n, v) { this[n] = String(v); }, getAttribute(n) { return this[n] ?? null; }, removeAttribute() {},
+      setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }, querySelector() { return null; }, querySelectorAll() { return []; },
+      replaceChildren() {}, append() {}, prepend() {}, remove() {}, insertBefore() {}, appendChild() {}, focus() {}, blur() {},
+      addEventListener() {}, removeEventListener() {}, closest() { return null; }, scrollIntoView() {},
+      getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; } });
+    return elements.get(id);
+  };
+  const gates = [], posts = [], receipts = new Map();
+  const json = (data, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data) });
+  const env = (t, body) => ({schemaVersion:1, backend:'claude', targetRef:t.targetRef, executionId:t.executionId, generation:t.generation, uuid:t.uuid, ...body});
+  const ctx = { TextEncoder, TextDecoder, AbortController, DOMException, URLSearchParams, crypto: require('node:crypto').webcrypto,
+    document: { getElementById: el, addEventListener() {}, removeEventListener() {}, hidden: false, querySelector: () => null,
+      querySelectorAll: () => [], createElement: () => el('created-' + elements.size) },
+    navigator: {}, window: { matchMedia: () => ({ matches: true, addEventListener() {} }), addEventListener() {} },
+    localStorage: ls, setTimeout: () => 1, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
+    fetch: async (url, options) => {
+      url = String(url);
+      const q = new URLSearchParams(url.split('?')[1] || '');
+      if (url.startsWith('/api/claude/context?')) {
+        const t = byRef(q.get('targetRef')), text = '[USER]\nConversation of ' + t.title;
+        return json({ ...t, leafRef:t.leafRef, fileEpoch:t.fileEpoch, contextIdentity:ref('C'), schemaVersion: 1, backend: 'claude', status: 'stored',
+          targetRevision: Number(q.get('targetRevision')), historyMode: q.get('historyMode'), text, historyBoundaries: [], leafUuid: null });
+      }
+      if (url.startsWith('/api/claude/events?')) {
+        const t = byRef(q.get('targetRef')), info = { ...t, contextIdentity:ref('C'), leafUuid: null, schemaVersion: 1, backend: 'claude' };
+        return json({ ...info, status: 'complete', events: [], targetInfo: info });
+      }
+      if (url.startsWith('/api/claude/state?')) {
+        const t = byRef(q.get('targetRef'));
+        return json(env(t, {source:'host', role:'Manager', lifecycle:'live', capabilities:t.capabilities, liveState:{state:'ready', pending_message_uuids:[]}}));
+      }
+      if (url === '/api/claude/send') {
+        const body = JSON.parse(options.body), t = byRef(body.targetRef);
+        const receipt = {execution_id:t.executionId, generation:t.generation, message_uuid:body.messageUuid, original:body.original, submitted:body.submitted,
+          durable:true, acknowledged:false, started:false, completed:false, status:'accepted'};
+        posts.push({to:t.title, submitted:body.submitted, messageUuid:body.messageUuid}); receipts.set(body.messageUuid, receipt);
+        return json(env(t, {receipt}));
+      }
+      if (url.startsWith('/api/claude/receipt?')) return json(env(byRef(q.get('targetRef')), {receipt:receipts.get(q.get('messageUuid')) || null}));
+      if (url.startsWith('https://')) {
+        const user = JSON.stringify(JSON.parse(options.body).messages);
+        return new Promise(resolve => gates.push({user, release: text => resolve(streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text }] })))}));
+      }
+      return json({schemaVersion:1, backend:'claude', events:[], sessions:[]});
+    } };
+  vm.createContext(ctx);
+  vm.runInContext(read('drafts.js') + '\n' + read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' +
+    read('refine-settings.js') + '\n' + read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', ctx);
+  const p = ctx.phone, drafts = p.drafts();
+  drafts.load('');
+  p.state.managers = managers.map(m => ({...m}));
+  p.state.target = {...A, backend:'claude', scope:'main'}; p.state.selected = A.executionId;
+  const box = el('m-draft');
+  const f = { ctx, p, el, drafts, box, A, B, gates, posts, receipts,
+    // Dictation lands in the box as input does (changedDraft): the active draft's text and its revision.
+    type: text => { box.value = text; drafts.setText(drafts.activeId(), text); },
+    id: () => drafts.activeId(),
+    // A chip tap on 305-a: selectManager's own state change before its reads (they run against the inert host).
+    select: t => { void p.selectManager(t.executionId).catch(() => {}); },
+    provider: n => until(() => gates.length >= n, 'provider call ' + n) };
+  return f;
+}
+
+test('phone · worked case: RA&S on 305, tap 305-a, ＋ and dictate; 305’s Refine finishes and is sent to 305', async () => {
+  const f = phone();
+  f.type('Um, the first message for 305.');
+  const first = f.id();
+  const chain = f.p.refineSend('refine');
+  await f.provider(1);
+  assert.match(f.gates[0].user, /Conversation of Manager-Session-305\b/);
+  f.select(f.B);
+  assert.equal(f.p.state.selected, f.B.executionId, 'the selection moved to 305-a');
+  f.p.switchDraft(null); f.type('A new message for 305-a.');
+  f.gates[0].release('The first message for 305.');
+  await chain;
+  assert.deepEqual(f.posts.map(p => [p.to, p.submitted]), [['Manager-Session-305', 'The first message for 305.']]);
+  assert.notEqual(f.drafts.get(first)?.mark, 'failed', 'no red ! on the first draft');
+  assert.equal(f.box.value, 'A new message for 305-a.');
+  assert.equal(f.p.state.selected, f.B.executionId, 'the selection stays on 305-a');
+  f.receipts.get(f.posts[0].messageUuid).acknowledged = true;
+  await f.p.pollReceipts();
+  assert.equal(f.drafts.live(first)?.mark, 'sent', 'the delivered draft is cleared by id (its key gone, ✓ a moment), though 305-a is selected');
+  assert.equal([...f.ctx.localStorage.map.keys()].some(k => k.endsWith(':' + first)), false);
+});
+
+test('phone · a plain background Refine across a Manager switch lands in its own draft', async () => {
+  const f = phone();
+  f.type('Raw words for 305.');
+  const first = f.id();
+  const refining = f.p.refine();
+  await f.provider(1);
+  f.select(f.B);
+  f.p.switchDraft(null); f.type('Other words.');
+  f.gates[0].release('Clean words for 305.');
+  assert.equal(await refining, 'applied');
+  assert.equal(f.drafts.get(first).text, 'Clean words for 305.');
+  assert.equal(f.drafts.get(first).mark, 'refined');
+});
+
+test('phone · two Managers refine at once, the second finishes first; each RA&S reaches its own origin', async () => {
+  const f = phone();
+  f.type('Message one for 305.');
+  const chainOne = f.p.refineSend('refine');
+  await f.provider(1);
+  f.select(f.B);
+  f.p.switchDraft(null); f.type('Message two for 305-a.');
+  const chainTwo = f.p.refineSend('refine');
+  await f.provider(2);
+  assert.match(f.gates[1].user, /Conversation of Manager-Session-305-a/);
+  f.gates[1].release('Two, clean.');
+  await chainTwo;
+  f.gates[0].release('One, clean.');
+  await chainOne;
+  assert.deepEqual(f.posts.map(p => [p.to, p.submitted]), [['Manager-Session-305-a', 'Two, clean.'], ['Manager-Session-305', 'One, clean.']]);
+});

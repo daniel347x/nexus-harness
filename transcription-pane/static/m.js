@@ -343,12 +343,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const node=damagedLine(); if (!node) return;
     text(node,shown()?.damaged ? DAMAGED_ROWS : '');
   }
-  function frozenIntent(id=drafts ? drafts.activeId() : null) {
+  // origin (with drafts): a Send bound to the Manager its job began on (RA&S, Reply's automatic Send), not to the selection.
+  function frozenIntent(id=drafts ? drafts.activeId() : null, origin=false) {
     return {page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,executionId:state.selected,
-      ...(drafts ? {draftId:id,draftRev:draftRev(id)} : {})};
+      ...(drafts ? {draftId:id,draftRev:draftRev(id)} : {}),...(origin && drafts ? {origin:true} : {})};
   }
-  // The witness names its draft: that draft unchanged (its own revision and text), wherever the box is now.
+  // The witness names its draft: that draft unchanged (its own revision and text), wherever the box is now. An origin-bound
+  // witness asks nothing about the selection: its page and its own draft only.
   function unchanged(witness, text) {
+    if (witness.origin) return witness.page === state.page && draftSame(witness.draftId,witness.draftRev,text);
     if (witness.page !== state.page || witness.selectionRevision !== state.selectionRevision || witness.executionId !== state.selected) return false;
     if (drafts && witness.draftId) return draftSame(witness.draftId,witness.draftRev,text);
     return witness.draftRevision === state.draftRevision && $('draft').value === text;
@@ -2785,7 +2788,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       let text=note;
       if (drafts && record.draftId) {
         // The draft it sent, by id: the same Manager and witness, and that draft unchanged since the Send.
-        const same=state.selected === target.sessionId && mid(state.target) === target.sessionId && state.target?.witness === target.witness;
+        // An origin-bound Send's draft clears by its own identity, whatever is selected now.
+        const same=record.origin || (state.selected === target.sessionId && mid(state.target) === target.sessionId && state.target?.witness === target.witness);
         if (same && clearSent(record.draftId,record.draftRev,record.intent.original)) text+=' Unchanged draft cleared; original retained in the journal.';
         else { text+=' Draft/Manager changed; text retained.'; drafts.clearLive(record.draftId); routine=false; }
       } else if (ocDraftClearable(record,{currentTarget:state.target,selected:state.selected,page:state.page,
@@ -2910,7 +2914,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         (restored || unchanged(op.witness,op.original));
       if (drafts && op.witness.draftId) {
         // The draft it sent, by id (its own revision is stored, so a reload changes nothing): same Manager, that draft unchanged.
-        if (state.selected === op.target.executionId && clearSent(op.witness.draftId,op.witness.draftRev,op.original))
+        // An origin-bound Send's draft clears by its own identity, whatever is selected now.
+        if ((op.witness.origin || state.selected === op.target.executionId) && clearSent(op.witness.draftId,op.witness.draftRev,op.original))
           op.note+=' Unchanged draft cleared; original retained in the journal.';
         else { op.note+=' Draft/Manager changed; text retained.'; drafts.clearLive(op.witness.draftId); routine=false; }
       } else if (same) {
@@ -2971,7 +2976,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         const data=envelope(await request('/api/claude/state?'+query(live)),live);
         guard(witness,original);
         live={...live,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
-        if (writable(live)) { state.target=live; renderState(data); state.nextList=0; return live; }
+        // Ready: the selection takes its new generation; a bound Send to another Manager leaves the selection alone.
+        if (writable(live)) { if (state.selected === live.executionId) { state.target=live; renderState(data); state.nextList=0; } return live; }
         notice(label+' · '+(data.lifecycle || 'waiting for native readiness')+' · edit or choose another Manager to cancel this Send',false,'status',true);
       } catch (e) {
         guard(witness,original);
@@ -2987,39 +2993,46 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   kind=ast,
   //   comment=Ordinary native Send validates/reconnects/steers through one journaled POST; only transport invocation makes an outcome possibly posted. Receipt and error continuations retain this UUID's stored checked release, including another tab. Existing automatic Reply alone waits on render/receipt wakes with exact draft/Manager witnesses; reload keeps its chip for manual Send. OpenCode takes its existing adapter; normal progress/ACK stays quiet.,
   // ]
-  async function phoneSend(chained=false, id=drafts ? drafts.activeId() : null, automatic=false) {
+  async function phoneSend(chained=false, id=drafts ? drafts.activeId() : null, automatic=false, origin=null) {
+    // An origin (RA&S's Refine, Reply's chain at → Send) binds this Send to the Manager its job began on: a later selection
+    // never retargets or stops it, and it waits for a Send in flight or unresolved there, as Reply's automatic Send does.
+    const bound=!!(origin && drafts), waits=automatic || bound;
     if (replySends.has(id)) return;
-    if (automatic) replySends.add(id);
+    if (waits) replySends.add(id);
     try {
-    if (automatic) {
-      const original=draftText(id), witness=frozenIntent(id); let announced=false;
+    // Its Manager: the selection's own fresh row while that conversation is still selected (a reconnect may have moved its
+    // generation), else the Manager it began on.
+    const home=()=>!bound ? state.target : state.selected === mid(origin) && mid(state.target) === mid(origin) ? state.target : origin;
+    if (waits) {
+      const original=draftText(id), witness=frozenIntent(id,bound); let announced=false;
       try {
         restoreJournals();
         for (;;) {
           guard(witness,original);
-          const prior=backendOf(state.target) === 'opencode' ? ocPending(state.target) : pending(state.target);
+          const t=home(), prior=backendOf(t) === 'opencode' ? ocPending(t) : pending(t);
           if (!state.sending && !prior) break;
           if (!announced) {
-            const note='Reply waiting for the earlier Send; it sends automatically once that settles.';
+            const note=automatic ? 'Reply waiting for the earlier Send; it sends automatically once that settles.' :
+              'Refined; waiting for the earlier Send, then it sends by itself to '+(t?.title || 'its Manager')+'.';
             drafts?.mark(id,'refined',note); notice(draftWho(id)+note,false,'status',true); announced=true;
           }
           // No new poll or elapsed cutoff: the existing Send finally/receipt render wakes us, even with Reply closed.
           await new Promise(wake=>replySendWaiters.add(wake));
         }
-      } catch (e) { drafts?.mark(id,'failed','Reply not sent: '+e.message); notice(draftWho(id)+'Reply not sent: '+e.message,true); return; }
+      } catch (e) { const refused=automatic ? 'Reply not sent: ' : 'Refine & Send: not sent: '; drafts?.mark(id,'failed',refused+e.message); notice(draftWho(id)+refused+e.message,true); return; }
     }
-    // Always the selected Manager (state.target): a viewed session never receives Send, and never stops one either.
+    // The selected Manager (state.target), or a bound Send's own: a viewed session never receives Send, and never stops one either.
     if (!drafts || id === drafts.activeId()) $('draft').classList.remove('m-refined');
     // One Send at a time; R&S finishing on a draft in the background says why it sent nothing, its draft kept.
     if (state.sending) { if (chained) { notice(draftWho(id)+'Refine & Send stopped · another Send was in flight. Refined, not sent: Send it when that one settles.',true); drafts?.mark(id,'failed','Refined, not sent: another Send was in flight'); } return; }
-    let t=state.target;
-    if (backendOf(t) === 'opencode') return await openCodeSend(id);
+    let t=home();
+    if (backendOf(t) === 'opencode') return await openCodeSend(id,bound ? t : null);
     if (!registered(t)) return notice('Choose a listed Manager; draft kept.',true);
     const original=draftText(id) ?? '', submitted=original.trim(); if (!submitted) return notice('Nothing to send.');
     restoreJournals();
     const prior=pending(t);
     if (prior) { notice(draftWho(id)+'Previous Send '+prior.messageUuid.slice(0,8)+' is unresolved; checking its receipt only. Draft kept.',true); if (chained) drafts?.mark(id,'failed','Refined, not sent: an earlier Send is unresolved'); await pollReceipts(); return; }
-    const witness=frozenIntent(id); let op, posted=false;
+    const witness=frozenIntent(id,bound); let op, posted=false;
     state.sending=true; renderState();
     try {
       if (reconnectable(t)) t=await reconnect(t,witness,original);
@@ -3057,7 +3070,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       notice(draftWho(id)+(op?.note || 'Not sent: '+e.message)+' · draft kept',true);
       if (!posted && RESYNC.has(e.code)) await resync(e.message);
     } finally { state.sending=false; renderState(); }
-    } finally { if (automatic) replySends.delete(id); }
+    } finally { if (waits) replySends.delete(id); }
   }
 
   // @beacon[
@@ -3066,17 +3079,19 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   kind=ast,
   //   comment=Phone OpenCode Send revalidates target/draft and journals full words before one execute, with its existing transport witness and query-only uncertainty. Checked release retires only its matching page-local in-flight identity; late A evidence/error/finally cannot clear released words or retire B. Normal exact evidence and restored-draft rules remain.,
   // ]
-  async function openCodeSend(id=drafts ? drafts.activeId() : null) {
+  async function openCodeSend(id=drafts ? drafts.activeId() : null, origin=null) {
     const original=draftText(id) ?? '', submitted=original.trim();
     if (!submitted) return notice('Nothing to send.');
     if (!ocApi) return notice('OpenCode Manager support is not loaded on this page; reload it. Draft kept.',true);
-    let t=state.target;
+    // origin: phoneSend's bound Send (RA&S, Reply's automatic Send) to the OpenCode Manager its job began on; no selection
+    // is checked or changed for it.
+    let t=origin || state.target;
     if (backendOf(t) !== 'opencode' || !t.sessionId) return notice('Choose a listed Manager; draft kept.',true);
     restoreJournals();
     const prior=ocPending(t);
     if (prior) { notice(draftWho(id)+'Previous OpenCode Send is unresolved; checking that operation only. Draft kept.',true); await pollOpenCodeReceipts(); return; }
     const revision=state.selectionRevision, page=state.page, draftRevision=state.draftRevision, rev=draftRev(id),
-      selectionEpoch=state.selectionEpoch, selected=state.selected, witnessBefore=state.target?.witness;
+      selectionEpoch=state.selectionEpoch, selected=state.selected, witnessBefore=t?.witness;
     let savedDraftToken=null;
     // The saved draft (KEYS.draft) is the box's; a draft sent from the background has its own stored record instead.
     if (!drafts || id === drafts.activeId()) try { saveDraft(original); savedDraftToken=JSON.parse(read(KEYS.draft)).revisionToken; } catch (_) { /* journal still retains the full original; no draft clear */ }
@@ -3086,8 +3101,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       // Revalidate immediately before the durable intent: a changed Manager, selection epoch, draft revision or text
       // cancels before anything is stored; a changed creation/directory witness is a changed target, never adopted.
       const data=await ocApi.request('manager?'+new URLSearchParams({id:t.sessionId}));
-      if (revision !== state.selectionRevision || state.selected !== selected || state.selectionEpoch !== selectionEpoch)
-        throw new Error('Manager changed; message not sent, draft kept');
+      const moved=()=>!origin && (revision !== state.selectionRevision || state.selected !== selected || state.selectionEpoch !== selectionEpoch);
+      if (moved()) throw new Error('Manager changed; message not sent, draft kept');
       if (!draftSame(id,rev,original) || (!drafts && state.draftRevision !== draftRevision)) throw new Error('Text changed; message not sent, draft kept');
       if (!ocApi.valid(data.target) || data.target.sessionId !== t.sessionId || data.capabilities?.send !== true)
         throw new Error('OpenCode Manager authority missing; message not sent, draft kept');
@@ -3097,18 +3112,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         busy:typeof data.busy === 'boolean' ? data.busy : null,busyAt:Number.isFinite(data.observedAt) ? data.observedAt*1000 : Date.now(),
         capabilities:data.capabilities,context:data.context || null};
       delete t.target;
-      state.target=t; renderState(data);
-      rememberOpenCodeTarget(data.target);
+      if (!origin || state.selected === t.sessionId) { state.target=t; renderState(data); rememberOpenCodeTarget(data.target); }
       const recoveryNote=retainOriginal(original);
       const local={page:state.page,selectionRevision:revision,draftRevision,selected,
         selectionEpoch,selectionMarker:state.selectionMarker,savedDraftToken,backend:'opencode',sessionId:t.sessionId,witness:t.witness,
-        ...(drafts ? {draftId:id,draftRev:rev} : {})};
+        ...(drafts ? {draftId:id,draftRev:rev} : {}),...(origin && drafts ? {origin:true} : {})};
       record=await ocApi.begin('send',{target:ocTarget(t),original,submitted,delivery:'steer'},local);
       flight.operationId=record.operationId;
       // No await between the persisted intent's readback and the single execute request.
-      if (revision !== state.selectionRevision || state.selected !== selected || state.selectionEpoch !== selectionEpoch ||
-          (!drafts && state.draftRevision !== draftRevision) || !draftSame(id,rev,original) ||
-          (witnessBefore && state.target?.witness !== witnessBefore)) {
+      if (moved() || (!drafts && state.draftRevision !== draftRevision) || !draftSame(id,rev,original) ||
+          (!origin && witnessBefore && state.target?.witness !== witnessBefore)) {
         ocApi.notSent(record,'Manager or text changed before POST');
         return notice('Manager or text changed; message not sent, draft kept.',true);
       }
@@ -3190,6 +3203,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return state.selected === t.executionId && state.target?.executionId === t.executionId &&
       state.target?.generation === t.generation && state.target?.targetRef === t.targetRef;
   }
+  // A Refine still bound to Manager t. With drafts a job keeps the Manager it began on: selecting another never stops it (the
+  // host's own reads judge t), while t's own conversation still selected must still be t (a new generation discards, as ever).
+  // Without drafts (one box), the selection that began it must still hold.
+  function originHolds(t, selection) {
+    if (!drafts) return selection === state.selectionRevision && sameManagerTarget(t);
+    return state.selected !== mid(t) || sameManagerTarget(t);
+  }
   // The context read's frozen-prefix witness. Production host context always carries these; a missing
   // one means this Refine cannot prove the pin, so it must not apply.
   function hostContextPin(ctx) {
@@ -3202,7 +3222,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // compared: the frozen path's last row can be the reply still streaming. budget null adds no deadline.
   async function revalidatePhonePin(t, pin, signal) {
     if (signal?.aborted) throw new Error('Refine cancelled');
-    if (state.selected !== t.executionId || state.target?.executionId !== t.executionId ||
+    // With drafts the job keeps its own Manager (originHolds); without, the selection must still be t.
+    if (drafts ? !originHolds(t) : state.selected !== t.executionId || state.target?.executionId !== t.executionId ||
         state.target?.generation !== t.generation || state.target?.targetRef !== t.targetRef)
       throw Object.assign(new Error('Manager process changed; text kept'),{stale:true});
     if (!pin) throw new Error('Claude frozen context pin missing; text kept');
@@ -3228,7 +3249,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (backendOf(t) === 'opencode') {
       if (!ocReady(t)) throw new Error('OpenCode Manager identity is not validated yet; text kept');
       const mode=contextMode(), ctx=await ocApi.context(ocTarget(t),mode,bytes,signal);
-      if (revision !== state.selectionRevision || !sameManagerTarget(t)) throw new Error('Selected Manager changed; text kept');
+      if (!originHolds(t,revision)) throw new Error('Selected Manager changed; text kept');
       return {text:ctx.text,historyBoundaries:ctx.historyBoundaries,turns:ctx.turns,historyMode:mode,bytes:ctx.bytes,backend:'opencode'};
     }
     const mode=contextMode(), query={targetRef:t.targetRef,targetRevision:revision,historyMode:mode};
@@ -3281,7 +3302,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   kind=ast,
   //   comment=Phone Refine, one per draft in the background (jobs; drafts.js): it freezes its draft, passage and Manager, and applies a complete result to THAT draft only if it is unchanged (its own revision and text), in the box when shown, else in the stored draft (chip ✨); an edit meanwhile keeps the edits and parks the result as the draft's Use Refine result, and the version before an applied Refine stays as its Undo Refine. Settings are one activation snapshot taken before the first await (model, thinking, output cap, budget and parts); a later edit in this origin does not change this job. Genuine whole/budgeted Manager prose, or explicit no-context without target validation; a Manager change still discards. A host Claude target re-checks the server frozen pin (GET /api/claude/events with that read's targetRef, leafRef and fileEpoch (contextIdentity is compared from the reply, never sent; never leafUuid)) after the context read and again before apply: a replaced generation or targetRef (bindManager, even with no selection bump), a rewritten prefix, or a pin read that cannot finish never applies, while append-only growth and a streaming leaf taking its record UUID still do. At the second check the desktop's order holds: an edited draft (drafts present and its text changed) whose pin read fails for a non-stale reason parks the finished result (Use Refine result, outcome discarded) instead of failing; an unedited draft's outage still fails, parks nothing and applies nothing. The context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Its progress and Refined notes are quiet (Status messages, no toast; the ring's pulse shows it running), its cancel and stops toast. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result. It reads the selected Manager's context from every view, also while Chat shows a viewed session.,
   // ]
-  async function phoneRefine(mode, chained=false, resolved=null) {
+  async function phoneRefine(mode, chained=false, resolved=null, chain=null) {
     $('draft').classList.remove('m-refined');
     // Each draft refines on its own: a Refine button on a draft whose Refine runs cancels it; any other draft may start one.
     const id=drafts ? drafts.activeId() : null;
@@ -3295,6 +3316,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const stop=(text,error=false)=>notice(draftWho(id)+(chained ? 'Refine & Send stopped · '+text+' Nothing sent.' : text),error || chained);
     const box=$('draft'), passage=sinceBreak ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
       rev=draftRev(id), omit=noContext();
+    // With drafts this job is bound to the Manager selected now (t): selecting another never stops or retargets it, and RA&S
+    // sends to t (chain.origin). Without drafts (one box) the selection must still hold, as before.
+    const holds=()=>drafts ? omit || originHolds(t,selection) : selection === state.selectionRevision && (omit || sameManagerTarget(t));
+    if (chain) chain.origin=t && {...t};
     if (!original.trim()) { stop('Nothing to Refine.'); return 'refused'; }
     if (!transcription.trim()) { stop(passage.sinceBreak ? 'Nothing after the last ---; text kept.' : 'The selection is empty; text kept.'); return 'refused'; }
     if (!omit && !registered(t) && !ocReady(t)) { stop('Choose a validated Manager for Refine; text kept.',true); return 'refused'; }
@@ -3320,7 +3345,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           throw e;
         }
       }
-      if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || !draftSame(id,rev,original))
+      if (!holds() || !draftSame(id,rev,original))
         throw Object.assign(new Error('Manager or text changed; Refine not applied'),{discarded:true});
       const requestText=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : [],shapedParts(resolved));
       say((omit ? 'Refining without conversation context' : 'Refining with this Manager’s context')+'…'+(backupNote ? ' '+backupNote : ''),false,!backupNote);
@@ -3341,7 +3366,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           else if (!(drafts && !draftSame(id,rev,original))) throw e;
         }
       }
-      if (stalePin || (!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || !draftSame(id,rev,original)) {
+      if (stalePin || !holds() || !draftSame(id,rev,original)) {
         // An edit keeps the edits and parks the finished result in that draft's menu. A known-stale pin
         // uses the same park and is never applied or sent; without drafts the box is simply left. The
         // stopped mark names what actually happened, so a stale pin never claims an edit that did not occur.
@@ -3400,10 +3425,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   async function phoneRefineAndSend(mode='break') {
     // The draft it began on is the one it sends, even after the box moved to another draft meanwhile.
     // The snapshot is this job's, taken before the first await; the reminder uses that thinking, not a later read.
-    const resolved=phoneResolved(), id=drafts ? drafts.activeId() : null, release=holdScreenAwake();
+    const resolved=phoneResolved(), id=drafts ? drafts.activeId() : null, release=holdScreenAwake(), chain={};
     try {
-      if (await phoneRefine(mode,true,resolved) !== 'applied') return;
-      await phoneSend(true,id);
+      if (await phoneRefine(mode,true,resolved,chain) !== 'applied') return;
+      // To the Manager its Refine began on (chain.origin), even after another was selected meanwhile.
+      await phoneSend(true,id,false,chain.origin);
       remindThinking(resolved.thinking);
     } finally { release(); }
   }
@@ -4572,6 +4598,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const stop=(value,error=true)=>{ addedSay(which,(chained ? 'Refine & '+host.start+' stopped · ' : '')+value+after,error); return 'refused'; };
     const passage=mode === 'break' ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage;
     const t=state.target, selection=state.selectionRevision, omit=noContext();
+    // Bound to the Manager selected now, as phoneRefine is: selecting another meanwhile neither stops nor retargets it.
+    const holds=()=>drafts ? omit || originHolds(t,selection) : selection === state.selectionRevision && (omit || sameManagerTarget(t));
     if (!original.trim()) return stop('Nothing to Refine yet.',chained);
     if (!transcription.trim()) return stop((passage.sinceBreak ? 'Nothing after the last ---' : 'The selection is empty')+'; your words are kept.');
     if (!omit && !registered(t) && !ocReady(t)) return stop('Refine reads the selected Manager’s conversation as its context: choose a validated Manager, or Refine without conversation context (Refine setup) · your words are kept.');
@@ -4596,7 +4624,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           throw e;
         }
       }
-      if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision) throw new Error('the selected Manager changed');
+      if (!holds()) throw new Error('the selected Manager changed');
       const request=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : [],shapedParts(resolved));
       addedSay(which,lead+'Refining '+what+(omit ? ' without conversation context' : ' with this Manager’s context')+'…');
       const result=await opcRefineCore.callWithRetry({provider:p,model:resolved.model,apiKey,thinking,outputTokens:resolved.outputTokens,system:request.system,user:request.user,anthropicUser:request.anthropicUser,
@@ -4620,7 +4648,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
       let outcome='applied';
       const changed=edited();
-      if (stalePin || (!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || changed) {
+      if (stalePin || !holds() || changed) {
         // The existing park: edits stay, or the words stay, and the finished result waits in ⋯. Never applied.
         addedAlt.set(which,{text:next,kind:'refined'}); outcome='discarded';
         addedSay(which,stated(stopped+(changed
