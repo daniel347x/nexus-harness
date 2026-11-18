@@ -23,7 +23,7 @@ function memory(map = new Map()) {
   return api;
 }
 function open(storage, page) {
-  const ctx = vm.createContext({ crypto: webcrypto, setTimeout: fn => fn && 0 });
+  const ctx = vm.createContext({ crypto: webcrypto, TextEncoder, setTimeout: fn => fn && 0 });
   vm.runInContext(recordsSrc, ctx);
   vm.runInContext(draftsSrc, ctx);
   let n = 0;
@@ -222,7 +222,7 @@ test('MN1 two tabs and reply cycles: per-prefix total keys and bytes, protected 
 
   // Reply, two tabs, the per-target protocol reply.js publishes: each save writes one version per live target
   // (instruction by wanted id, pills by wanted id), and a Send's dropped target clears with the released hand-off.
-  const rctx = vm.createContext({ crypto: webcrypto });
+  const rctx = vm.createContext({ crypto: webcrypto, TextEncoder });
   vm.runInContext(recordsSrc, rctx);
   let rn = 0;
   const replyRecords = name => rctx.opcEditRecords.create({ prefix: 'pane_replies_v1:', storage, tabId: name,
@@ -278,6 +278,22 @@ test('MN1 two tabs and reply cycles: per-prefix total keys and bytes, protected 
   assert.ok(draftsTable.protectedRecords >= 2, 'the unsent draft and the parked result are protected');
   assert.ok(replyTable.protectedRecords >= 2, 'both tabs\' kept reply originals are protected');
   assert.ok(draftsTable.versionedKeys <= 20, 'raw count recorded, not a threshold: two tabs, twelve settled cycles, two kept drafts, one index');
+});
+
+test('reload adopts the stored version so the first edit persists', () => {
+  const storage = memory();
+  const first = open(storage, 'tab-r');
+  const d = first.load('words before the reload');
+  first.setText(d.id, 'typed in the first boot');
+  // The same tab reloaded: the owner survives (sessionStorage), a fresh instance must load and edit again.
+  const second = open(storage, 'tab-r');
+  second.load('');
+  const again = second.get(d.id);
+  assert.ok(again, 'the stored draft loads');
+  second.setText(again.id, 'typed after the reload');
+  const persisted = [...storage.map.keys()].filter(key => key.includes('~')).map(key => JSON.parse(storage.getItem(key)))
+    .filter(record => record.key === d.id && record.text === 'typed after the reload');
+  assert.equal(persisted.length, 1, 'the first edit after a reload writes a real version, not a memory-only copy');
 });
 
 test('R1 hand-off failure keeps the refined version', () => {
