@@ -111,9 +111,14 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   `oc.sh view` (OpenCode and Claude Code sessions alike;
   `oc.sh peek --sid` reads either's history), `oc.sh steer` and `oc.sh session list`.
 - **A fork of this conversation** is the quick worker that needs no job written: it holds what Dan said
-  and everything you read, this turn included, so its job is simply what was just asked. Two kinds, both
+  and everything you read, this turn included, so its job is simply what was just asked. Prefer a same-model,
+  same-login fork when the job benefits from this conversation or would otherwise take several Manager
+  round trips to investigate and brief; use a fresh focused worker for longer self-contained work,
+  especially when it can use a cheaper model. Count inherited history as cheap cached reads on every
+  call, not fresh input on every call, and include avoided preparation, waiting time and Manager context
+  when choosing. Two kinds, both
   started by one background call (Bash `run_in_background: true`, `timeout: 3600000`):
-  `oc.sh seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] --row CODE --title "‹what›"`;
+  `oc.sh seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --row CODE --title "‹what›"`;
   `--row` is the codebook row of the fork's own work (a forklift: `FORKLIFT.seed_launch`); every launch you
   compose carries one (`oc.sh quick`, and a quick seat with no `--program`, too), and a missing or unknown code is
   refused with the options (`oc.sh stamp --rows`);
@@ -122,7 +127,12 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   in: no job text, no socket, no Dock; `--variant` changes only the fork's thinking level, cache kept
   (otherwise it inherits yours); `--model anthropic/‹model›` runs the fork on another Claude model
   (Fable 5.2, say), at the price of a cold cache: its first call writes the whole
-  conversation again (about $3–5 at 300K). The title (a few plain words, its own for each fork) names it in
+  conversation again (about $3–5 at 300K). `--login parent` is the default: a same-model fork keeps your
+  recorded login with a weekly reading below 90% and at most 2 hours old; a model change or unknown/full
+  room takes the new-work default, with one reason line. `--login default` or an enrolled label overrides
+  this fork only; a bad or logged-out label is refused. An ended fork keeps its own login under the same
+  room rule. Fresh work, helpers, Conductors and programs a forklift launches still use the allocator's
+  new-work default; this fork affinity is not a default-login switch. The title (a few plain words, its own for each fork) names it in
   Dan's sidebar and lets the script find the call; before several calls in one message, say in one
   line which title does which part (a title that
   names its part is best): what you write after the call is yours, never the fork's job. A **quick fork

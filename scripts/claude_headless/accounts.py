@@ -8,9 +8,11 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -367,6 +369,81 @@ def capture_selection(*, root=None):
     """One immutable admission snapshot; compatible with the separate full-restart gate."""
     with transition_lock(root=root, shared=True), selector_lock(root=root):
         return selected_account()
+
+
+# @beacon[
+#   id=opc@fork_login_room,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Read only the latest recorded weekly meter for this exact Claude identity; below 90 percent and at most two hours old admits parent affinity. Missing, stale or unusable evidence takes the default without a network read.,
+# ]
+def fork_login_room(account, *, now=None):
+    """Return (has room, reason) from the offline usage ledger, never a live meter call."""
+    now = time.time() if now is None else now
+    try:
+        from usage_db_quota import default_db
+        with contextlib.closing(sqlite3.connect(default_db().resolve().as_uri() + '?mode=ro', uri=True,
+                                               timeout=0.1)) as db:
+            row = db.execute(
+                "SELECT observed_at, used_percent, resets_at, age_seconds, raw FROM quota_readings "
+                "WHERE provider='claude' AND account=? AND window='weekly' "
+                "ORDER BY observed_at DESC, sampled_at DESC, id DESC LIMIT 1", (account['label'],)).fetchone()
+        if row is None:
+            return False, 'weekly room is unknown (no recorded reading)'
+        observed, percent, reset, reported_age, raw = row
+        payload = json.loads(raw or '{}')
+        identity = (payload.get('account') or {}).get('identity')
+        if not account.get('identity') or identity != account['identity']:
+            return False, 'weekly room is unknown (reading belongs to another or unknown login identity)'
+        if any(not isinstance(value, (int, float)) or not math.isfinite(value)
+               for value in (observed, percent, reset)):
+            return False, 'weekly room is unknown (incomplete recorded reading)'
+        age = max(now - observed, reported_age or 0)
+        if observed > now or age > 7200 or reset <= now:
+            return False, 'weekly room is unknown (recorded reading is stale or its window ended)'
+        if not 0 <= percent < 90:
+            return False, f'weekly usage is {percent:g}% (parent affinity needs below 90%)'
+        return True, f'weekly usage is {percent:g}%, reading {age / 60:.0f} min old'
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, ImportError):
+        return False, 'weekly room is unknown (recorded meter unavailable)'
+
+
+# @beacon[
+#   id=opc@capture_fork_account,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Capture a Manager fork or its resume on its recorded login for the same model with fresh weekly room; otherwise use the captured new-work default. Explicit default or enrolled-label overrides never change the selector or any child launch.,
+# ]
+def capture_fork_account(record, model, *, login='parent', root=None):
+    """One fork-only account decision; explicit labels retain ordinary quota admission."""
+    from .controls import compare_model
+    default = capture_selection(root=root)
+    decision = {'requested': login, 'source': 'default', 'reason': 'explicit default'}
+    account = default
+    if login not in ('parent', 'default'):
+        account = resolve_account(login)  # Enrolled and logged in before a ticket or process exists.
+        decision.update(source='explicit', reason='explicit override')
+    elif login == 'parent':
+        effective = (record.get('actual_model') or (record.get('controls_effective') or {}).get('model')
+                     or record.get('requested_model'))
+        if compare_model(model, effective) != 'match':
+            decision['reason'] = 'model differs or is unknown; no same-model cache benefit'
+        else:
+            previous = record.get('account') or {}
+            try:
+                current = _folder_identity(previous.get('config_dir'), _read(registry_path()))
+                if (not previous.get('identity') or current['identity'] != previous['identity']
+                        or current['label'] != previous.get('label') or not current['login_at']):
+                    raise ValueError('recorded login changed or is not logged in')
+                room, reason = fork_login_room(current)
+                decision['reason'] = reason
+                if room:
+                    account = {**current, 'epoch': previous.get('epoch')}
+                    decision['source'] = 'parent'
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                decision['reason'] = 'recorded login is unavailable or its identity changed'
+    decision['label'] = account.get('label')
+    return account, decision
 
 
 # @beacon[

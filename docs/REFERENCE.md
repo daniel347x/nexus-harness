@@ -795,7 +795,13 @@ Run it with the OpenCode **`shell` tool's `background: true`** (Claude: Bash `ru
 including this turn's reading. It retains the native agent, model, thinking level and cache affinity;
 `--variant V` changes only the fork's level. A Claude Manager's fork also takes `--model anthropic/M[#V]` (another
 Claude model, e.g. Fable 5.2: a cold cache, its first call writes the conversation again); an OpenCode Manager's
-refuses it. A quick fork worker writes a result AP in the session Dock;
+refuses it. A Claude self-fork also takes `--login parent|default|LABEL`: parent (default) keeps the
+Manager's recorded login for the same model with a recorded weekly meter below 90% and at most 2 hours
+old; otherwise it takes the new-work default, printing one reason line. default or an enrolled,
+logged-in label overrides this fork only. Ended Manager forks keep their own login under the same room
+rule; fresh seats, helpers, Conductors, non-fork resumes and programs a forklift launches still use the
+default. OpenCode refuses `--login`. [Full account rule](claude-headless-manager.md#the-managers-quick-workers-and-self-forks).
+A quick fork worker writes a result AP in the session Dock;
 a **fork boom** is one whose job is the boom (`--title "Boom · ‹what›"`): it takes Dan's hint, or this
 conversation as the question, runs `oc.sh view … -v --hint-file - --wait 540` (a tool question about one program,
 about 15 minutes) with a quoted heredoc in its own

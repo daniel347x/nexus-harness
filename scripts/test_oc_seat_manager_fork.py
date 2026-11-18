@@ -1148,6 +1148,24 @@ def quick_argv(*extra, title=TITLE, row="IMPL.primary"):
             *([] if row is None else ["--row", row]), *extra]
 
 
+@pytest.mark.parametrize('login', ['parent', 'default', 'third'])
+def test_claude_self_fork_login_flag_reaches_only_that_fork(forking, monkeypatch, login):
+    monkeypatch.setattr(sys, 'argv', quick_argv('--login', login, '--doorbell', 'none'))
+    assert oc_seat.main() == 0
+    assert forking['started'][-1]['login'] == login
+
+
+def test_login_flag_is_refused_on_fresh_quick_and_opencode_forks(forking, monkeypatch):
+    monkeypatch.setattr(sys, 'argv', ['oc_seat.py', 'quick', '--agent', 'quick-opus55-high',
+                                     '--socket', '[ap:JOB]', '--login', 'parent'])
+    with pytest.raises(SystemExit, match='--login.*belong to.*--fork-self'):
+        oc_seat.main()
+    with pytest.raises(SystemExit, match='--login applies only to a Claude'):
+        oc_seat.start_manager_fork(title=TITLE, login='default',
+                                   environ={'OPENCODE_SESSION_ID': 'ses_manager'})
+    assert forking['started'] == []
+
+
 def test_fork_self_takes_no_id_and_no_seat_flags(monkeypatch):
     for extra in (["--agent", "quick-opus55-high"], ["--fork-from", MGR], ["--before", "msg_x"],
                   ["--map", "[ap:MAP001]"], ["--no-map"], ["--program", "[ap:PROG01]"],

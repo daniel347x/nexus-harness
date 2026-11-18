@@ -208,8 +208,10 @@ Status retains `active` as an alias and adds `default_for_new_work`, `running_ac
 `running_accounts_available`; unavailable inventory is not an empty fleet. Selection requires
 no quota check or confirmation; quota informs judgment, not permission to select.
 
-Fresh workers/seats/forks/new Managers and same-UUID resumes of ENDED processes capture one
-account/revision for both guard and launch. An already-admitted launch keeps its capture across
+Fresh workers/seats/new Managers, ordinary seat forks and same-UUID resumes of ENDED non-forks capture the
+new-work default account/revision for both guard and launch. A Manager self-fork instead follows its
+recorded login with same-model weekly room (`--login`, below); its ended resumes follow the fork's own
+recorded login under the same rule. This does not switch the default. An already-admitted launch keeps its capture across
 a concurrent selector change. LIVE follow-ups, idle Send and native internal subagents stay on
 their process's account. The global cap is unchanged. A default change is not a restart receipt
 or session migration. Continue observing every account still in use.
@@ -539,7 +541,7 @@ conversation so far — its reading this turn included — the Manager forks its
 (Bash `run_in_background: true`, `timeout: 3600000`):
 
 ```sh
-bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] --title "‹what›"
+bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --title "‹what›"
 ```
 
 Nothing else goes in: no job text, no socket, no id. The fork is the conversation, so its job is what
@@ -548,11 +550,31 @@ job for the Manager: a quick fork worker, or the Manager for its one forklift jo
 (`CC_CONTEXT_EXECUTION_ID`; its `CC_CONTEXT_BINDING` proves the call to the host), and finds its own call
 in the Manager's main-chain transcript by `--fork-self` and its exact `--title` (`manager_fork_call`), so
 a `manager-quick` or native subagent, whose calls live in its own sidechain file, is refused. The fork
-is an ordinary top-level `cc-…` worker holding the whole conversation (no cut, a full prompt-cache hit),
+is an ordinary top-level `cc-…` worker holding the whole conversation (no cut, warm on the same model and login),
 role worker in the Manager's cwd at its model and level (`--variant` changes only the fork's level,
 cache kept), with its stored system prompt and agent definitions; it works by `quick-worker/AGENTS.md`.
 `--model anthropic/M[#V]` runs it on another Claude model instead (e.g. `--model anthropic/claude-fable-5-2`),
 at your level unless given: a cold cache, so its first call writes the whole conversation again.
+Prefer a same-model, same-login fork when the job benefits from this conversation or would otherwise
+take several Manager round trips to investigate and brief; use a fresh focused worker for longer
+self-contained work, especially when it can use a cheaper model. Count inherited history as cheap
+cached reads on every call, not fresh input on every call, including avoided preparation, waiting time
+and Manager context in the choice.
+
+**Fork login:** `--login parent` is the default for a Claude self-fork, including a forklift. It keeps
+the Manager's recorded login only for the same model, with that identity's latest recorded weekly
+meter below 90% and at most 2 hours old, in a still-current window. Missing or unusable evidence and a
+model change take the new-work default. The call prints the chosen login and why. The meter read is
+offline from `quota_readings` in the usage database (`OC_USAGE_DB` supported), not a network call.
+`--login default` keeps ordinary default selection; `--login LABEL` deliberately chooses an enrolled,
+logged-in Max login under the existing quota guard, without the parent-room heuristic. Invalid or
+logged-out labels refuse before launch. Nothing changes the selector: fresh seats, helpers, Conductors,
+programs a forklift launches and non-fork resumes keep the default. An ended Manager fork follows its
+own recorded login under the same room rule; a live fork stays on its process login. The 90% margin is
+admission only, not a runtime spending limit. An older host without health `fork_login` keeps legacy
+default selection with one line, never receives the new parameters, and needs a warm host restart to
+activate affinity. OpenCode Manager forks refuse `--login` and are otherwise unchanged.
+
 A quick fork worker writes its result to a local session-Dock Anchor Point (`🍴 Result · ‹title›`),
 names that AP-ID first in its final message, and the Manager reads it and reports it. The launch prints
 the AP-ID; the fork fills it in: before the first message, `fork_receipt` captures that Anchor Point (a

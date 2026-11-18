@@ -118,6 +118,18 @@ def test_current_prompt_residual_scan_is_clean_and_runtime_is_excluded():
     assert '--fork-from' in manager.NATIVE_RUNTIME
 
 
+def test_native_prompt_prefers_warm_forks_and_documents_the_local_login_override():
+    text = ' '.join(composed()['text'].split())
+    for words in ('Prefer a same-model, same-login fork', 'several Manager round trips',
+                  'fresh focused worker for longer self-contained work', 'cheaper model',
+                  'cheap cached reads on every call, not fresh input on every call',
+                  'avoided preparation, waiting time and Manager context',
+                  '--login parent|default|LABEL', '`--login parent` is the default',
+                  'below 90% and at most 2 hours old', 'programs a forklift launches',
+                  'not a default-login switch'):
+        assert words in text
+
+
 def test_native_fork_guidance_routes_fresh_and_treats_no_launch_routes_as_normal():
     text = ' '.join(manager.NATIVE_RUNTIME.split())
     for words in ('[ap:8TRTVQ]', 'oc.sh view --records', 'active in the last 48 hours', 'not copied observations',

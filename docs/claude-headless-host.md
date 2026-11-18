@@ -827,12 +827,31 @@ as an alias and exposes `default_for_new_work`, `running_accounts` and
 `running_accounts_available`. Desktop and phone Context say **Use LABEL for new work**,
 **default for new work** and **still running on …**; each session retains its actual login.
 
-Fresh workers/seats/forks/new Managers and same-UUID resumes of ENDED processes capture one
-account/revision for quota guard and launch. An admitted launch retains that capture across a
+Fresh workers/seats/new Managers, ordinary seat forks and ended non-fork resumes capture the new-work
+default account/revision for quota guard and launch. A proven Manager self-fork follows its recorded
+login for the same model with fresh weekly room; its ended resumes follow the fork's own login under
+the same rule. These exceptions never change the selector or propagate to fresh child launches.
+An admitted launch retains that capture across a
 concurrent selector change. LIVE follow-ups, idle Send and native internal subagents keep their
 process's account. Global cap unchanged; quota guards/reports are account-specific.
 Notices stay at most 4,096 UTF-8 bytes, without per-session lists. Selecting adds no confirmation
 or quota-check gate; a default change is not a restart receipt or session migration.
+
+Health `fork_login: 1` gates the additive fork account parameters. `admit_account` takes
+`execution_id` plus, for a Manager self-fork only, `fork_from`, `fork_self_binding`, `model` and
+`login: "parent"|"default"|LABEL`; a fork resume uses `resume: true`. It proves the Manager binding
+through `fork_base`, captures the chosen account and returns its exact UUID-bound admission ticket
+plus `fork_login: {requested, source, reason, label}`. `launch` consumes that ticket; without one it
+uses the same admission owner before waiting on the launch lock. Records retain the decision.
+`resume_snapshot` goes through that same path, retaining the exact stored launch snapshot.
+
+Parent affinity reads only the latest identity-matched `quota_readings` weekly meter from the usage
+database, read-only: below 90%, at most 2 hours old and the reset still ahead. Missing/stale/unknown
+room or a different model chooses the captured default. Explicit labels use native enrolled-login
+resolution and the existing quota guard, not the parent heuristic. The margin is admission only,
+not a runtime spending limit. `oc_claude.account_admission` sends these fields only to a capable host;
+an older host keeps legacy default behavior with one line. The CLI flag is
+`oc.sh seat quick --fork-self --login parent|default|LABEL`; OpenCode forks refuse it.
 
 Ordinary `prepare_shared_directory` skips all `.claude.json` preference rewrites; enrollment/full
 stopped maintenance may mirror. Selection needs no restart; existing processes continue honestly labelled.
@@ -1490,8 +1509,9 @@ occupancy (input + cache read + cache write of the base's last completed call wh
 (exit 8) until Dan's guarded host restart.
 
 **A Claude Manager forks itself (`oc_seat quick --fork-self`).** `quick --fork-self [--forklift]
-[--doorbell none|launch|program] [--variant V] [--model anthropic/M] --title T`, one background call by a Claude Manager, forks that
-Manager's whole conversation — this turn's reading included, no cut, a full prompt-cache hit — into a
+[--doorbell none|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --title T`,
+one background call by a Claude Manager, forks that Manager's whole conversation — this turn's reading
+included, no cut, warm on the same model and login — into a
 top-level quick fork worker: an ordinary `cc-…` seat (role `worker`, the Manager's cwd, model and level
 unless `--variant` changes the fork's launch effort, cache kept,
 its stored system prompt and agent definitions) with no socket, whose job is the conversation.
@@ -1504,6 +1524,8 @@ in its final message; the doorbell prints it for the Manager to read and report.
 prints its AP-ID on the announce line; it is made before `launch`, since the first message names it, and a
 launch refused before the fork exists deletes it. Any doubt or Workflowy failure prints one `⚠️` line, and the
 fork creates its own.
+`--login parent` follows the recorded Manager login with same-model weekly room; `default` or an enrolled
+label overrides that fork only, never its fresh child work ([account admission](#default-for-new-work-immediate-account-selection)).
 `wait`, `info`, `steer` and `oc.sh claude follow-up` apply unchanged. The
 Manager is found from the script's own environment (`CC_CONTEXT_EXECUTION_ID`, on its own host), never
 typed, and its `CC_CONTEXT_BINDING` proves the call to the host (`fork_self_binding`). Refused: a caller

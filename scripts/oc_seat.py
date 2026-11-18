@@ -64,7 +64,7 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              its latest user message, only while it is running that turn),
                                                               and --map names every Project Map the fork cross-checks,
                                                               else the program's maps (--no-map omits them)
-  quick   --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M[#V]]
+  quick   --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M[#V]] [--login parent|default|LABEL]
           [--allow-high-context] --row CODE --title T [--max 3000]
                                                            → a Manager on either runtime forks ITSELF with ONE background call:
                                                              no socket, no job text; its job is the conversation and its
@@ -202,9 +202,12 @@ hit) into a top-level quick fork worker: role worker in the Manager's cwd, its m
 and agent definitions. `--model anthropic/M[#V]` (Claude only; an OpenCode Manager's fork refuses it) runs the fork on
 another Claude model, Opus → Fable 5.2 say, through the same native fork, the Manager's level unless #V or --variant:
 the cache is per model, so its first call writes the whole conversation again, said in one line at launch.
+--login parent (default, Claude only) keeps the Manager's recorded login for the same model with a weekly reading
+below 90% and at most 2 hours old; otherwise the default, with a reason line. --login default or an enrolled label
+overrides this fork only. Its fresh seats and programs still use the new-work default; OpenCode refuses --login.
 The Manager is found from the script's own environment (CC_CONTEXT_EXECUTION_ID, on its own
 host), never typed; its CC_CONTEXT_BINDING proves the call to the host.
-  THE ONE CALL  `quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] --row CODE --title T`, in the Manager's background
+  THE ONE CALL  `quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --row CODE --title T`, in the Manager's background
                 (Bash run_in_background: true, timeout: 3600000). No socket or job text: the fork's job is what was
                 asked just before the call, as the conversation states it. The title is a few plain words, its own for
                 each fork, with no $, backticks or backslashes; it names the fork in the sidebar and is the proof's
@@ -2688,12 +2691,12 @@ def claimed_fork_calls(host) -> set:
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one Manager fork entry: OpenCode's shell-bound session routes to oc_manager_fork.start (--model refused there: its fork keeps the Manager's model); Claude keeps oc_claude.start with fork_self_binding, its role/call/room proof (check_fork_room: 65%, --allow-high-context passes it with one ⚠️ line) and in-lock cap/claim from every default-window summary page before Max quota. No stdin, socket or job; its one Workflowy write is the fork's result AP (fork_receipt), made before the prompt names it, shown on the announce line, kept in its launch labels as `result` (where oc_ask files the fork's own Q&As) and deleted when the launch is refused before the fork exists (kept on an unknown outcome). Each inherits model and level unless --variant; a Claude fork takes --model anthropic/M[#level] (Opus → Fable 5.2, say) with one cold-cache line, its level the Manager's unless given; the shared opening doctrine and existing doorbells serve both.,
+#   comment=The one Manager fork entry: preserve the runtime-bound role/call/context proofs and in-lock cap/claim. Claude passes --login parent/default/LABEL into its quota-account admission; OpenCode refuses that flag without touching Claude. Keep model/level inheritance and cold-model warning, the pre-created result AP with refusal cleanup, shared opening doctrine and doorbells.,
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
                        variant: str | None = None, environ: dict | None = None,
                        allow_high_context: bool = False, model: str | None = None,
-                       row: str | None = None) -> "ManagerFork":
+                       row: str | None = None, login: str | None = None) -> "ManagerFork":
     """Fork the calling Manager into a quick fork worker (or, `forklift`, a forklift), printed as soon as the
     host has registered it. The Manager is found from this process's own environment (CC_CONTEXT_EXECUTION_ID, set by
     the host for that conversation's process tree), so its id is never typed; CC_CONTEXT_BINDING proves to the host
@@ -2706,6 +2709,7 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
     fork's `model` (anthropic/M[#level], as `fork --base --model`) runs it on another model through the same native
     fork, level the Manager's unless #level or variant, with one cold-cache line (the cache is per model); anything
     but anthropic/*, or any model on an OpenCode Manager, is refused before the host is touched.
+    login (parent/default/enrolled label) is local to a Claude self-fork; parent is the default.
     Returns ManagerFork. Raises SystemExit, or oc_backend.SeatError (5 unknown launch outcome, 6 quota, 7 seat cap,
     8 no usable host). A pre-announcement exit 5 names the allocated id to inspect, never claims Nothing started;
     other pre-announcement refusals keep that line. No retry or existence lookup. The launch stamp (both runtimes):
@@ -2713,6 +2717,9 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
     env = os.environ if environ is None else environ
     if env.get("OPENCODE_SESSION_ID") and (not env.get("CC_CONTEXT_EXECUTION_ID") or
                                           oc_doorbell.nearest_runtime(env) == "opencode"):
+        if login is not None:
+            raise SystemExit("❌ --login applies only to a Claude Manager's self-fork; OpenCode forks are unchanged. "
+                             "Nothing started.")
         if model:
             raise SystemExit(f"❌ --model {model}: an OpenCode Manager's fork keeps the Manager's model (--variant still "
                              "sets its level); --model on --fork-self is for a Claude Code Manager. Nothing started.")
@@ -2822,7 +2829,8 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
             res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=None, prompt=prompt,
                                   role="worker", cwd=record["cwd"], socket=None, labels=labels, execution_id=eid,
                                   on_id=announce, fork_from=me, fork_self_binding=binding, host=host,
-                                  precheck=precheck, stamp=send_stamp_for("launch", leg=1))
+                                  precheck=precheck, stamp=send_stamp_for("launch", leg=1),
+                                  **({"login": login} if login is not None else {}))
     except (SystemExit, oc_backend.SeatError) as e:
         if not started:
             exit_code = e.exit_code if isinstance(e, oc_backend.SeatError) else e.code
@@ -3034,12 +3042,12 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant/allow-high-context/model (model: a Claude Manager only). No stdin; its one Workflowy write is the fork's pre-created result AP. A fresh/fork start for a program warns once when it is sealed now (seal_warning, never a refusal). A fresh worker that is not a helper prints the allocator posture check first (oc_seat_posture.posture_lines: its family's band, and on hot or wall the next open seat on the implementers ladder; never a refusal). --row (every route) overrides the launch stamp's row and is checked before anything starts (checked_row): an unknown or reader-only code is refused everywhere, a missing one on the Manager's forms (--fork-self with or without --forklift; a fresh or --fork-from start with no --program, --parent-seat or --helper), every option printed. start_manager_fork proves and starts it; none and a foreground call return at start with the one wake line naming the re-arm, background is its own shared fork_doorbell or forklift_wait. A --no-wait start prints the wake line; a waited start prints it when it returns still running.,
+#   comment=`oc_seat quick`: retain fresh/socket forks and the socketless Manager --fork-self grammar, with --model and --login only for Claude Manager forks. No stdin on self-forks; preserve result AP creation, row admission, sealed-program and allocator-posture warnings, and shared fork/forklift doorbells with exact wake/re-arm lines.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
     Read no stdin on --fork-self; reject its old socket form first with the stale-prompt teaching line; allow variant
-    and model (start_manager_fork checks the model).
+    and model/login (start_manager_fork checks the runtime).
     None rings nothing; a foreground call returns
     its warning/re-arm; a background call owns its bell. getattr defaults also support direct Namespace callers."""
     from oc_common import map_arguments
@@ -3055,10 +3063,12 @@ def cmd_quick(a) -> int:
     model, variant, target = getattr(a, "model", None), getattr(a, "variant", None), getattr(a, "target", None)
     force, no_wait = getattr(a, "force", False), getattr(a, "no_wait", False)
     row = getattr(a, "row", None)
+    login = getattr(a, "login", None)
     if not fork_self:
         stray = [flag for flag, value in (("--forklift", forklift), ("--doorbell", doorbell),
                                           ("--max", maximum is not None),
-                                          ("--allow-high-context", allow_high_context)) if value]
+                                          ("--allow-high-context", allow_high_context),
+                                          ("--login", login is not None)) if value]
         if stray:
             raise SystemExit(f"❌ {', '.join(stray)} belong to the one-call `--fork-self` (no socket or job text); a "
                              "quick helper names its lead with --parent-seat. Nothing started.")
@@ -3077,7 +3087,7 @@ def cmd_quick(a) -> int:
                                           ("--no-wait", no_wait), ("--timeout", getattr(a, "timeout", None) is not None),
                                           ("--force", force)) if value]
         if given:
-            raise SystemExit(f"❌ --fork-self takes only --title, --forklift, --doorbell, --max, --variant, --model, "
+            raise SystemExit(f"❌ --fork-self takes only --title, --forklift, --doorbell, --max, --variant, --model, --login, "
                              "--row and --allow-high-context: "
                              "the fork is the Manager's own conversation and model (unless --model anthropic/…; level "
                              "inherited unless --variant), and the "
@@ -3092,7 +3102,8 @@ def cmd_quick(a) -> int:
             "`oc.sh seat quick --fork-self --forklift`, a Manager's forklift: its own row is FORKLIFT.seed_launch"
             if forklift else "`oc.sh seat quick --fork-self`, a Manager's quick fork worker"))
         fork = start_manager_fork(title=title, forklift=forklift, doorbell=doorbell, variant=variant,
-                                  allow_high_context=allow_high_context, model=model, row=row)
+                                  allow_high_context=allow_high_context, model=model, row=row,
+                                  **({"login": login} if login is not None else {}))
         max_s = FORK_WAIT_MAX if maximum is None else maximum
         rearm = (f"--forklift {fork.eid}{' --doorbell program' if doorbell == 'program' else ''} --max {max_s}"
                  if forklift else f"{fork.eid} --max {max_s} --tail {FORK_RESULT_TAIL}")
@@ -4370,6 +4381,10 @@ def main() -> int:
     q.add_argument("--allow-high-context", action="store_true", help="with the one-call --fork-self, for emergencies: "
                    f"fork even past the {MANAGER_FORK_ROOM * 100:.0f}%% context limit, with one line naming the "
                    "Manager's context")
+    q.add_argument("--login", metavar="parent|default|LABEL", help="with a Claude --fork-self only: parent (default) "
+                   "keeps the Manager's login for the same model with a recorded weekly reading below 90%% and at "
+                   "most 2 hours old; otherwise the new-work default. default or an enrolled LABEL overrides this "
+                   "fork only; fresh work and programs it launches keep the default")
     q.add_argument("--fork-from", help="the Manager session to fork: a quick program's policy.fork_from.session, or the "
                    "Manager's own session id (the first line of its context_status)")
     q.add_argument("--before", help="with --fork-from: the message the fork stops before (a quick program's "

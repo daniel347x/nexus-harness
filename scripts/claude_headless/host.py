@@ -2980,27 +2980,46 @@ class Host:
     #   id=opc@Host.admit_account,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Capture an immutable account/revision before client quota admission and bind its one-use handle to the exact launch UUID; later default choices neither invalidate nor redirect that admitted launch.,
+    #   comment=Capture an immutable account before quota admission and bind its one-use handle to the exact launch UUID. A proven Manager self-fork or its resume follows its recorded login with same-model weekly room, or an explicit fork login override; every other admission keeps the new-work default.,
     # ]
-    def admit_account(self, *, execution_id):
-        """Capture once BEFORE the client quota check; consume for this exact new generation."""
-        from .accounts import capture_selection
+    def admit_account(self, *, execution_id, fork_from=None, fork_self_binding=None, model=None,
+                      login=None, resume=False):
+        """Capture once BEFORE quota admission; fork-only affinity never changes new-work selection."""
+        from .accounts import capture_selection, capture_fork_account
         sid = native_id(execution_id)
-        account = capture_selection(root=self.root)
+        source, decision = None, None
+        if fork_self_binding is not None:
+            stored = self.store.get('sessions', native_id(fork_from))
+            source = self.fork_base(fork_from, sid=sid, cwd=(stored or {}).get('cwd'), role='worker',
+                                    self_binding=fork_self_binding)
+        elif resume:
+            old = self.store.get('sessions', sid)
+            if (old or {}).get('forked_from'):
+                base = self.store.get('sessions', native_id(old['forked_from']))
+                if old.get('fork_login') or (base or {}).get('role') == 'Manager':
+                    source = old  # Also retain a Manager fork created before fork_login was recorded.
+        if login is not None and source is None:
+            raise ValueError('login belongs only to a Manager self-fork')
+        if source is not None:
+            account, decision = capture_fork_account(source, model or source.get('requested_model'),
+                                                     login=login or 'parent', root=self.root)
+        else:
+            account = capture_selection(root=self.root)
         admission_id = secrets.token_urlsafe(24)
-        self.account_admissions[admission_id] = (sid, account)
-        return {'admission_id': admission_id, 'account': dict(account)}
+        self.account_admissions[admission_id] = (sid, account, decision)
+        return {'admission_id': admission_id, 'account': dict(account),
+                **({'fork_login': decision} if decision is not None else {})}
 
     # @beacon[
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Capture one account through unchanged launch/fork/resume and Workflowy proofs; automatically prove changed binary identity before choosing kernel channels, with warning-only pipe fallback. Persist this generation's fixed lane before spawn and witness before input; tests retain their injected proof or pipes.,
+    #   comment=Consume the exact quota-admitted account, or capture through admit_account: only Manager self-forks and their resumes get fork login affinity. Keep launch/fork/resume proofs, binary-proved channels with warning-only pipe fallback, and the generation's fixed account and lane before spawn.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
                      workflowy_url=None, owning_conductor=None, context_target=None, labels=None,
-                     fork_from=None, fork_self_binding=None, admission_id=None):
+                     fork_from=None, fork_self_binding=None, admission_id=None, login=None):
         """``fork_from`` (a ``cc-`` id) launches a fork of that base: a new session with the base's whole
         conversation (``--resume BASE --fork-session --session-id NEW``), built from the base's stored
         snapshot so its prompt, settings and MCP bytes are identical (the prompt cache hit). ``system_prompt``
@@ -3014,13 +3033,14 @@ class Host:
         its registered snapshot/UUID; only a free owner lock proves launch_failed. A possible
         child keeps uncertain ownership, never permission to create a second native owner.
         admission_id binds the client's quota check to this UUID/account/revision; otherwise
-        this entry captures the default before its first await, never after a queued launch.
+        admit_account captures before the first await. Only a proven Manager self-fork and its
+        resumes get fork login affinity; login overrides are local to that fork, never inherited by new work.
         A fork's process, and only a fork's, gets the source-alive boundary (claude_headless/fork_notice.py): taken once
         just before a fresh fork's process exists, stored on the record, reused unchanged by every resume, and used only
         while the current binary has passed its proof. A fork from before this has no boundary and keeps today's behaviour."""
         from .launch import build_launch
         from .context import validate_target
-        from .accounts import launch_gate, capture_selection
+        from .accounts import launch_gate
         if self.stopping:
             raise RuntimeError('host stopping; launch not admitted')
         validate_target(context_target)
@@ -3037,12 +3057,12 @@ class Host:
         if system_prompt is None and fork_from is None:
             raise ValueError('system_prompt required')
         if admission_id is None:
-            account = capture_selection(root=self.root)
-        else:
-            admitted = self.account_admissions.pop(admission_id, None)
-            if admitted is None or admitted[0] != sid:
-                raise ValueError('account admission must name this exact launch UUID')
-            account = admitted[1]
+            admission_id = self.admit_account(execution_id=sid, fork_from=fork_from,
+                fork_self_binding=fork_self_binding, model=model, login=login, resume=resume)['admission_id']
+        admitted = self.account_admissions.pop(admission_id, None)
+        if admitted is None or admitted[0] != sid:
+            raise ValueError('account admission must name this exact launch UUID')
+        account, fork_login = admitted[1], admitted[2]
         async with self.launch_lock, launch_gate(self.root):
             old = self.store.get('sessions', sid)
             if resume:
@@ -3177,6 +3197,7 @@ class Host:
                     'socket': socket_handle, 'parent': parent, 'cwd': cwd,
                     'labels': labels, 'account': {key: account.get(key) for key in
                         ('label', 'config_dir', 'identity', 'epoch')},
+                    **({'fork_login': fork_login} if fork_login is not None else {}),
                     # A fork's provenance: its base, and the base's last completed call when it was forked (what
                     # its first call should read from the cache); its own first call is kept as it completes.
                     'forked_from': 'cc-' + base['native_uuid'] if base is not None else (old or {}).get('forked_from'),
@@ -3348,8 +3369,14 @@ class Host:
         except Exception:
             pass  # health and channels_off_reason still disclose it; an optional alert never refuses launch
 
+    # @beacon[
+    #   id=opc@Host.resume_snapshot,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Resume the exact stored snapshot through launch and the same quota-account ticket; only a Manager fork keeps its own recorded login with fresh weekly room. Every other ended conversation retains new-work default selection.,
+    # ]
     async def resume_snapshot(self, execution_id, admission_id=None):
-        """Resume the stored conversation on its admitted account or the current new-work default."""
+        """Resume the exact snapshot: a Manager fork keeps its own login with room, others keep the default."""
         old = self.state(execution_id)
         refuse_archived(old)
         if not old.get('run_dir') or not (Path(old['run_dir']) / 'prompt.md').is_file():
@@ -4012,7 +4039,7 @@ class Host:
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
                              'quota_checks', 'quota_check_control', 'watch_status', 'watch_update', 'forget', 'reinstate',
                             'use_account', 'account_status', 'admit_account', 'release_account_admission'],
-                    'account_admission': 1, 'default_account_switch': 1,
+                    'account_admission': 1, 'default_account_switch': 1, 'fork_login': 1,
                     'workflowy_readiness': 1, 'workflowy_invocation': 1,
                     'watch_coordination': {'version': 1, 'cadence_seconds': 60, 'grace_seconds': 600,
                                            'coverage': self.supervisor.watch.status()},

@@ -822,11 +822,34 @@ def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, re
         raise SeatError(f"{reason}\n   ({eid}: nothing was delivered; its live-fork slot was released)", EXIT_ERROR) from None
 
 
+# @beacon[
+#   id=oc-claude@account_admission,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Capture one account for quota and exact launch or resume; only fork_login-capable hosts receive Manager fork selection parameters. Older hosts retain default admission with one fork fallback line, and release never retries uncertain work.,
+# ]
 @contextmanager
-def account_admission(host, eid):
-    """One host-captured account/revision for quota and the exact launch; old hosts keep their old API."""
-    admission = (host.call('admit_account', execution_id=eid)
-                 if (getattr(host, 'health', {}) or {}).get('account_admission') else None)
+def account_admission(host, eid, *, fork_from=None, fork_self_binding=None, model=None, login=None,
+                      resume=False, out=print):
+    """One quota/launch capture; pass fork-only selection only to hosts advertising fork_login."""
+    health = getattr(host, 'health', {}) or {}
+    params = {}
+    legacy = False
+    if fork_self_binding is not None or resume:
+        if health.get('fork_login'):
+            params = ({'resume': True} if resume else
+                      {'fork_from': fork_from, 'fork_self_binding': fork_self_binding,
+                       'model': model, 'login': login or 'parent'})
+        else:
+            legacy = True
+            if login not in (None, 'parent', 'default'):
+                from oc_backend import account_for_label
+                account_for_label(login)  # Even an old host never starts an invalid explicit label.
+    admission = (host.call('admit_account', execution_id=eid, **params) if health.get('account_admission') else None)
+    if legacy:
+        label = ((admission or {}).get('account') or {}).get('label') or 'chosen by the legacy host at launch'
+        out(f'⚠️ fork login: {label} · this host predates fork login selection; using the default for new work '
+            '(legacy behavior, override not applied)')
     try:
         yield admission or {}
     finally:
@@ -875,7 +898,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start under the seat/account weekly quota admission and existing cap; only exact pre-spawn ticket expiry may retry after UUID observation with a fresh check, while lost replies remain query-only. Announce fork/pipe warnings then observe readiness and one input, retaining Manager-fork and quota rules.,
+#   comment=Start under one quota/account admission and the existing cap; a capable host selects only a proven Manager fork's parent/default/explicit login and reports why. Old hosts retain default behavior with one line. Exact pre-spawn ticket expiry alone may retry after UUID observation; lost replies stay query-only.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -885,7 +908,7 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
           ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
           sleep: Callable = time.sleep, clock: Callable = time.monotonic, fork_from: str | None = None,
           fork_self_binding: str | None = None, precheck: Callable[[HostConnection], None] | None = None,
-          stamp: dict | None = None) -> dict:
+          stamp: dict | None = None, login: str | None = None) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "receipt"}. Raises SeatError (exit codes in
     oc_backend). `execution_id` (from new_execution_id) preallocates the id when the system prompt or the first
     message must name it; omitted, one is allocated here. The id is announced (on_id, else one 🚀 line) as soon as
@@ -900,7 +923,9 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     leaves nothing launched. Only `fork_self_binding` also waits for native startup completion and may finish one
     confirmed-undelivered own-turn refusal once within the same ready budget; definite unsent failures release
     this exact fork's live-count slot. An accepted or uncertain Send never takes that path.
-    A capable host captures one account before quota admission and consumes it at launch.
+    A capable host captures one account before quota admission and consumes it at launch. ``login``
+    is parent (the default), default, or an enrolled label on a Manager self-fork only; its selection
+    never changes the default or the account of any fresh launch made from inside the fork.
     Only a proved pre-spawn expired-ticket refusal can complete once after querying this
     UUID, with fresh admission/quota on the post-gap default; ambiguous losses never re-admit.
     `stamp` (the caller's send stamp, kind `launch`) rides on the first message when the host takes it."""
@@ -912,6 +937,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     if not _CANONICAL.fullmatch(sid):
         raise SeatError(f"❌ execution_id {execution_id!r}: a fresh cc-<canonical uuid> (oc_claude.new_execution_id)")
     host = host or connect()
+    if login is not None and fork_self_binding is None:
+        raise SeatError('❌ --login belongs only to a Claude Manager self-fork. Nothing started.')
     if isinstance(host, HostConnection):
         host.wait = True
     if fork_from is not None:
@@ -927,7 +954,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     prechecked = False
     def attempt():
         nonlocal prechecked
-        with account_admission(host, eid) as admission:
+        with account_admission(host, eid, fork_from=fork_from, fork_self_binding=fork_self_binding,
+                               model=model, login=login, out=out) as admission:
             if precheck is not None and not prechecked:
                 precheck(host)
                 prechecked = True
@@ -960,6 +988,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     else:
         out(f"🚀 CLAUDE {role.upper()} {eid} · {agent or '—'} ({model} · {effort}) · socket {socket or '—'}"
             + (f" · parent {parent}" if parent else "") + (f" · fork of {fork_from}" if fork_from else ""))
+    if line := fork_login_line(record):
+        out(line)
     if line := fork_notice_line(record):
         out(line)
     if line := channels_warning_line(record):
@@ -977,6 +1007,15 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
 
 
 # ------------------------------------------------------------------------------------ wait / info
+
+def fork_login_line(record: dict) -> str | None:
+    """The fork-only, generation-owned choice; never infer a process account from today's selector."""
+    decision = record.get('fork_login')
+    if not isinstance(decision, dict):
+        return None
+    return (f"🔑 fork login: {(record.get('account') or {}).get('label') or decision.get('label') or 'unknown'} · "
+            f"{decision.get('source') or 'default'}: {decision.get('reason') or 'recorded fork choice'}")
+
 
 def fork_notice_line(record: dict) -> str | None:
     """The one warning when a fork's false "tasks stopped" notice was not prevented, else None: the fix is off on this
@@ -1254,7 +1293,7 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Follow-up preserves the live account and exact input/recovery/context policy. An ended resume can complete one proved expired-ticket refusal after observing no new generation, with fresh admission/quota; ambiguous replies query only. Reports the actual login and sends once, with the caller's follow-up send stamp when the host takes it, and the caller's only_if_idle passed through to deliver (SeatBusy when the host refuses it).,
+#   comment=Follow-up preserves the live account and exact input/recovery/context policy. An ended Manager fork resumes on its own recorded login with same-model weekly room through quota admission; other resumes keep the default. Only proved expired-ticket refusals may re-admit; ambiguous replies query only. Send once with the caller's stamp and only_if_idle when supported.,
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,
@@ -1268,7 +1307,7 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
     {"model", "effort"}) switches the same conversation's model and/or thinking level first: planned before anything
     is resumed (plan_switch), applied once the seat is ready and verified by readback (apply_switch), then sent.
     A live follow-up checks/reports the process account. Each ended-resume admission pins
-    the default for its quota check and launch. Only the exact pre-spawn expired-ticket
+    the default, or a Manager fork's own login with room, for its quota check and launch. Only the exact pre-spawn expired-ticket
     refusal can complete once with a fresh admission after observing no new generation;
     a lost/ambiguous reply only queries and never re-admits."""
     if not isinstance(prompt, str) or not prompt.strip():
@@ -1353,7 +1392,8 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
         if record.get("owner") == "gone":
             out(f"↻ {eid}: its process ended (state {record.get('state')}); resuming the same conversation")
             def attempt():
-                with account_admission(host, eid) as admission:
+                with account_admission(host, eid, resume=bool(record.get('fork_login') or
+                        (record.get('labels') or {}).get('fork_source') == 'manager'), out=out) as admission:
                     if enforce_quota:
                         quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
                                     follow_up=True, **({'account': admission['account']} if admission else {}))
@@ -1379,6 +1419,8 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
             quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
                         follow_up=True, account=process_account(record))
     ready = wait_ready(host, eid, budget=ready_budget, out=out, poll=poll, sleep=sleep, clock=clock)
+    if resumed and (line := fork_login_line(ready)):
+        out(line)
     if changes:
         ready = apply_switch(host, eid, ready, changes, why=switch_why, out=out)
     receipt = deliver(host, eid, ready["generation"], prompt, budget=ack_budget, out=out, poll=poll, sleep=sleep,
