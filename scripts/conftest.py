@@ -99,3 +99,13 @@ def _no_live_conductor_resolution(monkeypatch):
     async def refuse(program):
         raise RuntimeError("tests inject the current-Conductor resolver; the live one is never called")
     monkeypatch.setattr(observer_recovery, "resolve_current_conductor", refuse)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_meter_wake(tmp_path, monkeypatch):
+    """A stale meter's reading starts a detached wake (a model call through the live OpenCode, a systemd unit, a
+    native Claude renewal). Tests keep its claims private and its default detached start inert; a test of the
+    wake itself injects its own spawn or runs the hook directly."""
+    import oc_usage_wake
+    monkeypatch.setattr(oc_usage_wake, "WAKE_DIR", tmp_path / "meter-wake")
+    monkeypatch.setattr(oc_usage_wake, "_SPAWN", lambda *args, **kwargs: None)

@@ -3,8 +3,14 @@
 This supersedes the scratch ``grok-sub/grok_check.py billing`` reader. Public
 OpenCode integration metadata selects the active xAI OAuth connection, or an
 explicit credential id; the secret-bearing credential list stays in memory.
-Only a read-only billing GET is made. OpenCode alone refreshes its OAuth token:
-this module never rotates tokens, activates credentials or makes a model call.
+The reading itself is one read-only billing GET.
+
+OpenCode alone refreshes its OAuth token, on its next Grok call. The meter's
+declared wake (``oc_usage_wake``) makes that call when the token has lapsed or
+lapses within OpenCode's five-minute refresh margin: one tiny prompt through
+OpenCode on the active subscription, in a throwaway session deleted afterwards.
+This module never rotates the token, writes or activates a credential itself:
+OpenCode owns the refresh token, and a rotation behind its back could log it out.
 
 The account-wide weekly percentage is coarse (whole points, rounded up), not
 an API-dollar balance. At 100% Grok refuses: Dan has disabled overage.
@@ -12,6 +18,7 @@ an API-dollar balance. At 100% Grok refuses: Dan has disabled overage.
 from __future__ import annotations
 
 import math
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -21,8 +28,14 @@ import oc_usage_api as api
 
 GROK_USAGE_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 USER_AGENT = "NEXUS-Harness-Usage/1.0 (opencode-companion; read-only quota)"
-REFRESH_NOTE = "OpenCode refreshes it on its next Grok call"
+REFRESH_NOTE = "OpenCode renews it on its next Grok call, which the meter wake makes"
+REJECTED = "Grok subscription access token rejected"
 INACTIVE_NOTE = "xAI's active credential is not this subscription (the metered API key?)"
+RENEW_MARGIN = 300        # OpenCode refreshes an OAuth token within five minutes of expiry (Credential.expiring)
+WAKE_MODEL = "xai/grok-4.7#low"
+WAKE_PROMPT = "Reply with the single word: ok."
+WAKE_TITLE = "meter wake · grok (deleted after one call)"
+WAKE_TIMEOUT = 150
 
 
 def _number(value: Any) -> float | None:
@@ -164,7 +177,7 @@ def _decorate(reading: dict, expires: float | None) -> dict:
 #   id=oc-usage-grok@grok_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read the active or explicitly named xAI subscription OAuth in memory and reuse the shared identity-keyed quota cache and 429 backoff for one billing GET; expired or rejected tokens yield auth-needed or stale with OpenCode's next-call renewal note, never a token refresh, activation or model call.,
+#   comment=Read the active or explicitly named xAI subscription OAuth in memory and reuse the shared identity-keyed quota cache and 429 backoff for one billing GET; expired or rejected tokens yield auth-needed or stale with the renewal note and the token expiry, which the readers hand to the meter wake (wake_due); this reader itself never refreshes, activates or calls a model.,
 # ]
 def grok_usage(*, credential_id: str | None = None, fetch: Callable[[str, dict], Any] | None = None,
                now: float | None = None, cache_dir: Any = api._CACHE_DEFAULT,
@@ -206,7 +219,7 @@ def grok_usage(*, credential_id: str | None = None, fetch: Callable[[str, dict],
             except UsageHTTPError as error:
                 if error.status == 401:
                     rejected = True
-                    raise api.AuthNeededError(f"Grok subscription access token rejected (HTTP 401); {REFRESH_NOTE}") from None
+                    raise api.AuthNeededError(f"{REJECTED} (HTTP 401); {REFRESH_NOTE}") from None
                 raise
 
         with api._locked(path):
@@ -232,6 +245,84 @@ def grok_usage(*, credential_id: str | None = None, fetch: Callable[[str, dict],
             good = api._read_state(api._cache_file(directory, spec, identity), identity).get("last_good")
         status = "stale" if good else "auth_needed" if isinstance(error, api.AuthNeededError) else "unavailable"
         return _decorate(api._cached(good, spec, public_account, current, api._safe_error(error), status=status), expires)
+
+
+def wake_due(reading: dict, now: float) -> str | None:
+    """Why this reading needs a wake, or None: the subscription OAuth has lapsed, was rejected, or lapses inside
+    OpenCode's own refresh margin. Only the ACTIVE xAI credential is renewed by a call, so an inactive subscription
+    (the metered key active) or an unreadable OpenCode is never woken: it stays STALE with its reason."""
+    account = reading.get("account") if isinstance(reading.get("account"), dict) else {}
+    if account.get("active") is not True or reading.get("status") == "rate_limited":
+        return None
+    if REJECTED in str(reading.get("error") or ""):
+        return "Grok OAuth token rejected"
+    expires = (reading.get("provider_data") or {}).get("token_expires_at")
+    if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires <= now + RENEW_MARGIN:
+        return "Grok OAuth token expired" if expires <= now else "Grok OAuth token expires within 5 minutes"
+    return None
+
+
+def _call_problem(client: Any, sid: str) -> str | None:
+    """The wake call's own failure, if its assistant message carries one: status and kind only, never a body."""
+    try:
+        for message in client.oc_recent_messages(sid, 5):
+            text = client.msg_error(message) if isinstance(message, dict) else ""
+            if text:
+                head = re.sub(r"\s+", " ", text.split(":", 1)[0]).strip()[:120]
+                return f"the wake call failed: {head or 'error'}"
+    except Exception:  # noqa: BLE001 - the token check below decides the outcome
+        return None
+    return None
+
+
+# @beacon[
+#   id=oc-usage-grok@wake_run,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Grok's meter wake: one tiny prompt through OpenCode on the active xAI subscription (a throwaway session, always deleted) so OpenCode renews its own OAuth on the way; success is the saved token's new expiry. Never a refresh-token grant or credential write here: OpenCode owns the refresh token and a rotation behind its back could log it out.,
+# ]
+def wake_run(target: dict, *, client: Any = None, credential_get: Callable[..., Any] | None = None,
+             clock: Callable[[], float] = time.time) -> dict:
+    """One wake: create, prompt, wait for and delete one session pinned to ``WAKE_MODEL``, then read the expiry."""
+    if client is None:
+        import oc_client as client
+    try:
+        account = _subscription_account(target.get("credential_id"), credential_get)
+    except api.ProviderError as error:
+        return {"ok": False, "detail": str(error)}
+    if account.get("active") is not True:
+        return {"ok": False, "detail": "the subscription is not the active xAI credential, so a call would renew nothing"}
+    status, session = client.oc_create_session(title=WAKE_TITLE, model=client.parse_model_ref(WAKE_MODEL))
+    sid = session.get("id") if isinstance(session, dict) else None
+    if status >= 400 or not isinstance(sid, str) or not sid:
+        return {"ok": False, "detail": f"OpenCode did not create the wake session (HTTP {status})"}
+    problem = None
+    try:
+        sent, _ = client.oc_prompt(sid, WAKE_PROMPT)
+        if sent >= 400:
+            problem = f"OpenCode refused the wake prompt (HTTP {sent})"
+        else:
+            client.oc_wait(sid, timeout=WAKE_TIMEOUT)
+            problem = _call_problem(client, sid)
+    except Exception as error:  # noqa: BLE001 - a timeout or a dropped connection
+        problem = f"the wake call did not finish ({type(error).__name__})"
+        try:
+            client.oc_interrupt(sid)
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        try:
+            client.oc_delete(sid)
+        except Exception:  # noqa: BLE001 - a leftover session is visible, never fatal
+            problem = problem or "the wake session could not be deleted"
+    try:
+        _, expires = _oauth_access(account, credential_get)
+    except api.ProviderError as error:
+        return {"ok": False, "detail": problem or str(error)}
+    if isinstance(expires, (int, float)) and expires > clock() + RENEW_MARGIN:
+        valid = time.strftime("%H:%M", time.localtime(expires))
+        return {"ok": True, "detail": f"OpenCode renewed the subscription token (valid until {valid})"}
+    return {"ok": False, "detail": problem or "the wake call finished but OpenCode did not renew the token"}
 
 
 # @beacon[
@@ -274,8 +365,10 @@ api.register_provider({
     "parse": parse_grok, "render": render_grok,
     "source": "cli-chat-proxy.grok.com/v1/billing · OpenCode xAI subscription OAuth",
     "cache": "grok-usage",
+    "wake": {"what": "one tiny Grok call through OpenCode, which renews its own OAuth",
+             "due": wake_due, "run": wake_run, "ttl": WAKE_TIMEOUT + 90, "cooldown": 900},
     "capabilities": {
-        "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
+        "quota_kind": "windows", "read_usage": True, "renew": "background", "switch_modes": [],
         "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
         "concurrency_limit": None, "model_families": ["xai/"],
     },

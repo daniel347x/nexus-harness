@@ -8,6 +8,7 @@
     bash …/oc.sh usage --provider chatgpt --account work --json
     bash …/oc.sh usage --provider chatgpt --list-accounts [--json]
     bash …/oc.sh subscriptions snapshot [--provider P] [--refresh-only]  # the same normalized snapshot object
+    bash …/oc.sh usage --wake grok [--json]               # wake one stale meter now (P or P:LABEL), then read it
 
 The private registry holds account labels, order, settings and credential references, never secrets. Plain text shows
 every enabled account in ADAPTERS order; --json adds the normalized `subscriptions` snapshot without changing raw keys.
@@ -78,8 +79,10 @@ Spends no model quota on any provider:
     never as a failed command.
   • Grok (xAI subscription): GET the Grok CLI billing endpoint with the saved subscription OAuth selected by credential
     id, never the metered API key. The account-wide weekly percentage is coarse and rounded up; above 100% reads 100 used
-    / 0 left with an exhaustion note. At 100% Grok refuses because overage is off. Expired/rejected OAuth remains
-    auth-needed or historical: OpenCode refreshes it on its next Grok call. This reader never refreshes or activates.
+    / 0 left with an exhaustion note. At 100% Grok refuses because overage is off. OpenCode alone refreshes the OAuth,
+    on its next Grok call; when the token has lapsed or lapses within OpenCode's five-minute margin, the meter wake
+    makes that call (one tiny prompt in a throwaway session, deleted), and meanwhile the reading stays auth-needed or
+    historical with "meter wake in flight; retry about HH:MM". The reader itself never refreshes, rotates or activates.
   • OpenRouter prepaid credit: GET /api/v1/key and /api/v1/credits with the account's saved inference key. The lifetime
     balance is total_credits - total_usage, not a window, and warns below the registry's warn_below_usd (default $50).
     Per-key usage and an optional key limit stay separate; a /credits 403 or failure leaves the balance unknown, not zero.
@@ -90,6 +93,15 @@ Spends no model quota on any provider:
     concurrently in the default call; --json adds top-level keys. Readings follow the locked contract [ap:LCTHYT] §3:
     schemaVersion/id/provider/account/ok/status/source/observed_at/age_seconds/stale/error/retry_at/windows/balances/
     banked_resets/models/capabilities/provider_data/notes. Null never means zero.
+  • Stale meters heal themselves (`oc_usage_wake.py`): a provider module may declare a wake (what renews its meter,
+    when a reading is due, a claim and a failure cooldown). Every ordinary read hands its reading to it, so the
+    5-minute sampler, this command, `oc.sh subscriptions` and the Manager App start one detached, claimed wake per
+    due meter and return the last-good reading at once; a failed wake leaves the reading STALE with its reason and
+    never fails the call. Declared today: Grok (a tiny call through OpenCode) and the usage ledger (one call load).
+    Claude keeps its detached native renewal above; ChatGPT renews its Codex token on the read; Kimi, z.ai, Ollama
+    Cloud and OpenRouter read saved keys that do not lapse. `--wake P[:LABEL]` wakes one meter now and reads it again;
+    `--refresh-only` reads never wake. A wake records itself only in its claim file under
+    $XDG_STATE_HOME/opencode-companion/meter-wake/.
 Every ChatGPT reading names its source and age. On failure the last successful reading is explicitly STALE, never
 treated as current (even across a reset). Cache: $XDG_STATE_HOME/opencode-companion/chatgpt-usage.json, or
 chatgpt-usage-<label>.json per configured account — a cache is never shown under another account. Tokens are never
@@ -907,15 +919,19 @@ def account_usage(label: str, fetch: Fetch = http_json, now: float | None = None
 #   id=oc-usage@trigger_claude_renewal,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start the existing native --refresh worker detached for one due Claude login, never a model turn or selection. A per-identity marker and nonblocking lock deduplicate callers; started/in_flight/failed/cooldown results preserve backoff and prevent repeat native calls, and worker output stays off the terminal.,
+#   comment=Start the existing native --refresh worker detached for one due Claude login, never a model turn or selection; under a systemd unit (the 5-minute sampler) it gets its own transient unit so it outlives the caller. A per-identity marker and nonblocking lock deduplicate callers; started/in_flight/failed/cooldown results preserve backoff and prevent repeat native calls, and worker output stays off the terminal.,
 # ]
 def trigger_claude_renewal(account: dict, reading: dict, now: float | None = None,
-                           spawn=subprocess.Popen) -> dict | None:
+                           spawn=None) -> dict | None:
     """Claim one detached ``oc_usage.py --account LABEL --refresh --json`` for a due login.
 
     The claim is independent of the reading's freshness because a valid token can be inside its five-minute
     renewal window. The marker outlives the caller and expires after the whole native-plus-read worst case, so a
-    dead worker cannot suppress later attempts forever. No exception text or credential enters the marker."""
+    dead worker cannot suppress later attempts forever. No exception text or credential enters the marker.
+    The default ``spawn`` is the meter wake's detached start (``oc_usage_wake``), which survives a systemd caller."""
+    if spawn is None:
+        import oc_usage_wake
+        spawn = oc_usage_wake._SPAWN
     now = time.time() if now is None else now
     retry_at = reading.get("retry_at")
     if isinstance(retry_at, (int, float)) and retry_at > now:
@@ -1642,10 +1658,65 @@ def _list_accounts(json_output: bool) -> int:
 
 
 # @beacon[
+#   id=oc-usage@wake_command,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=oc.sh usage --wake P[:LABEL]: wake one meter now (a declared wake in the foreground through oc_usage_wake.wake_now, Claude's native --refresh, ChatGPT's Codex refresh, or none), then print the ordinary forced reading of that meter with one wake line first (text) or an added wake key (--json); the exit status is the reading's.,
+# ]
+def _wake_command(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
+    import io
+    from contextlib import redirect_stdout
+    import oc_subscriptions as subs
+    import oc_usage_wake
+    provider, _, label = args.wake.partition(":")
+    choices = ("claude", "chatgpt", *oc_usage_api.PROVIDERS)
+    if provider not in choices or (args.wake.endswith(":") and not label):
+        ap.error("--wake takes P or P:LABEL with a built-in provider: " + ", ".join(choices))
+    if (args.account or args.provider or args.list_accounts or args.refresh or args.refresh_only
+            or args.refresh_codex):
+        ap.error("--wake names its meter itself; it combines only with --json")
+    if provider == "claude":
+        outcome = {"status": "native", "detail": "Claude's own login renewal (--refresh), then a forced read"}
+        follow = (["--account", f"claude:{label}"] if label else ["--provider", "claude"]) + ["--refresh"]
+    elif provider == "chatgpt":
+        outcome = {"status": "native", "detail": "the Codex token refresh (--refresh-codex), then a read"}
+        follow = ["--provider", "chatgpt", *(["--account", label] if label else []), "--refresh-codex"]
+    else:
+        credential_id = None
+        if label:
+            try:
+                item = subs._resolve_account(subs._current_registry(), f"{provider}:{label}")
+                credential_id = (item.credentials[0] or {}).get("id")
+            except (subs.RegistryError, IndexError, AttributeError):
+                credential_id = None
+        if oc_usage_wake.hook(provider) is None:
+            outcome = {"status": "none", "detail": f"{provider} declares no meter wake: its reader uses a saved key "
+                                                   "that does not lapse, so it is simply read again"}
+        else:
+            outcome = oc_usage_wake.wake_now(provider, label or "main", credential_id=credential_id)
+        follow = (["--account", f"{provider}:{label}"] if label else ["--provider", provider]) + ["--refresh-only"]
+    buffer = io.StringIO()
+    with redirect_stdout(buffer):
+        code = main(follow + (["--json"] if args.json else []))
+    text = buffer.getvalue()
+    if args.json:
+        try:
+            payload = json.loads(text)
+            payload["wake"] = {"target": args.wake, **outcome}
+            print(json.dumps(payload, indent=1))
+        except ValueError:
+            print(text, end="")
+    else:
+        print(f"⏰ meter wake · {args.wake}: {outcome.get('status')} — {outcome.get('detail') or ''}".rstrip(" —"))
+        print(text, end="")
+    return code
+
+
+# @beacon[
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Subscription quota CLI: legacy raw readings and call forms stay compatible while the registry adds every account in adapter order, P:L focused reads and normalized subscription/subscriptions JSON. Claude raw, census and snapshot share the same readings; due logins renew only in detached oc_usage.py workers, and exit status follows the call's contract.,
+#   comment=Subscription quota CLI: legacy raw readings and call forms stay compatible while the registry adds every account in adapter order, P:L focused reads and normalized subscription/subscriptions JSON. Claude raw, census and snapshot share the same readings; due logins renew only in detached oc_usage.py workers and other stale meters through their declared wake (oc_usage_wake), --wake P[:LABEL] is the explicit form, and exit status follows the call's contract.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     import oc_subscriptions as subs
@@ -1671,7 +1742,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--refresh-only", action="store_true", help="force readings without starting Claude, renewing its login, or triggering a background renewal; provider backoff always wins")
     ap.add_argument("--refresh-codex", action="store_true",
                     help="renew the Codex OAuth of the ChatGPT account being read (ignored by a Claude-only read)")
+    ap.add_argument("--wake", metavar="P[:LABEL]",
+                    help="wake one meter now, then read it again: its declared wake in the foreground (Grok: one tiny "
+                         "call through OpenCode, which renews its own OAuth; ledger: one call load), Claude's native "
+                         "renewal (--refresh) or ChatGPT's Codex refresh; a meter with no wake is simply read again. "
+                         "Stale meters wake by themselves on an ordinary read; this is the explicit form")
     args = ap.parse_args(argv)
+    if args.wake is not None:
+        return _wake_command(args, ap)
     renewal_owner = os.environ.get("OC_USAGE_RENEWAL_WORKER")
     renewal_key = os.environ.get("OC_USAGE_RENEWAL_CACHE_KEY", "")
     if renewal_owner and renewal_key:

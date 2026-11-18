@@ -7,22 +7,27 @@ windows. The reading sums ``api_proxy_usd`` from the usage database
 the provider's meter: use outside this machine is invisible, prices need rows in
 the ``prices`` table, and the data is as fresh as the last database build. It
 reads only the local SQLite file (read-only), makes no network call and holds no
-credential. Shape: contract [ap:LCTHYT] §3; the recipe [ap:TT2OT8], docs/subscription-providers.md.
+credential. A stale reading wakes the call loader once (``oc_usage_wake``: one
+claimed start of the build timer's own unit, which systemd never runs twice at
+once). Shape: contract [ap:LCTHYT] §3; the recipe [ap:TT2OT8], docs/subscription-providers.md.
 """
 from __future__ import annotations
 
 import math
 import os
 import sqlite3
+import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import oc_usage_api as api
 
 DEFAULT_DB = Path.home() / ".local/state/opencode-companion/usage.sqlite"
 STALE_AFTER = 45 * 60          # the call loader runs every 15 minutes (oc.sh usage_db timers)
+BUILD_UNIT = "usage-db-build.service"   # the 15-minute call load (oc_usage_db.TIMERS); its start timeout is 900 s
+WAKE_TIMEOUT = 930
 KINDS = {18000: ("rolling_5h", "five-hour"), 86400: ("daily", "daily"), 604800: ("weekly", "weekly")}
 
 
@@ -192,6 +197,43 @@ def ledger_usage(label: str = "main", settings: dict | None = None, *, now: floa
     return reading
 
 
+def wake_due(reading: dict, now: float) -> str | None:
+    """Only a stale estimate wakes the loader; a missing database or bad settings is unavailable, which a load cannot fix."""
+    return "calls not loaded for 45 minutes" if reading.get("status") == "stale" else None
+
+
+def _last_build(path: Path | None = None) -> float | None:
+    try:
+        db = sqlite3.connect(f"file:{path or db_path()}?mode=ro", uri=True, timeout=10)
+        try:
+            built = db.execute("SELECT MAX(completed_at) FROM builds").fetchone()[0]
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return None
+    return float(built) if isinstance(built, (int, float)) and math.isfinite(built) else None
+
+
+# @beacon[
+#   id=oc-usage-ledger@wake_run,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The ledger's meter wake: start the usage database's own call-load unit now and wait for it (systemd never runs it twice at once, so it never doubles the 15-minute timer); success is a build newer than the stale threshold.,
+# ]
+def wake_run(target: dict, *, run: Callable[..., Any] = subprocess.run, clock: Callable[[], float] = time.time,
+             path: Path | None = None) -> dict:
+    try:
+        done = run(["systemctl", "--user", "start", BUILD_UNIT], capture_output=True, text=True, timeout=WAKE_TIMEOUT)
+    except Exception as error:  # noqa: BLE001 - no systemd, or the load outlived its timeout
+        return {"ok": False, "detail": f"could not run {BUILD_UNIT} ({type(error).__name__})"}
+    if done.returncode != 0:
+        return {"ok": False, "detail": f"{BUILD_UNIT} failed (exit {done.returncode}); see oc.sh usage_db timers"}
+    built = _last_build(path)
+    if built is not None and clock() - built <= STALE_AFTER:
+        return {"ok": True, "detail": f"calls loaded (build at {time.strftime('%H:%M', time.localtime(built))})"}
+    return {"ok": False, "detail": "the call load ran but recorded no recent build"}
+
+
 def render_ledger(reading: dict) -> list[str]:
     from oc_usage import when
     data = reading.get("provider_data") or {}
@@ -220,8 +262,10 @@ api.register_provider({
     "render": render_ledger,
     "source": "usage ledger estimate · this machine's calls at list prices",
     "cache": "ledger-usage",
+    "wake": {"what": "one call load into the usage database now", "due": wake_due, "run": wake_run,
+             "ttl": WAKE_TIMEOUT + 30, "cooldown": 900, "scope": "provider"},
     "capabilities": {
-        "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
+        "quota_kind": "windows", "read_usage": True, "renew": "background", "switch_modes": [],
         "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
         "concurrency_limit": None, "model_families": [],
     },

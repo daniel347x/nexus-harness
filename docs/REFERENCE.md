@@ -61,8 +61,9 @@ and sender kind `allocator`; calls without `--allocator` keep their existing lab
   The meter uses whole points, rounded up, and resets at the billing period end; above 100% it reads 100 used / 0 left
   with an exhaustion note. At 100% Grok refuses (overage off); no overage balance is shown. The reader uses the saved
   xAI subscription OAuth, not the metered API key. When that key is active, the sole subscription is still readable and
-  marked inactive. Expired or rejected tokens show an auth-needed or stale reading: OpenCode refreshes it on its next
-  Grok call. Usage never refreshes or activates a credential and never makes a model call. This replaces the scratch
+  marked inactive. Expired or rejected tokens show an auth-needed or stale reading while the meter wake makes one tiny
+  Grok call through OpenCode, which renews its own OAuth (`oc.sh usage --wake grok` by hand); the reader itself never
+  refreshes, rotates or activates a credential. This replaces the scratch
   `grok-sub/grok_check.py billing` reader.
 - **OpenRouter prepaid credit:** the plain output shows the lifetime balance remaining of total credit and current-key
   usage, or use `oc.sh usage --provider openrouter`. The balance is `total_credits - total_usage`, never resets, and

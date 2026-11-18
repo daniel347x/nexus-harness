@@ -105,7 +105,8 @@ quick-worker body. Name files for model and route (`ds41go-flash`, `quick-ds41go
    beaconed `‹name›_usage(**kwargs)` calling `api.read_provider("‹name›", **kwargs)`, and one `api.register_provider({...})`
    with `id`, `integration_id` (the OpenCode integration), `url`, `headers(key)`, `parse`, `render`, `source`, `cache`
    and `capabilities` (`quota_kind`, `at_limit`, `concurrency_limit`, `model_families: ["‹integration›/"]`). A composite
-   read uses `fetch`; an OAuth credential its own `read` (as `oc_usage_grok.py`).
+   read uses `fetch`; an OAuth credential its own `read` (as `oc_usage_grok.py`) and, if its meter can go stale, a
+   `wake` (4c).
 2. One import line in `scripts/oc_usage.py`.
 3. `scripts/oc_subscriptions.py`: the name in `PROVIDERS`, `SOURCE`, `ALLOWED_PROVIDER_DATA`; its family in
    `_static_capabilities`; a branch in `_read_new_raw`; an `Adapter(...)` in `ADAPTERS` (credential kind `opencode`, the
@@ -164,7 +165,8 @@ table; shortened here):
 - `concurrency`: requests in flight, when the plan publishes it (it becomes `capabilities.concurrency_limit`).
 
 The reading is honest about what it is: its source says estimate; it is stale when the database has not loaded calls
-for 45 minutes (`oc.sh usage_db timers`); unpriced calls are counted as zero and named; it misses use outside this
+for 45 minutes (`oc.sh usage_db timers`), and a stale reading wakes one call load by itself (4c); unpriced calls are
+counted as zero and named; it misses use outside this
 machine; a window past its allowance reads 100% with a note. The quota sampler never stores ledger readings as meter
 readings. `capabilities.model_families` is `["‹provider›/"]` for each provider named. When the provider later adds a
   usage endpoint, a reader module (4a) replaces the ledger account.
@@ -175,6 +177,20 @@ pool, a rolling 7-day 25% window until its reset mode is known, and the billing 
 modeled. Both purchase anchors are `2026-11-18T04:30:00-05:00`.
 Posture recognizes Ollama's stored monthly meter and each new provider's separate spend family; the two ledger
 pools have no posture meter, just like Go. The normalized live usage snapshot still includes all three accounts.
+
+### c · A meter that can go stale: declare its wake
+
+A reading goes stale when the credential it borrows lapses and nothing renews it (Grok's OpenCode OAuth, while no
+Grok seat runs). Give the provider's `register_provider` spec a `wake`: `what` (one line), `due(reading, now)` (the
+reason, or None when a wake cannot help: an inactive credential, a provider that is down), `run(target)` returning
+`{"ok", "detail"}` (a tiny model call through OpenCode on the provider's route, a native CLI call, a unit start or a
+token refresh; never rotate a token OpenCode owns), `ttl`, `cooldown`, and `scope: "provider"` when every account
+shares one renewal (the ledger's call load). `scripts/oc_usage_wake.py` does the rest: every ordinary read hands its
+reading to the hook, one claimed detached worker runs it (in its own systemd unit under the sampler), the reading
+says "meter wake in flight; retry about HH:MM", a failed wake leaves it STALE with its reason, and the normalized
+`capabilities.renew` reads `background`. `oc.sh usage --wake ‹provider›[:‹label›]` runs it by hand. Test it with a
+fake spawn and a fake OpenCode client, as `scripts/test_oc_usage_wake.py` does. A saved API key that does not lapse
+(Kimi, z.ai, Ollama Cloud, OpenRouter) needs no wake.
 
 ## 5 · Usage-database prices
 

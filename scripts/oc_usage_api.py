@@ -4,6 +4,8 @@ A provider lives in its own ``oc_usage_<name>.py`` module and calls
 ``register_provider`` once at import. Adding OpenRouter or Grok later means
 adding that module and one import line in ``oc_usage.py``; the default,
 focused CLI, JSON and concurrent-read paths need no provider-specific edit.
+A meter that can go stale also declares a ``wake`` in its spec (``oc_usage_wake``):
+``read_provider`` hands every ordinary reading to it.
 
 Readings follow the locked subscriptions contract [ap:LCTHYT] §3. Only public
 account metadata and normalized readings leave this module. The OpenCode
@@ -346,7 +348,7 @@ def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: st
 #   id=oc-usage-api@read_provider,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Dispatch explicit provider readers and credential_id-selected keys through the identity cache/backoff; preserve provider plan on cache hits, map rejected credentials to auth_needed and admission failures with last-good to stale, and retain true observation age and secret-free normalized readings.,
+#   comment=Dispatch explicit provider readers and credential_id-selected keys through the identity cache/backoff; preserve provider plan on cache hits, map rejected credentials to auth_needed and admission failures with last-good to stale, and retain true observation age and secret-free normalized readings. An ordinary (unforced) read hands its reading to the provider's declared meter wake (oc_usage_wake.after_read); a forced --refresh-only read never wakes.,
 # ]
 def read_provider(name: str, *, credential_id: str | None = None,
                   fetch: Callable[[str, dict], Any] | None = None,
@@ -354,6 +356,17 @@ def read_provider(name: str, *, credential_id: str | None = None,
                   credential_get: Callable[..., Any] | None = None, account: str | None = None,
                   force: bool = False) -> dict:
     """Use an explicit provider reader, else the existing API-key/cache path; failures are data."""
+    reading = _read_provider(name, credential_id=credential_id, fetch=fetch, now=now, cache_dir=cache_dir,
+                             credential_get=credential_get, account=account, force=force)
+    if force:
+        return reading
+    import oc_usage_wake  # the stale-meter wake; imported here because it imports this module
+    return oc_usage_wake.after_read(name, reading, credential_id=credential_id, now=now)
+
+
+def _read_provider(name: str, *, credential_id: str | None, fetch: Callable[[str, dict], Any] | None,
+                   now: float | None, cache_dir: Any, credential_get: Callable[..., Any] | None,
+                   account: str | None, force: bool) -> dict:
     spec = PROVIDERS[name]
     if spec.get("read") is not None:
         return spec["read"](credential_id=credential_id, fetch=fetch, now=now, cache_dir=cache_dir,

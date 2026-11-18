@@ -472,7 +472,8 @@ def test_five_adapters_are_wired_with_capabilities(tmp_path, monkeypatch):
         result = subs.read_usage(f"{provider}:main")
         assert result["status"] == "ok" and result["ok"] is True
         assert result["capabilities"]["read_usage"] is True
-        assert result["capabilities"]["renew"] == "none"
+        # A provider whose module declares a meter wake renews in the background (oc_usage_wake).
+        assert result["capabilities"]["renew"] == ("background" if provider == "grok" else "none")
         assert result["capabilities"]["switch_modes"] == []
     assert [r["provider"] for r in subs.read_all()] == ["kimi", "zai", "grok", "openrouter", "ollama"]
 

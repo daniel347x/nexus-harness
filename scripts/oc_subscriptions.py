@@ -760,14 +760,14 @@ def _static_capabilities(provider: str, account: Account, raw: dict | None = Non
     if provider == "ledger":
         settings = account.settings if account is not None else {}
         concurrency = settings.get("concurrency")
-        return {**common, "quota_kind": "windows", "renew": "none", "switch_modes": [],
+        return {**common, "quota_kind": "windows", "renew": _wake_renew(provider), "switch_modes": [],
                 "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
                 "concurrency_limit": concurrency if type(concurrency) is int else None,
                 "model_families": [f"{name}/" for name in settings.get("providers") or []]}
     if provider == "ollama":
         balances = (raw or {}).get("balances") if isinstance(raw, dict) else None
         wallet = any(isinstance(row, dict) and row.get("enabled") is True for row in balances or [])
-        return {**common, "quota_kind": "both", "renew": "none", "switch_modes": [],
+        return {**common, "quota_kind": "both", "renew": _wake_renew(provider), "switch_modes": [],
                 "running_account_semantics": "unknown", "switch_spends_quota": None,
                 "at_limit": "extra_usage" if wallet else "stop",
                 "concurrency_limit": 10, "model_families": ["ollama-cloud/"]}
@@ -779,9 +779,16 @@ def _static_capabilities(provider: str, account: Account, raw: dict | None = Non
         wallet = next((b for b in raw.get("balances") or [] if isinstance(b, dict) and b.get("id") == "wallet"), None)
         if wallet and wallet.get("enabled") is True:
             at_limit = "extra_usage"
-    return {**common, "quota_kind": quota, "renew": "none", "switch_modes": [],
+    return {**common, "quota_kind": quota, "renew": _wake_renew(provider), "switch_modes": [],
             "running_account_semantics": "unknown", "switch_spends_quota": None,
             "at_limit": at_limit, "model_families": [families[provider]]}
+
+
+def _wake_renew(provider: str) -> str:
+    """``background`` for a provider whose module declares a meter wake (oc_usage_wake), else ``none``."""
+    import oc_usage  # noqa: F401 - registers every provider module and its wake
+    import oc_usage_wake
+    return "background" if oc_usage_wake.hook(provider) else "none"
 
 
 # @beacon[
@@ -1121,24 +1128,30 @@ def _read_chatgpt_raw(account: Account, options: ReadOptions, ctx: Context) -> d
 
 
 def _read_new_raw(provider: str, account: Account, options: ReadOptions, ctx: Context) -> dict:
-    """Call the existing reader by saved credential id; never by the display label."""
+    """Call the existing reader by saved credential id; never by the display label. An ordinary (auto-renew) read
+    hands the reading to the provider's declared meter wake (``oc_usage_wake``), which renews a stale meter."""
     import oc_usage
     credential_id = account.credentials[0].get("id")
     if provider == "kimi":
-        return oc_usage.oc_usage_kimi.kimi_usage(credential_id=credential_id, force=options.force)
-    if provider == "zai":
-        return oc_usage.oc_usage_zai.zai_usage(credential_id=credential_id, force=options.force)
-    if provider == "grok":
-        return oc_usage.oc_usage_grok.grok_usage(credential_id=credential_id, force=options.force)
-    if provider == "openrouter":
-        return oc_usage.oc_usage_openrouter.openrouter_usage(
+        raw = oc_usage.oc_usage_kimi.kimi_usage(credential_id=credential_id, force=options.force)
+    elif provider == "zai":
+        raw = oc_usage.oc_usage_zai.zai_usage(credential_id=credential_id, force=options.force)
+    elif provider == "grok":
+        raw = oc_usage.oc_usage_grok.grok_usage(credential_id=credential_id, force=options.force)
+    elif provider == "openrouter":
+        raw = oc_usage.oc_usage_openrouter.openrouter_usage(
             credential_id=credential_id, force=options.force,
             warn_below_usd=account.settings["warn_below_usd"])
-    if provider == "ollama":
-        return oc_usage.oc_usage_ollama.ollama_usage(credential_id=credential_id, force=options.force)
-    if provider == "ledger":
-        return oc_usage.oc_usage_ledger.ledger_usage(account.label, account.settings)
-    raise RegistryError(f"unknown provider {provider!r}")
+    elif provider == "ollama":
+        raw = oc_usage.oc_usage_ollama.ollama_usage(credential_id=credential_id, force=options.force)
+    elif provider == "ledger":
+        raw = oc_usage.oc_usage_ledger.ledger_usage(account.label, account.settings)
+    else:
+        raise RegistryError(f"unknown provider {provider!r}")
+    if options.renew == "auto":
+        import oc_usage_wake
+        raw = oc_usage_wake.after_read(provider, raw, label=account.label, credential_id=credential_id)
+    return raw
 
 
 def _new_reader(provider: str) -> Callable[[Account, ReadOptions, Context], dict]:
@@ -1226,6 +1239,11 @@ def _read_usage_account(item: Account, options: ReadOptions, ctx: Context, raw: 
                           item)
     reading["account"]["active"] = active
     reading["capabilities"] = adapter.capabilities(item, raw)
+    if isinstance(raw, dict) and isinstance(raw.get("wake"), dict):
+        # Additive: a meter wake in flight, or its failure and next try (oc_usage_wake.annotate).
+        reading["wake"] = {key: _clean_text(value) if isinstance(value, str) else value
+                           for key, value in raw["wake"].items()
+                           if key in ("status", "reason", "what", "retry_at", "error")}
     try:
         from usage_db_quota import attach_pace
         attach_pace(reading)  # pace per window/balance and the peak clock; additive, None without the database
