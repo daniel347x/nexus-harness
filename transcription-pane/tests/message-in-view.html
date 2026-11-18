@@ -4,7 +4,7 @@
 <div id="row" class="dr-row"></div><pre id="results">running…</pre>
 <script src="../static/vendor/marked.umd.js"></script><script src="../static/vendor/purify.min.js"></script><script src="../static/message-markdown.js"></script>
 <script src="../static/refine-defaults.js"></script><script src="../static/refine-core.js"></script>
-<script src="../static/refine-settings.js"></script><script src="../static/drafts.js"></script><script src="../static/note-editor.js"></script><script src="../static/reply.js"></script>
+<script src="../static/refine-settings.js"></script><script src="../static/drafts.js"></script><script src="../static/edit-records.js"></script><script src="../static/note-editor.js"></script><script src="../static/reply.js"></script>
 <script>
 // run_phone_device_browser.cjs drives this page with REAL device metrics and REAL touch (Chrome's own hit-testing, its own pan and its own click): the view's scroll
 // by a finger, ⤢ by a tap, a finger that starts on ⤢ and moves. The keyboard is simulated as m.js sees one: the visual viewport shorter than the window, the frame on
@@ -12,6 +12,10 @@
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(test,what)=>{for(let i=0;i<600;i++){const v=test();if(v)return v;await sleep(25);}throw new Error('timeout: '+what);};
+  // Test-only cleanup: every physical version (and the one legacy slot) that belongs to this exact note key.
+  const clearNoteDrafts=key=>{const names=[];for(let i=0;i<localStorage.length;i++)names.push(localStorage.key(i));
+    for(const name of names){if(!name.startsWith('opc_note_draft_v1:'))continue;let record=null;try{record=JSON.parse(localStorage.getItem(name));}catch(_){}
+      if((record&&record.key===key)||name==='opc_note_draft_v1:'+key)localStorage.removeItem(name);}};
   const check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const MSG='## The retry fix\n\nThe **retry bug** is fixed in `oc_steer.py`.\n\n| Unit | State |\n|---|---|\n| Steer | fixed |\n\n```\nretry(1)\n```\n\n'+'Another sentence of the message to read while dictating. '.repeat(60)+'\n\nThe very end.';
   const M=NOTE_WRITER_BLOCK_MARK,WRITER=[M,'### Retry fix ships Friday','You said the **retry bug** is fixed.',M,'### Pricing stays open','You asked whether pricing is still open.'].join('\n');
@@ -64,7 +68,7 @@
         check(name+' at '+height+': text arriving meanwhile lands in the box',box().value==='what I am saying and more');
         await tap($('.opc-msg-grow'));
         check(name+' at '+height+': a real tap brings it back, one toggle again',!large()&&document.activeElement===box()&&box().value==='what I am saying and more');
-        R.close();E.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);localStorage.removeItem('opc_note_draft_v1:'+NOTE);await sleep(30);
+        R.close();E.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);clearNoteDrafts(NOTE);await sleep(30);
       }
     }
     // (Run before the RA&B sections below, so a failure there cannot keep these ⌨ checks from running.)

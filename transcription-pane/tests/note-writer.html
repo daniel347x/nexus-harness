@@ -8,7 +8,10 @@
 <script src="../static/refine-defaults.js"></script>
 <script src="../static/refine-core.js"></script>
 <script src="../static/refine-settings.js"></script>
+<script src="../static/edit-records.js"></script>
 <script src="../static/note-editor.js"></script>
+<script src="conversation-harness.cjs"></script>
+<script src="note-owned-recovery.js"></script>
 <script>
 // note-editor.js on a page standing in for both hosts (the desktop panel, then the phone's whole-screen sheet), with the real
 // refine-defaults.js prompt and the real Markdown renderer. fetch is stubbed: GET /api/item-stars/note-context answers the
@@ -41,7 +44,8 @@
   const reply=(text,code=200,extra={})=>writes.at(-1).resolve(json(code,code===200?{schemaVersion:1,text,model:'claude-opus-5-5',effort:'medium',account:'work',seconds:3,...extra}:extra));
   const writesReach=async n=>{for(let i=0;i<100&&writes.length<n;i++)await sleep(10);};
   const saves=[],saver=text=>{saves.push(text);return Promise.resolve(true);};
-  const openItem=text=>{localStorage.removeItem('opc_note_draft_v1:'+itemKey);return E.open({title:'📝 Note · 💬 Answer',subtitle:'This conversation',text,key:itemKey,context:{item:itemKey},save:saver});};
+  const clearNote=key=>noteRecoveryFixture.clear(localStorage,key);
+  const openItem=text=>{clearNote(itemKey);return E.open({title:'📝 Note · 💬 Answer',subtitle:'This conversation',text,key:itemKey,context:{item:itemKey},save:saver});};
   try {
     localStorage.clear();
     // ---- the button: only where the note has a subject Claude can read
@@ -95,7 +99,7 @@
     check('OK replaces the note\'s text with the checked blocks, in order, separated by a --- section break; the picker goes; nothing saved yet: '+status(),
       box().value==='**Retry bug** fixed.\n\n---\n\nDeploy on Friday.'&&!$('.opc-note-picker')&&saves.length===0&&!box().readOnly&&
       /The note is now 2 of Claude’s 3 short blocks\. Undo puts back the text from before/.test(status())&&
-      JSON.parse(localStorage.getItem('opc_note_draft_v1:'+itemKey) || '{}').text==='**Retry bug** fixed.\n\n---\n\nDeploy on Friday.');
+      noteRecoveryFixture.latest(localStorage,itemKey)?.text==='**Retry bug** fixed.\n\n---\n\nDeploy on Friday.');
     check('the window\'s Undo now shows',!$('.opc-note-undo').hidden&&$('.opc-note-undo').textContent==='Undo');
     tap($('.opc-note-undo'));
     check('Undo restores the text that was there before (empty here), Redo brings the blocks back',box().value===''&&$('.opc-note-undo').textContent==='Redo'&&/before Claude’s note is back/.test(status()));
@@ -210,7 +214,7 @@
     const callKey='item:opencode:ses_w1@msg_3/call_9',callCtx={schemaVersion:1,key:callKey,kind:'call',
       item:'A tool call: Bash · completed\nSummary: command: pytest -q\n\nInput:\n{"command":"pytest -q"}\n\nOutput:\n12 passed',
       history:'[USER]\nRun the tests.',historyBoundaries:[],historyBytes:20480,after:'[ASSISTANT]\nAll green.',afterBytes:2048,unavailable:null};
-    context=()=>json(200,callCtx);localStorage.removeItem('opc_note_draft_v1:'+callKey);
+    context=()=>json(200,callCtx);clearNote(callKey);
     E.open({title:'📝 Note · 🔧 Bash · completed',text:'',key:callKey,context:{item:callKey,call:true},save:saver});
     check('a tool call\'s note: ✍️ Short and ✍️ Full, saying they write one block from the call\'s input and output',
       $('.opc-note-write')?.textContent==='✍️ Short'&&$('.opc-note-write-full')?.textContent==='✍️ Full'&&/the tool call, its input and its output, and answers with one block/.test($('.opc-note-write').title)&&
@@ -228,7 +232,7 @@
       /^Claude wrote one short block in \d+ s \(Opus 5\.5 · medium, with the call’s input and output\)/.test(status()));
     tap($('.opc-note-picker-ok'));
     check('…OK makes it the note, one block with no --- inside it',box().value==='Ran `pytest -q`: 12 passed.\n\nNothing failed.'&&/The note is now Claude’s short block\./.test(status()));
-    E.close();localStorage.removeItem('opc_note_draft_v1:'+callKey);
+    E.close();clearNote(callKey);
     // The kind comes from the context Claude reads, not the caller's hint: a call's note opened without it writes the call's request too.
     E.open({title:'t',text:'',key:callKey,context:{item:callKey},save:saver});
     check('without the hint the buttons say what a message\'s say',!!$('.opc-note-write')&&/the item and its conversation/.test($('.opc-note-write').title));
@@ -236,7 +240,7 @@
     check('✍️ Full on a call: the same call request, without the short texts',
       JSON.stringify({system:writes.at(-1).body.system,user:writes.at(-1).body.user})===JSON.stringify(E.engine.writerRequest({context:{item:callKey}},callCtx,'',{mode:'full',kind:'call'}))&&
       !writes.at(-1).body.system.includes('SHORT SUMMARIES')&&/^Claude is writing a full note/.test(status()));
-    reply(M+'\nOne.');await sleep(20);tap($('.opc-note-picker-cancel'));E.close();localStorage.removeItem('opc_note_draft_v1:'+callKey);
+    reply(M+'\nOne.');await sleep(20);tap($('.opc-note-picker-cancel'));E.close();clearNote(callKey);
     // ---- Dan's own message: the message's request plus its one section, its conversation as ever
     const userCtx={...ctx,item:'A message from the user:\nShould we ship Friday?'};context=()=>json(200,userCtx);
     openItem('');const c2=writes.length;tap($('.opc-note-write'));await writesReach(c2+1);
@@ -253,8 +257,9 @@
       openItem('Saved note before my edits');
       const before='My exact words\n\nAccepted block A\n\n---\n\nAccepted block B',n=writes.length;type(before);tap($('.opc-note-write'));await writesReach(n+1);
       reply(null,502,{schemaVersion:1,status:'route',error:'Claude Code did not prove the subscription login (apiKeySource must be none, never an API key); nothing was sent back'});await sleep(10);
+      const deviceDraft=[...Object.keys(localStorage)].map(key=>{try{return JSON.parse(localStorage.getItem(key));}catch(e){return null;}}).find(record=>record&&record.key===itemKey&&record.text===before);
       check('phone '+witness+' route error: no output picker or save, exact note and accepted blocks stay editable and saved as a device draft',editor().dataset.layout==='sheet'&&box().value===before&&!box().readOnly&&
-        !$('.opc-note-picker')&&status().includes('did not prove the subscription login')&&JSON.parse(localStorage.getItem('opc_note_draft_v1:'+itemKey)||'{}').text===before);
+        !$('.opc-note-picker')&&status().includes('did not prove the subscription login')&&deviceDraft&&deviceDraft.text===before);
       E.close();
     }
     // ---- ✍️ Full (or Short), then Save: RA&S's one tap, Claude's blocks written in the background exactly as ✍️ reads them,
@@ -267,6 +272,7 @@
       const openKeyed=(key,text='',extra={})=>{localStorage.removeItem('opc_note_draft_v1:'+key);
         return E.open({title:'📝 Note · 💬 Answer',subtitle:'This conversation',text,key,context:{item:key},save:saverFor(key),afterSave:()=>afterSaves.push(key),...extra});};
       const rasWrite=mode=>{tap($('.opc-note-ras'));tap($('.opc-note-ras-write-'+mode));};
+      const recordText=(key,text)=>[...Object.keys(localStorage)].map(storageKey=>{try{return JSON.parse(localStorage.getItem(storageKey));}catch(e){return null;}}).find(record=>record&&record.key===key&&(text==null||record.text===text));
       const menuItems=()=>[...$('.opc-note-ras-menu').querySelectorAll('[role="menuitem"]')];
       openKeyed(itemKey,'');
       tap($('.opc-note-ras'));
@@ -281,7 +287,7 @@
       const beforeFull=writes.length;type('my own hint');rasWrite('full');
       check('✍️ Full, then Save: the window closes at once, afterSave waits for this operation, the note is pending on its row and its text is kept on this device '+JSON.stringify({after:afterSaves,pending:E.pending()}),
         !editor()&&afterSaves.length===0&&E.status(itemKey)==='pending'&&JSON.stringify(E.pending())===JSON.stringify([itemKey])&&
-        JSON.parse(localStorage.getItem('opc_note_draft_v1:'+itemKey)||'null')?.text==='my own hint');
+        recordText(itemKey,'my own hint')?.text==='my own hint');
       await writesReach(beforeFull+1);
       const fullReq=writes.at(-1)?.body||{};
       check('…and exactly one POST /api/note-writer carries the full request ✍️ Full sends, the note’s text as Dan’s existing text',
@@ -292,13 +298,13 @@
       check('…the same note does not open while it is being written and saved: a note over the page says so, its text still on this device',
         sameNote===false&&!editor()&&toasts().length===1&&toasts()[0].dataset.error==='false'&&
         /📝 Note · 💬 Answer \(This conversation\) is still being written or refined and saved in the background \(RA&S\); open it again once it has saved\./.test(toasts()[0].textContent)&&
-        JSON.parse(localStorage.getItem('opc_note_draft_v1:'+itemKey)||'null')?.text==='my own hint');
+        recordText(itemKey,'my own hint')?.text==='my own hint');
       clearToasts();
       reply(M2+'\nFirst block.\n'+M2+'\nSecond block.');await sleep(20);
       check('…every block comes back joined by --- lines and saved once with the note’s own key, its captured base and an operation id, then afterSave runs once and the device copy goes',
         JSON.stringify(landed)==='[{"key":"'+itemKey+'","text":"First block.\\n\\n---\\n\\nSecond block."}]'&&captures.at(-1)?.base===''&&typeof captures.at(-1)?.operationId==='string'&&captures.at(-1).operationId.length>0&&
         JSON.stringify(afterSaves)==='["'+itemKey+'"]'&&E.status(itemKey)==='done'&&!E.pending().length&&
-        !localStorage.getItem('opc_note_draft_v1:'+itemKey)&&!toasts().length);
+        !recordText(itemKey,'my own hint')&&!toasts().length);
       // A blank note, short mode, and one block alone: the text exactly, no --- added.
       const shortKey='item:opencode:ses_w1@msg_ras_short';openKeyed(shortKey,'');
       const beforeShort=writes.length;rasWrite('short');await writesReach(beforeShort+1);
@@ -317,7 +323,7 @@
       check('a failed writer call: nothing is saved, an error note over the page names the note, with Open, and the text stays on this device '+(failed?.textContent||''),
         landed.length===landedBefore&&failed?.dataset.error==='true'&&failed.getAttribute('role')==='alert'&&!!failed.querySelector('.opc-note-toast-open')&&
         /Refine failed: Claude couldn’t write the note: boom\. Nothing was saved; your text is kept on this device\./.test(failed.textContent)&&
-        E.status(failKey)===''&&!E.pending().length&&JSON.parse(localStorage.getItem('opc_note_draft_v1:'+failKey)||'null')?.text==='kept words');
+        E.status(failKey)===''&&!E.pending().length&&recordText(failKey,'kept words')?.text==='kept words');
       tap(failed.querySelector('.opc-note-toast-open'));
       check('…its Open brings the note back with its text offered back from this device',!!editor()&&box().value==='kept words'&&!toasts().length&&
         /Unsaved text from .* on this device · Cancel drops it\./.test($('.opc-note-restored')?.textContent||''));
@@ -348,6 +354,106 @@
     E.configure({sheet:false});globalThis.fetch=realFetch;localStorage.clear();
     check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));
   } catch(e) { checks.push({name:'exception: '+(e.stack || e.message),passed:false}); }
+  async function runCrossPagePickup(record) {
+    const H = globalThis.ConversationHarness, frames = new Set();
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const assert = (condition, message) => { if (!condition) throw Error(message); };
+    const scenario = async (name, run) => { try { await run(); record('U06 cross-page ' + name, true); } catch (error) { record('U06 cross-page ' + name + ': ' + error.message, false); } finally { for (const actor of [...frames]) actor.remove(); } };
+    let actorId = 0;
+    async function mount(storage, adapterFactory = value => value) {
+      const frame = document.createElement('iframe'); frame.style.cssText = 'position:fixed;left:-2000px;width:1000px;height:800px'; document.body.append(frame);
+      const loaded = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }));
+      frame.srcdoc = '<!doctype html><body></body>'; await loaded;
+      const w = frame.contentWindow, d = w.document, id = 'U06 pickup ' + (++actorId), saves = [];
+      const connection = storage.connect(id, change => { const event = new w.Event('storage'); Object.defineProperty(event, 'key', { value: change.key }); w.dispatchEvent(event); });
+      const adapter = adapterFactory(connection);
+      Object.defineProperty(w, 'localStorage', { configurable: true, value: adapter });
+      w.confirm = () => true;
+      w.fetch = () => Promise.reject(Error('inert'));
+      for (const asset of ['refine-defaults.js', 'refine-core.js', 'edit-records.js', 'note-editor.js']) {
+        await new Promise((resolve, reject) => { const script = d.createElement('script'); script.src = new URL('../static/' + asset, location.href); script.onload = resolve; script.onerror = reject; d.body.append(script); });
+      }
+      const E = w.opcNoteEditor;
+      const actor = { frame, w, d, storage, adapter, E, saves,
+        node: selector => d.querySelector(selector), box: () => d.querySelector('.opc-note-text'),
+        open(key, text, save = value => { saves.push(value); return true; }) { return E.open({ title: 'Invented pickup note', key, text, save }); },
+        type(text) { const box = actor.box(); box.value = text; box.dispatchEvent(new w.Event('input', { bubbles: true })); },
+        tap(selector) { actor.node(selector).click(); },
+        escape() { actor.box().dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); },
+        remove() { connection.disconnect(); frame.remove(); frames.delete(actor); } };
+      frames.add(actor); return actor;
+    }
+    const stale = (storage, key, text, base) => noteRecoveryFixture.entries(storage, key).filter(entry => entry.record.text === text && entry.record.base === base);
+    const S = 'saved note S', T = 'Words dictated before the page went away\n', C = 'Corrected words saved after the reload';
+    await scenario('Save finishes the picked-up draft; the same page and a new page show the saved note, and a quick Save submits it', async () => {
+      const storage = H.makeStorage(), key = 'session:pickup-save', D1 = await mount(storage);
+      D1.open(key, S); D1.type(T); D1.escape();
+      const source = noteRecoveryFixture.entries(storage, key).find(entry => entry.record.text === T && entry.record.base === S);
+      assert(source, 'Escape did not keep exact T over S');
+      D1.remove();
+      const D2 = await mount(storage); D2.open(key, S);
+      assert(D2.box().value === T && /Cancel drops it\./.test(D2.node('.opc-note-restored')?.textContent || ''), 'D2 was not offered exact T');
+      assert(storage.getItem(source.physical) === source.value, 'opening consumed the source');
+      D2.type(C); D2.tap('.opc-note-save'); await sleep(20);
+      assert(D2.saves.at(-1) === C && !D2.E.isOpen(), 'Save did not submit C');
+      assert(!stale(storage, key, T, S).length, 'T over S remained after Save: ' + noteRecoveryFixture.serialized(storage, key));
+      D2.open(key, C);
+      assert(D2.box().value === C && !D2.node('.opc-note-restored'), 'reopen in D2 did not show saved C without a banner');
+      D2.escape();
+      const D3 = await mount(storage); D3.open(key, C);
+      assert(D3.box().value === C && !D3.node('.opc-note-restored'), 'new page D3 did not show saved C');
+      D3.tap('.opc-note-save'); await sleep(20);
+      assert(D3.saves.at(-1) === C && D3.saves.at(-1) !== T, 'a quick Save resubmitted the stale draft');
+      assert(!stale(storage, key, T, S).length, 'T over S returned after D3 Save');
+    });
+    await scenario('Cancel finishes the picked-up draft; the same page and a new page show the saved note', async () => {
+      const storage = H.makeStorage(), key = 'session:pickup-cancel', D1 = await mount(storage);
+      D1.open(key, S); D1.type(T); D1.escape(); D1.remove();
+      const D2 = await mount(storage); D2.open(key, S);
+      assert(D2.box().value === T && /Cancel drops it\./.test(D2.node('.opc-note-restored')?.textContent || ''), 'Cancel pickup was not offered T');
+      D2.tap('.opc-note-cancel'); await sleep(10);
+      assert(!D2.saves.length && !D2.E.isOpen(), 'Cancel saved or stayed open');
+      D2.open(key, S);
+      assert(D2.box().value === S && !D2.node('.opc-note-restored'), 'reopen after Cancel offered T again: ' + D2.box().value);
+      D2.escape();
+      const D3 = await mount(storage); D3.open(key, S);
+      assert(D3.box().value === S && !D3.node('.opc-note-restored'), 'new page after Cancel offered T again: ' + D3.box().value);
+      assert(!stale(storage, key, T, S).length, 'T over S remained after Cancel');
+    });
+    for (const action of ['Save', 'Cancel']) await scenario('a live newer source survives ' + action, async () => {
+      const storage = H.makeStorage(), key = 'session:pickup-live-' + action, D1 = await mount(storage);
+      D1.open(key, S); D1.type(T);
+      const source = noteRecoveryFixture.entries(storage, key).find(entry => entry.record.text === T);
+      const D2 = await mount(storage); D2.open(key, S);
+      assert(D2.box().value === T && storage.getItem(source.physical) === source.value, 'the live copy consumed the source');
+      const T2 = 'Newer source words after the copy\n';
+      D1.type(T2);
+      assert(D1.box().value === T2, 'the source editor lost its newer words before settlement');
+      if (action === 'Save') { D2.type(C); D2.tap('.opc-note-save'); } else D2.tap('.opc-note-cancel');
+      await sleep(20);
+      assert(noteRecoveryFixture.entries(storage, key).some(entry => entry.record.text === T2 && entry.record.base === S), action + ' deleted the newer source tuple');
+      assert(D1.box().value === T2 && D1.E.isOpen(), action + ' cleared the live source editor');
+      if (action === 'Save') assert(D2.saves.at(-1) === C, 'Save submitted the stale draft instead of C');
+    });
+    await scenario('a write at the copied-source deletion boundary survives', async () => {
+      const storage = H.makeStorage(), key = 'session:pickup-boundary', D1 = await mount(storage);
+      D1.open(key, S); D1.type(T);
+      const source = noteRecoveryFixture.entries(storage, key).find(entry => entry.record.text === T);
+      let D2, fired = false;
+      D2 = await mount(storage, adapter => ({ ...adapter, get length() { return adapter.length; }, removeItem(itemKey) {
+        if (!fired && itemKey === source.physical) { fired = true; D1.type('words written at the deletion boundary\n'); }
+        return adapter.removeItem(itemKey);
+      } }));
+      D2.open(key, S); D2.tap('.opc-note-cancel'); await sleep(20);
+      assert(fired, 'source removal did not run');
+      assert(D1.box().value === 'words written at the deletion boundary\n', 'the source editor lost the boundary write');
+      assert(noteRecoveryFixture.entries(storage, key).some(entry => entry.record.text === 'words written at the deletion boundary\n'), 'the boundary write was not stored');
+    });
+  }
+  await runOwnedNoteRecovery(record,true);
+  try { await runCrossPagePickup(record); } catch (error) { record('U06 cross-page exception: ' + (error.stack || error.message), false); }
+  try { await runProtectedSourceSettlement(record); } catch (error) { record('U06 protected-history exception: ' + (error.stack || error.message), false); }
+  try { await runTakeOverSettlement(record); } catch (error) { record('U06 take-over exception: ' + (error.stack || error.message), false); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();
