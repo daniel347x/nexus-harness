@@ -46,6 +46,7 @@ def state_dir(tmp_path, monkeypatch):
     state = tmp_path / "state"
     state.mkdir()
     monkeypatch.setattr(posture, "STATE_DIR", state)
+    monkeypatch.setenv("OC_SUBSCRIPTIONS", str(tmp_path / "absent-subscriptions.json"))
     return state
 
 

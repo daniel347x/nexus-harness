@@ -125,6 +125,21 @@ no-key exception: fixtures use the documented `GET https://ollama.com/api/balanc
 to the Manager. `ollama:main` follows the saved `ollama-cloud` credential; with none saved it reports
 "no credential saved" without failing the other pools. Included monthly dollars, `period.until`, purchased credits
 and legacy session/weekly percentages have separate fields.
+`opendesign:main` instead uses `credentials: [{"kind": "vela"}]`: the official
+`@powerformer/vela-cli` saves `profiles.prod.controlKey` in WSL `~/.amr/config.json`.
+Install it with `npm install -g @powerformer/vela-cli@0.1.10`, then sign in once with
+`AMR_HOME="$HOME/.amr" VELA_PROFILE=prod "$HOME/.local/node-v22.23.2-linux-x64/bin/vela" login`
+and approve its browser device code on the account that owns Max. The binary is not on PATH here.
+The reader never copies that credential into OpenCode or writes it. It discovers
+`GET /api/v1/workspaces/current`, reads that workspace's
+`billing/funding-check?modelId=deepseek-v4.1-flash`, and splits the separate account wallet with
+`GET /api/v1/billing/summary`, all on `https://amr-api.open-design.ai` with Bearer auth.
+Only returned windows are Coding Plan meters, in their native credits with the provider's reset;
+the current Max response has one anchored 7-day window and no 5-hour or monthly counter.
+Subscription and recharge wallet balances remain separate, never added to the window limit.
+The saved Cloud API key still receives 401 on the workspace funding route.
+A rejected control login reports STALE or an auth-needed line with the full sign-in command above;
+transient failures use the ordinary read-only meter wake, never a model call or automatic sign-in.
 Claude's model-scoped windows retain `allowance_percent_of_weekly` and
 `used_percent_of_weekly` when the provider reports them; their own `percent_used`
 still measures that model's allowance. Banked reset targets use the matching
@@ -178,17 +193,16 @@ history, never independent calibration meters. Failed reads retain unknown confi
   usage endpoint, a reader module (4a) replaces the ledger account.
 
 Command Code's `ledger:commandcode` has Flash $100 and Fast $60 monthly limits, first-use 5-hour 20% and weekly
-50% windows, and the billing-month anchor. Open Design's `ledger:opendesign` models only Flash's $600 Coding Plan
-pool, a rolling 7-day 25% window until its reset mode is known, and the billing month; Top Model overflow is not
-modeled. Both purchase anchors are `2026-11-18T04:30:00-05:00`.
-Open Design's saved Cloud API key receives `401 {"error":"unauthenticated"}` from the `amr-api.open-design.ai`
-routes `/api/v1/me`, `/api/v1/workspaces`, `/api/v1/billing/summary` and `/api/v1/wallet/balance`.
-Workspace-scoped billing and concurrency remain unverified because workspace discovery is also refused;
-keep the ledger estimate, not a provider-reported meter.
-Posture recognizes Ollama's stored monthly meter and the stored estimates for Go, Command Code and Open Design
-as separate families (`go`, `cmdcode`, `opendesign`). The existing worst-window band rule applies to each, with
-monthly as the primary window; estimates stay labelled and stale source data stays STALE without hiding a band.
-The normalized live usage snapshot keeps the original ledger accounts and schema.
+50% windows, and purchase anchor `2026-11-18T04:30:00-05:00`. Open Design's `ledger:opendesign`
+retains only Flash's estimated $600 billing-month allowance because the real endpoint has no monthly
+Coding Plan counter. Its anchor follows the provider's reported subscription period start, not a guessed
+purchase clock. Its weekly estimate is removed; the separate $300 subscription wallet and recharge balance
+come from the real reader.
+Posture recognizes Ollama's monthly meter and the stored estimates for Go and Command Code as separate
+families (`go`, `cmdcode`). Open Design uses its real weekly meter: while an enabled `opendesign` reader
+account is configured, retained and historical Open Design ledger rows never feed a band. Removing that
+account restores the ledger source. Every other family's handling and the worst-window band formulas
+are unchanged. The normalized live usage snapshot keeps schema version 1 and both honestly labelled sources.
 
 ### c · A meter that can go stale: declare its wake
 

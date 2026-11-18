@@ -77,6 +77,10 @@ Spends no model quota on any provider:
     that lifts the refusal to extra usage, never a window. A legacy plan's `included.session`/`included.weekly`
     percentages are reported as their own windows with a note. An unsaved key reads plainly as no credential saved,
     never as a failed command.
+  • Open Design (Max): the saved Vela prod control login reads the current workspace's DeepSeek Flash funding-check.
+    Only returned Coding Plan windows are real meters; the separate subscription/recharge wallet is not added to
+    their limits. The Cloud API key cannot read billing. Missing or rejected control logins name the full Vela
+    sign-in command; an absent monthly window stays an explicitly labelled ledger estimate.
   • Grok (xAI subscription): GET the Grok CLI billing endpoint with the saved subscription OAuth selected by credential
     id, never the metered API key. The account-wide weekly percentage is coarse and rounded up; above 100% reads 100 used
     / 0 left with an exhaustion note. At 100% Grok refuses because overage is off. OpenCode alone refreshes the OAuth,
@@ -152,6 +156,7 @@ import oc_usage_zai  # noqa: F401
 import oc_usage_grok  # noqa: F401
 import oc_usage_openrouter  # noqa: F401
 import oc_usage_ollama  # noqa: F401
+import oc_usage_opendesign  # noqa: F401
 import oc_usage_ledger  # noqa: F401  (registry-only: the estimate for plans with no usage endpoint)
 
 CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"   # the fallback default login; the selector chooses
@@ -1716,14 +1721,14 @@ def _wake_command(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Subscription quota CLI: legacy raw readings and call forms stay compatible while the registry adds every account in adapter order, P:L focused reads and normalized subscription/subscriptions JSON. Claude raw, census and snapshot share the same readings; due logins renew only in detached oc_usage.py workers and other stale meters through their declared wake (oc_usage_wake), --wake P[:LABEL] is the explicit form, and exit status follows the call's contract.,
+#   comment=Subscription quota CLI: legacy raw readings and call forms stay compatible while the registry adds every account in adapter order including Open Design's saved Vela control login; P:L focused reads and normalized subscription/subscriptions JSON retain their shape. Claude raw census and snapshot share readings; due logins renew in detached workers and other stale meters through their declared wake. --wake P[:LABEL] is explicit and exit status follows the call's contract.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     import oc_subscriptions as subs
 
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
                                  epilog="Every subscription appears in one call. Claude and ChatGPT keep their account "
-                                        "bindings; Kimi, z.ai, Ollama Cloud, Grok OAuth and OpenRouter read saved OpenCode "
+                                        "bindings; API-key readers and Open Design's saved Vela control login read "
                                         "credentials without printing them. Use --account P:LABEL for any provider. Failed readings "
                                         "fall back explicitly STALE with age; unknown is never zero or another account.")
     provider_choices = ("claude", "chatgpt", *oc_usage_api.PROVIDERS)
@@ -1732,7 +1737,7 @@ def main(argv: list[str] | None = None) -> int:
                          "with --account it selects the account kind")
     ap.add_argument("--account", metavar="P:LABEL",
                     help="read one account explicitly: a bare label means Claude; P:LABEL works for Claude, ChatGPT, "
-                         "Kimi, z.ai, Ollama Cloud, Grok, OpenRouter and ledger (a usage-database estimate for a plan with no usage "
+                         "Kimi, z.ai, Ollama Cloud, Open Design, Grok, OpenRouter and ledger (a usage-database estimate for a plan with no usage "
                          "endpoint); --provider P --account LABEL is equivalent; nothing is switched")
     ap.add_argument("--list-accounts", action="store_true",
                     help="with --provider chatgpt: list the configured accounts and OpenCode's live active one, "

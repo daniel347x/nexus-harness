@@ -54,7 +54,7 @@ CALL_FAMILIES = {"anthropic": "claude", "openai": "chatgpt", "xai": "grok", "kim
                  "zai-coding-plan": "glm", "opencode-go": "go", "openrouter": "openrouter",
                  "ollama-cloud": "ollama", "commandcode": "cmdcode", "opendesign": "opendesign"}
 PRIMARY_WINDOW = {"claude": "weekly", "chatgpt": "weekly", "grok": "weekly", "kimi": "monthly", "glm": "weekly",
-                   "ollama": "monthly", "go": "monthly", "cmdcode": "monthly", "opendesign": "monthly"}
+                    "ollama": "monthly", "go": "monthly", "cmdcode": "monthly", "opendesign": "weekly"}
 PEAK_FAMILIES = {"glm", "go"}
 GROUPS = ("conductor", "authors", "auditors", "doing", "other")
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "opencode-companion"
@@ -317,9 +317,20 @@ def login_line(used, hours_left, period, aim) -> tuple[float | None, bool]:
     return max(aim - used, 0.0) / hours_left, False
 
 
+def _opendesign_reader_configured() -> bool:
+    """The private registry alone selects the real meter; no OpenCode or provider read."""
+    import oc_subscriptions as subs
+    try:
+        accounts, _ = subs._validate_file(subs.registry_path())
+    except subs.RegistryError:
+        return False
+    return any(account.provider == "opendesign" and account.enabled for account in accounts)
+
+
 def read_logins(conn, now: float, until: float | None, aim: float,
                 db_path: Path | None = None) -> tuple[list[dict], list[dict]]:
-    """Every meter or ledger-estimated window and balance, retaining source age and pool identity."""
+    """Meter and estimated windows retain source age; configured Open Design uses only its real meter,
+    never retained or historical ledger rows. Removing the reader restores that ledger source."""
     try:
         rows = quota.pace_report(conn, aim=aim, now=now, until=until)
     except sqlite3.OperationalError:
@@ -329,12 +340,15 @@ def read_logins(conn, now: float, until: float | None, aim: float,
         # way `oc.sh usage_db pace` does, on pace_report's own connection.
         rows = quota.pace_report(str(db_path), aim=aim, now=now, until=until)
     logins, balances = [], []
+    opendesign_reader = _opendesign_reader_configured()
     for row in rows:
         family = METER_FAMILIES.get(row["provider"])
         if row["provider"] == "ledger":
             sources = (row.get("provider_data") or {}).get("opencode_providers") or []
             mapped = {METER_FAMILIES[p] for p in sources if p in METER_FAMILIES}
             family = next(iter(mapped)) if len(mapped) == 1 else None
+            if family == "opendesign" and opendesign_reader:
+                continue
         if row.get("kind") == "balance":
             pace = (row.get("pace") or {}).get("burn_per_day") or {}
             balances.append({"provider": row["provider"], "account": row["account"], "window": row["window"],

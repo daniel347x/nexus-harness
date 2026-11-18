@@ -34,7 +34,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-PROVIDERS = ("claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "ledger")
+PROVIDERS = ("claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "ledger")
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 STATUSES = {"disabled", "auth_needed", "rate_limited", "refresh_triggered", "ok", "stale", "unavailable"}
 RENEW_VALUES = {"auto", "deliberate", "never"}
@@ -50,6 +50,7 @@ SOURCE = {
     "grok": "v1/billing · OpenCode credential",
     "openrouter": "api/v1/credits + api/v1/key · OpenCode credential",
     "ollama": "api/balance · OpenCode credential",
+    "opendesign": "Open Design funding-check + billing summary · saved Vela control login",
     "ledger": "usage ledger estimate · this machine's calls at list prices",
 }
 ALLOWED_PROVIDER_DATA = {
@@ -61,6 +62,8 @@ ALLOWED_PROVIDER_DATA = {
              "top_up_method", "token_expires_at"},
     "openrouter": {"keys", "credits_endpoint"},
     "ollama": {"allowance_usd", "purchased_usd", "period"},
+    "opendesign": {"funding", "funding_check", "model_covered", "eligible", "reset_modes",
+                   "wallet_total_usd", "wallet_period_start", "wallet_period_end"},
     "ledger": {"opencode_providers", "spend_usd", "unpriced_calls", "unlimited_calls"},
 }
 
@@ -244,7 +247,7 @@ def _validate_file(path: Path) -> tuple[list[Account], bool]:
         refs = row.get("credentials")
         if not isinstance(refs, list) or not refs:
             raise _account_error(path, index, account_id, "credentials", "must be a non-empty array")
-        if adapter.credential_kind in ("enrolled", "ledger") and len(refs) != 1:
+        if adapter.credential_kind in ("enrolled", "ledger", "vela") and len(refs) != 1:
             raise _account_error(path, index, account_id, "credentials",
                                  f"{adapter.credential_kind} accounts take exactly one reference")
         clean_refs = []
@@ -256,7 +259,7 @@ def _validate_file(path: Path) -> tuple[list[Account], bool]:
             if kind != adapter.credential_kind:
                 raise _account_error(path, index, account_id, where + ".kind",
                                      f"{provider} allows only {adapter.credential_kind!r}")
-            allowed = {"kind"} if kind in ("enrolled", "ledger") else {"kind", "integration", "id", "name"}
+            allowed = {"kind"} if kind in ("enrolled", "ledger", "vela") else {"kind", "integration", "id", "name"}
             extra = sorted(set(ref) - allowed)
             if extra:
                 raise _account_error(path, index, account_id, where, f"unknown field(s): {', '.join(extra)}")
@@ -771,6 +774,13 @@ def _static_capabilities(provider: str, account: Account, raw: dict | None = Non
                 "running_account_semantics": "unknown", "switch_spends_quota": None,
                 "at_limit": "extra_usage" if wallet else "stop",
                 "concurrency_limit": 10, "model_families": ["ollama-cloud/"]}
+    if provider == "opendesign":
+        balances = (raw or {}).get("balances") if isinstance(raw, dict) else []
+        wallet = any(isinstance(row, dict) and row.get("enabled") is True for row in balances or [])
+        return {**common, "quota_kind": "both", "renew": _wake_renew(provider), "switch_modes": [],
+                "running_account_semantics": "unknown", "switch_spends_quota": None,
+                "at_limit": "extra_usage" if wallet else "unknown",
+                "concurrency_limit": 50, "model_families": ["opendesign/"]}
     families = {"kimi": "kimi-code-plan-global/", "zai": "zai-coding-plan/", "grok": "xai/",
                 "openrouter": "openrouter/"}
     quota = "both" if provider == "kimi" else "balance" if provider == "openrouter" else "windows"
@@ -1128,8 +1138,8 @@ def _read_chatgpt_raw(account: Account, options: ReadOptions, ctx: Context) -> d
 
 
 def _read_new_raw(provider: str, account: Account, options: ReadOptions, ctx: Context) -> dict:
-    """Call the existing reader by saved credential id; never by the display label. An ordinary (auto-renew) read
-    hands the reading to the provider's declared meter wake (``oc_usage_wake``), which renews a stale meter."""
+    """Call the saved-credential reader, or Open Design's local Vela control login, never by a display label.
+    An ordinary read hands its result to the declared meter wake; forced reads never wake."""
     import oc_usage
     credential_id = account.credentials[0].get("id")
     if provider == "kimi":
@@ -1144,6 +1154,8 @@ def _read_new_raw(provider: str, account: Account, options: ReadOptions, ctx: Co
             warn_below_usd=account.settings["warn_below_usd"])
     elif provider == "ollama":
         raw = oc_usage.oc_usage_ollama.ollama_usage(credential_id=credential_id, force=options.force)
+    elif provider == "opendesign":
+        raw = oc_usage.oc_usage_opendesign.opendesign_usage(force=options.force)
     elif provider == "ledger":
         raw = oc_usage.oc_usage_ledger.ledger_usage(account.label, account.settings)
     else:
@@ -1186,7 +1198,7 @@ def _new_normalize(account: Account, raw: dict, ctx: Context) -> dict:
 #   id=oc-subscriptions@ADAPTERS,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The built-in provider adapters in display order; each wraps its existing reader by account, with saved credential ids and OpenRouter's warning setting passed through. The last, ledger, is configuration-only: an estimate from the usage database for a plan with no usage endpoint.,
+#   comment=The built-in provider adapters in display order; each wraps its existing reader by account with saved credential ids and OpenRouter's warning setting passed through. Open Design reads the local Vela prod control login without copying it into OpenCode. The last ledger adapter estimates only configured coverage from this machine's calls.,
 # ]
 ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
     Adapter("claude", "Claude Max", "enrolled", None, {}, "claude", _discover_claude, _active_claude,
@@ -1205,6 +1217,9 @@ ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
     Adapter("ollama", "Ollama Cloud", "opencode", "ollama-cloud", {}, "ollama",
             _new_discover("ollama"), _new_active("ollama"), _new_reader("ollama"), _new_normalize,
             _new_capabilities("ollama")),
+    Adapter("opendesign", "Open Design", "vela", "opendesign", {}, "opendesign",
+            lambda ctx: [], lambda rows, ctx: {a.id: None for a in rows},
+            _new_reader("opendesign"), _new_normalize, _new_capabilities("opendesign")),
     Adapter("ledger", "Usage-ledger estimate", "ledger", None,
             {"providers": None, "limits": None, "windows": None, "concurrency": None}, "ledger",
             lambda ctx: [], lambda rows, ctx: {a.id: None for a in rows}, _new_reader("ledger"), _new_normalize,
@@ -1364,6 +1379,7 @@ UNSUPPORTED_SWITCH_REASONS = {
     "zai": "no second subscription is enrolled to prove activation and rollback",
     "openrouter": "no second key on the prepaid account is enrolled to prove a switch, and creating a key is outside this build",
     "ollama": "no second Ollama Cloud subscription is enrolled to prove activation and rollback",
+    "opendesign": "the meter reads the saved Vela prod control login; inference keeps its separate OpenCode key",
     "ledger": "a usage-ledger estimate has no login of its own; switch the provider's own account instead",
 }
 

@@ -34,7 +34,7 @@ def no_native_or_network(monkeypatch, tmp_path):
 
 def make_account(provider="kimi", label="main", **changes):
     adapter = subs.ADAPTERS[provider]
-    credential = ({"kind": "enrolled"} if adapter.credential_kind == "enrolled" else
+    credential = ({"kind": adapter.credential_kind} if adapter.credential_kind in ("enrolled", "vela") else
                   {"kind": "opencode", "integration": adapter.integration, "id": f"cred_{provider}"})
     values = dict(provider=provider, label=label, id=f"{provider}:{label}", enabled=True, plan=None,
                   credentials=(credential,), settings=dict(adapter.settings), origin="file")
@@ -45,7 +45,7 @@ def make_account(provider="kimi", label="main", **changes):
 def document(provider="kimi", label="main", **changes):
     adapter = subs.ADAPTERS[provider]
     row = {"provider": provider, "label": label,
-           "credentials": ([{"kind": "enrolled"}] if adapter.credential_kind == "enrolled" else
+           "credentials": ([{"kind": adapter.credential_kind}] if adapter.credential_kind in ("enrolled", "vela") else
                            [{"kind": "opencode", "integration": adapter.integration, "id": f"cred_{provider}_{label}"}])}
     row.update(changes)
     return {"schemaVersion": 1, "accounts": [row]}
@@ -70,9 +70,9 @@ def test_missing_file_is_legal_compatibility_set(tmp_path):
 def test_example_loads_and_shows_n_accounts_and_m_credentials():
     registry = subs.load(str(EXAMPLE))
     assert registry.error is None
-    assert len(registry.accounts) == 10
+    assert len(registry.accounts) == 11
     assert [a.provider for a in registry.accounts] == [
-        "claude", "claude", "chatgpt", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "ledger"]
+        "claude", "claude", "chatgpt", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "ledger"]
     assert [a.label for a in registry.accounts if a.provider == "claude"] == ["home", "office"]
     assert [a.label for a in registry.accounts if a.provider == "chatgpt"] == ["home", "office"]
     openrouter = next(a for a in registry.accounts if a.provider == "openrouter")
@@ -462,20 +462,20 @@ def test_clean_text_redacts_secrets_paths_and_emails_but_keeps_source():
     assert subs._clean_text(subs.SOURCE["claude"]) == subs.SOURCE["claude"]
 
 
-def test_five_adapters_are_wired_with_capabilities(tmp_path, monkeypatch):
-    rows = [document(provider)["accounts"][0] for provider in ("kimi", "zai", "grok", "openrouter", "ollama")]
+def test_six_adapters_are_wired_with_capabilities(tmp_path, monkeypatch):
+    rows = [document(provider)["accounts"][0] for provider in ("kimi", "zai", "grok", "openrouter", "ollama", "opendesign")]
     path = write_registry(tmp_path, {"schemaVersion": 1, "accounts": rows})
     monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
     monkeypatch.setattr(subs, "_read_new_raw", lambda provider, account, options, ctx: {
         "status": "ok", "ok": True, "observed_at": NOW, "windows": [], "balances": [], "notes": []})
-    for provider in ("kimi", "zai", "grok", "openrouter", "ollama"):
+    for provider in ("kimi", "zai", "grok", "openrouter", "ollama", "opendesign"):
         result = subs.read_usage(f"{provider}:main")
         assert result["status"] == "ok" and result["ok"] is True
         assert result["capabilities"]["read_usage"] is True
         # A provider whose module declares a meter wake renews in the background (oc_usage_wake).
-        assert result["capabilities"]["renew"] == ("background" if provider == "grok" else "none")
+        assert result["capabilities"]["renew"] == ("background" if provider in ("grok", "opendesign") else "none")
         assert result["capabilities"]["switch_modes"] == []
-    assert [r["provider"] for r in subs.read_all()] == ["kimi", "zai", "grok", "openrouter", "ollama"]
+    assert [r["provider"] for r in subs.read_all()] == ["kimi", "zai", "grok", "openrouter", "ollama", "opendesign"]
 
 
 def test_ollama_account_follows_the_active_key_and_reports_extra_usage(tmp_path):
@@ -586,7 +586,7 @@ def test_cli_snapshot_prints_json_and_uses_reading_exit_status(tmp_path, monkeyp
 
 def test_public_adapter_order_switch_constants_and_sections(tmp_path, monkeypatch):
     monkeypatch.setenv(subs.REGISTRY_ENV, str(tmp_path / "absent.json"))
-    assert list(subs.ADAPTERS) == ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "ledger"]
+    assert list(subs.ADAPTERS) == ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "ledger"]
     assert subs.SWITCH_MODES == {"claude": ("new_work", "migrate"), "chatgpt": ("activate",)}
     assert set(subs.SWITCHES) == {"claude", "chatgpt"}
     result = subs.snapshot()

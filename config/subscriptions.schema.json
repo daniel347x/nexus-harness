@@ -28,7 +28,7 @@
       "required": ["provider", "label", "credentials"],
       "properties": {
         "provider": {
-          "enum": ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "ledger"],
+          "enum": ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "ledger"],
           "description": "A built-in adapter key; ledger is the usage-database estimate for a plan with no usage endpoint."
         },
         "label": {
@@ -54,6 +54,7 @@
             "oneOf": [
               {"$ref": "#/$defs/enrolled"},
               {"$ref": "#/$defs/opencode"},
+              {"$ref": "#/$defs/vela"},
               {"$ref": "#/$defs/ledger"}
             ]
           }
@@ -158,6 +159,15 @@
           }
         },
         {
+          "if": {"properties": {"provider": {"const": "opendesign"}}, "required": ["provider"]},
+          "then": {
+            "properties": {
+              "credentials": {"minItems": 1, "maxItems": 1, "items": {"$ref": "#/$defs/vela"}},
+              "settings": {"type": "object", "additionalProperties": false}
+            }
+          }
+        },
+        {
           "if": {"properties": {"provider": {"const": "ledger"}}, "required": ["provider"]},
           "then": {
             "properties": {
@@ -209,6 +219,17 @@
           }
         }
       ]
+    },
+    "vela": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "const": "vela",
+          "description": "The saved local Vela prod control login; never its credential value."
+        }
+      }
     },
     "ledger": {
       "type": "object",

@@ -24,6 +24,11 @@ POOLS = (("go", "opencode-go", "go"), ("commandcode", "commandcode", "cmdcode"),
          ("opendesign", "opendesign", "opendesign"))
 
 
+@pytest.fixture(autouse=True)
+def private_registry_is_offline(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_SUBSCRIPTIONS", str(tmp_path / "absent-subscriptions.json"))
+
+
 def reading(label, provider, *, at=NOW, percents=None, status="ok"):
     values = {"5h": 10.0, "weekly": 10.0, "monthly": 10.0} if percents is None else percents
     resets = {"5h": NOW + 2 * HOUR, "weekly": NOW + 100 * HOUR, "monthly": NOW + 600 * HOUR}
@@ -70,7 +75,7 @@ def test_each_pool_bands_by_its_worst_window(tmp_path, label, provider, name, ho
         assert result["band"] == "hot"
     assert result["decided_by"] == hot_window
     assert all(login["estimated"] for w in result["windows"] for login in w["logins"])
-    assert posture.PRIMARY_WINDOW[name] == "monthly"
+    assert posture.PRIMARY_WINDOW[name] == ("weekly" if name == "opendesign" else "monthly")
     if name == "go":
         assert "no meter in the ledger" not in posture.render(build(conn, now=NOW + 1))
     conn.close()
@@ -163,4 +168,37 @@ def test_a_rolling_week_keeps_its_unknown_reset_and_a_month_still_bands(tmp_path
     weekly = next(w for w in result["windows"] if w["window"] == "weekly")
     assert weekly["line"] is None and weekly["logins"][0]["resets_at"] is None
     assert result["band"] == "cold" and result["decided_by"] == "monthly"
+    conn.close()
+
+
+@pytest.mark.parametrize("reader_enabled", [True, False])
+def test_configured_real_opendesign_meter_excludes_only_its_retained_and_historical_ledger_rows(
+        tmp_path, monkeypatch, reader_enabled):
+    conn = store.connect(tmp_path / "usage.sqlite")
+    for label, provider, _ in POOLS:
+        quota.import_reading(conn, reading(label, provider, at=NOW - HOUR), "fixture", sampled_at=NOW - HOUR)
+    real = {"provider": "opendesign", "account": {"label": "main"}, "status": "ok", "observed_at": NOW,
+            "windows": [{"id": "weekly", "unit": "credits", "used": 361, "limit": 750000,
+                         "percent_used": 361 / 750000 * 100, "resets_at": NOW + 150 * HOUR}]}
+    quota.import_reading(conn, real, "fixture", sampled_at=NOW)
+    path = tmp_path / "subscriptions.json"
+    path.write_text(json.dumps({"schemaVersion": 1, "accounts": [
+        {"provider": "opendesign", "label": "main", "enabled": reader_enabled,
+         "credentials": [{"kind": "vela"}]},
+    ]}))
+    monkeypatch.setenv("OC_SUBSCRIPTIONS", str(path))
+    result = build(conn)
+    design = family(result, "opendesign")
+    providers = {login["provider"] for window in design["windows"] for login in window["logins"]}
+    assert providers == ({"opendesign"} if reader_enabled else {"ledger", "opendesign"})
+    assert len([row for row in result["families"] if row["family"] == "opendesign"]) == 1
+    assert all(login["estimated"] for name in ("go", "cmdcode")
+               for window in family(result, name)["windows"] for login in window["logins"])
+    if reader_enabled:
+        assert design["decided_by"] == "weekly"
+        assert all(not login["estimated"] for window in design["windows"] for login in window["logins"])
+        # The historical ledger survives on disk but cannot influence today's real-meter band.
+        path.write_text('{"schemaVersion": 1, "accounts": []}')
+        restored = family(build(conn), "opendesign")
+        assert any(login["provider"] == "ledger" for window in restored["windows"] for login in window["logins"])
     conn.close()

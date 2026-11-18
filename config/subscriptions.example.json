@@ -65,6 +65,12 @@
       ]
     },
     {
+      "provider": "opendesign",
+      "label": "main",
+      "plan": "Max",
+      "credentials": [{"kind": "vela"}]
+    },
+    {
       "provider": "ledger",
       "label": "go",
       "plan": "Go Plus",
