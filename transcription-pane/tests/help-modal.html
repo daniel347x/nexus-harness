@@ -164,7 +164,8 @@
       ['packet','frame','references block','curated decision list','table of contents','block id','inline packet','earlier-record dock','manifest','dossier','delta','ceiling','decision','final']
         .every(t=>terms.has(t))&&/sessions/.test(terms.get('other-sources index').text)&&!/outside references its decisions name/.test(everything));
     // ---- The allocator tab: the allocator as it runs from 18 November 2026 (Allocator-NNN, one Opus agent), checked against the
-    // code on main at 995bc532 (oc_posture.py, usage_db_quota.py, oc_allocator_agent.py, oc_seat_posture.py, oc_kimi_seats.py) and its own pages
+    // code on main at 995bc532 (oc_posture.py, usage_db_quota.py, oc_allocator_agent.py, oc_seat_posture.py, oc_kimi_seats.py) and its own pages,
+    // then corrected against its factual check [ap:T9JZIE] on main at 887f3eae; the pins marked "factual check" keep its three errors from returning
     const asec=id=>alloc.sections.find(s=>s.id===id)||{items:[],lead:[]},aall=alloc.sections.flatMap(entriesOf),aent=id=>JSON.stringify(aall.find(e=>e.id===id)||{});
     const atables=id=>asec(id).items.filter(i=>i.table).map(i=>i.table);
     const sectionIds=new Map(content.tabs.flatMap(t=>(t.sections||[]).map(s=>[s.id,s])));
@@ -181,7 +182,11 @@
       alloc.sections.map(s=>s.id).join(' ')==='al-how al-you al-reading al-windows al-example al-decides al-sends al-obeys al-covered al-today al-old al-commands al-pages'&&
       alloc.sections.slice(0,10).every(s=>!s.aside)&&alloc.sections.slice(10).every(s=>s.aside)&&
       /one Opus agent that reads the meters/.test(asec('al-how').lead[0])&&asec('al-how').items.filter(i=>i.group).map(i=>i.group).join('|')===
-        'Step 1 · You say it|Step 2 · The meters are read|Step 3 · The allocator decides|Step 4 · It tells whoever must act|Step 5 · The programs obey|Who decides what');
+        'Step 1 · You say it|Step 2 · The meters are read|Step 3 · The allocator decides|Step 4 · It tells whoever must act|Step 5 · The programs obey|Who decides what'&&
+      // factual check, finding 3: the code flags a stale meter (STALE_AFTER); only what to do about it is the allocator's judgment
+      (()=>{const t=atables('al-how')[0],rows=t?t.rows:[],stale=rows.find(r=>/too old to trust/.test(r[0]));
+        return !!stale&&/^\*\*Code\*\*/.test(stale[1])&&/over 15 minutes old/.test(stale[0])&&
+          !rows.some(r=>/too old to trust/.test(r[0])&&/No code computes/.test(r[2]))&&rows.some(r=>/runaway/.test(r[0])&&/^\*\*The allocator\*\*/.test(r[1]));})());
     check('allocator: every entry has an id, a category, a name and the three cells (its third saying whose it is: code, the allocator, you, a Conductor), its fields in pairs, and the reading\'s fine print ends on the code ('+aall.length+' entries)',
       aall.length>=45&&aall.every(e=>e.id&&e.cat&&e.name&&e.in&&e.lives&&e.back&&(e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1]))&&
       aall.every(e=>/^\*\*(Code|You|The allocator|The Conductor|The forklift|Its Conductor|Nobody)\*\*/.test(e.back))&&
@@ -191,9 +196,11 @@
     check('allocator: the reading, exactly as the code computes it: the line to 95% by the reset (never below 0; refilled within 3 hours of a weekly or monthly reset), the burn never across a reset, the ratio and its bands at 0.7 and 1.3, the wall at 92, the worst window deciding with ties to the primary, Claude\'s lane of 10 a day and the programs\' share by API dollars, GLM\'s peak, a stale meter banded by the code and unknown to the allocator',
       has(aent('al-line'),/max\(95 − used, 0\) ÷ hours_left/,/95 ÷ \(hours_left \+ period\)/,/REFILL_WITHIN_H = 3\.0/,/`login_line`/)&&
       has(aent('al-burn'),/inside the current period only/,/the percent falls, a reset time passes, or the reset time jumps by more than 6 hours/,/`_segments`/,/`_burns`/)&&
+      // factual check, finding 1: the burn is plain points an hour for every meter; the credit and dollar conversions cancel
+      has(aent('al-burn'),/burn_h6 = \(pct_newest − pct_baseline\) ÷ hours_between/,/the two cancel/)&&!/× scale/.test(aent('al-burn'))&&
       has(aent('al-band'),/cold if ratio < 0\.7 · on line if ratio ≤ 1\.3 · hot otherwise/,/`COLD_BELOW = 0\.7`, `HOT_OVER = 1\.3`/,/never sets a band/)&&
       has(aent('al-wall'),/95 − 3/,/WALL_MARGIN = 3\.0/,/per window kind/)&&
-      has(aent('al-decided'),/cold < on line < hot < wall/,/a tie goes to the primary window/,/kimi, ollama → monthly/)&&
+      has(aent('al-decided'),/cold < on line < hot < wall/,/a tie goes to the primary window/,/kimi, ollama, go, cmdcode → monthly/,/glm, opendesign → weekly/,/then to the first by name/)&&
       has(aent('al-claude'),/line − 10 ÷ 24/,/share = programs' Claude \$ ÷ all Claude \$/,/BUFFER_POINTS_A_DAY = 10\.0/,/no allocator page says it is measured by API-dollar share/,/\(1\.70\)/,/\(0\.96\)/)&&
       has(aent('al-peak'),/one band hotter/,/on its estimated band/)&&has(aent('al-stale'),/still prints a band/,/unknown, never as room/));
     check('allocator: your windows question, literally: in your words, then four rules (each window on its own, logins summed per window kind, the worst window decides, a call drains the plan it was sent through), the cases one by one with the sum worked, the routes, and the DeepSeek plans, banded from an estimate of our own calls',
@@ -230,7 +237,9 @@
           /^\*\*No\*\*/.test(row('five-hour session limit')[1])&&/^\*\*Yes\*\*/.test(row('Several logins')[1])&&/unknown, never room/.test(row('stale meter')[2]);})()&&
       (()=>{const marks=alloc.sections.flatMap(s=>s.items.filter(i=>i.mark)),today=asec('al-today').items.filter(i=>i.mark),by=m=>today.filter(i=>i.mark===m);
         return marks.every(i=>['Today','Not yet','Not settled'].includes(i.mark)&&i.note)&&by('Today').length>=5&&by('Today').every(i=>/\*Ends when\*/.test(i.note))&&by('Not yet').length>=3&&
-          by('Not settled').length>=3&&/Whether a Kimi or DeepSeek Conductor reads a line as meant/.test(by('Not settled')[0].note)&&/The first live line was obeyed/.test(by('Today')[0].note);})());
+          by('Not settled').length>=3&&/Whether a Kimi or DeepSeek Conductor reads a line as meant/.test(by('Not settled')[0].note)&&/The first live line was obeyed/.test(by('Today')[0].note)&&
+          // factual check, finding 2: the one handoff so far was by context, proven, never listed as not yet happened
+          by('Today').some(i=>/One handoff so far, and it was by context/.test(i.note)&&/\[ap:2I58BO\]/.test(i.note))&&!by('Not yet').some(i=>/handoff/i.test(i.note));})());
     check('allocator: the asides (old and new, commands and files, pages and the code) and its Glossary, tied to the code\'s names; every link names a section (and an entry) that exists ('+links.length+' links); nothing of the old solver\'s tab is left; the revision note names the new tab and its commit; never a receipt',
       atables('al-old').length===1&&atables('al-commands').length===2&&atables('al-pages').length===2&&atables('al-pages')[0].rows.length>=15&&
       /Claude's ratio is \*the programs' own burn/.test(JSON.stringify(atables('al-pages')[0]))&&
@@ -240,7 +249,8 @@
       links.length>=25&&links.every(m=>sectionIds.has(m[1])&&(!m[2]||sectionIds.get(m[1]).items.some(i=>i.id===m[2])))&&
       !/efficient set|decision moment|rule fill|problem file|price tag|gentle start|accepted work/i.test(JSON.stringify(alloc))&&
       /model@level/.test(terms.get('seat').text)&&!/seat allocator.s words for a program/i.test(terms.get('policy').text)&&
-      !/receipt/i.test(JSON.stringify(alloc))&&/the allocator tab rewritten/.test(content.checked)&&/995bc532/.test(content.checked)&&!/1J8RYL|bda7b229/.test(content.checked));
+      !/receipt/i.test(JSON.stringify(alloc))&&/the allocator tab rewritten/.test(content.checked)&&/995bc532/.test(content.checked)&&!/1J8RYL|bda7b229/.test(content.checked)&&
+      /corrected against its factual check \[ap:T9JZIE\]/.test(content.checked)&&/887f3eae/.test(content.checked));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
