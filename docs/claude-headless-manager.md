@@ -137,7 +137,7 @@ primary persona, open a fresh Manager. No manual setup or home-directory copy is
 | `autoCompactEnabled:false`, `idleCompaction:false`, `DISABLE_AUTO_COMPACT:"1"`; `autoMemoryEnabled:false`, `fastMode:false` | Settings profile + `_load_profile` invariants. No automatic/idle summary, hidden memory or fast-mode billing. | Enabling any invariant requires **both** code validation and profile/runtime review + restart; not a JSON-only supported toggle. |
 | `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS:"1"`, `DISABLE_CRON:"1"`; collector execution envelope | Maintained profile and `launch.py`: native state pushes include native-only completion/peer turns; native scheduler is disabled independently of offered tools. Monitor/hooks/auxiliary inference are not enabled. `launch.collector_envelope` and native effective settings/readback gate collection. | Enabling any excluded feature makes that process ineligible for automatic collection; review the native settlement contract first. |
 | `bashOutputMaxChars:128000`, `MAX_MCP_OUTPUT_TOKENS:"200000"`, `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS:"200000"`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS:"128000"` | Settings profile, larger useful deliveries. Native 500K-character/transport/model ceilings remain; NEXUS's catalog metadata is a separate server prerequisite. | Remove/change values in profile for future fresh launches; use windows/artifacts, never pretend limits disappear. |
-| `API_TIMEOUT_MS`, `CLAUDE_STREAM_IDLE_TIMEOUT_MS`, `MCP_TIMEOUT`, `MCP_CONNECT_TIMEOUT_MS`, `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`, `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`, `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`, `CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS`, `CLAUDE_CODE_WEBFETCH_DEADLINE_MS`, `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS`, `CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS` all `"3600000"`; `CLAUDE_CODE_GLOB_TIMEOUT_SECONDS:"3600"` | Profile env hour clocks. Native Bash background commands **do have their own timeout** (default1h/max2h on2.1.299); bounded `seat wait --max 540` exits2 and can be waited again. Host silence never kills/interrupts/resends. | Remove/change individual profile values for fresh launches; do not confuse native limits with host execution policy. |
+| `API_TIMEOUT_MS`, `CLAUDE_STREAM_IDLE_TIMEOUT_MS`, `MCP_TIMEOUT`, `MCP_CONNECT_TIMEOUT_MS`, `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`, `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`, `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`, `CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS`, `CLAUDE_CODE_WEBFETCH_DEADLINE_MS`, `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS`, `CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS` all `"3600000"`; `CLAUDE_CODE_GLOB_TIMEOUT_SECONDS:"3600"` | Profile env hour clocks. Native Bash background commands **do have their own timeout** (default 1 h / max 2 h on 2.1.299); bounded `seat wait --max 540` returns still running and its re-arm, exit 0 for a proven Manager and 2 for other callers. Host silence never kills, interrupts or resends. | Remove or change individual profile values for fresh launches; do not confuse native limits with host execution policy. |
 | `API_FORCE_IDLE_TIMEOUT:"0"`, `CLAUDE_ENABLE_BYTE_WATCHDOG:"0"`, `CLAUDE_ENABLE_STREAM_WATCHDOG:"1"`, `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS:"0"` | Profile: separate body-idle/byte clocks off, parsed-event clock on, MCP auto-background off. **Bash** background stays on. | Remove/change individual profile values, retaining truthful deadline/output documentation. |
 | `CLAUDE_CODE_RETRY_WATCHDOG:"1"`, `CLAUDE_CODE_MAX_RETRIES:"15"`; positive `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS` absent/stripped | Profile + validation/sanitization; unbounded native capacity waiting, not infinite retry of auth/malformed/unknown errors. A usage-limit lockout (a rejected weekly window) is never waited out: the host ends that turn and halts the session (host doc, *Usage-limit lockout*), with no scheduled wake. | Positive wait cap or watchdog off requires explicit ruling and validation/sanitization change, not an inherited variable. |
 | Native context qualification guard, shared role targets; silence threshold600s; one incident feed and one terminal recovery lineage | `context.py` + bound `claude_context_mcp.py`, `supervision.py`, `controls.py`; targets from `plugins/context-status.ts`. Exact tool-time occupancy UNKNOWN on2.1.299; every role reads the previous completed call (Dan's ruling D2, OpenCode parity), so seats are enabled. Silence is observation-only. | Silence threshold is operator configurable; changing context/financial/recovery/permission doctrine is a separate decision, not a cosmetic toggle. |
@@ -626,18 +626,22 @@ ordinary handover (that Conductor owns any declined request's fresh quick launch
 piggyback offer (the fork retains decline/timeout fallback, so the Conductor does not also launch).
 That is the only steering exception; no other management or HALT/restart authority. Residue, curation,
 other steering and the rest of the Board stay the primary Manager's. The final message puts ROUTE and
-one sentence of comparison after its first line; a forklift's STEERED, WAITING or ASK DAN exit-4 ring
-is normal: the Manager relays it in one line without redoing reconnaissance. The call
+one sentence of comparison after its first line; a reported STEERED, WAITING or ASK DAN route
+ends cleanly: the Manager relays the outcome in one line without redoing reconnaissance. The call
 is its doorbell. Its start (the proof, the ready wait, the first message; normally under 10 s) runs
 before it waits, inside the background task's 1 h ceiling, and only the Manager's own process ending (a
 guarded restart, a crash) stops it unheard, as it stops every waiter today; the fork runs on, and
 `oc.sh seat info cc-… --tail 20000` reads its result. A quick fork worker's rings when it finishes,
 printing its final message whole (up to 20,000 characters). A forklift's (a fork that prepares and
-launches one program) rings once, when it is done: with its program's launch line, or at once (exit 4)
-if it launched nothing; with `--doorbell program` it then waits on its quick program's Conductor, the
+launches one program) rings once, when it is done: with its program's launch line, or its reported no-launch route
+(exit 0 for STEERED, WAITING or ASK DAN; missing Results and unconfirmed launches stay non-zero).
+With `--doorbell program` it then waits on its quick program's Conductor, the
 one whose `launched_by` label names the forklift, and rings when it stops, ending with
 `📌 result [ap:…]` from the root's `quick_state` (as does a Manager's `seat wait` on a quick Conductor,
-whose final message it also prints whole). `--doorbell none` rings nothing. Exit 2 prints the re-arm (`oc.sh seat wait cc-… --tail 20000` or `--forklift cc-…`). Refused with
+whose final message it also prints whole). `--doorbell none` rings nothing. Still running prints the re-arm
+(`oc.sh seat wait cc-… --tail 20000` or `--forklift cc-…`) and exits 0 for a proven Manager; handed over also exits 0
+and means stop here. Read the outcome, not just exit 0. Workers and internal waits retain 2 running and 9 handed over;
+genuine needs attention (4), UNKNOWN (5) and refused launches remain non-zero. Refused with
 `Nothing started`: a caller that is not a Manager (a fork never forks), a call the transcript does not
 hold, a Manager past 65% of its window (in an emergency, `--allow-high-context` on the same call forks
 anyway, printing one `⚠️ forking at N% …` line; the refusal names the flag), 12 live forks of the same Manager (counted under the seat start
@@ -645,6 +649,13 @@ lock), a call that already made a fork, `--socket` (there is no socket form; a M
 refusal has an old system prompt from before the merge, and a fresh Manager Session has the new one); then the quota guard and
 seat cap. Run in the foreground by mistake, it forks and returns with a warning instead of waiting.
 `--fork-from` remains OpenCode-only.
+
+**Normal background outcomes.** Tell Dan the outcome in one plain line: the forklift steered it; the program is
+still running and its doorbell is re-armed; or the bell went to another Manager. Never report a normal call as
+“failed”, “wasn't a failure”, or by its exit code. A Manager's text boom/search wait, pending `ask` answer,
+mid-turn question deferral and known-busy `steer --queue` deadline also end cleanly; follow the printed re-arm.
+Other callers and JSON keep their numeric protocol. Missing Results, other refusals, real attention and UNKNOWN
+stay loud. These script changes need no host restart; composed prompt changes reach fresh Manager launches.
 
 **The false "tasks stopped" notice.** Claude Code's resume scan reports every background launch with no
 completion record as stopped, without checking that its process is alive, so a fork's copy of a live

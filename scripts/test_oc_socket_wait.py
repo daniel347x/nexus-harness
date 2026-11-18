@@ -427,4 +427,5 @@ def test_the_one_manager_registry_is_keyed_by_the_socket(monkeypatch, opencode, 
     assert code == 0 and "closed Manager-Session-192" in out and f"doorbell on {SOCK}" in out and "ALL DONE" in out
     monkeypatch.setattr(oc_seat.oc_doorbell, "identify_caller", lambda label, *a, **k: (old, None))
     code, out = cli(monkeypatch, "wait", "--socket", SOCK)
-    assert code == 9 and "HANDED OVER to Manager-Session-193" in out and "ALL DONE" not in out
+    assert code == 0 and out.startswith("🔕 doorbell on") and "HANDED OVER to Manager-Session-193" in out
+    assert "ALL DONE" not in out

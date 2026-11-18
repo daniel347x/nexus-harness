@@ -295,7 +295,7 @@ def test_not_yet_rewaits_on_the_same_receipt_and_never_resends(claude, capsys):
 @pytest.mark.parametrize("kind,fork,expected", [("manager", False, 0), ("conductor", False, 2),
                                               ("worker", False, 2), ("manager", True, 2), ("unknown", False, 2)])
 def test_only_a_manager_gets_clean_not_yet_notifications_on_the_same_receipt(claude, capsys, kind, fork, expected):
-    claude.asker.update(kind=kind, fork=fork)
+    claude.asker.update(kind=kind, fork=fork, label="The asking session")
     claude.receipts["m1"] = {"status": "acknowledged", "acknowledged": True, "completed": False, "results": []}
     code, out = run(capsys, "cc-1", "--file", claude.question, "--max", 0, "--no-record")
     assert code == expected and len(claude.sent) == 1 and out.startswith("📨 sent to ")
@@ -306,7 +306,7 @@ def test_only_a_manager_gets_clean_not_yet_notifications_on_the_same_receipt(cla
 
 @pytest.mark.parametrize("kind,expected", [("manager", 0), ("worker", 4), ("conductor", 4), ("unknown", 4)])
 def test_only_a_managers_typed_mid_turn_deferral_is_clean(claude, capsys, kind, expected):
-    claude.asker.update(kind=kind)
+    claude.asker.update(kind=kind, label="The asking session")
     claude.record = dict(MID_TURN)
     code, out = run(capsys, "cc-1", "--file", claude.question, "--max", 0)
     assert code == expected and not claude.sent and not claude.recorded
@@ -320,8 +320,6 @@ def test_manager_answer_errors_are_not_cleaned_up(claude, capsys, monkeypatch, v
     claude.asker.update(kind="manager")
     monkeypatch.setattr(oc_ask, "wait_claude", lambda *a, **k: (verdict, "The answer cannot be collected."))
     assert run(capsys, "cc-1", "--file", claude.question, "--no-record")[0] == expected
-    claude.record = dict(IDLE)
-    claude.context = {"ok": True, "input": 999999, "window": 1000000, "target": .65}
 
 
 def test_manager_context_and_target_refusals_stay_non_zero(claude, capsys, monkeypatch):

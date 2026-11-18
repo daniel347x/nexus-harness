@@ -7,6 +7,10 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
 
 ## What lives here
 
+Exit codes in this command inventory describe the non-Manager protocol. Proven Manager notifications instead end
+cleanly for still running, handed over and a question deferred by an open turn; their first line gives the outcome
+and re-arm. Context/target refusals, missing answers, genuine attention and UNKNOWN remain non-zero.
+
 | Dir | What lives here |
 |---|---|
 | `scripts/` | The **Manager CLI** (`oc_*.py`, all on `oc_client.py`, the one client of the OpenCode server API): the boom `oc_view`, `oc_steer` (a program's Conductor or worker; `--manager NNN[-x]` another Manager session, under the steering rules; bare `--manager` the Manager on duty, the program inbox (`#mgr-inbox`; several: the most recent, with a warning) else the current primary; `--manager primary` the current primary itself, never the inbox (how the halt watch and the watch reach it); every message labelled with its true sender, and `rules` only for a ruling: `Dan rules:` relays Dan's ruling, `Manager-Session-NNN writes:` / `rules, under [ap:X]:` is the Manager's own, `Conductor -NNN of [ap:P] writes:` / `rules:`, `worker on [ap:S] writes:`, a session whose own record cannot be read `session ‹id› writes:`; `writes` (`--asks`, alias `--writes`) assumes nothing about the message, and every parse also reads the older `asks`; any non-Manager may message a Manager, never with `--rules`, at most 1,500 characters, always recorded (a worker, lead seat or helper under its own socket, a Conductor in its program's 📁 Working notes)), `oc_managers` (`oc.sh managers`: the current Manager, the open and closed sub-sessions and their conversations, whom programs ask (`Programs ask:`), which sub-session runs the watch (`Watch:`; several: the most recent, the others told to stand down), whom the caller may steer), `oc_ask` (`oc.sh ask ‹id | socket | program›`: one question to any agent, never into a turn in progress: a target mid-turn is refused before anything is sent (exit 4, with the same command plus `--when-idle 300` ready to run, its Conductor's relay and its history), `--when-idle SECONDS` waits for its turn to close, and one only waiting on background tasks is askable (OpenCode takes it queued, `delivery: "queue"`, under its own `msg_` id; Claude through the host's only-if-idle Send, `priority: "later"`, where its health has `send_only_if_idle`, else the same check client-side); at the target's handoff context line one ⚠️ line, past its land-by line a refusal unless `--force-context`; the answer printed whole: every assistant message of the turn the question opened (a tool result or notification inside it is a step, not its end), labelled `*assistant message 0*` … `*assistant message final*`, naming the copy it read; `--check-answer` lets a small sealed model (`--check-model`, default `claude-haiku-5-5:xhigh`) take a finished answer from a turn still open, looking every five minutes; one `📨 sent` line the moment it is sent, with the receipt and the `--wait-on` re-attach command; the 💬 Q&A written at send, marked as waiting, and filled in by whoever collects the answer, under the asker's socket, a fork's own Result (when its launch made one), the target's socket or the program's Working notes, else the asking Manager's own `Manager-Session-NNN` Dock (never the Manager Sessions root; nothing if that Dock is uncertain), with a one-line `💬 Q&A pointer` there when a Manager's Q&A lands inside a program; a conversation whose live copy is gone is refused before sending, and `--wait-on` re-reads from History by the native question id; from a worker: its own Conductor (`oc.sh ask "[ap:P]" --max 540 --when-idle 300`), labelled `Question from worker on [ap:S] (not Dan)`, the 💬 Q&A under the asker's socket), `oc_launch`, `oc_preflight`, `oc_peek` (a conversation's messages: live first, then History's reduced copy, `--original` for the verified full original), `oc_seal`, `oc_session` (sub-sessions; `sub --halt-watch` starts the halt watch, its page tagged `#mgr-inbox`; `sub --watch` the watch, the hourly liveness and quota loop, its page tagged `#mgr-watch`; `close` drops the tags), `oc_sessions`, `oc_shelves`, `oc_card` (the one Purpose/Result/Owed door), `oc_starred` (the favorite-card groups and Keep/Clear), `relay` (the opt-in series relay; [commands and forms](relay.md)), and `oc_quick` (a QUICK PROGRAM in one command: root, card, job, worker and Conductor; no Board row). The **seat machinery** (`oc_seat` on `oc_pack`, `oc_measure`) and the conductor's WSL wrappers (`oc_seat.sh`, `oc_self_resume.sh`, `oc_map_refresh.sh`). The **restart and upgrade scripts** (`restart_oc_server.sh` → `opencode_server.py`, `oc_upgrade.sh`). Live checks: `oc_cache_check.py` (the ChatGPT plan's prompt cache hits through OpenCode, in a session and on a fork's first turn) and `oc_mcp_silence_test.py` (a long, silent MCP call survives). The tests (`test_*.py`). |
@@ -373,7 +377,7 @@ cards, the last week's live sessions and Workflowy's live and archived `#prog-ro
 `quick-ds41-flash`; `--no-chinese` makes it `quick-haiku55-high`) reads the last week's lines, searches the rest,
 digs (sift, cards, archives) only when the index cannot decide, and writes `match [ap:CORE] · why` lines. Its
 socket, `🔎 Boom find · …`, goes untagged into the caller's Manager-Session Dock. The call waits `--wait`
-seconds (default 540; exit 2 prints one `--wait-on find-…` line); a search takes one to two minutes, so a Manager
+seconds (default 540; still searching prints one `--wait-on find-…` line, exit 0 for a proven Manager and 2 for other callers); a search takes one to two minutes, so a Manager
 runs it in the background like a verbose boom (below). The same
 question within the hour shows the stored answer (`--refresh` searches again); `--since 30d` narrows the index.
 Receipts (`~/.local/state/opencode-companion/view-find/`) and run files (`oc-scratch/…/boom-find/`) are swept
@@ -586,7 +590,7 @@ The displayed account names the gatherer's actual model.
 **Tool mode: every question, answered by agents that dig** (`oc_view_answer.py`, `oc_view_sources.py`; design:
 [ap:GMOCN3]). `oc.sh view "[ap:PROG]" -v --hint-file - --wait 3000 <<'EOF'` … `EOF` answers one question about one
 program with agents that use tools, in about 15 minutes on a small program or a large one, so a Manager runs it in
-the background; exit 2's `--wait-on` line keeps the size and every choice. A nonblank question on the verbose path
+the background; the still-building `--wait-on` line keeps the size and every choice (a proven Manager's pending text notification exits 0; other callers and JSON retain 2). A nonblank question on the verbose path
 (`--json -v` included) implies `--tools` at its default size; `--tools [SIZE]` sets the size, implies `-v`, and goes
 after the one named program. Each refusal is one line: *a question goes to one program: name it; with no question,
 -v shows every program's standing account*; `--tools` with no question, *--tools answers a question: the standing
@@ -816,7 +820,11 @@ The call is its doorbell: worker completion or forklift launch/no-launch, with t
 `--doorbell program` follows a quick program's Conductor to its first stop, within what is left of the same `--max`;
 `--doorbell none` rings nothing.
 Re-arm a forklift with `oc.sh seat wait --forklift ses_… --max 3000` (`cc-…` on Claude).
-Codes: 0 done/launch, 2 still running, 4 needs attention/no launch, 5 UNKNOWN, 9 handed over.
+A reported STEERED, WAITING or ASK DAN route is a clean exit 0, as is a confirmed launch. Manager doorbells also
+exit 0 when still running or handed over: read the first outcome line, re-arm only still running, and stop on handover.
+Missing Results, refused or unconfirmed launches and genuine needs attention remain non-zero (4); UNKNOWN stays 5.
+Internal waits and non-Manager callers retain 2 still running and 9 handed over, so worker wait loops are unchanged.
+Report the outcome to Dan in one plain line, never a normal call's exit code or a “failed” notice.
 
 OpenCode already sets `OPENCODE_SESSION_ID` on its shell tool. The script joins its native shell's kernel pid
 to this process tree and its `shellID` to the exact history tool call (title and forklift kind included).
@@ -838,8 +846,11 @@ A top-level session (every seat, quick worker, helper, fork and Conductor) never
 a background wait the caller started itself wakes it. So every script that leaves a session running prints one line
 (`oc_doorbell.wake_line`): a start with `--no-wait` (`seat dispatch|quick|fork|resume`, `oc.sh claude start|follow-up`),
 `oc.sh quick` and `oc.sh launch` (on the Conductor), a wait that returns at 2 or 5 (`seat wait`, a start's own wait,
-`oc.sh claude wait`, `ask`), a delivered `steer`, and a look at a live session (`seat info`, `seat socket`,
+`oc.sh claude wait`, `ask`; a Manager's normal wait notification exits 0), a delivered `steer`, and a look at a live session (`seat info`, `seat socket`,
 `claude info|socket`, `view`, `view --running`, `doorbells` with an unwatched start):
+
+The example below is the worker/internal numeric form; a Manager notification replaces that legend with the plain
+outcome instructions above.
 
 ```
 🛎️ No doorbell: nothing will wake you when ses_… stops (a top-level session sends no completion notice of its own). If you need to know, start `bash …/oc_seat.sh wait ses_… --max 3000` before you end your turn, with Bash run_in_background: true and timeout: 3600000 · exit 0 done · 2 still running: start it again · 4 needs attention · 5 UNKNOWN: never done · 9 handed over: stop
@@ -853,7 +864,7 @@ neither (a terminal). A self-resume prints the handoff form instead: no doorbell
 The same `seat wait --socket` surface recognizes a typed `boom_view_run` before native session allocation.
 Ordinary exit 0 means local account publication, or a completed metadata check that reused the known account;
 research exit 0 means an acknowledged answer publication, with its durable terminal AP as fallback. Marker
-completion alone, an idle gatherer and a model return are not success. Exit 2 is pending/re-arm, 4 terminal failure,
+completion alone, an idle gatherer and a model return are not success. Pending/re-arm is exit 0 for a Manager and 2 for other callers; 4 is terminal failure,
 5 unknown, and ordinary socket/SID handover and not-found semantics remain. After ready, rerun view without
 `--refresh`; an ordinary marker contains no account. JSON callers poll, and `--wait` callers wait on the local
 receipt, rather than create a wait AP.
@@ -864,6 +875,14 @@ lap after it ends, to catch the resumed turn. Shells are read only in a folder O
 (`/api/debug/location` never boots an evicted one); an unreadable list leaves the idle marker to decide, with a note.
 
 ## Manager doorbells
+
+Normal notifications lead with the outcome. A forklift steered the request; a job is still running and its printed
+command re-arms the doorbell; or another Manager owns the bell now. All end cleanly. Exit 0 alone is not completion
+proof. Only real errors, missing Results, genuine needs attention and UNKNOWN need an error report.
+The same caller distinction applies to `ask`: a sent question not answered yet, or a typed mid-turn deferral with
+nothing sent, exits 0 for a proven Manager. Other callers retain 2 not yet and 4 busy; context/target refusals,
+ended-without-answer and UNKNOWN remain non-zero. Claude `steer --queue` at its known-busy deadline likewise exits
+0 for a Manager and 2 for other callers; a host gap remains 5. JSON and the Manager App's machine readers are unchanged.
 
 `oc.sh doorbells` lists the calling Manager's live background tasks and the forks,
 forklifts and top-level quick seats it started that are still running, plus programs its

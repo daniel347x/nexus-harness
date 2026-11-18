@@ -1047,7 +1047,8 @@ def test_allow_high_context_forks_past_the_limit_with_one_line(forking, monkeypa
     assert oc_seat.main() == 0
     assert len(forking["started"]) == 1 and forking["receipts"]                # the receipt is made as usual
     out = capsys.readouterr().out
-    assert out.splitlines()[0] == "⚠️ forking at 71% of the Manager's window, past the 65% limit (--allow-high-context)"
+    assert "started:" in out.splitlines()[0] and "no doorbell was requested" in out.splitlines()[0]
+    assert "⚠️ forking at 71% of the Manager's window, past the 65% limit (--allow-high-context)" in out.splitlines()
     assert out.count("--allow-high-context") == 1
 
 

@@ -3066,7 +3066,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat quick`: retain fresh/socket forks and the socketless Manager --fork-self grammar, with --model and --login only for Claude Manager forks. No stdin on self-forks; preserve result AP creation, row admission, sealed-program and allocator-posture warnings, and shared fork/forklift doorbells with exact wake/re-arm lines.,
+#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; self-forks read no stdin. Shared doorbells retain exact re-arms and explicit started/no-bell outcomes; the CLI alone normalizes proven Manager notifications without changing worker waits.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -3136,11 +3136,13 @@ def cmd_quick(a) -> int:
                   f"(--doorbell none): read its final message: oc.sh seat info {fork.eid} "
                   f"--tail {FORK_RESULT_TAIL}", flush=True)
             print(oc_doorbell.seat_wake_line(fork.eid, "--doorbell none", wait=rearm), flush=True)
-            return 0
+            return oc_doorbell.Outcome(0, f"{'🚜 forklift' if forklift else '🍴 fork'} started: {title} · "
+                                      f"{fork.eid}; no doorbell was requested.")
         if not fork.background:
             print(oc_doorbell.seat_wake_line(fork.eid, "this call ran in the foreground, so it is no doorbell",
                                              wait=rearm), flush=True)
-            return 0
+            return oc_doorbell.Outcome(0, f"{'🚜 forklift' if forklift else '🍴 fork'} started: {title} · "
+                                      f"{fork.eid}; re-arm with `{oc_doorbell.SEAT} wait {rearm}`.")
         caller, note = oc_doorbell.identify_caller(f"Manager-Session-{manager_session()}")
         if note:
             print(note, flush=True)
@@ -3751,6 +3753,12 @@ def _ring_on(target: str, caller, *, keep_others: bool = False, force: bool = Fa
     return bell
 
 
+# @beacon[
+#   id=oc-seat@fork_doorbell,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Watch one quick fork under its Manager Bell with the full final-message tail and exact re-arm; disarm on every exit and keep raw wait codes. A stopped fork without its own final Result needs attention rather than a successful notification.,
+# ]
 def fork_doorbell(fork: str, *, max_s: int, caller) -> int:
     """The one call's doorbell on its quick fork worker (UnitSpec [ap:MAUHDF] P5): a Manager caller's Bell on
     `cc-‹fork›` (refused: exit 9), the wait (wait_any, its codes passed through), the Bell disarmed whatever happens;

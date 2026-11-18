@@ -874,12 +874,13 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
         if verdict == "wait":
             got = claude_queue(host, eid, deadline=deadline, manager=bool(manager))
             if got is None:
-                print(f"⏳ steer still waiting: {eid} is still mid-turn after {args.max:.0f} s. Nothing sent; "
-                      "re-arm with the same command in the background (or a longer --max).")
-                from oc_doorbell import normal_code
+                headline = (f"⏳ steer still waiting: {eid} is still mid-turn after {args.max:.0f} s. Nothing sent; "
+                            "re-arm with the same command in the background (or a longer --max).")
+                print(headline)
+                from oc_doorbell import Outcome, normal_code
                 import oc_managers
                 notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
-                return normal_code(2, notifying)
+                return Outcome(normal_code(2, notifying), headline)
             if got[0] == "unknown":
                 print(f"❓ UNKNOWN after {args.max:.0f}s: the Claude host is unavailable at the deadline, so its current turn could not be "
                       f"read ({got[1]}). NOTHING SENT: the message was never handed to the host. Run the same command "
@@ -1030,7 +1031,7 @@ async def record_steer(program: str | None, short: str, row: dict | None, sid: s
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve and send on either backend: --allocator speaks as Seat allocator without a Manager stamp and refuses --rules in one line before I/O. Without it caller labels and ruling rights stay unchanged. Manager targets use run_manager's existing routing rules. Record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed Conductor delivery; confirmed delivery prints the one wake line.,
+#   comment=Resolve and send on either backend with existing sender ruling record-only recovery and halted-card rules; allocator remains its own voice. A proven Manager's Claude queue watch uses the shared outcome-first notification boundary; workers and internal waits keep raw codes. Manager targets retain run_manager routing.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on either backend; --allocator never relays Dan or needs a Manager stamp.
@@ -1081,7 +1082,10 @@ async def run(args: argparse.Namespace) -> int:
     if session.get("backend") == "claude":
         if (session.get("record") or {}).get("role") == "Manager":
             return await run_manager(args, text, session["id"], who=who, stamp=stamp)
-        return await run_claude(args, session, short, row, text, nnn, who=who)
+        from oc_doorbell import manager_notice_async
+        notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
+        return await manager_notice_async(lambda: run_claude(args, session, short, row, text, nnn, who=who),
+                                           manager=notifying and args.queue, target=session["id"])
     if is_manager_session(session):
         return await run_manager(args, text, session["id"], who=who, stamp=stamp)
     if switching:
@@ -1094,7 +1098,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Deliver Manager-to-Manager messages across current and older primaries and open or closed sub-sessions, with plain target status notes and a reopen instruction only from the current primary. Shared current/inbox/primary routing and labels stay unchanged; --allocator retains non-Manager target rights and its fixed Seat allocator label.,
+#   comment=Deliver Manager messages with existing current/inbox/primary routing labels target status and reopen rights; preserve the true caller through Claude queue watches so only a proven Manager gets clean outcome-first deadline notifications. Allocator rights voice and genuine errors stay unchanged.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None) -> int:
@@ -1213,7 +1217,10 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     if conv["backend"] == "claude":
         target = claude_target(conv["id"])
         target["title"] = target["title"] or conv["title"] or short
-        return await run_claude(args, target, short, None, text, sender, manager=ctx)
+        from oc_doorbell import manager_notice_async
+        notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
+        return await manager_notice_async(lambda: run_claude(args, target, short, None, text, sender, manager=ctx, who=who),
+                                           manager=notifying and args.queue, target=target["id"])
     if getattr(args, "model", None) or getattr(args, "variant", None):
         print(f"❌ --model/--variant are not implemented yet for OpenCode sessions ({conv['id']}); nothing sent.")
         return 1

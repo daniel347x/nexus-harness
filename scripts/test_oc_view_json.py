@@ -1068,6 +1068,25 @@ def test_a_managers_background_wait_and_rewait_are_clean_but_machine_pending_sta
         assert "--wait-on run-1 --wait 3000" in out and "exit 2 again" not in out
 
 
+def test_manager_boom_errors_and_incomplete_observations_stay_loud(world, capsys, monkeypatch):
+    populated(world)
+    monkeypatch.setattr(R, "observe", _pending_then_ready([]))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: [])
+    monkeypatch.setattr(R, "find_run", lambda *a, **k: {"runId": "run-1", "state": "failed", "error": "The writer stopped."})
+    monkeypatch.setattr(N, "manager_call", lambda *a, **k: {"runtime": "claude", "foreground": False})
+    with pytest.raises(SystemExit) as raised:
+        V.main(["-v", "AAAAAA", "--hint", "What now?", "--wait", "0"])
+    assert raised.value.code == 4 and capsys.readouterr().out.startswith("⚠️ boom needs attention:")
+    monkeypatch.setattr(R, "observe", _pending_then_ready([]))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: pending)
+    monkeypatch.setattr(R, "find_run", lambda *a, **k: None)
+    original = N.snapshot_wire
+    monkeypatch.setattr(N, "snapshot_wire", lambda snapshot: {**original(snapshot), "status": "partial"})
+    with pytest.raises(SystemExit) as raised:
+        V.main(["-v", "AAAAAA", "--hint", "What now?", "--wait", "0"])
+    assert raised.value.code == 2
+
+
 def test_json_callers_are_never_checked_for_a_manager(world, capsys, monkeypatch):
     populated(world)
     monkeypatch.setattr(R, "observe", _pending_then_ready([]))

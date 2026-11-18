@@ -856,7 +856,11 @@ def test_seat_quick_reaches_the_native_leg_without_a_claude_host(monkeypatch):
     monkeypatch.setattr(forks, "start", lambda **kw: (seen.append(kw), oc_seat.ManagerFork(NEW, CALL, True))[1])
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: pytest.fail("the native call read a Claude host"))
     monkeypatch.setattr(oc_doorbell, "identify_caller", lambda label: (None, None))
-    monkeypatch.setattr(oc_seat, "wait_any", lambda *a, **k: 0)
+    def done(*args, result_text=None, **kwargs):
+        if result_text is not None:
+            result_text.append("[ap:RESULT] The fork completed its result.")
+        return 0
+    monkeypatch.setattr(oc_seat, "wait_any", done)
     monkeypatch.setattr(sys, "argv", ["oc_seat.py", "quick", "--fork-self", "--title", TITLE, "--row", "IMPL.repair"])
     assert oc_seat.main() == 0
     assert seen and seen[0]["title"] == TITLE and seen[0]["forklift"] is False and seen[0]["doorbell"] is None
@@ -948,7 +952,7 @@ def rearm(doorbell):
 def test_a_native_forklift_is_rearmed_with_its_own_id_and_bell(monkeypatch, capsys, doorbell):
     waits = []
     monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [])
-    monkeypatch.setattr(oc_seat, "wait_any", lambda sid, max_s, superseded=None, tail=None:
+    monkeypatch.setattr(oc_seat, "wait_any", lambda sid, max_s, superseded=None, tail=None, result_text=None:
                         (waits.append((sid, max_s, tail)), 2)[1])
     assert oc_seat.forklift_wait(NEW, doorbell=doorbell, max_s=60, caller=None) == 2
     assert waits == [(NEW, 60, 20000)]
@@ -965,7 +969,7 @@ def test_a_native_forklift_finds_its_opencode_conductor_with_the_claude_host_dow
     monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [])
     monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [{"id": "msg_ignition"}])
     waits = []
-    monkeypatch.setattr(oc_seat, "wait_any", lambda sid, max_s, superseded=None, tail=None:
+    monkeypatch.setattr(oc_seat, "wait_any", lambda sid, max_s, superseded=None, tail=None, result_text=None:
                         (waits.append((sid, max_s, tail)), 0)[1])
     assert oc_seat.forklift_wait(NEW, doorbell="program", max_s=61, caller=None) == 0
     assert [w[0] for w in waits] == [NEW, COND] and waits[1][2] == 20000

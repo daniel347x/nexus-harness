@@ -1572,7 +1572,7 @@ ordinary handover gives that Conductor ownership of a declined request's fresh q
 its separate piggyback offer leaves decline/timeout fallback with the fork, not both. No other program
 management, HALT answer or restart is granted. Residue, curation, other steering and the rest
 of the Board remain the primary Manager's. The final message has a ROUTE line and one-sentence comparison
-after its first line; a forklift's STEERED, WAITING or ASK DAN exit-4 ring is normal, relayed by the
+after its first line; a reported STEERED, WAITING or ASK DAN route exits 0 and is relayed by the
 Manager in one line without its own reconnaissance. On "forklift X", that Manager does zero preparation: one
 background call titled for its part, a one-line "which title does what" for several, and back to Dan
 in under 15 s; any check the forklift can do, the Manager does not.
@@ -1638,7 +1638,7 @@ lead seat or helper mid-turn is steered at once through the host `steer` (prints
 so and exits 0 with the receipt id, never resent); an idle Conductor, or one waiting in background,
 gets an ordinary Send and Claude's echo confirms it; a collected one is resumed first; a
 still-scheduled recovery is superseded. `--queue` instead watches in the script and sends when its
-own turn ends (`--max`, default 3000 s; exit 2 = still mid-turn, nothing sent; a worker also needs
+own turn ends (`--max`, default 3000 s; still mid-turn means nothing sent, exit 0 for a proven Manager and 2 for other callers; a worker also needs
 `--force`). Starting, closing, a settings readback or a recovery's `continue` in flight still
 withhold every message (a native retry inside the open turn does not: the steer is queued through it); an idle Claude worker is refused unless `--force`; a Manager conversation is reached only through
 `oc_steer --manager`, under the steering rules (`oc.sh managers --help`; any other session through bare `--manager`, the Manager on duty); a host
@@ -1672,13 +1672,18 @@ found") instead of billing the Anthropic API; per-token Claude through OpenCode 
 agent itself denies `subagent` (one permission line in `agents/agent/conductor.md`, removable), so an
 OpenCode Conductor cannot start any subagent at all: every program worker starts by `oc_seat.sh`.
 
-Exit codes: 0 done · 1 error · 2 still running · 3 follow-up at/past the context target · 4 needs
+Internal wait and non-Manager exit codes: 0 done · 1 error · 2 still running · 3 follow-up at/past the context target · 4 needs
 attention (escalation, blocked recovery, launch never ready, input never completed, halted for a usage limit) · 5 UNKNOWN
 (ownership or host unreachable; never "done") · 6 Max quota high · 7 seat cap · 8 no usable host ·
 9 a Manager's doorbell handed over. `oc_seat.sh wait` is one interface for both backends: an OpenCode
 target gives 0 / 2 / 5 (the server cannot be read: never "still running") / 1 (no such session, or
 deleted) the same way; 4 is Claude-only (OpenCode has no escalations or host recoveries), and a
 socket doorbell's (below).
+
+At a proven Manager CLI notification boundary, running (2) and handed over (9) become clean exits 0, with the plain
+outcome first and the exact re-arm only when needed. A successful forklift's reported STEERED, WAITING or ASK DAN
+route is also 0. Missing Results, unconfirmed launches, attention and UNKNOWN stay non-zero. Native `oc_claude.wait`,
+`do_wait` and `wait_any` retain their numeric protocol, as do Conductors' and workers' loops.
 
 **One Manager holds a doorbell at a time** (`scripts/oc_doorbell.py`). `wait` tells its caller from
 its process ancestry: the nearest ancestor is this Claude Code process (`CLAUDE_PID`, its host
@@ -1687,9 +1692,9 @@ execution in `CC_CONTEXT_EXECUTION_ID`, role `Manager` on the host record) or an
 waiter is registered (`~/.local/state/opencode-companion/doorbells/‹target›.json`, under an flock:
 the claim, live waiters by pid plus process start time, handovers). A Manager's wait closes every
 earlier Manager conversation's live waiter on the same target: that waiter prints `🔕 doorbell on …
-HANDED OVER to Manager-Session-NNN …` and exits 9 on its next poll lap (≤ 5 s), so the earlier
+HANDED OVER to Manager-Session-NNN …` and its CLI exits 0 on the next poll lap (≤ 5 s), so the earlier
 conversation wakes once and is told it no longer holds it; `--keep-others` leaves them. An earlier
-Manager arming or re-arming under a newer Manager's claim is refused with the same line and exit 9
+Manager arming or re-arming under a newer Manager's claim gets the same handover line and clean exit 0
 (`--force` arms anyway, never taking the newer claim). Earlier and newer are the conversations' own
 start times (`first_launched_at`, `time.created`), not the `.oc_config.json` number, which names the
 newest session; that number (or `--session NNN`) is only the label. Conductors, seats, workers,

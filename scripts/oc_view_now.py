@@ -1186,7 +1186,7 @@ async def run_now(args) -> int:
     """Collect once, then choose the text or machine projection, never a separately owned observation path."""
     machine = getattr(args, "json", False)
     wait = getattr(args, "wait", None)
-    unfinished, manager = [], None
+    unfinished, manager, failed = [], None, []
     try:
         with contextlib.redirect_stdout(sys.stderr) if machine else contextlib.nullcontext():
             snapshot = None
@@ -1202,6 +1202,10 @@ async def run_now(args) -> int:
                     if manager and manager["foreground"]:
                         wait = MANAGER_FOREGROUND_S
                 unfinished = await asyncio.to_thread(wait_runs, pending, wait or 0)
+                if not machine:
+                    from oc_view_run import find_run
+                    failed = [run for program, run_id in pending
+                              if (run := find_run(run_id, program=program)) and run.get("state") == "failed"]
                 if snapshot is None or len(unfinished) < len(pending):
                     # Observe once more: the finished account is now the requested one. Never re-trigger a refresh.
                     args.refresh = False
@@ -1222,9 +1226,14 @@ async def run_now(args) -> int:
             print(wait_on_line(unfinished, wait), file=sys.stderr)
             return 2
         return 0 if envelope["status"] == "ok" else 2
-    if unfinished:
+    if failed:
+        print("⚠️ boom needs attention: " + "; ".join(f"{run['runId']}: {run.get('error') or 'the build ended without an answer'}"
+                                                    for run in failed))
+    elif unfinished:
         print(wait_on_line(unfinished, wait, manager))
     print("\n".join(render_now(snapshot)))
+    if failed:
+        return 4
     if unfinished:
         from oc_doorbell import normal_code
         return normal_code(2, manager is not None and envelope["status"] == "ok")

@@ -213,14 +213,32 @@ def manager_notice(call: Callable[[], int], *, manager: bool, target: str) -> in
     except BaseException:
         print(output.getvalue(), end="", flush=True)
         raise
-    details = output.getvalue()
+    return _emit_notice(code, output.getvalue(), target)
+
+
+async def manager_notice_async(call, *, manager: bool, target: str) -> int:
+    """The same notification boundary for an existing async CLI owner, without nesting event loops."""
+    if not manager:
+        return await call()
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            code = await call()
+    except BaseException:
+        print(output.getvalue(), end="", flush=True)
+        raise
+    return _emit_notice(code, output.getvalue(), target)
+
+
+def _emit_notice(code: int, details: str, target: str) -> int:
+    """One outcome renderer shared by the synchronous seat and asynchronous steer boundaries."""
     headline = getattr(code, "headline", None)
     if code == EXIT_HANDED_OVER:
         headline = next((line for line in details.splitlines() if "HANDED OVER" in line),
                         f"🔕 doorbell handed over: another Manager now owns {target}. Stop here.")
     elif not headline:
         headline = (f"⏳ still running: {target}; re-arm with the command below." if code == EXIT_RUNNING else
-                    f"✅ doorbell complete: {target}; read its result below." if code == 0 else
+                    f"✅ outcome recorded: {target}; read the report below." if code == 0 else
                     f"❓ UNKNOWN: {target}; inspect the observation below." if code == 5 else
                     f"⚠️ needs attention: {target}; read the report below.")
     print(headline, flush=True)
