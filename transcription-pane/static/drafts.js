@@ -35,7 +35,7 @@
   //   id=opc-pane@createDrafts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The per-device draft store for one page (prefix): the shared edit-record owner writes each draft's current, original and parked words in one verified immutable version under that prefix, plus an order/active index that only orders and names. Colour, the facade revision and a persisted mark travel on the version, so an index race cannot drop them. Load re-adds any version the index misses (another tab's) and shows a divergent other-owner version beside this tab's; a legacy single-key draft is decoded before any new write and is not adopted as a note. A Refine a reload cut off becomes a stopped mark. At most one empty draft, only while active; a Send clears only the acknowledged version's key and bytes, and its chip shows ✓ briefly; each draft keeps one alternate (before its last Refine, or a parked result) for Undo Refine.,
+  //   comment=The per-device draft store for one page (prefix): the shared edit-record owner writes each draft's current, original and parked words in one verified immutable version under that prefix, plus an order/active index that only orders and names. Colour, the facade revision and a persisted mark travel on the version, so an index race cannot drop them. Load re-adds any version the index misses (another tab's), shows a divergent other-owner version beside this tab's, and adopts this page's own newest version back into its live line, so the first edit after a reload transitions it instead of failing as a storage failure it is not. A legacy single-key draft is decoded before any new write and is not adopted as a note. A Refine a reload cut off becomes a stopped mark. At most one empty draft, only while active; a Send clears only the acknowledged version's key and bytes, and its chip shows ✓ briefly; each draft keeps one alternate (before its last Refine, or a parked result) for Undo Refine.,
   // ]
   function create({ prefix, storage = root.localStorage, page = 'page', now = () => Date.now(), tabId = null,
     random = () => root.crypto.randomUUID(), later = (fn, ms) => root.setTimeout(fn, ms) } = {}) {
@@ -212,7 +212,16 @@
         const pool = mine.length ? mine : list;
         pool.sort((a, b) => b.record.rev - a.record.rev || b.record.at - a.record.at);
         const chosen = pool[0];
-        drafts.set(id, facadeFrom(chosen.record, chosen.outcome === 'memoryOnly' ? null : chosen.witness, id));
+        const facade = facadeFrom(chosen.record, chosen.outcome === 'memoryOnly' ? null : chosen.witness, id);
+        // A reload must own its record again: the loaded version is adopted back into this page's live line, so
+        // the first edit after a reload transitions it instead of failing as a storage failure it is not.
+        if (chosen.record.owner === ownerId() && chosen.witness) {
+          try {
+            const adopted = edits().restore(chosen, { consume: true });
+            if (adopted && adopted.outcome !== 'memoryOnly') applyResult(facade, adopted);
+          } catch (_) { /* the next edit begins a fresh record under the same draft key */ }
+        }
+        drafts.set(id, facade);
         for (const other of list) {
           if (other === chosen) continue;
           if (other.record.text === chosen.record.text && (other.record.original ?? null) === (chosen.record.original ?? null) &&

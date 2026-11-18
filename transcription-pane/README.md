@@ -3211,19 +3211,20 @@ label and tip live, so the two cannot differ. It sits in the title, whose text g
 box keeps its focus and the keyboard stays up, a tap anywhere on it closes it, a finger that moved scrolls it; words reaching the box and a change of
 step close it too. The holding box is a step of its own: where its words go, then the stub's control, ⤢ and ✕; direct ✍️ names the writer without a Refine.
 
-**The store** is per device: one verified `localStorage` entry per turn (`pane_replies_v1:<key>`, phone `pane_m_v1:replies:<key>`), so an iOS tab
-reload loses nothing, with no server store. `collect` runs on every load and save: an entry untouched for 36 hours goes, and only the 12 newest
+**The store** is per device: each page writes its own verified immutable version of a turn's words under the prefix
+(`pane_replies_v1:`, phone `pane_m_v1:replies:`), one current version per target (instruction, holding box, each pill), so an iOS tab
+reload loses nothing, with no server store. `collect` runs on every load, save and return to the tab: an entry untouched for 36 hours goes, and only the 12 newest
 stay. A turn with a reply shows its ↩ gold, and a dashed ↩ chip at the end of the draft row brings it back (`shelf`). One reply per turn: ↩ on a turn
 with pills reopens them, otherwise it starts empty. An emptied reply leaves nothing.
 
-**Tabs share the store** with no lock and no prompt. Each page remembers the exact entry it last read or wrote (`seen`); anything else there means
-another tab wrote, and `sync`/`reconcile` take that in, at once on a `storage` event, on returning to a page that slept, and before every write
-and Send, so a stale tab never publishes over newer words. `merge` works target by target against that remembered entry: what changed on one side
+**Tabs share the store** with no lock and no prompt. Each page takes in every other owner's newest version (`sync`/`reconcile`), at once on a `storage` event, on returning to a page that slept, and before every write
+and Send, so a stale tab never publishes over newer words; a version it has already taken in is not re-merged over its own newer words, and a page republishes its own
+version whenever it lags what the page holds (converged tabs write nothing, so they never bounce), but never republishes a copy past its age: what collection has judged
+stays collected. `merge` works target by target against what this page last saw: what changed on one side
 stands; a text changed on both keeps both, theirs, a `---` line, then these, and the status line says so. So a clean copy follows the store (the
 gold ↩, the chip and GC stay true across tabs, an open box included), a pill sent in another tab is not sent again, and words edited here on a
-pill sent elsewhere stay here. A vanished entry is never classified, because why it went cannot be known here (sent, emptied or collected): a clean
-copy nobody is using follows, and words this page holds (open, refining or unsaved) stay, go back into the store and are said. A Send in that same
-tap stops and says so, so a pill sent elsewhere is not sent again by accident; a reply sent in one tab and open in another costs a glance and a
+pill sent elsewhere stay here. A Send in that same
+tap stops and says so when an owner that held its pills has no version left, so a pill sent elsewhere is not sent again by accident; a reply sent in one tab and open in another costs a glance and a
 **Drop**, never a word. While a reply is open no path empties the box without saying so.
 
 **A damaged record** (any entry that fails `isReply`, which checks every field a painter, a merge or a Send reads) stops nothing: `mended` makes it

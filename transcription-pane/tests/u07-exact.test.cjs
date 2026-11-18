@@ -201,6 +201,85 @@ test('MN1 refined send and reply cycles: raw key counts and bytes', () => {
   assert.ok(protectedRecords.length > 0 || holder.length === 12);
 });
 
+test('MN1 two tabs and reply cycles: per-prefix total keys and bytes, protected separate from eligible-resolved', () => {
+  const storage = memory();
+  // Drafts, two tabs: 12 refined Send/ACK cycles split across both, one unsent draft, one parked result kept.
+  const a = open(storage, 'mn-a'), b = open(storage, 'mn-b');
+  const kept = a.add('unsent words that must stay');
+  const parked = b.add('before the parked result');
+  b.transition(parked.id, { text: 'after the parked result', alt: { text: 'the parked result that must stay', kind: 'refined' } });
+  const handed = [];
+  for (let i = 0; i < 12; i++) {
+    const tab = i % 2 ? a : b;
+    const d = tab.add('cycle ' + i);
+    tab.transition(d.id, { text: 'refined ' + i, alt: { text: 'before ' + i, kind: 'original' } });
+    const witness = tab.witnessOf(d.id);
+    assert.equal(tab.sent(d.id, tab.get(d.id).rev, 'refined ' + i, { ...witness, release: words => { handed.push(...words); return true; } }), true);
+  }
+  assert.equal(handed.length, 12, 'every cycle handed its original to the bounded holder');
+  assert.equal(versions(storage, kept.id).length, 1, 'the unsent draft keeps exactly one version');
+  assert.equal(versions(storage, parked.id).length, 1, 'the parked draft keeps exactly one version');
+
+  // Reply, two tabs, the per-target protocol reply.js publishes: each save writes one version per live target
+  // (instruction by wanted id, pills by wanted id), and a Send's dropped target clears with the released hand-off.
+  const rctx = vm.createContext({ crypto: webcrypto });
+  vm.runInContext(recordsSrc, rctx);
+  let rn = 0;
+  const replyRecords = name => rctx.opcEditRecords.create({ prefix: 'pane_replies_v1:', storage, tabId: name,
+    now: () => 1_700_000_100_000 + ++rn, random: () => String(++rn).padStart(12, 'r'), legacy: () => null });
+  const publishTarget = (owner, records, memoMap, id, key, kind, words, meta) => {
+    let existing = null;
+    const known = memoMap.get(id);
+    if (known) { const byId = records.read(known); if (byId && byId.record.owner === owner && byId.record.key === key) existing = byId; }
+    if (!existing) existing = records.read({ includeResolved: true }).find(e => e.record.owner === owner && e.record.key === key && e.record.targetKind === kind && (e.record.meta?.wanted ?? e.record.id) === id);
+    const patch = { ...words, meta: { ...meta, wanted: id } };
+    if (existing) { memoMap.set(id, existing.record.id); return records.transition(existing.record.id, patch); }
+    const began = records.begin({ targetKind: kind, key, id, base: null, keep: true, ...patch });
+    memoMap.set(id, began.record.id);
+    return began;
+  };
+  const replyCycles = (owner, records) => {
+    const memoMap = new Map();
+    const key = 'item:opencode:mn1@reply';
+    for (let i = 0; i < 8; i++) {
+      // One realistic reply cycle: refine the instruction (its pre-Refine original travels on the version), Send
+      // both targets, and the acknowledged versions clear through the released hand-off, as reply.js's drop loop
+      // does after R1 has handed the original to the bounded holder.
+      const instruction = publishTarget(owner, records, memoMap, 'i:' + key, key, 'replyInstruction',
+        { text: 'refined instruction ' + i, original: 'instruction ' + i, parked: null }, { reply: { schemaVersion: 1, key, at: 1 } });
+      const pill = publishTarget(owner, records, memoMap, 'p' + i, key, 'replyPill',
+        { text: 'pill words ' + i, original: null, parked: null }, { summary: 'topic ' + i, color: 0, ticked: true, unread: false, refined: '' });
+      for (const target of [instruction, pill]) {
+        assert.equal(records.clear(target.record.id, target.witness, { released: true }), true);
+      }
+    }
+    // A reply whose words were never sent stays protected on its original.
+    publishTarget(owner, records, memoMap, 'i:unsent-' + owner, 'item:opencode:mn1@kept', 'replyInstruction',
+      { text: 'kept reply words', original: 'kept original words', parked: null }, { reply: { schemaVersion: 1, key: 'item:opencode:mn1@kept', at: 1 } });
+  };
+  replyCycles('reply-a', replyRecords('reply-a'));
+  replyCycles('reply-b', replyRecords('reply-b'));
+
+  const table = prefix => {
+    const keys = [...storage.map.keys()].filter(key => key.startsWith(prefix));
+    const versioned = keys.filter(key => key.includes('~'));
+    const bytes = versioned.reduce((sum, key) => sum + storage.getItem(key).length, 0);
+    const all = versioned.map(key => JSON.parse(storage.getItem(key)));
+    const protectedRecords = all.filter(record => record.original != null || record.parked != null || record.text.includes('must stay'));
+    const eligible = all.filter(record => record.text === record.base && record.original == null && record.parked == null);
+    return { totalKeys: keys.length, versionedKeys: versioned.length, serializedBytes: bytes, protectedRecords: protectedRecords.length, eligibleResolved: eligible.length };
+  };
+  const draftsTable = table('pane_drafts_v1');
+  const replyTable = table('pane_replies_v1:');
+  console.log('MN1 two-tab drafts ' + JSON.stringify(draftsTable));
+  console.log('MN1 two-tab reply ' + JSON.stringify(replyTable));
+  assert.equal(draftsTable.eligibleResolved, 0, 'drafts: no eligible-resolved slot survives settlement');
+  assert.equal(replyTable.eligibleResolved, 0, 'reply: no eligible-resolved slot survives settlement');
+  assert.ok(draftsTable.protectedRecords >= 2, 'the unsent draft and the parked result are protected');
+  assert.ok(replyTable.protectedRecords >= 2, 'both tabs\' kept reply originals are protected');
+  assert.ok(draftsTable.versionedKeys <= 20, 'raw count recorded, not a threshold: two tabs, twelve settled cycles, two kept drafts, one index');
+});
+
 test('R1 hand-off failure keeps the refined version', () => {
   const storage = memory();
   const s = open(storage, 'tab-h');

@@ -170,11 +170,12 @@
     check('when why it vanished cannot be known his words stay: on the open view and back in the store',$$('.opc-reply-pill').length===1&&box().value==='Send me once'&&stored()?.pills[0].text==='Send me once');
     tap($('.opc-reply-close'));wipe();await sleep(10);
     // a page that slept: its storage events never came (a document hears none of its own writes), twelve newer replies arrived, GC took its open one
-    R.open(opening);type('HELD FRESH WORDS');for(let i=0;i<12;i++)old('item:opencode:'+SID+'@other'+i,Date.now()+i+1);localStorage.removeItem('pane_replies_v1:'+K);
+    const dropK=()=>{for(let i=localStorage.length-1;i>=0;i--){const k=localStorage.key(i);if(!k||!k.startsWith('pane_replies_v1:'))continue;let rec=null;try{rec=JSON.parse(localStorage.getItem(k));}catch(_){continue;}if(k==='pane_replies_v1:'+K||(rec&&rec.key===K))localStorage.removeItem(k);}};
+    R.open(opening);type('HELD FRESH WORDS');for(let i=0;i<12;i++)old('item:opencode:'+SID+'@other'+i,Date.now()+i+1);dropK();
     dispatchEvent(new Event('pageshow'));await sleep(5);
     check('a page back from sleep after count GC elsewhere: the open reply keeps its words, goes back into the store, and says so',R.isOpen()&&box().value==='HELD FRESH WORDS'&&stored()?.instruction.text==='HELD FRESH WORDS'&&/Your words are kept here/.test(status()));
     tap($('.opc-reply-close'));wipe();await sleep(10);
-    R.open(opening);type('Fresh and alone');localStorage.removeItem('pane_replies_v1:'+K);document.dispatchEvent(new Event('visibilitychange'));await sleep(5);
+    R.open(opening);type('Fresh and alone');dropK();document.dispatchEvent(new Event('visibilitychange'));await sleep(5);
     check('with nothing to explain it, the same: uncertain keeps his words',box().value==='Fresh and alone'&&stored()?.instruction.text==='Fresh and alone');
     tap($('.opc-reply-close'));wipe();await sleep(10);
     localStorage.setItem('pane_replies_v1:'+K,JSON.stringify(withPill));await sleep(20);
@@ -887,7 +888,7 @@
     {
       const V='item:opencode:'+SID+'@view',M2='## Heading\n\nThe **whole** message.\n\n'+'Words to scroll through. '.repeat(400)+'\n\nThe very end.',turnV={star:{key:V,ref:'r.view'},who:'assistant',speaker:'Manager',time:1790000000,title:'M'};
       const shown=()=>$('.opc-msg-text'),view=()=>$('.opc-msg'),scroller=()=>$('.opc-msg-body'),rect=n=>n.getBoundingClientRect(),large=()=>$('.opc-note-panel').dataset.message==='large';
-      const wipeV=()=>{R.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);};
+      const wipeV=()=>{R.close();const live=new Set(R.keys());for(let i=localStorage.length-1;i>=0;i--){const k=localStorage.key(i);if(!k||!k.startsWith('pane_replies_v1:'))continue;let rec=null;try{rec=JSON.parse(localStorage.getItem(k));}catch(_){continue;}const logical=k.includes('~')?(rec&&rec.key):k.slice('pane_replies_v1:'.length);if(logical&&live.has(logical))localStorage.removeItem(k);}};
       const readsAt=reads.length;let draws=0;const realMarkdown=globalThis.opcMessageMarkdown;globalThis.opcMessageMarkdown={render(...args){draws++;return realMarkdown.render(...args);}};
       R.open({...turnV,text:M2});
       check('desktop: the message rendered and whole, from the row, with no read; the excerpt\'s place is gone',reads.length===readsAt&&shown().dataset.rendering==='markdown'&&shown().querySelector('h2')?.textContent==='Heading'&&shown().textContent.includes('The very end.')&&!$('.opc-reply-turn'));
