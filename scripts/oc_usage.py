@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc_usage.py — every subscription's quota in one call: Claude, ChatGPT, Kimi, z.ai, Grok and OpenRouter.
+"""oc_usage.py — every subscription's quota in one call: Claude, ChatGPT, Kimi, z.ai, Ollama Cloud, Grok and OpenRouter.
 
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh usage
     bash …/oc.sh usage --json                             # raw legacy keys + normalized `subscriptions`
@@ -70,6 +70,12 @@ Spends no model quota on any provider:
     OpenCode API key as raw Authorization (NO Bearer) and Accept-Language en-US,en. `unit:3, number:5` is the rolling
     five-hour credit window and `unit:6, number:1` the weekly one; counts are credits, and exact percentages are
     computed from them when present. An absent first-use reset is unknown, not an error.
+  • Ollama Cloud (Max): GET https://ollama.com/api/balance with the registry account's `ollama-cloud` OpenCode API
+    key as a Bearer token. The plan is one monthly dollar allowance (`included.allowance_usd` minus
+    `included.balance_usd`, reset at `included.period.until`); `purchased.balance_usd` is a separate prepaid balance
+    that lifts the refusal to extra usage, never a window. A legacy plan's `included.session`/`included.weekly`
+    percentages are reported as their own windows with a note. An unsaved key reads plainly as no credential saved,
+    never as a failed command.
   • Grok (xAI subscription): GET the Grok CLI billing endpoint with the saved subscription OAuth selected by credential
     id, never the metered API key. The account-wide weekly percentage is coarse and rounded up; above 100% reads 100 used
     / 0 left with an exhaustion note. At 100% Grok refuses because overage is off. Expired/rejected OAuth remains
@@ -133,6 +139,7 @@ import oc_usage_kimi  # noqa: F401
 import oc_usage_zai  # noqa: F401
 import oc_usage_grok  # noqa: F401
 import oc_usage_openrouter  # noqa: F401
+import oc_usage_ollama  # noqa: F401
 import oc_usage_ledger  # noqa: F401  (registry-only: the estimate for plans with no usage endpoint)
 
 CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"   # the fallback default login; the selector chooses
@@ -1645,8 +1652,8 @@ def main(argv: list[str] | None = None) -> int:
 
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
                                  epilog="Every subscription appears in one call. Claude and ChatGPT keep their account "
-                                        "bindings; Kimi, z.ai, Grok OAuth and OpenRouter read saved OpenCode credentials "
-                                        "without printing them. Use --account P:LABEL for any provider. Failed readings "
+                                        "bindings; Kimi, z.ai, Ollama Cloud, Grok OAuth and OpenRouter read saved OpenCode "
+                                        "credentials without printing them. Use --account P:LABEL for any provider. Failed readings "
                                         "fall back explicitly STALE with age; unknown is never zero or another account.")
     provider_choices = ("claude", "chatgpt", *oc_usage_api.PROVIDERS)
     ap.add_argument("--provider", choices=provider_choices, metavar="{" + ",".join(provider_choices) + "}",
@@ -1654,7 +1661,7 @@ def main(argv: list[str] | None = None) -> int:
                          "with --account it selects the account kind")
     ap.add_argument("--account", metavar="P:LABEL",
                     help="read one account explicitly: a bare label means Claude; P:LABEL works for Claude, ChatGPT, "
-                         "Kimi, z.ai, Grok, OpenRouter and ledger (a usage-database estimate for a plan with no usage "
+                         "Kimi, z.ai, Ollama Cloud, Grok, OpenRouter and ledger (a usage-database estimate for a plan with no usage "
                          "endpoint); --provider P --account LABEL is equivalent; nothing is switched")
     ap.add_argument("--list-accounts", action="store_true",
                     help="with --provider chatgpt: list the configured accounts and OpenCode's live active one, "

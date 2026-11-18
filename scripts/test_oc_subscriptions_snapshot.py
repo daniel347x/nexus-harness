@@ -300,7 +300,7 @@ def install_cli_fakes(tmp_path, monkeypatch):
 
     def read_provider(provider, **kwargs):
         calls["read_provider"].append((provider, kwargs))
-        return raws[f"{provider}:main"]
+        return raws.get(f"{provider}:main") or ok_raw(provider, "main")
 
     monkeypatch.setattr(oc_usage, "claude_usage", primary)
     monkeypatch.setattr(oc_usage, "account_usage", named)
@@ -440,7 +440,7 @@ def test_default_refresh_only_forces_primary_and_new_providers_without_recursing
     output = json.loads(capsys.readouterr().out)
     assert len(output["subscriptions"]["accounts"]) == 9
     assert [(provider, kwargs.get("force")) for provider, kwargs in calls["read_provider"]] == [
-        ("kimi", True), ("zai", True), ("grok", True), ("openrouter", True)]
+        ("kimi", True), ("zai", True), ("grok", True), ("openrouter", True), ("ollama", True)]
     assert calls["new"] == []
 
 

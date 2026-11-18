@@ -70,9 +70,9 @@ def test_missing_file_is_legal_compatibility_set(tmp_path):
 def test_example_loads_and_shows_n_accounts_and_m_credentials():
     registry = subs.load(str(EXAMPLE))
     assert registry.error is None
-    assert len(registry.accounts) == 9
+    assert len(registry.accounts) == 10
     assert [a.provider for a in registry.accounts] == [
-        "claude", "claude", "chatgpt", "chatgpt", "kimi", "zai", "grok", "openrouter", "ledger"]
+        "claude", "claude", "chatgpt", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "ledger"]
     assert [a.label for a in registry.accounts if a.provider == "claude"] == ["home", "office"]
     assert [a.label for a in registry.accounts if a.provider == "chatgpt"] == ["home", "office"]
     openrouter = next(a for a in registry.accounts if a.provider == "openrouter")
@@ -462,19 +462,50 @@ def test_clean_text_redacts_secrets_paths_and_emails_but_keeps_source():
     assert subs._clean_text(subs.SOURCE["claude"]) == subs.SOURCE["claude"]
 
 
-def test_four_adapters_are_wired_with_capabilities(tmp_path, monkeypatch):
-    rows = [document(provider)["accounts"][0] for provider in ("kimi", "zai", "grok", "openrouter")]
+def test_five_adapters_are_wired_with_capabilities(tmp_path, monkeypatch):
+    rows = [document(provider)["accounts"][0] for provider in ("kimi", "zai", "grok", "openrouter", "ollama")]
     path = write_registry(tmp_path, {"schemaVersion": 1, "accounts": rows})
     monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
     monkeypatch.setattr(subs, "_read_new_raw", lambda provider, account, options, ctx: {
         "status": "ok", "ok": True, "observed_at": NOW, "windows": [], "balances": [], "notes": []})
-    for provider in ("kimi", "zai", "grok", "openrouter"):
+    for provider in ("kimi", "zai", "grok", "openrouter", "ollama"):
         result = subs.read_usage(f"{provider}:main")
         assert result["status"] == "ok" and result["ok"] is True
         assert result["capabilities"]["read_usage"] is True
         assert result["capabilities"]["renew"] == "none"
         assert result["capabilities"]["switch_modes"] == []
-    assert [r["provider"] for r in subs.read_all()] == ["kimi", "zai", "grok", "openrouter"]
+    assert [r["provider"] for r in subs.read_all()] == ["kimi", "zai", "grok", "openrouter", "ollama"]
+
+
+def test_ollama_account_follows_the_active_key_and_reports_extra_usage(tmp_path):
+    data = document("ollama", "main", plan="Max",
+                    credentials=[{"kind": "opencode", "integration": "ollama-cloud", "id": None}])
+    account = subs._validate_file(write_registry(tmp_path, data))[0][0]
+    assert account.credentials[0]["id"] is None and account.plan == "Max"
+    raw = {"ok": True, "status": "ok", "observed_at": NOW, "source": subs.SOURCE["ollama"],
+           "account": {"identity": "cred_ollama", "active": True},
+           "windows": [{"id": "monthly", "label": "monthly", "kind": "monthly", "unit": "usd",
+                        "used": 27.5, "limit": 100, "remaining": 72.5, "resets_at": NOW + 60}],
+           "balances": [{"id": "purchased", "label": "purchased credits", "kind": "prepaid",
+                         "currency": "USD", "remaining": 25, "enabled": True}],
+           "provider_data": {"allowance_usd": 100, "purchased_usd": 25,
+                             "period": {"from": "2026-11-18T09:30:00Z", "until": "2026-12-18T09:30:00Z"},
+                             "raw": "DO-NOT-EMIT"},
+           "notes": []}
+    result = subs.conform(raw, account)
+    assert result["account"]["plan"] == "Max" and result["status"] == "ok"
+    assert result["windows"][0]["unit"] == "usd" and result["windows"][0]["percent_used"] == 27.5
+    assert result["balances"][0]["kind"] == "prepaid" and result["balances"][0]["enabled"] is True
+    assert result["capabilities"]["model_families"] == ["ollama-cloud/"]
+    assert result["capabilities"]["concurrency_limit"] == 10
+    assert result["capabilities"]["quota_kind"] == "both"
+    assert result["capabilities"]["at_limit"] == "extra_usage"
+    assert result["provider_data"] == {"allowance_usd": 100, "purchased_usd": 25,
+                                       "period": {"from": "2026-11-18T09:30:00Z",
+                                                  "until": "2026-12-18T09:30:00Z"}}
+    assert "DO-NOT-EMIT" not in json.dumps(result)
+    stopped = subs.conform({**raw, "balances": []}, account)
+    assert stopped["capabilities"]["at_limit"] == "stop"
 
 
 def test_disabled_account_never_calls_reader(tmp_path, monkeypatch):
@@ -554,7 +585,7 @@ def test_cli_snapshot_prints_json_and_uses_reading_exit_status(tmp_path, monkeyp
 
 def test_public_adapter_order_switch_constants_and_sections(tmp_path, monkeypatch):
     monkeypatch.setenv(subs.REGISTRY_ENV, str(tmp_path / "absent.json"))
-    assert list(subs.ADAPTERS) == ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ledger"]
+    assert list(subs.ADAPTERS) == ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "ledger"]
     assert subs.SWITCH_MODES == {"claude": ("new_work", "migrate"), "chatgpt": ("activate",)}
     assert set(subs.SWITCHES) == {"claude", "chatgpt"}
     result = subs.snapshot()

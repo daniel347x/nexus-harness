@@ -34,7 +34,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-PROVIDERS = ("claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ledger")
+PROVIDERS = ("claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "ledger")
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 STATUSES = {"disabled", "auth_needed", "rate_limited", "refresh_triggered", "ok", "stale", "unavailable"}
 RENEW_VALUES = {"auto", "deliberate", "never"}
@@ -49,6 +49,7 @@ SOURCE = {
     "zai": "api/monitor/usage/quota/limit · OpenCode credential",
     "grok": "v1/billing · OpenCode credential",
     "openrouter": "api/v1/credits + api/v1/key · OpenCode credential",
+    "ollama": "api/balance · OpenCode credential",
     "ledger": "usage ledger estimate · this machine's calls at list prices",
 }
 ALLOWED_PROVIDER_DATA = {
@@ -59,6 +60,7 @@ ALLOWED_PROVIDER_DATA = {
     "grok": {"product_usage", "unified_billing", "period_start", "period_end", "prepaid_balance_usd",
              "top_up_method", "token_expires_at"},
     "openrouter": {"keys", "credits_endpoint"},
+    "ollama": {"allowance_usd", "purchased_usd", "period"},
     "ledger": {"opencode_providers", "spend_usd", "unpriced_calls", "unlimited_calls"},
 }
 
@@ -762,6 +764,13 @@ def _static_capabilities(provider: str, account: Account, raw: dict | None = Non
                 "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
                 "concurrency_limit": concurrency if type(concurrency) is int else None,
                 "model_families": [f"{name}/" for name in settings.get("providers") or []]}
+    if provider == "ollama":
+        balances = (raw or {}).get("balances") if isinstance(raw, dict) else None
+        wallet = any(isinstance(row, dict) and row.get("enabled") is True for row in balances or [])
+        return {**common, "quota_kind": "both", "renew": "none", "switch_modes": [],
+                "running_account_semantics": "unknown", "switch_spends_quota": None,
+                "at_limit": "extra_usage" if wallet else "stop",
+                "concurrency_limit": 10, "model_families": ["ollama-cloud/"]}
     families = {"kimi": "kimi-code-plan-global/", "zai": "zai-coding-plan/", "grok": "xai/",
                 "openrouter": "openrouter/"}
     quota = "both" if provider == "kimi" else "balance" if provider == "openrouter" else "windows"
@@ -1125,6 +1134,8 @@ def _read_new_raw(provider: str, account: Account, options: ReadOptions, ctx: Co
         return oc_usage.oc_usage_openrouter.openrouter_usage(
             credential_id=credential_id, force=options.force,
             warn_below_usd=account.settings["warn_below_usd"])
+    if provider == "ollama":
+        return oc_usage.oc_usage_ollama.ollama_usage(credential_id=credential_id, force=options.force)
     if provider == "ledger":
         return oc_usage.oc_usage_ledger.ledger_usage(account.label, account.settings)
     raise RegistryError(f"unknown provider {provider!r}")
@@ -1178,6 +1189,9 @@ ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
     Adapter("openrouter", "OpenRouter", "opencode", "openrouter", {"warn_below_usd": 50}, "openrouter",
             _new_discover("openrouter"), _new_active("openrouter"), _new_reader("openrouter"), _new_normalize,
             _new_capabilities("openrouter")),
+    Adapter("ollama", "Ollama Cloud", "opencode", "ollama-cloud", {}, "ollama",
+            _new_discover("ollama"), _new_active("ollama"), _new_reader("ollama"), _new_normalize,
+            _new_capabilities("ollama")),
     Adapter("ledger", "Usage-ledger estimate", "ledger", None,
             {"providers": None, "limits": None, "windows": None, "concurrency": None}, "ledger",
             lambda ctx: [], lambda rows, ctx: {a.id: None for a in rows}, _new_reader("ledger"), _new_normalize,
@@ -1331,6 +1345,7 @@ UNSUPPORTED_SWITCH_REASONS = {
     "kimi": "no second Kimi subscription is enrolled to prove activation and rollback, and no concurrency or refusal probe is permitted",
     "zai": "no second subscription is enrolled to prove activation and rollback",
     "openrouter": "no second key on the prepaid account is enrolled to prove a switch, and creating a key is outside this build",
+    "ollama": "no second Ollama Cloud subscription is enrolled to prove activation and rollback",
     "ledger": "a usage-ledger estimate has no login of its own; switch the provider's own account instead",
 }
 
