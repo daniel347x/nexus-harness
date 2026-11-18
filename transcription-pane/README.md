@@ -42,10 +42,12 @@ Three tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.j
   looks, Messages, The boom, stage by stage, then Doorbells and Edge cases). Its rows answer *the prompt goes in · the long
   answer lives · what comes back* and open to reasons, the command, labelled details and fine print; a colour names each
   category. Its shared organizing table sets out the three kinds and why each rule holds; that table also shows above the Glossary.
-- **Seat allocator** (`id: 'allocator'`, `sections`): where it stands today first (what is interim, each line badged
-  *Today*, *Not yet* or *Not settled*), then the human interface and corrections, then the six formats with
-  worked examples, the rule loop, the plan and the later allocator agent, then technical asides. Its own `glance` sets out
-  four deciders (you, the rule loop, the plan, the allocator agent); its row `columns` are *You say · What it changes · How long it stands*.
+- **The allocator** (`id: 'allocator'`, `sections`): the allocator as it runs today, walked down from the human level:
+  how it works (the five steps, each linking down), what you say, the reading (each formula exact, with its code), your
+  windows question answered literally, a worked example recomputed from real meter rows, what it decides, what it sends,
+  how programs obey, covered and not covered, and where it stands (*Today*, *Not yet*, *Not settled*); then old and new,
+  commands and files, and where its pages differ from the code. Its own `glance` sets out the five steps from your words
+  to a Conductor's next worker; its row `columns` are *In plain words · Exactly · Who works it out*.
 - **Glossary** (`id: 'glossary'`, `glossary`): grouped terms for both tabs, with a box that narrows them. A `[[term]]`
   anywhere in the content is dotted and shows its definition on hover or tap.
 
@@ -53,14 +55,16 @@ Add a tab as another data object in `tabs`: `id`, `title`, and either `sections`
 terms; an optional four-column `glance` replaces the shared table while that tab is open. Keep tab, section and entry ids
 unique across tabs. `managerHelp.show(sectionId, entryId)` finds the section's tab, so a second tab of sections needs no
 renderer change. Section items may include `{code: [...]}` worked examples and `{note, mark}` notes, whose `mark` shows
-as a badge and sets the note apart; an entry's `runLabel` names its command or example block. A tab's `jump: true` gives
+as a badge and sets the note apart; an entry's `runLabel` names its command or example block. Text may link to a
+section, or to one entry in it, with `{{id|words}}` or `{{id/entry|words}}`: an arrow-marked link that opens it in
+whichever tab holds it (the test fails a link whose target is missing). A tab's `jump: true` gives
 each section with several group headings a row of chips that jump to them: under the section's definition, and on the
 phone a second row that stays in view under the tabs.
 A short or narrow window scrolls the whole Help as one; the phone gets one column and sideways-scrolling tabs.
 When a work, question or message mode changes, update the content and its `checked` line with the other documentation.
-The allocator build ([ap:MDQ6N8]) supplies the facts (its Results' *Facts for the Help*) and owns reconciliation of its
-tab against the implementation; the passes so far were the Help job's ([ap:FRQ56I]). Later allocator changes keep that
-tab, its Glossary terms and `checked` current too. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
+The allocator tab describes the allocator agent and `oc.sh posture` as built (rewritten by [ap:E74ZGR] when the agent
+went live; the old solver's build, [ap:MDQ6N8], is closed). A change to the allocator's code or its pages keeps that tab,
+its Glossary terms and `checked` current too. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
 Activation for Help content: a page reload, no server restart. The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
@@ -5530,8 +5534,9 @@ order, every entry's three cells and its two table-named fields, every `[[term]]
 closed row); the wide modal with the selected tab's organizing table on top, all three tabs, the contents beside one section, a colour to each
 category, rows under their column header, an opened entry (the reasons, the command, the labelled details, the fine print
 folded), a term's definition, the table's rows and the contents leading to sections and entries, Doorbells and Edge cases, the
-Glossary and its filter, the fold, the kept place, Escape, Close and the backdrop; the Seat allocator's sections, three columns,
-own organizing table, cross-tab section navigation, raw worked examples, six format schemas and key contract facts; and at
+Glossary and its filter, the fold, the kept place, Escape, Close and the backdrop; the allocator tab's sections, three columns,
+own organizing table, links down to sections and entries, cross-tab section navigation, raw worked examples, its worked
+example recomputed from its readings, and the formulas, thresholds and no-solver verdict it states; and at
 phone width one scrolling column (the table as cards, the contents as chips, rows and fields stacked, glare) with the three
 tabs scrolling sideways. `phone-glare.html` loads the actual `/m` and `/m-programs.html` markup and styles with `glare.js`
 where they load it, in `<head>`: off at the first paint by default, the ☀ at the end of the views row with the views
