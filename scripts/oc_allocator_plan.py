@@ -2169,10 +2169,10 @@ def _tie_preferences(model):
 #   id=oc-allocator-plan@ordered_solve,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Proves the unchanged protected criteria then resolves incumbent-first lexicographic ties within the existing shared tie and look budgets; line decisions stay fixed.,
+#   comment=Keeps the continuous plan tie unchanged and resolves today's choices with incumbent-first passes plus primary-value cleanup inside the existing tie budget; protected floors never move.,
 # ]
 def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
-    """Protect the original criteria, then prefer incumbents with resolvable passes."""
+    """Keep horizon room unchanged; resolve published ties without leaving work on a floor."""
     run = _Run(model, deadline)
     rounding = getattr(model, "room_rounding", {})
     if rounding and not run.phase("plan room rounding", rounding):
@@ -2217,6 +2217,18 @@ def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
                                "termination": "Constant objective; no native solve", "protection_tolerance": 1e-6})
     if not _canonicalize(run):
         return run
+    if model.relaxed:
+        # The horizon's tie point supplies the existing plan-to-look room.
+        # Today's published choices are decided by the whole-line stage.
+        tie = {}
+        for objective, weight in ((model.speed, 1.0), (model.price, 1e-3), (model.order, 1e-6)):
+            scale = max((abs(value) for value in objective.values()), default=1.0) or 1.0
+            _add(tie, objective, weight / scale)
+        overall_deadline = run.deadline
+        run.deadline = min(overall_deadline, time.perf_counter() + TIE_SECONDS)
+        run.phase("ties (folded)", tie, protect=False)
+        run.deadline = overall_deadline
+        return run
     overall_deadline = run.deadline
     run.deadline = min(overall_deadline, time.perf_counter() + TIE_SECONDS)
     # A tie chooses seats and audits, never an otherwise weightless line count.
@@ -2231,6 +2243,9 @@ def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
         run.phase(f"ties · {name}", {col: value / scale for col, value in objective.items()})
         if not run.phases[-1]["proved"]:
             break
+    # Secondary preferences may use the existing numerical floor. Recover
+    # primary value on that same discrete face, without changing the floor.
+    run.phase("ties · primary value", primary, protect=False)
     run.backend.h.setOptionValue("mip_rel_gap", old_gap)
     run.deadline = overall_deadline
     return run
@@ -2562,6 +2577,21 @@ def _publish_dormant_choices(row, program, model, i, period0):
         return ((current.get("role_seats") or {}).get(name.removeprefix("role:")) if block["override"] else
                 (current.get("seats") or {}).get(block["ladder"]))
 
+    def prior_is_open(name, prior, candidates):
+        for chosen in prior:
+            routes = [route for seat, route in candidates if seat["seat"] == chosen["seat"]]
+            if not routes:
+                return False
+            # A known route agent cannot survive solely because the same model
+            # has another open provider route. Generic observed cast names
+            # still retain their seat identity when their route is not named.
+            original = [route for seat in blocks[name].get("seats", [])
+                        if seat["seat"] == chosen["seat"] for route in seat.get("routes", [])]
+            known = any(route.get("agent") == chosen.get("agent") for route in original)
+            if known and not any(route.get("agent") == chosen.get("agent") for route in routes):
+                return False
+        return bool(prior)
+
     def publish(name, chosen):
         block = blocks[name]
         if block["override"]:
@@ -2576,8 +2606,7 @@ def _publish_dormant_choices(row, program, model, i, period0):
         candidates_by_block[name] = candidates
         prior = prior_choice(name)
         prior_rows = prior if isinstance(prior, list) else [prior] if prior else []
-        admitted = {s["seat"] for s, route in candidates}
-        if prior_rows and all(s["seat"] in admitted for s in prior_rows):
+        if prior_is_open(name, prior_rows, candidates):
             # Compare dormant incumbents together, not against another
             # arbitrary dormant vertex's maker or deciding family.
             publish(name, copy.deepcopy(prior))
@@ -2594,8 +2623,7 @@ def _publish_dormant_choices(row, program, model, i, period0):
             pair[1]["account"] or ""))
         prior = prior_choice(name)
         prior_rows = prior if isinstance(prior, list) else [prior] if prior else []
-        admitted = {s["seat"] for s, route in candidates}
-        if (prior_rows and all(s["seat"] in admitted for s in prior_rows) and permitted(name, prior_rows)):
+        if prior_is_open(name, prior_rows, candidates) and permitted(name, prior_rows):
             chosen = copy.deepcopy(prior)
         else:
             best = next(((s, route) for s, route in candidates if permitted(name, [s])), None)

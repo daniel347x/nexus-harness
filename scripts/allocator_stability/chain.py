@@ -284,8 +284,10 @@ def execute(task):
         preferred = copy.deepcopy(answer)
         for row in answer["programs"]:
             p = next(p for p in problem["programs"] if p["key"] == row["key"])
-            loop.keep_stable(row, p, problem["language"]["defaults"], problem["now"],
-                             windows=problem["windows"])
+            forecast = answer.get("solver", {}).get("forecasts", {}).get(p["key"]) or []
+            adapted_call(loop.keep_stable, row=row, p=p, cfg=problem["language"]["defaults"],
+                         now=problem["now"], windows=problem["windows"],
+                         period0=forecast[0] if forecast else None)
         adapted_call(loop.enforce_seat_caps, problem=problem, allocation=answer,
                      preferred=preferred, fresh_logins=fresh)
         final = {"look": problem["now"], "allocation": answer, "actions": [],

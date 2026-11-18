@@ -61,6 +61,11 @@ def test_wo1_b_equal_protected_values_keep_incumbent_before_ladder_order(near):
     pr["kappa_line_hours"] = 0
     if near:
         pr["programs"][0]["speed"][SOL] = 1.005
+        # Isolate the subordinate speed tie. A smaller horizon room grant
+        # caused by different paid hours would not be a protected-value tie.
+        for cells in pr["programs"][0]["prices"].values():
+            for cell in cells.values():
+                cell.update(mean=0, p90=0)
     answer = solved(pr)
     row = answer["programs"][0]
     assert row["seats"] == pr["programs"][0]["current"]["seats"]
@@ -184,3 +189,41 @@ def test_wo1_an_unfinished_tie_pass_is_not_labelled_proved(monkeypatch):
     assert not run.complete
     assert run.phases[-1]["name"].startswith("ties · ")
     assert run.phases[-1]["status"] == "best_found"
+
+
+@solver
+def test_wo1_a_closed_agent_route_does_not_survive_an_open_alias():
+    pr = running_choice(incumbent=SOL)
+    p = pr["programs"][0]
+    p["ladders"]["implementers"]["seats"] = [
+        {**seat(SOL, "chatgpt"), "routes": [
+            {"agent": SOL, "pool": "chatgpt"}, {"agent": "open-route", "pool": "grok"}]}]
+    p["current"]["logins"] = {"chatgpt": "personal"}
+    p["current"]["since"] = NOW - 1
+    p["rule"]["hard"] = ["chatgpt:personal"]
+    pr["windows"].append(window("grok:main", reset=6, limit=1000, used=500))
+    p["prices"][f"{SOL}|implementers"]["grok:main/weekly"] = {"mean": .01, "p90": .01}
+    answer = solved(pr)
+    row = answer["programs"][0]
+    period0 = answer["solver"]["forecasts"][p["key"]][0]
+    assert row["seats"]["implementers"][0]["agent"] == "open-route"
+    loop.keep_stable(row, p, pr["language"]["defaults"], NOW, windows=pr["windows"], period0=period0)
+    assert row["seats"]["implementers"][0]["agent"] == "open-route"
+
+
+def test_wo1_funded_stand_does_not_redecide_a_dormant_role_choice():
+    pr = running_choice(work=3)
+    p = pr["programs"][0]
+    p["current"]["since"] = NOW - 1
+    p["role_overrides"]["navigator"] = {
+        "ladder": "support", "roles": ["navigator"], "seats": [seat(SOL, "chatgpt")], "strict": False}
+    p["current"]["role_seats"] = {"navigator": [{"agent": "closed-route", "seat": SOL}]}
+    row = loop.row_template(p)
+    row.update(lines=1, state="running", audit_level="thorough",
+               seats={"implementers": [{"agent": SOL, "seat": SOL, "lines": 1}]},
+               role_seats={"navigator": [{"agent": "open-route", "seat": SOL}]})
+    period0 = {"primary_hours": 3, "seat_hours": {"implementers": {f"{SOL}|chatgpt:personal": 3}}}
+    loop.keep_stable(row, p, pr["language"]["defaults"], NOW, period0=period0)
+    assert row["seats"] == p["current"]["seats"]
+    assert row["role_seats"]["navigator"][0]["agent"] == "open-route"
+    assert row["audit_level"] == "standard"

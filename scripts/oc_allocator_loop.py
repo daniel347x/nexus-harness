@@ -2809,18 +2809,27 @@ def seat_choices(value):
 #   id=oc-allocator-loop@keep_stable,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Holds seats role seats and audit levels through the same stand and payback test; withdrawn choices and changes relieving active native limits retain their existing exceptions.,
+#   comment=Holds funded seat role and audit changes through the same stand and payback test without re-deciding native dormant choices; existing permission and forced-limit exceptions remain.,
 # ]
-def keep_stable(row, p, cfg, now, *, windows=()):
-    """Hold audit-only changes like seats; lift only the existing forced exceptions."""
+def keep_stable(row, p, cfg, now, *, windows=(), period0=None):
+    """Hold funded audits like seats; the solver alone owns dormant publication."""
     current = p["current"]
+    if period0 is not None and period0["primary_hours"] == 0:
+        return row
+    hours = (period0 or {}).get("seat_hours", {})
+    dormant_seats = ({name: copy.deepcopy(chosen) for name, chosen in row["seats"].items()
+                      if not any(hours.get(name, {}).values())} if period0 is not None else {})
+    dormant_roles = ({name: copy.deepcopy(chosen) for name, chosen in row.get("role_seats", {}).items()
+                      if not any(hours.get(f"role:{name}", {}).values())} if period0 is not None else {})
     audit_removed = (current.get("audit_level") is not None and
                      current["audit_level"] not in {a["level"] for a in p["audit_levels"]} and
                      p["care"] != "strict" and not p.get("audit_strict"))
     if forbidden_assignments(p, current):
         return row
-    seat_changed = (bool(seat_choices(row["seats"]) - seat_choices(current.get("seats"))) or
-                    bool(seat_choices(row.get("role_seats")) - seat_choices(current.get("role_seats"))))
+    funded_seats = {name: chosen for name, chosen in row["seats"].items() if name not in dormant_seats}
+    funded_roles = {name: chosen for name, chosen in row.get("role_seats", {}).items() if name not in dormant_roles}
+    seat_changed = (bool(seat_choices(funded_seats) - seat_choices(current.get("seats"))) or
+                    bool(seat_choices(funded_roles) - seat_choices(current.get("role_seats"))))
     audit_changed = row.get("audit_level") != current.get("audit_level") and not audit_removed
     forced = row["state"] == "paused" or bool(forced_accounts(p, windows, row, now=now))
     restore_seats = seat_changed and bool(current.get("seats"))
@@ -2834,6 +2843,8 @@ def keep_stable(row, p, cfg, now, *, windows=()):
                                    p["state"] == "running" else current["lines"])
                 row["seats"] = fit_line_counts(current["seats"], row["lines"])
                 row["role_seats"] = copy.deepcopy(current.get("role_seats") or {})
+                row["seats"].update(dormant_seats)
+                row["role_seats"].update(dormant_roles)
             if not audit_removed:
                 row["audit_level"] = current.get("audit_level")
             row["why"] += "; its seat choice stands until the six-hour stand and payback test allow a change"
@@ -4505,7 +4516,8 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     preferred = copy.deepcopy(allocation)
     for row in allocation["programs"]:
         p = next(p for p in problem["programs"] if p["key"] == row["key"])
-        keep_stable(row, p, cfg, now, windows=problem["windows"])
+        forecast = allocation.get("solver", {}).get("forecasts", {}).get(p["key"]) or []
+        keep_stable(row, p, cfg, now, windows=problem["windows"], period0=forecast[0] if forecast else None)
     enforce_seat_caps(problem, allocation, preferred=preferred, fresh_logins=fresh_logins)
     perform_login_switches(record, path, problem, running, state, history, last, fresh_logins,
                           hard_accounts, crash=crash)
