@@ -108,6 +108,7 @@ from oc_common import (
 )
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the Claude host, exit codes
 import oc_claude  # noqa: E402  — start / status of a Claude Code Conductor
+import oc_kimi_seats  # noqa: E402 — Kimi Code open-seat admission, separate from Claude quota
 from oc_pins import star_new_program
 from oc_card import validate_birth, write_birth, resume_card
 from program_cards import render_note
@@ -576,13 +577,14 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seats either Conductor backend using full live-plus-archive history for numbering, reservations and liveness; archives old closed rows before ignition and moves the self-resume predecessor immediately after a verified bind. Bindings carry model and variant on the live row; existing admission, birth cards, recovery, sealed-state checks and wake lines stay unchanged.,
+#   comment=Seat either Conductor backend with existing registry numbering reservation recovery and verified binding; gate Kimi Code before writes through create/send/bind, excluding the same program's replaced predecessor on resume or self-resume. Archive closed rows as before and retain birth cards seal checks and wake lines.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind, then move the handed-off row.
     Full history preserves numbering and liveness. Old stopped rows leave before
     the successor starts reading; the predecessor leaves only after a verified
-    bind. Birth, admission, recovery and background-only warnings are unchanged."""
+    bind. Kimi admission excludes the replaced predecessor, stays held through
+    binding and never treats unknown count evidence as a refusal."""
     program = args.program
     handoff_incomplete = False
     core = ap_core(program)
@@ -611,7 +613,7 @@ async def run(args: argparse.Namespace) -> int:
     status_ok, status = oc_status() if oc_down is None else (False, {})
 
     # ---- 1. read the root LIVE; NNN = max+1
-    async with contextlib.AsyncExitStack() as reading:
+    async with contextlib.AsyncExitStack() as lifetime, contextlib.AsyncExitStack() as reading:
         # The reading session: closed before the Conductor is created, so no Workflowy connection is held across the
         # create-and-ignite wait; the bind opens its own (bind_row).
         wf = await reading.enter_async_context(Workflowy())
@@ -850,6 +852,12 @@ async def run(args: argparse.Namespace) -> int:
                       f"it still runs ({why}{': ' + host_problem if host_problem else ''})")
             raise SystemExit("no second active conductor while the first may still be running ([ap:O2QNOF] §6) — "
                              "wait, or pass --force if you have confirmed it stopped; nothing written")
+
+        predecessors = [r for r in rows if row_session_id(r)]
+        replacing = (row_session_id(max(predecessors, key=lambda r: int(r.get("number") or 0)))
+                     if args.resume and predecessors else None)
+        lifetime.enter_context(oc_kimi_seats.launch_gate(
+            args.model, variant=args.variant, exclude=[replacing] if replacing else [], dry_run=args.dry_run))
 
         to_replace, row_indent, existing = _sessions_block(root_note)
         if adopt is None:

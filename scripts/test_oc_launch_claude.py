@@ -22,6 +22,7 @@ import oc_claude
 import oc_common
 import oc_doorbell
 import oc_launch
+import oc_kimi_seats
 import oc_quick
 import oc_registry
 from oc_pins import SessionPins
@@ -197,6 +198,73 @@ def refused(**kw) -> tuple[object, str]:
     with redirect_stdout(out), pytest.raises(SystemExit) as e:
         asyncio.run(oc_launch.run(args(**kw)))
     return e.value.code, out.getvalue()
+
+
+def kimi_count(n=4, predecessor=None):
+    return {"known": True, "seats": [
+        {"id": predecessor if predecessor and i == 0 else f"ses_kimi_{i}",
+         "program": PROG if predecessor and i == 0 else f"[ap:OTHER{i}]", "role": "Conductor"}
+        for i in range(n)]}
+
+
+def fake_opencode_launch(env, monkeypatch):
+    def create(**kw):
+        record = {**kw, "id": "ses_new_kimi"}
+        env.created.append(record)
+        env.sessions.append(record)
+        return 200, record
+    def get(method, path, *_a, **_kw):
+        assert method == "GET"
+        return 200, next(s for s in env.sessions if path.endswith("/" + s["id"]))
+    monkeypatch.setattr(oc_launch, "oc_create_session", create)
+    monkeypatch.setattr(oc_launch, "oc_request", get)
+    monkeypatch.setattr(oc_launch, "oc_prompt", lambda *_a, **_kw: (200, {"id": "msg_kimi"}))
+    monkeypatch.setattr(oc_launch, "confirm_prompt", lambda *_: ("delivered", "fixture input delivered"))
+
+
+@pytest.mark.parametrize("mode", ["seeded", "resume"])
+def test_kimi_conductor_refuses_before_registry_writes_even_with_force(env, tmp_path, monkeypatch, mode):
+    monkeypatch.setattr(oc_kimi_seats, "LOCK_PATH", tmp_path / "kimi.lock")
+    calls = []
+    monkeypatch.setattr(oc_kimi_seats, "read_count", lambda: calls.append(1) or kimi_count())
+    code, out = refused(model="kimi-code-plan-global/k3.1-pro", variant="max", force=True,
+                        seeded=mode == "seeded", resume=mode == "resume")
+    assert code == 10 and calls == [1]
+    assert "4 open seats, limit 4" in out and "sol61-max" in out
+    assert not env.wf.writes and not env.created
+
+
+@pytest.mark.parametrize("self_resume", [False, True])
+def test_kimi_conductor_handoff_excludes_the_same_program_predecessor(env, tmp_path, monkeypatch, self_resume):
+    model = "kimi-code-plan-global/k3.1-pro"
+    env.wf.note = root_note(OLD_ROW.replace("openai/gpt-6.1-sol variant high", model + " variant max"))
+    if self_resume:
+        env.wf.note = env.wf.note.replace("state: stopped", "state: running")
+    env.sessions.append({"id": "ses_old1", "agent": "conductor",
+                         "model": {"providerID": "kimi-code-plan-global", "id": "k3.1-pro", "variant": "max"},
+                         "metadata": {"kind": "conductor", "program": PROG}})
+    env.status["ses_old1"] = "busy"
+    fake_opencode_launch(env, monkeypatch)
+    monkeypatch.setattr(oc_kimi_seats, "LOCK_PATH", tmp_path / "kimi.lock")
+    calls = []
+    monkeypatch.setattr(oc_kimi_seats, "read_count", lambda: calls.append(1) or kimi_count(predecessor="ses_old1"))
+    code, out = launch(model=None if self_resume else model, variant=None if self_resume else "max",
+                       self_resume=self_resume, target=.7, force=not self_resume)
+    assert code == 0, out
+    assert calls == [1] and len(env.created) == 1
+    assert env.created[0]["model"] == {"providerID": "kimi-code-plan-global", "id": "k3.1-pro", "variant": "max"}
+
+
+def test_unknown_kimi_count_admits_and_dry_run_full_count_writes_nothing(env, tmp_path, monkeypatch):
+    monkeypatch.setattr(oc_kimi_seats, "LOCK_PATH", tmp_path / "kimi.lock")
+    monkeypatch.setattr(oc_kimi_seats, "read_count", kimi_count)
+    code, out = launch(model="kimi-code-plan-global/k3.1-pro", variant="high", dry_run=True)
+    assert code == 0 and "A real launch would refuse" in out and not env.wf.writes
+    fake_opencode_launch(env, monkeypatch)
+    monkeypatch.setattr(oc_kimi_seats, "read_count", lambda: {"known": False})
+    code, out = launch(model="kimi-code-plan-global/k3.1-pro", variant="max")
+    assert code == 0, out
+    assert out.count("Kimi Code open count unknown") == 1 and len(env.created) == 1
 
 
 def rows_of(note: str) -> dict:

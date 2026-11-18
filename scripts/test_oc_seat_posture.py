@@ -50,8 +50,22 @@ def test_a_wall_conductor_names_the_next_open_conductor_seat_by_model_and_level(
     out = lines([("conductor", "Conductor", OPUS)], agents, bands={**OPEN, "claude": "wall"}, flag="--worker")
     assert out[0] == "🎛️ posture 20:10 UTC · Conductor claude wall"
     assert len(out) == 2 and out[1].startswith("⚠️🎛️ the Conductor's subscription family claude reads WALL")
-    assert "kimi31-max (--model kimi-code-plan-global/k3.1-pro --variant max)" in out[1]
+    assert "sol61-xhigh (--model openai/gpt-6.1-sol --variant xhigh)" in out[1]
+    assert "kimi31-max" not in out[1]
     assert "never refuses" in out[1]
+
+
+def test_quick_conductor_skips_kimi_even_when_it_is_the_only_open_family(agents):
+    bands = {**OPEN, "claude": "hot", "chatgpt": "wall", "grok": "wall"}
+    out = lines([("conductor", "Conductor", OPUS)], agents, bands=bands)
+    assert "no open seat found" in out[1] and "kimi31-max" not in out[1]
+
+
+def test_explicit_kimi_conductor_is_not_replaced_or_refused_by_posture(agents):
+    out = lines([("conductor", "Conductor", "kimi-code-plan-global/k3.1-pro#max")], agents,
+                bands={**OPEN, "kimi": "hot"})
+    assert out[0] == "🎛️ posture 20:10 UTC · Conductor kimi hot"
+    assert "opus55-xhigh" in out[1] and "Starting as asked" in out[1]
 
 
 def test_a_hot_worker_skips_its_own_family_and_any_other_short_family(agents):

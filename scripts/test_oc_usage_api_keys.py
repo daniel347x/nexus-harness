@@ -154,6 +154,7 @@ def test_kimi_live_path_shape_auth_and_no_secret_reaches_output_cache_or_logs(tm
     assert reading["schemaVersion"] == 1 and reading["id"] == "kimi:main"
     assert set(reading["account"]) == {"label", "identity", "active", "binding", "plan", "origin"}
     assert reading["capabilities"]["model_families"] == ["kimi-code-plan-global/"]
+    assert reading["capabilities"]["concurrency_limit"] == 4
     assert seen[0][0] == kimi.KIMI_USAGE_URL
     assert seen[0][1]["Authorization"] == f"Bearer {KIMI_KEY}"
     assert seen[0][1]["User-Agent"].startswith("NEXUS-Harness-Usage/")

@@ -109,13 +109,16 @@ def read_ladders() -> tuple[dict | None, str]:
 def next_open(role: str, ladders: dict, bands: dict[str, str], families: dict[str, str], *,
               short_family: str, agents: Path = AGENTS) -> tuple[str, str] | None:
     """The first seat on `role`'s ladder, in tier order, whose family is open: not the short family and not hot or
-    wall. A seat with no agent file or no known family is skipped. → (seat, its provider/model#level)."""
+    wall. Quick Conductors never suggest Kimi: its four seats are kept for full programs. A seat with no agent file
+    or no known family is skipped. → (seat, its provider/model#level)."""
     ladder = ladders.get(role) or {}
     for tier in TIERS:
         for seat in ladder.get(tier) or []:
             model = seat_model(str(seat), agents)
             family = family_of(model, families)
             if family is None or family == short_family or bands.get(family) in SHORT:
+                continue
+            if role == "conductor" and family == "kimi":
                 continue
             return str(seat), model
     return None
@@ -134,13 +137,13 @@ def suggestion(role: str, seat: str, model: str, *, flag: str, agents: Path = AG
 #   id=oc-seat-posture@posture_lines,
 #   slice_labels=opc-basic,opc-allocator-agent,
 #   kind=ast,
-#   comment=Launch-time posture check for quick seats (oc.sh quick's Conductor and worker, oc.sh seat quick's fresh non-helper worker): one stamp line naming each seat's family band from oc_posture --json; a hot or wall family adds one loud ⚠️ line naming the next open seat on that role's ladder ([ap:UM3CSW] live, else the allocator's cached statements). Warns, never refuses; an unreadable posture is one line.,
+#   comment=Launch-time posture check for quick seats: one family-band stamp and a warning naming the next open ladder seat on hot or wall; quick Conductors skip Kimi and keep Opus first. Explicit selections remain unchanged; an unreadable posture warns and never refuses.,
 # ]
 def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--agent", bands=None, at=None,
                   ladders=None, families=None, agents: Path = AGENTS) -> list[str]:
     """`seats` = [(role, label, provider/model[#level] or None)], role `conductor` or `implementers`. Returns the lines
     to print: one stamp line, then one ⚠️ line per seat whose family reads hot or wall; nothing when disabled().
-    Never raises."""
+    Quick Conductor alternatives exclude Kimi; an explicit Kimi selection is still only warned about. Never raises."""
     if bands is None and disabled():
         return []
     try:

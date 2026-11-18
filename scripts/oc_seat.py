@@ -269,6 +269,7 @@ from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session
                      render_items, run_ended, send, set_model, tok, warm)
 from oc_client import OpenCodeError, oc_get, oc_inbox, oc_models  # noqa: E402
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the cc- router, exit codes
+import oc_kimi_seats  # noqa: E402 — the Kimi Code count and shared launch admission
 from claude_headless.client import list_all
 import oc_claude  # noqa: E402  — the Claude half: start · wait · info · follow-up · socket · cancel · resolve
 import oc_doorbell  # noqa: E402  — one Manager holds a doorbell at a time (wait's Manager-side registry)
@@ -1292,7 +1293,7 @@ def render_snapshot(lines: list[tuple[str, str]], *, role: str, maps: list[str],
 #   role=create_base,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Render the snapshot (map → SkyView → material) · reuse a live byte-identical base or park a new one (oc_pack.warm) · write one map line · stamp role/agent/model/program/maps/skyview and the launch stamp (oc_seat.warm · NO_NODE.warm) on the parked session.,
+#   comment=Render and reuse a byte-identical base without a new launch; otherwise gate Kimi Code before parking through oc_pack.warm, then record the flat map and existing role model program and launch metadata.,
 # ]
 def create_base(*, program: str, agent: str, model: str, role: str, maps: list[str], skyview: str | None,
                 skyview_note: str, lines: list[tuple[str, str]], label: str | None,
@@ -1300,7 +1301,7 @@ def create_base(*, program: str, agent: str, model: str, role: str, maps: list[s
     """Render; reuse the parked session of a byte-identical snapshot if it is alive, else park a new one and write ONE
     map line. → (handle, parked session id, newly parked?). The thinking level (`variant`, else the agent file's) is part
     of the parked session's model, stamped in its metadata and part of its handle, so every fork and resume of it runs
-    at that same level."""
+    at that same level. Reuse starts nothing; a new Kimi base goes through the shared admission."""
     level = variant or agent_variant(agent)
     text = render_snapshot(lines, role=role, maps=maps, skyview=skyview, skyview_note=skyview_note, label=label)
     bid = base_id(text, agent, model, level)
@@ -1315,8 +1316,9 @@ def create_base(*, program: str, agent: str, model: str, role: str, maps: list[s
     if conductor:
         meta["conductor_sid"], meta["conductor_n"] = conductor
     title = f"{title_prefix(program, conductor)} ▸ warm · {label or bid}".strip()
-    sid, _ = warm(text, agent, parse_model_ref(model + (f"#{level}" if level else "")), title=title, metadata=meta,
-                  stamp=send_stamp_for("launch", leg=1))
+    with oc_kimi_seats.launch_gate(model, agent=agent, variant=level):
+        sid, _ = warm(text, agent, parse_model_ref(model + (f"#{level}" if level else "")), title=title, metadata=meta,
+                      stamp=send_stamp_for("launch", leg=1))
     with map_lock():
         m = read_map()
         m[bid] = sid
@@ -1416,11 +1418,12 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 #   role=cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat fork`: an unknown --row refused first (checked_row); cc stays native Claude; sb keeps snapshot semantics; completed ses pre-passes copy full reading with native model/agent/level (including unspecified level) and restamped lead identity; every launch-stamp key written over the base's copied metadata (oc_seat.fork; --row, else for a helper HELPER.<its --parent-seat's t3 row name> from the read that resolves the parent (helper_row), else HELPER.seat, else the socket's role); announce id then switch before one new-socket authority message.,
+#   comment=Fork through the existing native owner: cc stays on Claude; sb snapshots and completed ses pre-passes retain their model and reading. Gate Kimi Code once before the native fork and its new-socket send; preserve row admission parent/helper provenance native level and restamped launch metadata.,
 # ]
 def cmd_fork(a) -> int:
     """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
     A native unspecified level stays unspecified in metadata and announcements, never re-resolved from a cast file.
+    The inherited actual model determines Kimi admission before the fork.
     """
     a.row = checked_row(getattr(a, "row", None))
     if oc_backend.is_claude_handle(a.base):
@@ -1508,16 +1511,17 @@ def cmd_fork(a) -> int:
         if not 0 < target <= 1:
             raise SystemExit(f"❌ --target {target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
         meta["context_target"] = target
-    sid = fork_session(s["id"], title, metadata=meta)
-    level = level_label(variant, agent) if variant or not conversation else "native default (no variant)"
-    print(f"🚀 {kind.upper()} {sid} · forked from {base} ({agent}|{model} · "
-          f"{level}) · socket {a.socket}"
-          + (f" · lead {a.parent_seat}" if a.parent_seat else ""), flush=True)
-    if want and want != base_variant:
-        set_model(sid, parse_model_ref(f"{model}#{want}"))
-    prompt = (fork_claude_prompt(sid=sid, base=base, base_socket=md.get("socket"), socket=a.socket, program=program)
-              if conversation else seat_prompt(sid=sid, base=base, role=role, program=program, socket=a.socket))
-    send(sid, prompt, stamp=send_stamp_for("launch", leg=1, socket=a.socket))
+    with oc_kimi_seats.launch_gate(model, agent=agent, variant=variant):
+        sid = fork_session(s["id"], title, metadata=meta)
+        level = level_label(variant, agent) if variant or not conversation else "native default (no variant)"
+        print(f"🚀 {kind.upper()} {sid} · forked from {base} ({agent}|{model} · "
+              f"{level}) · socket {a.socket}"
+              + (f" · lead {a.parent_seat}" if a.parent_seat else ""), flush=True)
+        if want and want != base_variant:
+            set_model(sid, parse_model_ref(f"{model}#{want}"))
+        prompt = (fork_claude_prompt(sid=sid, base=base, base_socket=md.get("socket"), socket=a.socket, program=program)
+                  if conversation else seat_prompt(sid=sid, base=base, role=role, program=program, socket=a.socket))
+        send(sid, prompt, stamp=send_stamp_for("launch", leg=1, socket=a.socket))
     if a.no_wait:
         return no_doorbell(sid)
     return rang(sid, do_wait(sid, a.timeout))
@@ -1775,7 +1779,7 @@ def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
 #   role=start_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start one QUICK worker or helper with supplied maps and an optional attachment (appended verbatim, the boom's brief and material) in its first message (no resolution or inference here): an anthropic model routes to Claude Code Max, else validate and create in the quick-worker folder with the launch stamp in its metadata (launcher given by the caller; row --row, else the caller's default, else a helper's HELPER.<its parent's t3 row name>, else HELPER.<parent kind>, else the declared role) and a launch send stamp on its first prompt; preserve title numbering, wait for Workflowy MCP and print id before sending.,
+#   comment=Start one quick worker or helper through the existing backend owner with its maps attachment title and launch/send stamps; on OpenCode gate the resolved Kimi Code model once across create and first send after MCP readiness. Claude routing and row/helper provenance stay unchanged.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -1793,7 +1797,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     names `launcher`; its row is `row` (--row), else `default_row` (oc_view's boom and finder), else a helper's
     HELPER.<the parent's t3 row name> (helper_row), else HELPER.<parent kind>, else the worker's declared role.
     `attachment` (text of any length: the boom's brief and material) rides in the first message after the usual line,
-    on either backend (quick_prompt); None or blank leaves every byte of the start as it was."""
+    on either backend (quick_prompt); None or blank leaves every byte of the start as it was.
+    Kimi Code admission covers creation and the accepted first input."""
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     if attachment is not None and not isinstance(attachment, str):
@@ -1845,15 +1850,16 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
             raise SystemExit(f"❌ --target {target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
         meta["context_target"] = target
     wait_quick_mcp()
-    code, s = oc_create_session(title=full_title, agent=agent, model=model_ref, metadata=meta, directory=QUICK_DIR)
-    if code != 200 or not isinstance(s, dict) or not s.get("id"):
-        raise SystemExit(f"❌ creating the quick session → {code}: {str(s)[:300]}")
-    sid = s["id"]
-    print(f"⚡ QUICK {'HELPER' if helper else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(variant, agent)}) · "
-          f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
-    send(sid, quick_prompt(sid=sid, socket=socket, program=program, helper=helper, map_handles=map_handles,
-                           attachment=attachment),
-         stamp=send_stamp_for("launch", leg=1, socket=socket))
+    with oc_kimi_seats.launch_gate(model_ref, agent=agent, variant=variant):
+        code, s = oc_create_session(title=full_title, agent=agent, model=model_ref, metadata=meta, directory=QUICK_DIR)
+        if code != 200 or not isinstance(s, dict) or not s.get("id"):
+            raise SystemExit(f"❌ creating the quick session → {code}: {str(s)[:300]}")
+        sid = s["id"]
+        print(f"⚡ QUICK {'HELPER' if helper else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(variant, agent)}) · "
+              f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
+        send(sid, quick_prompt(sid=sid, socket=socket, program=program, helper=helper, map_handles=map_handles,
+                               attachment=attachment),
+             stamp=send_stamp_for("launch", leg=1, socket=socket))
     return sid
 
 
@@ -2122,7 +2128,7 @@ def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run
 #   role=start_quick_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=A QUICK PROGRAM fork worker: fork before the recorded boundary, retain agent/model unless overridden; preserve the program or Manager-direct title and optional per-socket run number; print id then restamp with no Manager duties and a cross-check of every supplied Project Map.,
+#   comment=Fork a quick worker before its recorded native boundary with existing title numbering and map cross-checks; gate the final inherited or overridden Kimi Code model before fork/switch/send, then restamp the new socket without Manager duties.,
 # ]
 def start_quick_fork(*, source: str, before: str | None, socket: str, program: str | None = None,
                      title: str | None = None, model: str | None = None, map_handles: list[str] | None = None,
@@ -2132,7 +2138,8 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
     conversation) → the fork worker's session id. It keeps the source's agent and model unless `model` is given.
     Existing program and Manager-direct titles gain only an optional stored per-socket run number; the restamp
     cross-checks every supplied Project Map. Every launch-stamp key is written (the copied Manager metadata has none
-    of its own to keep): `launcher` (oc_quick's fork route passes its own), row from --row or the declared role."""
+    of its own to keep): `launcher` (oc_quick's fork route passes its own), row from --row or the declared role.
+    Kimi admission uses the final model, not the source's agent name."""
     refuse_claude_fork(source)
     source = resolve_sid(source)
     src = session_of(source)
@@ -2159,15 +2166,17 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
         meta["conductor_sid"], meta["conductor_n"] = cond
     elif numbered:
         meta["conductor_n"] = numbered[1]
-    sid = fork_session(source, full_title, metadata=meta, before=before)
-    print(f"⚡ QUICK FORK WORKER {sid} · fork of {source} before {before} · {src.get('agent')} ({src_model}) · "
-          f"socket {socket}", flush=True)
-    if model:
-        set_model(sid, parse_model_ref(model))
-        print(f"⚠️  --model {model}: a model other than the source's rewrites the whole inherited context into its cache "
-              "on the first call")
-    send(sid, fork_prompt(sid=sid, socket=socket, program=program, map_handles=map_handles or []),
-         stamp=send_stamp_for("launch", leg=1, socket=socket))
+    final_model = parse_model_ref(model) if model else (src.get("model") or {})
+    with oc_kimi_seats.launch_gate(final_model, agent=src.get("agent"), variant=final_model.get("variant")):
+        sid = fork_session(source, full_title, metadata=meta, before=before)
+        print(f"⚡ QUICK FORK WORKER {sid} · fork of {source} before {before} · {src.get('agent')} ({src_model}) · "
+              f"socket {socket}", flush=True)
+        if model:
+            set_model(sid, parse_model_ref(model))
+            print(f"⚠️  --model {model}: a model other than the source's rewrites the whole inherited context into its cache "
+                  "on the first call")
+        send(sid, fork_prompt(sid=sid, socket=socket, program=program, map_handles=map_handles or []),
+             stamp=send_stamp_for("launch", leg=1, socket=socket))
     return sid
 
 
@@ -3245,7 +3254,7 @@ def compose_cast_prompt(agent: str) -> dict:
 #   id=oc-seat@start_dispatch,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=FRESH SEATS: worker or lead/pre-pass for a cast agent on either backend; OpenCode creates in home with pinned model/level and pre_pass identity and the launch stamp in its metadata (oc_seat.dispatch; --row, else PREPASS.base, else the socket's role), existing titles/guards, id+PRE-PASS announcement before the ordinary worker line.,
+#   comment=Dispatch a fresh worker or lead/pre-pass through its existing backend owner; OpenCode gates the pinned Kimi Code model once across create/send. Preserve home CWD pre-pass identity title numbering row/launch metadata and the ordinary worker prompt.,
 # ]
 def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                    model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -3257,7 +3266,8 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
     The unchanged socket handle is followed by its own role/remediation marker, then automatic or --title detail
     and a best-effort stored per-socket run number; numbering never waits or refuses. A lead pre-pass reads the
     socket's background assignment once; independent jobs later fork its completed conversation. Launch stamp:
-    oc_seat.dispatch; row --row, else PREPASS.base for a pre-pass, else the socket's role through ROLE_ROWS."""
+    oc_seat.dispatch; row --row, else PREPASS.base for a pre-pass, else the socket's role through ROLE_ROWS.
+    Kimi Code admission precedes creation and stays held through the first send."""
     cast_agent(agent)
     if not ap_core(program or ""):
         raise SystemExit("❌ --program \"[ap:PROG]\" is required: a dispatched worker belongs to a program")
@@ -3297,14 +3307,15 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
         meta["conductor_sid"], meta["conductor_n"] = cond
     if target is not None:
         meta["context_target"] = target
-    code, s = oc_create_session(title=full_title, agent=agent, model=model_ref, metadata=meta)
-    if code != 200 or not isinstance(s, dict) or not s.get("id"):
-        raise SystemExit(f"❌ creating the session → {code}: {str(s)[:300]}")
-    sid = s["id"]
-    print(f"🚀 {'LEAD SEAT' if lead else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(explicit, agent)}) · "
-          f"fresh, no seat base · socket {socket}" + (" · PRE-PASS" if pre_pass else ""), flush=True)
-    send(sid, dispatch_prompt(sid=sid, socket=socket, program=program, lead=lead),
-         stamp=send_stamp_for("launch", leg=1, socket=socket))
+    with oc_kimi_seats.launch_gate(model_ref, agent=agent, variant=variant):
+        code, s = oc_create_session(title=full_title, agent=agent, model=model_ref, metadata=meta)
+        if code != 200 or not isinstance(s, dict) or not s.get("id"):
+            raise SystemExit(f"❌ creating the session → {code}: {str(s)[:300]}")
+        sid = s["id"]
+        print(f"🚀 {'LEAD SEAT' if lead else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(explicit, agent)}) · "
+              f"fresh, no seat base · socket {socket}" + (" · PRE-PASS" if pre_pass else ""), flush=True)
+        send(sid, dispatch_prompt(sid=sid, socket=socket, program=program, lead=lead),
+             stamp=send_stamp_for("launch", leg=1, socket=socket))
     return sid
 
 
@@ -4140,13 +4151,14 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 #   role=cmd_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat resume` keeps role-aware context targets and native guards with optional in-process message and sender inputs for BACK; exports resume_scope before sending so a dead relay owner can re-attach without a duplicate send; absent inputs preserve existing text and caller stamp.,
+#   comment=Resume through the existing follow-up owner with role-aware context native/pre-pass guards and BACK inputs; gate an idle Kimi Code seat before any level switch or send, without predecessor exclusion. Preserve resume_scope exact waits and sender stamps.,
 # ]
 def cmd_resume(a) -> int:
     """Existing follow-up owner with role-aware context targets; --extend adds background in place and reports the native level,
     including an unspecified native default, rather than rereading a cast file. Optional in-process message
     and sender inputs change only the follow-up text and sender identity, never the guards or scoped wait.
     The output-only resume_scope attribute exposes that wait's exact scope before the send.
+    Resuming an idle Kimi worker is new active work and goes through launch admission.
     """
     a.row = checked_row(getattr(a, "row", None), nothing="Nothing sent.")
     if oc_backend.is_claude_handle(a.sid):
@@ -4194,12 +4206,13 @@ def cmd_resume(a) -> int:
         raise SystemExit(f"❌ {a.sid}: {e}; cannot separate the follow-up's turns") from e
     a.resume_scope = {"backend": "opencode", "after": before}
     seal_warning((session.get("metadata") or {}).get("program"))
-    if variant != prior:
-        set_model(a.sid, {"providerID": provider, "id": model_id, **({"variant": variant} if variant else {})})
-    message, sender = getattr(a, "message", None), getattr(a, "sender", None)
-    send(a.sid, follow_up_prompt(a.sid, a.socket) if message is None else message,
-         stamp=follow_up_stamp(a.sid, a.socket, getattr(a, "row", None),
-                               **({"sender": sender} if sender is not None else {})))
+    with oc_kimi_seats.launch_gate(mdl, agent=agent, variant=variant):
+        if variant != prior:
+            set_model(a.sid, {"providerID": provider, "id": model_id, **({"variant": variant} if variant else {})})
+        message, sender = getattr(a, "message", None), getattr(a, "sender", None)
+        send(a.sid, follow_up_prompt(a.sid, a.socket) if message is None else message,
+             stamp=follow_up_stamp(a.sid, a.socket, getattr(a, "row", None),
+                                   **({"sender": sender} if sender is not None else {})))
     level = level_label(variant, agent) if variant else "native default (no variant)"
     print(f"📨 FOLLOW-UP sent to {a.sid} · socket {a.socket} · {level} · clause {FOLLOW_UP_CLAUSE}")
     if a.no_wait:

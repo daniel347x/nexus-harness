@@ -66,6 +66,7 @@ import oc_seat  # noqa: E402  — the quick-worker and fork-worker starters live
 import oc_backend  # noqa: E402  — which backend runs the worker (a quick-opus55 worker runs on Claude Code)
 import oc_claude  # noqa: E402  — the Claude host connection (the admission of a Claude Conductor)
 import oc_doorbell  # noqa: E402  — the one wake line on the Conductor it launched
+import oc_kimi_seats  # noqa: E402 — Kimi Code admission; actual starts share the seat/launch gates
 from oc_client import parse_model_ref  # noqa: E402
 from oc_pins import star_new_program  # noqa: E402
 from oc_card import validate_birth, write_birth  # noqa: E402
@@ -362,12 +363,13 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh quick`: document explicit GPT speed choice and existing launcher fallbacks; refuse a missing or unknown --row (oc_seat.checked_row, every option printed) and validate required inline Purpose/Owed before writes; the row stamps the first worker and is recorded as policy.row; resolve maps and admit runtimes (Claude weekly quota and existing cap); print the allocator posture check for the Conductor and a fresh/scouted worker (oc_seat_posture: band per family, the next open ladder seat on hot or wall; warns, never refuses), then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager. Its summary ends with the one wake line on the Conductor it started (oc_launch's own copy is not repeated).,
+#   comment=Launch a quick program with existing row Purpose/runtime checks and Opus-first Conductor default; preflight requested Kimi seats before writes, then use the shared seat/Conductor start gates and preserve their exit 10. Posture suggests only non-Kimi Conductor alternatives and remains warning-only; retain root/card/job ordering fork inheritance and the single final wake line.,
 # ]
 def main() -> int:
     """Launch one quick program with a Purpose card and birth star, never a Board row.
 
     Help distinguishes explicit GPT speed choices from the existing launcher fallbacks.
+    Explicit Kimi choices remain allowed when their shared open-seat admission has room.
     """
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--parent", required=True, help="the Manager's session Dock: the program root is created under it")
@@ -470,6 +472,19 @@ def main() -> int:
 
     check_runtimes(a.worker, a.model, a.variant, dry_run=a.dry_run)
 
+    # Read the existing seats once for the whole plan, not once per requested
+    # model. These are not reservations: each actual starter rechecks under the
+    # shared count/create/send lock, so another launch cannot race this preview.
+    choices = [(a.model, None, a.variant)]
+    if a.route != "fork":
+        choices.append((oc_seat.agent_model(a.worker), a.worker, oc_seat.agent_variant(a.worker)))
+    # A fork uses its native source model, not a.worker (only a later fresh
+    # fallback). start_quick_fork gates that exact inherited model itself.
+    kimi = [choice for choice in choices if oc_kimi_seats.is_kimi(choice[0])]
+    if kimi:
+        model, agent, level = kimi[-1]
+        oc_kimi_seats.require_room(model, agent=agent, variant=level, additional=len(kimi), dry_run=a.dry_run)
+
     day, now = today(), datetime.now().strftime("%Y-%m-%d %H:%M")
     print(RULE)
     print(f"QUICK PROGRAM · {a.title}")
@@ -502,7 +517,7 @@ def main() -> int:
     root, root_uuid, job = asyncio.run(create_home(a, job_text))
 
     # ---- 3. the worker, before the Conductor (fork and fresh)
-    worker_sid, record, state = None, None, "seeded"
+    worker_sid, record, state, worker_limit = None, None, "seeded", False
     if a.route in ("fork", "fresh"):
         try:
             # Started before its Conductor, so no lookup: that Conductor will be registry row 001 (conductor_n=1).
@@ -515,6 +530,9 @@ def main() -> int:
                                                  lookup_conductor=False, conductor_n=1, map_handles=map_handles,
                                                  launcher="oc_quick", row=a.row)
             state = "running"
+        except oc_kimi_seats.SeatLimit:
+            worker_limit = True
+            record = "Kimi Code worker refused at the open-seat limit; use the same-level Sol fallback"
         except (SystemExit, oc_backend.SeatError) as e:
             record = f"worker start failed at launch: {str(e)[:300]}"
             print(f"⚠️  {record}: the Conductor will start it (state seeded)")
@@ -524,6 +542,9 @@ def main() -> int:
                           fork_from=fork_from, before=before, continuations=a.continuations, authority=a.authority,
                           state=state, worker_sid=worker_sid, record=record, now=now, day=day, row=a.row)
     asyncio.run(write_root(root, note))
+    if worker_limit:
+        print(f"QUICK PROGRAM SEEDED · {root} · {job}: Kimi worker refused; no Conductor started.")
+        return oc_kimi_seats.LIMIT_EXIT
 
     # ---- 5. the Conductor
     cmd = [sys.executable, "-X", "utf8", str(Path(__file__).resolve().parent / "oc_launch.py"), root, "--seeded", "--quick",
@@ -552,7 +573,8 @@ def main() -> int:
     if conductor or created:
         print(oc_doorbell.seat_wake_line(conductor or created, oc_doorbell.NO_NOTICE))
     print(RULE)
-    return 0 if (proc.returncode == 0 and conductor) else 1
+    return 0 if (proc.returncode == 0 and conductor) else (
+        oc_kimi_seats.LIMIT_EXIT if proc.returncode == oc_kimi_seats.LIMIT_EXIT else 1)
 
 
 if __name__ == "__main__":

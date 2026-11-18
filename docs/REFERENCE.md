@@ -1237,7 +1237,13 @@ worker that is not a helper) print one `🎛️ posture` line: each seat's subsc
 `oc.sh posture` (`scripts/oc_seat_posture.py`, about two seconds). A family reading hot or wall adds one `⚠️🎛️` line
 naming the next seat on that role's seat ladder ([ap:UM3CSW], read live; else the allocator's cached copy) whose
 family is open, with the flag that asks for it. It warns and never refuses; an unreadable posture is one line, and
-`OC_SEAT_POSTURE=off` (the test suite's setting) skips it.
+`OC_SEAT_POSTURE=off` (the test suite's setting) skips it. Quick Conductors keep Opus first; posture never suggests
+Kimi, but an explicit Kimi choice is allowed. Separately, Kimi Code launches and idle-seat resumes refuse at four
+open seats (exit 10, no override), naming each counted program, role and session plus the same-level Sol fallback.
+Open means active, retrying, pending input or waiting on an own background shell, or an idle Conductor on a
+non-stopped live registry row of an unsealed program that is not done or halted; idle workers/helpers/bases and
+archived Conductor rows do not count. A same-program Conductor handoff excludes its predecessor. An unreadable
+count warns and admits; `oc.sh kimi_seats` prints the read-only count and its evidence, with no model call.
 Canonical procedure and examples: Workflowy [ap:XUWU84] and [ap:XLJKT1].
 
 ## The series relay

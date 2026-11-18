@@ -219,6 +219,6 @@ api.register_provider({
     "capabilities": {
         "quota_kind": "both", "read_usage": True, "renew": "none", "switch_modes": [],
         "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
-        "concurrency_limit": None, "model_families": ["kimi-code-plan-global/"],
+        "concurrency_limit": 4, "model_families": ["kimi-code-plan-global/"],
     },
 })
