@@ -290,7 +290,11 @@ def execute(task):
         adapted_call(loop.perform_login_switches, record=final, path=destination / "unused.json",
                      problem=problem, running=running, state=state, history=[],
                      last=last, fresh_logins=fresh, hard=hard)
-        loop.perform_overhead_notices(final, destination / "unused.json", problem, [], last)
+        # N2 (c667b168) made the live-session inputs keyword-only; adapted_call
+        # passes them to newer pins and drops them for older ones, as perform_look does.
+        adapted_call(loop.perform_overhead_notices, record=final, path=destination / "unused.json",
+                     problem=problem, history=[], last=last, running=running, state=state,
+                     compiled_roots={p["key"]: p.get("program") for p in compiled["programs"]})
         adapted_call(loop.flush_manager_notices, record=final, path=destination / "unused.json",
                      state=state, history=[])
         final["settled_recommendations"] = copy.deepcopy(
