@@ -341,8 +341,10 @@ test('guard sweep: an earlier Send whose turn completed never holds later Sends,
 
 // Retention is asserted through the actual editors/draft store, not merely a hidden launch object.
 const OPENING = 'Dan typed this exact first message.\nKeep every word, including 🦉.';
+const RECORDS = fs.readFileSync(path.join(__dirname, '../static/edit-records.js'), 'utf8');
 const DRAFTS = fs.readFileSync(path.join(__dirname, '../static/drafts.js'), 'utf8');
 function desktopDrafts(f) {
+  vm.runInContext(RECORDS, f.ctx);
   vm.runInContext(DRAFTS, f.ctx);
   vm.runInContext("drafts=opcDrafts.create({prefix:'test-drafts'});drafts.load();this.testDrafts=drafts;", f.ctx);
   return f.ctx.testDrafts;
@@ -450,7 +452,7 @@ function phone({storage=new Map(),oc=null}={}) {
       if(url === '/api/claude/send') {server.sends.push(body);return response({schemaVersion:1,backend:'claude',...row(),receipt:{durable:true,acknowledged:true,message_uuid:body.messageUuid}});}
       return response({schemaVersion:1,backend:'claude',status:'unavailable',error:'offline '+url},503);
     }};
-  vm.createContext(ctx); vm.runInContext('globalThis.window=globalThis;',ctx); vm.runInContext(DRAFTS,ctx);
+  vm.createContext(ctx); vm.runInContext('globalThis.window=globalThis;',ctx); vm.runInContext(RECORDS,ctx); vm.runInContext(DRAFTS,ctx);
   const source=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8').replace(/\nphoneManager\.start\(\);\s*$/,'\n')
     .replace('rules:{backendOf','test:{adoptLaunched,adoptOpenCodeLaunch,restoreOpenCodeLaunch,openingNotSent,launch:phoneLaunchManager,restore:()=>{if(typeof restoreNativeLaunch === "function")restoreNativeLaunch();}},rules:{backendOf');
   vm.runInContext(REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+source+'\nglobalThis.api=phoneManager;',ctx);

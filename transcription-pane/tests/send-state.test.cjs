@@ -12,7 +12,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { pane } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
-const toastSrc = read('status-toast.js'), draftsSrc = read('drafts.js');
+const toastSrc = read('status-toast.js'), recordsSrc = read('edit-records.js'), draftsSrc = read('drafts.js');
 const tick = async () => { for (let i = 0; i < 8; i++) await new Promise(r => setImmediate(r)); };
 
 // The page's own modules in the VM: status-toast.js (its toast needs a DOM, so its auto-mount is skipped; its cue is real) and
@@ -20,6 +20,7 @@ const tick = async () => { for (let i = 0; i < 8; i++) await new Promise(r => se
 function page(f) {
   const doc = f.ctx.document; f.ctx.document = { getElementById: () => null };
   vm.runInContext(toastSrc, f.ctx); f.ctx.document = doc;
+  vm.runInContext(recordsSrc, f.ctx);
   vm.runInContext(draftsSrc, f.ctx);
   f.box.style.setProperty = (name, value) => { f.box.style[name] = value; };
   f.run = code => vm.runInContext(code, f.ctx);
