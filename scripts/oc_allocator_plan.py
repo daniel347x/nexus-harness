@@ -2587,8 +2587,9 @@ def _publish_dormant_choices(row, program, model, i, period0):
             # still retain their seat identity when their route is not named.
             original = [route for seat in blocks[name].get("seats", [])
                         if seat["seat"] == chosen["seat"] for route in seat.get("routes", [])]
-            known = any(route.get("agent") == chosen.get("agent") for route in original)
-            if known and not any(route.get("agent") == chosen.get("agent") for route in routes):
+            agent = str(chosen.get("agent") or "").removeprefix("quick-")
+            known = any(str(route.get("agent") or "").removeprefix("quick-") == agent for route in original)
+            if known and not any(str(route.get("agent") or "").removeprefix("quick-") == agent for route in routes):
                 return False
         return bool(prior)
 

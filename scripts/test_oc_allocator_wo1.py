@@ -192,13 +192,16 @@ def test_wo1_an_unfinished_tie_pass_is_not_labelled_proved(monkeypatch):
 
 
 @solver
-def test_wo1_a_closed_agent_route_does_not_survive_an_open_alias():
+@pytest.mark.parametrize("quick", [False, True])
+def test_wo1_a_closed_agent_route_does_not_survive_an_open_alias(quick):
     pr = running_choice(incumbent=SOL)
     p = pr["programs"][0]
     p["ladders"]["implementers"]["seats"] = [
         {**seat(SOL, "chatgpt"), "routes": [
             {"agent": SOL, "pool": "chatgpt"}, {"agent": "open-route", "pool": "grok"}]}]
     p["current"]["logins"] = {"chatgpt": "personal"}
+    if quick:
+        p["current"]["seats"]["implementers"][0]["agent"] = f"quick-{SOL}"
     p["current"]["since"] = NOW - 1
     p["rule"]["hard"] = ["chatgpt:personal"]
     pr["windows"].append(window("grok:main", reset=6, limit=1000, used=500))
@@ -209,6 +212,15 @@ def test_wo1_a_closed_agent_route_does_not_survive_an_open_alias():
     assert row["seats"]["implementers"][0]["agent"] == "open-route"
     loop.keep_stable(row, p, pr["language"]["defaults"], NOW, windows=pr["windows"], period0=period0)
     assert row["seats"]["implementers"][0]["agent"] == "open-route"
+
+
+@solver
+def test_wo1_an_open_route_alias_keeps_the_observed_incumbent():
+    pr = running_choice(incumbent=SOL)
+    p = pr["programs"][0]
+    p["current"]["seats"]["implementers"][0]["agent"] = f"quick-{SOL}"
+    row = solved(pr)["programs"][0]
+    assert row["seats"] == p["current"]["seats"]
 
 
 def test_wo1_funded_stand_does_not_redecide_a_dormant_role_choice():

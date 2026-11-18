@@ -1771,7 +1771,10 @@ def test_network_all_ten_support_roles_priced_in_budget_same_bytes(monkeypatch, 
         for key, expected in recipe["expected_running_implementers"].items():
             row = by_key[key]
             assert row["lines"] == expected["lines"]
-            assert row["audit_level"] == expected["audit_level"]
+            current = next(p["current"] for p in pr["programs"] if p["key"] == key)
+            dormant = answer["solver"]["forecasts"][key][0]["primary_hours"] == 0
+            # WO-1 removes the old arbitrary audit on the dormant row.
+            assert row["audit_level"] == (current.get("audit_level") if dormant else expected["audit_level"])
             assert [{"seat": s["seat"], "lines": s["lines"]} for s in row["seats"]["implementers"]] == expected["seats"]
         reference = recipe["whole_team_reference"]
         working = by_key[reference["working_program"]]
