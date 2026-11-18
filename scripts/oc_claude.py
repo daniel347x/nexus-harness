@@ -927,7 +927,7 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     is parent (the default), default, or an enrolled label on a Manager self-fork only; its selection
     never changes the default or the account of any fresh launch made from inside the fork.
     Only a proved pre-spawn expired-ticket refusal can complete once after querying this
-    UUID, with fresh admission/quota on the post-gap default; ambiguous losses never re-admit.
+    UUID, with fresh admission/quota under the same account-selection rule; ambiguous losses never re-admit.
     `stamp` (the caller's send stamp, kind `launch`) rides on the first message when the host takes it."""
     labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd, prompt=prompt,
                               system_prompt=system_prompt, context_target=context_target, labels=labels,
