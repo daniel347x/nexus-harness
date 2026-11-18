@@ -182,7 +182,7 @@ def test_the_cut_leaves_out_calls_after_the_moment(tmp_path):
     assert usd == pytest.approx(153.0, abs=0.01)
 
 
-def test_new_deepseek_pools_keep_separate_families_and_only_ollama_has_a_meter(tmp_path):
+def test_new_deepseek_pools_keep_separate_families_without_inventing_missing_ledger_samples(tmp_path):
     conn = usage_db_store.connect(tmp_path / "usage.sqlite")
     seed_meter(conn, "ollama", "main", "monthly", [(M1 - 6 * HOUR, 10.0), (M1, 12.0)],
                resets=M1 + 600 * HOUR, unit="usd", limit=300.0)
@@ -200,7 +200,7 @@ def test_new_deepseek_pools_keep_separate_families_and_only_ollama_has_a_meter(t
     pools = program(report, "[ap:NEWONE]")["spend"]["families"]
     assert {f: row["usd"] for f, row in pools.items()} == {"ollama": 2.0, "cmdcode": 3.0, "opendesign": 4.0}
     assert pools["cmdcode"]["points"] is None and pools["opendesign"]["points"] is None
-    assert posture.PEAK_FAMILIES == {"glm", "go"}  # peak policy and ledger-meter behavior are unchanged
+    assert posture.PEAK_FAMILIES == {"glm", "go"}  # the existing peak policy is unchanged
     conn.close()
 
 

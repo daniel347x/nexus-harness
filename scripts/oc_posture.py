@@ -49,12 +49,12 @@ WALL_MARGIN = 3.0                # every login within 3 points of its switch lin
 REFILL_WITHIN_H = 3.0            # a login this close to its reset counts as refilled
 BANDS = ("cold", "on line", "hot", "wall")
 METER_FAMILIES = {"claude": "claude", "chatgpt": "chatgpt", "grok": "grok", "kimi": "kimi", "zai": "glm",
-                  "ollama": "ollama"}
+                  "ollama": "ollama", "opencode-go": "go", "commandcode": "cmdcode", "opendesign": "opendesign"}
 CALL_FAMILIES = {"anthropic": "claude", "openai": "chatgpt", "xai": "grok", "kimi-code-plan-global": "kimi",
                  "zai-coding-plan": "glm", "opencode-go": "go", "openrouter": "openrouter",
                  "ollama-cloud": "ollama", "commandcode": "cmdcode", "opendesign": "opendesign"}
 PRIMARY_WINDOW = {"claude": "weekly", "chatgpt": "weekly", "grok": "weekly", "kimi": "monthly", "glm": "weekly",
-                  "ollama": "monthly"}
+                   "ollama": "monthly", "go": "monthly", "cmdcode": "monthly", "opendesign": "monthly"}
 PEAK_FAMILIES = {"glm", "go"}
 GROUPS = ("conductor", "authors", "auditors", "doing", "other")
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "opencode-companion"
@@ -319,7 +319,7 @@ def login_line(used, hours_left, period, aim) -> tuple[float | None, bool]:
 
 def read_logins(conn, now: float, until: float | None, aim: float,
                 db_path: Path | None = None) -> tuple[list[dict], list[dict]]:
-    """Every metered login (window) and every balance at the moment, in percent points."""
+    """Every meter or ledger-estimated window and balance, retaining source age and pool identity."""
     try:
         rows = quota.pace_report(conn, aim=aim, now=now, until=until)
     except sqlite3.OperationalError:
@@ -331,6 +331,10 @@ def read_logins(conn, now: float, until: float | None, aim: float,
     logins, balances = [], []
     for row in rows:
         family = METER_FAMILIES.get(row["provider"])
+        if row["provider"] == "ledger":
+            sources = (row.get("provider_data") or {}).get("opencode_providers") or []
+            mapped = {METER_FAMILIES[p] for p in sources if p in METER_FAMILIES}
+            family = next(iter(mapped)) if len(mapped) == 1 else None
         if row.get("kind") == "balance":
             pace = (row.get("pace") or {}).get("burn_per_day") or {}
             balances.append({"provider": row["provider"], "account": row["account"], "window": row["window"],
@@ -359,7 +363,7 @@ def read_logins(conn, now: float, until: float | None, aim: float,
             "used": used, "resets_at": resets, "hours_left": hours_left, "line": line, "refilled": refilled,
             "burn_h1": None if not h1 else h1["rate"] * scale, "burn_h6": None if not h6 else h6["rate"] * scale,
             "span_h6": None if not h6 else h6["measured_over_hours"],
-            "state": pace.get("state"), "estimated": bool(pace.get("estimated")),
+            "state": pace.get("state"), "estimated": bool(row.get("estimated") or pace.get("estimated")),
             "age_minutes": None if age is None else age / 60.0,
             "stale": age is None or age > STALE_AFTER or str(row.get("status") or "ok") != "ok",
             "peak_now": bool((row.get("peak") or {}).get("now"))})
@@ -827,7 +831,8 @@ def render(report: dict) -> str:
     for balance in report["balances"]:
         out.append(f"{balance['provider']} {balance['account']} {balance['window']}: ${_f(balance['remaining_usd'], 2)}"
                    f" left · ${_f(balance['usd_a_day_1d'], 2)}/day (1 d) · ${_f(balance['usd_a_day_7d'], 2)}/day (7 d)")
-    out.append("Go (DeepSeek): no meter in the ledger; spend below in API dollars only.")
+    if not any(f["family"] == "go" for f in report["families"]):
+        out.append("Go (DeepSeek): no meter in the ledger; spend below in API dollars only.")
     out.append("Logins:")
     for item in report["logins"]:
         move = f"{item['proposal']}" + (f" → {item['to']}" if item["to"] else "")

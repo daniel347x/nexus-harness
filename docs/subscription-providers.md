@@ -167,8 +167,10 @@ table; shortened here):
 The reading is honest about what it is: its source says estimate; it is stale when the database has not loaded calls
 for 45 minutes (`oc.sh usage_db timers`), and a stale reading wakes one call load by itself (4c); unpriced calls are
 counted as zero and named; it misses use outside this
-machine; a window past its allowance reads 100% with a note. The quota sampler never stores ledger readings as meter
-readings. `capabilities.model_families` is `["‹provider›/"]` for each provider named. When the provider later adds a
+machine; a window past its allowance reads 100% with a note. The five-minute quota sampler stores ledger windows
+as estimates in `quota_readings`, keeping the source call-load clock and provider ids in `raw`; they are pacing
+history, never independent calibration meters. Failed reads retain unknown configured windows, not zero use.
+`capabilities.model_families` is `["‹provider›/"]` for each provider named. When the provider later adds a
   usage endpoint, a reader module (4a) replaces the ledger account.
 
 Command Code's `ledger:commandcode` has Flash $100 and Fast $60 monthly limits, first-use 5-hour 20% and weekly
@@ -179,8 +181,10 @@ Open Design's saved Cloud API key receives `401 {"error":"unauthenticated"}` fro
 routes `/api/v1/me`, `/api/v1/workspaces`, `/api/v1/billing/summary` and `/api/v1/wallet/balance`.
 Workspace-scoped billing and concurrency remain unverified because workspace discovery is also refused;
 keep the ledger estimate, not a provider-reported meter.
-Posture recognizes Ollama's stored monthly meter and each new provider's separate spend family; the two ledger
-pools have no posture meter, just like Go. The normalized live usage snapshot still includes all three accounts.
+Posture recognizes Ollama's stored monthly meter and the stored estimates for Go, Command Code and Open Design
+as separate families (`go`, `cmdcode`, `opendesign`). The existing worst-window band rule applies to each, with
+monthly as the primary window; estimates stay labelled and stale source data stays STALE without hiding a band.
+The normalized live usage snapshot keeps the original ledger accounts and schema.
 
 ### c · A meter that can go stale: declare its wake
 

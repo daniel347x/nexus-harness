@@ -89,7 +89,10 @@ def test_an_old_build_is_stale_and_a_missing_database_unavailable(tmp_path):
     stale = ledger.ledger_usage("go", SETTINGS, now=NOW, path=_db(tmp_path, [], built=NOW - 2 * 3600))
     assert stale["status"] == "stale" and stale["stale"] is True and stale["windows"]
     missing = ledger.ledger_usage("go", SETTINGS, now=NOW, path=tmp_path / "absent.sqlite")
-    assert missing["ok"] is False and missing["status"] == "unavailable" and not missing["windows"]
+    assert missing["ok"] is False and missing["status"] == "unavailable"
+    assert set(_windows(missing)) == {"5h", "weekly", "monthly"}
+    assert all(w["percent_used"] is None for w in missing["windows"])
+    assert missing["provider_data"]["opencode_providers"] == ["opencode-go"]
 
 
 def test_billing_month_clamps_to_short_months():
@@ -221,7 +224,12 @@ def test_ledger_stays_out_of_the_active_credential_readings(monkeypatch):
     assert set(called) == set(api.active_providers())
 
 
-def test_quota_sampler_never_stores_an_estimate_as_a_meter():
+def test_quota_sampler_stores_estimates_with_explicit_provenance_and_source_clock():
     reading = {"provider": "ledger", "id": "ledger:go", "account": {"label": "go"}, "status": "ok",
+               "observed_at": NOW - 60, "provider_data": {"opencode_providers": ["opencode-go"]},
                "windows": [{"id": "5h", "percent_used": 20.0, "unit": "percent"}]}
-    assert usage_db_quota._rows_from_reading(reading, "oc.sh usage --json") == []
+    rows = usage_db_quota._rows_from_reading(reading, "oc.sh usage --json", sampled_at=NOW)
+    assert len(rows) == 1 and rows[0]["provider"] == "ledger" and rows[0]["account"] == "go"
+    assert rows[0]["observed_at"] == NOW and rows[0]["raw"]["observed_at"] == NOW - 60
+    assert rows[0]["raw"]["estimated"] is True
+    assert rows[0]["raw"]["provider_data"]["opencode_providers"] == ["opencode-go"]

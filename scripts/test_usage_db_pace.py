@@ -365,7 +365,7 @@ def test_attach_pace_computes_line_and_burn_from_the_series(tmp_path):
     assert pace["burn_per_hour"]["h24"]["rate"] == pytest.approx(4 / 24, abs=1e-3)
 
 
-def test_current_ledger_pace_is_still_an_estimate_and_is_not_imported_as_a_meter(tmp_path):
+def test_current_ledger_pace_is_still_an_estimate_when_stored_for_posture(tmp_path):
     conn = connect(tmp_path / "usage.sqlite")
     live = reading("ledger", label="go", windows=[
         window("5h", percent=12.5), window("monthly", percent=5, resets=NOW + 20 * DAY)])
@@ -373,8 +373,9 @@ def test_current_ledger_pace_is_still_an_estimate_and_is_not_imported_as_a_meter
     assert all(w["pace"]["estimated"] is True for w in live["windows"])
     assert all(w["percent_used"] == p for w, p in zip(live["windows"], (12.5, 5)))
     assert live["windows"][1]["pace"]["line_per_hour"] == pytest.approx((95 - 5) / (20 * 24), abs=1e-3)
-    assert quota.import_reading(conn, live, "fixture", sampled_at=NOW) == 0
-    assert conn.execute("SELECT count(*) FROM quota_readings WHERE provider='ledger'").fetchone()[0] == 0
+    assert quota.import_reading(conn, live, "fixture", sampled_at=NOW) == 2
+    assert conn.execute("SELECT count(*) FROM quota_readings WHERE provider='ledger'").fetchone()[0] == 2
+    assert all(row["pace"]["estimated"] is True for row in quota.pace_report(conn, now=NOW))
 
 
 def test_attach_pace_stays_null_without_the_database(tmp_path):

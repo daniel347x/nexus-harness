@@ -8,7 +8,8 @@ family reads hot or wall gets one loud line naming the next seat on its role's l
 seat ladders page [ap:UM3CSW], read live; the allocator's cached statements when the read fails).
 
 It warns and never refuses (Dan's headless rule): an unreadable posture or ladder is one line, and the launch goes on.
-Families without a meter (Go, Command Code, Open Design, OpenRouter cash) have no band and count as open.
+Go, Command Code and Open Design use the posture's stored ledger estimates; a pool without a stored reading
+(including OpenRouter cash) has no band and counts as open.
 """
 from __future__ import annotations
 

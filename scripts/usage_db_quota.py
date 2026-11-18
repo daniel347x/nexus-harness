@@ -484,9 +484,8 @@ def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = No
                        window_id: Any = None) -> list[dict]:
     if not isinstance(reading, dict):
         return []
-    if reading.get("provider") == "ledger":
-        return []  # an estimate computed from this database's own calls, never a meter to fit rates against
     provider = str(provider_override or reading.get("provider") or "unknown")
+    estimated = provider == "ledger"
     account_obj = reading.get("account") if isinstance(reading.get("account"), dict) else {}
     account = account_override or str(account_obj.get("label") or reading.get("id") or "unknown")
     observed_at = _epoch(reading.get("observed_at"))
@@ -501,6 +500,16 @@ def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = No
         "status": status,
         "source_reading_id": reading.get("id"),
     }
+    if estimated:
+        data = reading.get("provider_data") or {}
+        base_raw.update(estimated=True, provider_data={
+            "opencode_providers": list(data.get("opencode_providers") or []),
+        })
+        # The estimate is evaluated at this sample, using calls loaded as of the
+        # source observation. Keep that data clock in raw, so resampling never
+        # makes an old or failed call load look current. Provider stays "ledger":
+        # these points are pacing evidence, never independent calibration meters.
+        observed_at = sampled_at if sampled_at is not None else observed_at
     if binding:
         base_raw["account_binding"] = binding
     if extra_raw:
@@ -972,14 +981,15 @@ def _subscription_readings(payload: Any) -> list[dict]:
 #   id=usage-db@sample,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Run the existing launcher's usage JSON with a timeout and persist every normalized account and window as an idempotent quota reading.,
+#   comment=Run the existing launcher's usage JSON with a timeout and persist every normalized account and window; ledger snapshots retain their estimated provenance and source data clock for posture without becoming calibration meters.,
 # ]
 def sample(db: Any, source: str = "oc.sh usage --json", *, launcher: Any = None,
            timeout: float = 180.0) -> dict:
     """Take one live quota reading through the launcher and persist it.
 
     The launcher owns every provider reader, cache and credential; this function
-    only parses the normalized ``subscriptions`` envelope and stores it. It
+    only parses the normalized ``subscriptions`` envelope and stores it, including
+    explicitly estimated ledger windows with their original data clock. It
     never prints, never switches an account and never renews a login itself. A
     provider failure is kept as that reading's ``status``; a launcher failure is
     returned as ``ok: False`` with the error, and nothing is written.
@@ -1096,10 +1106,10 @@ def import_history(db: Any) -> dict:
 #   id=usage-db@import_reading,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Persist an externally supplied usage payload in any envelope this module understands and return the number of new quota reading rows.,
+#   comment=Persist an externally supplied usage payload in any supported envelope including explicitly estimated ledger snapshots and return the number of new quota reading rows.,
 # ]
 def import_reading(db: Any, payload: Any, source: str, sampled_at: Any = None) -> int:
-    """Persist an externally supplied usage payload; return new reading rows."""
+    """Persist supplied meter or estimated ledger windows; return new reading rows."""
     default_sampled_at = _epoch(sampled_at)
     rows = _rows_from_payload(payload, source, default_sampled_at)
     conn, owns = _connect(db)
@@ -1437,7 +1447,7 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
 #   id=usage-db@pace_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads one row per window and balance with identity newest meter value status current-period pace and peak clock; the default line follows the data-owned landing aim and stale Grok estimates remain explicit on the oc.sh usage_db pace surface. An optional until (a replay: oc.sh posture --at passes now = until) cuts every reading and estimate call after it so a past moment never reads the future; None reads as before.,
+#   comment=Reads each window and balance with newest value status reset-aware pace and peak clock; ledger snapshots stay estimated with their source data age and provider identity and failed windows stay unknown. Replay until cuts readings and estimate calls at the moment; the data-owned aim and stale Grok extrapolation are unchanged.,
 # ]
 def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None,
                 until: float | None = None) -> list[dict]:
@@ -1446,6 +1456,8 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
     ``until`` replays a past moment (``oc.sh posture --at``; pass ``now=until``): every reading
     observed after it, and every call after it in a stale meter's estimate, is left out, so the
     newest reading is the newest one at that moment. None, the default, reads everything as before.
+    Ledger snapshots use their sample clock for the series and retain the call
+    database's original observation clock for freshness, even after a failed read.
     """
     now = time.time() if now is None else now
     conn, owns = _connect(db)
@@ -1471,14 +1483,19 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
                              "peak": peak})
                 continue
             newest = conn.execute(
-                "SELECT unit, used_percent, limit_value, resets_at, status, observed_at FROM quota_readings "
+                "SELECT unit, used_percent, limit_value, resets_at, status, observed_at, raw FROM quota_readings "
                 "WHERE provider=? AND account=? AND window=? AND observed_at>=?" + cut + " "
                 "ORDER BY observed_at DESC LIMIT 1", (provider, account, window, since) + cut_args).fetchone()
             if newest is None:
                 continue
-            unit, used_percent, limit_value, resets_at, status, observed_at = newest
+            unit, used_percent, limit_value, resets_at, status, observed_at, raw_text = newest
+            ledger = provider == "ledger"
+            raw = json.loads(raw_text or "{}") if ledger else {}
+            data = raw.get("provider_data") or {}
+            if ledger:
+                peak = peak_for_reading({"provider": provider, "provider_data": data}, now)
             points = _series_points(conn, provider, account, window, since, until)
-            if not points:
+            if not points and not ledger:
                 continue
             limit = _num(limit_value)
             if limit is None and str(unit or "percent") == "percent":
@@ -1492,15 +1509,20 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
                                           percent_now=estimate["estimated_percent"], limit_value=limit,
                                           aim=aim, estimated=True)
                 pace["estimated_percent_used"] = round(estimate["estimated_percent"], 2)
-            else:
+            elif points:
                 pace = _pace_from_segment(_segments(points)[-1], now=now,
                                           resets_at=_num(resets_at), percent_now=points[-1][1],
-                                          limit_value=limit, aim=aim)
-            rows.append({"provider": provider, "account": account, "window": window,
-                         "unit": str(unit or ""), "kind": "window",
-                         "used_percent": _num(used_percent), "resets_at": _num(resets_at),
-                         "observed_at": _num(observed_at), "status": str(status or ""),
-                         "pace": pace, "peak": peak})
+                                          limit_value=limit, aim=aim, estimated=ledger)
+            else:
+                pace = None
+            row = {"provider": provider, "account": account, "window": window,
+                          "unit": str(unit or ""), "kind": "window",
+                          "used_percent": _num(used_percent), "resets_at": _num(resets_at),
+                          "observed_at": _num(raw.get("observed_at")) if ledger else _num(observed_at),
+                          "status": str(status or ""), "pace": pace, "peak": peak}
+            if ledger:
+                row.update(estimated=True, provider_data=data)
+            rows.append(row)
         return rows
     finally:
         if owns:

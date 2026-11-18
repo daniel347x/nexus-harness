@@ -166,19 +166,32 @@ def parse_ledger(db: sqlite3.Connection, settings: dict, now: float) -> dict:
 #   id=oc-usage-ledger@ledger_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read one ledger account from the usage database read-only; as-of is the last database build, stale after 45 minutes; a missing database or bad settings is an unavailable reading.,
+#   comment=Read one ledger account read-only with the last database build as its data clock and stale after 45 minutes; failures retain configured provider and unknown window identities so sampled posture never treats a failed read as zero use.,
 # ]
 def ledger_usage(label: str = "main", settings: dict | None = None, *, now: float | None = None,
-                 path: Path | None = None, **_: Any) -> dict:
+                  path: Path | None = None, **_: Any) -> dict:
+    """Estimate configured windows, keeping failed reads unknown and tied to their pool."""
     spec = api.PROVIDERS["ledger"]
     account = api._account(label=label, identity=f"ledger:{label}", active=None,
                            binding="usage-ledger estimate (no credential)")
+
+    def unavailable(error: str) -> dict:
+        reading = api._base_reading(spec, account, error)
+        reading["provider_data"] = {"opencode_providers": list((settings or {}).get("providers") or [])}
+        reading["windows"] = [
+            api._window({"id": row["id"], "label": row.get("label") or row["id"], "unit": "percent",
+                         "kind": "monthly" if row.get("anchor") else KINDS.get(row.get("seconds"), ("period", ""))[0],
+                         "seconds": row.get("seconds"), "reset_semantics": "unknown", "scope": "account"})
+            for row in (settings or {}).get("windows") or [] if isinstance(row, dict) and row.get("id")
+        ]
+        return reading
+
     if not settings or not settings.get("providers"):
-        return api._base_reading(spec, account, "a ledger reading needs a registry account with settings.providers")
+        return unavailable("a ledger reading needs a registry account with settings.providers")
     current = time.time() if now is None else now
     where = path or db_path()
     if not where.exists():
-        return api._base_reading(spec, account, "usage database not found: run oc.sh usage_db timers --install")
+        return unavailable("usage database not found: run oc.sh usage_db timers --install")
     try:
         db = sqlite3.connect(f"file:{where}?mode=ro", uri=True, timeout=10)
         try:
@@ -187,7 +200,7 @@ def ledger_usage(label: str = "main", settings: dict | None = None, *, now: floa
         finally:
             db.close()
     except (sqlite3.Error, KeyError, TypeError, ValueError) as error:
-        return api._base_reading(spec, account, f"usage ledger read failed ({type(error).__name__})")
+        return unavailable(f"usage ledger read failed ({type(error).__name__})")
     observed = float(built) if isinstance(built, (int, float)) and math.isfinite(built) else None
     reading = api._success(spec, account, parsed, observed)   # as of the last build; unknown when none is recorded
     reading["age_seconds"] = max(0.0, current - observed) if observed is not None else None

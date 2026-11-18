@@ -1065,7 +1065,10 @@ rates, relative speed and a separate post-2026-11-10 Conductor cut. `--json` is
 exactly the solver's pool-unit `rates` list (`--json --detail`: the whole report with seat hours, which
 `allocator pools` reads); rows without a meter fit remain
 API-dollar-only in Markdown rather than mixing units in the solver input.
-`usage_db sample` records one meter snapshot; `usage_db query --file PATH` runs
+`usage_db sample` records one snapshot, including explicitly estimated ledger windows for
+Go, Command Code and Open Design. `oc.sh posture` bands those separate pools by the same
+worst-window rule as provider meters; their source data age and estimate labels stay visible.
+`usage_db query --file PATH` runs
 SQL against the independent ledger. It makes no model calls or runtime changes.
 `usage_db speed` reports effective tokens a second (output plus reasoning over
 stream time after first output) by provider, model, thinking level and context
