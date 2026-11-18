@@ -48,10 +48,13 @@ COLD_BELOW, HOT_OVER = 0.7, 1.3
 WALL_MARGIN = 3.0                # every login within 3 points of its switch line: wall
 REFILL_WITHIN_H = 3.0            # a login this close to its reset counts as refilled
 BANDS = ("cold", "on line", "hot", "wall")
-METER_FAMILIES = {"claude": "claude", "chatgpt": "chatgpt", "grok": "grok", "kimi": "kimi", "zai": "glm"}
+METER_FAMILIES = {"claude": "claude", "chatgpt": "chatgpt", "grok": "grok", "kimi": "kimi", "zai": "glm",
+                  "ollama": "ollama"}
 CALL_FAMILIES = {"anthropic": "claude", "openai": "chatgpt", "xai": "grok", "kimi-code-plan-global": "kimi",
-                 "zai-coding-plan": "glm", "opencode-go": "go", "openrouter": "openrouter"}
-PRIMARY_WINDOW = {"claude": "weekly", "chatgpt": "weekly", "grok": "weekly", "kimi": "monthly", "glm": "weekly"}
+                 "zai-coding-plan": "glm", "opencode-go": "go", "openrouter": "openrouter",
+                 "ollama-cloud": "ollama", "commandcode": "cmdcode", "opendesign": "opendesign"}
+PRIMARY_WINDOW = {"claude": "weekly", "chatgpt": "weekly", "grok": "weekly", "kimi": "monthly", "glm": "weekly",
+                  "ollama": "monthly"}
 PEAK_FAMILIES = {"glm", "go"}
 GROUPS = ("conductor", "authors", "auditors", "doing", "other")
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "opencode-companion"

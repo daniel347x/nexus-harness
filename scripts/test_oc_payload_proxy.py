@@ -150,6 +150,11 @@ def test_route_mapping():
     assert proxy.route("/zai/api/coding/paas/v4/chat/completions") == ("zai", "https://api.z.ai",
                                                                       "/api/coding/paas/v4/chat/completions")
     assert proxy.route("/go/zen/go/v1/chat/completions") == ("go", "https://opencode.ai", "/zen/go/v1/chat/completions")
+    assert proxy.route("/ollama/v1/chat/completions") == ("ollama", "https://ollama.com", "/v1/chat/completions")
+    assert proxy.route("/cmdcode/provider/v1/chat/completions") == ("cmdcode", "https://api.commandcode.ai",
+                                                                             "/provider/v1/chat/completions")
+    assert proxy.route("/opendesign/v1/chat/completions") == ("opendesign", "https://amr-link.open-design.ai",
+                                                                         "/v1/chat/completions")
     assert proxy.route("/v1/messages") == ("anthropic", proxy.DEFAULT_UPSTREAM, "/v1/messages")
 
 
@@ -522,6 +527,152 @@ def test_go_default_budget_is_about_two_minutes():
             break
         elapsed += wait + 10.0; retries += 1
     assert retries == 4 and 110 < elapsed < 150
+
+
+# Documented and reported refusal bodies from the research [ap:TBZQ6O], not a live provider probe.
+OLLAMA_LIMIT = b'{"error":"you have reached your monthly usage limit, upgrade or add usage credits"}'
+OLLAMA_QUEUE = b'{"error":"timed out waiting for a concurrent request slot"}'
+CMDCODE_LIMIT = b'{"error":{"message":"You\'ve reached your 5-hour usage limit. Resets in 2h 41m (3:00 PM).","type":"rate_limit_error"}}'
+CMDCODE_RATE = b'{"error":{"code":"rate_limit_error","message":"Rate-limited by the upstream. Retry with backoff."}}'
+CMDCODE_UNAVAILABLE = b'{"error":{"code":"model_temporarily_unavailable","message":"Temporarily unavailable"}}'
+OPENDESIGN_RPM = b'{"code":"tier_limit_exceeded","message":"membership rpm limit exceeded: 101/100 resets 2026-11-18T18:00:30Z"}'
+OPENDESIGN_LIMIT = b'{"error":{"code":"model_limit_exceeded","message":"You have reached the 5-hour usage limit for deepseek-v4.1-flash. Try again after 2026-11-18T19:00:00Z"}}'
+OPENDESIGN_EMPTY = b'{"error":{"code":"insufficient_balance","message":"Insufficient balance"}}'
+
+
+@pytest.mark.parametrize("route,status,body,kind,code", [
+    ("ollama", 429, OLLAMA_LIMIT, "account_limit", "monthly_usage_limit"),
+    ("ollama", 402, b'{"error":"this model uses extra usage only; add extra usage or turn on auto reload"}',
+     "account_limit", "extra_usage"),
+    ("ollama", 429, OLLAMA_QUEUE, "capacity", "concurrent_request_slot"),
+    ("cmdcode", 429, CMDCODE_LIMIT, "account_limit", "rate_limit_error"),
+    ("cmdcode", 429, CMDCODE_RATE, "capacity", "rate_limit_error"),
+    ("cmdcode", 502, CMDCODE_UNAVAILABLE, "capacity", "model_temporarily_unavailable"),
+    ("cmdcode", 403, b'{"error":{"code":"upgrade_required"}}', "account_limit", "upgrade_required"),
+    ("cmdcode", 422, b'{"error":{"code":"cmd_zdr_no_providers"}}', "other", "cmd_zdr_no_providers"),
+    ("opendesign", 400, OPENDESIGN_RPM, "capacity", "tier_limit_exceeded"),
+    ("opendesign", 400, OPENDESIGN_LIMIT, "account_limit", "model_limit_exceeded"),
+    ("opendesign", 429, OPENDESIGN_EMPTY, "account_limit", "insufficient_balance"),
+    ("opendesign", 500, b'{"code":"internal_error","message":"failed to evaluate membership entitlement"}',
+     "account_limit", "internal_error"),
+    ("opendesign", 503, b'{"error":{"code":"workspace_billing_scope_unavailable"}}',
+     "capacity", "workspace_billing_scope_unavailable"),
+    ("opendesign", 401, b'{"code":"invalid_api_key"}', "other", "invalid_api_key"),
+    ("opendesign", 403, b'{"error":{"code":"tier_model_not_entitled"}}', "other", "tier_model_not_entitled"),
+])
+def test_new_plan_refusal_kinds_and_codes(route, status, body, kind, code):
+    import gzip
+    classify = proxy.ROUTE_ERROR_KIND[route]
+    assert classify(status, body, None) == kind
+    assert classify(status, gzip.compress(body), "gzip") == kind
+    assert proxy.classify_code(route, kind, status, body, None) == code
+
+
+@pytest.mark.parametrize("route", ["ollama", "cmdcode", "opendesign"])
+def test_new_plan_unknown_errors_do_not_invent_account_refusals(route):
+    classify = proxy.ROUTE_ERROR_KIND[route]
+    for body, encoding in ((b"", None), (b"bad gzip", "gzip"), (b"opaque", "br"), (b'{"message":"something new"}', None)):
+        assert classify(429, body, encoding) == "other"
+        assert proxy.classify_code(route, "other", 429, body, encoding) is None
+    assert classify(402, b"", None) == "account_limit"
+    assert route not in proxy.ROUTE_429_KIND
+    assert proxy.RETRY_DEFAULTS["route_max_retries"][route] == 6
+    assert proxy.RETRY_DEFAULTS["route_retry_budget_s"][route] == 150
+
+
+def test_opendesign_reset_hint_supports_both_envelopes_offsets_and_bad_dates(monkeypatch):
+    from datetime import datetime, timezone
+    monkeypatch.setattr(proxy.time, "time", lambda: datetime(2026, 11, 18, 18, tzinfo=timezone.utc).timestamp())
+    assert proxy.body_retry_after(OPENDESIGN_RPM, None) == 30
+    assert proxy.body_retry_after(OPENDESIGN_RPM.replace(b"18:00:30Z", b"13:00:30-05:00"), None) == 30
+    assert proxy.body_retry_after(OPENDESIGN_RPM.replace(b"18:00:30Z", b"17:59:30Z"), None) == 0
+    assert proxy.body_retry_after(OPENDESIGN_RPM.replace(b"2026-11-18", b"2026-99-18"), None) is None
+    assert proxy.body_retry_after(b'{"error":{"message":"membership concurrency limit exceeded; resets 2026-11-18T18:00:30Z"}}',
+                                  None) == 30
+    assert proxy.body_retry_after(OPENDESIGN_LIMIT, None) is None  # an account window passes at once
+
+
+NEW_PLAN_PATHS = {"ollama": "/ollama/v1/chat/completions", "cmdcode": "/cmdcode/provider/v1/chat/completions",
+                  "opendesign": "/opendesign/v1/chat/completions"}
+
+
+def post_plan(base, route):
+    req = urllib.request.Request(base + NEW_PLAN_PATHS[route],
+        data=json.dumps({"model": "deepseek-v4.1-flash", "reasoning_effort": "max", "max_tokens": 90000}).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": OPENCODE_UA,
+                 "Authorization": "Bearer synthetic-key", "x-opencode-session-id": "ses_plan"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, r.headers, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read()
+
+
+@pytest.mark.parametrize("route,status,body", [
+    ("ollama", 429, OLLAMA_LIMIT), ("cmdcode", 429, CMDCODE_LIMIT), ("opendesign", 400, OPENDESIGN_LIMIT),
+    ("opendesign", 500, b'{"code":"internal_error","message":"failed to evaluate membership entitlement"}'),
+])
+def test_new_plan_account_limits_pass_once_unchanged(run_proxy, monkeypatch, route, status, body):
+    up = Upstream([status], error_body=body, error_headers={"x-should-retry": "true"})
+    try:
+        base = run_proxy(up.origin)
+        monkeypatch.setitem(proxy.ROUTES, route, up.origin)
+        code, headers, got = post_plan(base, route)
+        assert code == status and got == body and len(up.calls) == 1
+        assert headers.get_all("x-should-retry") == ["false"]
+    finally:
+        up.close()
+
+
+@pytest.mark.parametrize("route,status,body", [
+    ("ollama", 429, OLLAMA_QUEUE), ("cmdcode", 502, CMDCODE_UNAVAILABLE), ("opendesign", 400, OPENDESIGN_RPM),
+])
+def test_new_plan_capacity_retries_then_relays_and_logs_code(run_proxy, monkeypatch, route, status, body):
+    up = Upstream([status, 200], error_body=body)
+    records = []
+    try:
+        base = run_proxy(up.origin)
+        monkeypatch.setitem(proxy.ROUTES, route, up.origin)
+        monkeypatch.setattr(proxy, "log_line", records.append)
+        code, _, got = post_plan(base, route)
+        assert code == 200 and b"data: one" in got and len(up.calls) == 2
+        assert up.calls == [NEW_PLAN_PATHS[route].removeprefix("/" + route)] * 2
+        assert all(dict((k.lower(), v) for k, v in seen)["user-agent"] == OPENCODE_UA for seen in up.seen_headers)
+        deadline = time.time() + 5
+        while not records and time.time() < deadline:
+            time.sleep(0.02)
+        assert records[0]["refusal_code"] == proxy.classify_code(route, "capacity", status, body, None)
+        assert records[0]["reasoning_effort"] == "max"
+    finally:
+        up.close()
+
+
+@pytest.mark.parametrize("route,status,body", [
+    ("ollama", 429, OLLAMA_QUEUE), ("cmdcode", 429, CMDCODE_RATE), ("opendesign", 400, OPENDESIGN_RPM),
+])
+def test_new_plan_spent_retry_budget_passes_with_no_second_budget(run_proxy, monkeypatch, route, status, body):
+    up = Upstream([status], error_body=body)
+    try:
+        base = run_proxy(up.origin, route_max_retries={route: 6}, route_retry_budget_s={route: 0})
+        monkeypatch.setitem(proxy.ROUTES, route, up.origin)
+        code, headers, got = post_plan(base, route)
+        assert code == status and got == body and len(up.calls) == 1
+        assert headers.get_all("x-should-retry") == ["false"]  # also covers an Ollama reply queued past 150 seconds
+    finally:
+        up.close()
+
+
+def test_new_plan_config_limits_and_zdr_are_model_scoped():
+    providers = json.loads((ROOT / "config" / "opencode.json").read_text())["providers"]
+    assert set(providers["ollama-cloud"]) == {"settings"}
+    cmd = providers["commandcode"]
+    assert cmd["models"] == {"deepseek/deepseek-v4.1-flash": {"headers": {"x-cmd-zdr": "1"}}}
+    assert "headers" not in cmd["settings"]  # Fast refuses this header; it must never inherit it
+    model = providers["opendesign"]["models"]["deepseek-v4.1-flash"]
+    assert providers["opendesign"]["package"] == "@ai-sdk/openai-compatible"
+    assert model["limit"] == {"context": 1048000, "output": 65536}
+    assert model["cost"] == {"input": 0.30, "output": 1.20, "cache": {"read": 0.006}}
+    assert model["capabilities"]["tools"] is True  # OpenCode 2.3 takes a Boolean, not {"supported": true}
 
 
 def test_backoff_schedule_and_retry_after():

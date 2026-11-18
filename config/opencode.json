@@ -109,6 +109,48 @@
         "chunkTimeout": 3600000
       }
     },
+    "ollama-cloud": {
+      "settings": {
+        "baseURL": "http://127.0.0.1:4097/ollama/v1",
+        "headerTimeout": 3600000,
+        "chunkTimeout": 3600000
+      }
+    },
+    "commandcode": {
+      "settings": {
+        "baseURL": "http://127.0.0.1:4097/cmdcode/provider/v1",
+        "headerTimeout": 3600000,
+        "chunkTimeout": 3600000
+      },
+      "models": {
+        "deepseek/deepseek-v4.1-flash": {
+          "headers": { "x-cmd-zdr": "1" }
+        }
+      }
+    },
+    "opendesign": {
+      "name": "Open Design",
+      "package": "@ai-sdk/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:4097/opendesign/v1",
+        "headerTimeout": 3600000,
+        "chunkTimeout": 3600000
+      },
+      "models": {
+        "deepseek-v4.1-flash": {
+          "name": "DeepSeek V4.1 Flash (Open Design Go Max)",
+          "family": "deepseek-flash",
+          "limit": { "context": 1048000, "output": 65536 },
+          "cost": { "input": 0.30, "output": 1.20, "cache": { "read": 0.006 } },
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": { "supported": true, "effort": ["low", "high", "max"] }
+          }
+        }
+      }
+    },
     "openrouter": {
       "settings": {
         "baseURL": "http://127.0.0.1:4097/openrouter/api/v1",

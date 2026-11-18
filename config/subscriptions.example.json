@@ -57,6 +57,14 @@
       "settings": {"warn_below_usd": 50}
     },
     {
+      "provider": "ollama",
+      "label": "main",
+      "plan": "Max",
+      "credentials": [
+        {"kind": "opencode", "integration": "ollama-cloud", "id": null}
+      ]
+    },
+    {
       "provider": "ledger",
       "label": "go",
       "plan": "Go Plus",

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """oc_payload_proxy.py — the PAYLOAD EXTENSION FOR OPENCODE: a local, transparent, rewriting proxy
 between OpenCode and EVERY model provider (Anthropic, OpenRouter, OpenAI, Google, xAI, Moonshot, Kimi Code, Z.AI's GLM
-Coding Plan, OpenCode Go). Stdlib only (runs
+Coding Plan, OpenCode Go, Ollama Cloud, Command Code, Open Design). Stdlib only (runs
 on WSL's python3). Docs: [ap:NN279Q] (this proxy) ·
 [ap:MCC7MG] (the package manager it serves). ⚠️ When something misbehaves, check Dan's TypingMind Payload Extension
 (docs + source) first — it has solved the same class of problems (key order, cache hygiene, headers, keep-alive).
@@ -17,7 +17,9 @@ Wire-up: each provider's V2 `settings.baseURL` in config/opencode.json (installe
 Anthropic is unprefixed (http://127.0.0.1:4097/v1, the original wiring); every other provider carries its ROUTES
 prefix, which the proxy strips before forwarding (openrouter → http://127.0.0.1:4097/openrouter/api/v1, openai →
 …/openai/v1, google → …/google/v1beta, xai → …/xai/v1, moonshotai → …/moonshotai/v1, kimi-code-plan-global →
-…/kimi/coding/v1, zai-coding-plan → …/zai/api/coding/paas/v4, opencode-go → …/go/zen/go/v1). Headers (API keys, OpenCode's own User-Agent etc.) pass through untouched; responses, including SSE
+…/kimi/coding/v1, zai-coding-plan → …/zai/api/coding/paas/v4, opencode-go → …/go/zen/go/v1,
+ollama-cloud → …/ollama/v1, commandcode → …/cmdcode/provider/v1, opendesign → …/opendesign/v1).
+xAI currently goes direct; its proxy route remains available. Headers (API keys, OpenCode's own User-Agent etc.) pass through untouched; responses, including SSE
 streams, are relayed byte-for-byte.
 
 REAL 429 HANDLING (Manager-Session-110, Dan's ruling in [ap:F29OSR]): native core/src/session/runner/retry.ts allows
@@ -42,6 +44,9 @@ retryable status, is retried like a 429 (its "retry shortly (after N s)" honoure
 `route_retry_budget_s` (150 s from the request's arrival); then it passes to OpenCode with `x-should-retry: false`, so
 the helper's fallback (OpenRouter) takes over instead of a 25-minute wait. A used-up Go window (GoUsageLimitError) and
 the other typed account limits pass at once the same way.
+OLLAMA CLOUD, COMMAND CODE and OPEN DESIGN use the same every-error mechanism and 150 s / 6-retry budgets.
+Account limits pass at once; capacity refusals (Open Design's HTTP 400 included) retry on that budget.
+Open Design's "resets <ISO>" hint is honoured. Unrecognized errors retain their status-based handling.
 Exact exchange/attempt retry state and relay-ending facts are served at GET /_proxy/status[?session=ses_…], with a
 legacy sessions retry projection. The sole relay hands already-forwarded bytes off to stream_observation.py for
 Responses accounting and exact native-event observation. Observation never owns or controls a model connection.
@@ -80,7 +85,7 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
   log_summary         one JSON line per request in $XDG_STATE/opencode-payload-proxy/requests.jsonl:
                       time, path, model, stream, system/tools/messages counts, every breakpoint (where, ttl),
                       per-block char sizes of the LAST user message, status, latency, the forwarded User-Agent,
-                      and on the body-read routes (kimi, zai, go) the refusal's own code or typed marker
+                       and on the body-read routes (kimi, zai, go, ollama, cmdcode, opendesign) the refusal's own code or typed marker
                       (`refusal_code`, e.g. a Z.AI numeric code or GoUsageLimitError). Rotates at 20 MB.
   dump_bodies         (off) also write each full request body to dumps/<ts>.json — for deep debugging only.
   raw_arguments       (off) opt-in session-selected raw function-argument event ring, off-path only;
@@ -90,9 +95,9 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
                       and set the top-level reasoning.effort to the last one's level (transform_responses_body).
   retry               {enabled, max_retries, initial_s, factor, max_wait_s, max_retry_after_s, statuses,
                       route_max_retries, route_retry_budget_s}: the 429 backoff above; route_max_retries caps the
-                      retries of an upstream status per route (default {"kimi": 5, "zai": 5, "go": 6}), and
+                       retries of an upstream status per route (kimi/zai: 5; go/ollama/cmdcode/opendesign: 6), and
                       route_retry_budget_s caps their total time in seconds from the request's arrival (default
-                      {"go": 150}). features.json may override any key (e.g. {"retry": {"max_retries": 12}}).
+                       go/ollama/cmdcode/opendesign: 150). features.json may override any key (e.g. {"retry": {"max_retries": 12}}).
 
 Never modifies a body it cannot parse; on any transform error the ORIGINAL bytes are forwarded. If the proxy
 is down, Anthropic calls fail loudly in OpenCode (connection refused) — nothing silent.
@@ -104,6 +109,7 @@ Run:   python3 proxy/oc_payload_proxy.py [--port 4097] [--upstream https://api.a
 from __future__ import annotations
 
 import argparse, array, email.utils, errno, hashlib, json, os, re, select, signal, socket, ssl, struct, sys, threading, time, zlib
+from datetime import datetime
 from http.client import HTTPSConnection, HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -120,7 +126,8 @@ LOG_ROTATE_BYTES = 20 * 1024 * 1024
 
 RETRY_DEFAULTS = {"enabled": True, "max_retries": 10, "initial_s": 5.0, "factor": 2.0, "max_wait_s": 300.0,
                   "max_retry_after_s": 900.0, "statuses": [408, 429, 502, 503, 504, 529],
-                  "route_max_retries": {"kimi": 5, "zai": 5, "go": 6}, "route_retry_budget_s": {"go": 150.0}}
+                  "route_max_retries": {"kimi": 5, "zai": 5, "go": 6, "ollama": 6, "cmdcode": 6, "opendesign": 6},
+                  "route_retry_budget_s": {"go": 150.0, "ollama": 150.0, "cmdcode": 150.0, "opendesign": 150.0}}
 FEATURES = {"cache_ttl": "5m", "manager_cache_ttl": "1h", "manager_marker": "# CONVERSATION CONTINUITY AGENT",
             "conductor_cache_ttl": "1h",
             "conductor_marker": "You are the CONDUCTOR of a program in Dan's Program Conductor harness",
@@ -163,6 +170,9 @@ ROUTES = {
     "kimi": "https://api.kimi.ai",           # Kimi Code (provider kimi-code-plan-global), Dan's subscription
     "zai": "https://api.z.ai",               # Z.AI's GLM Coding Plan (provider zai-coding-plan), Dan's subscription
     "go": "https://opencode.ai",             # OpenCode Go (provider opencode-go), Dan's Go Plus
+    "ollama": "https://ollama.com",          # Ollama Cloud (provider ollama-cloud), Dan's Max
+    "cmdcode": "https://api.commandcode.ai",  # Command Code (provider commandcode), Dan's GOAT
+    "opendesign": "https://amr-link.open-design.ai",  # Open Design Cloud API (provider opendesign), Dan's Go Max
 }
 DEFAULT_UPSTREAM = "https://api.anthropic.com"
 UPSTREAM_TIMEOUT_S = 3600      # socket read timeout; hidden-thinking models can be silent for many minutes
@@ -191,6 +201,16 @@ GO_CAPACITY_TEXT = ("at capacity", "prefill_cap_refused", "ttft_admission_refuse
 GO_LIMIT_TEXT = ("gousagelimiterror", "freeusagelimiterror", "budgetlimiterror", "creditlimitexceeded",
                  "insufficient_quota", "usage limit")
 GO_RETRY_HINT = re.compile(r"retry shortly \(after (\d+(?:\.\d+)?) ?s\)")
+# Provider refusal bodies documented in [ap:TBZQ6O], reviewed 2026-11-18. An account limit wins over capacity.
+OLLAMA_LIMIT_TEXT = ("monthly usage limit", "extra usage", "add usage credits", "auto reload", "payment required")
+OLLAMA_CAPACITY_TEXT = ("concurrent request slot", "temporarily unavailable", "overloaded")
+CMDCODE_LIMIT_TEXT = ("usage limit", "spending limit", "reached your", "upgrade_required", "insufficient")
+CMDCODE_CAPACITY_TEXT = ("rate-limited by the upstream", "rate_limit_error", "model_temporarily_unavailable",
+                         "upstream_unavailable", "overload")
+OPENDESIGN_LIMIT_TEXT = ("model_limit_exceeded", "insufficient_balance", "workspace_credits_exhausted",
+                         "usage_limit_exceeded", "membership entitlement")
+OPENDESIGN_CAPACITY_TEXT = ("tier_limit_exceeded", "workspace_billing_scope_unavailable")
+OPENDESIGN_RETRY_HINT = re.compile(r"\bresets\s+(\d{4}-\d{2}-\d{2}t\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:\d{2}))")
 
 
 def route(path: str) -> tuple[str, str, str]:
@@ -288,10 +308,67 @@ def go_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
     return "other"
 
 
+# @beacon[
+#   id=opc@ollama_refusal_kind,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Ollama Cloud errors: payment or monthly allowance limits pass at once; queued-slot and capacity refusals retry within 150 seconds; other errors retain status-based handling.,
+# ]
+def ollama_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
+    """Classify every Ollama error; account limits win, capacity retries, other statuses keep their usual handling."""
+    text = _error_text(body, encoding)
+    if status == 402 or any(k in text for k in OLLAMA_LIMIT_TEXT):
+        return "account_limit"
+    if any(k in text for k in OLLAMA_CAPACITY_TEXT):
+        return "capacity"
+    return "other"
+
+
+# @beacon[
+#   id=opc@cmdcode_refusal_kind,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Command Code errors: spent windows and account limits pass at once; upstream rate or availability refusals retry within 150 seconds; other errors retain status-based handling.,
+# ]
+def cmdcode_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
+    """Classify every Command Code error; a spent account window wins over an upstream throttle."""
+    text = _error_text(body, encoding)
+    if status == 402 or any(k in text for k in CMDCODE_LIMIT_TEXT):
+        return "account_limit"
+    if any(k in text for k in CMDCODE_CAPACITY_TEXT):
+        return "capacity"
+    return "other"
+
+
+# @beacon[
+#   id=opc@opendesign_refusal_kind,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Open Design errors: spent model windows balance and entitlement failures pass at once; tier RPM/concurrency and unavailable billing scope retry within 150 seconds even as HTTP 400; other errors retain status-based handling.,
+# ]
+def opendesign_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
+    """Classify both Open Design envelopes without inventing a refusal for an unknown error."""
+    text = _error_text(body, encoding)
+    if status == 402 or any(k in text for k in OPENDESIGN_LIMIT_TEXT):
+        return "account_limit"
+    if any(k in text for k in OPENDESIGN_CAPACITY_TEXT):
+        return "capacity"
+    return "other"
+
+
 def body_retry_after(body: bytes, encoding: str | None) -> float | None:
-    """Seconds from a refusal body's own hint ("retry shortly (after 5 s)"); None when it gives none."""
-    m = GO_RETRY_HINT.search(_error_text(body, encoding))
-    return float(m.group(1)) if m else None
+    """Seconds from Go's "after N s" or Open Design's "resets <ISO>" hint; None when absent or malformed."""
+    text = _error_text(body, encoding)
+    m = GO_RETRY_HINT.search(text)
+    if m:
+        return float(m.group(1))
+    m = OPENDESIGN_RETRY_HINT.search(text)
+    if m:
+        try:
+            return max(0.0, datetime.fromisoformat(m.group(1).upper().replace("Z", "+00:00")).timestamp() - time.time())
+        except ValueError:
+            pass
+    return None
 
 
 def _error_text(body: bytes, encoding: str | None) -> str:
@@ -315,7 +392,8 @@ def _error_text(body: bytes, encoding: str | None) -> str:
 ROUTE_429_KIND = {"kimi": kimi_429_kind, "zai": zai_429_kind}
 # Routes whose every error body is read (status, body, encoding); a retryable reply spent on the route's short budget
 # then passes with x-should-retry: false, so OpenCode does not start the same budget over.
-ROUTE_ERROR_KIND = {"go": go_refusal_kind}
+ROUTE_ERROR_KIND = {"go": go_refusal_kind, "ollama": ollama_refusal_kind,
+                    "cmdcode": cmdcode_refusal_kind, "opendesign": opendesign_refusal_kind}
 
 
 def zai_code_of(body: bytes, encoding: str | None) -> str | None:
@@ -339,6 +417,53 @@ def go_code_of(status: int, body: bytes, encoding: str | None) -> str | None:
     return None
 
 
+def _body_code_of(body: bytes, encoding: str | None) -> str | None:
+    """The explicit code or type in either a flat or nested provider error, only for shape-only logging."""
+    text = _error_text(body, encoding)
+    # Regex still reads a complete field when the body peek ends before the surrounding JSON does.
+    for field in ("code", "type"):
+        m = re.search(r'"' + field + r'"\s*:\s*"([a-z0-9_.-]+)"', text)
+        if m:
+            return m.group(1)
+    return None
+
+
+def ollama_code_of(status: int, body: bytes, encoding: str | None) -> str | None:
+    """Ollama's own code, or its documented message marker when its error is just a string."""
+    code = _body_code_of(body, encoding)
+    if code:
+        return code
+    text = _error_text(body, encoding)
+    for marker in OLLAMA_LIMIT_TEXT + OLLAMA_CAPACITY_TEXT:
+        if marker in text:
+            return marker.replace(" ", "_")
+    return "payment_required" if status == 402 else None
+
+
+def cmdcode_code_of(status: int, body: bytes, encoding: str | None) -> str | None:
+    """Command Code's error code/type, or its published spent-window message marker."""
+    code = _body_code_of(body, encoding)
+    if code:
+        return code
+    text = _error_text(body, encoding)
+    for marker in CMDCODE_LIMIT_TEXT + CMDCODE_CAPACITY_TEXT:
+        if marker in text:
+            return marker.replace(" ", "_")
+    return "payment_required" if status == 402 else None
+
+
+def opendesign_code_of(status: int, body: bytes, encoding: str | None) -> str | None:
+    """Open Design's own flat or nested code/type, or its entitlement message marker."""
+    code = _body_code_of(body, encoding)
+    if code:
+        return code
+    text = _error_text(body, encoding)
+    for marker in OPENDESIGN_LIMIT_TEXT + OPENDESIGN_CAPACITY_TEXT:
+        if marker in text:
+            return marker.replace(" ", "_")
+    return "payment_required" if status == 402 else None
+
+
 def classify_code(name: str, kind: str | None, status: int | None, body: bytes, encoding: str | None) -> str | None:
     """The provider's own refusal code or typed marker, on the routes whose body is read, for the request log's
     `refusal_code` field (the usage database's refusals table stores it per event)."""
@@ -346,6 +471,12 @@ def classify_code(name: str, kind: str | None, status: int | None, body: bytes, 
         return zai_code_of(body, encoding)
     if name == "go":
         return go_code_of(status, body, encoding)
+    if name == "ollama":
+        return ollama_code_of(status, body, encoding)
+    if name == "cmdcode":
+        return cmdcode_code_of(status, body, encoding)
+    if name == "opendesign":
+        return opendesign_code_of(status, body, encoding)
     return None
 
 STOP_SIGN_NOTE = {"risk_control": " (concurrent request limit: RISK CONTROL, Dan’s stop sign)",
@@ -539,7 +670,7 @@ def dump_body(ts: str, body: bytes) -> None:
 #   role=Relay,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The sole model-response reader and retry owner forwards unchanged bytes then hands them off; actual relay endings publish independently of parsing or native progress. On the kimi and zai routes a non-transient 429 is relayed at once with x-should-retry false (ROUTE_429_KIND). On the go route every error body is read (ROUTE_ERROR_KIND): at capacity, even a 400, is retried within the route's time budget, then relayed with x-should-retry false. A read body's own code or typed marker lands in the request log's refusal_code field for the usage database's refusals table.,
+#   comment=The sole model-response reader and retry owner forwards unchanged bytes then hands them off; actual relay endings publish independently of parsing or native progress. Kimi and Z.AI classify 429s; Go Ollama Command Code and Open Design classify every error: account limits pass at once and capacity retries within each route's budget then passes with x-should-retry false. Each read body's own code or marker lands in refusal_code for the usage database.,
 # ]
 class Relay(BaseHTTPRequestHandler):
     """Own transport/retries only; accounting is an unawaited hand-off after each write attempt."""

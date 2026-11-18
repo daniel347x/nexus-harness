@@ -182,6 +182,28 @@ def test_the_cut_leaves_out_calls_after_the_moment(tmp_path):
     assert usd == pytest.approx(153.0, abs=0.01)
 
 
+def test_new_deepseek_pools_keep_separate_families_and_only_ollama_has_a_meter(tmp_path):
+    conn = usage_db_store.connect(tmp_path / "usage.sqlite")
+    seed_meter(conn, "ollama", "main", "monthly", [(M1 - 6 * HOUR, 10.0), (M1, 12.0)],
+               resets=M1 + 600 * HOUR, unit="usd", limit=300.0)
+    for provider, usd in (("ollama-cloud", 2.0), ("commandcode", 3.0), ("opendesign", 4.0)):
+        sid = "ses_" + provider
+        seed_session(conn, sid, "[ap:NEWONE]", role="quick worker", stamp="IMPL.primary",
+                     name="PROGRAM · New pools", first=M1 - HOUR)
+        seed_calls(conn, sid, provider, "main", [(M1 - 60, usd)])
+    conn.commit()
+    report = build(conn)
+    assert {f["family"] for f in report["families"]} == {"ollama"}
+    monthly = family(report, "ollama")["windows"][0]
+    assert monthly["window"] == "monthly"
+    assert monthly["logins"][0]["used"] == 12.0
+    pools = program(report, "[ap:NEWONE]")["spend"]["families"]
+    assert {f: row["usd"] for f, row in pools.items()} == {"ollama": 2.0, "cmdcode": 3.0, "opendesign": 4.0}
+    assert pools["cmdcode"]["points"] is None and pools["opendesign"]["points"] is None
+    assert posture.PEAK_FAMILIES == {"glm", "go"}  # peak policy and ledger-meter behavior are unchanged
+    conn.close()
+
+
 def test_claude_hot_when_programs_burn_past_the_line_less_the_buffer():
     """Check 7's F2 half at the table: line 1.7 (1.2 after the buffer), programs burning about 2.7."""
     logins = [{"family": "claude", "window": "weekly", "account": a, "used": u, "line": l, "lowered_line": l,

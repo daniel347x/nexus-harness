@@ -14,13 +14,14 @@ It changes nothing.
 
 ## 0 · Before anything: the provider's shape
 
-Look the provider up in OpenCode's catalog (`~/.cache/opencode/models.json`, or `opencode models | grep ‹name›` on
-the live service): its id, `npm` package, `api` URL and models.
+Look the provider up in OpenCode 2.3's v2 catalog (`https://models.opencode.ai/experimental/v2.0/api.json`, or
+`opencode models | grep ‹name›` on the live service): its id, package, endpoint and models. The old
+`~/.cache/opencode/models.json` is only a fallback, with a warning.
 
 | Shape | Examples | Config entry | Credential |
 |---|---|---|---|
-| Catalog provider, plan endpoint | `opencode-go` (`https://opencode.ai/zen/go/v1`), `ollama-cloud` (`https://ollama.com/v1`), `stepfun-ai-step-plan`, `synthetic`; today `kimi-code-plan-global`, `zai-coding-plan` | `settings` only | API key: `opencode auth login` → the provider |
-| Custom OpenAI/Anthropic-compatible | Command Code (`https://api.commandcode.ai/provider/v1`), CheapestInference (`https://api.cheapestinference.com/v1`) | `package` (`@ai-sdk/openai-compatible` or `@ai-sdk/anthropic`), `name`, `settings`, `models` (each with `limit`, `cost`, `capabilities`) | OpenCode adds a "Manually enter API Key" method for a configured id |
+| Catalog provider, plan endpoint | `opencode-go` (`https://opencode.ai/zen/go/v1`), `ollama-cloud` (`https://ollama.com/v1`), `commandcode` (`https://api.commandcode.ai/provider/v1`), `stepfun-ai-step-plan`, `synthetic`; today `kimi-code-plan-global`, `zai-coding-plan` | `settings` only, plus model-scoped headers where needed | API key: `opencode auth login ‹id›` |
+| Custom OpenAI/Anthropic-compatible | Open Design (`opendesign`, `https://amr-link.open-design.ai/v1`, Chat Completions), CheapestInference (`https://api.cheapestinference.com/v1`) | `package` (`@ai-sdk/openai-compatible` or `@ai-sdk/anthropic`), `name`, `settings`, `models` (each with `limit`, `cost`, `capabilities`; OpenCode 2.3's `capabilities.tools` is a Boolean) | After activation, OpenCode adds a "Manually enter API Key" method for the configured id; Dan runs `opencode auth login ‹id›` |
 | OAuth login | `github-copilot` (device code); today `openai` (ChatGPT plan), `xai` (Grok) | `settings` only | `/connect` or `opencode auth login`, Dan's browser |
 | CLI-only product | Command Code headless, Claude Code on StepFun's Anthropic endpoint | none: not an OpenCode provider | — |
 | Second account, used concurrently | a second GLM Max | `"‹id›-2": {"canonical": "‹id›", "models": {…}, "settings": {…}}` (OpenCode 2.2 `Config.Provider.Info`) | its own integration `‹id›-2` |
@@ -40,6 +41,9 @@ every error body: OpenCode Go's (`go_refusal_kind`) retries its "cell is at capa
 its "retry shortly (after N s)", within `route_retry_budget_s` (150 s from the request's arrival), then passes the
 refusal with `x-should-retry: false` so the helper's fallback takes over; a used-up Go window (`GoUsageLimitError`)
 passes at once.
+Ollama Cloud (`ollama`), Command Code (`cmdcode`) and Open Design (`opendesign`) use the same
+`ROUTE_ERROR_KIND` seam, 6 retries and a 150-second budget. Account limits pass at once; capacity retries,
+including Open Design's `tier_limit_exceeded` HTTP 400. Open Design's `resets ‹ISO›` hint supplies the wait.
 
 The proxy runs from this repository: the new route takes effect at its next restart
 (`proxy/oc_payload_proxy.sh restart`, a warm handoff), which must come **before** the config goes live, because a
@@ -62,12 +66,18 @@ path no route matches is forwarded to Anthropic with the provider's headers.
 `baseURL` is `http://127.0.0.1:4097/‹prefix›` + the plan's own path (z.ai's plan is `/api/coding/paas/v4`, not the
 metered `/api/paas/v4`). Both timeouts stay at one hour, above the proxy's backoff. Add `models.‹id›.limit` where the
 catalog's window is wrong for the plan (as for the ChatGPT plan's 872K), and per-model `body` options where a model
-needs them (OpenRouter's upstream order, GLM's pinned effort). Then:
+needs them (OpenRouter's upstream order, GLM's pinned effort).
+
+Command Code's `x-cmd-zdr: 1` is a model header on `deepseek/deepseek-v4.1-flash` only, never `-fast`.
+Open Design uses `@ai-sdk/openai-compatible` on `/opendesign/v1`, not CC Switch, with context 1,048,000 and
+output 65,536. That config output limit is the guard; the proxy adds no output clamp.
+
+Then:
 
 - `bash scripts/restart_oc_server.sh --check` loads the candidate config and every repo agent on a throwaway server.
 - Commit and push. Going live is the Manager's: proxy restart, then `restart_oc_server.sh --activate`. A changed
-  `opencode.json` reloads OpenCode, which ends every background shell in the rebuilt folders (the strand sweep wakes
-  their owners), so it waits for a quiet moment. Agent files alone hot-load.
+  `opencode.json` reloads OpenCode (2.3 keeps shells; 2.2 ended shells in rebuilt folders, with the strand sweep
+  waking their owners), so the Manager chooses a quiet moment. Agent files alone hot-load.
 
 ## 3 · Agent files, CAST and the helper order
 
@@ -104,7 +114,11 @@ quick-worker body. Name files for model and route (`ds41go-flash`, `quick-ds41go
    with recorded (secret-free) response bodies.
 5. The account in Dan's `~/.config/opencode-companion/subscriptions.json` (credential reference only).
 
-The response shape is read live with the account, never written from documentation alone.
+Normally read the response shape live with the account before freezing fixtures. The Ollama hookup is the explicit
+no-key exception: fixtures use the documented `GET https://ollama.com/api/balance` shape, and live proof is deferred
+to the Manager. `ollama:main` follows the saved `ollama-cloud` credential; with none saved it reports
+"no credential saved" without failing the other pools. Included monthly dollars, `period.until`, purchased credits
+and legacy session/weekly percentages have separate fields.
 Claude's model-scoped windows retain `allowance_percent_of_weekly` and
 `used_percent_of_weekly` when the provider reports them; their own `percent_used`
 still measures that model's allowance. Banked reset targets use the matching
@@ -137,7 +151,7 @@ table; shortened here):
 
 - `providers`: OpenCode provider ids (the database's `calls.provider`).
 - `limits`: list-price dollars of each model (`calls.model`) one billing period allows; `"*"` for every other model.
-  A one-pool dollar plan is `{"*": 300}` (Ollama Max's $300 of credits); a pool with per-model allowances lists each
+  A one-pool dollar plan can use `{"*": 300}`; Ollama Max instead uses its real balance reader. A pool with per-model allowances lists each
   (OpenCode Go, Command Code). Calls on a model with no limit are named in a note, not counted.
 - `windows`: `seconds` for a rolling window, or `anchor` (the purchase time) for the billing month, which restarts on
   that day each month at that time and UTC offset; `share` is the fraction of a period's limits the window allows
@@ -152,18 +166,29 @@ The reading is honest about what it is: its source says estimate; it is stale wh
 for 45 minutes (`oc.sh usage_db timers`); unpriced calls are counted as zero and named; it misses use outside this
 machine; a window past its allowance reads 100% with a note. The quota sampler never stores ledger readings as meter
 readings. `capabilities.model_families` is `["‹provider›/"]` for each provider named. When the provider later adds a
-usage endpoint, a reader module (4a) replaces the ledger account.
+  usage endpoint, a reader module (4a) replaces the ledger account.
+
+Command Code's `ledger:commandcode` has Flash $100 and Fast $60 monthly limits, first-use 5-hour 20% and weekly
+50% windows, and the billing-month anchor. Open Design's `ledger:opendesign` models only Flash's $600 Coding Plan
+pool, a rolling 7-day 25% window until its reset mode is known, and the billing month; Top Model overflow is not
+modeled. Both purchase anchors are `2026-11-18T04:30:00-05:00`.
+Posture recognizes Ollama's stored monthly meter and each new provider's separate spend family; the two ledger
+pools have no posture meter, just like Go. The normalized live usage snapshot still includes all three accounts.
 
 ## 5 · Usage-database prices
 
 `seed_prices` in `scripts/usage_db_prices.py` takes each observed `(provider, model)`'s price from the models.dev
-catalog; a subscription route the catalog prices at $0, or a model it lacks, gets no USD price, so its calls carry no
+v2 catalog (the old v1 file only as a warned fallback); a subscription route the catalog prices at $0, or a model it lacks, gets no USD price, so its calls carry no
 `api_proxy_usd` and a ledger estimate counts them as zero. Add the plan's published list prices (USD per million;
 `input`, `cache_read`, `cache_write`, `output`) to `LIST_PRICES`, with the source URL. The next `oc.sh usage_db build`
 applies them. The table keeps one price per model: off-peak discounts (Ollama, Command Code) count at the full rate,
 so an estimate errs high. OpenCode Go's DeepSeek is the exception: its row is the off-peak price, and `price_calls`
 doubles each call made in DeepSeek's peak (01:00–04:00 and 06:00–10:00 UTC on weekdays, `is_go_peak`), as GLM's peak
 is applied. `provider_check` warns for every agent model without a price.
+Ollama and Command Code rows use their full published rates until per-provider peak pricing is added; off-peak
+calls therefore read high. Open Design's row is its 0.5-times Coding Plan drain rate, not the sticker price in the
+OpenCode config, so the ledger compares directly with its $600 credit allowance. No allocator peak policy changes
+are part of this hookup.
 
 The peak clocks, the models either peak doubles, and every other provider-policy value (the maker families and their
 real model spellings, the allocator's no-Chinese rule and standing seat caps, its daily reserves, landing aim, hard cap and
