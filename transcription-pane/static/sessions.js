@@ -2978,7 +2978,7 @@
     //   id=opc-pane@pollOpenCodeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Two-second independent busy foreground-call and owned-shell observations while Programs is visible: separate source clocks retain idle-owner waits through selected-history reads, shell-only changes redraw the shared tree, failures/staleness stay unknown, and explicit Refresh remains available with an in-flight click replayed once.,
+    //   comment=Two-second independent busy foreground-call and owned-shell observations while Programs is visible or the editor's Running strip reads this list: separate source clocks retain idle-owner waits through selected-history reads, shell-only changes redraw the shared tree, failures/staleness stay unknown, and explicit Refresh remains available with an in-flight click replayed once.,
     // ]
     async function pollOpenCodeActivity(force=false) {
       if(state.ocActivityBusy){if(force)state.ocActivityAgain=true;return;}
@@ -6795,7 +6795,7 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The existing poll clock refreshes local cards on the sidebar's ten-second cadence with no extra timer; the rows' ★/📌/🔖/📝 marks, live and History alike, come from marks.js's own one cadence (sidebarMarks). OpenCode activity is scheduled only while Programs is visible. History reads no live sidebar data; host activity Manager glances and optional details retain their lanes; conversation paging is unchanged.,
+    //   comment=The existing poll clock refreshes local cards on the sidebar's ten-second cadence with no extra timer; the rows' ★/📌/🔖/📝 marks, live and History alike, come from marks.js's own one cadence (sidebarMarks). OpenCode activity is scheduled only while Programs is visible or the editor's Running strip has read this list within five seconds (runningItems). History reads no live sidebar data; host activity Manager glances and optional details retain their lanes; conversation paging is unchanged.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
