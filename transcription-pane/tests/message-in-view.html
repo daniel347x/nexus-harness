@@ -67,6 +67,57 @@
         R.close();E.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);localStorage.removeItem('opc_note_draft_v1:'+NOTE);await sleep(30);
       }
     }
+    // (Run before the RA&B sections below, so a failure there cannot keep these ⌨ checks from running.)
+    // ⌨ is the same component in every reply phase and every note caller, and it takes the main box's (m.js) focus path event for
+    // event: REAL touches focus inside their trusted pointerup (iOS may send no click, even after dismissing its keyboard without
+    // blurring the textarea), and the trusted click that follows focuses again, never swallowed: the reply ⌨'s swallowed click left
+    // Dan's iPhone a blank keyboard (303). After the keyboard comes, the whole box sits inside the visual viewport.
+    const probeKeyboard=async name=>{
+      keyboard(844);const b=box(),kbd=$('.opc-note-kbd'),shown=()=>!!kbd&&!kbd.hidden&&getComputedStyle(kbd).display!=='none';
+      b.value=Array.from({length:80},(_,i)=>'Dictation line '+i).join('\n');b.dispatchEvent(new Event('input',{bubbles:true}));b.focus();b.setSelectionRange(3,3);b.scrollTop=0;await sleep(30);
+      const r=rect(b),k=rect(kbd),padding=parseFloat(getComputedStyle(b).paddingRight);
+      check(name+': ⌨ at the lower right in a reserved column, not over text',shown()&&k.width===40&&k.height===40&&k.left>=r.right-padding&&k.right<r.right&&k.bottom<r.bottom);
+      const focus=b.focus.bind(b),blur=b.blur.bind(b),calls=[];let blurs=0;
+      b.focus=function(...args){calls.push({type:window.event?.type,trusted:window.event?.isTrusted,target:window.event?.target===kbd,prevented:window.event?.defaultPrevented});return focus(...args);};b.blur=function(...args){blurs++;return blur(...args);};
+      const mainPath=()=>calls.length===2&&calls[0].type==='pointerup'&&calls[1].type==='click'&&calls.every(c=>c.trusted===true&&c.target&&c.prevented===false);
+      await tap(kbd);
+      check(name+': retained focus, the main box\'s path: a trusted pointerup refocus, then its trusted click refocusing again, not swallowed; no blur; caret and scroll at the end '+JSON.stringify(calls),
+        mainPath()&&blurs===0&&document.activeElement===b&&b.selectionStart===b.value.length&&b.selectionEnd===b.value.length&&Math.abs(b.scrollHeight-b.clientHeight-b.scrollTop)<=1);
+      b.dispatchEvent(new FocusEvent('focus'));check(name+': focus alone never hides ⌨',shown());
+      keyboard(430,true);await sleep(40);check(name+': measured keyboard hides ⌨, also when innerHeight follows it; end remains in view',!shown()&&Math.abs(b.scrollHeight-b.clientHeight-b.scrollTop)<=1&&fits());
+      const vv=visualViewport,inView=rect(b);
+      check(name+': with the keyboard up the whole box sits inside the visual viewport, its last line and caret included '+JSON.stringify([inView.top,inView.bottom,vv.offsetTop,vv.height].map(Math.round)),
+        inView.top>=vv.offsetTop-1&&inView.bottom<=vv.offsetTop+vv.height+1&&b.selectionStart===b.value.length&&Math.abs(b.scrollHeight-b.clientHeight-b.scrollTop)<=1);
+      keyboard(844);await sleep(30);check(name+': a full viewport reveals ⌨ even with stale textarea focus',shown()&&document.activeElement===b);
+      blur();calls.length=0;b.setSelectionRange(1,1);b.scrollTop=0;await tap(kbd);
+      check(name+': blurred field, the same path: trusted lift then trusted click, each focusing at the end, no blur/focus trick '+JSON.stringify(calls),mainPath()&&document.activeElement===b&&blurs===0&&b.selectionStart===b.value.length&&shown());
+      calls.length=0;const spot=center(kbd);await drag(spot.x,spot.y,-60);check(name+': a moving finger does not activate ⌨',calls.length===0);
+      b.focus=focus;b.blur=blur;
+    };
+    keyboard(844);R.open({star:{key:'item:opencode:ses_touch@keyboard',ref:'r'},who:'assistant',text:MSG});await probeKeyboard('reply phase 1');
+    holdWriter=true;$('.opc-note-save').click();await until(()=>finishWriter,'writer pending');await probeKeyboard('reply phase 2 while Claude writes (the holding box)');
+    // The phase 1 tap now starts the holding box, so the probe's 80 lines wait there; finish the two blocks with them still in the box.
+    finishWriter();holdWriter=false;await until(()=>$('.opc-note-picker'),'blocks');
+    for(const n of document.querySelectorAll('.opc-note-block input'))n.click();$('.opc-note-picker-ok').click();
+    // Several blocks now wait with his words in the holding box: tap the first pill explicitly to put them there.
+    document.querySelector('.opc-reply-pill').click();await sleep(20);await probeKeyboard('reply phase 3');
+    keyboard(430);check('phase 3 with the keyboard up: Refine and After --- remain visible',!$('.opc-note-refine').hidden&&!$('.opc-note-after').hidden&&getComputedStyle($('.opc-note-refine')).display!=='none'&&getComputedStyle($('.opc-note-after')).display!=='none');
+    const realCore=opcRefineCore,calls=[];globalThis.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>{calls.push(options);options.signal.addEventListener('abort',()=>reject(Object.assign(new Error('cancelled'),{userCanceled:true})),{once:true});})};
+    for(const mode of ['refine','break']){
+      const b=box();b.focus();b.setSelectionRange(4,13);b.dispatchEvent(new Event('select'));const selected=b.value.slice(4,13),n=calls.length;
+      await tap($('.opc-note-ras'));const menu=$('.opc-note-ras-menu'),r=rect(menu);
+      check('phase 3 RA&S '+mode+': a trusted lift opens both choices once, above the buttons and on screen, keeping focus and selection '+JSON.stringify({hidden:menu.hidden,rect:[r.left,r.top,r.right,r.bottom],buttonTop:rect($('.opc-note-ras')).top,focused:document.activeElement===b,selection:[b.selectionStart,b.selectionEnd]}),!menu.hidden&&r.top>=0&&r.bottom<=rect($('.opc-note-ras')).top&&r.left>=0&&r.right<=innerWidth&&document.activeElement===b&&b.selectionStart===4&&b.selectionEnd===13);
+      await tap($('.opc-note-ras-'+mode));await until(()=>calls.length===n+1,'RA&S choice');
+      check('phase 3 RA&S '+mode+': a trusted choice lift starts once with the selection intact and the box still focused',calls.length===n+1&&opcReply.request().transcription===selected&&document.activeElement===b&&$('.opc-note-ras-menu').hidden);
+      await tap($('.opc-note-ras'));await sleep(50);check('phase 3 RA&S '+mode+': Cancel still acts at once and sends nothing',calls[n].signal.aborted&&sent.length===0);
+    }
+    // ⌨ in RA&B's holding box (its Refine held open): the same shared component, the same behaviour; the stub's Cancel then keeps every word.
+    keyboard(844);R.open({star:{key:'item:opencode:ses_touch@holdkbd',ref:'r'},who:'assistant',text:MSG});box().value='keyboard instruction';box().dispatchEvent(new Event('input',{bubbles:true}));box().focus();
+    const held=calls.length;$('.opc-note-ras').click();$('.opc-reply-rab-whole-short').click();await until(()=>calls.length===held+1,'RA&B held');await probeKeyboard('reply holding box');
+    await tap($('.opc-reply-hold-stop'));await sleep(30);
+    check('holding ⌨: the stub’s Cancel after it keeps every word, after the instruction',calls[held].signal.aborted&&box().value.startsWith('keyboard instruction\n\n---\n\nDictation line 0')&&box().value.endsWith('Dictation line 79'));
+    globalThis.opcRefineCore=realCore;R.close();
+    keyboard(844);E.open({title:'Note',text:'',key:NOTE,context:{item:NOTE},message:{text:MSG},save:async()=>true});await probeKeyboard('Edit Note window');E.close();
     // RA&B's four choices in REAL touch, keyboard down and at both short keyboard-up heights. No row moves or gains a line.
     {
       const core=opcRefineCore,calls=[];
@@ -252,56 +303,6 @@
     keyboard(430);R.open({star:{key:'item:opencode:ses_touch@msg_3',ref:'r'},who:'assistant',speaker:'Manager',time:1790000000,title:'M',text:'Short.'});box().focus();await sleep(40);
     check('a short message is still its own scroller, one pixel over',view().scrollHeight>view().clientHeight);
     R.close();
-    // ⌨ is the same component in every reply phase and every note caller, and it takes the main box's (m.js) focus path event for
-    // event: REAL touches focus inside their trusted pointerup (iOS may send no click, even after dismissing its keyboard without
-    // blurring the textarea), and the trusted click that follows focuses again, never swallowed: the reply ⌨'s swallowed click left
-    // Dan's iPhone a blank keyboard (303). After the keyboard comes, the whole box sits inside the visual viewport.
-    const probeKeyboard=async name=>{
-      keyboard(844);const b=box(),kbd=$('.opc-note-kbd'),shown=()=>!!kbd&&!kbd.hidden&&getComputedStyle(kbd).display!=='none';
-      b.value=Array.from({length:80},(_,i)=>'Dictation line '+i).join('\n');b.dispatchEvent(new Event('input',{bubbles:true}));b.focus();b.setSelectionRange(3,3);b.scrollTop=0;await sleep(30);
-      const r=rect(b),k=rect(kbd),padding=parseFloat(getComputedStyle(b).paddingRight);
-      check(name+': ⌨ at the lower right in a reserved column, not over text',shown()&&k.width===40&&k.height===40&&k.left>=r.right-padding&&k.right<r.right&&k.bottom<r.bottom);
-      const focus=b.focus.bind(b),blur=b.blur.bind(b),calls=[];let blurs=0;
-      b.focus=function(...args){calls.push({type:window.event?.type,trusted:window.event?.isTrusted,target:window.event?.target===kbd,prevented:window.event?.defaultPrevented});return focus(...args);};b.blur=function(...args){blurs++;return blur(...args);};
-      const mainPath=()=>calls.length===2&&calls[0].type==='pointerup'&&calls[1].type==='click'&&calls.every(c=>c.trusted===true&&c.target&&c.prevented===false);
-      await tap(kbd);
-      check(name+': retained focus, the main box\'s path: a trusted pointerup refocus, then its trusted click refocusing again, not swallowed; no blur; caret and scroll at the end '+JSON.stringify(calls),
-        mainPath()&&blurs===0&&document.activeElement===b&&b.selectionStart===b.value.length&&b.selectionEnd===b.value.length&&Math.abs(b.scrollHeight-b.clientHeight-b.scrollTop)<=1);
-      b.dispatchEvent(new FocusEvent('focus'));check(name+': focus alone never hides ⌨',shown());
-      keyboard(430,true);await sleep(40);check(name+': measured keyboard hides ⌨, also when innerHeight follows it; end remains in view',!shown()&&Math.abs(b.scrollHeight-b.clientHeight-b.scrollTop)<=1&&fits());
-      const vv=visualViewport,inView=rect(b);
-      check(name+': with the keyboard up the whole box sits inside the visual viewport, its last line and caret included '+JSON.stringify([inView.top,inView.bottom,vv.offsetTop,vv.height].map(Math.round)),
-        inView.top>=vv.offsetTop-1&&inView.bottom<=vv.offsetTop+vv.height+1&&b.selectionStart===b.value.length&&Math.abs(b.scrollHeight-b.clientHeight-b.scrollTop)<=1);
-      keyboard(844);await sleep(30);check(name+': a full viewport reveals ⌨ even with stale textarea focus',shown()&&document.activeElement===b);
-      blur();calls.length=0;b.setSelectionRange(1,1);b.scrollTop=0;await tap(kbd);
-      check(name+': blurred field, the same path: trusted lift then trusted click, each focusing at the end, no blur/focus trick '+JSON.stringify(calls),mainPath()&&document.activeElement===b&&blurs===0&&b.selectionStart===b.value.length&&shown());
-      calls.length=0;const spot=center(kbd);await drag(spot.x,spot.y,-60);check(name+': a moving finger does not activate ⌨',calls.length===0);
-      b.focus=focus;b.blur=blur;
-    };
-    keyboard(844);R.open({star:{key:'item:opencode:ses_touch@keyboard',ref:'r'},who:'assistant',text:MSG});await probeKeyboard('reply phase 1');
-    holdWriter=true;$('.opc-note-save').click();await until(()=>finishWriter,'writer pending');await probeKeyboard('reply phase 2 while Claude writes (the holding box)');
-    // The phase 1 tap now starts the holding box, so the probe's 80 lines wait there; finish the two blocks with them still in the box.
-    finishWriter();holdWriter=false;await until(()=>$('.opc-note-picker'),'blocks');
-    for(const n of document.querySelectorAll('.opc-note-block input'))n.click();$('.opc-note-picker-ok').click();
-    // Several blocks now wait with his words in the holding box: tap the first pill explicitly to put them there.
-    document.querySelector('.opc-reply-pill').click();await sleep(20);await probeKeyboard('reply phase 3');
-    keyboard(430);check('phase 3 with the keyboard up: Refine and After --- remain visible',!$('.opc-note-refine').hidden&&!$('.opc-note-after').hidden&&getComputedStyle($('.opc-note-refine')).display!=='none'&&getComputedStyle($('.opc-note-after')).display!=='none');
-    const realCore=opcRefineCore,calls=[];globalThis.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>{calls.push(options);options.signal.addEventListener('abort',()=>reject(Object.assign(new Error('cancelled'),{userCanceled:true})),{once:true});})};
-    for(const mode of ['refine','break']){
-      const b=box();b.focus();b.setSelectionRange(4,13);b.dispatchEvent(new Event('select'));const selected=b.value.slice(4,13),n=calls.length;
-      await tap($('.opc-note-ras'));const menu=$('.opc-note-ras-menu'),r=rect(menu);
-      check('phase 3 RA&S '+mode+': a trusted lift opens both choices once, above the buttons and on screen, keeping focus and selection '+JSON.stringify({hidden:menu.hidden,rect:[r.left,r.top,r.right,r.bottom],buttonTop:rect($('.opc-note-ras')).top,focused:document.activeElement===b,selection:[b.selectionStart,b.selectionEnd]}),!menu.hidden&&r.top>=0&&r.bottom<=rect($('.opc-note-ras')).top&&r.left>=0&&r.right<=innerWidth&&document.activeElement===b&&b.selectionStart===4&&b.selectionEnd===13);
-      await tap($('.opc-note-ras-'+mode));await until(()=>calls.length===n+1,'RA&S choice');
-      check('phase 3 RA&S '+mode+': a trusted choice lift starts once with the selection intact and the box still focused',calls.length===n+1&&opcReply.request().transcription===selected&&document.activeElement===b&&$('.opc-note-ras-menu').hidden);
-      await tap($('.opc-note-ras'));await sleep(50);check('phase 3 RA&S '+mode+': Cancel still acts at once and sends nothing',calls[n].signal.aborted&&sent.length===0);
-    }
-    // ⌨ in RA&B's holding box (its Refine held open): the same shared component, the same behaviour; the stub's Cancel then keeps every word.
-    keyboard(844);R.open({star:{key:'item:opencode:ses_touch@holdkbd',ref:'r'},who:'assistant',text:MSG});box().value='keyboard instruction';box().dispatchEvent(new Event('input',{bubbles:true}));box().focus();
-    const held=calls.length;$('.opc-note-ras').click();$('.opc-reply-rab-whole-short').click();await until(()=>calls.length===held+1,'RA&B held');await probeKeyboard('reply holding box');
-    await tap($('.opc-reply-hold-stop'));await sleep(30);
-    check('holding ⌨: the stub’s Cancel after it keeps every word, after the instruction',calls[held].signal.aborted&&box().value.startsWith('keyboard instruction\n\n---\n\nDictation line 0')&&box().value.endsWith('Dictation line 79'));
-    globalThis.opcRefineCore=realCore;R.close();
-    keyboard(844);E.open({title:'Note',text:'',key:NOTE,context:{item:NOTE},message:{text:MSG},save:async()=>true});await probeKeyboard('Edit Note window');E.close();
   } catch(e){if(!checks.some(c=>!c.passed))record('threw: '+(e.stack||e.message),false);}
   const failed=checks.filter(c=>!c.passed).length;
   document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks},null,1);
