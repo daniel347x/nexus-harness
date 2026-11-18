@@ -3686,7 +3686,7 @@ def wait_any(sid: str, max_s: int, superseded=None, tail: int | None = None,
     return do_wait(sid, max_s, superseded=superseded, **extra, **({"tail": tail} if tail is not None else {}))
 
 
-def rang(target: str, code: int, *, wait: str | None = None) -> int:
+def rang(target: str, code: int, *, wait: str | None = None, why: str = oc_doorbell.WAIT_ENDED) -> int:
     """A wait that returned while `target` still runs (2 still running, 5 UNKNOWN) leaves the caller no doorbell:
     print the one wake line (oc_doorbell.seat_wake_line; `wait` = its re-arm arguments) and pass the code through."""
     if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
@@ -3695,7 +3695,7 @@ def rang(target: str, code: int, *, wait: str | None = None) -> int:
                         f"{wait or f'{target} --max {oc_doorbell.WAKE_MAX}'}`.")
             print(headline, flush=True)
             code = oc_doorbell.Outcome(code, headline)
-        print(oc_doorbell.seat_wake_line(target, oc_doorbell.WAIT_ENDED, wait=wait), flush=True)
+        print(oc_doorbell.seat_wake_line(target, why, wait=wait), flush=True)
     return code
 
 
@@ -3859,7 +3859,7 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             if bell and (gone := bell.handed_over()):
                 print(gone, flush=True)
                 return oc_backend.EXIT_HANDED_OVER
-            outcome = rang(fork, code, wait=rearm)
+            outcome = rang(fork, code, wait=rearm, why=forklift_form)
             for c in running:
                 print(f"   its program is already running: {c['id']} · {c['root']} · "
                       f"{'quick' if c['quick'] else 'full'}; its own re-arm: `oc.sh seat wait {c['id']} --max {max_s} "

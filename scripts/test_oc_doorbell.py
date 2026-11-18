@@ -278,6 +278,36 @@ def test_manager_notice_keeps_real_errors_and_their_output(capsys):
     assert raised.value.code == 7 and "Nothing started" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("text,expected", [("[ap:REPORT]\nROUTE: STEERED → [ap:OTHER]", 0), ("", 4)])
+def test_native_claude_fork_result_is_the_same_snapshot_used_by_the_doorbell(tmp_path, capsys, text, expected):
+    host = FakeHost(tmp_path)
+    record = live(6)
+    record["labels"] = {"fork_source": "manager"}
+    host.records[record["execution_id"]] = record
+    done_receipt(host, record["execution_id"], text=text)
+    result = []
+    assert oc_claude.wait(record["execution_id"], host=host, max_s=0, result_text=result) == expected
+    assert result == [text]
+    if not text:
+        assert "ended without a final Result" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("text,expected", [("[ap:REPORT]\nROUTE: WAITING for the merge", 0), ("", 4)])
+def test_native_opencode_fork_result_does_not_use_inherited_or_printed_text(monkeypatch, capsys, text, expected):
+    own = {"type": "assistant", "content": [{"type": "text", "text": text}]}
+    messages = [own, {"type": "idle", "outcome": "succeeded"}]
+    monkeypatch.setattr(oc_seat.time, "sleep", lambda _: None)
+    monkeypatch.setattr(oc_seat, "wait_phase", lambda _: ("done", messages, ""))
+    monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda _: None)
+    monkeypatch.setattr(oc_seat, "oc_request", lambda *a, **k: (200, {"metadata": {"fork_source": "manager"}}))
+    monkeypatch.setattr(oc_seat, "split_session_turns", lambda *a: ([own], []))
+    result = []
+    assert oc_seat.do_wait("ses_fork", 0, result_text=result) == expected
+    assert result == [text]
+    if not text:
+        assert "ended without a final Result" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("manager", [False, True])
 @pytest.mark.parametrize("code", [2, 4, 5])
 def test_claude_cli_notification_does_not_change_the_native_wait(monkeypatch, capsys, manager, code):
