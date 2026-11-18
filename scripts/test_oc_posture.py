@@ -202,6 +202,53 @@ def test_a_wall_when_every_login_is_within_three_points_of_95():
     assert posture.family_table(logins, {}, aim=95.0, buffer_a_day=10.0)[0]["band"] == "wall"
 
 
+def wo1_logins(family, window, readings, *, hours_left=40.0, period=168.0):
+    """(account, used %, 6 h burn) as read_logins gives them, each line from login_line: 0 at its limit."""
+    rows = []
+    for account, used, burn in readings:
+        line = posture.login_line(used, hours_left, period, 95.0)[0]
+        rows.append({"family": family, "window": window, "account": account, "used": used, "line": line,
+                     "lowered_line": line, "burn_h1": burn, "burn_h6": burn, "stale": False, "peak_now": False})
+    return rows
+
+
+def by_ratio(ratio):
+    return "cold" if ratio < 0.7 else "on line" if ratio <= 1.3 else "hot"
+
+
+@pytest.mark.parametrize("spent,other", [("personal", "work"), ("work", "personal")])
+def test_wo1_one_chatgpt_login_at_its_limit_beside_one_with_room_reads_by_its_ratio(spent, other):
+    """WO-1 case 1 and its mirror: one login at 100% beside one at 20% is no wall; the ratio decides."""
+    table = posture.family_table(wo1_logins("chatgpt", "weekly", ((spent, 100.0, 0.0), (other, 20.0, 1.5))),
+                                 {}, aim=95.0, buffer_a_day=10.0)
+    weekly = table[0]["windows"][0]
+    assert weekly["line"] == pytest.approx(75.0 / 40)            # the spent login adds a line of 0
+    assert table[0]["band"] == weekly["band"] == by_ratio(weekly["ratio"]) == "on line"
+
+
+def test_wo1_one_claude_login_at_its_limit_beside_two_with_room_reads_by_its_ratio():
+    """WO-1 case 2: work 100% with personal 58% and third 87% is no wall; the ratio decides."""
+    logins = wo1_logins("claude", "weekly", (("work", 100.0, 0.0), ("personal", 58.0, 0.4), ("third", 87.0, 0.2)))
+    table = posture.family_table(logins, {}, aim=95.0, buffer_a_day=10.0)
+    weekly = table[0]["windows"][0]
+    assert weekly["line"] == pytest.approx((37.0 + 8.0) / 40)
+    assert table[0]["band"] == weekly["band"] == by_ratio(weekly["ratio"]) == "on line"
+
+
+def test_wo1_a_wall_when_every_claude_login_is_at_92_or_more():
+    """WO-1 case 3: each login within 3 points of 95% or at its limit."""
+    logins = wo1_logins("claude", "weekly", (("work", 100.0, 0.0), ("personal", 92.0, 0.4), ("third", 94.0, 0.2)))
+    assert posture.family_table(logins, {}, aim=95.0, buffer_a_day=10.0)[0]["band"] == "wall"
+
+
+def test_wo1_a_one_login_glm_five_hour_window_at_its_limit_is_a_wall():
+    """WO-1 case 4: a one-login window at its limit walls the family, whatever its weekly window reads."""
+    logins = (wo1_logins("glm", "5h", (("main", 100.0, 0.0),), hours_left=2.0, period=5.0) +
+              wo1_logins("glm", "weekly", (("main", 30.0, 0.1),)))
+    table = posture.family_table(logins, {}, aim=95.0, buffer_a_day=10.0)
+    assert table[0]["band"] == "wall" and table[0]["decided_by"] == "5h"
+
+
 # --------------------------------------------------------------------------- check 8: spikes
 
 def spike_queue(spike_yaml):

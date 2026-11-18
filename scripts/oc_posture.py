@@ -462,8 +462,10 @@ def read_view() -> tuple[dict[str, dict], str | None]:
 # ----------------------------------------------------------------------------- the posture
 
 def _band(ratio, logins, aim, peak_now) -> str | None:
+    """wall only when every login with a reading is within 3 points of the aim or at its limit; else the ratio's
+    band. One login at 100% beside one with room is no wall: its line of 0 is in the sum, and the ratio decides."""
     used = [l["used"] for l in logins if l["used"] is not None]
-    if used and (all(u >= aim - WALL_MARGIN for u in used) or any(u >= 100.0 for u in used)):
+    if used and all(u >= aim - WALL_MARGIN or u >= 100.0 for u in used):
         return "wall"
     if ratio is None:
         return None
@@ -477,7 +479,7 @@ def _band(ratio, logins, aim, peak_now) -> str | None:
 #   id=oc-posture@family_table,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Each subscription family's rows (A4 §4): per window kind the summed login lines, the spike-lowered line, 1 h and 6 h burn and the ratio and band; Claude's ratio is the programs' own burn over its line less Dan's buffer. The family's worst window decides its band.,
+#   comment=Each subscription family's rows (A4 §4): per window kind the summed login lines (a login at its limit adds 0), the spike-lowered line, 1 h and 6 h burn and the ratio and band; Claude's ratio is the programs' own burn over its line less Dan's buffer. A window reads wall only when every login in it is within 3 points of the 95% aim or at its limit: one spent login beside another with room reads by its ratio, and a one-login window at its limit is a wall. The family's worst window decides its band.,
 # ]
 def family_table(logins: list[dict], spend: dict, *, aim: float, buffer_a_day: float) -> list[dict]:
     """One row per family, each with its window kinds; ``spend`` carries Claude's program shares."""
