@@ -2916,7 +2916,9 @@ def test_login_moves_recur_over_two_weeks_and_an_inside_week_round_trip(fixture,
             state["last_look_at"] = pr["now"]
             assert len(notices) == index + 1
     assert len(notices) == len(moves)
-    switches = [a for a in history if a["kind"] == "login_switch"]
+    # The recovery view is bounded; the unchanged look projections retain every move.
+    switches = [a for path in sorted((tmp_path / "looks").glob("*.json"))
+                for a in loop.read_json(path)["actions"] if a["kind"] == "login_switch"]
     assert len(switches) == (len(moves) if mode == "acting" else 0)
     assert len({a["id"] for a in history}) == len(history)
     assert all(f"{selected} → {target}" in notice
