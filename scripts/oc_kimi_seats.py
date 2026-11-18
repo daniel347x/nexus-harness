@@ -55,6 +55,8 @@ def concurrency_limit() -> int:
 def conductor(session: dict) -> bool:
     from oc_running import CONDUCTOR_RE, metadata
     md = metadata(session)
+    if md.get("kind") in ("seat", "worker", "helper", "warm", "fork"):
+        return False  # a fork can inherit the native Conductor agent, not its role
     return (md.get("kind") == "conductor" or
             (not session.get("parentID") and
              (session.get("agent") == "conductor" or
@@ -66,7 +68,10 @@ def role(session: dict) -> str:
     md = metadata(session)
     if conductor(session):
         number = md.get("conductor_n")
-        return f"Conductor -{int(number):03d}" if number else "Conductor"
+        try:
+            return f"Conductor -{int(number):03d}" if number else "Conductor"
+        except (TypeError, ValueError):
+            return "Conductor"
     if md.get("kind") == "helper":
         return "helper"
     if md.get("kind") == "warm":

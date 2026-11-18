@@ -24,6 +24,7 @@ import oc_claude
 import oc_common
 import oc_doorbell
 import oc_manager_fork as forks
+import oc_kimi_seats
 import oc_pack
 import oc_running
 import oc_seat
@@ -469,6 +470,44 @@ def test_start_forks_before_the_exact_next_message_with_native_metadata(native, 
     assert f"🍴 QUICK FORK WORKER {NEW} · fork of {ME} (Manager-Session-227) · " \
            f"openrouter/deepseek-v4.1-flash-1017#high · OpenCode · {TITLE}" in out
     assert f"   first message {FIRST} · context 200,000/1,000,000 · boundary before {NEXT}" in out
+
+
+@pytest.mark.parametrize("forklift", [False, True])
+def test_kimi_manager_fork_gates_once_before_claim_or_allocation_without_excluding_manager(
+        native, tmp_path, monkeypatch, capsys, forklift):
+    native["session"]["model"] = {"providerID": "kimi-code-plan-global", "id": "k3.1-pro", "variant": "max"}
+    monkeypatch.setattr(oc_kimi_seats, "LOCK_PATH", tmp_path / "kimi.lock")
+    calls = []
+    def count():
+        assert native["events"] == []
+        assert not (claims_file(native, tmp_path) or {}).get(CALL)
+        calls.append(1)
+        return {"known": True, "seats": [
+            {"id": ME if i == 0 else f"ses_other_{i}", "program": None, "role": "Manager" if i == 0 else "worker"}
+            for i in range(4)]}
+    monkeypatch.setattr(oc_kimi_seats, "read_count", count)
+    with pytest.raises(oc_kimi_seats.SeatLimit) as error:
+        start(native, forklift=forklift)
+    assert error.value.code == 10 and calls == [1]
+    assert not native["events"] and not native["receipts"]
+    assert not (claims_file(native, tmp_path) or {}).get(CALL)
+    text = capsys.readouterr().out
+    assert ME in text and "limit 4" in text and "sol61-max" in text
+
+
+def test_unknown_kimi_manager_fork_count_warns_once_and_starts(native, tmp_path, monkeypatch, capsys):
+    native["session"]["model"] = {"providerID": "kimi-code-plan-global", "id": "k3.1-pro", "variant": "high"}
+    monkeypatch.setattr(oc_kimi_seats, "LOCK_PATH", tmp_path / "kimi.lock")
+    monkeypatch.setattr(oc_kimi_seats, "read_count", lambda: {"known": False})
+    assert start(native).eid == NEW
+    assert native["events"] == ["fork", "send", "patch"]
+    assert capsys.readouterr().out.count("Kimi Code open count unknown") == 1
+
+
+def test_moonshot_manager_fork_never_reads_kimi_plan_admission(native, monkeypatch):
+    native["session"]["model"] = {"providerID": "moonshotai", "id": "kimi-k3", "variant": "max"}
+    monkeypatch.setattr(oc_kimi_seats, "read_count", lambda: pytest.fail("Moonshot direct is not the Kimi plan"))
+    assert start(native).eid == NEW
 
 
 @pytest.mark.parametrize("forklift", [False, True])

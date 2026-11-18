@@ -186,7 +186,7 @@ def context_reading(session):
 #   id=oc-manager-fork@start,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=OpenCode backend of oc_seat start_manager_fork: native session env and Manager authority; exact calling-shell history proof; context-status room (oc_seat.check_fork_room: 65%, --allow-high-context passes it with one ⚠️ line); under one shared start lock cap and durable per-call claim then native fork before the next message, with every launch-stamp key in its metadata (oc_seat.manager_fork_stamp), then the fork's result AP (oc_seat.fork_receipt; no refusal can leave one) on the announce line, in the first message and in its metadata as `result` (where oc_ask files the fork's own Q&As). Preserve agent/model/location and shared opening doctrine; first-prompt failures retain the known fork id and claim. No Claude-host dependency.,
+#   comment=OpenCode Manager self-fork after existing authority calling-shell and context proofs; inside the start lock retain cap and per-call claims, then gate the inherited Kimi Code model across fork and first send with no predecessor exclusion. Preserve native model/location launch stamps result AP and uncertain-input receipts; no Claude-host dependency.,
 # ]
 def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, seat=None, allow_high_context=False,
           row=None):
@@ -234,43 +234,45 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
             raise SystemExit(f"❌ {len(live)} forks of this Manager are still live (at most {oc_seat.MAX_LIVE_MANAGER_FORKS}):\n" +
                              "\n".join(f"   {s['id']} · {s.get('title') or ''}" for s in live) +
                              "\n   Wait for one, or use a fresh quick worker. Nothing started.")
-        claims[call] = {"state": "starting", "entry": entry}
-        save()
-        try:
-            sid = fork_session(me, f"Manager-Session-{number} ▸ {kind} · {title}", metadata=metadata, before=before)
-        except BaseException:
-            print(f"⚠️ native fork outcome for {me}, tool call {call}, needs inspection before another attempt; "
-                  "the call's receipt is retained, never replayed.", flush=True)
-            raise
-        claims[call] = {"state": "allocated", "id": sid, "entry": entry}
-        save()
-        receipt = oc_seat.fork_receipt(title=title, sid=sid, forklift=forklift, session=number)  # the fork exists
-        print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {sid} · fork of {me} "
-              f"(Manager-Session-{number}) · {model_ref_str(model)} · OpenCode · {title}"
-              + (f" · {'receipt' if forklift else 'result'} {receipt}" if receipt else ""), flush=True)
-        if variant:
-            set_model(sid, model)
-        bell = ("none" if doorbell == "none" else "foreground" if not background else
-                (doorbell or "launch") if forklift else "done")
-        prompt = oc_seat.manager_fork_prompt(sid=sid, manager=me, session=number, model=model_ref_str(model),
-                    effort=model.get("variant") or "default", cwd=session["location"]["directory"], title=title,
-                    tool_use_id=call, forklift=forklift, bell=bell, runtime="opencode", receipt=receipt)
-        if not background:
-            prompt += (" OpenCode copied the completed history of this current turn before the creating foreground "
-                       "step (the still-running shell itself is omitted); the creating call is identified above.")
-        try:
-            mid = send(sid, prompt, stamp=oc_seat.send_stamp_for("launch", leg=1))
-        except BaseException:
-            print(f"⚠️ fork {sid} exists; its first-input outcome is uncertain. Inspect `oc.sh seat info {sid}`; "
-                  "never repeat the creating call.", flush=True)
-            raise
-        # Pending input remains live through the inbox even before OpenCode marks the fork active.
-        code, reply = oc_request("PATCH", f"/api/session/{sid}", {"metadata": {**metadata, "fork_launch_pending": False,
-                                                                              "fork_prompt": mid,
-                                                                              **({"result": receipt} if receipt else {})}})
-        if code >= 400:
-            print(f"⚠️ fork {sid} is started; clearing its launch-pending stamp failed ({code}). Inspect this id.", flush=True)
-        claims[call].update(state="sent", message=mid)
-        save()
+        import oc_kimi_seats
+        with oc_kimi_seats.launch_gate(model, agent=session.get("agent"), variant=model.get("variant")):
+            claims[call] = {"state": "starting", "entry": entry}
+            save()
+            try:
+                sid = fork_session(me, f"Manager-Session-{number} ▸ {kind} · {title}", metadata=metadata, before=before)
+            except BaseException:
+                print(f"⚠️ native fork outcome for {me}, tool call {call}, needs inspection before another attempt; "
+                      "the call's receipt is retained, never replayed.", flush=True)
+                raise
+            claims[call] = {"state": "allocated", "id": sid, "entry": entry}
+            save()
+            receipt = oc_seat.fork_receipt(title=title, sid=sid, forklift=forklift, session=number)  # the fork exists
+            print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {sid} · fork of {me} "
+                  f"(Manager-Session-{number}) · {model_ref_str(model)} · OpenCode · {title}"
+                  + (f" · {'receipt' if forklift else 'result'} {receipt}" if receipt else ""), flush=True)
+            if variant:
+                set_model(sid, model)
+            bell = ("none" if doorbell == "none" else "foreground" if not background else
+                    (doorbell or "launch") if forklift else "done")
+            prompt = oc_seat.manager_fork_prompt(sid=sid, manager=me, session=number, model=model_ref_str(model),
+                        effort=model.get("variant") or "default", cwd=session["location"]["directory"], title=title,
+                        tool_use_id=call, forklift=forklift, bell=bell, runtime="opencode", receipt=receipt)
+            if not background:
+                prompt += (" OpenCode copied the completed history of this current turn before the creating foreground "
+                           "step (the still-running shell itself is omitted); the creating call is identified above.")
+            try:
+                mid = send(sid, prompt, stamp=oc_seat.send_stamp_for("launch", leg=1))
+            except BaseException:
+                print(f"⚠️ fork {sid} exists; its first-input outcome is uncertain. Inspect `oc.sh seat info {sid}`; "
+                      "never repeat the creating call.", flush=True)
+                raise
+            # Pending input remains live through the inbox even before OpenCode marks the fork active.
+            code, reply = oc_request("PATCH", f"/api/session/{sid}", {"metadata": {**metadata, "fork_launch_pending": False,
+                                                                                  "fork_prompt": mid,
+                                                                                  **({"result": receipt} if receipt else {})}})
+            if code >= 400:
+                print(f"⚠️ fork {sid} is started; clearing its launch-pending stamp failed ({code}). Inspect this id.", flush=True)
+            claims[call].update(state="sent", message=mid)
+            save()
     print(f"   first message {mid} · context {tokens:,}/{window:,} · boundary before {before}", flush=True)
     return oc_seat.ManagerFork(sid, call, background)

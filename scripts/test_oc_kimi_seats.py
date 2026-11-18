@@ -72,6 +72,14 @@ def test_terminal_or_sealed_program_releases_idle_conductor_but_not_active_work(
     assert K.count_open([c], {"ses_c": "bg-wait"}, facts)["count"] == 1
 
 
+@pytest.mark.parametrize("kind", ["seat", "worker", "helper", "warm", "fork"])
+def test_inherited_conductor_agent_does_not_turn_an_idle_worker_into_a_conductor(kind):
+    worker = session("ses_worker", kind=kind)
+    worker["agent"] = "conductor"
+    assert K.count_open([worker], {}, {})["count"] == 0
+    assert K.count_open([worker], {"ses_worker": "busy"}, {})["count"] == 1
+
+
 def test_native_model_wins_over_stale_agent_metadata_and_registry():
     c = session("ses_c", kind="conductor", provider="openai", model=MODEL)
     facts = {PROG: {"running": True, "rows": [registry("ses_c")]}}
