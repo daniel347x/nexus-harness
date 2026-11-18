@@ -10,7 +10,20 @@ import oc_allocator_plan as plan
 from test_oc_allocator_plan import GLM, kernel_check, problem, program, seat, solver, window
 
 
-FEASIBLE_BASE_SHA256 = "7812b7491b5a172755cc8cf7ff6a3308bc8c0e5da5622087625569853ddfa3ee"
+FEASIBLE_BASE_SHA256 = "f43af2fb38460263ba37b42112c223809fe6d16b610be677db275a5f3546c7a3"
+FEASIBLE_WO1_METADATA = {
+    "authorization": "[ap:9MKQ98]",
+    "original_sha256": "7812b7491b5a172755cc8cf7ff6a3308bc8c0e5da5622087625569853ddfa3ee",
+    "field_diffs": "oc-scratch/opencode-companion/seat-allocator-MDQ6N8/chain2/wo1/rounding/diff.json",
+    "diff_sha256": "4952b79fcff705af236a884aa69baef620fcaff4790fd6fcbeaf908a9d23dccf",
+    "changed_paths": [
+        "/solver/criteria/7/bound", "/solver/criteria/7/incumbent", "/solver/criteria/7/name",
+        "/solver/criteria/7/optimum", "/solver/criteria/7/protection_tolerance",
+        "/solver/criteria/8", "/solver/criteria/9", "/solver/criteria/10", "/solver/criteria/11",
+        "/solver/criteria/12", "/solver/criteria/13", "/solver/shape/one_look/rows"],
+    "reason": "Only explicit one-look tie proof metadata and row counts change; all protected "
+              "criteria, final values and non-solver fields are identical."
+}
 
 
 def rounding_problem(personal=.6, work=1.4):

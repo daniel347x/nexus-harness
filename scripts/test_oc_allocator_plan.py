@@ -1859,7 +1859,8 @@ def test_quality_cap_preserves_leg4_exact_bytes(factory, args, kwargs, expected)
     if pr["language"]["defaults"]["solve_seconds"] == 600:
         pr["language"]["defaults"]["solve_seconds"] = 300
     answer = plan.solve(pr, time_limit=300)
-    # [ap:T3655D] allows only this verified display field; hashes remain unchanged.
+    # Keep Leg 21's display projection. WO-1's separately accepted tie updates
+    # and every original hash are recorded in the fixture metadata [ap:KF7VUY].
     assert hashlib.sha256(historical_exact_json(pr, answer).encode()).hexdigest() == expected
     assert "capped_cells" not in answer.get("solver", {})
 

@@ -1,7 +1,7 @@
 {
   "schema": "allocator-exact-byte-baseline/1",
   "source_commit": "5e6226dcf6fba3a4dc437d49530aff09c50fd086",
-  "basis": "Canonical answer bytes from the frozen Leg 4 solver, with a 300-second caller allowance. Seven declared pool-display hashes use the merged shared helper; their original hashes remain below. The generated fixtures retain their recorded language block. Noncanonical timing attributes are excluded.",
+  "basis": "Canonical answer bytes descended from the frozen Leg 4 solver, with a 300-second caller allowance. Declared pool-display, ChatGPT fleet and WO-1 tie updates are recorded below with their original hashes and authorizations. The generated fixtures retain their recorded language block. Noncanonical timing attributes are excluded.",
   "display_update": {
     "authorization": "[ap:9RKCK3]",
     "helper_commit": "6b5246d75079be7d158fd3e353a72dab11131647",
