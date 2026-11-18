@@ -238,12 +238,12 @@ def test_a_real_host_forks_a_base_and_reports_a_hit(tmp_path, monkeypatch):
         assert oc_claude.wait(fork, max_s=30, host=host, out=lines.append, poll=0.05) == 0
         hit_line = (f"🍴 forked from {base} · first-turn cache HIT: read "
                     "69.7 KT of the base's 69.8 KT (100%), wrote 0.1 KT · warm: no extra cost")
-        assert hit_line in lines
+        assert "   " + hit_line in lines
         record = host.call("state", execution_id=fork)
         assert record["forked_from"] == base and record["labels"]["kind"] == "fork"
         lines.clear()
         oc_claude.info(fork, host=host, out=lines.append)
-        assert hit_line in lines
+        assert "   " + hit_line in lines
         assert host.call("state", execution_id=base)["generation"] == 1
         with pytest.raises(SeatError, match="cwd"):
             oc_claude.start(model="claude-haiku-5-5", effort="low", system_prompt=None, prompt="x", role="worker",
