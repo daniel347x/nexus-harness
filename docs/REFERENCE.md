@@ -1226,6 +1226,12 @@ Manager-direct `subagent` uses `agent: manager-quick` and its native `model` ove
 fresh call. Omitted `model` uses the generated Fast/xhigh wrapper fallback, not a speed policy.
 New agents/defaults and Fast's 872K ceiling need the normal idle-only restart. Real quick launches refuse
 missing agents or unsupported live models/levels before writes; dry-run reports pending agent activation.
+Before it starts anything, `oc.sh quick` (its Conductor and a fresh or scouted worker) and `oc.sh seat quick` (a fresh
+worker that is not a helper) print one `🎛️ posture` line: each seat's subscription family and its band from
+`oc.sh posture` (`scripts/oc_seat_posture.py`, about two seconds). A family reading hot or wall adds one `⚠️🎛️` line
+naming the next seat on that role's seat ladder ([ap:UM3CSW], read live; else the allocator's cached copy) whose
+family is open, with the flag that asks for it. It warns and never refuses; an unreadable posture is one line, and
+`OC_SEAT_POSTURE=off` (the test suite's setting) skips it.
 Canonical procedure and examples: Workflowy [ap:XUWU84] and [ap:XLJKT1].
 
 ## The series relay

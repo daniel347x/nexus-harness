@@ -50,6 +50,12 @@ def _no_live_doorbell_registry(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_live_seat_posture(monkeypatch):
+    """No quick launch under test reads the live allocator posture or ladders (oc_seat_posture); its own tests opt in."""
+    monkeypatch.setenv("OC_SEAT_POSTURE", "off")
+
+
+@pytest.fixture(autouse=True)
 def _private_archive_cut_ledger(tmp_path, monkeypatch):
     """No test may append a cut to the live cut ledger: archive_daily would try to archive it."""
     monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path / "archive" / "cuts.jsonl"))

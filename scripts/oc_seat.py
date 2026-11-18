@@ -2326,7 +2326,7 @@ def drop_fork_receipt(receipt: str) -> None:
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Shared socketless Manager fork doctrine: preserve FORK and native tool spelling including launch timeouts beside row guidance, fresh overlap routing and five bells; helpers follow the current DeepSeek default with the named company-facing exception. A quick fork worker's 🍴 Result and, on every route, a forklift's 🚜 Forklift receipt are local APs whose ID leads the final message, then ROUTE, then the Worker line. With receipt (pre-created by the call) the fork fills that AP in and creates none; without, it creates its own. A forklift's `oc.sh quick` line carries the job's --row. Forklifts write an inline Dan-facing Purpose at either birth and repeat it after that line; only full programs get Board rows.,
+#   comment=Shared socketless Manager fork doctrine: preserve FORK and native tool spelling including launch timeouts beside row guidance, fresh overlap routing and five bells; helpers follow the current DeepSeek default with the named company-facing exception. A quick fork worker's 🍴 Result and, on every route, a forklift's 🚜 Forklift receipt are local APs whose ID leads the final message, then ROUTE, then the Worker line. With receipt (pre-created by the call) the fork fills that AP in and creates none; without, it creates its own. A forklift's `oc.sh quick` line carries the job's --row, and its message sends it to the live allocator seed step (posture, shape library, seed advice, status page; seats from the ladders on open families). Forklifts write an inline Dan-facing Purpose at either birth and repeat it after that line; only full programs get Board rows.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
@@ -2446,6 +2446,11 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "every subscription (`oc.sh usage`), network / modem trouble, Claude host and OpenCode health, running programs "
         "that touch the same repository or files, the Project Maps, Residue and the Board for conflicts or anything "
         "urgent. These are quick reads in your own background time; launch when your route calls for it. "
+        "Before any launch, do the allocator's seed step, reading it live because your copy of the Manager "
+        "instructions may predate it: *Its seed step* in the forklift paragraph of the Manager Sessions description "
+        "(`adee3c89`): `oc.sh posture`, the shape library [ap:XSCRU6], the allocator's seed-advice block and the "
+        "status page [ap:153CP4]. Choose each seat (the Conductor and the worker too) from the seat ladders "
+        "[ap:UM3CSW], on a family the posture leaves open; `oc.sh quick` prints the same check at launch. "
         "A real blocker means do not launch: write your receipt and end at once with the reason so the doorbell rings. "
         "Minor issues and soft "
         "signals are not a launch gate; mention them in your final message. Where the rules speak of your socket, "
@@ -3029,7 +3034,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant/allow-high-context/model (model: a Claude Manager only). No stdin; its one Workflowy write is the fork's pre-created result AP. A fresh/fork start for a program warns once when it is sealed now (seal_warning, never a refusal). --row (every route) overrides the launch stamp's row and is checked before anything starts (checked_row): an unknown or reader-only code is refused everywhere, a missing one on the Manager's forms (--fork-self with or without --forklift; a fresh or --fork-from start with no --program, --parent-seat or --helper), every option printed. start_manager_fork proves and starts it; none and a foreground call return at start with the one wake line naming the re-arm, background is its own shared fork_doorbell or forklift_wait. A --no-wait start prints the wake line; a waited start prints it when it returns still running.,
+#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant/allow-high-context/model (model: a Claude Manager only). No stdin; its one Workflowy write is the fork's pre-created result AP. A fresh/fork start for a program warns once when it is sealed now (seal_warning, never a refusal). A fresh worker that is not a helper prints the allocator posture check first (oc_seat_posture.posture_lines: its family's band, and on hot or wall the next open seat on the implementers ladder; never a refusal). --row (every route) overrides the launch stamp's row and is checked before anything starts (checked_row): an unknown or reader-only code is refused everywhere, a missing one on the Manager's forms (--fork-self with or without --forklift; a fresh or --fork-from start with no --program, --parent-seat or --helper), every option printed. start_manager_fork proves and starts it; none and a foreground call return at start with the one wake line naming the re-arm, background is its own shared fork_doorbell or forklift_wait. A --no-wait start prints the wake line; a waited start prints it when it returns still running.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -3152,6 +3157,10 @@ def cmd_quick(a) -> int:
                 pass   # an unavailable default map never prevents a start
             if not map_handles:
                 map_handles = asyncio.run(infer_maps(socket=socket))
+        if not (parent_seat or helper):
+            from oc_seat_posture import model_of_agent, posture_lines
+            for line in posture_lines([("implementers", "worker", model or model_of_agent(agent))], flag="--agent"):
+                print(line, flush=True)
         seal_warning(program)
         sid = start_quick(agent=agent, socket=socket, program=program, title=title, model=model,
                           variant=variant, target=target, parent_seat=parent_seat, helper=helper, force=force,

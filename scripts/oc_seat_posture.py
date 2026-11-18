@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""The launch-time posture check for quick seats: belt and braces beside the forklift's allocator seed step.
+
+`oc.sh quick` (its Conductor and its fresh worker) and `oc.sh seat quick` (a fresh quick worker that is not a helper)
+read the allocator's posture (`oc_posture.py --json --no-view --no-queue`, about two seconds) before they start a
+seat. Every check prints one stamp line, so the launch receipt shows the reading was seen. A seat whose subscription
+family reads hot or wall gets one loud line naming the next seat on its role's ladder whose family is open (the
+seat ladders page [ap:UM3CSW], read live; the allocator's cached statements when the read fails).
+
+It warns and never refuses (Dan's headless rule): an unreadable posture or ladder is one line, and the launch goes on.
+Families without a meter (Go, Command Code, Open Design, OpenRouter cash) have no band and count as open.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+AGENTS = HERE.parent / "agents" / "agent"
+POSTURE = HERE / "oc_posture.py"
+LADDERS_PAGE = "[ap:UM3CSW]"
+SHORT = ("hot", "wall")
+TIERS = ("preferred", "acceptable", "last_resort")
+POSTURE_TIMEOUT_S = 25
+LADDERS_READ_S = 8
+ROLE_WORDS = {"conductor": "Conductor", "implementers": "worker"}
+
+sys.path.insert(0, str(HERE))
+
+
+def disabled() -> bool:
+    """OC_SEAT_POSTURE=off skips the live check (the test suite sets it: no test reads the live usage database)."""
+    return os.environ.get("OC_SEAT_POSTURE", "").strip().lower() in ("off", "0", "no", "false")
+
+
+def statements_path() -> Path:
+    """The allocator's cached compile of the ladders and queue pages (oc_allocator_compile.state_dir)."""
+    root = os.environ.get("OC_ALLOCATOR_STATE", "~/.local/state/opencode-companion/allocator")
+    return Path(root).expanduser() / "statements.json"
+
+
+def call_families() -> dict[str, str]:
+    """Provider id → subscription family, from the posture itself (one source of truth)."""
+    from oc_posture import CALL_FAMILIES
+    return dict(CALL_FAMILIES)
+
+
+def seat_model(seat: str, agents: Path = AGENTS) -> str | None:
+    """`provider/model#level` from a seat's agent file: the cast agent, else its quick twin (`quick-‹seat›`)."""
+    for name in (seat, f"quick-{seat}"):
+        f = agents / f"{name}.md"
+        if f.exists():
+            m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
+            return m.group(1) if m else None
+    return None
+
+
+def family_of(model: str | None, families: dict[str, str]) -> str | None:
+    if not model or "/" not in model:
+        return None
+    return families.get(model.split("/", 1)[0])
+
+
+def read_bands(timeout: float = POSTURE_TIMEOUT_S) -> tuple[dict[str, str] | None, str | None, str | None]:
+    """(family → band, the reading's UTC time, None) from one posture run, or (None, None, why it failed)."""
+    try:
+        done = subprocess.run([sys.executable, "-X", "utf8", str(POSTURE), "--json", "--no-view", "--no-queue"],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        if done.returncode != 0:
+            return None, None, (done.stderr or done.stdout or f"exit {done.returncode}").strip().splitlines()[-1][:160]
+        report = json.loads(done.stdout)
+    except subprocess.TimeoutExpired:
+        return None, None, f"no reading within {timeout:.0f} s"
+    except (OSError, ValueError) as e:
+        return None, None, str(e)[:160] or type(e).__name__
+    bands = {row["family"]: row.get("band") for row in report.get("families") or [] if row.get("family")}
+    at = str(report.get("at") or "")
+    return bands, (at[11:16] + " UTC" if len(at) >= 16 else at or None), None
+
+
+def read_ladders() -> tuple[dict | None, str]:
+    """(the seat_ladders mapping, where it came from): the page live, else the allocator's cached statements."""
+    try:
+        from oc_common import WorkflowyHTTP, extract_yaml_block, run_bounded
+
+        async def read() -> str:
+            async with WorkflowyHTTP() as wf:
+                return (await wf.read_note(LADDERS_PAGE))[1]
+        block = extract_yaml_block(run_bounded(read, LADDERS_READ_S) or "", "seat_ladders")
+        ladders = (block or {}).get("seat_ladders")
+        if isinstance(ladders, dict):
+            return ladders, LADDERS_PAGE
+    except Exception:  # noqa: BLE001 — the cached compile below is the fallback
+        pass
+    try:
+        data = json.loads(statements_path().read_text(encoding="utf-8"))
+        ladders = (((data.get("ladders") or {}).get("block") or {}).get("seat_ladders"))
+        if isinstance(ladders, dict):
+            return ladders, f"{LADDERS_PAGE} (the allocator's cached copy)"
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None, LADDERS_PAGE
+
+
+def next_open(role: str, ladders: dict, bands: dict[str, str], families: dict[str, str], *,
+              short_family: str, agents: Path = AGENTS) -> tuple[str, str] | None:
+    """The first seat on `role`'s ladder, in tier order, whose family is open: not the short family and not hot or
+    wall. A seat with no agent file or no known family is skipped. → (seat, its provider/model#level)."""
+    ladder = ladders.get(role) or {}
+    for tier in TIERS:
+        for seat in ladder.get(tier) or []:
+            model = seat_model(str(seat), agents)
+            family = family_of(model, families)
+            if family is None or family == short_family or bands.get(family) in SHORT:
+                continue
+            return str(seat), model
+    return None
+
+
+def suggestion(role: str, seat: str, model: str, *, flag: str, agents: Path = AGENTS) -> str:
+    """How to ask for that seat on the command at hand: a worker by its quick agent, a Conductor by model and level."""
+    if role == "conductor":
+        ref, _, level = model.partition("#")
+        return f"--model {ref}" + (f" --variant {level}" if level else "")
+    quick = seat if seat.startswith("quick-") else f"quick-{seat}"
+    return f"{flag} {quick}" if (agents / f"{quick}.md").exists() else seat
+
+
+# @beacon[
+#   id=oc-seat-posture@posture_lines,
+#   slice_labels=opc-basic,opc-allocator-agent,
+#   kind=ast,
+#   comment=Launch-time posture check for quick seats (oc.sh quick's Conductor and worker, oc.sh seat quick's fresh non-helper worker): one stamp line naming each seat's family band from oc_posture --json; a hot or wall family adds one loud ⚠️ line naming the next open seat on that role's ladder ([ap:UM3CSW] live, else the allocator's cached statements). Warns, never refuses; an unreadable posture is one line.,
+# ]
+def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--agent", bands=None, at=None,
+                  ladders=None, families=None, agents: Path = AGENTS) -> list[str]:
+    """`seats` = [(role, label, provider/model[#level] or None)], role `conductor` or `implementers`. Returns the lines
+    to print: one stamp line, then one ⚠️ line per seat whose family reads hot or wall; nothing when disabled().
+    Never raises."""
+    if bands is None and disabled():
+        return []
+    try:
+        families = families if families is not None else call_families()
+        if bands is None:
+            bands, at, why = read_bands()
+            if bands is None:
+                return [f"🎛️ posture unreadable ({why}): seats not checked against the allocator's bands. "
+                        "Read `oc.sh posture` yourself if Claude or ChatGPT may be short."]
+        parts, short = [], []
+        for role, label, model in seats:
+            family = family_of(model, families)
+            band = bands.get(family) if family else None
+            parts.append(f"{label} {family or 'unmetered'} {band or ('unmetered' if family else 'unknown')}"
+                         if family else f"{label} family unknown")
+            if band in SHORT:
+                short.append((role, label, family, band))
+        lines = [f"🎛️ posture {at or 'now'} · " + " · ".join(parts)]
+        if short and ladders is None:
+            ladders, source = read_ladders()
+        else:
+            source = LADDERS_PAGE
+        for role, label, family, band in short:
+            pick = next_open(role, ladders, bands, families, short_family=family, agents=agents) if ladders else None
+            where = f"the {role} ladder {source}"
+            alt = (f"the next open seat on {where} is {pick[0]} ({suggestion(role, pick[0], pick[1], flag=flag, agents=agents)})"
+                   if pick else (f"no open seat found on {where}" if ladders else f"{where} is unreadable"))
+            lines.append(f"⚠️🎛️ the {label}'s subscription family {family} reads {band.upper()} on the allocator's "
+                         f"posture: {alt}. Starting as asked (this warns, never refuses); relaunch with that seat "
+                         "unless this one is deliberate.")
+        return lines
+    except Exception as e:  # noqa: BLE001 — a launch is never stopped by its courtesy check
+        return [f"🎛️ posture check failed ({str(e)[:160] or type(e).__name__}): seats not checked."]
+
+
+def model_of_agent(agent: str | None, agents: Path = AGENTS) -> str | None:
+    """A quick agent's own `provider/model#level` (its file), or None."""
+    if not agent:
+        return None
+    f = agents / f"{agent}.md"
+    if not f.exists():
+        return None
+    m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
+    return m.group(1) if m else None

@@ -132,6 +132,15 @@ PINNED_ROUTING = (
     "(you retain the fallback on decline/timeout, so that Conductor does not also launch). Name this session's "
     "Dock and number in the steer. This grants no restart or other management of that program. ")
 
+# A forklift forked from an older Manager conversation carries that conversation's copy of the instructions, so its
+# own message sends it to the allocator's seed step live (to-do [ap:43O459]).
+PINNED_SEED_STEP = (
+    "Before any launch, do the allocator's seed step, reading it live because your copy of the Manager "
+    "instructions may predate it: *Its seed step* in the forklift paragraph of the Manager Sessions description "
+    "(`adee3c89`): `oc.sh posture`, the shape library [ap:XSCRU6], the allocator's seed-advice block and the "
+    "status page [ap:153CP4]. Choose each seat (the Conductor and the worker too) from the seat ladders "
+    "[ap:UM3CSW], on a family the posture leaves open; `oc.sh quick` prints the same check at launch.")
+
 
 def note(*, forklift=False, bell="done"):
     return oc_seat.manager_fork_prompt(sid=NEW, manager=MGR, session="219", model="claude-opus-5-5", effort="max",
@@ -211,7 +220,8 @@ def test_every_opening_note_is_pinned_word_for_word_without_a_socket(forklift, b
              "). Reuse doctrine and material already read, not live overlap observations. " + PINNED_ROUTING +
              "Quickly do every preparatory check"),
             ("These are quick reads in your own background time, reusing what the conversation holds, then launch.",
-             "These are quick reads in your own background time; launch when your route calls for it."),
+             "These are quick reads in your own background time; launch when your route calls for it. "
+             + PINNED_SEED_STEP),
             ("and its one Board-row insert. Residue, curation, steering other programs and the rest of the Board stay "
              "the primary Manager's. Launch exactly that program, once, in the foreground:",
              "and its one Board-row insert, plus the clause's one recorded relay of this request. Residue, curation, "

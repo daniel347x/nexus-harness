@@ -362,7 +362,7 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh quick`: document explicit GPT speed choice and existing launcher fallbacks; refuse a missing or unknown --row (oc_seat.checked_row, every option printed) and validate required inline Purpose/Owed before writes; the row stamps the first worker and is recorded as policy.row; resolve maps and admit runtimes (Claude weekly quota and existing cap), then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager. Its summary ends with the one wake line on the Conductor it started (oc_launch's own copy is not repeated).,
+#   comment=`oc.sh quick`: document explicit GPT speed choice and existing launcher fallbacks; refuse a missing or unknown --row (oc_seat.checked_row, every option printed) and validate required inline Purpose/Owed before writes; the row stamps the first worker and is recorded as policy.row; resolve maps and admit runtimes (Claude weekly quota and existing cap); print the allocator posture check for the Conductor and a fresh/scouted worker (oc_seat_posture: band per family, the next open ladder seat on hot or wall; warns, never refuses), then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager. Its summary ends with the one wake line on the Conductor it started (oc_launch's own copy is not repeated).,
 # ]
 def main() -> int:
     """Launch one quick program with a Purpose card and birth star, never a Board row.
@@ -479,6 +479,12 @@ def main() -> int:
         print(f"  fork inherits the Manager's model/thinking; fresh fallback only: {a.worker}")
     print(f"  Conductor {a.model}#{a.variant} · parent {parent} · Manager-Session-{session}")
     print(f"  authority: {a.authority}")
+    from oc_seat_posture import model_of_agent, posture_lines
+    seats = [("conductor", "Conductor", f"{a.model}#{a.variant}")]
+    if a.route != "fork":
+        seats.append(("implementers", "worker", model_of_agent(a.worker)))
+    for line in posture_lines(seats, flag="--worker"):
+        print(f"  {line}", flush=True)
     if a.dry_run:
         star_new_program("[ap:‹ROOT›]", dry_run=True)
         print('📇 Card · ' + a.title + '\n' + render_note(card_plan))
