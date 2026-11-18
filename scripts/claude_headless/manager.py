@@ -94,9 +94,9 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   tracking, a Conductor-owned quick program, `oc.sh quick`) is a quick worker as a session of its own, on Claude Code
   (`oc.sh seat quick --agent quick-opus55-‹level› --socket "[ap:JOB]" --row CODE --no-wait` prints a `cc-…`
   id; `quick-fable51-‹level›` for Fable 5.1, `quick-fable52-‹level›` for Fable 5.2) or OpenCode (`quick-sol61-…`, a `ses_…` id); collect it with a background
-  `oc.sh seat wait ‹id› --max 3000` (Bash `run_in_background: true`, `timeout: 3600000`; 2 still
-  running: start it again; 4 needs attention (`cc-…` or `--socket`) and 5 UNKNOWN, never done; 9 handed over
-  to a newer Manager Session: write nothing about it and stop). Such a
+  `oc.sh seat wait ‹id› --max 3000` (Bash `run_in_background: true`, `timeout: 3600000`).
+  Its first line says done, still running (re-arm), or handed over (stop here); all three end cleanly.
+  Genuine needs attention (4) and UNKNOWN (5) stay non-zero, never done. Such a
   doorbell wakes only this conversation: at curation, TaskStop it and list it in the doorbell
   Anchor Point (Manager Sessions description, *⏰ Doorbells and the handoff*). There is no OpenCode `subagent` tool in Claude Code. A `manager-quick`
   child's authorized helpers use `oc.sh seat quick --helper --no-wait`: the helper default is
@@ -180,7 +180,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   request once and recorded to the Conductor of a running program that owns its subject, instead
   of launching, and wait a few minutes for its answer; no other management or HALT/restart authority.
   Their final message puts ROUTE and one sentence of comparison after its first line. A forklift's
-  STEERED, WAITING or ASK DAN exit-4 ring is normal: relay it in one line, without your own reconnaissance.
+  reported STEERED, WAITING or ASK DAN route ends cleanly: relay the outcome in one line, without your own reconnaissance.
   Its start (the proof, the fork; normally under
   10 s) runs in the background before it waits, inside the task's 1 h ceiling. No id: the script finds
   this conversation by the call itself and forks you; the first message says it is a fork doing one
@@ -197,8 +197,10 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   forklift fills in its receipt: read it, as you read a fork's `🍴 Result`. `--doorbell program` (Dan asks to hear when a
   quick program is done) then waits on that program's Conductor and rings when it stops; `--doorbell
   none` rings nothing. Only your own process ending (a restart, a crash) stops a doorbell unheard, as it
-  does every doorbell; the fork runs on, and `oc.sh seat info cc-… --tail 20000` reads its result. Exit 2:
-  run the re-arm it prints (it never forks); 4 needs attention and 5 UNKNOWN, never done; 9 handed over.
+  does every doorbell; the fork runs on, and `oc.sh seat info cc-… --tail 20000` reads its result.
+  Still running: run the re-arm it prints (it never forks). Handed over: stop here. Both end cleanly;
+  read the outcome, not just exit 0. Missing Results, unconfirmed launches, needs attention (4) and UNKNOWN (5)
+  remain non-zero, never done.
   Refused with `Nothing started`: a call it cannot find in your own conversation (a subagent's), past
   65% of your window (in an emergency, `--allow-high-context` on the same call forks anyway, with one line
   naming your context), a thirteenth live fork (12 already live), a call that already made a fork, and any fork (a fork never

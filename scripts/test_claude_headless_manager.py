@@ -147,7 +147,7 @@ def test_native_fork_guidance_routes_fresh_and_treats_no_launch_routes_as_normal
                   'Small independent', 'piggyback STEER', 'one writer for a sentence or passage',
                   "fork-owned decline/timeout fallback", 'Conductor-owned declined launch',
                   'relay this request once and recorded', 'no other management or HALT/restart authority',
-                  'ROUTE', 'STEERED, WAITING or ASK DAN exit-4 ring is normal',
+                  'ROUTE', 'reported STEERED, WAITING or ASK DAN route ends cleanly',
                   'relay it in one line', 'a thirteenth live fork (12 already live)', '65% of your window',
                   'in an emergency, `--allow-high-context`'):
         assert words in text

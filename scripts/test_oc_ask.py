@@ -292,6 +292,45 @@ def test_not_yet_rewaits_on_the_same_receipt_and_never_resends(claude, capsys):
     assert "**Question:**\n\nwhat is 17 times 23?\n\n**Answer:**" in body and "Dan's question" not in body
 
 
+@pytest.mark.parametrize("kind,fork,expected", [("manager", False, 0), ("conductor", False, 2),
+                                              ("worker", False, 2), ("manager", True, 2), ("unknown", False, 2)])
+def test_only_a_manager_gets_clean_not_yet_notifications_on_the_same_receipt(claude, capsys, kind, fork, expected):
+    claude.asker.update(kind=kind, fork=fork)
+    claude.receipts["m1"] = {"status": "acknowledged", "acknowledged": True, "completed": False, "results": []}
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--max", 0, "--no-record")
+    assert code == expected and len(claude.sent) == 1 and out.startswith("📨 sent to ")
+    code, out = run(capsys, "cc-1", "--wait-on", "m1", "--max", 0, "--no-record")
+    assert code == expected and len(claude.sent) == 1 and out.startswith("⏳ answer still running:")
+    assert "--wait-on m1" in out and "failed" not in out and "failure" not in out
+
+
+@pytest.mark.parametrize("kind,expected", [("manager", 0), ("worker", 4), ("conductor", 4), ("unknown", 4)])
+def test_only_a_managers_typed_mid_turn_deferral_is_clean(claude, capsys, kind, expected):
+    claude.asker.update(kind=kind)
+    claude.record = dict(MID_TURN)
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--max", 0)
+    assert code == expected and not claude.sent and not claude.recorded
+    assert "--when-idle 300" in out and "Nothing sent." in out
+    if kind == "manager":
+        assert out.startswith("⏳ question deferred:") and "REFUSED" not in out
+
+
+@pytest.mark.parametrize("verdict,expected", [("attention", 4), ("unknown", 5)])
+def test_manager_answer_errors_are_not_cleaned_up(claude, capsys, monkeypatch, verdict, expected):
+    claude.asker.update(kind="manager")
+    monkeypatch.setattr(oc_ask, "wait_claude", lambda *a, **k: (verdict, "The answer cannot be collected."))
+    assert run(capsys, "cc-1", "--file", claude.question, "--no-record")[0] == expected
+    claude.record = dict(IDLE)
+    claude.context = {"ok": True, "input": 999999, "window": 1000000, "target": .65}
+
+
+def test_manager_context_and_target_refusals_stay_non_zero(claude, capsys, monkeypatch):
+    claude.asker.update(kind="manager")
+    monkeypatch.setattr(oc_ask, "context_guard", lambda *a, **k: (_ for _ in ()).throw(oc_ask.Refused("Context is full.")))
+    code, out = run(capsys, "cc-1", "--file", claude.question)
+    assert code == 4 and out.startswith("⛔ REFUSED: Context is full.") and not claude.sent
+
+
 def test_a_manager_is_refused_on_both_backends(claude, capsys, monkeypatch):
     claude.record = {**IDLE, "role": "Manager"}
     code, out = run(capsys, "cc-1", "--file", claude.question)

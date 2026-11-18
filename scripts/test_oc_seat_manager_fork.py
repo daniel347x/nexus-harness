@@ -251,7 +251,7 @@ def test_every_opening_note_is_pinned_word_for_word_without_a_socket(forklift, b
              "({manager})`, then the clause's ROUTE line and one-sentence comparison, then the program root"),
             ("or the question for Dan.",
              "or the steer receipt, named wait event or question for Dan. STEERED, WAITING or ASK DAN with no launch "
-             "rings exit 4 normally; the Manager relays it in one line without redoing your reconnaissance."),
+             "ends cleanly; the Manager relays the outcome in one line without redoing your reconnaissance or discussing exit codes."),
         ) if forklift else (
             ("and steer, wait on, seal, resume, cancel or restart nothing the request does not name. Never pass",
              "and otherwise steer, wait on, seal, resume, cancel or restart nothing the request does not name. " +
@@ -328,7 +328,7 @@ def test_overlap_routing_reads_live_and_has_only_the_recorded_request_exception(
         assert words in text
     if forklift:
         assert "If the route calls for a launch, launch exactly that program, once" in text
-        assert "STEERED, WAITING or ASK DAN with no launch rings exit 4 normally" in text
+        assert "STEERED, WAITING or ASK DAN with no launch ends cleanly" in text
 
 
 # ------------------------------------------------------------------------------------ proof
@@ -1288,12 +1288,12 @@ def test_the_background_call_is_its_quick_fork_workers_doorbell(forking, monkeyp
     log, waits = [], []
     monkeypatch.setattr(oc_doorbell, "arm", lambda target, who, **k: (log.append(("arm", target)), Bell(log, target))[1])
 
-    def wait(sid, max_s, superseded=None, tail=None):
+    def wait(sid, max_s, superseded=None, tail=None, result_text=None):
         waits.append((sid, max_s, superseded, tail))
         return code
     monkeypatch.setattr(oc_seat, "wait_any", wait)
     monkeypatch.setattr(sys, "argv", quick_argv("--max", "60"))
-    assert oc_seat.main() == code
+    assert oc_seat.main() == (0 if code == 2 else code)
     eid = forking["started"][-1]["execution_id"]
     assert log == [("arm", eid), ("disarm", eid)]
     assert waits[0][:2] == (eid, 60) and waits[0][2] is not None and waits[0][3] == oc_seat.FORK_RESULT_TAIL == 20000
@@ -1308,6 +1308,6 @@ def test_the_background_forklift_passes_the_caller_and_bell_to_its_waiter(forkin
     seen = []
     monkeypatch.setattr(oc_seat, "forklift_wait", lambda fork, **k: (seen.append((fork, k)), 2)[1])
     monkeypatch.setattr(sys, "argv", quick_argv("--forklift", *([] if doorbell is None else ["--doorbell", doorbell])))
-    assert oc_seat.main() == 2
+    assert oc_seat.main() == 0
     assert seen == [(forking["started"][-1]["execution_id"], {"doorbell": doorbell, "max_s": 3000, "caller": caller})]
     assert BELLS[doorbell or "launch"] in forking["started"][-1]["prompt"]

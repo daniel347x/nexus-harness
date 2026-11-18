@@ -1167,7 +1167,7 @@ def rewait_line(state: str, command: str, seconds, manager: dict | None = None, 
               if manager.get("foreground") else "")
     return (f"⏳ {state} after {seconds} s{capped}. Wait again in the background, never resending the question: "
             f"start `{command} --wait {BACKGROUND_WAIT_S}` {background_how(manager.get('runtime'))}, answer Dan "
-            f"meanwhile and read its output when it rings (exit 2 again: the same line, again in the background).")
+            f"meanwhile and read its outcome when it rings (still building: the same line, again in the background).")
 
 
 def wait_on_line(pending, seconds, manager: dict | None = None) -> str:
@@ -1180,7 +1180,7 @@ def wait_on_line(pending, seconds, manager: dict | None = None) -> str:
 #   id=oc-view-now@run_now,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The NOW composition entry point delegates all collection to build_now then projects established text or one clean JSON object; --wait/--wait-on poll the local build receipts and observe once more when the requested account is ready, else exit 2 with one --wait-on line; a Manager's own foreground text wait stops at 30 s (manager_call) and its line says to wait again in the background; machine diagnostics go to stderr and JSON has no wake footer, modal or Manager check; incomplete observation exits 2 with its usable envelope.,
+#   comment=Collect once and project text or unchanged machine JSON; unfinished text waits lead with the exact re-arm and end cleanly for a proven Manager only. Other callers and partial or error observations retain exit 2. Manager foreground waits stop at 30 s; JSON keeps stderr diagnostics and never checks Manager identity.,
 # ]
 async def run_now(args) -> int:
     """Collect once, then choose the text or machine projection, never a separately owned observation path."""
@@ -1222,10 +1222,12 @@ async def run_now(args) -> int:
             print(wait_on_line(unfinished, wait), file=sys.stderr)
             return 2
         return 0 if envelope["status"] == "ok" else 2
-    print("\n".join(render_now(snapshot)))
     if unfinished:
         print(wait_on_line(unfinished, wait, manager))
-        return 2
+    print("\n".join(render_now(snapshot)))
+    if unfinished:
+        from oc_doorbell import normal_code
+        return normal_code(2, manager is not None and envelope["status"] == "ok")
     if any(r.group == "running" for r in snapshot.rows) and wait is None:
         from oc_doorbell import ONLY_LOOKS, SEAT, WAKE_MAX, wake_line
         print(wake_line("a running row's session stops", ONLY_LOOKS, f"`{SEAT} wait ‹its id› --max {WAKE_MAX}`"))

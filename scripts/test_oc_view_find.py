@@ -288,9 +288,23 @@ def test_a_managers_foreground_find_wait_stops_early_and_says_background(fake_se
     waited = []
     monkeypatch.setattr(oc_view_now, "manager_call", lambda wait, **kw: {"runtime": "claude", "foreground": True})
     monkeypatch.setattr(find, "wait_seat", lambda run, seconds: waited.append(seconds) or 2)
-    assert find.run_find(find_args(wait=540)) == 2
+    assert find.run_find(find_args(wait=540)) == 0
     line = capsys.readouterr().out
     assert waited == [30] and "--wait 3000` with Bash run_in_background: true" in line and "stops at 30 s" in line
+
+
+def test_manager_background_search_and_reattach_end_cleanly_but_a_broken_finder_does_not(fake_seat, capsys, monkeypatch):
+    import oc_view_now
+    monkeypatch.setattr(oc_view_now, "manager_call", lambda *a, **k: {"runtime": "opencode", "foreground": False})
+    fake_seat["wait"] = 2
+    assert find.run_find(find_args(wait=0)) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("⏳ Still searching") and "failed" not in out and "exit 2" not in out
+    run_id = out.split("--wait-on ")[1].split()[0]
+    assert find.run_find(find_args(find=None, wait_on=[run_id], wait=0)) == 0
+    fake_seat["wait"] = 0
+    fake_seat["answer"] = ""
+    assert find.run_find(find_args(find="a broken finder")) == 1
 
 
 def test_run_find_reports_none_and_a_missing_answer(fake_seat, capsys):

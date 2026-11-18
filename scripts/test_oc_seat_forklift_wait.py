@@ -75,10 +75,12 @@ class Waits:
     def __init__(self, codes, registry=None):
         self.codes, self.registry, self.calls = dict(codes), registry, []
 
-    def __call__(self, sid, max_s, superseded=None, tail=None):
+    def __call__(self, sid, max_s, superseded=None, tail=None, result_text=None):
         self.calls.append((sid, max_s, None if self.registry is None else sorted(self.registry.armed), tail))
         if superseded and superseded():
             return oc_backend.EXIT_HANDED_OVER
+        if result_text is not None:
+            result_text.append("[ap:RECEIPT] A completed forklift report.\nROUTE: PROCEED")
         return self.codes[sid]
 
 
@@ -150,6 +152,39 @@ def test_a_forklift_that_ends_without_a_conductor_is_4(world, monkeypatch, capsy
     assert world["registry"].log == [("arm", FORK), ("disarm", FORK)]
 
 
+@pytest.mark.parametrize("route,words", [("STEERED → [ap:OTHER] (absorbed)", "steered"),
+                                        ("WAITING for the named merge", "waiting"),
+                                        ("ASK DAN", "asking Dan")])
+@pytest.mark.parametrize("fork", [FORK, "ses_fork"])
+def test_reported_no_launch_routes_are_clean_and_outcome_first(world, monkeypatch, capsys, route, words, fork):
+    def wait(sid, maximum, superseded=None, tail=None, result_text=None):
+        result_text.append(f"[ap:RECEIPT] Forklift report.\nROUTE: {route}\nThe receiving Conductor owns it.")
+        print("Native wait details.")
+        return 0
+    monkeypatch.setattr(oc_seat, "wait_any", wait)
+    monkeypatch.setattr(oc_seat, "launched_conductors", lambda *_: pytest.fail("a reported route needs no launch lookup"))
+    code = oc_doorbell.manager_notice(
+        lambda: oc_seat.forklift_wait(fork, doorbell="program", max_s=60, caller=CALLER),
+        manager=True, target=fork)
+    out = capsys.readouterr().out
+    assert code == 0 and out.startswith(f"🚜 forklift {words}:")
+    assert "[ap:RECEIPT]" in out and "failed" not in out and "failure" not in out
+    assert "needs attention" not in out and "Native wait details." in out
+    assert not world["registry"].armed
+
+
+@pytest.mark.parametrize("text,code", [("", 0), ("Created by forklift.", 0),
+                                      ("ROUTE: STEERED → [ap:OTHER]", 0),
+                                      ("[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]", 4),
+                                      ("[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]", 5)])
+def test_missing_or_failed_reports_never_become_successful_routes(world, monkeypatch, text, code):
+    def wait(*args, result_text=None, **kwargs):
+        result_text.append(text)
+        return code
+    monkeypatch.setattr(oc_seat, "wait_any", wait)
+    assert oc_seat.forklift_wait(FORK, doorbell="program", max_s=0, caller=CALLER) == (5 if code == 5 else 4)
+
+
 def test_a_quick_conductor_moves_the_bell_to_it_and_rings_when_it_stops(world, monkeypatch, capsys):
     row, st = conductor(7)
     add(world, (row, st))
@@ -174,8 +209,8 @@ def test_a_full_program_or_doorbell_launch_rings_at_the_launch(world, monkeypatc
     quick, st = conductor(9)
     add(world, (quick, st))
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: world["host"])
-    code, waits = run(world, monkeypatch, {FORK: 4}, doorbell="launch")   # a fork needing attention still launched
-    assert code == 0 and len(waits.calls) == 1
+    code, waits = run(world, monkeypatch, {FORK: 4}, doorbell="launch")   # an actual failed fork stays loud after launch
+    assert code == 4 and len(waits.calls) == 1
 
 
 def test_a_quick_programs_default_doorbell_rings_at_its_launch(world, monkeypatch, capsys):
@@ -431,9 +466,11 @@ def test_phase_two_gets_only_the_budget_remaining_after_phase_one_and_lookup(wor
     t, calls = [100.0], []
     original = oc_seat.launched_conductors
 
-    def wait(sid, max_s, superseded=None, tail=None):
+    def wait(sid, max_s, superseded=None, tail=None, result_text=None):
         calls.append((sid, max_s, tail))
         t[0] += 13
+        if result_text is not None:
+            result_text.append("[ap:RECEIPT] A completed forklift report.\nROUTE: PROCEED")
         return 0
 
     def lookup(fork):

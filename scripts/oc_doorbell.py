@@ -6,10 +6,9 @@ It wakes only the conversation that started it. When Dan moves to a newer Manage
 to stop its doorbells, the earlier one would still be woken. So, for waiters started by a MANAGER only:
 
 - A Manager arming a doorbell on a target that an EARLIER Manager conversation is waiting on closes the earlier one's
-  waiter: that waiter prints a handed-over line and exits EXIT_HANDED_OVER (9), so the earlier conversation wakes
+  waiter: the internal wait returns EXIT_HANDED_OVER (9), but the Manager CLI prints the handover and exits 0, so it wakes
   once, reads that it was handed over, and stops. `--keep-others` leaves the earlier waiters running.
-- An EARLIER Manager arming (or re-arming after exit 2) a doorbell a newer Manager holds is refused with the same exit
-  code and line, unless `--force`.
+- An EARLIER Manager re-arming a doorbell a newer Manager holds gets the same clean handover outcome, unless `--force`.
 - Every other waiter (Conductors, lead seats, workers, helpers, Dan's terminal) is untouched: it is never registered,
   never closed, and never closes a Manager's.
 
@@ -36,6 +35,8 @@ started it; only a background wait the caller started itself wakes it.
 from __future__ import annotations
 
 import json
+import contextlib
+import io
 import os
 import re
 import sys
@@ -46,7 +47,7 @@ from pathlib import Path
 from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_backend import EXIT_HANDED_OVER  # noqa: E402
+from oc_backend import EXIT_HANDED_OVER, EXIT_RUNNING  # noqa: E402
 
 MANAGER_AGENTS = ("manager", "manager-gpt")   # = oc_running.MANAGER_AGENTS: the agents a Manager conversation runs as
 CLAIM_TTL_S = 14 * 86400                      # a target file untouched this long, with no live waiter, is removed
@@ -132,6 +133,8 @@ SEAT = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/o
 WAKE_MAX = 3000   # a background doorbell's --max: inside the one-hour Bash timeout its wake line passes (timeout: 3600000); OpenCode's has no timeout
 WAIT_CODES = ("exit 0 done · 2 still running: start it again · 4 needs attention · 5 UNKNOWN: never done · "
               "9 handed over: stop")
+MANAGER_CODES = ("Manager doorbells end cleanly when done, still running or handed over; read the outcome line. "
+                 "Re-arm only still running; needs attention and UNKNOWN remain non-zero")
 
 NO_NOTICE = "a top-level session sends no completion notice of its own"
 WAIT_ENDED = "this wait has ended"
@@ -172,7 +175,61 @@ def handoff_line(successor: str) -> str:
     """The self-resume form: the caller has handed off, so it needs no doorbell on its successor."""
     return (f"🛎️ No doorbell on your successor {successor}, and you need none: it owns the program now. Write your "
             f"final message and stop. A wait of yours that rings later wakes you once: say in one line that "
-            f"{successor} owns it, and stop.")
+             f"{successor} owns it, and stop.")
+
+
+class Outcome(int):
+    """An ordinary exit code with a presentation headline; numeric consumers keep the original code."""
+
+    def __new__(cls, code: int, headline: str):
+        result = super().__new__(cls, code)
+        result.headline = headline
+        return result
+
+
+def normal_code(code: int, manager: bool) -> int:
+    """Only a Manager's notification boundary turns a running or handed-over observation into a clean exit."""
+    return 0 if manager and code in (EXIT_RUNNING, EXIT_HANDED_OVER) else code
+
+
+# @beacon[
+#   id=oc-doorbell@manager_notice,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=At a proven Manager CLI boundary print the plain outcome before retained wait details and end running or handed-over observations cleanly. Internal numeric waits workers forks and machine readers retain their codes; exceptions attention and UNKNOWN stay loud.,
+# ]
+def manager_notice(call: Callable[[], int], *, manager: bool, target: str) -> int:
+    """Outcome-first output for one Manager notification, not another wait or a blanket shell success wrapper.
+
+    Buffer only this command's small textual report, never session history or machine output. On an exception, keep
+    the report and propagate the exception unchanged. The original wait code stays available until this boundary.
+    """
+    if not manager:
+        return call()
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            code = call()
+    except BaseException:
+        print(output.getvalue(), end="", flush=True)
+        raise
+    details = output.getvalue()
+    headline = getattr(code, "headline", None)
+    if code == EXIT_HANDED_OVER:
+        headline = next((line for line in details.splitlines() if "HANDED OVER" in line),
+                        f"🔕 doorbell handed over: another Manager now owns {target}. Stop here.")
+    elif not headline:
+        headline = (f"⏳ still running: {target}; re-arm with the command below." if code == EXIT_RUNNING else
+                    f"✅ doorbell complete: {target}; read its result below." if code == 0 else
+                    f"❓ UNKNOWN: {target}; inspect the observation below." if code == 5 else
+                    f"⚠️ needs attention: {target}; read the report below.")
+    print(headline, flush=True)
+    # Keep every detail, apart from the identical headline and an internal exit-code legend.
+    for line in details.splitlines():
+        if line == headline:
+            continue
+        print(line.replace(WAIT_CODES, MANAGER_CODES), flush=True)
+    return normal_code(code, True)
 
 
 # ------------------------------------------------------------------------------------ who is calling
@@ -315,8 +372,7 @@ class Bell:
 def handed_line(target: str, to_label: str | None, to_conversation: str | None, at: float | None) -> str:
     return (f"🔕 doorbell on {target} HANDED OVER to {to_label or 'a newer Manager'} "
             f"({str(to_conversation or '?')[:11]}…) at {_hhmm(at)}: this conversation no longer holds it. "
-            f"If you are an earlier Manager Session, write nothing about it and stop; the newer session owns it. "
-            f"(exit {EXIT_HANDED_OVER}: handed over, not done)")
+            f"If you are an earlier Manager Session, write nothing about it and stop; the newer session owns it.")
 
 
 # @beacon[

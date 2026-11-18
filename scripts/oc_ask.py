@@ -45,7 +45,9 @@
            took), the answer whole, one footer line. Above SPILL_BYTES the answer goes to a file under oc-scratch/ and
            the call prints its start and the path.
   exit     0 answered · 2 not yet (one re-wait line, `--wait-on ‹receipt | msg_…›`: the same question, never resent) ·
-           4 refused or needs attention · 5 UNKNOWN. A stalled OpenCode session is reported, never resent or interrupted.
+            4 refused or needs attention · 5 UNKNOWN. A stalled OpenCode session is reported, never resent or interrupted.
+            A proven Manager caller instead gets exit 0 for not yet or a typed mid-turn deferral (nothing sent);
+            its outcome line says what to re-arm. Other refusals, attention and UNKNOWN remain non-zero.
   record   one `💬 Q&A · ‹first words›` node through oc_steer.record_steer, written when the question is sent, marked
            as waiting (its receipt and re-attach line), and filled in with the answer by whoever collects it first:
            this call or a later --wait-on (the ledger under ask_dir() maps the receipt to its Q&A). It goes under the
@@ -129,6 +131,10 @@ class Refused(Exception):
     def __init__(self, message: str, after: list[str] | None = None):
         super().__init__(message)
         self.after = list(after or [])
+
+
+class BusyRefused(Refused):
+    """A typed mid-turn deferral, not a launch, context, target or answer failure."""
 
 
 class Busy(Exception):
@@ -1026,7 +1032,7 @@ def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, pro
              f"   or ask its Conductor to relay it (the Conductor decides whether to pause {sid}): {OC_ASK} "
              f"\"{program or '[ap:PROG]'}\" --max {RETRY_MAX} --when-idle {WHEN_IDLE_RETRY}, naming {sid} and the "
              "question")
-    return Refused(head, after=[
+    return (BusyRefused if busy.turn else Refused)(head, after=[
         f"   wait for its turn to end (up to {WHEN_IDLE_RETRY} s, then the answer, {retry_max(a):g} s in all), ready to "
         f"run: {retry_command(a, question)}",
         relay,
@@ -1037,9 +1043,9 @@ def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, pro
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One question sent once with the true sender after the existing busy and role-aware context checks; Claude keeps only-if-idle Send and OpenCode its delivery queue. Preserve the full answer window and optional checker; publish the sent receipt ledger and waiting Q&A once and re-wait through History after trimming. Never restore or resend.,
+#   comment=Send one question once with existing busy context queue answer-window checker Q&A and History rules. Keep the immediate sent receipt; proven Manager notifications end cleanly for not-yet answers or typed mid-turn deferrals only. Other callers refusals attention and UNKNOWN keep their codes; never restore or resend.,
 # ]
-def ask(a: argparse.Namespace) -> int:
+def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")
     deadline = t0 + a.max
     question = None
@@ -1053,7 +1059,8 @@ def ask(a: argparse.Namespace) -> int:
     model, effort = check_choice(a.check_model) if a.check_answer or a.check_model else (None, None)
     when_idle = max(0.0, a.when_idle or 0.0)
     sid, how, named_socket, program = resolve(a.target)
-    asking = asker()
+    asking = asker() if asking is None else asking
+    manager = asking.get("kind") == "manager" and not asking.get("fork")
     notes: list[str] = []
     copy = 'live'
     entry = None
@@ -1215,17 +1222,21 @@ def ask(a: argparse.Namespace) -> int:
                               copy=copy))
         print(f"── asked {asked} · {'receipt' if sid.startswith('cc-') else 'message'} {mid} · {kept}")
         return 0
-    for note in notes:
-        print(note)
     wake = oc_doorbell.wake_line(f"{sid} answers", oc_doorbell.WAIT_ENDED, f"`{rewait}`",
-                                 codes="exit 0 answered · 2 not yet: start it again · 4 needs attention · "
-                                       "5 UNKNOWN: never done")
+                                 codes=(oc_doorbell.MANAGER_CODES if manager else
+                                        "exit 0 answered · 2 not yet: start it again · 4 needs attention · "
+                                        "5 UNKNOWN: never done"))
     waits = f" Its 💬 Q&A {qa} waits for the answer." if qa else ""
     if verdict == "not yet":
-        print(f"⏳ NOT YET after {took}: {who} · {text}. The question was sent once and is not resent.{waits}")
+        print(f"⏳ answer still running: re-arm with `{rewait}`. NOT YET after {took}: {who} · "
+              f"{text}. The question was sent once and is not resent.{waits}")
+        for note in notes:
+            print(note)
         print(f"   re-wait: {rewait}")
         print(wake)
-        return 2
+        return oc_doorbell.normal_code(2, manager)
+    for note in notes:
+        print(note)
     if verdict == "unknown":
         print(f"❓ UNKNOWN after {took}: {who} · {text}. Nothing was resent"
               + (f" (its 💬 Q&A {qa} waits for the answer)" if qa else "") + f"; re-wait: {rewait}")
@@ -1262,13 +1273,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--wait-on", metavar="ID", help="what a not-yet line prints: wait again for the answer to the "
                                                     "question already sent (its receipt or msg_ id); sends nothing")
     a = ap.parse_args(argv)
+    asking = asker()
+    manager = asking.get("kind") == "manager" and not asking.get("fork")
     try:
-        return ask(a)
+        return ask(a, asking=asking)
     except Refused as e:
-        print(f"⛔ REFUSED: {e}. Nothing sent.")
+        deferred = manager and isinstance(e, BusyRefused)
+        print(f"⏳ question deferred: {e}. Nothing sent." if deferred else f"⛔ REFUSED: {e}. Nothing sent.")
         for line in e.after:
             print(line)
-        return EXIT_ATTENTION
+        return 0 if deferred else EXIT_ATTENTION
     except SeatError as e:
         print(str(e))
         return EXIT_UNKNOWN if e.exit_code in (EXIT_UNKNOWN, EXIT_NO_HOST) else EXIT_ATTENTION

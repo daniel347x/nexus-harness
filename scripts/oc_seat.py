@@ -218,12 +218,13 @@ host), never typed; its CC_CONTEXT_BINDING proves the call to the host.
                 tool_use with --fork-self, exactly this --title and the same --forklift kind. Claimed calls and entries
                 older than this process by ~10 min are skipped; an older match settles up to 5 s within the proof's
                 budget before the subagent guard checks the sidechain files. Every read error refuses loudly.
-                The call is the doorbell (exit 0 · 2 · 4 · 5 · 9 as `wait`): a quick fork worker's rings when it finishes,
+                The call is the doorbell: normal Manager outcomes end cleanly, led by the outcome and any re-arm.
+                Attention and UNKNOWN remain non-zero. A quick fork worker's rings when it finishes,
                 printing its final message whole up to 20,000 characters (a FORK BOOM is a quick fork worker titled
                 `Boom · ‹what›` whose job is the boom: Dan's hint or the conversation as its hint, each `oc.sh view …
                 --no-modal` output appended byte-exact to its result AP). A FORKLIFT's (a fork that prepares and
-                launches one program) rings once, when it is done: its program's launch, or at once, exit 4, when it
-                launched nothing (its final message says why). --doorbell program then watches exactly its quick
+                launches one program) rings once, when it is done: its program's launch, or its reported STEERED,
+                WAITING or ASK DAN route (exit 0). No Result or an unconfirmed launch stays exit 4. --doorbell program then watches exactly its quick
                 program's Conductor's first stop; a full program still rings at launch only. --doorbell none returns
                 after the start and rings nothing. The start (proof, ready wait, delivery; normally under 10 s) runs
                 before the waiter, inside the background task's 1 h ceiling. The Manager's process ending (a restart,
@@ -2245,7 +2246,7 @@ FORK_CALL_SETTLE_S = 5.0
 """An older (or undated) match settles this long, inside the proof's budget, for the retry's own entry to flush."""
 
 FORK_WAIT_MAX = 3000
-"""The one call's default --max: how long its doorbell watches before exit 2 and the exact re-arm."""
+"""The one call's default --max: seconds before a clean Manager still-running outcome and exact re-arm."""
 
 FORK_RESULT_TAIL = 20000
 """A fork's result is its final message: both bells print it whole up to this many characters."""
@@ -2345,7 +2346,7 @@ def drop_fork_receipt(receipt: str) -> None:
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Shared socketless Manager fork doctrine: preserve FORK native tool spelling row guidance fresh overlap routing and five bells; helpers try Go Ollama Command Code and Open Design before OpenRouter on outages only with the company-facing exception unchanged. A quick fork worker's Result and a forklift's receipt stay local with their AP-ID ROUTE and Worker lines; a pre-created receipt is filled not duplicated. Forklifts carry the job row live allocator seed step and one inline Dan-facing Purpose; only full programs get Board rows.,
+#   comment=Shared socketless fork doctrine retains native tools rows helpers overlap routing receipts allocator seed and Purpose duties; a reported STEERED WAITING or ASK DAN route is a clean outcome relayed in plain words. Results stay local and pre-created receipts are filled not duplicated; only full programs get Board rows.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
@@ -2527,8 +2528,8 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "Board row landed, every other Anchor Point you created, minor issues and the choices you made, or the steer "
         "receipt, named wait event or question for Dan. Then end with your final message, whole and under 20,000 "
         f"characters: its first line is the receipt's AP-ID{first} then that same report. The doorbell prints that message; "
-        "the Manager reads the receipt, as it reads a fork's result. STEERED, WAITING or ASK DAN with no launch rings "
-        "exit 4 normally; the Manager relays it in one line without redoing your reconnaissance."))
+        "the Manager reads the receipt, as it reads a fork's result. STEERED, WAITING or ASK DAN with no launch ends "
+        "cleanly; the Manager relays the outcome in one line without redoing your reconnaissance or discussing exit codes."))
 
 
 def fork_call_refusal(why: str, *, forklift: bool = False) -> SystemExit:
@@ -3561,9 +3562,10 @@ def wait_phase(sid: str) -> tuple[str, list[dict], str]:
 #   role=do_wait,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Native active/inbox/paged-idle wait and exit codes with own-spend and frozen fork accounting; an idle session still owning a running background shell is running (named once; one settle lap after it ends, to catch the resumed turn); one shared proxy read per lap; every return but done prints the one relay marker when it says something, never the relay list, and adds no wake.,
+#   comment=Native active/inbox/paged-idle wait with unchanged numeric codes own-spend frozen fork accounting and shell settle; optionally return the same snapshot's own final text to the fork doorbell. A Manager fork ending on an error interruption or no final result needs attention. One proxy read per lap and one relay marker on non-done returns; no wake.,
 # ]
-def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500) -> int:
+def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500,
+            result_text: list[str] | None = None) -> int:
     """Poll to idle, then report the session's own new turns. `after` > 0 (a follow-up via `resume`) skips the first
     `after` own turns, so only the follow-up's turns/cost/text are reported. Any cache account remains explicitly
     the original fork's first NEW call, derived before slicing, not a follow-up warmth claim.
@@ -3649,10 +3651,14 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
         if account_line:
             print(account_line)
         final = msg_text(asst[-1]).strip() if asst else ""
+        if result_text is not None:
+            result_text.append(final)
         if final:
             print("-" * 96)
             print(final[-tail:])
-        if meta.get("fork_source") == "manager" and (api_err or outcome_of(msgs) in ("failed", "interrupted")):
+        if meta.get("fork_source") == "manager" and (api_err or outcome_of(msgs) in ("failed", "interrupted") or not final):
+            if not final:
+                print(f"⚠️ needs attention: {sid} ended without a final Result.")
             return oc_backend.EXIT_ATTENTION
         return 0
     finally:
@@ -3665,20 +3671,28 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
 #   id=oc-seat@wait_any,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One wait for either backend: Claude wait or OpenCode do_wait with the same optional result tail (fork bells 20000, ordinary waits 1500), handover and backend outcome codes.,
+#   comment=One wait for either backend with unchanged numeric outcomes handover and optional tail; fork doorbells can collect the same observed final text without rereading live or inherited history.,
 # ]
-def wait_any(sid: str, max_s: int, superseded=None, tail: int | None = None) -> int:
+def wait_any(sid: str, max_s: int, superseded=None, tail: int | None = None,
+             result_text: list[str] | None = None) -> int:
     """Wait on either backend; an explicit tail overrides either waiter's ordinary 1500 default."""
+    extra = {"result_text": result_text} if result_text is not None else {}
     if oc_backend.is_claude_handle(sid):
         with claude_hints():
-            return oc_claude.wait(sid, max_s=max_s, superseded=superseded, **({"tail": tail} if tail is not None else {}))
-    return do_wait(sid, max_s, superseded=superseded, **({"tail": tail} if tail is not None else {}))
+            return oc_claude.wait(sid, max_s=max_s, superseded=superseded, **extra,
+                                  **({"tail": tail} if tail is not None else {}))
+    return do_wait(sid, max_s, superseded=superseded, **extra, **({"tail": tail} if tail is not None else {}))
 
 
 def rang(target: str, code: int, *, wait: str | None = None) -> int:
     """A wait that returned while `target` still runs (2 still running, 5 UNKNOWN) leaves the caller no doorbell:
     print the one wake line (oc_doorbell.seat_wake_line; `wait` = its re-arm arguments) and pass the code through."""
     if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
+        if code == oc_backend.EXIT_RUNNING:
+            headline = (f"⏳ still running: {target}; re-arm with `{oc_doorbell.SEAT} wait "
+                        f"{wait or f'{target} --max {oc_doorbell.WAKE_MAX}'}`.")
+            print(headline, flush=True)
+            code = oc_doorbell.Outcome(code, headline)
         print(oc_doorbell.seat_wake_line(target, oc_doorbell.WAIT_ENDED, wait=wait), flush=True)
     return code
 
@@ -3745,7 +3759,11 @@ def fork_doorbell(fork: str, *, max_s: int, caller) -> int:
     try:
         if bell and bell.refused:
             return oc_backend.EXIT_HANDED_OVER
-        code = wait_any(fork, max_s, bell.handed_over if bell else None, tail=FORK_RESULT_TAIL)
+        final: list[str] = []
+        code = wait_any(fork, max_s, bell.handed_over if bell else None, tail=FORK_RESULT_TAIL, result_text=final)
+        if code == 0 and not any(text.strip() for text in final):
+            print(f"⚠️ needs attention: {fork} ended without a final Result.", flush=True)
+            code = oc_backend.EXIT_ATTENTION
     finally:
         if bell:
             bell.disarm()
@@ -3801,15 +3819,15 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
 #   id=oc-seat@forklift_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Either runtime's forklift doorbell: wait under its Bell with 20000-character final output (its receipt's AP-ID first, as a fork's result); 2/5 print the one wake line with the exact rearm, recheck handover after every launch lookup. No or multiple ignited Conductors → 4; one → launched, 0. Missing backend evidence names the correct backend; an OpenCode forklift still works without Claude. Program mode moves to the quick Conductor's own Bell with remaining budget (its re-arms carry --tail 20000; a stop adds quick_result's result line), full programs ring only at launch; no registry or successor.,
+#   comment=Either runtime's two-phase forklift bell keeps raw wait codes exact re-arms remaining budget and handover checks. A successful own final report with STEERED WAITING or ASK DAN is a clean routing outcome; missing results failed waits unignited or multiple Conductors remain attention. Program mode watches only its own quick Conductor and prints its result; Manager CLI notification normalization is outside this owner.,
 # ]
 def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                   keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic) -> int:
     """The forklift's doorbell (UnitSpec [ap:MAUHDF] P6, with CF-02). `caller` is oc_doorbell.identify_caller's result:
     a Manager's waiter registers a Bell on the fork's target, then on the Conductor's (the exact string `wait` arms for
     its re-arm); None waits unregistered, as `wait` does. Whichever Bell is armed is disarmed in the end. Exit codes:
-    0 · 2 · 4 · 5 · 9 as `wait`'s; a forklift that ends without one running Conductor is 4, its final message saying
-    why. Default/None means launch; program alone watches a quick Conductor's first stop, with the remaining budget.
+    0 · 2 · 4 · 5 · 9 as `wait`'s; a successful STEERED, WAITING or ASK DAN final report is 0 even without a launch.
+    Missing results and unconfirmed launches stay 4. Program alone watches a quick Conductor's first stop.
     Both waits print FORK_RESULT_TAIL; after either lookup, re-check handover before announcements or phase 2."""
     t0 = clock()
     doorbell = doorbell or "launch"
@@ -3821,7 +3839,8 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             bell = _ring_on(fork, caller, keep_others=keep_others, force=force)
             if bell.refused:
                 return oc_backend.EXIT_HANDED_OVER
-        code = wait_any(fork, max_s, bell.handed_over if bell else None, tail=FORK_RESULT_TAIL)
+        final: list[str] = []
+        code = wait_any(fork, max_s, bell.handed_over if bell else None, tail=FORK_RESULT_TAIL, result_text=final)
         if code == oc_backend.EXIT_HANDED_OVER:
             return code
         if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
@@ -3832,11 +3851,24 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             if bell and (gone := bell.handed_over()):
                 print(gone, flush=True)
                 return oc_backend.EXIT_HANDED_OVER
-            print(oc_doorbell.seat_wake_line(fork, forklift_form, wait=rearm), flush=True)
+            outcome = rang(fork, code, wait=rearm)
             for c in running:
                 print(f"   its program is already running: {c['id']} · {c['root']} · "
                       f"{'quick' if c['quick'] else 'full'}; its own re-arm: `oc.sh seat wait {c['id']} --max {max_s} "
                       f"--tail {FORK_RESULT_TAIL}`", flush=True)
+            return outcome
+        # The final text comes from the wait's own native snapshot, never a copied prompt, log or old receipt stub.
+        report = final[-1].strip() if final else ""
+        route = re.search(r"(?m)^ROUTE:\s*(STEERED(?=\s|$)|WAITING(?=\s|$)|ASK DAN(?=\s|$))(.*)$", report)
+        if code == oc_backend.EXIT_DONE and route and re.match(r"^\[ap:[A-Z0-9]+\]", report, re.IGNORECASE):
+            if bell and (gone := bell.handed_over()):
+                print(gone, flush=True)
+                return oc_backend.EXIT_HANDED_OVER
+            label = {"STEERED": "steered", "WAITING": "waiting", "ASK DAN": "asking Dan"}[route[1]]
+            headline = f"🚜 forklift {label}: {route[2].strip() or report.splitlines()[0]} · {report.splitlines()[0]}"
+            print(headline, flush=True)
+            return oc_doorbell.Outcome(0, headline)
+        if code not in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION):
             return code
         try:
             found, opencode_unknown = launched_conductors(fork)
@@ -3851,6 +3883,9 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
         if bell and (gone := bell.handed_over()):
             print(gone, flush=True)
             return oc_backend.EXIT_HANDED_OVER
+        if code == oc_backend.EXIT_ATTENTION:
+            print(f"⚠️ needs attention: forklift {fork} ended without a successful Result.", flush=True)
+            return code
         where = "its final message above says why, its receipt's AP-ID first"
         ignited = [c for c in found if c["ignited"]]
         never = [c for c in found if not c["ignited"]]
@@ -3883,7 +3918,7 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
         print(f"🚀 launched: {cid} · {conductor['root']} · {'quick' if conductor['quick'] else 'full'}",
               flush=True)
         if doorbell == "launch":
-            return oc_backend.EXIT_DONE
+            return oc_doorbell.Outcome(0, f"🚜 forklift launched: {conductor['root']} · {cid}")
         if not conductor["quick"]:
             print("   a full program's doorbell rings at its launch only", flush=True)
             return oc_backend.EXIT_DONE
@@ -3910,7 +3945,7 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
 #   id=oc-seat@cmd_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat wait SID | --socket | --forklift SID`: same doorbells for both runtimes, launch or quick-Conductor stop; never forks. Tail on either backend defaults 1500, a Manager's wait and fork bells 20000. Manager waiters retain handover/claim semantics and exact rearm targets; ordinary callers wait unregistered. A stopped quick Conductor adds quick_result's result line; a return still running (2) or UNKNOWN (5) prints the one wake line with its exact background re-arm.,
+#   comment=Re-arm either runtime's SID socket or forklift bell without forking; preserve claims handover exact re-arms and final result tails. A proven Manager gets an outcome-first notification and clean running or handed-over exits; every other caller and internal wait keeps raw codes. Attention and UNKNOWN remain non-zero.,
 # ]
 def cmd_wait(a) -> int:
     """Re-arm either runtime's session/socket/forklift bell. --tail applies to either backend (default 1500, a
@@ -3930,6 +3965,12 @@ def cmd_wait(a) -> int:
     caller, note = oc_doorbell.identify_caller(f"Manager-Session-{manager_session()}")
     if note:
         print(note, flush=True)
+    return oc_doorbell.manager_notice(lambda: _wait_target(a, sid, claude, caller, forklift),
+                                      manager=caller is not None, target=a.socket or sid)
+
+
+def _wait_target(a, sid, claude, caller, forklift) -> int:
+    """The existing cmd_wait target dispatch, inside the Manager-only notification boundary."""
     if forklift:
         return forklift_wait(oc_claude.exact_id(sid) if claude else sid, doorbell=a.doorbell, max_s=a.max, caller=caller,
                              keep_others=a.keep_others, force=a.force)
@@ -4406,8 +4447,8 @@ def main() -> int:
     q.add_argument("--doorbell", choices=("none", "launch", "program"), help="with --fork-self: none rings nothing; "
                    "a quick fork worker otherwise rings when it finishes. With --forklift: launch (default), or "
                    "program to wait on its quick program's one Conductor's first stop (full: launch only)")
-    q.add_argument("--max", type=int, help=f"with the one-call --fork-self: how long its doorbell watches before exit 2 "
-                   f"and the exact re-arm (default {FORK_WAIT_MAX})")
+    q.add_argument("--max", type=int, help=f"with --fork-self: seconds before a clean still-running outcome and the "
+                    f"exact re-arm (default {FORK_WAIT_MAX}); the job runs on")
     q.add_argument("--allow-high-context", action="store_true", help="with the one-call --fork-self, for emergencies: "
                    f"fork even past the {MANAGER_FORK_ROOM * 100:.0f}%% context limit, with one line naming the "
                    "Manager's context")
@@ -4468,8 +4509,9 @@ def main() -> int:
     so = sub.add_parser("socket", help="every session ever started on one socket, busy or idle, newest first")
     so.add_argument("socket"); so.set_defaults(fn=cmd_socket)
     w = sub.add_parser("wait", help="wait for a session (ses_… or cc-…), or with --socket for the job on a socket (a "
-                       "Manager's manager-quick subagent included): 0 done · 2 still running · 5 UNKNOWN (never done) · "
-                       "9 a Manager's doorbell handed over; a cc- id or a socket also 4 needs attention")
+                       "Manager's manager-quick subagent included). Managers: clean outcomes for done, still running "
+                       "or handed over; read the first line. Other callers retain 0 done / 2 running / 9 handed over. "
+                       "4 needs attention and 5 UNKNOWN remain non-zero")
     w.add_argument("sid", nargs="?", help="the session id; omit it with --socket")
     w.add_argument("--socket", help="wait on the job whose socket this is (\"[ap:JOB]\"): its sessions by id, else its "
                    "note read every 90 s until a ## Result or PARTIAL lands")
@@ -4477,10 +4519,10 @@ def main() -> int:
     w.add_argument("--keep-others", action="store_true", help="a Manager's waiter: leave earlier Manager Sessions' "
                    "doorbells on this target running (default: close them)")
     w.add_argument("--force", action="store_true", help="a Manager's waiter: arm even though a newer Manager Session "
-                   "holds this doorbell (default: refused, exit 9)")
+                    "holds this doorbell (default: handed over, a clean Manager notification)")
     w.add_argument("--forklift", action="store_true", help="the sid is a forklift (cc-…): wait on it and ring at its "
                    "launch by default; program also watches its quick program's one Conductor's first stop; "
-                   "4 when it ends without one. Never "
+                    "a reported STEERED, WAITING or ASK DAN route ends cleanly; an unconfirmed launch needs attention. Never "
                    "forks: the re-arm of a forklift's doorbell")
     w.add_argument("--doorbell", choices=("launch", "program"), help="with --forklift: launch (default), or program "
                    "for a quick program's one Conductor's first stop (a full program still rings at launch)")
@@ -4535,6 +4577,14 @@ def main() -> int:
             raise SystemExit(str(e))
     try:
         with claude_hints():
+            if a.cmd == "quick" and a.fork_self:
+                return oc_doorbell.manager_notice(lambda: a.fn(a), manager=True, target=a.title or "the fork")
+            if a.cmd in ("quick", "fork", "dispatch", "resume") and not a.no_wait:
+                caller, note = oc_doorbell.identify_caller(f"Manager-Session-{manager_session()}")
+                if note:
+                    print(note, flush=True)
+                return oc_doorbell.manager_notice(lambda: a.fn(a), manager=caller is not None,
+                                                  target=getattr(a, "sid", None) or a.socket)
             return a.fn(a)
     except oc_backend.SeatError as e:
         return oc_backend.report(e)

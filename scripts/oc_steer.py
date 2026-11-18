@@ -747,7 +747,7 @@ def claude_quota(host, record) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with the target generation's account quota and exact receipts; only confirmed Conductor delivery supersedes a halted card. voice selects the caller or --allocator's fixed sender; forbidden --rules is refused before sending. A queue watch ending during a host gap reports UNKNOWN (exit 5), nothing sent, never a false worker failure. A sent steer prints the one wake line. manager carries its already-checked message header and record home.,
+#   comment=Steer with exact account receipts sender labels and existing admission; only confirmed Conductor delivery resumes a halted card. A queue deadline with a known busy target is a clean Manager notification but retains exit 2 for others; host-gap UNKNOWN stays 5 and nothing is sent. manager carries the target header and record home.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
@@ -874,9 +874,12 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
         if verdict == "wait":
             got = claude_queue(host, eid, deadline=deadline, manager=bool(manager))
             if got is None:
-                print(f"⏳ STILL MID-TURN after {args.max:.0f}s: NOTHING SENT. Run the same command again (or a longer "
-                      "--max).")
-                return 2
+                print(f"⏳ steer still waiting: {eid} is still mid-turn after {args.max:.0f} s. Nothing sent; "
+                      "re-arm with the same command in the background (or a longer --max).")
+                from oc_doorbell import normal_code
+                import oc_managers
+                notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
+                return normal_code(2, notifying)
             if got[0] == "unknown":
                 print(f"❓ UNKNOWN after {args.max:.0f}s: the Claude host is unavailable at the deadline, so its current turn could not be "
                       f"read ({got[1]}). NOTHING SENT: the message was never handed to the host. Run the same command "

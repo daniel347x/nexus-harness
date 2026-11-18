@@ -1048,8 +1048,24 @@ def test_a_managers_foreground_wait_stops_early_and_says_background(world, capsy
     with pytest.raises(SystemExit) as raised:
         V.main(["-v", "AAAAAA", "--hint", "What now?", "--wait", "540"])
     line = next(line for line in capsys.readouterr().out.splitlines() if "--wait-on run-1" in line)
-    assert raised.value.code == 2 and asked == [540] and waited == [30]
+    assert raised.value.code == 0 and asked == [540] and waited == [30]
     assert "--wait-on run-1 --wait 3000` with Bash run_in_background: true" in line and "stops at 30 s" in line
+
+
+def test_a_managers_background_wait_and_rewait_are_clean_but_machine_pending_stays_2(world, capsys, monkeypatch):
+    populated(world)
+    monkeypatch.setattr(R, "observe", _pending_then_ready([]))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: pending)
+    monkeypatch.setattr(N, "manager_call", lambda *a, **k: {"runtime": "claude", "foreground": False})
+    monkeypatch.setattr(R, "find_run", lambda run_id, **kw: {"runId": run_id, "program": "program-uuid",
+                                                            "target": "AAAAAA", "hint": "What now?"})
+    for argv in (["-v", "AAAAAA", "--hint", "What now?", "--wait", "0"], ["--wait-on", "run-1", "--wait", "0"]):
+        monkeypatch.setattr(R, "observe", _pending_then_ready([]))
+        with pytest.raises(SystemExit) as raised:
+            V.main(argv)
+        out = capsys.readouterr().out
+        assert raised.value.code == 0 and out.startswith("⏳ Still building")
+        assert "--wait-on run-1 --wait 3000" in out and "exit 2 again" not in out
 
 
 def test_json_callers_are_never_checked_for_a_manager(world, capsys, monkeypatch):

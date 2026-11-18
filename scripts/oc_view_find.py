@@ -740,8 +740,8 @@ def wait_on_line(run, seconds, manager: dict | None = None) -> str:
 
 
 def finish(run, wait, *, reused=False) -> int:
-    """Wait for a searching run, collect and print it; exit 0 answered, 2 still searching, 1 failed. A Manager's own
-    foreground wait stops at oc_view_now.MANAGER_FOREGROUND_S, and its line says to wait again in the background."""
+    """Wait and collect: raw 0 answered / 2 searching / 1 failed; a proven Manager's pending notification is clean.
+    Its foreground wait still stops at MANAGER_FOREGROUND_S and prints the exact background re-arm."""
     if run.get("state") not in TERMINAL and not run.get("sessionId"):
         run = save_run(run, state="failed", finishedAt=time.time(), error="The search stopped before its finder started.")
     if run.get("state") not in TERMINAL:
@@ -752,7 +752,8 @@ def finish(run, wait, *, reused=False) -> int:
         code = wait_seat(run, wait)
         if code == 2:
             print(wait_on_line(run, wait, manager))
-            return 2
+            from oc_doorbell import normal_code
+            return normal_code(2, manager is not None)
         run = collect(run) if code == 0 else save_run(
             run, state="failed", finishedAt=time.time(),
             error=f"The finder could not be collected (seat wait exit {code}); its socket {run.get('socket')} and log {run.get('logPath')}.")
@@ -768,7 +769,7 @@ def finish(run, wait, *, reused=False) -> int:
 #   id=oc-view-find@run_find,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The --find entry point: one normalized question, the finder choice (--find-agent, OC_VIEW_FIND_AGENT, quick-ds41go-flash; the no-Chinese rule) and --since make one key; the same key answered within the hour is shown again and one still searching is joined, else start_find runs; waits --wait seconds (default 540; a Manager's own foreground wait stops at 30 s) and prints zero, one or a few NOW-like matches with the commands to look closer; --wait-on find-… resumes a wait; exit 2 prints one --wait-on line (a Manager's: wait again in the background).,
+#   comment=Find reuses joins or starts one keyed search and prints matches or its exact wait-on re-arm; a proven Manager's pending notification ends cleanly while other callers retain exit 2 and real search errors stay non-zero. Finder choice no-Chinese scope and foreground wait cap remain unchanged.,
 # ]
 def run_find(args) -> int:
     """`oc.sh view --find QUESTION` (or `--wait-on find-…`): reuse, join or start one search, then wait and print."""

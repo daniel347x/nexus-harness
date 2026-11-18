@@ -1113,11 +1113,11 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`wait cc-…` keeps fast observations and handover checks inside its own max, gap UNKNOWN never done, with generation account/receipt/fork evidence and one pipe-fallback warning per watch; no hidden required wait or relabelling from a later binary proof.,
+#   comment=Native wait retains raw running attention UNKNOWN and handover codes with bounded fast observations and generation evidence. Fork doorbells can collect the same snapshot's final text; a Manager fork with no final Result needs attention. Manager CLI notification exits are normalized outside this wait.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
-         poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
-         superseded: Callable[[], str | None] | None = None) -> int:
+          poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
+          superseded: Callable[[], str | None] | None = None, result_text: list[str] | None = None) -> int:
     """Observe until done / attention, or until max_s; exit codes as above. A host that cannot be reached is UNKNOWN,
     observed again until max_s (a restarting host reconciles its records), never "done". `superseded` (a Manager's
     doorbell, oc_doorbell) returns the handed-over line once a newer Manager has taken it: printed, exit 9.
@@ -1153,6 +1153,12 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             channel_notice = notice
         if phase == "done":
             result = last_result(receipt)
+            final = str((wake_result(record) or result or {}).get("result") or "").strip()
+            if result_text is not None:
+                result_text.append(final)
+            if (record.get("labels") or {}).get("fork_source") == "manager" and not final:
+                out(f"⚠️ needs attention: {eid} ended without a final Result.")
+                return EXIT_ATTENTION
             out(f"✅ {eid} done · {describe(record)} · socket {record.get('socket') or '—'} · generation "
                 f"{record.get('generation')} · Max subscription (no per-call charge)")
             out("   " + _quota(host, record))
@@ -1636,7 +1642,19 @@ def _rang(eid: str, code: int) -> int:
     """A return that leaves `eid` running (2 still running, 5 UNKNOWN): the one wake line, the code passed through."""
     if code in (EXIT_RUNNING, EXIT_UNKNOWN):
         print(oc_doorbell.seat_wake_line(eid, oc_doorbell.WAIT_ENDED))
+    if code == EXIT_RUNNING:
+        return oc_doorbell.Outcome(code, f"⏳ still running: {eid}; re-arm with "
+                                  f"`{oc_doorbell.SEAT} wait {eid} --max {oc_doorbell.WAKE_MAX}`.")
     return code
+
+
+def _cli_wait(eid: str, maximum: float) -> int:
+    """Normalize a proven Manager's notification only; native wait() and admission exceptions keep raw codes."""
+    caller, note = oc_doorbell.identify_caller("Manager doorbell")
+    if note:
+        print(note)
+    return oc_doorbell.manager_notice(lambda: _rang(eid, wait(eid, max_s=maximum)),
+                                      manager=caller is not None, target=eid)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1686,13 +1704,13 @@ def main(argv: list[str] | None = None) -> int:
             if a.no_wait:
                 print(oc_doorbell.seat_wake_line(res["execution_id"], oc_doorbell.NO_NOTICE))
                 return EXIT_DONE
-            return _rang(res["execution_id"], wait(res["execution_id"], max_s=a.max))
+            return _cli_wait(res["execution_id"], a.max)
         if a.cmd == "status":
             s_ = status(a.id)
             print(json.dumps({k: v for k, v in s_.items() if k != "record"}, indent=2, default=str))
             return EXIT_DONE
         if a.cmd == "wait":
-            return _rang(a.id, wait(a.id, max_s=a.max))
+            return _cli_wait(a.id, a.max)
         if a.cmd == "info":
             info(a.id, tail=a.tail)
             return EXIT_DONE
@@ -1701,7 +1719,7 @@ def main(argv: list[str] | None = None) -> int:
             if a.no_wait:
                 print(oc_doorbell.seat_wake_line(res["execution_id"], oc_doorbell.NO_NOTICE))
                 return EXIT_DONE
-            return _rang(res["execution_id"], wait(res["execution_id"], max_s=a.max))
+            return _cli_wait(res["execution_id"], a.max)
         if a.cmd == "socket":
             rows = sessions_on_socket(a.socket)
             if not rows:

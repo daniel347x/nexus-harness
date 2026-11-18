@@ -85,7 +85,7 @@ def test_a_newer_manager_closes_an_earlier_managers_waiter(sleeper):
     new = D.arm("ses_T", caller(193, 200))
     assert not new.refused and "closed Manager-Session-192" in new.lines[0] and str(sleeper.pid) in new.lines[0]
     line = old.handed_over()
-    assert "HANDED OVER to Manager-Session-193" in line and "write nothing" in line and "exit 9" in line
+    assert "HANDED OVER to Manager-Session-193" in line and "write nothing" in line and "exit 9" not in line
     assert new.handed_over() is None
 
 
@@ -209,7 +209,8 @@ def test_a_manager_wait_registers_closes_and_is_refused(tmp_path, monkeypatch, s
     assert [w["pid"] for w in D._load(D._path(rec["execution_id"]))["waiters"]] == []   # disarmed on exit
     monkeypatch.setattr(oc_seat.oc_doorbell, "identify_caller", lambda label, *a, **k: (caller(192, 100), None))
     code, out = cli(monkeypatch, "wait", rec["execution_id"])
-    assert code == 9 and "HANDED OVER to Manager-Session-193" in out and "ALL DONE" not in out
+    assert code == 0 and out.startswith("🔕 doorbell on") and "HANDED OVER to Manager-Session-193" in out
+    assert "ALL DONE" not in out
     code, out = cli(monkeypatch, "wait", rec["execution_id"], "--force")
     assert code == 0 and "ALL DONE" in out
 
@@ -237,6 +238,54 @@ def test_the_claude_identity_read_waits_out_a_host_restart(monkeypatch):
 
 
 # ------------------------------------------------------------------------------------ the wake line
+
+@pytest.mark.parametrize("manager", [False, True])
+@pytest.mark.parametrize("code", [0, 2, 4, 5, 9])
+@pytest.mark.parametrize("socket", [False, True])
+def test_manager_notifications_are_clean_but_internal_wait_codes_stay_numeric(monkeypatch, capsys, manager, code, socket):
+    """A task notification is not the internal control protocol: only running and handed-over Manager calls change."""
+    monkeypatch.setattr(D, "identify_caller", lambda *_: (caller(193, 200) if manager else None, None))
+    monkeypatch.setattr(oc_seat, "resolve_sid", lambda sid: sid)
+    monkeypatch.setattr(oc_seat, "quick_result", lambda *_: None)
+
+    def observe(*args, **kwargs):
+        print("Observation details.")
+        if code == 9:
+            print("🔕 doorbell on the job HANDED OVER to Manager-Session-194")
+        return code
+
+    monkeypatch.setattr(oc_seat, "do_wait", observe)
+    monkeypatch.setattr(oc_seat, "socket_wait", observe)
+    monkeypatch.setattr(oc_seat.oc_socket_wait, "canonical", lambda value: value)
+    args = ["wait", "--socket", "[ap:JOB]"] if socket else ["wait", "ses_W"]
+    monkeypatch.setattr("sys.argv", ["oc_seat.py", *args, "--max", "0"])
+    assert oc_seat.main() == (0 if manager and code in (2, 9) else code)
+    out = capsys.readouterr().out
+    if manager and code == 2:
+        assert out.startswith("⏳ still running:") and "re-arm with `bash " in out
+        assert "exit 2" not in out and "failed" not in out and "failure" not in out
+    if manager and code == 9:
+        assert out.startswith("🔕 doorbell on the job HANDED OVER")
+        assert "re-arm" not in out
+
+
+def test_manager_notice_keeps_real_errors_and_their_output(capsys):
+    def broken():
+        print("The launch was refused. Nothing started.")
+        raise SystemExit(7)
+    with pytest.raises(SystemExit) as raised:
+        D.manager_notice(broken, manager=True, target="the fork")
+    assert raised.value.code == 7 and "Nothing started" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("manager", [False, True])
+@pytest.mark.parametrize("code", [2, 4, 5])
+def test_claude_cli_notification_does_not_change_the_native_wait(monkeypatch, capsys, manager, code):
+    monkeypatch.setattr(D, "identify_caller", lambda *_: (caller(193, 200) if manager else None, None))
+    monkeypatch.setattr(oc_claude, "wait", lambda *a, **k: code)
+    assert oc_claude.main(["wait", EID, "--max", "0"]) == (0 if manager and code == 2 else code)
+    if manager and code == 2:
+        assert capsys.readouterr().out.startswith("⏳ still running:")
 
 def test_the_wake_line_says_nothing_will_wake_you_and_names_the_background_form_for_each_runtime():
     claude = D.seat_wake_line("ses_W", D.NO_NOTICE, runtime="claude")

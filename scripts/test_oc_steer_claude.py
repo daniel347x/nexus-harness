@@ -267,7 +267,18 @@ def test_queue_gives_up_at_max_with_exit_2_and_nothing_sent(steer_env):
     _, rec = conductor(steer_env)
     rec.update(native_session_state="running", primary_turn_open=True)
     code, out = steer(steer_env, queue=True, max=0.0)
-    assert code == 2 and steer_env.host.sent == [] and "NOTHING SENT" in out
+    assert code == 2 and steer_env.host.sent == [] and "Nothing sent" in out
+
+
+@pytest.mark.parametrize("kind,expected", [("manager", 0), ("conductor", 2), ("worker", 2)])
+def test_queue_deadline_is_clean_only_for_a_manager_notification(steer_env, monkeypatch, kind, expected):
+    _eid, rec = conductor(steer_env)
+    rec.update(primary_turn_open=True, native_session_state="running")
+    monkeypatch.setattr(oc_steer, "identify", lambda: {"kind": kind, "conversation": "cc-caller", "program": PROG,
+                                                     "label": "The caller"})
+    code, out = steer(steer_env, queue=True, max=0, rules=False, asks=True)
+    assert code == expected and not steer_env.host.sent
+    assert "⏳ steer still waiting:" in out and "Nothing sent" in out
 
 
 def test_a_turn_that_starts_between_look_and_send_is_never_delivered_twice(steer_env):

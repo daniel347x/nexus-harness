@@ -895,7 +895,7 @@ class FakeBell:
 def test_a_native_quick_forks_doorbell_waits_with_the_full_20000_tail(monkeypatch, capsys, code):
     waits, log = [], []
 
-    def wait(sid, max_s, superseded=None, tail=None):
+    def wait(sid, max_s, superseded=None, tail=None, result_text=None):
         waits.append((sid, max_s, superseded, tail))
         return code
     monkeypatch.setattr(oc_seat, "wait_any", wait)
