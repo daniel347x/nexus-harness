@@ -347,3 +347,98 @@ def test_long_login_explanations_cannot_displace_the_approved_commands(notices, 
     assert "bash scripts/oc.sh chatgpt_accounts use work --json --timeout 10 --probe-timeout 60" in sent[0]["text"]
     assert "bash scripts/oc.sh claude_accounts use third --json" in sent[0]["text"]
     assert str(path) in sent[0]["text"]
+
+
+@pytest.fixture
+def row63(notices, tmp_path):
+    """The 01:00Z conversation view balance is history, not a live seat."""
+    _, sent = notices
+    key, account = "[ap:6MU3WV]", "claude:personal"
+    window = {"id": account + "/weekly", "account": account, "pool": "claude",
+              "kind": "weekly", "scope": "account"}
+    seat = {"agent": "conductor", "seat": "claude-opus-5-5@xhigh", "q": 1}
+    program = {
+        "key": key, "program": key, "words": "conversation view",
+        "ladders": {"conductor": {"roles": ["Conductor"], "seats": [
+            {**seat, "routes": [{"agent": "conductor", "pool": "claude"}]}]}},
+        "current": {"seats": {"conductor": seat}, "logins": {"claude": "personal"}},
+        "overhead_seat_hours_per_hour": {"conductor": 1},
+        "rule": {
+            "overhead_balances": [{"window": window["id"], "account": account,
+                                   "balance_hours": -20.31405374840186, "bucket_hours": 24}],
+            "overhead_overruns": [{"window": window["id"], "account": account,
+                                   "pool": "claude", "seats": [seat["seat"]]}]}}
+    problem = {"programs": [program], "windows": [window]}
+    state = loop.initial_state()
+    state["programs"][key] = {"overhead_seats": {window["id"]: [seat["seat"]]}}
+    record = {"look": 1794963640.201476, "actions": [],
+              "allocation": {"mode": "dry_run", "needs_you": [], "notes": [],
+                             "programs": [{"key": key, "lines": 2}]}}
+    return record, tmp_path / "row63.json", problem, state, sent
+
+
+def run_row63_notice(row63, monkeypatch, sessions):
+    """Inject the look envelope through the production caller's notice seam."""
+    record, path, problem, state, sent = row63
+    import inspect
+    # The base owner has no running input. This lets the same fixture prove red
+    # on that owner rather than failing only because its signature changed.
+    options = {}
+    if "running" in inspect.signature(loop.perform_overhead_notices).parameters:
+        options = {"running": {"sessions": sessions}, "state": state,
+                   "compiled_roots": {problem["programs"][0]["key"]:
+                                      problem["programs"][0]["program"]}}
+    before = copy.deepcopy(problem)
+    decisions = copy.deepcopy(record["allocation"]["programs"])
+    loop.perform_overhead_notices(record, path, problem, [], {}, **options)
+    loop.flush_manager_notices(record, path, state)
+    assert problem == before
+    assert record["allocation"]["programs"] == decisions
+    margin = record["manager_notice_margins"]["manager:overhead:[ap:6MU3WV]:claude:personal"]
+    assert margin["new"] == pytest.approx(20.31405374840186 / 24)
+    return record, sent
+
+
+@pytest.mark.parametrize("sessions", [[], [{"program": "another program"}], [{"program": None}]])
+def test_row63_no_live_session_has_no_overrun_line_or_notice(row63, monkeypatch, sessions):
+    record, sent = run_row63_notice(row63, monkeypatch, sessions)
+    assert record["allocation"]["needs_you"] == []
+    assert record["overhead_comparisons"] == {}
+    assert not record.get("manager_recommendations") and sent == []
+
+
+@pytest.mark.parametrize("identity", ["key", "compiled root", "started root"])
+def test_row63_live_conductor_keeps_the_existing_line_and_notice(row63, monkeypatch, identity):
+    record, _, problem, state, _ = row63
+    program = problem["programs"][0]
+    if identity == "compiled root":
+        program["program"] = "[ap:COMPILED]"
+        root = program["program"]
+    elif identity == "started root":
+        state["programs"][program["key"]]["started_root"] = "[ap:STARTED]"
+        root = "[ap:STARTED]"
+    else:
+        root = program["key"]
+    record, sent = run_row63_notice(row63, monkeypatch, [
+        {"program": root, "role": "Conductor", "pool": "claude:personal"}])
+    line = ("conversation view: claude:personal Conductor claude-opus-5-5@xhigh "
+            "overruns its bucket with line-independent spend; no implementer line is cut for it; "
+            "the Manager can move that Conductor seat")
+    assert record["allocation"]["needs_you"] == [line]
+    assert len(sent) == 1 and line + "." in sent[0]["text"]
+    assert sent[0]["changes"] == {
+        "new": ["manager:overhead:[ap:6MU3WV]:claude:personal"],
+        "changed": [], "cleared": []}
+
+
+@pytest.mark.parametrize("current", ["no current seat", "another account"])
+def test_row63_live_program_cannot_recommend_its_history_seat(row63, monkeypatch, current):
+    program = row63[2]["programs"][0]
+    if current == "no current seat":
+        program["current"]["seats"] = {}
+    else:
+        program["current"]["logins"]["claude"] = "third"
+    record, sent = run_row63_notice(row63, monkeypatch, [
+        {"program": program["key"], "role": "implementer"}])
+    assert record["allocation"]["needs_you"] == []
+    assert not record.get("manager_recommendations") and sent == []

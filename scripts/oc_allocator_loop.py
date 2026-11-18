@@ -918,7 +918,7 @@ def unfilled(w, now, threshold):
 
 
 def overrun_seats(p, window, windows, saved):
-    """Name today's independent seat; history is only an unobserved fallback."""
+    """Name current independent seats, falling back only to supplied history."""
     current = {seat["seat"] for ladder, chosen, block, roles in allocation_groups(p, p["current"])
                if any(independent_call(p, {"role": role})[0] for role in roles)
                for seat in (chosen if isinstance(chosen, list) else [chosen])
@@ -3613,15 +3613,23 @@ def login_notice(record, path, action, known_ids, history=()):
     known_ids.add(ident)
 
 
+def program_has_live_session(key, compiled_root, saved, running):
+    """Share the exposure writer's key, compiled-root and started-root test."""
+    roots = {key, compiled_root, saved.get("started_root")}
+    return any(session.get("program") and session.get("program") in roots
+               for session in running.get("sessions", []))
+
+
 # @beacon[
 #   id=oc-allocator-loop@perform_overhead_notices,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps Conductor overrun facts current and publishes signed margins against the existing one-day credit bucket for the shared hysteretic Manager batch.,
+#   comment=Publishes every historical balance margin but recommends only live programs with a current independent seat on the overrun account; the shared batch keeps its existing hysteresis and delivery.,
 # ]
-def perform_overhead_notices(record, path, problem, history, last):
-    """Explain fixed spend every look; the shared batch owns delivery deduplication."""
+def perform_overhead_notices(record, path, problem, history, last, *, running, state, compiled_roots):
+    """Keep history visible; recommend moving only a live program's current seat."""
     comparisons = record["overhead_comparisons"] = {}
+    windows = {w["id"]: w for w in problem["windows"]}
     for p in problem["programs"]:
         balances = {}
         for balance in p["rule"].get("overhead_balances", []):
@@ -3633,10 +3641,18 @@ def perform_overhead_notices(record, path, problem, history, last):
             record.setdefault("manager_notice_margins", {})[key] = {
                 "new": max(-value for value in fractions), "clear": min(fractions),
                 "basis": "fraction of the one-day credit bucket since the allocation baseline"}
+        if not program_has_live_session(
+                p["key"], compiled_roots.get(p["key"]), state["programs"].get(p["key"], {}), running):
+            continue
         causes = {}
         for cause in p["rule"].get("overhead_overruns", []):
+            # The rule keeps its history fallback and canonical decision inputs.
+            # An empty history asks the same projection for current seats only.
+            seats = overrun_seats(p, windows[cause["window"]], problem["windows"], {})
+            if not seats:
+                continue
             combined = causes.setdefault(cause["account"], {**cause, "seats": []})
-            combined["seats"] = sorted(set(combined["seats"]) | set(cause["seats"]))
+            combined["seats"] = sorted(set(combined["seats"]) | set(seats))
         for cause in causes.values():
             key = "manager:overhead:" + p["key"] + ":" + cause["account"]
             signature = {"seats": sorted(cause["seats"]), "mode": record["allocation"]["mode"]}
@@ -4365,7 +4381,7 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Preserves the look joins rules caps and zero-inclusive exposure while recording reader build and solve wall timings in a separate look-record field outside every decision hash and notice.,
+#   comment=Preserves joins decisions timings and zero-inclusive exposure while sharing its live identity test with current-seat-only overrun notices outside canonical decision inputs.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
     """Commit spend and structured Extras with actionable starts and local forced changes.
@@ -4379,6 +4395,8 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     final proposed lines and a live session of any role matched by key, compiled
     root or saved started root, exactly as observe does; no sidecar is written.
     Diagnostic timings live only on the look record, never its canonical inputs.
+    Overrun notices share that live identity test and require a current seat on
+    the account; historical balances and every rule input remain unchanged.
     """
     state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
     timings = {"basis": "Wall seconds; nested and concurrent intervals overlap, with no per-thread CPU claim.",
@@ -4475,7 +4493,9 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     enforce_seat_caps(problem, allocation, preferred=preferred, fresh_logins=fresh_logins)
     perform_login_switches(record, path, problem, running, state, history, last, fresh_logins,
                           hard_accounts, crash=crash)
-    perform_overhead_notices(record, path, problem, history, last)
+    compiled_roots = {p["key"]: p.get("program") for p in programs["programs"]}
+    perform_overhead_notices(record, path, problem, history, last, running=running,
+                             state=state, compiled_roots=compiled_roots)
     flush_manager_notices(record, path, state, history, crash=crash)
     for row in allocation["programs"]:
         p = next(p for p in problem["programs"] if p["key"] == row["key"])
@@ -4623,15 +4643,12 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     if crash:
         crash("before_state")
     final_rows = {row["key"]: row for row in allocation["programs"]}
-    compiled_roots = {p["key"]: p.get("program") for p in programs["programs"]}
     for p in problem["programs"]:
         if "demand" not in p:
             continue
         saved = state["programs"][p["key"]]
         row = final_rows[p["key"]]
-        roots = {p["key"], compiled_roots.get(p["key"]), saved.get("started_root")}
-        live = any(session.get("program") and session.get("program") in roots
-                   for session in running.get("sessions", []))
+        live = program_has_live_session(p["key"], compiled_roots.get(p["key"]), saved, running)
         lines = row["lines"] if row["state"] in {"running", "starting"} and live else 0
         timeline = saved.setdefault("demand_exposure", [])
         timeline.append([now, lines])

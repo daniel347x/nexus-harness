@@ -2457,6 +2457,9 @@ def ruling3_fixture(fixture, conductor_spend=6):
         w["id"]: {"mean": .001, "p90": .001, "label": "measured"}}
     saved = state["programs"][compiled["key"]]
     saved["seats"]["conductor"] = {**seats[0]}
+    fixture["running"]["sessions"].append(
+        {"sid": "live-ruling3-conductor", "program": compiled["key"], "role": "Conductor",
+         "pool": w["account"]})
     saved.update(credit_hours={w["id"]: -8}, credit_units={w["id"]: -8},
                  credit_rates={w["id"]: 1}, credit_at_last_change={w["id"]: 0},
                  cap_spend={w["id"]: 8})
@@ -2532,10 +2535,18 @@ def test_ruling3_manager_notice_is_sessionless_once_per_changed_overrun(fixture,
     assert len(calls) == 1
     changed = copy.deepcopy(first["problem"])
     changed["programs"][0]["rule"]["overhead_overruns"][0]["seats"] = ["claude-fable-5-2@max"]
+    # The changed recommendation must name a current seat, not a retired one.
+    changed["programs"][0]["current"]["seats"]["conductor"] = {
+        "agent": "fable52-max", "seat": "claude-fable-5-2@max"}
+    changed["programs"][0]["ladders"]["conductor"]["seats"] = [
+        copy.deepcopy(changed["programs"][0]["ladders"]["implementers"]["seats"][1])]
     next_notice = {"look": fixture["now"] + 900, "actions": [],
                    "allocation": {"mode": mode, "needs_you": []}}
     loop.perform_overhead_notices(next_notice, tmp_path / "changed-notice.json", changed,
-                                 loop.attempted_actions(tmp_path), loop.latest_record(tmp_path, state))
+                                 loop.attempted_actions(tmp_path), loop.latest_record(tmp_path, state),
+                                 running=fixture["running"], state=state,
+                                 compiled_roots={p["key"]: p.get("program")
+                                                 for p in fixture["programs"]["programs"]})
     flush_settled_notices(next_notice, tmp_path / "changed-notice.json", state,
                                loop.attempted_actions(tmp_path))
     assert len(calls) == 2 and "claude-fable-5-2@max" in calls[-1][1]
@@ -2601,6 +2612,9 @@ def notice17_fixture(fixture):
     first["words"] = "seat allocator"
     second = duplicate_program(fixture, "[ap:DAEMON]")
     second["words"] = "Daemon fixes"
+    fixture["running"]["sessions"].append(
+        {"sid": "live-notice17-daemon", "program": second["key"], "role": "Conductor",
+         "pool": weekly["account"]})
     state["programs"][second["key"]] = copy.deepcopy(state["programs"][first["key"]])
     fixture["prices"]["overhead_history"] += [
         {**call, "id": call["id"] + "-daemon", "program": second["key"]}
