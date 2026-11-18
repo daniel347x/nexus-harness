@@ -741,9 +741,11 @@
       check('→ Send with words said meanwhile: not sent; they follow the draft in its box, the status saying why',sent.length===s1&&box().value==='Hold it.\n\n---\n\nand one more thing'&&/^RA&B → Send did not send: you spoke while it ran/.test(status())&&$('.opc-note-save').textContent==='Send · 1');
       R.close();wipe();
       s1=sent.length;n=await startSend('both');type('these words');w=await toWriter(n,'Both.');R.close();blocks(M+'\n### One\nFirst.\n'+DM+'\nA.\n'+M+'\n### Two\nSecond.\n'+DM+'\nB.');await sleep(15);
-      check('→ Send closed with words said meanwhile, several blocks: not sent; the pills wait for the tap, his words held',sent.length===s1&&storedH().pills.length===2&&storedH().holding?.text==='these words'&&storedH().holding.pick.length===2&&chip().dataset.mark==='waiting');
-      R.open(turnK);
-      check('… reopened: the pills pulse for his tap, his words in the box, the status saying why',$$('.opc-reply-pill').every(c=>c.dataset.pick==='true')&&box().value==='these words'&&/you spoke while it ran/.test(status()));
+      check('→ Send closed with words said meanwhile, several blocks: not sent; the pills wait for the tap, his words held',sent.length===s1&&storedH().pills.length===2&&storedH().holding?.text==='these words'&&storedH().holding.pick.length===2&&chip().dataset.mark==='waiting'&&
+        /you spoke while it ran/.test(lastToast()?.textContent||''));
+      chip().click();
+      check('… reopened by its ↩ chip: the pills pulse for his tap, his words in the box, the status saying why, and its note over the page gone (it lay over the pills on the phone)',$$('.opc-reply-pill').every(c=>c.dataset.pick==='true')&&box().value==='these words'&&/you spoke while it ran/.test(status())&&
+        ![...document.querySelectorAll('.opc-note-toast')].some(t=>/you spoke while it ran/.test(t.textContent)));
       R.close();wipe();
       // A stop or a failure with the view closed: nothing sent, his words back in the instruction, said over the page.
       for(const how of ['Refine fails','writer fails']){

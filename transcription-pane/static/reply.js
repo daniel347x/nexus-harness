@@ -254,11 +254,14 @@
   }
   // How a chain that runs on with the view closed ends (blocks landed, RA&B → Send sent or stopped, a failure): on the status line while this
   // reply is on screen; otherwise kept with the reply (r.said: its ↩ chip carries a mark, and the status line says it on reopening) and said
-  // once over the page, with Open.
+  // once over the page, with Open. That note is the reply's (notes, page memory): its view takes it over when it opens (show), so a note
+  // still up never lies over the reopened view's pills, ? and ✕ on the phone, where a tap meant for a pill landed on it instead (303).
+  const notes = new Map();
   function away(r, text, error = false) {
     if (view?.reply === r) return say(r, text, error);
     r.said = { text, error: !!error }; save(r);
-    engine().notify('Reply · ' + turnName(r) + ': ' + text, { error: !!error, reopen: () => show(r) });
+    const note = engine().notify('Reply · ' + turnName(r) + ': ' + text, { error: !!error, reopen: () => show(r) });
+    if (note) notes.set(r.key, [...(notes.get(r.key) || []), note]);
   }
   function turnName(r) {
     const t = r.turn, when = clock(t.time);
@@ -800,7 +803,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens one turn's reply from its stamped star key/ref without starring it: assistant user or call with its tool name; existing pills else an empty instruction. show keeps one textarea through all three phases with the real message beside it on desktop or above it on the phone. The phone uses note-editor textEntry's shared ⌨ at the box's lower right only while the keyboard is down with trusted-lift end-caret focus; desktop keeps its textarea. RA&B opens four Refine/After --- by Short/Full choices, each row ending in its → Send (the same chain, then Send when every block has a draft; its tap closes the view at once once the Refine has started, the chain carrying on as after ✕), and then shows the shared holding box under the instruction's one-line stub (hold); direct ✍️ Short or Full opens it at the writer's start, blank allowed. Phase 3 RA&S keeps its two choices for all ticked unrefined pills. Running Cancel acts without a menu. Reopened while its chain still runs, the stub and its control are back; blocks that came meanwhile wait on their stored sheet, and what the chain said is said. A holding box no chain on this page runs (a reload) pours back into the instruction, said, unless its blocks already wait on the sheet or as pills for his tap. Focus is inside the opening tap. Escape closes help, picker (cancelPicker) or menu before the view keeping words; desktop returns the main box its unchanged draft/caret. Send shortcuts belong to this view and keep starting Short, waiting while the holding box is up; Alt+R is its Refine.,
+  //   comment=Opens one turn's reply from its stamped star key/ref without starring it: assistant user or call with its tool name; existing pills else an empty instruction. show keeps one textarea through all three phases with the real message beside it on desktop or above it on the phone. The phone uses note-editor textEntry's shared ⌨ at the box's lower right only while the keyboard is down with trusted-lift end-caret focus; desktop keeps its textarea. RA&B opens four Refine/After --- by Short/Full choices, each row ending in its → Send (the same chain, then Send when every block has a draft; its tap closes the view at once once the Refine has started, the chain carrying on as after ✕), and then shows the shared holding box under the instruction's one-line stub (hold); direct ✍️ Short or Full opens it at the writer's start, blank allowed. Phase 3 RA&S keeps its two choices for all ticked unrefined pills. Running Cancel acts without a menu. Reopened while its chain still runs, the stub and its control are back; blocks that came meanwhile wait on their stored sheet, and what the chain said is said on the status line, its notes over the page (away) taken down, so none lies over the reopened view's pills. A holding box no chain on this page runs (a reload) pours back into the instruction, said, unless its blocks already wait on the sheet or as pills for his tap. Focus is inside the opening tap. Escape closes help, picker (cancelPicker) or menu before the view keeping words; desktop returns the main box its unchanged draft/caret. Send shortcuts belong to this view and keep starting Short, waiting while the holding box is up; Alt+R is its Refine.,
   // ]
   function open({ star, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -912,8 +915,11 @@
     paint();
     document.body.classList.add('opc-note-open'); document.body.append(layer);
     focusBox(); place(shownTarget(r));
-    // Blocks that came while no view showed them wait on their sheet, exactly as if he had stayed; what a chain said meanwhile is said now.
+    // Blocks that came while no view showed them wait on their sheet, exactly as if he had stayed; what a chain said meanwhile is said now,
+    // on the status line, so its notes over the page go (however the view opened: the ↩ chip, the turn's ↩, or the note's own Open).
     if (r.sheet) showPicker(r);
+    for (const note of notes.get(r.key) || []) note.remove();
+    notes.delete(r.key);
     const said = r.said;
     if (said) { r.said = null; save(r); say(r, said.text, said.error); }
     if (stranded) say(r, writeOnly ? 'The block writer did not finish here: what you said meanwhile is back in the instruction box.' : 'RA&B did not finish here: what you said meanwhile is in the box, after a --- line.');
