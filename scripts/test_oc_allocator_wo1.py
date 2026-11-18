@@ -1,5 +1,6 @@
 """WO-1: dormant choices, incumbent ties and the audit seat stand."""
 import copy
+import time
 
 import pytest
 
@@ -23,7 +24,7 @@ def running_choice(*, work=0, audit="standard", incumbent=OTHER):
         {"level": "standard", "q": 1, "tier": "preferred"}]
     p["options"] = [{"audit_level": a["level"], "q": 1,
                      "accepted_per_line_hour": 1, "eta": {}} for a in p["audit_levels"]]
-    return problem([p], [window("chatgpt:personal", reset=6, limit=1000)], horizon=6)
+    return problem([p], [window("chatgpt:personal", reset=6, limit=1000, used=500)], horizon=6)
 
 
 @solver
@@ -32,12 +33,19 @@ def running_choice(*, work=0, audit="standard", incumbent=OTHER):
 def test_wo1_a_zero_funded_work_keeps_current_choices(audit, probe):
     pr = running_choice(audit=audit)
     p = pr["programs"][0]
+    wid = "chatgpt:personal/weekly"
+    p["measured_spend"][wid] = 1.0
     if probe.startswith("meter"):
-        pr["windows"][0]["used"] += .5 if probe == "meter_plus" else -.5
+        pr["windows"][0]["used"] += pr["windows"][0]["limit"] * .005 * (
+            1 if probe == "meter_plus" else -1)
         pr["windows"][0]["paced_room"] = [loop.paced_room(
             pr["windows"][0], pr["periods"][0]["end"], NOW, .95)]
     if probe == "spend_plus":
-        p["measured_spend"]["chatgpt:personal/weekly"] = 1.01
+        p["measured_spend"][wid] *= 1.01
+        # The problem is already joined: carry the additional observed debit
+        # into its bucket credit in the same native pace units as update_credits.
+        pace = pr["windows"][0]["paced_room"][0] / 6
+        p["credit_hours"][wid] = -.01 / pace
     answer = solved(pr)
     row = answer["programs"][0]
     assert answer["solver"]["forecasts"][p["key"]][0]["primary_hours"] == 0
@@ -156,3 +164,23 @@ def test_wo1_audit_stand_does_not_change_an_independent_line_decision():
     assert row["audit_level"] == "standard"
     assert row["lines"] == 2
     assert row["seats"]["implementers"][0]["lines"] == 2
+
+
+@solver
+def test_wo1_an_unfinished_tie_pass_is_not_labelled_proved(monkeypatch):
+    pr = running_choice(work=3)
+    model = plan._build_model(pr, relaxed=False, periods=pr["periods"][:1])
+    model.whole_line_step = True
+    deadline = time.perf_counter() + 60
+    preferences = plan._tie_preferences
+    with monkeypatch.context() as patch:
+        def expired(model):
+            result = preferences(model)
+            patch.setattr(plan.time, "perf_counter", lambda: deadline + 1)
+            return result
+        patch.setattr(plan, "_tie_preferences", expired)
+        run = plan._ordered_solve(model, deadline)
+    assert run.required_accepted
+    assert not run.complete
+    assert run.phases[-1]["name"].startswith("ties · ")
+    assert run.phases[-1]["status"] == "best_found"

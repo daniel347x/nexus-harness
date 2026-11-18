@@ -1694,7 +1694,7 @@ def network_reference_stage(pr, monkeypatch, deadline, *, whole_teams=False, **k
 
 
 def assert_network_phase_parity(first, second):
-    """Compare every solved optimum; no feasible incumbent is called a proof."""
+    """Compare protected optima and require the explicit tie passes in both forms."""
     a = {row["name"]: row for row in first.phases}
     b = {row["name"]: row for row in second.phases}
     assert first.required_proved and second.required_proved, (a, b)

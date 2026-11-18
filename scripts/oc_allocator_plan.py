@@ -2225,8 +2225,6 @@ def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
     old_gap = WHOLE_LINE_MIP_GAP if model.whole_line_step else 1e-7
     run.backend.h.setOptionValue("mip_rel_gap", 0.0)
     for name, objective in _tie_preferences(model):
-        if time.perf_counter() >= run.deadline:
-            break
         if not any(objective.values()):
             continue
         scale = max(abs(value) for value in objective.values())
