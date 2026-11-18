@@ -84,13 +84,15 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
   socket  "[ap:S]"                                         → every session ever started on that socket, busy or idle, newest
                                                              first, OpenCode and Claude (a resumed quick-program
                                                              Conductor's reconciliation)
-  wait    SID [--max 540] [--tail 1500] [--keep-others] [--force] → exit 0 done · 2 still running (call again) · 5 UNKNOWN (the
+  wait    SID [--max 540] [--tail 1500] [--keep-others] [--force] → internal/non-Manager: 0 done · 2 running · 5 UNKNOWN (the
                                                              server or host cannot be read; never done) · 1 no such session;
                                                              for a cc- id also 4 needs attention. A MANAGER's waiter (told by
                                                              its process ancestry, oc_doorbell.py) closes an earlier Manager
-                                                             Session's waiter on the same target, which exits 9 HANDED OVER
-                                                             (--keep-others: leave it); an earlier Manager is refused, 9
-                                                             (--force: arm anyway). Every other caller: unchanged.
+                                                             Session's waiter on the same target, which reports HANDED OVER.
+                                                             Managers exit 0 for stopped, still running or handed over:
+                                                             read the outcome, re-arm only running, stop on handover.
+                                                             (--keep-others: leave it; --force: arm anyway).
+                                                             Every other caller and internal wait keeps its codes.
                                                              A Manager's --tail defaults to 20000 (the whole final
                                                              message, as a fork bell's); a stopped quick-program
                                                              Conductor's ring adds `📌 result [ap:…]` from quick_state.

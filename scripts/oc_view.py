@@ -45,8 +45,8 @@ Usage:
                                                 #   asks): a gatherer (--research-agent, default quick-grok47sub-xhigh)
                                                 #   always first, then one answering agent (--answer-agent, default
                                                 #   quick-opus55-xhigh) that may look things up and ask the program's
-                                                #   own agents; one call returns the finished answer, exit 2 prints one
-                                                #   --wait-on line to run again (never resend the question); a Manager
+                                                #   own agents; a pending answer prints one --wait-on line to re-arm,
+                                                #   exit 0 for proven Manager text, 2 for others/JSON; never resend. A Manager
                                                 #   runs every -v, question, --find or --wait boom in the background
                                                 #   (its own foreground wait stops at 30 s); a fork boom may wait in its
                                                 #   own foreground (--wait 540); a follow-up ("following up on that …")
@@ -1742,7 +1742,7 @@ def _sealed_model(ap, value, twin, parse, default):
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Routes existing selectors plus the one verbose boom, look or ask: with no question -v is the standing account (the sealed writer, --summary-model); one hint normalization for --hint / --hint-file PATH / --hint-file -, and a nonblank question on the verbose path is always a tool question (--tools implied at its default size; --tools [SIZE], implying -v, sets it: a gatherer then one answering agent with tools; SIZE by tool_numbers, a handle after the flag an invalid size), --json -v included; one-line refusals: --tools with no question, a question with no program or several (a question goes to one program), --summary-model beside a question (it names the standing account's writer); --no-summary wins, nothing runs; --standalone (an agent's question kept out of Dan's follow-up thread); the overrides --answer-agent, --research-agent (the gatherer in both modes), --helper-agent, --combiner-model and --check-model (Claude ids only; each flag beats its OC_VIEW_* twin, and the run records what was used), --no-chinese, --refresh, and --wait / --wait-on (a build receipt's program, question, standalone flag, no-Chinese rule, size and overrides, never resent); --research is gone, an ordinary argparse error; a boom seat (launch stamp oc_view.answer or oc_view.research) never starts a summary build, -v --no-summary still allowed; --find QUESTION (or --wait-on find-…) goes to the program search (route_find); named plain JSON retains its existing refusal.,
+#   comment=Routes existing selectors plus the one verbose boom, look or ask: with no question -v is the standing account (the sealed writer, --summary-model); one hint normalization for --hint / --hint-file PATH / --hint-file -, and a nonblank question on the verbose path is always a tool question (--tools implied at its default size; --tools [SIZE], implying -v, sets it: a gatherer then one answering agent with tools; SIZE by tool_numbers, a handle after the flag an invalid size), --json -v included; one-line refusals: --tools with no question, a question with no program or several (a question goes to one program), --summary-model beside a question (it names the standing account's writer); --no-summary wins, nothing runs; --standalone (an agent's question kept out of Dan's follow-up thread); the overrides --answer-agent, --research-agent (the gatherer in both modes), --helper-agent, --combiner-model and --check-model (Claude ids only; each flag beats its OC_VIEW_* twin, and the run records what was used), --no-chinese, --refresh, and --wait / --wait-on (a build receipt's program, question, standalone flag, no-Chinese rule, size and overrides, never resent); help distinguishes clean pending Manager text from other callers and JSON's unchanged exit 2; --research is gone, an ordinary argparse error; a boom seat (launch stamp oc_view.answer or oc_view.research) never starts a summary build, -v --no-summary still allowed; --find QUESTION (or --wait-on find-…) goes to the program search (route_find); named plain JSON retains its existing refusal.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route old modes and additive instant account and tool-mode options without changing classic selectors."""
@@ -1816,7 +1816,7 @@ def main(argv: list[str] | None = None) -> None:
                          "--research-agent or --answer-agent warns and uses the default, the gatherer's helpers are "
                          "Haiku only, and the request never joins a build started without the rule")
     ap.add_argument("--wait", metavar="SECONDS", type=int, default=None,
-                    help="NOW: when the requested account is not ready (or with --refresh), wait up to SECONDS for its build in this call, then show it; past the wait, exit 2 with one --wait-on line. A Manager runs it in the background (Claude Code: Bash run_in_background: true, timeout: 3600000; OpenCode: the shell tool's background: true); a Manager's own foreground wait stops at 30 s")
+                    help="NOW: wait up to SECONDS for the requested account (or with --refresh), then show it; still building prints --wait-on and exits 0 for proven Manager text, 2 for other callers and JSON. A Manager runs it in the background (Claude Code: Bash run_in_background: true, timeout: 3600000; OpenCode: the shell tool's background: true); its own foreground wait stops at 30 s")
     ap.add_argument("--wait-on", metavar="RUN", action="append", default=None,
                     help="keep waiting on a build a previous --wait named, then show its program's account for the same question (never resend the question); default wait 540 s")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,
@@ -1826,7 +1826,7 @@ def main(argv: list[str] | None = None) -> None:
                     help="find a program (full or quick; live, trimmed or archived) from Dan's description: zero, one or "
                          "a few matches, each a NOW-like row with the commands to look closer; '-' reads the question "
                          "from stdin; a finder seat reads an index of every program and digs only when it must; waits "
-                         "--wait seconds (default 540), else exit 2 with one --wait-on line; the same question within the "
+                         "--wait seconds (default 540), else one --wait-on line and exit 0 for a proven Manager, 2 for other callers; the same question within the "
                          "hour shows its answer again (--refresh searches anew); --since narrows the index")
     ap.add_argument("--find-agent", metavar="AGENT", default=None,
                     help="--find: the finder, any registered quick agent (default: OC_VIEW_FIND_AGENT, else "

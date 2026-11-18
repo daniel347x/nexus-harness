@@ -22,8 +22,8 @@ finder: default quick-ds41go-flash (DeepSeek on OpenCode Go), --find-agent AGENT
 refusal falls back once to quick-ds41-flash (the same model on OpenRouter); under the no-Chinese rule the finder is
 quick-haiku55-high, falling back to quick-sol61-medium. The finder answers from the index when it can and digs
 (sift, search, cards; archives included) only when it cannot, writing `match [ap:CORE] · why` lines to its answer
-file. run_find waits for it (--wait, default 540 s, a Manager's own foreground wait 30 s; past it, exit 2 with one
---wait-on line, a Manager's to be run in the background), renders each match
+file. run_find waits for it (--wait, default 540 s, a Manager's own foreground wait 30 s; past it, one
+--wait-on line and exit 0 for a proven Manager, 2 for other callers; a Manager re-arms in the background), renders each match
 from the index, and keeps the answer: the same question within the hour shows it again, --refresh searches anew.
 Receipts live in STATE, run files (the index, the answer, the finder's log) in SCRATCH; both are swept after a week.
 """

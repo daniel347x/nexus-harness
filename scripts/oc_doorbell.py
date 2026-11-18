@@ -398,7 +398,7 @@ def handed_line(target: str, to_label: str | None, to_conversation: str | None, 
 #   id=oc-doorbell@arm,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Register a Manager's waiter on one target under the flock: refuse it (exit 9) when a newer Manager conversation holds the claim (unless --force or that holder kept others); otherwise close every earlier Manager's live waiter by recording a handover (unless --keep-others), take the claim and add itself.,
+#   comment=Register one Manager waiter under the flock or record its handover to a newer claim unless force or keep-others applies; otherwise hand over earlier waiters and take the claim. Raw waits retain code 9 while the Manager CLI reports the handover cleanly with exit 0.,
 # ]
 def arm(target: str, caller: Caller, *, keep_others: bool = False, force: bool = False, now: float | None = None,
         pid: int | None = None) -> Bell:

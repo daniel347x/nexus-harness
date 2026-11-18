@@ -37,3 +37,20 @@ def test_help_data_parses_and_its_code_clauses_distinguish_manager_notifications
     assert "Other callers and internal waits retain 2 running and 9 handed over" in text
     assert "normal outcome, not a failure" not in text
     assert "the call rings with exit 4, because nothing was launched" not in text
+
+
+def test_cli_help_explains_clean_manager_outcomes_without_changing_other_consumers(capsys):
+    import oc_claude
+    import oc_seat
+    import oc_view
+    import oc_view_find
+
+    assert "Managers exit 0 for stopped, still running or handed over" in oc_seat.__doc__
+    assert "At a proven Manager CLI boundary, running and handed over instead exit 0" in oc_claude.__doc__
+    assert "exit 0 for a proven Manager, 2 for other callers" in oc_view_find.__doc__
+    with pytest.raises(SystemExit) as raised:
+        oc_view.main(["--help"])
+    assert raised.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "exits 0 for proven Manager text, 2 for other callers and JSON" in text
+    assert "exit 0 for a proven Manager, 2 for other callers" in text

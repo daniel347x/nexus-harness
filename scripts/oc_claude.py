@@ -12,9 +12,11 @@ A Claude session is ONE host conversation with a non-Manager role, started throu
              fork_from (oc_seat fork --base cc-…) it starts a native FORK of a base: its whole conversation, same
              cwd, role and stored prompt; `info`/`wait` then name the base and the fork's first-turn cache HIT/MISS.
   status     the computed phase of one session: starting · running · recovering · done · attention · unknown
-  wait       0 done (prints the result) · 2 still running (call again) · 4 needs attention (an escalation, a failed
+  wait       internal/non-Manager: 0 done (prints the result) · 2 still running · 4 needs attention (an escalation, a failed
              recovery, an input that never completed) · 5 UNKNOWN (ownership or the host unreachable; never "done") ·
-             9 a Manager's doorbell handed over to a newer Manager (through oc_seat wait; oc_doorbell.py).
+              9 a Manager's doorbell handed over to a newer Manager (through oc_seat wait; oc_doorbell.py).
+              At a proven Manager CLI boundary, running and handed over instead exit 0 with the outcome first;
+              re-arm only running, stop on handover. Real attention and UNKNOWN remain non-zero.
              Surfaces pending escalations, a scheduled recovery (e.g. Max quota exhausted, resets 14:00) and the quota.
   info       everything about one session: labels, model, context (previous completed call), quota, last result
   follow-up  one more message to an IDLE seat (host Send is idle-only): context check first (exit 3 at/past target),
