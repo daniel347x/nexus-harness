@@ -143,6 +143,19 @@ def test_ar08_handoffs_from_the_adopted_untitled_allocator_001_number_002_then_0
     assert titles == ["Allocator-002", "Allocator-003"]
 
 
+def test_ar03_the_job_pages_handoff_command_walks_through_the_cli(tmp_path, monkeypatch, capsys):
+    """AR-03: the Handoff's `start --page "[ap:NEW]" --successor-of ‹your id›`, then its stand-down, as written."""
+    monkeypatch.setattr(agent, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(agent, "host_alive", alive)
+    launch, calls = launcher_for(TWO)
+    monkeypatch.setattr(agent, "launch", launch)
+    assert agent.main(["beat", "--session", ONE, "--page", "[ap:Z2LHDI]", "--next", "50m"]) == 0
+    assert agent.main(["start", "--page", "[ap:NEW]", "--successor-of", ONE]) == 0
+    assert calls == [("[ap:NEW]", "Allocator-002", "quick-opus55-max")]
+    assert agent.main(["stop", "--session", ONE]) == 0
+    assert f"now starting · Allocator-002 {TWO} · page [ap:NEW]" in capsys.readouterr().out
+
+
 def test_stopping_the_current_allocator_reads_stopped(tmp_path):
     agent.beat(ONE, "[ap:Z2LHDI]", 50 * MIN, now=T0, state_dir=tmp_path)
     assert agent.stop(ONE, now=T0 + MIN, state_dir=tmp_path)["status"] == "stopped"
