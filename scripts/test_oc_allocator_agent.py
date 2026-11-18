@@ -16,6 +16,7 @@ import oc_allocator_agent as agent  # noqa: E402
 T0 = 1_795_000_000.0
 MIN = 60.0
 ONE, TWO = "cc-00000001-0000-0000-0000-000000000001", "cc-00000002-0000-0000-0000-000000000002"
+THREE = "cc-00000003-0000-0000-0000-000000000003"
 
 
 def alive(_session):
@@ -116,6 +117,30 @@ def test_check9_handoff_successor_covers_within_one_wake_and_the_predecessor_is_
     assert warning is None and covering["status"] == "covering" and covering["session"] == TWO
     stale, warning = agent.beat(ONE, "[ap:Z2LHDI]", 50 * MIN, now=T0 + 16 * MIN, state_dir=tmp_path)
     assert warning and "coverage stays with" in warning and stale["session"] == TWO
+
+
+@pytest.mark.parametrize("ended", ["stopped", "overdue"])
+def test_ar08_a_restart_after_the_adopted_untitled_allocator_001_is_002(tmp_path, ended):
+    """AR-08: beat adopts the hand-launched Allocator-001 with no title; a start without --title names -002."""
+    agent.beat(ONE, "[ap:Z2LHDI]", 50 * MIN, now=T0, state_dir=tmp_path)
+    if ended == "stopped":
+        agent.stop(ONE, now=T0 + MIN, state_dir=tmp_path)
+    launch, calls = launcher_for(TWO)
+    report = agent.start("[ap:PAGE02]", now=T0 + 61 * MIN, state_dir=tmp_path, launcher=launch, alive=alive)
+    assert report["title"] == "Allocator-002" and calls[0][1] == "Allocator-002"
+
+
+def test_ar08_handoffs_from_the_adopted_untitled_allocator_001_number_002_then_003(tmp_path):
+    agent.beat(ONE, "[ap:Z2LHDI]", 50 * MIN, now=T0, state_dir=tmp_path)
+    titles = []
+    for at, (old, new) in enumerate(((ONE, TWO), (TWO, THREE)), start=1):
+        launch, calls = launcher_for(new)
+        agent.start(f"[ap:PAGE0{at + 1}]", successor_of=old, now=T0 + at * 20 * MIN, state_dir=tmp_path,
+                    launcher=launch, alive=alive)
+        agent.stop(old, now=T0 + (at * 20 + 1) * MIN, state_dir=tmp_path)
+        agent.beat(new, f"[ap:PAGE0{at + 1}]", 50 * MIN, now=T0 + (at * 20 + 5) * MIN, state_dir=tmp_path)
+        titles.append(calls[0][1])
+    assert titles == ["Allocator-002", "Allocator-003"]
 
 
 def test_stopping_the_current_allocator_reads_stopped(tmp_path):

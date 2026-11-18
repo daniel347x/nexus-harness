@@ -184,9 +184,12 @@ def stop(session: str, *, now: float | None = None, state_dir: Path | None = Non
 
 
 def next_title(state: dict, successor_of: str | None) -> str:
-    numbers = [int(m.group(1)) for r in (state.get("sessions") or {}).values()
-               for m in [re.match(r"Allocator-(\d+)", str(r.get("title") or ""))] if m]
-    return f"Allocator-{(max(numbers) + 1) if numbers else (2 if successor_of else 1):03d}"
+    """One past the highest Allocator-NNN title or the count of registered sessions, whichever is larger
+    (beat adopts a hand-launched Allocator-001 with no title); a successor is at least Allocator-002."""
+    sessions = list((state.get("sessions") or {}).values())
+    numbers = [int(m.group(1)) for r in sessions for m in [re.match(r"Allocator-(\d+)", str(r.get("title") or ""))]
+               if m]
+    return f"Allocator-{max(numbers + [len(sessions), 1 if successor_of else 0]) + 1:03d}"
 
 
 def launch(page: str, title: str, agent: str) -> str:
