@@ -363,7 +363,7 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch a quick program with existing row Purpose/runtime checks and Opus-first Conductor default; preflight requested Kimi seats before writes, then use the shared seat/Conductor start gates and preserve their exit 10. Posture suggests only non-Kimi Conductor alternatives and remains warning-only; retain root/card/job ordering fork inheritance and the single final wake line.,
+#   comment=Launch a quick program with existing row Purpose/runtime checks and Opus-first Conductor default; preflight immediate Kimi starts before writes, then use the shared seat/Conductor start gates and preserve their exit 10. Scouted workers wait for their actual start gate; posture remains warning-only and suggests non-Kimi Conductor alternatives. Retain root/card/job ordering fork inheritance and the single final wake line.,
 # ]
 def main() -> int:
     """Launch one quick program with a Purpose card and birth star, never a Board row.
@@ -476,14 +476,15 @@ def main() -> int:
     # model. These are not reservations: each actual starter rechecks under the
     # shared count/create/send lock, so another launch cannot race this preview.
     choices = [(a.model, None, a.variant)]
-    if a.route != "fork":
+    if a.route == "fresh":
         choices.append((oc_seat.agent_model(a.worker), a.worker, oc_seat.agent_variant(a.worker)))
     # A fork uses its native source model, not a.worker (only a later fresh
     # fallback). start_quick_fork gates that exact inherited model itself.
+    # Scouted workers do not start here; their eventual start has its own gate.
     kimi = [choice for choice in choices if oc_kimi_seats.is_kimi(choice[0])]
     if kimi:
         model, agent, level = kimi[-1]
-        oc_kimi_seats.require_room(model, agent=agent, variant=level, additional=len(kimi), dry_run=a.dry_run)
+        oc_kimi_seats.require_room(model, agent=agent, variant=level, dry_run=a.dry_run)
 
     day, now = today(), datetime.now().strftime("%Y-%m-%d %H:%M")
     print(RULE)

@@ -138,8 +138,6 @@ def test_three_admits_and_handoff_excludes_only_its_exact_predecessor(monkeypatc
         with K.launch_gate(MODEL, exclude=["ses_elsewhere"]):
             pytest.fail("an unrelated predecessor was excluded")
     K.require_room(MODEL, snapshot=report(3))
-    with pytest.raises(K.SeatLimit):
-        K.require_room(MODEL, snapshot=report(3), additional=2)
 
 
 def test_unknown_warns_once_and_non_kimi_has_no_count_or_lock_io(monkeypatch, capsys):
@@ -404,9 +402,10 @@ def test_quick_program_refuses_a_known_full_selected_model_before_writes(quick_c
 def test_quick_program_does_not_double_count_existing_seats_for_two_kimi_choices(quick_cli, monkeypatch):
     calls = []
     monkeypatch.setattr(K, "read_count", lambda: calls.append(1) or report(3))
-    with pytest.raises(K.SeatLimit):
-        quick_cli.run("--route", "fresh", "--worker", "quick-kimi31-max", "--model", MODEL, "--variant", "max")
-    assert calls == [1] and not quick_cli.events
+    # Only the count NOW decides this preview. The real starters each recheck;
+    # the first seat may finish before the second starts, so do not predict an overlap.
+    assert quick_cli.run("--route", "fresh", "--worker", "quick-kimi31-max", "--model", MODEL, "--variant", "max") == 0
+    assert calls == [1] and quick_cli.events == ["home", "worker", "root", "conductor"]
 
 
 def test_quick_program_keeps_opus_default_and_explicit_kimi_override(quick_cli, monkeypatch):
@@ -420,6 +419,11 @@ def test_quick_program_keeps_opus_default_and_explicit_kimi_override(quick_cli, 
 
 def test_quick_fork_fallback_agent_is_not_a_started_kimi_seat(quick_cli):
     assert quick_cli.run("--route", "fork", "--fork-from", "ses_manager", "--worker", "quick-kimi31-max") == 0
+
+
+def test_scouted_future_worker_is_not_a_new_kimi_start_at_program_birth(quick_cli):
+    assert quick_cli.run("--route", "scouted", "--worker", "quick-kimi31-max") == 0
+    assert quick_cli.events == ["home", "root", "conductor"]
 
 
 def test_quick_program_preserves_worker_limit_race_exit_and_seeded_record(quick_cli, monkeypatch):

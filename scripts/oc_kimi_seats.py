@@ -220,8 +220,7 @@ def fallback(agent=None, variant=None) -> str:
     return f"{quick}sol61-{level} (--model openai/gpt-6.1-sol --variant {level})"
 
 
-def require_room(model, *, agent=None, variant=None, exclude=(), additional: int = 1, dry_run=False,
-                 snapshot=None) -> None:
+def require_room(model, *, agent=None, variant=None, exclude=(), dry_run=False, snapshot=None) -> None:
     """The read-only preflight; each actual start also holds launch_gate through create/send."""
     if not is_kimi(model):
         return
@@ -232,11 +231,10 @@ def require_room(model, *, agent=None, variant=None, exclude=(), additional: int
     excluded = set(exclude)
     seats = [seat for seat in report["seats"] if seat["id"] not in excluded]
     limit = concurrency_limit()
-    if len(seats) + additional <= limit:
+    if len(seats) < limit:
         return
     listed = "; ".join(f"{s['program'] or 'no program'} · {s['role']} · {s['id']}" for s in seats)
     print(f"❌ Kimi Code launch refused: {len(seats)} open seats, limit {limit}"
-          + (f", requesting {additional}" if additional != 1 else "")
           + f" · {listed}. Use {fallback(agent, variant)} instead. "
           + ("A real launch would refuse; dry run only." if dry_run else "Nothing started."), flush=True)
     if not dry_run:
