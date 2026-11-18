@@ -354,6 +354,9 @@ def seed_prices(db, catalog=None):
         print(f"⚠️ usage_db prices: {models.source}", file=sys.stderr)
     now = time.time()
     def add(provider, model, token, period, minimum, unit, per, rate, source):
+        if isinstance(rate, dict):  # the v2 catalog prices some cache writes per cache lifetime: {'30m': 2.5, '12h': 5}
+            numbers = [value for value in rate.values() if isinstance(value, (int, float))]
+            rate = min(numbers) if numbers else None  # the shortest lifetime, the default write
         if rate is not None:
             db.execute("INSERT INTO prices VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,model,token_class,period,context_min) DO UPDATE SET rate=excluded.rate,source=excluded.source,observed_at=excluded.observed_at",
                        (provider, model, token, period, minimum, unit, per, rate, source, now))

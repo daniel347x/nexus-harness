@@ -145,6 +145,21 @@ def test_a_v2_catalog_entry_prices_a_model_no_list_row_covers(tmp_path):
     assert db.execute("SELECT api_proxy_usd FROM calls").fetchone()[0] == pytest.approx(2 + 0.2 + 2.5 + 8)
 
 
+def test_a_cache_write_priced_per_cache_lifetime_stores_its_shortest_lifetime(tmp_path):
+    """The v2 catalog prices GPT-6.1 Sol's cache writes as {'30m': 2.5, '12h': 5}; a dict must never reach the rate column."""
+    catalog = tmp_path / "models.json"
+    catalog.write_text(json.dumps({"example": {"models": {"m1": {"cost": {
+        "input": 2, "cache_read": 0.2, "cache_write": {"30m": 2.5, "12h": 5}, "output": 8}}}}}))
+    db = usage_db_store.connect(tmp_path / "usage.sqlite")
+    db.execute("INSERT INTO calls (id,session_id,timestamp,provider,model,usage_known,input_uncached,"
+               "cache_read,cache_write,output) VALUES ('c','s',?,'example','m1',1,1000000,1000000,1000000,1000000)",
+               (MON_OFF,))
+    prices.seed_prices(db, catalog)
+    prices.price_calls(db)
+    assert db.execute("SELECT rate FROM prices WHERE model='m1' AND token_class='cache_write'").fetchone()[0] == 2.5
+    assert db.execute("SELECT api_proxy_usd FROM calls").fetchone()[0] == pytest.approx(2 + 0.2 + 2.5 + 8)
+
+
 def test_the_live_v2_catalog_is_normalized_and_snapshotted(tmp_path):
     live = tmp_path / "api.json"
     live.write_text(json.dumps(V2_CATALOG), encoding="utf-8")
