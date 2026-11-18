@@ -2809,15 +2809,19 @@ def seat_choices(value):
 #   id=oc-allocator-loop@keep_stable,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps seat stand and payback unless a proposal relieves an active native limit or explicit model unavailability; unrelated limits and stale availability retain ordinary stability.,
+#   comment=Holds seats role seats and audit levels through the same stand and payback test; withdrawn choices and changes relieving active native limits retain their existing exceptions.,
 # ]
 def keep_stable(row, p, cfg, now, *, windows=()):
-    """Lift stability only for pauses or work removed from forced accounts."""
+    """Hold audit-only changes like seats; lift only the existing forced exceptions."""
     current = p["current"]
+    audit_removed = (current.get("audit_level") is not None and
+                     current["audit_level"] not in {a["level"] for a in p["audit_levels"]} and
+                     p["care"] != "strict" and not p.get("audit_strict"))
     if forbidden_assignments(p, current):
         return row
     changed = (bool(seat_choices(row["seats"]) - seat_choices(current.get("seats"))) or
-               bool(seat_choices(row.get("role_seats")) - seat_choices(current.get("role_seats"))))
+               bool(seat_choices(row.get("role_seats")) - seat_choices(current.get("role_seats"))) or
+               (row.get("audit_level") != current.get("audit_level") and not audit_removed))
     forced = row["state"] == "paused" or bool(forced_accounts(p, windows, row, now=now))
     if changed and current.get("seats") and row["state"] == "running":
         since = current.get("since")
@@ -2826,15 +2830,23 @@ def keep_stable(row, p, cfg, now, *, windows=()):
         if not forced and (stand or gain <= cfg["kappa_line_hours"]):
             row["lines"] = min(row["lines"], max(1, current["lines"]) if
                                p["state"] == "running" else current["lines"])
-            row.update(seats=copy.deepcopy(current["seats"]), audit_level=current["audit_level"])
+            row.update(seats=copy.deepcopy(current["seats"]))
+            if not audit_removed:
+                row["audit_level"] = current.get("audit_level")
             row["seats"] = fit_line_counts(row["seats"], row["lines"])
             row["role_seats"] = copy.deepcopy(current.get("role_seats") or {})
             row["why"] += "; its seat choice stands until the six-hour stand and payback test allow a change"
     return row
 
 
+# @beacon[
+#   id=oc-allocator-loop@change_for,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Formats the surviving seat and audit changes through the one steer grammar; an unknown dormant audit sends no field and sensitive payload semantics stay unchanged.,
+# ]
 def change_for(row, p, now):
-    """Expand roles and carry the compiled sensitive payload, including a payload-only change."""
+    """Expand the surviving choices; an unknown audit is not a requested change."""
     before = p["current"]
     change = {"verb": "run", "program": p.get("program") or p["key"], "words": p["words"],
               "why": row["why"], "look": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M")}
@@ -2881,7 +2893,8 @@ def change_for(row, p, now):
             change["conductor"] = chosen[0]["agent"]
         else:
             change.setdefault("seats", {})[role] = [{k: s[k] for k in ("agent", "lines") if k in s} for s in chosen]
-    if row["audit_level"] != before.get("audit_level") and p["care"] != "strict" and not p.get("audit_strict"):
+    if (row.get("audit_level") is not None and row["audit_level"] != before.get("audit_level") and
+            p["care"] != "strict" and not p.get("audit_strict")):
         change["audit_level"] = row["audit_level"]
     if "sensitive" in row and (
             row["sensitive"] != before.get("sensitive") or
@@ -2944,10 +2957,10 @@ def started_root(action):
 #   id=oc-allocator-loop@reconcile_actions,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Recovers program intentions login edges and the last consolidated Manager set without resending; a definite not-sent steer never changes the allocation.,
+#   comment=Recovers intentions login edges and Manager memory without resending; seat or audit changes start the shared stand and a definite not-sent steer changes nothing.,
 # ]
 def reconcile_actions(state, actions):
-    """Recover intentions and Manager batches without repeating an attempted call."""
+    """Recover intentions and the shared seat/audit stand without repeating a call."""
     for action in sorted(actions, key=lambda a: (a["at"], a["id"])):
         if action["kind"] == "manager_notice":
             remember_manager_notice(state, action)
@@ -2969,7 +2982,8 @@ def reconcile_actions(state, actions):
                     action.get("line_credit_at_change", p.get("line_credit_hours", {})))
                 p["line_change_at"] = action["at"]
             if (seat_choices(action["after"].get("seats")) - seat_choices(p.get("seats")) or
-                    seat_choices(action["after"].get("role_seats")) - seat_choices(p.get("role_seats"))):
+                    seat_choices(action["after"].get("role_seats")) - seat_choices(p.get("role_seats")) or
+                    action["after"].get("audit_level") != p.get("audit_level")):
                 p["since"] = action["at"]
             if action.get("before") is not None:
                 p["previous_allocation"] = copy.deepcopy(action["before"])
@@ -4381,7 +4395,7 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Preserves joins decisions timings and zero-inclusive exposure while sharing its live identity test with current-seat-only overrun notices outside canonical decision inputs.,
+#   comment=Preserves joins decisions timings and exposure with current-seat-only notices; delivered audit changes start the same stand as delivered seat changes.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
     """Commit spend and structured Extras with actionable starts and local forced changes.
@@ -4395,6 +4409,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     final proposed lines and a live session of any role matched by key, compiled
     root or saved started root, exactly as observe does; no sidecar is written.
     Diagnostic timings live only on the look record, never its canonical inputs.
+    Delivered audit-only changes start the same stand clock as seat changes.
     Overrun notices share that live identity test and require a current seat on
     the account; historical balances and every rule input remain unchanged.
     """
@@ -4574,7 +4589,8 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                 saved["line_credit_at_last_change"] = copy.deepcopy(saved.get("line_credit_hours", {}))
                 saved["line_change_at"] = now
             if (seat_choices(after.get("seats")) - seat_choices(saved.get("seats")) or
-                    seat_choices(after.get("role_seats")) - seat_choices(saved.get("role_seats"))):
+                    seat_choices(after.get("role_seats")) - seat_choices(saved.get("role_seats")) or
+                    after.get("audit_level") != saved.get("audit_level")):
                 saved["since"] = now
             saved.update(after, last_steer_at=now, wait=copy.deepcopy(action["wait"]))
             if saved.get("pinned_until") and saved["pinned_until"] > now and forced:

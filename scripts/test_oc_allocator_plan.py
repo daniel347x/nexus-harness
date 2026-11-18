@@ -737,7 +737,8 @@ def test_best_found_ties_are_labelled_and_required_failure_is_only_a_status(monk
     monkeypatch.setattr(plan._Highs, "run", tied)
     answer = solved(expiry_problem())
     assert not answer["solver"]["proved"]
-    assert all(phase["status"] == "best_found" for phase in answer["solver"]["criteria"] if phase["name"] == "ties (folded)")
+    ties = [phase for phase in answer["solver"]["criteria"] if phase["name"].startswith("ties · ")]
+    assert ties and all(phase["status"] == "best_found" for phase in ties)
     monkeypatch.setattr(plan._Highs, "run", lambda self, objective, deadline: (
         None, False, "Time limit (test fixture)", None))
     answer = plan.solve(expiry_problem())
@@ -1697,13 +1698,17 @@ def assert_network_phase_parity(first, second):
     a = {row["name"]: row for row in first.phases}
     b = {row["name"]: row for row in second.phases}
     assert first.required_proved and second.required_proved, (a, b)
-    for name in ("buckets", "primary value", "expiry", "ties (folded)"):
+    for name in ("buckets", "primary value", "expiry"):
         assert name in a and name in b
         if a[name]["required"]:
             assert a[name]["proved"] and b[name]["proved"], (name, a[name], b[name])
         if a[name]["proved"] and b[name]["proved"]:
             assert a[name]["optimum"] == pytest.approx(b[name]["optimum"], rel=1e-6, abs=1e-6), (
                 name, a[name], b[name])
+    # WO-1 replaces the folded objective with explicit preferences. Each
+    # formulation must run those passes; protected phase parity is unchanged.
+    assert any(name.startswith("ties · ") for name in a)
+    assert any(name.startswith("ties · ") for name in b)
 
 
 @solver

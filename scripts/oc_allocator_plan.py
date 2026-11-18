@@ -1220,9 +1220,15 @@ def _reserve_preview(model, i, program, standing):
             model.standing_logins.add(account)
 
 
+# @beacon[
+#   id=oc-allocator-plan@build_model,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Builds the existing priced product networks and seat-change costs; audit inertia and dormant publication belong to the tie pass and extraction without changing protected objectives.,
+# ]
 def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats=True, deadline=INF,
-                 _whole_teams=False, quality_state_cap=48):
-    """Build product networks with the requested state cap; whole teams are a test reference."""
+                  _whole_teams=False, quality_state_cap=48):
+    """Build the unchanged protected model; tie preferences never enter primary value."""
     from oc_allocator_loop import capped_assignments, FillRoom, ChatGPTFleet
     periods = periods if periods is not None else _coalesced_periods(problem)
     model = _Model(problem, periods, relaxed)
@@ -2122,8 +2128,51 @@ def _canonicalize(run):
     return True
 
 
+# @beacon[
+#   id=oc-allocator-plan@tie_preferences,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Orders resolvable incumbent tier expiry speed ladder and name preferences on the existing feasible face; no protected floor or priced work is relaxed.,
+# ]
+def _tie_preferences(model):
+    """Return lexicographic preferences, not tiny folded objective coefficients."""
+    incumbent, tier, expiry, order, names = {}, {}, {}, {}, {}
+    for col, (_, prior) in model.deviations.items():
+        if model.names[col].startswith("seat changes|"):
+            i = int(model.names[col].split("|")[1])
+            p = model.problem["programs"][i]
+            if p.get("state") == "running" or p.get("pinned_allocation"):
+                incumbent[col] = -1
+    choices = sorted({seat["seat"] for _, seat, _ in model.selections.values()})
+    name_rank = {name: rank for rank, name in enumerate(choices)}
+    for (i, name, key, account), (col, seat, route) in model.selections.items():
+        tier[col] = seat["q"]
+        at = _expiry(model.problem, route, model.problem["now"])
+        expiry[col] = 1 / (1 + at / 24) if at < INF else 0
+        order[col] = -seat["order"]
+        names[col] = -name_rank[key]
+    for (i, level), col in model.audits.items():
+        p = model.problem["programs"][i]
+        current = p.get("current") or {}
+        if (p.get("state") == "running" and current.get("audit_level") == level):
+            incumbent[col] = 1
+        admitted = p.get("audit_levels", [])
+        entry = next((a for a in admitted if a["level"] == level), {})
+        tier[col] = entry.get("q", 1)
+        order[col] = -next((j for j, a in enumerate(admitted) if a["level"] == level), 0)
+        names[col] = -sorted(a["level"] for a in admitted).index(level)
+    return (("incumbent", incumbent), ("tier", tier), ("expiry", expiry),
+            ("speed", model.speed), ("ladder order", order), ("name", names))
+
+
+# @beacon[
+#   id=oc-allocator-plan@ordered_solve,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Proves the unchanged protected criteria then resolves incumbent-first lexicographic ties within the existing shared tie and look budgets; line decisions stay fixed.,
+# ]
 def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
-    """Minimize any necessary handoff rounding before the unchanged ordered criteria."""
+    """Protect the original criteria, then prefer incumbents with resolvable passes."""
     run = _Run(model, deadline)
     rounding = getattr(model, "room_rounding", {})
     if rounding and not run.phase("plan room rounding", rounding):
@@ -2168,13 +2217,23 @@ def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
                                "termination": "Constant objective; no native solve", "protection_tolerance": 1e-6})
     if not _canonicalize(run):
         return run
-    tie = {}
-    for objective, weight in ((model.speed, 1.0), (model.price, 1e-3), (model.order, 1e-6)):
-        scale = max((abs(value) for value in objective.values()), default=1.0) or 1.0
-        _add(tie, objective, weight / scale)
     overall_deadline = run.deadline
     run.deadline = min(overall_deadline, time.perf_counter() + TIE_SECONDS)
-    run.phase("ties (folded)", tie, protect=False)
+    # A tie chooses seats and audits, never an otherwise weightless line count.
+    for i, col in model.lines.items():
+        model.row(run.values[col], run.values[col], {col: 1}, f"tie keeps lines|{i}")
+    old_gap = WHOLE_LINE_MIP_GAP if model.whole_line_step else 1e-7
+    run.backend.h.setOptionValue("mip_rel_gap", 0.0)
+    for name, objective in _tie_preferences(model):
+        if time.perf_counter() >= run.deadline:
+            break
+        if not any(objective.values()):
+            continue
+        scale = max(abs(value) for value in objective.values())
+        run.phase(f"ties · {name}", {col: value / scale for col, value in objective.items()})
+        if not run.phases[-1]["proved"]:
+            break
+    run.backend.h.setOptionValue("mip_rel_gap", old_gap)
     run.deadline = overall_deadline
     return run
 
@@ -2456,13 +2515,122 @@ def _label_formulation(answer, stages, forecast=None):
 
 
 # @beacon[
+#   id=oc-allocator-plan@publish_dormant_choices,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Publishes current admitted open choices for zero-work programs and zero-hour blocks; withdrawn choices use tier expiry speed ladder order and name without changing solved work or logins.,
+# ]
+def _publish_dormant_choices(row, program, model, i, period0):
+    """Canonicalize only period-zero choices that the priced work does not use.
+
+    Forecast columns remain untouched: an audit shared with future periods is
+    not a decision to change today's dormant program. Unknown current audits
+    stay unknown. This projection neither spends work nor chooses a login.
+    """
+    if program.get("state") != "running":
+        return
+    current = program.get("current") or {}
+    idle = period0["primary_hours"] == 0
+    blocks = model.blocks[i]
+    dormant = [name for name in blocks if idle or not any(
+        period0["seat_hours"].get(name, {}).values())]
+    deciding = program.get("rules", model.problem.get("rules", {})).get("deciding_ladders", [])
+
+    def assigned(name):
+        block = blocks[name]
+        value = (row["role_seats"].get(name.removeprefix("role:")) if block["override"] else
+                 row["seats"].get(block["ladder"]))
+        return value if isinstance(value, list) else [value] if value else []
+
+    def permitted(name, chosen):
+        block = blocks[name]
+        families = {_family(s["seat"]) for s in chosen}
+        for other, other_block in blocks.items():
+            if other == name:
+                continue
+            opposite = ((block["ladder"] == "implementers" and other_block["ladder"] in deciding) or
+                        (block["ladder"] in deciding and other_block["ladder"] == "implementers"))
+            if opposite and families & {_family(s["seat"]) for s in assigned(other)}:
+                return False
+        return True
+
+    def speed(key):
+        value = program.get("speed", {}).get(key, 1.0)
+        value = value.get("value", 1.0) if isinstance(value, dict) else value
+        return value if _number(value) and value > 0 else 1.0
+
+    def prior_choice(name):
+        block = blocks[name]
+        return ((current.get("role_seats") or {}).get(name.removeprefix("role:")) if block["override"] else
+                (current.get("seats") or {}).get(block["ladder"]))
+
+    def publish(name, chosen):
+        block = blocks[name]
+        if block["override"]:
+            row["role_seats"][name.removeprefix("role:")] = chosen
+        else:
+            row["seats"][block["ladder"]] = chosen
+
+    candidates_by_block = {}
+    for name in dormant:
+        candidates = [(seat, route) for (pi, b, key, account), (col, seat, route) in model.selections.items()
+                      if pi == i and b == name and model.upper[col] > 0]
+        candidates_by_block[name] = candidates
+        prior = prior_choice(name)
+        prior_rows = prior if isinstance(prior, list) else [prior] if prior else []
+        admitted = {s["seat"] for s, route in candidates}
+        if prior_rows and all(s["seat"] in admitted for s in prior_rows):
+            # Compare dormant incumbents together, not against another
+            # arbitrary dormant vertex's maker or deciding family.
+            publish(name, copy.deepcopy(prior))
+
+    # Restore the maker first, then deciding seats against the published maker.
+    # Other funded blocks remain the native choices throughout.
+    dormant.sort(key=lambda name: (blocks[name]["ladder"] != "implementers", name))
+    for name in dormant:
+        block = blocks[name]
+        candidates = candidates_by_block[name]
+        candidates.sort(key=lambda pair: (
+            -pair[0]["q"], _expiry(model.problem, pair[1], model.problem["now"]),
+            -speed(pair[0]["seat"]), pair[0]["order"], pair[0]["seat"],
+            pair[1]["account"] or ""))
+        prior = prior_choice(name)
+        prior_rows = prior if isinstance(prior, list) else [prior] if prior else []
+        admitted = {s["seat"] for s, route in candidates}
+        if (prior_rows and all(s["seat"] in admitted for s in prior_rows) and permitted(name, prior_rows)):
+            chosen = copy.deepcopy(prior)
+        else:
+            best = next(((s, route) for s, route in candidates if permitted(name, [s])), None)
+            if best is None:
+                continue
+            seat, route = best
+            chosen = {"agent": route["agent"], "seat": seat["seat"]}
+            if block["ladder"] == "implementers":
+                chosen = [{**chosen, "lines": row["lines"]}]
+            elif block["override"]:
+                chosen = [chosen]
+        publish(name, chosen)
+    if idle:
+        admitted = _options(program)
+        level = current.get("audit_level")
+        if level is None or any(a["audit_level"] == level for a in admitted):
+            row["audit_level"] = level
+        elif admitted:
+            order = {a["level"]: j for j, a in enumerate(program.get("audit_levels", []))}
+            row["audit_level"] = min(admitted, key=lambda a: (
+                -a["q"], order.get(a["audit_level"], 0), a["audit_level"]))["audit_level"]
+    from oc_allocator_loop import fit_line_counts
+    row["seats"] = fit_line_counts(row["seats"], row["lines"])
+
+
+# @beacon[
 #   id=oc-allocator-plan@allocation,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Publishes native choices and necessary plan-room rounding; an unfundable forced floor names its bucket or physical windows and waits by rank without changing any solved work.,
+#   comment=Publishes native work and rounding with incumbent dormant choices; unfundable forced floors retain their ranked waits and no solved work limit or login is changed.,
 # ]
 def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", extras_order=DEFAULT_EXTRAS_ORDER):
-    """Publish native work, rounding evidence and a causal ranked wait for unfunded activity."""
+    """Publish priced work and canonical dormant choices without re-solving a limit."""
     from oc_allocator_loop import (
         allocation_wait, capped_assignments, digest, extras_context, forbidden_assignments, landing,
         patience_words, pool_state, row_template, summary_headline, wait_words, withdrawn_seat_reason)
@@ -2591,6 +2759,7 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
                 definitions = program["ladders"][name]["seats"]
                 rank = {s["seat"]: (-s["q"], order, s["seat"]) for order, s in enumerate(definitions)}
                 chosen.sort(key=lambda s: rank[s["seat"]])
+            _publish_dormant_choices(row, program, look, i, period0)
             row["why"] = (rule.get("why") + "; " if rule.get("why") else "") + (
                 f"{program['class']} uses share {program['share']:.6g}; "
                 f"{program['care']} keeps the admitted tiers; plan value precedes expiry and tie preferences")

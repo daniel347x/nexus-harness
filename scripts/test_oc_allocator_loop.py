@@ -4568,7 +4568,7 @@ def test_crash_recovers_quick_root_from_receipt_without_another_birth(fixture, t
     assert any(p.get("started_root") == "[ap:NEWROOT]" for p in saved["programs"].values())
 
 
-def test_audit_only_change_has_no_extra_six_hour_seat_guard(fixture):
+def test_audit_only_change_shares_the_six_hour_seat_stand(fixture):
     free_preferred(fixture)
     pr, _ = problem(fixture, seeded(fixture, running=True))
     p = pr["programs"][0]
@@ -4577,4 +4577,5 @@ def test_audit_only_change_has_no_extra_six_hour_seat_guard(fixture):
     row = loop.row_template(p)
     row.update(seats=copy.deepcopy(p["current"]["seats"]), audit_level="thorough")
     result = loop.keep_stable(row, p, fixture["programs"]["language"]["defaults"], fixture["now"])
-    assert result["audit_level"] == "thorough"
+    assert result["audit_level"] == p["current"]["audit_level"]
+    assert loop.change_for(result, p, fixture["now"]) is None
