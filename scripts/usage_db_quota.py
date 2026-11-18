@@ -1142,24 +1142,34 @@ def default_db() -> Path:
     return Path(os.environ.get("OC_USAGE_DB") or (STATE_DIR / "usage.sqlite")).expanduser()
 
 
+def _until_clause(column: str, until: float | None, *, inclusive: bool = True) -> tuple[str, tuple]:
+    """A replay's upper bound (`oc.sh posture --at`): nothing after ``until`` is read. None adds
+    nothing, so the default query is byte-identical to the unbounded one."""
+    if until is None:
+        return "", ()
+    return f" AND {column}{'<=' if inclusive else '<'}?", (float(until),)
+
+
 def _series_points(conn: sqlite3.Connection, provider: str, account: str, window: str,
-                   since: float) -> list[tuple[float, float, float | None]]:
-    """One window's (observed_at, percent, resets_at) series, oldest first."""
+                   since: float, until: float | None = None) -> list[tuple[float, float, float | None]]:
+    """One window's (observed_at, percent, resets_at) series, oldest first; ``until`` cuts a replay."""
+    cut, cut_args = _until_clause("observed_at", until)
     rows = conn.execute(
         "SELECT observed_at, used_percent, resets_at FROM quota_readings "
         "WHERE provider=? AND account=? AND window=? AND used_percent IS NOT NULL "
-        "AND observed_at IS NOT NULL AND observed_at>=? ORDER BY observed_at",
-        (provider, account, window, since)).fetchall()
+        "AND observed_at IS NOT NULL AND observed_at>=?" + cut + " ORDER BY observed_at",
+        (provider, account, window, since) + cut_args).fetchall()
     return [(float(row[0]), float(row[1]), _num(row[2])) for row in rows]
 
 
 def _balance_points(conn: sqlite3.Connection, provider: str, account: str, balance_id: str,
-                    since: float) -> list[tuple[float, float]]:
+                    since: float, until: float | None = None) -> list[tuple[float, float]]:
+    cut, cut_args = _until_clause("observed_at", until)
     rows = conn.execute(
         "SELECT observed_at, remaining FROM quota_readings "
         "WHERE provider=? AND account=? AND window=? AND remaining IS NOT NULL "
-        "AND observed_at IS NOT NULL AND observed_at>=? ORDER BY observed_at",
-        (provider, account, "balance:" + balance_id, since)).fetchall()
+        "AND observed_at IS NOT NULL AND observed_at>=?" + cut + " ORDER BY observed_at",
+        (provider, account, "balance:" + balance_id, since) + cut_args).fetchall()
     return [(float(row[0]), float(row[1])) for row in rows]
 
 
@@ -1285,20 +1295,23 @@ def _balance_pace(points: list[tuple[float, float]], now: float) -> dict | None:
 
 
 def _estimated_series(conn: sqlite3.Connection, provider: str, account: str, window: str,
-                      spec: dict, now: float) -> dict | None:
-    """The last good reading plus our own calls since it: two synthetic points and the estimate."""
+                      spec: dict, now: float, until: float | None = None) -> dict | None:
+    """The last good reading plus our own calls since it: two synthetic points and the estimate.
+    ``until`` (a replay) bounds both: the reading at or before it, the calls before it."""
+    cut, cut_args = _until_clause("observed_at", until)
     row = conn.execute(
         "SELECT observed_at, used_percent, resets_at FROM quota_readings "
         "WHERE provider=? AND account=? AND window=? AND status='ok' AND used_percent IS NOT NULL "
-        "AND observed_at IS NOT NULL ORDER BY observed_at DESC LIMIT 1",
-        (provider, account, window)).fetchone()
+        "AND observed_at IS NOT NULL" + cut + " ORDER BY observed_at DESC LIMIT 1",
+        (provider, account, window) + cut_args).fetchone()
     if row is None or row[1] is None:
         return None
     started = float(row[0])
+    spent, spent_args = _until_clause("timestamp", until, inclusive=False)
     tokens = conn.execute(
         "SELECT SUM(COALESCE(input_uncached,0)+COALESCE(cache_read,0)+COALESCE(cache_write,0)"
-        "+COALESCE(output,0)+COALESCE(reasoning,0)) FROM calls WHERE provider=? AND timestamp>=?",
-        (spec["calls_provider"], started)).fetchone()[0]
+        "+COALESCE(output,0)+COALESCE(reasoning,0)) FROM calls WHERE provider=? AND timestamp>=?" + spent,
+        (spec["calls_provider"], started) + spent_args).fetchone()[0]
     tokens = float(tokens or 0.0)
     estimated_percent = float(row[1]) + tokens / spec["tokens_per_point"]
     return {"percent": float(row[1]), "estimated_percent": estimated_percent,
@@ -1424,25 +1437,32 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
 #   id=usage-db@pace_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads one row per window and balance with identity newest meter value status current-period pace and peak clock; the default line follows the data-owned landing aim and stale Grok estimates remain explicit on the oc.sh usage_db pace surface.,
+#   comment=Reads one row per window and balance with identity newest meter value status current-period pace and peak clock; the default line follows the data-owned landing aim and stale Grok estimates remain explicit on the oc.sh usage_db pace surface. An optional until (a replay: oc.sh posture --at passes now = until) cuts every reading and estimate call after it so a past moment never reads the future; None reads as before.,
 # ]
-def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None) -> list[dict]:
-    """Every window's pace from the database, defaulting to the data-owned aim, with no live reading."""
+def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None,
+                until: float | None = None) -> list[dict]:
+    """Every window's pace from the database, defaulting to the data-owned aim, with no live reading.
+
+    ``until`` replays a past moment (``oc.sh posture --at``; pass ``now=until``): every reading
+    observed after it, and every call after it in a stale meter's estimate, is left out, so the
+    newest reading is the newest one at that moment. None, the default, reads everything as before.
+    """
     now = time.time() if now is None else now
     conn, owns = _connect(db)
     try:
         _ensure_schema(conn)
         since = now - PACE_SERIES_DAYS * 86400
+        cut, cut_args = _until_clause("observed_at", until)
         groups = conn.execute(
-            "SELECT provider, account, window FROM quota_readings WHERE observed_at>=? "
+            "SELECT provider, account, window FROM quota_readings WHERE observed_at>=?" + cut + " "
             "GROUP BY provider, account, window ORDER BY provider, account, window",
-            (since,)).fetchall()
+            (since,) + cut_args).fetchall()
         rows = []
         for provider, account, window in groups:
             provider, account, window = str(provider), str(account), str(window)
             peak = peak_clock(provider, now) if provider in PEAK_CLOCKS else None
             if window.startswith("balance:"):
-                points = _balance_points(conn, provider, account, window[len("balance:"):], since)
+                points = _balance_points(conn, provider, account, window[len("balance:"):], since, until)
                 if not points:
                     continue
                 rows.append({"provider": provider, "account": account, "window": window,
@@ -1452,19 +1472,19 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
                 continue
             newest = conn.execute(
                 "SELECT unit, used_percent, limit_value, resets_at, status, observed_at FROM quota_readings "
-                "WHERE provider=? AND account=? AND window=? AND observed_at>=? "
-                "ORDER BY observed_at DESC LIMIT 1", (provider, account, window, since)).fetchone()
+                "WHERE provider=? AND account=? AND window=? AND observed_at>=?" + cut + " "
+                "ORDER BY observed_at DESC LIMIT 1", (provider, account, window, since) + cut_args).fetchone()
             if newest is None:
                 continue
             unit, used_percent, limit_value, resets_at, status, observed_at = newest
-            points = _series_points(conn, provider, account, window, since)
+            points = _series_points(conn, provider, account, window, since, until)
             if not points:
                 continue
             limit = _num(limit_value)
             if limit is None and str(unit or "percent") == "percent":
                 limit = 100.0
             stale_spec = STALE_METERS.get(provider) if str(status or "") != "ok" else None
-            estimate = (_estimated_series(conn, provider, account, window, stale_spec, now)
+            estimate = (_estimated_series(conn, provider, account, window, stale_spec, now, until)
                         if stale_spec is not None else None)
             if estimate is not None:
                 pace = _pace_from_segment(_segments(estimate["points"])[-1], now=now,

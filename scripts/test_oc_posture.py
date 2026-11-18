@@ -1,0 +1,313 @@
+"""oc.sh posture: the family table, W1's role groups, spikes, logins, drift and the --at cut.
+
+Offline: every database is a temporary file built through usage_db_store.connect, every clock fixed.
+The fixture mirrors the replays page's F3 (Nov 18 05:00:19 UTC, the old allocator's 00:00 look)."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import oc_posture as posture  # noqa: E402
+import usage_db_store  # noqa: E402
+
+M1 = 1_794_978_019.0          # 2026-11-18T05:00:19Z
+HOUR = 3600.0
+
+QUEUE = """Header prose with `spikes:` mentioned in passing.
+
+```yaml
+allocator_queue:
+  - program: "[ap:MDQ6N8]"
+    words: seat allocator
+    class: critical
+    care: flexible
+  - program: "[ap:ZN65YR]"
+    words: unified archiving
+    class: important
+    care: open
+    hold: true                   # halted for Claude quota by Dan's ruling in 301
+  - program: "[ap:6MU3WV]"
+    words: conversation view
+    class: ordinary
+    hold: "until the new allocator is live (Dan, 305)"
+    note: "The Manager App's owner under its code freeze."
+spikes: []
+```
+"""
+
+
+@pytest.fixture(autouse=True)
+def state_dir(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setattr(posture, "STATE_DIR", state)
+    return state
+
+
+def seed_meter(conn, provider, account, window, points, *, resets, unit="percent", limit=100.0):
+    """points: (observed_at, percent); resets: a number, or a function of observed_at (rolling)."""
+    for observed, percent in points:
+        anchor = resets(observed) if callable(resets) else resets
+        conn.execute(
+            "INSERT INTO quota_readings (id, sampled_at, observed_at, provider, account, window, unit, used,"
+            " limit_value, remaining, used_percent, resets_at, age_seconds, status, source, raw)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (f"{provider}:{account}:{window}:{observed}", observed, observed, provider, account, window, unit,
+             percent / 100.0 * limit, limit, limit - percent / 100.0 * limit, percent, anchor, 0, "ok", "test",
+             "{}"))
+
+
+def seed_session(conn, sid, root, *, role=None, agent=None, title=None, stamp=None, name=None, first=None):
+    conn.execute("INSERT INTO sessions (id, program_root, seat_role, agent, title, stamp_row, first_call)"
+                 " VALUES (?,?,?,?,?,?,?)", (sid, root, role, agent, title, stamp, first))
+    if name and root.startswith("[ap:"):
+        conn.execute("INSERT OR IGNORE INTO programs (id, name, kind) VALUES (?,?,?)", (root, name, "program"))
+
+
+def seed_calls(conn, sid, provider, account, calls):
+    for index, (stamp, usd) in enumerate(calls):
+        conn.execute("INSERT INTO calls (id, session_id, timestamp, provider, billing_account, api_proxy_usd)"
+                     " VALUES (?,?,?,?,?,?)", (f"{sid}:{stamp}:{index}", sid, stamp, provider, account, usd))
+
+
+def spread(start, end, total, count=10):
+    step = (end - start) / (count - 1)
+    return [(start + step * i, total / count) for i in range(count)]
+
+
+def f3_ledger(path):
+    """F3: ChatGPT personal 82 → 90% over six hours (work unstarted); Claude third 82 → 86, personal
+    57 → 58, work 24. The seat allocator's Astra findings audit (stamped AUDIT_IMPL.findings, seat
+    role only 'quick worker') landed 92 minutes before; its Sol Fast repair leg is still calling."""
+    conn = usage_db_store.connect(Path(path))
+    six = M1 - 6 * HOUR
+    seed_meter(conn, "chatgpt", "personal", "weekly",
+               [(six + 2700 * k, 82.0 + k) for k in range(9)], resets=M1 + 97.5 * HOUR)
+    seed_meter(conn, "chatgpt", "personal", "weekly", [(M1 + 2 * HOUR, 99.0)], resets=M1 + 97.5 * HOUR)
+    seed_meter(conn, "chatgpt", "work", "weekly", [(six + 1800 * k, 0.0) for k in range(13)],
+               resets=lambda observed: observed + 168 * HOUR)
+    seed_meter(conn, "claude", "third", "weekly", [(six + 5400 * k, 82.0 + k) for k in range(5)],
+               resets=M1 + 98 * HOUR)
+    seed_meter(conn, "claude", "personal", "weekly", [(six, 57.0), (M1 - HOUR * 3, 58.0), (M1, 58.0)],
+               resets=M1 + 112 * HOUR)
+    seed_meter(conn, "claude", "work", "weekly", [(six, 24.0), (M1, 24.0)], resets=M1 + 131 * HOUR)
+    seed_session(conn, "ses_astra", "[ap:MDQ6N8]", role="quick worker", agent="quick-astra-max",
+                 stamp="AUDIT_IMPL.findings", name="PROGRAM · Seat allocator", first=six)
+    seed_session(conn, "ses_sol", "[ap:MDQ6N8]", role="quick worker", agent="quick-sol61-fast-xhigh",
+                 stamp="IMPL.repair_chain", first=six + HOUR)
+    seed_session(conn, "cc-cond", "[ap:MDQ6N8]", role="Conductor", agent="conductor", stamp="CONDUCTOR",
+                 first=six)
+    seed_session(conn, "cc-mgr", "manager:cc-mgr", role="Manager", agent="manager", first=six - HOUR)
+    seed_calls(conn, "ses_astra", "openai", "personal", spread(six + 600, M1 - 92 * 60, 101.0))
+    seed_calls(conn, "ses_astra", "openai", "personal", [(M1 + 600, 500.0)])          # after the moment
+    seed_calls(conn, "ses_sol", "openai", "personal", spread(six + HOUR, M1 - 20, 52.0))
+    seed_calls(conn, "cc-cond", "anthropic", "third", spread(six + 300, M1 - 60, 40.0))
+    seed_calls(conn, "cc-mgr", "anthropic", "third", spread(six + 300, M1 - 900, 20.0))
+    conn.commit()
+    return conn
+
+
+def build(conn, queue_text=QUEUE, *, now=M1, replay=True):
+    return posture.build_posture(conn, now=now, replay=replay, queue=posture.parse_queue(queue_text),
+                                 queue_source="test", queue_error=None, view=None, view_error=None)
+
+
+def family(report, name):
+    return next(f for f in report["families"] if f["family"] == name)
+
+
+def program(report, handle):
+    return next(p for p in report["programs"] if p["program"] == handle)
+
+
+# --------------------------------------------------------------------------- W1: role groups
+
+@pytest.mark.parametrize("code,role,agent,expected", [
+    ("AUDIT_IMPL.findings", "quick worker", "quick-astra-max", "auditors"),
+    ("IMPL.repair_chain", "quick worker", None, "doing"),
+    ("IMPL.primary", None, None, "doing"),
+    ("PROMPT_AUTHOR", "prompt author", None, "authors"),
+    ("PREPASS.base", "pre-pass / base", None, "authors"),
+    ("CONDUCTOR", "Conductor", "conductor", "conductor"),
+    ("PROSE.prose", "prose worker", None, "other"),
+    ("RESEARCH.evaluate", "quick worker", None, "other"),
+    (None, "adjudicator", "opus55-max", "auditors"),
+    (None, "quick worker", "quick-opus55-max", "doing"),
+    (None, "prompt author", None, "authors"),
+    (None, None, "conductor", "conductor"),
+    (None, None, None, "other"),
+])
+def test_role_groups_read_the_session_code_before_its_seat_role(code, role, agent, expected):
+    assert posture.role_group(code, role, agent) == expected
+
+
+def test_w1_a_quick_worker_stamped_as_a_findings_audit_lands_in_auditors(tmp_path):
+    """Check 7's W1 half: the Astra findings audit (seat role only 'quick worker') is an auditor, landed."""
+    report = build(f3_ledger(tmp_path / "usage.sqlite"))
+    chatgpt = program(report, "[ap:MDQ6N8]")["spend"]["families"]["chatgpt"]
+    assert chatgpt["groups"]["auditors"]["points"] == pytest.approx(5.3, abs=0.15)
+    assert chatgpt["groups"]["auditors"]["landed"] is True
+    assert chatgpt["groups"]["doing"]["landed"] is False
+    assert chatgpt["points"] == pytest.approx(8.0, abs=0.1)
+
+
+# --------------------------------------------------------------------------- check 7: F3 replay
+
+def test_f3_replay_claude_on_line_chatgpt_hot_and_chatgpt_to_work_before_95(tmp_path):
+    report = build(f3_ledger(tmp_path / "usage.sqlite"))
+    claude, chatgpt = family(report, "claude"), family(report, "chatgpt")
+    assert claude["band"] == "on line"
+    assert chatgpt["band"] == "hot"
+    weekly = claude["windows"][0]
+    assert weekly["line"] == pytest.approx(0.96, abs=0.01)
+    assert weekly["line_after_buffer"] == pytest.approx(0.96 - 10 / 24, abs=0.01)
+    assert weekly["programs_burn_h6"] == pytest.approx(weekly["burn_h6"] * 40 / 60, abs=0.01)
+    personal = next(l for l in chatgpt["windows"][0]["logins"] if l["account"] == "personal")
+    assert personal["used"] == 90.0          # the 99% reading after the moment is never read
+    assert personal["burn_h6"] == pytest.approx(8 / 6, abs=0.01)
+    proposal = next(p for p in report["logins"] if p["family"] == "chatgpt")
+    assert proposal["selected"] == "personal" and proposal["to"] == "work"
+    assert posture.parse_moment(proposal["switch_by"]) < M1 + 4 * HOUR
+    assert next(p for p in report["logins"] if p["family"] == "claude")["selected"] == "third"
+
+
+def test_the_cut_leaves_out_calls_after_the_moment(tmp_path):
+    report = build(f3_ledger(tmp_path / "usage.sqlite"))
+    usd = program(report, "[ap:MDQ6N8]")["spend"]["families"]["chatgpt"]["usd"]
+    assert usd == pytest.approx(153.0, abs=0.01)
+
+
+def test_claude_hot_when_programs_burn_past_the_line_less_the_buffer():
+    """Check 7's F2 half at the table: line 1.7 (1.2 after the buffer), programs burning about 2.7."""
+    logins = [{"family": "claude", "window": "weekly", "account": a, "used": u, "line": l, "lowered_line": l,
+               "burn_h1": b1, "burn_h6": b6, "stale": False, "peak_now": False}
+              for a, u, l, b1, b6 in (("personal", 21.0, 0.53, 0.0, 0.0), ("third", 23.0, 0.58, 4.75, 2.8),
+                                      ("work", 8.0, 0.55, 0.0, 0.17))]
+    table = posture.family_table(logins, {"claude_program_share_h6": 0.9, "claude_program_share_h1": 0.9},
+                                 aim=95.0, buffer_a_day=10.0)
+    weekly = table[0]["windows"][0]
+    assert table[0]["band"] == "hot"
+    assert weekly["ratio"] == pytest.approx(2.97 * 0.9 / (1.66 - 10 / 24), abs=0.05)
+
+
+def test_a_wall_when_every_login_is_within_three_points_of_95():
+    logins = [{"family": "chatgpt", "window": "weekly", "account": a, "used": u, "line": 0.01, "lowered_line": 0.01,
+               "burn_h1": 0.0, "burn_h6": 0.0, "stale": False, "peak_now": False}
+              for a, u in (("personal", 93.0), ("work", 92.5))]
+    assert posture.family_table(logins, {}, aim=95.0, buffer_a_day=10.0)[0]["band"] == "wall"
+
+
+# --------------------------------------------------------------------------- check 8: spikes
+
+def spike_queue(spike_yaml):
+    return QUEUE.replace("spikes: []", "spikes:\n" + spike_yaml)
+
+
+def spike_ledger(path):
+    """Two Claude logins: third resets 24 h after M1 (before the spike), work 131 h after (after it)."""
+    conn = usage_db_store.connect(Path(path))
+    seed_meter(conn, "claude", "third", "weekly", [(M1 - 6 * HOUR, 80.0), (M1, 83.0)], resets=M1 + 24 * HOUR)
+    seed_meter(conn, "claude", "work", "weekly", [(M1 - 6 * HOUR, 24.0), (M1, 25.0)], resets=M1 + 131 * HOUR)
+    seed_session(conn, "cc-ua", "[ap:ZN65YR]", role="Conductor", stamp="CONDUCTOR", name="PROGRAM · Unified")
+    conn.commit()
+    return conn
+
+
+def test_check8_a_spike_lowers_only_windows_that_reset_after_its_start(tmp_path):
+    queue = spike_queue('  - for: [unified archiving]\n    from: 2026-11-20 05:00 UTC\n    pace: 0.3\n'
+                        '    release_by: 2026-11-21 05:00 UTC\n    why: "Dan: a big restart in two days"\n')
+    report = build(spike_ledger(tmp_path / "usage.sqlite"), queue)
+    assert report["spikes"][0]["state"] == "pending"
+    logins = {l["account"]: l for l in family(report, "claude")["windows"][0]["logins"]}
+    assert logins["third"]["lowered_line"] == pytest.approx(logins["third"]["line"])        # resets before from
+    assert logins["work"]["lowered_line"] == pytest.approx(0.3 * logins["work"]["line"])    # resets after from
+    weekly = family(report, "claude")["windows"][0]
+    assert weekly["lowered_line"] == pytest.approx(logins["third"]["line"] + 0.3 * logins["work"]["line"])
+
+
+def test_check8_a_spike_past_release_by_with_no_spend_reads_expired_and_goes(tmp_path):
+    queue = spike_queue('  - for: [unified archiving]\n    from: 2026-11-17 05:00 UTC\n    pace: 0.3\n'
+                        '    release_by: 2026-11-18 04:00 UTC\n    why: "never came"\n')
+    report = build(spike_ledger(tmp_path / "usage.sqlite"), queue)
+    assert report["spikes"][0]["state"] == "expired"
+    assert any("passed its release_by" in line for line in report["drift"])
+    work = next(l for l in family(report, "claude")["windows"][0]["logins"] if l["account"] == "work")
+    assert work["lowered_line"] == pytest.approx(work["line"])
+
+
+def test_check8_a_for_program_spending_after_from_minus_two_hours_starts_the_spike(tmp_path):
+    conn = spike_ledger(tmp_path / "usage.sqlite")
+    seed_calls(conn, "cc-ua", "anthropic", "work", [(M1 - HOUR, 2.0)])
+    conn.commit()
+    queue = spike_queue('  - for: [unified archiving]\n    from: 2026-11-18 05:30 UTC\n    pace: 0.3\n'
+                        '    release_by: 2026-11-19 05:00 UTC\n    why: "starting now"\n')
+    report = build(conn, queue)
+    assert report["spikes"][0]["state"] == "started"
+    work = next(l for l in family(report, "claude")["windows"][0]["logins"] if l["account"] == "work")
+    assert work["lowered_line"] == pytest.approx(work["line"])
+
+
+@pytest.mark.parametrize("now,first,expected", [(M1, None, "pending"), (M1 + 30 * HOUR, None, "late"),
+                                                (M1 + 50 * HOUR, None, "expired"), (M1 + 50 * HOUR, M1, "started")])
+def test_spike_states(now, first, expected):
+    spike = {"from": "2026-11-19 05:00 UTC", "release_by": "2026-11-20 05:00 UTC"}
+    assert posture.spike_state(spike, now, first) == expected
+
+
+# --------------------------------------------------------------------------- the status page
+
+def test_the_queue_page_reads_tolerantly():
+    queue = posture.parse_queue(QUEUE)
+    entries = {e["program"]: e for e in queue["entries"]}
+    assert [e["rank"] for e in queue["entries"]] == [1, 2, 3]
+    assert entries["[ap:ZN65YR]"]["held"] and entries["[ap:ZN65YR]"]["hold"].startswith("halted for Claude quota")
+    assert entries["[ap:6MU3WV]"]["class"] == "important"            # 'ordinary' reads as important
+    assert entries["[ap:6MU3WV]"]["hold"] == "until the new allocator is live (Dan, 305)"
+    assert entries["[ap:6MU3WV]"]["note"].startswith("The Manager App")
+    assert entries["[ap:MDQ6N8]"]["held"] is False and queue["spikes"] == []
+
+
+def test_spikes_in_a_separate_fence_are_read_too():
+    note = QUEUE.replace("spikes: []\n", "") + ("\n```yaml\nspikes:\n  - for: [seat allocator]\n"
+                                                "    from: 2026-11-19 14:00 UTC\n    pace: 0.5\n```\n")
+    assert posture.parse_queue(note)["spikes"][0]["pace"] == 0.5
+
+
+def test_drift_names_a_quiet_listed_program_a_held_running_one_and_an_unlisted_full_one(tmp_path):
+    conn = f3_ledger(tmp_path / "usage.sqlite")
+    seed_session(conn, "cc-ua", "[ap:ZN65YR]", role="Conductor", stamp="CONDUCTOR", name="PROGRAM · Unified")
+    seed_calls(conn, "cc-ua", "anthropic", "third", [(M1 - 60, 0.5)])
+    seed_session(conn, "cc-new", "[ap:NEWONE]", role="Conductor", stamp="CONDUCTOR", name="PROGRAM · New one")
+    seed_calls(conn, "cc-new", "anthropic", "third", [(M1 - 120, 0.5)])
+    conn.commit()
+    queue = QUEUE.replace('  - program: "[ap:6MU3WV]"', '  - program: "[ap:QUIET1]"\n    words: quiet one\n'
+                                                       '  - program: "[ap:6MU3WV]"')
+    drift = build(conn, queue)["drift"]
+    assert any("unified archiving [ap:ZN65YR] is held but running" in line for line in drift)
+    assert any("[ap:NEWONE] is running but not on the status page" in line for line in drift)
+    assert any("quiet one [ap:QUIET1]: no calls for 24 h and no hold" in line for line in drift)
+
+
+# --------------------------------------------------------------------------- the command
+
+def test_the_command_replays_a_moment_as_json(tmp_path, capsys):
+    f3_ledger(tmp_path / "usage.sqlite").close()
+    queue = tmp_path / "queue.md"
+    queue.write_text(QUEUE, encoding="utf-8")
+    code = posture.main(["--json", "--db", str(tmp_path / "usage.sqlite"), "--queue-file", str(queue),
+                         "--at", "2026-11-18T05:00:19Z"])
+    assert code == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["at"] == "2026-11-18T05:00:19Z" and report["replay"] is True
+    assert {f["family"]: f["band"] for f in report["families"]} == {"claude": "on line", "chatgpt": "hot"}
+    assert report["liveness"].startswith("calls before --at")
+
+
+def test_the_command_refuses_a_future_moment(capsys):
+    assert posture.main(["--at", "2099-01-01T00:00:00Z", "--no-queue", "--no-view"]) == 2
+    assert "past moment" in capsys.readouterr().err

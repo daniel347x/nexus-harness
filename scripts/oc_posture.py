@@ -1,0 +1,920 @@
+#!/usr/bin/env python3
+"""oc.sh posture: the allocator's one reading. Measured burn against each subscription's line; read-only.
+
+    oc.sh posture                              # family table, login proposals, per-program spend, drift
+    oc.sh posture --json                       # the same, for the allocator agent and the forklift
+    oc.sh posture --at 2026-11-18T05:00:19Z    # replay a past moment: nothing after it is read
+    oc.sh posture --queue-file PATH            # the status page from a saved note (tests, replays)
+
+Per subscription family (the posture design A4 [ap:XGR7BU] §4): each login's used %, its line to the
+95% aim, its 1 h and 6 h burn (never across a reset); the family's line (Claude's less Dan's buffer of
+10 points a day), a planned spike's lowered line, the ratio and the band: cold < 0.7 · on line 0.7–1.3
+· hot > 1.3 · wall. Per program: six-hour spend by family and by role group (contract W1), `landed`
+beside a group with no call in 15 minutes. Logins: A4 §5d's sort, as a proposal. Drift between the
+status page [ap:153CP4] and what the machines see. It writes nothing anywhere.
+
+Points are percent points of one login's meter. A program's points are the meter's measured burn
+shared out by the program's API-dollar share of that family's calls in the same six hours.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import usage_db_quota as quota  # noqa: E402
+
+QUEUE_PAGE = "[ap:153CP4]"
+AIM = 95.0
+BUFFER_POINTS_A_DAY = 10.0       # claude_reserve_points_a_day on the ladders page [ap:UM3CSW]
+NEXT_WAKE_MINUTES = 50.0
+SPEND_WINDOW = 6 * 3600          # six-hour spend
+LANDED_AFTER = 15 * 60           # a role group with no call in 15 minutes has landed (W1)
+STALE_AFTER = 15 * 60            # a meter reading older than this is stale: never tighten on it
+QUIET_DRIFT = 24 * 3600          # a listed program with no calls for a day and no hold is drift
+SPIKE_EARLY = 2 * 3600           # a `for` program spending after `from` minus two hours starts the spike
+COLD_BELOW, HOT_OVER = 0.7, 1.3
+WALL_MARGIN = 3.0                # every login within 3 points of its switch line: wall
+REFILL_WITHIN_H = 3.0            # a login this close to its reset counts as refilled
+BANDS = ("cold", "on line", "hot", "wall")
+METER_FAMILIES = {"claude": "claude", "chatgpt": "chatgpt", "grok": "grok", "kimi": "kimi", "zai": "glm"}
+CALL_FAMILIES = {"anthropic": "claude", "openai": "chatgpt", "xai": "grok", "kimi-code-plan-global": "kimi",
+                 "zai-coding-plan": "glm", "opencode-go": "go", "openrouter": "openrouter"}
+PRIMARY_WINDOW = {"claude": "weekly", "chatgpt": "weekly", "grok": "weekly", "kimi": "monthly", "glm": "weekly"}
+PEAK_FAMILIES = {"glm", "go"}
+GROUPS = ("conductor", "authors", "auditors", "doing", "other")
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "opencode-companion"
+
+
+# ----------------------------------------------------------------------------- small readers
+
+def iso(ts: float | None) -> str | None:
+    return None if ts is None else datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def hm(ts: float | None) -> str:
+    return "—" if ts is None else datetime.fromtimestamp(ts, timezone.utc).strftime("%m-%d %H:%M")
+
+
+def parse_moment(value) -> float | None:
+    """An ISO moment or the status page's `2026-11-19 14:00 UTC`, as UTC epoch seconds."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, datetime):
+        moment = value
+    else:
+        text = str(value).strip()
+        text = re.sub(r"\s*UTC$", "", text).replace(" ", "T")
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        moment = datetime.fromisoformat(text)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.timestamp()
+
+
+def _rows(conn: sqlite3.Connection, sql: str, args=()) -> list[dict]:
+    cursor = conn.execute(sql, args)
+    names = [d[0] for d in cursor.description]
+    return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+
+def r1(value):
+    return None if value is None else round(float(value), 1)
+
+
+def r2(value):
+    return None if value is None else round(float(value), 2)
+
+
+# ----------------------------------------------------------------------------- the status page
+
+def queue_fence(note: str) -> str | None:
+    """The raw ```yaml fence that holds `allocator_queue:` (its comments carry `hold: true` reasons)."""
+    for fence in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note or "", flags=re.S):
+        if re.search(r"^\s*allocator_queue\s*:", fence, flags=re.M):
+            return fence
+    return None
+
+
+def hold_comments(fence: str | None) -> dict[str, str]:
+    """program → the comment on its `hold:` line, for `hold: true  # why`."""
+    found: dict[str, str] = {}
+    current = None
+    for line in (fence or "").splitlines():
+        program = re.match(r"^\s*-\s*program\s*:\s*[\"']?([^\"'#\s]+)", line)
+        if program:
+            current = program.group(1)
+            continue
+        hold = re.match(r"^\s*hold\s*:[^#]*#\s*(.+?)\s*$", line)
+        if hold and current:
+            found[current] = hold.group(1)
+    return found
+
+
+def parse_queue(note: str) -> dict:
+    """The status page (A4 §3, `allocator-queue/2`), tolerant: string or `hold: true # why`, `note`,
+    `class: ordinary` (important), and `spikes:` in the same fence or a separate one."""
+    from oc_common import extract_yaml_block
+    warnings: list[str] = []
+    block = extract_yaml_block(note or "", "allocator_queue") or {}
+    raw = block.get("allocator_queue") or []
+    if not isinstance(raw, list):
+        warnings.append("allocator_queue is not a list; read as empty")
+        raw = []
+    spikes = block.get("spikes")
+    if spikes is None:
+        spikes = (extract_yaml_block(note or "", "spikes") or {}).get("spikes")
+    if spikes is None:
+        spikes = []
+    if not isinstance(spikes, list):
+        warnings.append("spikes is not a list; read as empty")
+        spikes = []
+    comments = hold_comments(queue_fence(note or ""))
+    entries = []
+    for rank, item in enumerate(raw, start=1):
+        if not isinstance(item, dict) or not item.get("program"):
+            warnings.append(f"entry {rank} has no program; skipped")
+            continue
+        program = str(item["program"]).strip()
+        klass = str(item.get("class") or "important").strip().lower()
+        if klass == "ordinary":
+            klass = "important"
+        if klass not in ("critical", "important", "background"):
+            warnings.append(f"{program}: class {klass!r} read as important")
+            klass = "important"
+        hold = item.get("hold")
+        if isinstance(hold, str) and hold.strip():
+            held, reason = True, hold.strip()
+        elif hold is True:
+            held, reason = True, comments.get(program)
+        else:
+            held, reason = False, None
+        entries.append({"rank": rank, "program": program, "words": str(item.get("words") or program).strip(),
+                        "class": klass, "care": str(item.get("care") or "flexible").strip().lower(),
+                        "held": held, "hold": reason, "note": item.get("note")})
+    return {"entries": entries, "spikes": [s for s in spikes if isinstance(s, dict)], "warnings": warnings}
+
+
+async def _read_page(handle: str) -> str:
+    from oc_common import Workflowy
+    async with Workflowy() as wf:
+        _, note = await wf.read_note(handle)
+    return note
+
+
+def read_queue_note(args) -> tuple[str | None, str, str | None]:
+    """(note, source, error): a saved note, the live page, or nothing."""
+    if args.no_queue:
+        return None, "none", None
+    if args.queue_file:
+        return Path(args.queue_file).read_text(encoding="utf-8"), args.queue_file, None
+    try:
+        return asyncio.run(_read_page(args.queue)), args.queue, None
+    except Exception as exc:  # noqa: BLE001 - a missing page is reported, never fatal
+        return None, args.queue, f"status page unreadable: {' '.join(str(exc).split())[:200]}"
+
+
+# ----------------------------------------------------------------------------- spikes
+
+# @beacon[
+#   id=oc-posture@spike_state,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=One planned spike's state at the moment (A4 §6): started once a `for` program spends after `from` minus two hours; expired at `release_by` with no such spend; late past `from`; pending before it. Pending and late hold the lowered line.,
+# ]
+def spike_state(spike: dict, now: float, first_spend: float | None) -> str:
+    """pending · late · started · expired, from the spike's times and its programs' first spend after
+    `from` minus two hours (``first_spend``: None when none of them has spent since)."""
+    start = parse_moment(spike.get("from"))
+    release = parse_moment(spike.get("release_by"))
+    if first_spend is not None:
+        return "started"
+    if release is not None and now >= release:
+        return "expired"
+    if start is not None and now >= start:
+        return "late"
+    return "pending"
+
+
+# @beacon[
+#   id=oc-posture@spike_factor,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=The share of a login's line a spike in force leaves for now: its pace when the login's family is covered (its `on` list, else every family) and its reset falls after `from`; 1 (the full line) when it resets before `from`, since that room expires anyway.,
+# ]
+def spike_factor(family: str, resets_at: float | None, spikes: list[dict]) -> float:
+    """The lowest `pace` among spikes in force that cover this login, else 1.0."""
+    factor = 1.0
+    for spike in spikes:
+        if spike.get("state") not in ("pending", "late"):
+            continue
+        covered = spike.get("on")
+        if covered and family not in [str(f).strip().lower() for f in covered]:
+            continue
+        start = parse_moment(spike.get("from"))
+        if start is None or resets_at is None or resets_at <= start:
+            continue
+        try:
+            factor = min(factor, max(0.0, float(spike.get("pace"))))
+        except (TypeError, ValueError):
+            continue
+    return factor
+
+
+# ----------------------------------------------------------------------------- role groups (W1)
+
+# @beacon[
+#   id=oc-posture@role_group,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=W1's role group for one session, by its row code first (AUDIT_* auditors · IMPL.* doing · PROMPT_AUTHOR and PREPASS authors · CONDUCTOR · any other code other), then sessions.seat_role, then its agent and title; seat_role alone hides implementers and finders behind "quick worker".,
+# ]
+def role_group(row_code, seat_role, agent=None, title=None) -> str:
+    """conductor · authors · auditors · doing · other (contract W1, with the pre-pass's correction 2)."""
+    code = str(row_code or "").strip().upper()
+    if code:
+        if code.startswith("AUDIT"):
+            return "auditors"
+        if code.startswith("IMPL"):
+            return "doing"
+        if code.startswith("PROMPT_AUTHOR") or code.startswith("PREPASS"):
+            return "authors"
+        if code.startswith("CONDUCTOR"):
+            return "conductor"
+        return "other"
+    for text in (str(seat_role or "").lower(), f"{agent or ''} {title or ''}".lower()):
+        if not text.strip():
+            continue
+        if "conductor" in text:
+            return "conductor"
+        if any(word in text for word in ("audit", "adjudicat", "recheck", "strictness", "verdict")):
+            return "auditors"
+        if any(word in text for word in ("prompt author", "pre-pass", "prepass")):
+            return "authors"
+        if any(word in text for word in ("implement", "repair", "quick worker")):
+            return "doing"
+        return "other"
+    return "other"
+
+
+def program_key(root, stamp_program, kind) -> str | None:
+    """The program a call belongs to (allocator_telemetry's rule): its stamp, else an [ap:] root."""
+    if stamp_program:
+        return str(stamp_program)
+    if root and (kind == "program" or str(root).startswith("[ap:")):
+        return str(root)
+    return None
+
+
+def outside_lane(root) -> str:
+    text = str(root or "")
+    if text.startswith("manager:"):
+        return "Managers"
+    if text.startswith("job:manager-label:"):
+        return "Manager jobs"
+    if text.startswith("job:manager:"):
+        return "forks"
+    return "other"
+
+
+# ----------------------------------------------------------------------------- meters
+
+def period_hours(window: str) -> float | None:
+    name = window.lower()
+    if name.startswith("5h") or "five" in name:
+        return 5.0
+    if name.startswith("weekly") or "seven" in name:
+        return 168.0
+    if name.startswith("monthly"):
+        return 720.0
+    return None
+
+
+def login_line(used, hours_left, period, aim) -> tuple[float | None, bool]:
+    """Points an hour that land the login on the aim at its reset; a weekly or monthly login within
+    three hours of its reset counts as refilled (A4 §4)."""
+    if used is None or hours_left is None or hours_left <= 0:
+        return None, False
+    if period and period > 24 and hours_left < REFILL_WITHIN_H:
+        return aim / (hours_left + period), True
+    return max(aim - used, 0.0) / hours_left, False
+
+
+def read_logins(conn, now: float, until: float | None, aim: float,
+                db_path: Path | None = None) -> tuple[list[dict], list[dict]]:
+    """Every metered login (window) and every balance at the moment, in percent points."""
+    try:
+        rows = quota.pace_report(conn, aim=aim, now=now, until=until)
+    except sqlite3.OperationalError:
+        if db_path is None:
+            raise
+        # A ledger missing a quota table cannot pass pace_report's schema check read-only: read it the
+        # way `oc.sh usage_db pace` does, on pace_report's own connection.
+        rows = quota.pace_report(str(db_path), aim=aim, now=now, until=until)
+    logins, balances = [], []
+    for row in rows:
+        family = METER_FAMILIES.get(row["provider"])
+        if row.get("kind") == "balance":
+            pace = (row.get("pace") or {}).get("burn_per_day") or {}
+            balances.append({"provider": row["provider"], "account": row["account"], "window": row["window"],
+                             "remaining_usd": r2(row.get("remaining")),
+                             "usd_a_day_1d": r2((pace.get("d1") or {}).get("rate")),
+                             "usd_a_day_7d": r2((pace.get("d7") or {}).get("rate"))})
+            continue
+        if family is None or "fable" in row["window"]:
+            continue
+        limit = _rows(conn, "SELECT limit_value, unit FROM quota_readings WHERE provider=? AND account=? "
+                            "AND window=? AND observed_at<=? ORDER BY observed_at DESC LIMIT 1",
+                      (row["provider"], row["account"], row["window"], now))
+        limit_value = limit[0]["limit_value"] if limit else None
+        scale = (100.0 / limit_value if limit_value and str(row.get("unit") or "percent") != "percent" else 1.0)
+        pace = row.get("pace") or {}
+        burns = pace.get("burn_per_hour") or {}
+        used = pace.get("estimated_percent_used", row.get("used_percent"))
+        resets = row.get("resets_at")
+        hours_left = (resets - now) / 3600.0 if resets is not None and resets > now else None
+        line, refilled = login_line(used, hours_left, period_hours(row["window"]), aim)
+        observed = row.get("observed_at")
+        age = None if observed is None else now - observed
+        h1, h6 = burns.get("h1"), burns.get("h6")
+        logins.append({
+            "family": family, "provider": row["provider"], "account": row["account"], "window": row["window"],
+            "used": used, "resets_at": resets, "hours_left": hours_left, "line": line, "refilled": refilled,
+            "burn_h1": None if not h1 else h1["rate"] * scale, "burn_h6": None if not h6 else h6["rate"] * scale,
+            "span_h6": None if not h6 else h6["measured_over_hours"],
+            "state": pace.get("state"), "estimated": bool(pace.get("estimated")),
+            "age_minutes": None if age is None else age / 60.0,
+            "stale": age is None or age > STALE_AFTER or str(row.get("status") or "ok") != "ok",
+            "peak_now": bool((row.get("peak") or {}).get("now"))})
+    return logins, balances
+
+
+# ----------------------------------------------------------------------------- spend by program
+
+def read_spend(conn, start: float, end: float) -> list[dict]:
+    """Every call in [start, end), with its session's program, row code, role, agent and title."""
+    base = ("SELECT c.session_id, c.timestamp, c.provider, c.billing_account, c.api_proxy_usd, "
+            "s.program_root, s.stamp_program, s.seat_role, s.agent, s.title, p.kind AS program_kind, "
+            "p.name AS program_name, {code} AS row_code FROM calls c "
+            "LEFT JOIN sessions s ON s.id=c.session_id LEFT JOIN programs p ON p.id=s.program_root {join}"
+            "WHERE c.timestamp>=? AND c.timestamp<?")
+    try:
+        return _rows(conn, base.format(code="sr.row_code",
+                                        join="LEFT JOIN session_rows sr ON sr.session_id=c.session_id "),
+                     (start, end))
+    except sqlite3.OperationalError:  # an older ledger without the view: the stamp alone
+        return _rows(conn, base.format(code="s.stamp_row", join=""), (start, end))
+
+
+def last_calls(conn, programs: list[str], end: float) -> dict[str, float | None]:
+    found = {}
+    for program in programs:
+        rows = _rows(conn, "SELECT max(c.timestamp) AS last FROM calls c JOIN sessions s ON s.id=c.session_id "
+                           "WHERE (s.program_root=? OR s.stamp_program=?) AND c.timestamp<?",
+                     (program, program, end))
+        found[program] = rows[0]["last"] if rows else None
+    return found
+
+
+def first_spend_after(conn, programs: list[str], start: float, end: float) -> float | None:
+    if not programs:
+        return None
+    marks = ",".join("?" for _ in programs)
+    rows = _rows(conn, f"SELECT min(c.timestamp) AS first FROM calls c JOIN sessions s ON s.id=c.session_id "
+                       f"WHERE (s.program_root IN ({marks}) OR s.stamp_program IN ({marks})) "
+                       f"AND c.timestamp>=? AND c.timestamp<?", (*programs, *programs, start, end))
+    return rows[0]["first"] if rows else None
+
+
+def selected_logins(conn, end: float, replay: bool) -> dict[str, dict]:
+    """Which login takes new work: Claude from its selection file (live, or a replay after the
+    selection), else the newest Claude session's login; ChatGPT from the newest GPT call's login
+    (one selector moves every running GPT session)."""
+    chosen: dict[str, dict] = {}
+    path = STATE_DIR / "claude-account.json"
+    try:
+        selection = json.loads(path.read_text(encoding="utf-8"))
+        at = float(selection.get("selected_at") or 0)
+        if selection.get("label") and (not replay or at <= end):
+            chosen["claude"] = {"account": selection["label"], "since": iso(at) if at else None,
+                                "source": "the Claude selection file"}
+    except (OSError, ValueError, TypeError):
+        pass
+    if "claude" not in chosen:
+        rows = _rows(conn, "SELECT c.billing_account AS account FROM calls c JOIN sessions s ON s.id=c.session_id "
+                           "WHERE c.provider='anthropic' AND c.billing_account IS NOT NULL AND c.timestamp<? "
+                           "ORDER BY s.first_call DESC LIMIT 1", (end,))
+        if rows:
+            chosen["claude"] = {"account": rows[0]["account"], "since": None, "source": "the newest Claude session"}
+    rows = _rows(conn, "SELECT billing_account AS account, timestamp FROM calls WHERE provider='openai' "
+                       "AND billing_account IS NOT NULL AND timestamp<? ORDER BY timestamp DESC LIMIT 1", (end,))
+    if rows:
+        chosen["chatgpt"] = {"account": rows[0]["account"], "since": None, "source": "the newest GPT call"}
+    return chosen
+
+
+def read_seals(now: float) -> set[str]:
+    sealed = set()
+    try:
+        lines = (STATE_DIR / "program-seals.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return sealed
+    for line in lines:
+        try:
+            row = json.loads(line)
+            if row.get("core") and float(row.get("sealed_at") or 0) / 1000.0 <= now:
+                sealed.add(f"[ap:{row['core']}]")
+        except (ValueError, TypeError):
+            continue
+    return sealed
+
+
+def read_view() -> tuple[dict[str, dict], str | None]:
+    """Live program state from `oc.sh view --json` (handle → group, reason, in flight, sealed)."""
+    try:
+        done = subprocess.run(["bash", str(Path(__file__).resolve().parent / "oc.sh"), "view", "--json"],
+                              capture_output=True, text=True, timeout=90, check=False)
+        data = json.loads(done.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return {}, f"oc.sh view --json unreadable: {exc}"
+    states = {}
+    for entry in data.get("entries") or []:
+        if entry.get("kind") == "program" and entry.get("handle"):
+            states[entry["handle"]] = {"group": entry.get("group"), "reason": entry.get("reason") or None,
+                                       "in_flight": entry.get("busyCount"), "sealed": entry.get("sealed")}
+    return states, None
+
+
+# ----------------------------------------------------------------------------- the posture
+
+def _band(ratio, logins, aim, peak_now) -> str | None:
+    used = [l["used"] for l in logins if l["used"] is not None]
+    if used and (all(u >= aim - WALL_MARGIN for u in used) or any(u >= 100.0 for u in used)):
+        return "wall"
+    if ratio is None:
+        return None
+    band = "cold" if ratio < COLD_BELOW else "on line" if ratio <= HOT_OVER else "hot"
+    if peak_now and band != "hot":
+        band = BANDS[BANDS.index(band) + 1]  # peak hours read one band hotter
+    return band
+
+
+# @beacon[
+#   id=oc-posture@family_table,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=Each subscription family's rows (A4 §4): per window kind the summed login lines, the spike-lowered line, 1 h and 6 h burn and the ratio and band; Claude's ratio is the programs' own burn over its line less Dan's buffer. The family's worst window decides its band.,
+# ]
+def family_table(logins: list[dict], spend: dict, *, aim: float, buffer_a_day: float) -> list[dict]:
+    """One row per family, each with its window kinds; ``spend`` carries Claude's program shares."""
+    families: dict[str, dict] = {}
+    for login in logins:
+        families.setdefault(login["family"], {}).setdefault(login["window"], []).append(login)
+    table = []
+    for family in sorted(families, key=lambda f: list(METER_FAMILIES.values()).index(f)):
+        kinds = []
+        for window, members in sorted(families[family].items()):
+            lines = [m["line"] for m in members if m["line"] is not None]
+            line = sum(lines) if lines else None
+            lowered = sum(m["lowered_line"] for m in members if m["lowered_line"] is not None) if lines else None
+            burn_h1 = sum(m["burn_h1"] or 0.0 for m in members)
+            burn_h6 = sum(m["burn_h6"] or 0.0 for m in members)
+            row = {"window": window, "line": line, "lowered_line": lowered if lowered != line else None,
+                   "burn_h1": burn_h1, "burn_h6": burn_h6, "stale": any(m["stale"] for m in members),
+                   "peak_now": any(m["peak_now"] for m in members)}
+            basis = lowered if lowered is not None else line
+            if family == "claude" and basis is not None:
+                buffer = buffer_a_day / 24.0
+                share6, share1 = spend.get("claude_program_share_h6", 1.0), spend.get("claude_program_share_h1", 1.0)
+                row.update({"buffer": buffer, "line_after_buffer": basis - buffer,
+                            "programs_burn_h6": burn_h6 * share6, "programs_burn_h1": burn_h1 * share1})
+                denominator, burn6, burn1 = basis - buffer, burn_h6 * share6, burn_h1 * share1
+            else:
+                denominator, burn6, burn1 = basis, burn_h6, burn_h1
+            if denominator is not None and denominator > 0:
+                row["ratio"], row["ratio_h1"] = burn6 / denominator, burn1 / denominator
+            else:
+                row["ratio"] = row["ratio_h1"] = None
+            row["band"] = _band(row["ratio"], members, aim, row["peak_now"] and family in PEAK_FAMILIES)
+            if row["band"] is None and denominator is not None and denominator <= 0 and burn6 > 0:
+                row["band"] = "hot"  # no room left after the buffer, and programs still burn
+            row["logins"] = members
+            kinds.append(row)
+        banded = [k for k in kinds if k["band"]]
+        worst = (max(banded, key=lambda k: (BANDS.index(k["band"]), k["window"] == PRIMARY_WINDOW.get(family)))
+                 if banded else None)
+        table.append({"family": family, "band": worst["band"] if worst else None,
+                      "decided_by": worst["window"] if worst else None, "windows": kinds})
+    return table
+
+
+def aggregate_spend(calls: list[dict], *, now: float, family_points: dict[str, float]) -> dict:
+    """Per program and family: API dollars, points and role groups; outside programs by lane;
+    Claude's program share of its API dollars over six hours and over the last hour."""
+    totals: dict[str, float] = {}
+    programs: dict[str, dict] = {}
+    outside: dict[str, dict[str, float]] = {}
+    claude = {"h6": 0.0, "h6_programs": 0.0, "h1": 0.0, "h1_programs": 0.0}
+    for call in calls:
+        family = CALL_FAMILIES.get(call["provider"] or "", "other")
+        usd = float(call["api_proxy_usd"] or 0.0)
+        totals[family] = totals.get(family, 0.0) + usd
+        program = program_key(call["program_root"], call["stamp_program"], call["program_kind"])
+        if family == "claude":
+            claude["h6"] += usd
+            claude["h6_programs"] += usd if program else 0.0
+            if call["timestamp"] >= now - 3600:
+                claude["h1"] += usd
+                claude["h1_programs"] += usd if program else 0.0
+        if not program:
+            lane = outside_lane(call["program_root"])
+            outside.setdefault(family, {}).setdefault(lane, 0.0)
+            outside[family][lane] += usd
+            continue
+        entry = programs.setdefault(program, {"program": program, "name": call["program_name"],
+                                              "last_call": None, "families": {}})
+        entry["last_call"] = max(entry["last_call"] or 0.0, call["timestamp"])
+        fam = entry["families"].setdefault(family, {"usd": 0.0, "calls": 0, "groups": {}})
+        fam["usd"] += usd
+        fam["calls"] += 1
+        group = fam["groups"].setdefault(role_group(call["row_code"], call["seat_role"], call["agent"],
+                                                    call["title"]),
+                                         {"usd": 0.0, "sessions": set(), "last_call": 0.0})
+        group["usd"] += usd
+        group["sessions"].add(call["session_id"])
+        group["last_call"] = max(group["last_call"], call["timestamp"])
+    factor = {f: (family_points[f] / totals[f]) if totals.get(f) and f in family_points else None
+              for f in totals}
+    for entry in programs.values():
+        for family, fam in entry["families"].items():
+            rate = factor.get(family)
+            fam["points"] = None if rate is None else fam["usd"] * rate
+            for group in fam["groups"].values():
+                group["points"] = None if rate is None else group["usd"] * rate
+                group["landed"] = group["last_call"] < now - LANDED_AFTER
+                group["sessions"] = len(group["sessions"])
+    lanes = {family: {lane: {"usd": usd, "points": None if factor.get(family) is None else usd * factor[family]}
+                      for lane, usd in sorted(by_lane.items())}
+             for family, by_lane in sorted(outside.items())}
+    return {"programs": programs, "outside": lanes, "usd": totals,
+            "claude_program_share_h6": claude["h6_programs"] / claude["h6"] if claude["h6"] else 0.0,
+            "claude_program_share_h1": claude["h1_programs"] / claude["h1"] if claude["h1"] else 0.0}
+
+
+def _room_lost(login, aim) -> float:
+    if login["used"] is None or login["hours_left"] is None:
+        return 0.0
+    return max(0.0, (aim - login["used"]) - max(login["burn_h6"] or 0.0, 0.0) * login["hours_left"])
+
+
+def _crossing_hours(login, aim) -> float | None:
+    burn = login["burn_h6"] or 0.0
+    if login["used"] is None or burn <= 0:
+        return None
+    return max(aim - login["used"], 0.0) / burn
+
+
+# @beacon[
+#   id=oc-posture@propose_logins,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=A4 §5d's login sort as proposals, never acts: Claude stays on its login until 95% or before the next wake, then the login under 90% resetting soonest, earlier only for 15 points expiring within 36 h on a sooner reset; ChatGPT stays until it would cross 95% before the next wake and names when, then the other login with 10 points, earlier only for 20 points lost within 24 h.,
+# ]
+def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float, next_wake_h: float) -> list[dict]:
+    proposals = []
+    for family in ("claude", "chatgpt"):
+        members = [l for l in logins if l["family"] == family and l["window"] == PRIMARY_WINDOW[family]]
+        if not members:
+            continue
+        choice = (selected.get(family) or {}).get("account")
+        current = next((l for l in members if l["account"] == choice), None)
+        others = [l for l in members if l is not current]
+        proposal = {"family": family, "selected": choice, "selected_source": (selected.get(family) or {}).get("source"),
+                    "proposal": "stay", "to": None, "switch_by": None, "why": ""}
+        if current is None:
+            ready = sorted((l for l in members if (l["used"] or 0) < 90 and l["hours_left"] is not None),
+                           key=lambda l: l["hours_left"])
+            if ready:
+                proposal.update(proposal="switch", to=ready[0]["account"],
+                                why="no known selected login; the login under 90% that resets soonest")
+            proposals.append(proposal)
+            continue
+        crossing = _crossing_hours(current, aim)
+        crosses_now = (current["used"] or 0) >= aim or (crossing is not None and crossing <= next_wake_h)
+        if family == "claude":
+            ready = sorted((l for l in others if (l["used"] or 0) < 90 and l["hours_left"] is not None
+                            and aim - (l["used"] or 0) >= 10), key=lambda l: l["hours_left"])
+            expiring = sorted((l for l in others if l["hours_left"] is not None and l["hours_left"] <= 36
+                               and _room_lost(l, aim) >= 15 and current["hours_left"] is not None
+                               and l["hours_left"] < current["hours_left"]), key=lambda l: l["hours_left"])
+            if crosses_now and ready:
+                proposal.update(proposal="switch", to=ready[0]["account"],
+                                why=f"{choice} reaches {aim:.0f}% before the next wake; {ready[0]['account']} is "
+                                    f"under 90% and resets soonest")
+            elif expiring:
+                lost = _room_lost(expiring[0], aim)
+                proposal.update(proposal="switch", to=expiring[0]["account"],
+                                why=f"{expiring[0]['account']} would lose about {lost:.1f} points at its reset in "
+                                    f"{expiring[0]['hours_left']:.1f} h, sooner than {choice}'s")
+            else:
+                proposal["why"] = (f"{choice} at {current['used']:.1f}%" +
+                                   ("" if crossing is None else f"; at its 6 h burn it reaches {aim:.0f}% in "
+                                                                f"{crossing:.1f} h") +
+                                   "; no other login has room expiring sooner")
+        else:
+            other = next(iter(sorted(others, key=lambda l: l["used"] or 0)), None)
+            unstarted = other is not None and (other["used"] or 0) <= 0 and not (other["burn_h6"] or 0)
+            room = None if other is None else aim - (other["used"] or 0)
+            if crosses_now and other is not None and room >= 10:
+                proposal.update(proposal="switch", to=other["account"],
+                                why=f"{choice} crosses {aim:.0f}% before the next wake; {other['account']} has "
+                                    f"{room:.1f} points")
+            elif (other is not None and not unstarted and other["hours_left"] is not None
+                  and other["hours_left"] <= 24 and _room_lost(other, aim) >= 20):
+                proposal.update(proposal="switch", to=other["account"],
+                                why=f"{other['account']} would lose about {_room_lost(other, aim):.1f} points "
+                                    f"within 24 h")
+            else:
+                if crossing is not None and other is not None and room >= 10:
+                    proposal.update(to=other["account"], switch_by=iso(now + crossing * 3600))
+                proposal["why"] = (f"{choice} at {current['used']:.1f}%" +
+                                   ("" if crossing is None else
+                                    f"; at its 6 h burn it crosses {aim:.0f}% about {hm(now + crossing * 3600)} UTC"
+                                    + (f": move to {other['account']} ({room:.1f} points"
+                                       f"{', its week not started' if unstarted else ''}) before then"
+                                       if other is not None and room >= 10 else "")))
+        proposals.append(proposal)
+    return proposals
+
+
+# @beacon[
+#   id=oc-posture@build_posture,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=Assembles the whole reading at one moment from an open read-only ledger snapshot: logins with spike-lowered lines, the family table, login proposals, per-program six-hour spend by family and role group with landed flags, the status page's entries, spike states and the drift list; live program state joins from oc.sh view when given.,
+# ]
+def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
+                  queue_error: str | None, view: dict | None, view_error: str | None,
+                  aim: float = AIM, buffer_a_day: float = BUFFER_POINTS_A_DAY,
+                  next_wake_minutes: float = NEXT_WAKE_MINUTES, seals: set[str] | None = None,
+                  db_path: Path | None = None) -> dict:
+    until = now  # every read stops at the moment: readings at or before it, calls before it
+    queue = queue or {"entries": [], "spikes": [], "warnings": []}
+    entries = queue["entries"]
+    by_words = {e["words"].lower(): e["program"] for e in entries}
+    seals = set() if seals is None else seals
+    warnings = list(queue["warnings"])
+    if queue_error:
+        warnings.append(queue_error)
+    if view_error:
+        warnings.append(view_error)
+
+    spikes = []
+    for raw in queue["spikes"]:
+        names = raw.get("for") or []
+        names = names if isinstance(names, list) else [names]
+        handles = [str(n) if str(n).startswith("[ap:") else by_words.get(str(n).strip().lower()) for n in names]
+        start = parse_moment(raw.get("from"))
+        first = (first_spend_after(conn, [h for h in handles if h], start - SPIKE_EARLY, until)
+                 if start is not None else None)
+        spike = {"for": names, "programs": handles, "from": raw.get("from"), "pace": raw.get("pace"),
+                 "release_by": raw.get("release_by"), "why": raw.get("why"), "on": raw.get("on"),
+                 "first_spend": iso(first)}
+        spike["state"] = spike_state(spike, now, first)
+        spikes.append(spike)
+
+    logins, balances = read_logins(conn, now, until, aim, db_path)
+    for login in logins:
+        factor = spike_factor(login["family"], login["resets_at"], spikes)
+        login["lowered_line"] = None if login["line"] is None else login["line"] * factor
+    calls = read_spend(conn, now - SPEND_WINDOW, until)
+    family_points = {}
+    for login in logins:
+        if login["window"] == PRIMARY_WINDOW.get(login["family"]) and login["burn_h6"] is not None:
+            family_points[login["family"]] = (family_points.get(login["family"], 0.0) +
+                                              max(login["burn_h6"], 0.0) * (login["span_h6"] or 6.0))
+    spend = aggregate_spend(calls, now=now, family_points=family_points)
+    families = family_table(logins, spend, aim=aim, buffer_a_day=buffer_a_day)
+    selected = selected_logins(conn, until, replay)
+    for login in logins:
+        login["selected"] = (selected.get(login["family"]) or {}).get("account") == login["account"]
+    proposals = propose_logins(logins, selected, now=now, aim=aim, next_wake_h=next_wake_minutes / 60.0)
+
+    listed = {e["program"] for e in entries}
+    lasts = last_calls(conn, sorted(listed), until)
+    view = view or {}
+    programs = []
+    for entry in entries:
+        programs.append({**entry, "listed": True, "spend": spend["programs"].get(entry["program"]),
+                         "last_call": lasts.get(entry["program"])})
+    for key, item in sorted(spend["programs"].items(),
+                            key=lambda kv: -sum(f.get("points") or 0.0 for f in kv[1]["families"].values())):
+        if key not in listed:
+            words = re.sub(r"^(PROGRAM\s*·\s*|⚡\s*)", "", str(item["name"] or key))
+            programs.append({"program": key, "words": words[:70], "listed": False, "spend": item,
+                             "last_call": item["last_call"]})
+    drift = []
+    for program in programs:
+        handle, live = program["program"], view.get(program["program"])
+        last = program["last_call"]
+        active = last is not None and last >= now - LANDED_AFTER
+        program["running"] = bool(live and (live.get("group") == "running" or (live.get("in_flight") or 0) > 0)) \
+            if live else active
+        program["view"] = live if live else ("not replayable" if replay else None)
+        program["sealed"] = handle in seals or bool(live and live.get("sealed"))
+        name = str((program.get("spend") or {}).get("name") or "")
+        program["kind"] = "quick" if name.startswith("⚡") else "full" if name.startswith("PROGRAM") else None
+        words = f"{program['words']} {handle}"
+        if program["listed"]:
+            if program["sealed"]:
+                drift.append(f"{words} is sealed: its entry goes (a mechanical removal, said in the next notice)")
+            elif program["held"] and program["running"]:
+                drift.append(f"{words} is held but running")
+            elif not program["held"] and (last is None or last < now - QUIET_DRIFT):
+                drift.append(f"{words}: no calls for 24 h and no hold: finished? hold it or remove it")
+            if program["held"] and not program["hold"]:
+                drift.append(f"{words}: a hold with no reason")
+            for blocker in re.findall(r"\[ap:[A-Z0-9]+\]", str(program.get("hold") or "")):
+                if blocker in seals and blocker != handle:
+                    drift.append(f"{words}: its hold names {blocker}, now sealed: is the hold's reason met?")
+        elif program["running"] and program["kind"] != "quick" and not program["sealed"]:
+            drift.append(f"{words} is running but not on the status page")
+    for spike in spikes:
+        if spike["state"] == "expired":
+            drift.append(f"the spike for {', '.join(map(str, spike['for']))} passed its release_by with no spend: "
+                         f"it goes (a mechanical removal, said in the next notice)")
+
+    return {"schema": "oc-posture/1", "at": iso(now), "replay": replay, "aim": aim,
+            "buffer_points_a_day": buffer_a_day, "next_wake_minutes": next_wake_minutes,
+            "families": families, "balances": balances, "logins": proposals, "selected": selected,
+            "spikes": spikes, "programs": programs, "outside_programs": spend["outside"],
+            "usd_by_family_h6": spend["usd"], "drift": drift,
+            "queue": {"source": queue_source, "entries": len(entries), "error": queue_error,
+                      "current_page": True},
+            "liveness": "oc.sh view and calls" if not replay else "calls before --at (oc.sh view is not replayable)",
+            "warnings": warnings}
+
+
+# ----------------------------------------------------------------------------- output
+
+def _clean(value):
+    """Round for JSON: points, rates and ratios to two decimals, percents and hours to one."""
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if isinstance(item, float):
+                one = key in ("used", "hours_left", "age_minutes", "span_h6")
+                out[key] = r1(item) if one else r2(item)
+            elif key in ("resets_at", "last_call") and isinstance(item, (int, float)):
+                out[key] = iso(item)
+            else:
+                out[key] = _clean(item)
+        return out
+    if isinstance(value, list):
+        return [_clean(item) for item in value]
+    if isinstance(value, float):
+        return r2(value)
+    return value
+
+
+def _f(value, digits=1) -> str:
+    return "—" if value is None else f"{value:.{digits}f}"
+
+
+def render(report: dict) -> str:
+    out = [f"Posture · {report['at']} ({'replay: nothing after this moment is read' if report['replay'] else 'live'})"
+           f" · aim {report['aim']:.0f}% · Claude buffer {report['buffer_points_a_day']:.0f} points a day"]
+    out.append("FAMILY / login       USED   RESETS (h left)       LINE  LOWERED  BURN 1h · 6h   RATIO 6h · 1h  BAND")
+    for family in report["families"]:
+        for kind in family["windows"]:
+            claude = " (programs " + _f(kind.get("programs_burn_h6")) + ", line less buffer " + \
+                _f(kind.get("line_after_buffer")) + ")" if "buffer" in kind else ""
+            out.append(f"{family['family']:<8} {kind['window']:<11}        {'':<21} {_f(kind['line']):>5}  "
+                       f"{_f(kind['lowered_line']):>7}  {_f(kind['burn_h1']):>5} · {_f(kind['burn_h6']):<5}"
+                       f"  {_f(kind['ratio']):>5} · {_f(kind['ratio_h1']):<5}  {kind['band'] or '—'}"
+                       f"{' (stale)' if kind['stale'] else ''}{' (peak)' if kind['peak_now'] else ''}{claude}")
+            for login in kind["logins"]:
+                left = "" if login["hours_left"] is None else f"({login['hours_left']:.1f})"
+                lowered = login["lowered_line"] if login["lowered_line"] != login["line"] else None
+                out.append(f"  {login['account']:<17} {_f(login['used']):>5}%  {hm(login['resets_at'])} {left:<8}"
+                           f" {_f(login['line']):>5}  {_f(lowered):>7}  {_f(login['burn_h1']):>5} · "
+                           f"{_f(login['burn_h6']):<5}"
+                           f"{'  selected' if login.get('selected') else ''}"
+                           f"{'  refilled at reset' if login['refilled'] else ''}"
+                           f"{'  STALE ' + _f(login['age_minutes']) + ' min' if login['stale'] else ''}"
+                           f"{'  estimated' if login['estimated'] else ''}")
+        if family["band"]:
+            out.append(f"  → {family['family']} {family['band']} (decided by {family['decided_by']})")
+    for balance in report["balances"]:
+        out.append(f"{balance['provider']} {balance['account']} {balance['window']}: ${_f(balance['remaining_usd'], 2)}"
+                   f" left · ${_f(balance['usd_a_day_1d'], 2)}/day (1 d) · ${_f(balance['usd_a_day_7d'], 2)}/day (7 d)")
+    out.append("Go (DeepSeek): no meter in the ledger; spend below in API dollars only.")
+    out.append("Logins:")
+    for item in report["logins"]:
+        move = f"{item['proposal']}" + (f" → {item['to']}" if item["to"] else "")
+        out.append(f"  {item['family']}: on {item['selected']} · {move}"
+                   f"{' by ' + item['switch_by'] if item['switch_by'] else ''} · {item['why']}")
+    out.append("Spikes:" + ("" if report["spikes"] else " none"))
+    for spike in report["spikes"]:
+        out.append(f"  for {', '.join(map(str, spike['for']))} · from {spike['from']} · pace {spike['pace']} · "
+                   f"release_by {spike['release_by']} · {spike['state']}")
+    out.append("Programs (six hours: points by family; role groups, landed = no call in 15 min):")
+    for program in report["programs"]:
+        tags = []
+        if program.get("listed"):
+            tags.append(f"#{program['rank']} {program['class']}/{program['care']}")
+            if program.get("held"):
+                tags.append(f"held: {program.get('hold') or 'no reason'}")
+        else:
+            tags.append("not listed")
+        live = program["view"] if isinstance(program["view"], dict) else None
+        if live:
+            state = str(live.get("group")) + (f" ({live['reason']})" if live.get("reason") else "")
+        else:
+            state = ("running" if program["running"] else "idle") + (" (from calls)" if report["replay"] else "")
+        spends = []
+        for family, fam in sorted(((program.get("spend") or {}).get("families") or {}).items()):
+            groups = " · ".join(f"{g} {_f(v['points']) if v['points'] is not None else '$' + _f(v['usd'], 2)}"
+                                f"{' landed' if v['landed'] else ''}"
+                                for g, v in sorted(fam["groups"].items(), key=lambda gv: -gv[1]["usd"]))
+            total = _f(fam["points"]) if fam["points"] is not None else "$" + _f(fam["usd"], 2)
+            spends.append(f"{family} {total} ({groups})")
+        last = program["last_call"]
+        out.append(f"  {program['words']} {program['program']} · {' · '.join(tags)} · {state}"
+                   f"{'' if last is None else ' · last call ' + hm(last)}"
+                   f"{' · ' + '; '.join(spends) if spends else ' · no spend'}")
+    for family, lanes in report["outside_programs"].items():
+        parts = " · ".join(f"{lane} {_f(v['points']) if v['points'] is not None else '$' + _f(v['usd'], 2)}"
+                           for lane, v in lanes.items())
+        out.append(f"  outside programs, {family}: {parts}")
+    out.append("Drift:" + ("" if report["drift"] else " none"))
+    out.extend(f"  - {line}" for line in report["drift"])
+    for warning in report["warnings"]:
+        out.append(f"warning: {warning}")
+    return "\n".join(out) + "\n"
+
+
+# @beacon[
+#   id=oc-posture@main,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=oc.sh posture: opens the usage ledger read-only as one snapshot, reads the status page (live, a saved note, or none) and live program state, and prints the family table, login proposals, per-program spend by role group and drift (--json for the allocator). --at replays a past moment with now = until = at; liveness then comes from calls and the page is today's.,
+# ]
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="oc.sh posture", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--json", action="store_true", help="print JSON")
+    parser.add_argument("--at", help="replay this past UTC moment (ISO); nothing after it is read")
+    parser.add_argument("--db", default=str(quota.default_db()), help="the usage database")
+    parser.add_argument("--queue", default=QUEUE_PAGE, help="the status page handle")
+    parser.add_argument("--queue-file", help="read the status page note from this file instead")
+    parser.add_argument("--no-queue", action="store_true", help="read no status page")
+    parser.add_argument("--no-view", action="store_true", help="skip oc.sh view (liveness from calls only)")
+    parser.add_argument("--aim", type=float, default=AIM, help="percent each login aims for at its reset")
+    parser.add_argument("--buffer", type=float, default=BUFFER_POINTS_A_DAY,
+                        help="Dan's Claude buffer, points a day")
+    parser.add_argument("--next-wake", type=float, default=NEXT_WAKE_MINUTES, help="minutes to the next wake")
+    args = parser.parse_args(argv)
+    try:
+        replay = args.at is not None
+        now = parse_moment(args.at) if replay else time.time()
+        if replay and now > time.time():
+            raise ValueError("--at must be a past moment")
+    except ValueError as exc:
+        print(f"oc.sh posture: {exc}", file=sys.stderr)
+        return 2
+    note, source, error = read_queue_note(args)
+    queue = parse_queue(note) if note is not None else None
+    view, view_error = ({}, None) if (replay or args.no_view) else read_view()
+    path = Path(args.db).expanduser().resolve()
+    if not path.exists():
+        print(f"oc.sh posture: no usage database at {path}", file=sys.stderr)
+        return 2
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=60)) as conn:
+        conn.execute("BEGIN")  # one read snapshot while the ledger keeps filling
+        report = build_posture(conn, now=now, replay=replay, queue=queue, queue_source=source,
+                               queue_error=error, view=view, view_error=view_error, aim=args.aim,
+                               buffer_a_day=args.buffer, next_wake_minutes=args.next_wake,
+                               seals=read_seals(now), db_path=path)
+    if args.json:
+        print(json.dumps(_clean(report), ensure_ascii=False, separators=(",", ":"), default=str))
+    else:
+        sys.stdout.write(render(report))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

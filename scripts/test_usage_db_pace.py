@@ -503,6 +503,53 @@ def test_pace_report_marks_a_stale_grok_window_estimated(tmp_path):
     assert pace["estimated_percent_used"] == pytest.approx(14.0, abs=0.01)
 
 
+def test_pace_report_until_never_reads_a_reading_after_the_cut(tmp_path):
+    """A replay (`oc.sh posture --at`) passes now = until = the moment: nothing after it is read."""
+    path = tmp_path / "usage.sqlite"
+    conn = connect(path)
+    cut = NOW - 10 * HOUR
+    resets = NOW + 84 * HOUR
+    seed(conn, "claude", "personal", "weekly",
+         [(cut - hours * HOUR, 10.0 + (48 - hours) / 6.0) for hours in range(48, -1, -6)], resets=resets)
+    seed(conn, "claude", "personal", "weekly", [(cut + 2 * HOUR, 40.0), (NOW, 60.0)], resets=resets)
+    seed(conn, "chatgpt", "work", "weekly", [(cut + HOUR, 5.0)], resets=NOW + 100 * HOUR)
+    seed_balance(conn, "openrouter", "main", "credits",
+                 [(cut - 30 * HOUR, 500.0), (cut - HOUR, 480.0), (cut + HOUR, 100.0)])
+    # `now` alone still reads the newest reading, as before (the default is unchanged)
+    unbounded = {(r["provider"], r["account"], r["window"]): r for r in quota.pace_report(path, now=cut)}
+    assert unbounded[("claude", "personal", "weekly")]["used_percent"] == 60.0
+    rows = quota.pace_report(path, now=cut, until=cut)
+    by_key = {(row["provider"], row["account"], row["window"]): row for row in rows}
+    claude = by_key[("claude", "personal", "weekly")]
+    assert claude["used_percent"] == pytest.approx(18.0)
+    assert claude["observed_at"] == cut
+    assert claude["pace"]["burn_per_hour"]["h6"]["rate"] == pytest.approx(1.0 / 6.0, abs=1e-3)
+    assert ("chatgpt", "work", "weekly") not in by_key
+    balance = by_key[("openrouter", "main", "balance:credits")]
+    assert balance["remaining"] == 480.0
+
+
+def test_pace_report_until_cuts_a_stale_meter_estimate_at_the_moment(tmp_path):
+    """The Grok estimate's last good reading and its calls both stop at `until`."""
+    path = tmp_path / "usage.sqlite"
+    conn = connect(path)
+    cut = NOW - 10 * HOUR
+    resets = NOW + 47 * HOUR
+    seed(conn, "grok", "main", "weekly", [(cut - 30 * HOUR, 13.0)], resets=resets, status="ok")
+    seed(conn, "grok", "main", "weekly", [(cut - 2 * HOUR, 13.0)], resets=resets, status="stale")
+    seed(conn, "grok", "main", "weekly", [(cut + HOUR, 50.0)], resets=resets, status="ok")
+    conn.execute("INSERT INTO calls (id, session_id, timestamp, provider, input_uncached)"
+                 " VALUES ('before', 's', ?, 'xai', 15600000)", (cut - HOUR,))
+    conn.execute("INSERT INTO calls (id, session_id, timestamp, provider, input_uncached)"
+                 " VALUES ('after', 's', ?, 'xai', 156000000)", (cut + 2 * HOUR,))
+    conn.commit()
+    rows = quota.pace_report(path, now=cut, until=cut)
+    pace = rows[0]["pace"]
+    assert rows[0]["status"] == "stale"
+    assert pace["estimated"] is True
+    assert pace["estimated_percent_used"] == pytest.approx(14.0, abs=0.01)
+
+
 # ---------------------------------------------------------------- text render
 
 def test_pace_line_renders_the_design_example():
