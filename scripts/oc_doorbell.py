@@ -181,9 +181,10 @@ def handoff_line(successor: str) -> str:
 class Outcome(int):
     """An ordinary exit code with a presentation headline; numeric consumers keep the original code."""
 
-    def __new__(cls, code: int, headline: str):
+    def __new__(cls, code: int, headline: str, *, normal: bool = False):
         result = super().__new__(cls, code)
         result.headline = headline
+        result.normal = normal
         return result
 
 
@@ -196,7 +197,7 @@ def normal_code(code: int, manager: bool) -> int:
 #   id=oc-doorbell@manager_notice,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=At a proven Manager CLI boundary print the plain outcome before retained wait details and end running or handed-over observations cleanly. Internal numeric waits workers forks and machine readers retain their codes; exceptions attention and UNKNOWN stay loud.,
+#   comment=At a proven Manager CLI boundary print the plain outcome before retained text details and normalize only that command's known wait codes or typed normal observer outcome. Internal waits workers forks and machine readers keep their codes; exceptions attention and untyped UNKNOWN stay loud.,
 # ]
 def manager_notice(call: Callable[[], int], *, manager: bool, target: str) -> int:
     """Outcome-first output for one Manager notification, not another wait or a blanket shell success wrapper.
@@ -208,7 +209,7 @@ def manager_notice(call: Callable[[], int], *, manager: bool, target: str) -> in
         return call()
     output = io.StringIO()
     try:
-        with contextlib.redirect_stdout(output):
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             code = call()
     except BaseException:
         print(output.getvalue(), end="", flush=True)
@@ -216,28 +217,28 @@ def manager_notice(call: Callable[[], int], *, manager: bool, target: str) -> in
     return _emit_notice(code, output.getvalue(), target)
 
 
-async def manager_notice_async(call, *, manager: bool, target: str) -> int:
+async def manager_notice_async(call, *, manager: bool, target: str, normal_codes: tuple[int, ...] = (2, 9)) -> int:
     """The same notification boundary for an existing async CLI owner, without nesting event loops."""
     if not manager:
         return await call()
     output = io.StringIO()
     try:
-        with contextlib.redirect_stdout(output):
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             code = await call()
     except BaseException:
         print(output.getvalue(), end="", flush=True)
         raise
-    return _emit_notice(code, output.getvalue(), target)
+    return _emit_notice(code, output.getvalue(), target, normal_codes=normal_codes)
 
 
-def _emit_notice(code: int, details: str, target: str) -> int:
+def _emit_notice(code: int, details: str, target: str, *, normal_codes: tuple[int, ...] = (2, 9)) -> int:
     """One outcome renderer shared by the synchronous seat and asynchronous steer boundaries."""
     headline = getattr(code, "headline", None)
-    if code == EXIT_HANDED_OVER:
+    if code == EXIT_HANDED_OVER and code in normal_codes:
         headline = next((line for line in details.splitlines() if "HANDED OVER" in line),
                         f"🔕 doorbell handed over: another Manager now owns {target}. Stop here.")
     elif not headline:
-        headline = (f"⏳ still running: {target}; re-arm with the command below." if code == EXIT_RUNNING else
+        headline = (f"⏳ still running: {target}; re-arm with the command below." if code == EXIT_RUNNING and code in normal_codes else
                     f"✅ outcome recorded: {target}; read the report below." if code == 0 else
                     f"❓ UNKNOWN: {target}; inspect the observation below." if code == 5 else
                     f"⚠️ needs attention: {target}; read the report below.")
@@ -247,7 +248,7 @@ def _emit_notice(code: int, details: str, target: str) -> int:
         if line == headline:
             continue
         print(line.replace(WAIT_CODES, MANAGER_CODES), flush=True)
-    return normal_code(code, True)
+    return 0 if getattr(code, "normal", False) or code in normal_codes else code
 
 
 # ------------------------------------------------------------------------------------ who is calling

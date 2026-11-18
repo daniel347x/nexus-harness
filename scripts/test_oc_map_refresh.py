@@ -235,7 +235,7 @@ def _completed(files_refreshed, warnings=None, summary_warnings=None) -> dict:
 
 
 def _run(mod, monkeypatch, capsys, *, polls, launch=None, adopt=None, resolve=None, timeout=600, poll=15,
-         mode="file", expect_symbol=SENTINEL, repo_path=None) -> tuple[int, str, str, list]:
+         mode="file", expect_symbol=SENTINEL, repo_path=None, manager=None) -> tuple[int, str, str, list]:
     wf = _FakeWorkflowy(launch=launch, polls=polls, adopt=adopt, resolve=resolve)
     clock = _FakeClock()
 
@@ -256,7 +256,12 @@ def _run(mod, monkeypatch, capsys, *, polls, launch=None, adopt=None, resolve=No
         poll=poll,
         dry_run=False,
     )
-    code = asyncio.run(mod.main(args))
+    if manager is None:
+        code = asyncio.run(mod.main(args))
+    else:
+        import oc_doorbell
+        monkeypatch.setattr(oc_doorbell, "identify_caller", lambda *_: (object() if manager else None, None))
+        code = asyncio.run(mod.cli(args))
     captured = capsys.readouterr()
     unknown = [(f, v) for f, v, _ in wf.calls if (f, v) not in _KNOWN_CALLS]
     assert not unknown, f"the poller made calls this test does not script: {unknown}"
@@ -393,6 +398,52 @@ def test_still_running_at_the_cap_exits_five(client, monkeypatch, capsys):
     _assert_one_launch(calls)
     assert "still running detached" in err and "do NOT re-fire" in err
     assert LAUNCH_JOB in err
+
+
+@pytest.mark.parametrize("manager,expected", [(True, 0), (False, 5)])
+def test_confirmed_active_refresh_uses_the_shared_manager_notification_boundary(client, monkeypatch, capsys, manager, expected):
+    code, out, err, calls = _run(client, monkeypatch, capsys, polls=[_running(1, 9)], timeout=10, poll=15, manager=manager)
+    assert code == expected
+    _assert_one_launch(calls)  # every launch is the fake client; no live refresh is ever run
+    if manager:
+        assert out.startswith(f"⏳ refresh still running: job {LAUNCH_JOB};")
+        assert "never re-fire" in out and "failed" not in out and "failure" not in out and not err
+
+
+def test_manager_refresh_with_unknown_state_or_failed_job_stays_non_zero(client, monkeypatch, capsys):
+    launch = {"success": True, "job_id": LAUNCH_JOB, "status": "unknown"}
+    code, out, err, calls = _run(client, monkeypatch, capsys, polls=[{"status": "unknown"}],
+                                launch=launch, timeout=10, poll=15, manager=True)
+    assert code == 5 and out.startswith("❓ UNKNOWN:")
+    code, out, err, calls = _run(client, monkeypatch, capsys, polls=[{"status": "failed"}], manager=True)
+    assert code == 4 and "FAILED" in out
+
+
+def test_manager_refresh_transport_and_prelaunch_timeouts_remain_unknown(client, monkeypatch, capsys):
+    code, out, err, calls = _run(client, monkeypatch, capsys, polls=[], timeout=0, manager=True)
+    assert code == 5 and out.startswith("❓ UNKNOWN:") and not _launches(calls)
+    original = _FakeWorkflowy.call
+
+    async def gap(self, family, verb, params=None, **kwargs):
+        if (family, verb) == ("system", "job.status") and (params or {}).get("job_id"):
+            raise client.ObservationBudgetExpired("The status transport is unavailable.")
+        return await original(self, family, verb, params, **kwargs)
+
+    monkeypatch.setattr(_FakeWorkflowy, "call", gap)
+    code, out, err, calls = _run(client, monkeypatch, capsys, polls=[], manager=True)
+    assert code == 5 and out.startswith("❓ UNKNOWN:")
+    _assert_one_launch(calls)
+
+
+@pytest.mark.parametrize("code", [2, 3, 4, 5])
+def test_manager_refresh_never_normalizes_usage_refusal_or_untyped_unknown_codes(client, monkeypatch, capsys, code):
+    import oc_doorbell
+    monkeypatch.setattr(oc_doorbell, "identify_caller", lambda *_: (object(), None))
+
+    async def stopped(args):
+        return code
+    monkeypatch.setattr(client, "main", stopped)
+    assert asyncio.run(client.cli(argparse.Namespace(node=NODE))) == code
 
 
 def test_older_daemon_falls_back_once_to_polls_without_a_view(client, monkeypatch, capsys):

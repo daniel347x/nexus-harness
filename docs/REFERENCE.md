@@ -96,6 +96,9 @@ and sender kind `allocator`; calls without `--allocator` keep their existing lab
   then follows that same job through reconnects; never re-fire it after an unknown launch. `steer --record` recovers
   only the record, never delivery. `card` recovers its Workflowy write and heals a failed local projection separately.
   `seat wait` still distinguishes UNKNOWN from done and prints its existing re-arm instruction.
+  A confirmed-active detached refresh at its observer budget reports “refresh still running” and exits 0 only for a
+  proven Manager; poll that job, never re-fire. Internal and Conductor callers retain exit 5. Unknown launch,
+  readiness and transport observations stay non-zero.
   Quick-start MCP admission repairs a failed first Workflowy connection on the same folder with a bodyless connect
   POST, then holds the existing five-second settle inside `max_s` and re-observes before creating and prompting the
   one worker session. It never substitutes a new folder/session or restarts OpenCode to heal the connection.

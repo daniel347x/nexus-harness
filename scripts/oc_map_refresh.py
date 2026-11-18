@@ -24,12 +24,14 @@ What it does, and refuses to do:
      (one logged fallback to the old default if an older daemon rejects `view`):
      completed / completed_with_warnings → continue (warnings printed) · failed / cancelled → exit non-zero.
   4. Waits for the trailing cache refresh: polls beacon(verb='resolve', {source_handle: <sentinel>}) every 30 s until
-     match_count >= 1 (bounded by --timeout; on the cap exit 0 with a WARNING — a stale cache is not a failed refresh).
+     match_count >= 1 (bounded by --timeout; on the cap exit 0 with a WARNING that the completed refresh's cache is pending).
      With no sentinel available (FILE mode without --expect-symbol, or --no-probe without one): 45 s blind grace + WARNING.
   5. Exit 0 with ONE summary line: job_id · status · elapsed · files_refreshed · sentinel resolved yes/no/blind —
      the line the Conductor pastes into ConductorState.
    6. --timeout bounds added observer recovery, not in-flight calls or the one launch's same-key recovery.
       On expiry, retain the job_id and "still running detached — poll system.job.status, do not re-fire".
+      Internal and Conductor callers retain exit 5; a proven Manager's confirmed-active notification exits 0.
+      Unknown launch, readiness and transport observations remain non-zero. The refresh itself is unchanged.
 
 Runs on Windows (repo root as cwd) or from WSL via scripts/oc_map_refresh.sh, which sets the daemon plumbing.
 Reuses oc_common.py (the boom's Workflowy client). Observation plus exactly one launch and one probe rewrite.
@@ -242,7 +244,7 @@ def _exclude_probe_from_git(probe_dir: Path) -> str:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One unbounded keyed map launch; one absolute observer budget bounds readiness/status/sentinel recovery. Expiry preserves detached job or UNKNOWN and its probe; terminal success remains success; never refire.,
+#   comment=One keyed launch and unchanged observer budget polling probe and sentinel rules; internal timeouts retain exit 5. A typed confirmed-active expiry can end cleanly only at the proven Manager CLI boundary; unknown launch readiness and transport observations stay loud. Never refire.,
 # ]
 async def main(a: argparse.Namespace) -> int:
     """Launch/recover once without an execution cap; bound only subsequent observer recovery."""
@@ -250,6 +252,7 @@ async def main(a: argparse.Namespace) -> int:
     budget = ObservationBudget(t0 + a.timeout, clock=time.monotonic)
     job_id, invocation_id, status, files = None, None, "", None
     launch_sent = False
+    active_observed, observing_status = False, False
     probe_restore: tuple[Path, bytes | None] | None = None  # (probe, its bytes before this run) until a job is launched
     sentinel_symbol: str | None = a.expect_symbol
     sentinel = "no" if sentinel_symbol else "blind"
@@ -345,6 +348,7 @@ async def main(a: argparse.Namespace) -> int:
                       file=sys.stderr)
                 return EXIT_REFUSED
             probe_restore = None  # a job is reconciling the new sentinel: the probe stays as written, whatever follows
+            active_observed = launch.get("status") in ("running", "queued", "pending")
             print(f"launched {job_id} · invocation {invocation_id} · status {launch.get('status', '?')}", flush=True)
 
             # -- 3 · poll to terminal
@@ -353,6 +357,7 @@ async def main(a: argparse.Namespace) -> int:
             while True:
                 await budget.sleep(a.poll, sleep=asyncio.sleep)
                 params = {"job_id": job_id, **({"view": "summary"} if summary_view else {})}
+                observing_status = True
                 rec = _j(await wf.call("system", "job.status", params))
                 error = rec.get("error")
                 if (summary_view and rec.get("success") is False and isinstance(error, dict)
@@ -361,7 +366,9 @@ async def main(a: argparse.Namespace) -> int:
                     summary_view = False
                     budget.check()
                     rec = _j(await wf.call("system", "job.status", {"job_id": job_id}))
+                observing_status = False
                 status = str(rec.get("status") or "").lower()
+                active_observed = status in ("running", "queued", "pending")
                 prog = rec.get("progress") or {}
                 done, total, phase = prog.get("completed_files"), prog.get("total_files"), prog.get("current_phase") or ""
                 print(f"  {_elapsed(t0):>7} · {status or '?'}" + (f" · {done}/{total} files" if total else "") + (f" · {phase}" if phase else ""))
@@ -397,11 +404,15 @@ async def main(a: argparse.Namespace) -> int:
     except ObservationBudgetExpired:
         if status in TERMINAL_OK:
             print(f"WARNING: {'sentinel ' + repr(sentinel_symbol) if sentinel_symbol else 'blind cache grace'} did not "
-                  f"finish within {a.timeout}s — a stale cache is not a failed refresh; the job completed. "
+                  f"finish within {a.timeout} s; the refresh completed and its cache observation is still pending. "
                   "Continue, and check the cache later.")
         elif job_id:
             print(f"TIMEOUT after {_elapsed(t0)} — job {job_id} is still running detached (last status {status or '?'}). "
                   f"Poll system(verb='job.status', params={{'job_id': '{job_id}'}}); do NOT re-fire.", file=sys.stderr)
+            if active_observed and not observing_status:
+                from oc_doorbell import Outcome
+                return Outcome(EXIT_TIMEOUT, f"⏳ refresh still running: job {job_id}; "
+                               "poll system.job.status, never re-fire.", normal=True)
             return EXIT_TIMEOUT
         elif launch_sent:
             probe_restore = None
@@ -443,5 +454,15 @@ def parse() -> argparse.Namespace:
     return ap.parse_args()
 
 
+async def cli(a: argparse.Namespace) -> int:
+    """The shared Manager notification boundary; main() remains the Conductor's unchanged numeric interface."""
+    from oc_doorbell import identify_caller, manager_notice_async
+    caller, note = identify_caller("Manager refresh")
+    if note:
+        print(note)
+    return await manager_notice_async(lambda: main(a), manager=caller is not None, target=f"refresh on {a.node}",
+                                      normal_codes=())
+
+
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main(parse())))
+    sys.exit(asyncio.run(cli(parse())))
