@@ -1,0 +1,147 @@
+"""oc.sh allocator_agent: covering · starting · overdue · stopped on a fake clock, never two, and the handoff.
+
+Offline: the state directory is a temporary folder, the launcher and the host's liveness are stubs."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import oc_allocator_agent as agent  # noqa: E402
+
+T0 = 1_795_000_000.0
+MIN = 60.0
+ONE, TWO = "cc-00000001-0000-0000-0000-000000000001", "cc-00000002-0000-0000-0000-000000000002"
+
+
+def alive(_session):
+    return True, "alive (ready)"
+
+
+def dead(_session):
+    return False, "the host has no live session (unknown · ownership_unknown)"
+
+
+def unreadable(_session):
+    return None, "host unreadable (connection refused)"
+
+
+def launcher_for(session):
+    calls = []
+
+    def launch(page, title, agent_name):
+        calls.append((page, title, agent_name))
+        return session
+    return launch, calls
+
+
+def now_status(state_dir, now, **kw):
+    return agent.status(now=now, state=agent.load(state_dir), **kw)
+
+
+def test_nobody_registered_reads_stopped(tmp_path):
+    report = now_status(tmp_path, T0, alive=alive)
+    assert report["status"] == "stopped" and agent.EXIT[report["status"]] == 5
+
+
+def test_a_hand_launched_allocator_turns_covering_on_its_first_beat(tmp_path):
+    """Allocator-001 was launched by hand (step 0): its first beat adopts it; status then covers."""
+    report, warning = agent.beat(ONE, "[ap:Z2LHDI]", 50 * MIN, now=T0, state_dir=tmp_path)
+    assert warning is None and report["status"] == "covering" and report["session"] == ONE
+    assert now_status(tmp_path, T0 + 30 * MIN, alive=alive)["status"] == "covering"
+    assert now_status(tmp_path, T0 + 58 * MIN, alive=alive)["status"] == "covering"   # within ten minutes' grace
+
+
+def test_a_missed_wake_reads_overdue_and_the_next_beat_covers_again(tmp_path):
+    agent.beat(ONE, "[ap:Z2LHDI]", 50 * MIN, now=T0, state_dir=tmp_path)
+    late = now_status(tmp_path, T0 + 61 * MIN, alive=alive)
+    assert late["status"] == "overdue" and agent.EXIT["overdue"] == 4 and "missed by 11 minutes" in late["reason"]
+    agent.beat(ONE, "[ap:Z2LHDI]", 15 * MIN, now=T0 + 62 * MIN, state_dir=tmp_path)
+    assert now_status(tmp_path, T0 + 70 * MIN, alive=alive)["status"] == "covering"
+
+
+def test_a_dead_session_reads_overdue_and_an_unreadable_host_changes_nothing(tmp_path):
+    agent.beat(ONE, "[ap:Z2LHDI]", 50 * MIN, now=T0, state_dir=tmp_path)
+    gone = now_status(tmp_path, T0 + 5 * MIN, alive=dead)
+    assert gone["status"] == "overdue" and "timer is gone" in gone["reason"]
+    unknown = now_status(tmp_path, T0 + 5 * MIN, alive=unreadable)
+    assert unknown["status"] == "covering" and unknown["host"].startswith("host unreadable")
+
+
+def test_start_reads_starting_until_its_first_wake_then_overdue_if_none_comes(tmp_path):
+    launch, calls = launcher_for(ONE)
+    report = agent.start("[ap:PAGE01]", now=T0, state_dir=tmp_path, launcher=launch, alive=alive)
+    assert report["status"] == "starting" and agent.EXIT["starting"] == 3
+    assert calls == [("[ap:PAGE01]", "Allocator-001", "quick-opus55-max")]
+    assert now_status(tmp_path, T0 + 30 * MIN, alive=alive)["status"] == "starting"
+    assert now_status(tmp_path, T0 + 66 * MIN, alive=alive)["status"] == "overdue"
+
+
+def test_never_two_start_refuses_while_another_covers(tmp_path):
+    agent.beat(ONE, "[ap:Z2LHDI]", 50 * MIN, now=T0, state_dir=tmp_path)
+    launch, calls = launcher_for(TWO)
+    with pytest.raises(ValueError, match="never two allocators"):
+        agent.start("[ap:PAGE02]", now=T0 + MIN, state_dir=tmp_path, launcher=launch, alive=alive)
+    with pytest.raises(ValueError, match="the current allocator is"):
+        agent.start("[ap:PAGE02]", successor_of=TWO, now=T0 + MIN, state_dir=tmp_path, launcher=launch,
+                    alive=alive)
+    assert calls == []
+
+
+def test_an_overdue_allocator_may_be_replaced(tmp_path):
+    agent.beat(ONE, "[ap:Z2LHDI]", 50 * MIN, now=T0, state_dir=tmp_path)
+    launch, _ = launcher_for(TWO)
+    report = agent.start("[ap:PAGE02]", now=T0 + 5 * MIN, state_dir=tmp_path, launcher=launch, alive=dead)
+    assert report["status"] == "starting" and report["session"] == TWO
+
+
+def test_check9_handoff_successor_covers_within_one_wake_and_the_predecessor_is_stopped(tmp_path):
+    """Check 9: start --successor-of, the predecessor's stop, then the successor's first beat."""
+    agent.beat(ONE, "[ap:Z2LHDI]", 50 * MIN, now=T0, state_dir=tmp_path)
+    state = agent.load(tmp_path)
+    state["sessions"][ONE]["title"] = "Allocator-001"
+    agent.save(state, tmp_path)
+    launch, calls = launcher_for(TWO)
+    report = agent.start("[ap:PAGE02]", successor_of=ONE, now=T0 + 10 * MIN, state_dir=tmp_path,
+                         launcher=launch, alive=alive)
+    assert report["status"] == "starting" and report["title"] == "Allocator-002" and calls[0][1] == "Allocator-002"
+    after_stop = agent.stop(ONE, now=T0 + 11 * MIN, state_dir=tmp_path)
+    assert after_stop["status"] == "starting" and after_stop["session"] == TWO
+    assert agent.load(tmp_path)["sessions"][ONE]["stopped_at"] == T0 + 11 * MIN
+    covering, warning = agent.beat(TWO, "[ap:PAGE02]", 50 * MIN, now=T0 + 15 * MIN, state_dir=tmp_path)
+    assert warning is None and covering["status"] == "covering" and covering["session"] == TWO
+    stale, warning = agent.beat(ONE, "[ap:Z2LHDI]", 50 * MIN, now=T0 + 16 * MIN, state_dir=tmp_path)
+    assert warning and "coverage stays with" in warning and stale["session"] == TWO
+
+
+def test_stopping_the_current_allocator_reads_stopped(tmp_path):
+    agent.beat(ONE, "[ap:Z2LHDI]", 50 * MIN, now=T0, state_dir=tmp_path)
+    assert agent.stop(ONE, now=T0 + MIN, state_dir=tmp_path)["status"] == "stopped"
+    with pytest.raises(ValueError, match="not a registered"):
+        agent.stop(TWO, now=T0 + MIN, state_dir=tmp_path)
+
+
+@pytest.mark.parametrize("text,seconds", [("50m", 3000), ("15m", 900), ("1h", 3600), ("1h30m", 5400), ("45", 2700)])
+def test_next_wake_durations(text, seconds):
+    assert agent.duration(text) == seconds
+
+
+def test_a_bad_duration_is_refused():
+    with pytest.raises(ValueError):
+        agent.duration("soon")
+
+
+def test_the_command_prints_status_and_exits_with_its_code(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(agent, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(agent, "host_alive", alive)
+    assert agent.main(["status", "--no-host"]) == 5
+    assert agent.main(["beat", "--session", ONE, "--page", "[ap:Z2LHDI]", "--next", "50m"]) == 0
+    capsys.readouterr()
+    assert agent.main(["status", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "covering" and report["session"] == ONE and report["page"] == "[ap:Z2LHDI]"
+    assert (tmp_path / "state.json").exists()

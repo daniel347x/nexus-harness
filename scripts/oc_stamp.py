@@ -66,6 +66,7 @@ ROWS: dict[str, str] = {
     "MGR_TOOL.boom": "boom (a program summary for the Manager)",
     "MGR_TOOL.finder": "finder",
     "MGR_TOOL.watch": "watch",
+    "MGR_TOOL.allocator": "allocator agent (Allocator-NNN)",
     "MGR_TOOL.status": "story-so-far and status checks",
     "MGR_TOOL.steer_relay": "steer and relay",
     "PREPASS": "Pre-pass",

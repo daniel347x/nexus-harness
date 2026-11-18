@@ -540,6 +540,20 @@ def test_the_status_shows_the_watch_and_tells_an_older_one_to_stand_down():
             in oc_managers.render(duty_state()))
 
 
+def test_the_allocator_line_sits_under_the_watch_and_rides_in_the_json():
+    s = duty_state()
+    assert "Allocator:" not in oc_managers.render(s)          # a directory read without it prints no line
+    s["allocator"] = {"status": "covering", "session": "cc-alloc1", "title": "Allocator-001", "page": "[ap:Z2LHDI]",
+                      "reason": "last wake 2026-11-18 12:40 UTC; next 2026-11-18 13:30 UTC", "host": "alive (ready)"}
+    text = oc_managers.render(s)
+    assert ("\nAllocator: covering · Allocator-001 cc-alloc1 · page [ap:Z2LHDI] · last wake 2026-11-18 12:40 UTC; "
+            "next 2026-11-18 13:30 UTC · host: alive (ready)\n") in text
+    assert text.index("Watch:") < text.index("Allocator:")
+    assert oc_managers.public(s)["allocator"]["status"] == "covering"
+    s["allocator"] = {"status": "unknown", "session": None, "reason": "unreadable (boom)"}
+    assert "\nAllocator: unknown · none · unreadable (boom)\n" in oc_managers.render(s)
+
+
 def test_one_page_marked_as_both_kinds_is_both_with_a_note():
     both = [{"name": "[ap:PG260A] 🟢 Sub-session 260-a · Residue + Board — halt watch #mgr-inbox #mgr-watch",
              "uuid": "u-260a"}] + PAGES[1:]

@@ -361,7 +361,7 @@ def assemble(newest, pages: list[dict], convs: dict[str, dict], ok: dict[str, bo
 #   id=oc-managers@manager_state,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The shared Manager directory and unchanged primary/inbox routing, plus selected watch versus receipt-backed host coverage. An unreadable or stale bridge is unknown, never confirmed coverage; the host uses its own records rather than polling itself.,
+#   comment=The shared Manager directory and unchanged primary/inbox routing, plus selected watch versus receipt-backed host coverage and the allocator agent's status (oc_allocator_agent.status; unreadable reads unknown). An unreadable or stale bridge is unknown, never confirmed coverage; the host uses its own records rather than polling itself.,
 # ]
 async def manager_state(*, session: str | None = None, env=None, runtime: str | None = "auto", who: dict | None = None,
                         read=None) -> dict:
@@ -390,7 +390,17 @@ async def manager_state(*, session: str | None = None, env=None, runtime: str | 
     state = assemble(newest, found, convs, ok, caller, session=session, notes=notes + more)
     coverage = await asyncio.to_thread(read_coverage)
     state["watch"].update(watch_health(state, coverage))
+    state["allocator"] = await asyncio.to_thread(read_allocator)
     return state
+
+
+def read_allocator():
+    """The allocator agent's status (`oc.sh allocator_agent status`), or unknown; never fails the directory."""
+    try:
+        import oc_allocator_agent
+        return oc_allocator_agent.status()
+    except Exception as e:  # noqa: BLE001
+        return {"status": "unknown", "session": None, "reason": f"unreadable ({str(e)[:120]})"}
 
 
 def read_coverage():
@@ -707,6 +717,11 @@ def render(state: dict) -> str:
     if watch.get("revision") is not None:
         lines.append(f"  Revision {watch['revision']} · last completed check {watch.get('last_check_at')} · "
                      f"next wake {watch.get('next_wake_at')} · obligation {watch.get('obligation')}")
+    allocator = state.get("allocator")
+    if allocator is not None:
+        import oc_allocator_agent
+        lines.append("Allocator: " + oc_allocator_agent.line({"title": None, "page": None, "host": None,
+                                                             **allocator}))
     lines.append(you_line(state))
     if state.get("may_steer"):
         lines.append("You may steer: " + " · ".join(
@@ -717,15 +732,15 @@ def render(state: dict) -> str:
 
 def public(state: dict) -> dict:
     """The JSON form: everything but the full conversation inventory."""
-    return {k: state[k] for k in ("current", "sessions", "programs_ask", "watch", "caller", "may_steer", "notes")
-            if k in state}
+    return {k: state[k] for k in ("current", "sessions", "programs_ask", "watch", "allocator", "caller", "may_steer",
+                                  "notes") if k in state}
 
 
 # @beacon[
 #   id=oc-managers@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only Manager directory with unchanged steering rules and selected-watch plus confirmed-coverage health in text and JSON; closed and superseded watches stand down. Exit 1 when the current primary is unknown.,
+#   comment=Read-only Manager directory with unchanged steering rules and selected-watch plus confirmed-coverage health in text and JSON, and one Allocator: line (covering · starting · overdue · stopped) under Watch:; closed and superseded watches stand down. Exit 1 when the current primary is unknown.,
 # ]
 def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):
