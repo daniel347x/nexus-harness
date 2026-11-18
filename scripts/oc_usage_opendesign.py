@@ -242,12 +242,11 @@ def wake_due(reading: dict, now: float) -> str | None:
 
 
 def wake_run(target: dict) -> dict:
-    """Reread the saved login; the generic wake worker then forces the ordinary billing reading."""
-    try:
-        _control_key()
-        return {"ok": True, "detail": "saved Vela control login reread; retrying the billing meter"}
-    except api.ProviderError as error:
-        return {"ok": False, "detail": str(error)}
+    """Refresh this registry-only meter through its ordinary forced GETs, without renewing the credential."""
+    reading = _read_control(force=True)
+    return {"ok": bool(reading.get("ok")),
+            "detail": ("Open Design billing meter refreshed from the saved control login"
+                       if reading.get("ok") else reading.get("error") or "Open Design billing meter remains unavailable")}
 
 
 def render_opendesign(reading: dict) -> list[str]:

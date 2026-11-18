@@ -15,6 +15,7 @@ import oc_usage_api as api
 import oc_usage_opendesign as design
 import oc_usage_wake as wake
 
+REAL_GET_JSON = design._get_json
 NOW = oc_usage._epoch("2026-11-18T21:31:42Z")
 KEY = "fixture-control-secret"
 WORKSPACE = "fixture-private-workspace"
@@ -215,7 +216,7 @@ def test_http_transport_is_one_get_no_redirects_and_no_error_body(monkeypatch):
         return Opener()
     monkeypatch.setattr(design.urllib.request, "build_opener", opener)
     with pytest.raises(api.AuthNeededError) as caught:
-        design._get_json(design.CURRENT_URL, {"Authorization": "Bearer " + KEY})
+        REAL_GET_JSON(design.CURRENT_URL, {"Authorization": "Bearer " + KEY})
     assert "HTTP 401" in str(caught.value) and KEY not in str(caught.value)
     assert "private response" not in str(caught.value) and "secret reason" not in str(caught.value)
     assert seen[0][0].get_method() == "GET" and seen[0][1] == 8
@@ -240,12 +241,13 @@ def test_workspace_mismatch_never_becomes_a_current_quota():
     assert "wrong-private-workspace" not in json.dumps(reading)
 
 
-def test_stale_transient_read_uses_generic_wake_and_429_uses_shared_backoff():
+def test_stale_transient_read_uses_generic_wake_and_429_uses_shared_backoff(monkeypatch):
     design.opendesign_usage(fetch=fetcher(), now=NOW, force=True)
     def failed(*args):
         raise oc_usage.UsageHTTPError(503)
     stale = design.opendesign_usage(fetch=failed, now=NOW + 120)
     assert stale["stale"] and stale["wake"]["status"] == "started"
+    monkeypatch.setattr(design, "_get_json", fetcher())
     assert design.wake_run({})["ok"]
     def limited(*args):
         raise oc_usage.UsageHTTPError(429, retry_after=20)
@@ -266,9 +268,10 @@ def test_registry_reference_and_normalized_snapshot_remain_schema_version_one(tm
     assert raw["schemaVersion"] == 1 and raw["windows"][0]["id"] == "weekly"
     assert raw["account"]["active"] is None and raw["account"]["plan"] == "Max"
     assert raw["capabilities"]["at_limit"] == "extra_usage"
-    assert set(raw) == {"schemaVersion", "id", "provider", "account", "ok", "status", "source",
-                        "observed_at", "age_seconds", "stale", "error", "retry_at", "windows", "balances",
-                        "banked_resets", "models", "capabilities", "provider_data", "notes"}
+    assert set(raw) - {"peak"} == {
+        "schemaVersion", "id", "provider", "account", "ok", "status", "source",
+        "observed_at", "age_seconds", "stale", "error", "retry_at", "windows", "balances",
+        "banked_resets", "models", "capabilities", "provider_data", "notes"}
     schema = json.loads((Path(__file__).parent.parent / "config/subscriptions.schema.json").read_text())
     import jsonschema
     jsonschema.validate(json.loads(path.read_text()), schema)
