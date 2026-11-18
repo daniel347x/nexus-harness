@@ -36,6 +36,9 @@
   // writers: the block writer running for a reply (its key → { controller, mode, through }), page memory only and never the view's, so
   // closing the view never stops it: its blocks land in the stored reply (writeBlocks, land).
   const writers = new Map();
+  // origins: where a chain that ends in its own Send was started (its key → { target, origin }), page memory only: the Manager
+  // selected when → Send or RA&S was pressed (host.target / host.origin), so that Send goes there whatever is selected later.
+  const origins = new Map();
   const seen = new Map(), carets = new WeakMap();  // seen: the exact entry this page last read or wrote; carets: each target's selection, page memory only
   let view = null, shelfRow = null, loaded = false, lastWrite = null;
 
@@ -402,8 +405,9 @@
     if (through) {
       const gaps = blocks.filter(b => !b.draft.trim()), spoke = !!r.holding?.text.trim(), go = !gaps.length && !spoke;
       // Stopping at a gap, the box opens on the first block still waiting for his words (his own words, when he spoke, have their block or their tap).
-      const added = addPills(r, blocks, asked, go, go || spoke ? 0 : blocks.indexOf(gaps[0]));
-      if (go) return void send(r, added.pills);
+      const added = addPills(r, blocks, asked, go, go || spoke ? 0 : blocks.indexOf(gaps[0])), bound = origins.get(r.key) || null;
+      origins.delete(r.key);
+      if (go) return void send(r, added.pills, bound);
       return void away(r, 'RA&B → Send did not send: ' + (spoke ? 'you spoke while it ran, so your words wait for their block: ' + (added.said || 'say more, Refine, then Send.')
         : (gaps.length === 1 ? name(gaps[0]) + ' has' : gaps.length + ' blocks have (' + gaps.map(name).join(', ') + ')') + ' no draft of your words, so ' + (gaps.length === 1 ? 'its box waits' : 'their boxes wait') +
           ' for them' + (gaps.length < blocks.length ? '; the other drafts are in their pills' : '') + '. Say it (or Drop the pill), then Send.'));
@@ -484,6 +488,12 @@
 
   // ---- Send: the section each pill becomes, and one ordinary draft for them all.
   const quoted = text => String(text).trim().split('\n').map(line => line.trim() ? '> ' + line : '>').join('\n');
+  // The Manager selected now, as a chain's own Send will need it: its name and session for the section, and the host's opaque
+  // origin (a frozen target) that binds the page's ordinary Send to it. null fields where the page has none.
+  function captureOrigin() {
+    const host = config.host;
+    try { return { target: host?.target?.() || null, origin: host?.origin?.() || null }; } catch (_) { return { target: null, origin: null }; }
+  }
   // @beacon[
   //   id=opc-pane@replySection,
   //   slice_labels=opc-pane,
@@ -504,17 +514,18 @@
   //   id=opc-pane@replySend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Send: ticked pills with words (goes counts a writer draft only once shown), or exactly the pills a Reply automatic chain hands it (only), as one ordinary staged draft through host.send. The automatic flag lets ordinary Send wait for a Send in flight or an earlier same-conversation receipt instead of refusing; manual Reply Send and the main box's RA&S are unchanged. Another tab's changes come first (vanished keeps words and stops this tap). Pills leave at staging as before; a later refusal keeps the staged draft and the page's reason. Every Reply refusal including a pill still refining uses away so its reason is visible with the view closed. Other pills stay; with no words left the view closes. No activation-time destination or consumed staged-id contract here (U34).,
+  //   comment=Send: ticked pills with words (goes counts a writer draft only once shown), or exactly the pills a Reply automatic chain hands it (only), as one ordinary staged draft through host.send. The automatic flag lets ordinary Send wait for a Send in flight or an earlier same-conversation receipt instead of refusing; manual Reply Send and the main box's RA&S are unchanged. An automatic chain passes its bound origin (captureOrigin at its tap): the section names that Manager and host.send sends there, whatever is selected now. Another tab's changes come first (vanished keeps words and stops this tap). Pills leave at staging as before; a later refusal keeps the staged draft and the page's reason. Every Reply refusal including a pill still refining uses away so its reason is visible with the view closed. Other pills stay; with no words left the view closes. No consumed staged-id contract here (U34).,
   // ]
-  function send(r, only = null) {
+  function send(r, only = null, bound = null) {
     settle(r);
     if (vanished(r)) { away(r, 'Another tab sent, emptied or cleaned up this reply, so this Send stopped. Your words are kept: Send again if you mean it.'); return 'refused'; }
     const here = view?.reply === r, chosen = only || r.pills.filter(goes), host = config.host;
     if (!chosen.length) { away(r, 'Nothing to send yet: tap a pill and say what you want about it.'); return 'refused'; }
     if (chosen.some(p => jobs.has(p.id))) { away(r, 'A pill is still refining: Send once it is done (or Cancel it). Nothing was sent.'); return 'refused'; }
-    const target = host?.target?.();
+    // An automatic chain's Send goes to the Manager selected when it was started (bound); a tap on Send, to the one selected now.
+    const target = bound?.target || host?.target?.();
     if (!target) { away(r, 'Choose a Manager first; nothing was sent and your words are kept.', true); return 'refused'; }
-    try { host.send(chosen.map(p => section(r, p, target)).join('\n\n---\n\n'), {automatic: !!only}); }
+    try { host.send(chosen.map(p => section(r, p, target)).join('\n\n---\n\n'), {automatic: !!only, ...(bound?.origin ? {origin: bound.origin} : {})}); }
     catch (e) { away(r, 'Not sent: ' + (e.message || 'unknown error') + ' · your words are kept here.', true); return 'failed'; }
     r.pills = r.pills.filter(p => !chosen.includes(p));
     if (r.active && !r.pills.some(p => p.id === r.active)) r.active = r.pills[0]?.id || null;
@@ -526,14 +537,15 @@
   //   id=opc-pane@replyRefineAndSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=RA&S's two-choice menu applies Refine or After --- to every ticked pill not yet refined as it stands in parallel: a selection narrows only the pill in the box and each other pill uses the chosen rule without a selection. A draft of Claude's arrives already clean. Then Send of exactly the pills the choice chose by identity each still as the chain left it. Switching typing and background work stay free; words typed into another pill stay for later and any stop sends nothing.,
+  //   comment=RA&S's two-choice menu applies Refine or After --- to every ticked pill not yet refined as it stands in parallel: a selection narrows only the pill in the box and each other pill uses the chosen rule without a selection. A draft of Claude's arrives already clean. Then Send of exactly the pills the choice chose by identity each still as the chain left it, to the Manager selected at the tap (captureOrigin). Switching typing and background work stay free; words typed into another pill stay for later and any stop sends nothing.,
   // ]
   async function refineAndSend(r, mode = 'break') {
     if (view.chain) { for (const job of view.chain) jobs.get(job)?.controller.abort(); return 'cancelled'; }
     settle(r);
     const chosen = r.pills.filter(goes);
     if (!chosen.length) { say(r, 'Nothing to send yet: tap a pill and say what you want about it.'); return 'refused'; }
-    const todo = chosen.filter(p => p.text !== p.refined), open = view, release = engine().holdAwake();
+    // Bound now, to the Manager selected at this tap, whatever Dan selects while the pills refine.
+    const todo = chosen.filter(p => p.text !== p.refined), open = view, release = engine().holdAwake(), bound = captureOrigin();
     open.chain = todo.map(p => p.id);
     try {
       const outcomes = await Promise.all(todo.map(p => refine(r, p, mode)));
@@ -541,7 +553,7 @@
       settle(r);
       if (vanished(r)) { say(r, 'RA&S stopped: another tab sent, emptied or cleaned up this reply, so nothing was sent; your words are kept.'); return 'stopped'; }
       if (!chosen.every(p => r.pills.includes(p) && goes(p) && p.text === p.refined)) { say(r, 'RA&S stopped: a pill it was sending changed meanwhile, so nothing was sent; your words are kept.'); return 'stopped'; }
-      return send(r, chosen);
+      return send(r, chosen, bound);
     } finally { open.chain = null; release(); paint(); }
   }
   // @beacon[
@@ -587,10 +599,12 @@
   //   id=opc-pane@replyRefineAndBlocks,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=RA&B's four menu choices refine the instruction with the standard whole or break passage rule (a selection wins), then call the existing writeBlocks in the chosen short or full mode only after Refine applied; each choice's → Send (through) goes on through Phase 3: land sends the blocks at once when every one has a draft of his words and he said nothing meanwhile, else stops at the pills saying why. Once its Refine has started the box is the holding box (hold), so dictation meanwhile cannot touch the instruction and stop the chain. Closing the view stops nothing: the Refine lands, the writer starts and its blocks land in the stored reply. Anything but blocks arriving (a stop, failure, or another tab's edit parking the result) pours those words back into the instruction after a --- line and says so. The stub's Cancel acts at once with no menu. No prompt or shortcut default changes.,
+  //   comment=RA&B's four menu choices refine the instruction with the standard whole or break passage rule (a selection wins), then call the existing writeBlocks in the chosen short or full mode only after Refine applied; each choice's → Send (through) binds its Send to the Manager selected at the tap (origins, captureOrigin) and goes on through Phase 3: land sends the blocks at once when every one has a draft of his words and he said nothing meanwhile, else stops at the pills saying why. Once its Refine has started the box is the holding box (hold), so dictation meanwhile cannot touch the instruction and stop the chain. Closing the view stops nothing: the Refine lands, the writer starts and its blocks land in the stored reply. Anything but blocks arriving (a stop, failure, or another tab's edit parking the result) pours those words back into the instruction after a --- line and says so. The stub's Cancel acts at once with no menu. No prompt or shortcut default changes.,
   // ]
   async function refineAndBlocks(r, passage = 'break', mode = 'short', through = false) {
     if (jobs.has('i:' + r.key)) { jobs.get('i:' + r.key).controller.abort(); return 'cancelled'; }
+    // → Send: its Send is bound now, to the Manager selected at this tap (origins), whatever Dan selects while it runs.
+    if (through) origins.set(r.key, captureOrigin()); else origins.delete(r.key);
     const refining = refine(r, r.instruction, passage);
     if (jobs.has('i:' + r.key)) hold(r, false, through);  // its Refine has started (refine said why if not): the box now holds what he says about a block
     let outcome = 'stopped';
@@ -599,6 +613,7 @@
       return outcome;
     } finally {
       // Several blocks wait on the sheet, still with the holding box; nothing else that ends here can take his words.
+      if (outcome !== 'written') origins.delete(r.key);
       if (outcome !== 'written' && unhold(r)) sayMore(r, 'What you said meanwhile is in the box, after a --- line.');
     }
   }

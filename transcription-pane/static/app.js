@@ -1466,7 +1466,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Result focus leaves Reply, either note host and a newer focused control alone. When RA&S passes a holder, the focus captured after the synchronous button replacement is recorded there so the following Send does not recapture a newer field. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
+//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: bound to the Manager selected at its start, so selecting another Manager meanwhile neither stops nor retargets it and RA&S's Send goes there (chainFocus.origin); its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Result focus leaves Reply, either note host and a newer focused control alone. When RA&S passes a holder, the focus captured after the synchronous button replacement is recorded there so the following Send does not recapture a newer field. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
 // ]
 async function refine(mode, passage, chainFocus) {
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
@@ -1764,7 +1764,7 @@ async function releaseOpenCodeSend() {
 //   id=opc-pane@applyOpenCodeSendReceipt,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Exact native pending/delivered evidence clears only the unchanged desktop page/target/draft and persisted markers (with drafts: its own id/revision); never after checked release, local non-send or reload. Originals and old-target evidence stay, no second Send. Exact evidence lights the cue; a cleared draft stays quiet and a sent-but-kept draft toasts.,
+//   comment=Exact native pending/delivered evidence clears only the unchanged desktop page/target/draft and persisted markers (with drafts: its own id/revision; an origin-bound Send's draft whatever is selected now); never after checked release, local non-send or reload. Originals and old-target evidence stay, no second Send. Exact evidence lights the cue; a cleared draft stays quiet and a sent-but-kept draft toasts.,
 // ]
 function applyOpenCodeSendReceipt(record) {
   const api=openCodeManagerApi();
@@ -3343,7 +3343,7 @@ async function controlClaude(operation,value) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Target-discriminated ordinary Send of one draft by id: integrated OpenCode Managers journal one steer and exact receipts, Claude and legacy OpenCode retain their adapters. Reply automatic Sends alone wait on state.sending and the existing same-conversation pending predicate before this same path, woken by renderTarget and its existing receipt polling. The staged text/page and selected conversation/explicit target actions must stay unchanged while waiting; an earlier Send reconnecting that same Manager may advance its generation. Duplicate taps cannot send that waiting id twice. No new poll or persisted queue; reload keeps the staged chip. Manual Send and main-box RA&S keep their stops; Reply still chooses its destination at handoff not activation. Legacy completion returns focus only while unchanged and uncovered by Reply or either note host. A Refine & Send continuation passes the focus witness captured when Refine started and does not recapture a newer field as permission to return to the transcript. Native Claude and integrated OpenCode adapters still have no focus return.,
+//   comment=Target-discriminated ordinary Send of one draft by id: integrated OpenCode Managers journal one steer and exact receipts, Claude and legacy OpenCode retain their adapters. Reply automatic Sends and origin-bound Sends (origin: RA&S's Refine witness, Reply's chain origin) wait on state.sending and the existing same-conversation pending predicate before this same path, woken by renderTarget and its existing receipt polling; a bound Send goes to its origin's conversation (originWitness: the newest identity of that same conversation while it is selected), whatever is selected now. The staged text/page and selected conversation/explicit target actions must stay unchanged while waiting; an earlier Send reconnecting that same Manager may advance its generation. Duplicate taps cannot send that waiting id twice. No new poll or persisted queue; reload keeps the staged chip. Manual Send keeps its stops and its selection; a chain's destination is bound when it starts. Legacy completion returns focus only while unchanged and uncovered by Reply or either note host. A Refine & Send continuation passes the focus witness captured when Refine started and does not recapture a newer field as permission to return to the transcript. Native Claude and integrated OpenCode adapters still have no focus return.,
 // ]
 async function send(which, automatic = false, chainFocus, origin = null) {
   const chained = chainFocus !== undefined;
@@ -3357,7 +3357,8 @@ async function send(which, automatic = false, chainFocus, origin = null) {
   if (replySends.has(draftId)) return;
   if (waits) replySends.add(draftId);
   try {
-  const witness = bound ? originWitness(origin, draftId) : null, refused = automatic ? 'Reply not sent: ' : 'Refine & Send: not sent: ';
+  let witness = bound ? originWitness(origin, draftId) : null;
+  const refused = automatic ? 'Reply not sent: ' : 'Refine & Send: not sent: ';
   if (waits) {
     const frozen=witness || freezeRefineTarget(draftId), full=draftText(draftId), actions=JSON.stringify([...state.targetActions]);
     const selected=()=>state.backend === 'claude' ? state.ocManagerTarget || state.claudeTarget : state.target;
@@ -3372,7 +3373,8 @@ async function send(which, automatic = false, chainFocus, origin = null) {
         if (bound ? !sameRefineTarget(frozen,true) || draftText(draftId) !== full :
             state.backend !== frozen.backend || state.pageEpoch !== frozen.pageEpoch || !draftUnchanged(frozen) || draftText(draftId) !== full ||
             !sameConversation(t) || JSON.stringify([...state.targetActions]) !== actions) throw new Error('target/draft changed; check it and Send again');
-        const prior=bound ? originPending(frozen) : state.backend !== 'claude' ? null : state.ocManagerTarget ? openCodeManagerApi().pending(t) :
+        // A bound Send reads its conversation's newest identity each time (a Send it waits for may reconnect it).
+        const prior=bound ? originPending(originWitness(origin,draftId)) : state.backend !== 'claude' ? null : state.ocManagerTarget ? openCodeManagerApi().pending(t) :
           !reconnectableManager(t) && pendingConversationSend(t);
         if (!state.sending && !prior) break;
         if (!announced) {
@@ -3385,6 +3387,7 @@ async function send(which, automatic = false, chainFocus, origin = null) {
     } catch (e) { drafts.mark(draftId,'failed',refused+e.message); status(draftWho(draftId)+refused+e.message,'err'); return; }
   }
   if (state.sending) { if (drafts && draftId !== drafts.activeId()) status(draftWho(draftId) + 'Refine & Send stopped · another Send was in flight. Refined, not sent: Send it when that one settles', 'err'); return; }
+  if (bound) witness = originWitness(origin, draftId); // after the wait: its conversation's newest identity, its draft as verified
   if (witness?.backend === 'claude') return await (witness.target?.backend === 'opencode' ? sendOpenCodeManager(draftId, witness) : sendClaude(draftId, witness));
   if (!bound && state.backend === 'claude' && state.ocManagerTarget) return await sendOpenCodeManager(draftId);
   if (!bound && state.backend === 'claude') return await sendClaude(draftId);
@@ -3450,7 +3453,7 @@ async function send(which, automatic = false, chainFocus, origin = null) {
 //   id=opc-pane@refineAndSend,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): one refine('send', passage) of 'refine' (the selection or everything) or 'break' (After ---'s: the selection, else the text after the last --- line, else everything) and, only when it applied its result, the ordinary send() of THAT draft whole (by id, even after the box moved to another draft), dispatched as Send always is (native Claude, an OpenCode Manager, or the legacy adapter with its own existing prompts). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. One send lease spans both steps; the button follows Send's availability (renderTarget). The following Send keeps the focus witness captured when Refine started, so a field chosen while Refine waited is not treated as Send's own unchanged permission.,
+//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): one refine('send', passage) of 'refine' (the selection or everything) or 'break' (After ---'s: the selection, else the text after the last --- line, else everything) and, only when it applied its result, the ordinary send() of THAT draft whole (by id, even after the box moved to another draft) to the Manager its Refine began on (refine's origin witness; waiting for a Send in flight there, never stopped or retargeted by another selection), dispatched as Send always is (native Claude, an OpenCode Manager, or the legacy adapter with its own existing prompts). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. One send lease spans both steps; the button follows Send's availability (renderTarget). The following Send keeps the focus witness captured when Refine started, so a field chosen while Refine waited is not treated as Send's own unchanged permission.,
 // ]
 async function refineAndSend(passage) {
   // The draft it began on is the one it sends, even after the box moved to another draft meanwhile, to the conversation it
@@ -3666,12 +3669,14 @@ function wire() {
       if (state.backend === 'claude') return t ? { session: 'claude:' + t.executionId, name: t.title || 'the Manager' } : null;
       return state.target ? { session: 'opencode:' + state.target.id, name: state.target.title || 'the session' } : null;
     },
-    send(text, {automatic=false} = {}) {
+    // The selected target frozen as a chain's origin (with drafts): its Send then goes there whatever is selected later.
+    origin() { return drafts ? freezeRefineTarget(null, true) : null; },
+    send(text, {automatic=false, origin=null} = {}) {
       if (!drafts) throw new Error('drafts are unavailable on this page');
       const d = drafts.stage(text);
       // Said once as its chip appears: it is its own draft, sent by id, so the box, ＋ and dictation cannot touch it (drafts.stage).
       status('↩ Reply sending by itself from its ' + drafts.nameOf(d.id) + ' chip · the box is untouched: keep dictating, ＋ is safe', 'info');
-      void send(d.id,automatic); return d.id;
+      void send(d.id,automatic,undefined,origin); return d.id;
     },
     focus() { box.focus({ preventScroll: true }); } } });
   if (drafts) globalThis.opcReply?.shelf?.($('drafts'));

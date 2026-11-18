@@ -358,6 +358,33 @@
       check('once it has saved, the note opens again',openNote('item:ras-two','Second note.')&&box().value==='Second note.'&&!$('.opc-note-restored'));
       tap($('.opc-note-cancel'));clearToasts();
     });
+    // Manager-Session-305 ([ap:SBOX9J]): a note refining and saving in the background on one turn while Add note opens on another
+    // turn, in the same conversation and in another. The background run delivers to its own note only: the open window keeps its
+    // words, focus, status and buttons; nothing of the other note's lands in it; afterSave runs for its own key alone.
+    await workflow('RA&S in the background while Add note opens on another turn (same and another conversation)',async()=>{
+      for(const [label,first,second] of [['same conversation','item:claude:cc-aaa@m1','item:claude:cc-aaa@m2'],['another conversation','item:claude:cc-aaa@m3','item:opencode:ses_bbb@m9']]){
+        landed.length=0;afterSaves.length=0;clearToasts();const before=calls.length;
+        openNote(first,'');type('um the note on the first turn');ras('refine');await callsReach(before+1);
+        openNote(second,'');type('words on the second turn, still dictating');
+        const open=editor(),statusBefore=status();
+        calls[before].resolve({text:'The note on the first turn.'});await sleep(20);
+        check(label+': the background note saves to its own turn only, while Add note on the other turn stays open with its words '+JSON.stringify({landed,afterSaves,status:status()}),
+          JSON.stringify(landed)===JSON.stringify([{key:first,text:'The note on the first turn.'}])&&JSON.stringify(afterSaves)===JSON.stringify([first])&&
+          editor()===open&&!!editor()&&box().value==='words on the second turn, still dictating'&&status()===statusBefore&&!E.pending().length&&!toasts().length);
+        tap($('.opc-note-save'));await sleep(20);
+        check(label+': …and that window then saves its own words to its own turn',JSON.stringify(landed.at(-1))===JSON.stringify({key:second,text:'words on the second turn, still dictating'})&&!editor());
+      }
+      // The other order too: the second scope finishes first (two background notes, the later one landing first) while a third window is open.
+      landed.length=0;afterSaves.length=0;clearToasts();const before=calls.length;
+      openNote('item:claude:cc-aaa@m4','');type('um fourth');ras('refine');await callsReach(before+1);
+      openNote('item:opencode:ses_bbb@m5','');type('um fifth');ras('refine');await callsReach(before+2);
+      openNote('item:claude:cc-aaa@m6','');type('sixth, open');
+      calls[before+1].resolve({text:'Fifth.'});await sleep(20);calls[before].resolve({text:'Fourth.'});await sleep(20);
+      check('two background notes finishing out of order each land on their own turn; the open third window is untouched '+JSON.stringify(landed),
+        JSON.stringify(landed)==='[{"key":"item:opencode:ses_bbb@m5","text":"Fifth."},{"key":"item:claude:cc-aaa@m4","text":"Fourth."}]'&&
+        !!editor()&&box().value==='sixth, open'&&!E.pending().length);
+      tap($('.opc-note-cancel'));clearToasts();
+    });
     await workflow('RA&S: a failed Refine, then a failed save, in the background',async()=>{
       landed.length=0;clearToasts();
       let n=calls.length;openNote('item:ras-fail','saved before');type('um failing note');ras('refine');await callsReach(n+1);

@@ -1973,8 +1973,8 @@ returns. A click opens a small menu above it with two choices; a click outside, 
 refines the selection, else only the text after the last line that is just `---` (outside code fences; everything
 above goes as draft-before context), else everything. Either runs at once (⏹ Cancel and +30s in Refine's place),
 and only once Refine has applied its result does the ordinary Send send the whole box, to whatever Send would send it
-to. A failed or canceled Refine, a changed target, or text edited meanwhile sends nothing and keeps the text; the
-status line then ends *Refine & Send: nothing sent*. It adds no question of its own (the legacy CodeNomad target keeps
+to: the Manager selected when it was pressed (*Bound to where it started*, below). A failed or canceled Refine, or text
+edited meanwhile, sends nothing and keeps the text; the status line then ends *Refine & Send: nothing sent*. It adds no question of its own (the legacy CodeNomad target keeps
 Send's own existing prompts), is available whenever Send is (a click on it while a Refine runs cancels that Refine),
 and holds one pane-activity lease across both steps. A field chosen while Refine waits keeps its words and caret:
 the following Send does not treat that field as permission to focus the main draft. An ordinary uncovered RA&S or
@@ -2028,13 +2028,27 @@ another; only the draft in the box shows its Cancel (desktop: Cancel / +30s with
 Refine freezes its draft, passage and Manager and applies its complete result to **that draft** only if it is
 unchanged (its own text revision), in the box when shown, else in the stored draft (chip ✨). The box is never read-only
 during Refine; an edit meanwhile keeps the edit and parks the result as that draft's *Use Refine result*. RA&S sends
-the draft it began on, by id, even from the background; its stops send nothing (as before), and a Send already in flight
-or unresolved to that Manager stops it too, the draft refined and kept. Chip marks: pulse = refining, ✨ = refined, not
+the draft it began on, by id, even from the background; its stops send nothing (as before). Chip marks: pulse = refining, ✨ = refined, not
 sent, → = sent, awaiting its receipt, ✓ = delivered (the chip then goes; the others close up and keep their colours),
 ! = stopped (a failed Refine, a stopped RA&S, a refused Send, or a Refine a reload cut off; text kept). The exact-receipt
 clear is unchanged in substance but clears **the draft that was sent**, by id, even after another draft took the box;
-if the box showed it, the box moves to the empty draft. A target, backend or no-context change still cancels every
-running Refine.
+if the box showed it, the box moves to the empty draft. Turning **Refine without conversation context** on or off still
+cancels every running Refine.
+
+**Bound to where it started (2026-11-18, Manager-Session-305).** A background Refine is bound at submit time to the
+Manager selected then, and delivers there whatever Dan does next. Choosing another Manager or sub-session (or another
+backend), ＋ and dictating a new message, a second Refine or RA&S on another Manager, a Reply or an Edit Note window
+meanwhile neither stops, retargets nor relabels it: it reads its own Manager's conversation, applies to its own draft, and
+RA&S sends to that Manager (`freezeRefineTarget(…, origin)` / `originWitness` on the desktop, `originHolds` / `phoneSend`'s
+origin on the phone), never selecting, checking or blocking the Manager now on screen. A Send already in flight or
+unresolved to its Manager makes it wait, as Reply's automatic Send does (*Refined; waiting for the earlier Send, then it
+sends by itself to …*), instead of stopping. Its exact receipt clears its draft by id whichever Manager is selected.
+Only a genuinely impossible origin fails, plainly and keeping the words: the host refusing that conversation (gone, or a
+new generation that rewrote the context Refine read), or the page itself reloaded. The session-start boxes (↳'s reason,
+＋'s paragraphs) refine the same way; their launch was already the form's own. The one-box page without `drafts.js` keeps
+the old rule (a target change cancels its read-only Refine). Checks: `tests/background-refine-origin.test.cjs` (the actual
+`app.js` and `m.js`: the worked case 305 → 305-a → ＋, plain Refine, two Managers finishing out of order, RA&S waiting for a
+Send in flight, the session-start box) and `reply-send-activity`'s `retarget` case.
 
 Storage is per browser profile and origin, as the one draft was (no sync between devices yet): one key per draft
 (`pane_drafts_v1:<id>`, phone `pane_m_v1:drafts:<id>`) plus an order/active index; a draft key the index misses (another
@@ -3163,8 +3177,10 @@ then the same ordinary Send sends it once when the existing receipt owner sees t
 Typing in another main draft, a second Reply chain, or viewing another conversation read-only does not stop it. Editing or deleting that waiting draft,
 or changing its Send target after handoff, keeps the ordinary changed-draft/target behavior; nothing is sent twice. The wait is page memory only:
 a reload leaves the staged draft for manual Send, never an automatic re-POST. Manual Reply Send and the main box's RA&S keep their existing stops.
-Reply still chooses the selected Manager when its Refine/blocks finish, **not when the chain starts**: selecting another Manager before then sends there;
-opening a conversation read-only does not change it. The sent pills vanish
+**A chain's Send is bound when it starts** (2026-11-18, *Bound to where it started* above): RA&B → Send and phase-3 RA&S send to the
+Manager selected at their tap (`captureOrigin`: `host.target` for the section's wording, `host.origin` for the ordinary Send),
+whatever Manager is selected before the blocks land; a manual Send goes to the one selected at that tap, as ever. Opening a
+conversation read-only changes neither. The sent pills vanish
 at once; a refused Send leaves the whole message on its own draft chip with the reason in the page's status, the chip carrying its `!` where
 the page's Send marks one (not every early return does: no selected or ready Manager, an earlier Send still unresolved and the like leave a
 plain chip); if nothing could be staged every pill stays and it says why. A pill still refining also says why on the ↩ chip and the note with Open when the view is closed. **RA&S** opens the main box's two choices:
@@ -5355,7 +5371,7 @@ injectable HTTP route. `note-writer` keeps the phone's exact input and accepted 
 These are isolated Chrome/VM/server fixtures, not native iPhone/WebKit, Wispr or cold-real-data assurance.
 `reply-send-hosts` uses both actual page hosts and their ordinary Send, never a fake `host.send`: Claude and OpenCode Managers, an empty or nonempty main draft, one or two drafted blocks, and the reply view open or closed during Refine or the writer. It checks the empty holding box, verified staging into a separate draft, one journalled Send of both sections without another Refine or tap, and the main draft staying untouched. Only transport is inert; these checks do not establish which stop occurred on a physical iPhone.
 
-`reply-send-activity` adds carrying on after closing: an ordinary Send held in its POST, reconnect or readiness; accepted/unacknowledged input and a busy Manager's queued steer; another Manager's Send; selection versus a read-only Chat switch (the actual sessions viewer on desktop); typing/paste before and as blocks land; two Reply chains; visibility/pagehide/pageshow during the calls and Send; and edited/deleted waiting drafts and duplicate taps. Open-view twins keep the overlapping state comparable. The transport alone holds/releases requests; every reply still stages and uses real ordinary Send. It records the status, both kinds of chip, their notes, recovery and focus. Lifecycle events do not emulate iOS killing/discarding a page or prove physical Wispr input.
+`reply-send-activity` adds carrying on after closing: an ordinary Send held in its POST, reconnect or readiness; accepted/unacknowledged input and a busy Manager's queued steer; another Manager's Send; selection versus a read-only Chat switch (the actual sessions viewer on desktop; a selection made after → Send still sends to the Manager selected at the tap); typing/paste before and as blocks land; two Reply chains; visibility/pagehide/pageshow during the calls and Send; and edited/deleted waiting drafts and duplicate taps. Open-view twins keep the overlapping state comparable. The transport alone holds/releases requests; every reply still stages and uses real ordinary Send. It records the status, both kinds of chip, their notes, recovery and focus. Lifecycle events do not emulate iOS killing/discarding a page or prove physical Wispr input.
 `reply` also closes the view mid-chain: RA&B during its Refine and its writer, one block and several, and direct ✍️, the chain carrying on, the blocks landing in the stored reply (a pill, or the stored sheet over the held words, also after a reload), the ↩ chip's ⟳ / ✎ / ! and the note with Open, reopening as if he had stayed (by the ↩ chip too, which takes the note down) or onto a writer still running (its Stop Claude); and RA&B → Send: the four → Send items (hidden in phase 3), every block drafted (one message with no tap, view open, closed while refining, closed while writing; a tool call's joined block), a block with no draft (no Send, the box on it, the drafts still unread, Open), words said meanwhile (one block and several), a failed Refine or writer, a stop from a reopened view and no Manager selected (nothing sent, words kept), and the phone's help. `message-in-view` adds → Send in real touch: thumb-sized at each row's end, a real ✕ mid-Refine with the message then sent with no view, and a block without a draft stopping on that block with the focus kept, its note over the page gone once the reply reopens and a real tap where it lay reaching the pill.
 `note-writer.test.cjs` (Node, no page) composes both writers' requests from `fixtures/note-writer-cases.json`: full mode against `fixtures/note-writer-golden.json`, recorded from main before short mode existed, byte for byte; short mode as exactly that request plus `NOTE_WRITER_SHORT_ADDITION` and `NOTE_WRITER_SHORT_REMINDER`; only an intentional change of the full prompts rewrites the golden (`GOLDEN=write`); the subject's kinds as the writers now read them: an assistant's message still that golden, Dan's own message that request plus its one section, a tool call's input and output in the places of the conversation before and after it (no conversation) with one block asked, `callParts` on the server's layout. `conversation-notes` adds the ↩ on the actual pages, a tool bar's too (the desktop's bar line, the phone's opened top row). `reply` also replies to a tool call (its title, the Refine's call turn, its one-block request, two blocks joined into one pill, its Send) and to Dan's own message (its request, its follow-up Send); `note-writer` a tool call's note (one block on the sheet) and Dan's own message's; `item-stars` ↩ Reply in a tool call's ⋯. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no buttons without a subject,
 the context read once per window, the exact request (the fixed system prompt, conversation · subject · what followed · the
@@ -5831,7 +5847,8 @@ The desktop's ✨📤 RA&S is `refine-and-send.test.cjs` (`node --test`, the act
 Send with its menu (opened by a click, closed by a click outside, Escape or RA&S again, a click while a Refine runs
 cancelling it) and following Send's availability, one send of the refined box by either choice (the passage each
 refines, a fenced `---` not counting), the selection refined alone, and nothing sent on a failed or canceled
-Refine, nothing after the last `---`, an edited text or a changed target.
+Refine, nothing after the last `---`, an edited text or (the one-box page without drafts) a changed target; with drafts a
+changed target is `background-refine-origin.test.cjs`'s origin binding.
 `phone-programs-max` runs the same way: the actual `/m` page with the actual Programs page in its frame (three Managers of
 one family, a dozen programs) at 390×844 with the visual viewport smaller than the layout viewport (664 px, as iOS reports
 it): Programs maximized fills exactly that visual viewport, the family is one line and the programs list keeps at least 70%
