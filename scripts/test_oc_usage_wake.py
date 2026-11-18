@@ -319,6 +319,14 @@ def test_grok_wake_run_makes_one_tiny_call_deletes_its_session_and_confirms_rene
     assert ACCESS not in json.dumps(result) and REFRESH not in json.dumps(result)
 
 
+def test_grok_wake_run_on_a_current_token_says_so_rather_than_renewed():
+    credentials = Credentials(expires=time.time() + 3 * 3600)
+    client = FakeOpenCode()
+    result = grok.wake_run({"credential_id": None}, client=client, credential_get=credentials)
+    assert result["ok"] is True and result["detail"].startswith("the subscription token was already current")
+    assert client.names() == ["create", "prompt", "wait", "delete"]
+
+
 def test_grok_wake_run_reports_a_call_that_renewed_nothing_and_still_deletes():
     credentials = Credentials(expires=time.time() - 60)
     client = FakeOpenCode(messages=[{"type": "assistant",

@@ -279,7 +279,7 @@ def _call_problem(client: Any, sid: str) -> str | None:
 #   id=oc-usage-grok@wake_run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Grok's meter wake: one tiny prompt through OpenCode on the active xAI subscription (a throwaway session, always deleted) so OpenCode renews its own OAuth on the way; success is the saved token's new expiry. Never a refresh-token grant or credential write here: OpenCode owns the refresh token and a rotation behind its back could log it out.,
+#   comment=Grok's meter wake: one tiny prompt through OpenCode on the active xAI subscription (a throwaway session, always deleted) so OpenCode renews its own OAuth on the way; success is a saved token valid past OpenCode's refresh margin, reported as renewed or as already current. Never a refresh-token grant or credential write here: OpenCode owns the refresh token and a rotation behind its back could log it out.,
 # ]
 def wake_run(target: dict, *, client: Any = None, credential_get: Callable[..., Any] | None = None,
              clock: Callable[[], float] = time.time) -> dict:
@@ -292,6 +292,10 @@ def wake_run(target: dict, *, client: Any = None, credential_get: Callable[..., 
         return {"ok": False, "detail": str(error)}
     if account.get("active") is not True:
         return {"ok": False, "detail": "the subscription is not the active xAI credential, so a call would renew nothing"}
+    try:
+        _, before = _oauth_access(account, credential_get)
+    except api.ProviderError:
+        before = None
     status, session = client.oc_create_session(title=WAKE_TITLE, model=client.parse_model_ref(WAKE_MODEL))
     sid = session.get("id") if isinstance(session, dict) else None
     if status >= 400 or not isinstance(sid, str) or not sid:
@@ -321,6 +325,8 @@ def wake_run(target: dict, *, client: Any = None, credential_get: Callable[..., 
         return {"ok": False, "detail": problem or str(error)}
     if isinstance(expires, (int, float)) and expires > clock() + RENEW_MARGIN:
         valid = time.strftime("%H:%M", time.localtime(expires))
+        if before is not None and expires == before:  # it was already current: OpenCode had nothing to renew
+            return {"ok": True, "detail": f"the subscription token was already current (valid until {valid})"}
         return {"ok": True, "detail": f"OpenCode renewed the subscription token (valid until {valid})"}
     return {"ok": False, "detail": problem or "the wake call finished but OpenCode did not renew the token"}
 
