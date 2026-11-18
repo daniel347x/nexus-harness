@@ -44,7 +44,7 @@
         if (String(url) === '/api/note-writer') return new Promise((resolve, reject) => { writes.push({ options, resolve: text => resolve(json({ schemaVersion: 1, text })) }); options.signal?.addEventListener('abort', () => reject(new w.DOMException('aborted', 'AbortError')), { once: true }); });
         return Promise.reject(Error('Unexpected inert route ' + url));
       };
-      for (const asset of ['refine-defaults.js', 'refine-core.js', 'edit-records.js', 'note-editor.js']) {
+      for (const asset of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'edit-records.js', 'note-editor.js']) {
         await new Promise((resolve, reject) => { const script = d.createElement('script'); script.src = new URL('../static/' + asset, location.href); script.onload = resolve; script.onerror = reject; d.body.append(script); });
       }
       const core = w.opcRefineCore;
@@ -376,7 +376,7 @@
       Object.defineProperty(w, 'localStorage', { configurable: true, value: connection });
       w.confirm = () => true;
       w.fetch = () => Promise.reject(Error('No live transport is permitted in this isolated fixture.'));
-      for (const asset of ['refine-defaults.js', 'refine-core.js', 'edit-records.js', 'note-editor.js']) {
+      for (const asset of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'edit-records.js', 'note-editor.js']) {
         await new Promise((resolve, reject) => { const script = d.createElement('script'); script.src = new URL('../static/' + asset, location.href); script.onload = resolve; script.onerror = reject; d.body.append(script); });
       }
       const core = w.opcRefineCore;
@@ -460,7 +460,7 @@
       Object.defineProperty(w, 'localStorage', { configurable: true, value: connection });
       w.confirm = () => true;
       w.fetch = () => Promise.reject(Error('No live transport is permitted in this isolated fixture.'));
-      for (const asset of ['refine-defaults.js', 'refine-core.js', 'edit-records.js', 'note-editor.js']) {
+      for (const asset of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'edit-records.js', 'note-editor.js']) {
         await new Promise((resolve, reject) => { const script = d.createElement('script'); script.src = new URL('../static/' + asset, location.href); script.onload = resolve; script.onerror = reject; d.body.append(script); });
       }
       const core = w.opcRefineCore;

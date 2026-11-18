@@ -370,7 +370,7 @@
       Object.defineProperty(w, 'localStorage', { configurable: true, value: adapter });
       w.confirm = () => true;
       w.fetch = () => Promise.reject(Error('inert'));
-      for (const asset of ['refine-defaults.js', 'refine-core.js', 'edit-records.js', 'note-editor.js']) {
+      for (const asset of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'edit-records.js', 'note-editor.js']) {
         await new Promise((resolve, reject) => { const script = d.createElement('script'); script.src = new URL('../static/' + asset, location.href); script.onload = resolve; script.onerror = reject; d.body.append(script); });
       }
       const E = w.opcNoteEditor;
