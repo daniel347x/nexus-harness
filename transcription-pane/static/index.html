@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="diff-view.css">
   <link rel="stylesheet" href="read-aloud.css">
   <link rel="stylesheet" href="help.css">
+  <link rel="stylesheet" href="running-strip.css">
 </head>
 <body>
   <header>
@@ -80,6 +81,14 @@
   <div id="editor-main">
   <!-- Each pane opens with its title in Claude mode (style.css .pane-title; the sessions frame's four in sessions.css). -->
   <div class="pane-title">Dictation</div>
+  <!-- The Running strip (running-strip.js, Claude mode, desktop only): one small line per running full program, quick program,
+       quick worker, fork worker and forklift, from the Programs pane's own data (opcSidebar.running); Managers are never listed.
+       ▾/▸ folds it to its header line (remembered); hover a line for its Programs entry, click it to open its conversation. -->
+  <section id="running-strip" class="running-strip" aria-label="Running: programs, quick jobs and forks" hidden>
+    <div class="rs-head"><button type="button" class="rs-toggle" aria-expanded="true" aria-controls="running-strip-list">▾ Running</button><span class="rs-summary dim" role="status"></span></div>
+    <div id="running-strip-list" class="rs-list"></div>
+    <div class="rs-card" role="tooltip" hidden></div>
+  </section>
   <section id="target-row" class="row">
     <label for="backend-select">surface</label>
     <select id="backend-select" aria-label="Conversation surface"><option value="opencode">OpenCode / CodeNomad (legacy)</option><option value="claude">Managers · Claude / OpenCode</option></select>
@@ -320,5 +329,6 @@
   <script src="handle-links.js"></script>
   <script src="help-content.js"></script>
   <script src="help.js"></script>
+  <script src="running-strip.js"></script>
 </body>
 </html>

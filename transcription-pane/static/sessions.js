@@ -1774,6 +1774,86 @@
     //   comment=Holds running placements while the pointer is inside the list; leaving releases that hold and requests a rebuild through inventory, which waits for an open actions menu. The phone page wires it for a mouse only so a touch lift cannot swallow its tap.,
     // ]
     function setSidebarHover(on) { state.sidebarHover=!!on;if(!on)inventory(); }
+    // ---- the editor's Running strip (running-strip.js): what Running now holds, minus Managers, read from this list
+    // A session counts as active when its own turn is open or it waits, or native subagents of its own are running.
+    function ownActive(it) { const a=activityOf(it.key);return a.own!=='quiet' || a.agents>0; }
+    // One hover line per active session: its role and name, what it is doing, and the waits the Programs row names.
+    function stripSession(it) {
+      const a=activityOf(it.key),doing=a.own==='busy'?'busy':a.own==='waiting'?(a.inferred?'waiting (best guess)':'waiting'):a.agents+' subagent'+(a.agents===1?'':'s')+' running';
+      const waits=[...(it.backend==='opencode'?blockingWaits(it.row):[]),...(a.own==='waiting'?waitsOf(it.row):[])].filter(w=>w.recogniser).map(waitDescription);
+      return {key:it.key,text:(ROLE_BADGE[nodeRole(it)] || 'Session')+': '+handleName(nodeName(it),treeHandle(it))+' · '+doing,waits};
+    }
+    // A session's own hover lines, as its Programs row's line 2 and hover say them.
+    function stripRowLines(it) {
+      const row=it.row,claude=it.backend==='claude',facts=claude?factsParts(row.turnFacts):null;
+      return [(ROLE_BADGE[nodeRole(it)] || 'Session')+' · '+(claude?'Claude Code':'OpenCode')+(treeHandle(it)?' · '+treeHandle(it):'')+(typeof row.managerSession==='string'?' · for Manager-Session-'+row.managerSession:''),
+        claude?sessionStatus(row,false):[shortModel(row.model),dollars(row.cost)].filter(Boolean).join(' · ') || null,
+        facts?facts.models+(facts.levels.length?' · '+facts.levels.join(', '):''):null,
+        ...(claude?claudeTurnTimes(row):ocTurnLine(row)).split('\n')].filter(Boolean);
+    }
+    // @beacon[
+    //   id=opc-pane@runningItems,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The editor's Running strip reads this through opcSidebar.running: what Running now holds minus Managers and other rows, as plain data. Full then quick programs, then freestanding quick workers, fork workers and forklifts (a quick worker with no lineage too), each busy or waiting in this render's activity map (sidebarActivity), its name, counts and hover lines from the facts its Programs row shows. A read keeps OpenCode's activity lane polling while Programs is hidden (stripReadAt); no read, store or timer of its own.,
+    // ]
+    function runningItems() {
+      state.stripReadAt=Date.now();
+      const tree=state.tree;
+      if(sidebarOnly)return {schemaVersion:1,source:'unavailable',items:[]};
+      if(state.archive)return {schemaVersion:1,source:'history',items:[]};
+      if(!tree)return {schemaVersion:1,source:'loading',items:[]};
+      const counts=a=>({busy:Number(a.own==='busy')+a.kids.busy+a.agents,waiting:Number(a.own==='waiting')+a.kids.waiting});
+      const programs=tree.programs.filter(p=>activityOf(p.key).any).sort((a,b)=>Number(a.kind==='quick')-Number(b.kind==='quick') || b.newest-a.newest).map(p=>{
+        const facts=p.facts,active=p.members.filter(ownActive).sort((a,b)=>a.created-b.created);
+        return {key:p.key,kind:p.kind==='quick'?'quick':'full',name:p.title,handle:'[ap:'+p.core+']',...counts(activityOf(p.key)),
+          title:p.title,lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from Manager-Session-'+p.managerSession:'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
+            ...turnTimes(facts.firstAt,facts.lastAt,facts.why).split('\n'),'Duration '+facts.durationLabel+' · started '+facts.ageLabel],
+          sessions:active.map(stripSession),opens:active.length===1?'its one active session':'its Conductor'};
+      });
+      const rank={forklift:2,fork:1,'quick-worker':0},freestanding=[];
+      for(const it of tree.forest?.top || []) {
+        if(!activityOf(it.key).any)continue;
+        const section=forestSection(it);if(section===MANAGER_SECTION)continue;
+        const active=subtree(it).filter(ownActive),title=it.backend==='claude'?it.lin.title || it.row.title:it.row.title;
+        const kind=section===FORKLIFT_SECTION?'forklift':shortTitle(title).startsWith('🍴')?'fork':'quick-worker';
+        freestanding.push({key:it.key,kind,name:nodeName(it),handle:treeHandle(it),created:it.created,...counts(activityOf(it.key)),
+          title:nodeName(it),lines:stripRowLines(it),sessions:active.map(stripSession),opens:active.length===1?'its one active session':'it'});
+      }
+      // A quick worker or helper the launch tree does not hold (no lineage stamped): its flat row, as Programs lists it.
+      for(const row of state.sidebarRoots || []) {
+        const key='r:'+identityOf(row),a=activityOf(key);
+        if(!a.any || role(row)==='subagent' || groupOf(row)!==QUICK_SECTION)continue;
+        const doing=a.own==='quiet'?a.agents+' subagent'+(a.agents===1?'':'s')+' running':a.own;
+        freestanding.push({key,kind:'quick-worker',name:displayName(row),handle:typeof row.socket==='string' && row.socket.trim()?row.socket.trim():null,created:inventoryCreated(row),...counts(a),
+          title:displayName(row),lines:[roleLabel(row),sessionStatus(row,false),...claudeTurnTimes(row).split('\n')],
+          sessions:[{key,text:roleLabel(row)+': '+displayName(row)+' · '+doing,waits:a.own==='waiting'?waitsOf(row).filter(w=>w.recogniser).map(waitDescription):[]}],opens:'it'});
+      }
+      freestanding.sort((a,b)=>rank[a.kind]-rank[b.kind] || b.created-a.created);
+      return {schemaVersion:1,source:'live',items:[...programs,...freestanding.map(({created,...item})=>item)]};
+    }
+    // @beacon[
+    //   id=opc-pane@openRunning,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=A click on a Running strip line: opens in the Conversation pane the entry's one active session, else its newest Conductor (a program) or its lead (a freestanding tree), through the same browse/openOpenCode a Programs row's conversation chip uses. Returns what it opened, or null when the entry is gone.,
+    // ]
+    function openRunning(key) {
+      const tree=state.tree;if(sidebarOnly || state.archive || !tree || typeof key!=='string')return null;
+      const open=it=>{showPane('conversation');if(it.backend==='opencode')void openOpenCode(it.row);else void browse(it.row);
+        return {key:it.key,role:nodeRole(it),name:nodeName(it)};};
+      const p=tree.programs.find(x=>x.key===key);
+      if(p) {
+        const active=p.members.filter(ownActive),lead=[...p.slots.values()].sort((a,b)=>b.slot-a.slot)[0] ||
+          p.members.filter(m=>m.lin.kind==='conductor').sort((a,b)=>a.created-b.created).at(-1);
+        const pick=active.length===1?active[0]:lead || active[0];return pick?open(pick):null;
+      }
+      const it=[...tree.byId.values()].find(x=>x.key===key);
+      if(it){const active=subtree(it).filter(ownActive);return open(active.length===1?active[0]:it);}
+      const row=(state.sidebarRoots || []).find(r=>'r:'+identityOf(r)===key);
+      if(!row)return null;
+      showPane('conversation');void browse(row);return {key,role:realRole(row),name:displayName(row)};
+    }
     function childButton(row,parent) {
       const tail=typeof row.title==='string' && row.title.includes(' ▸ ') ? row.title.slice(row.title.indexOf(' ▸ ')+3) : row.title;
       const type=row.agentType || String(tail || 'subagent').split(' · ')[0],desc=row.description || String(tail || '').split(' · ').slice(1).join(' · ');
@@ -6733,7 +6813,8 @@
          if(live && !state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
          // The selected conversation and Send authority retain their own reads while Programs is hidden.
          // Showing Programs resumes activity on the next existing tick; explicit Refresh keeps its force path.
-         if(live && state.programsVisible!==false && !state.ocActivityBusy && Date.now()>=state.ocActivityNextPoll)void pollOpenCodeActivity();
+         // The editor's Running strip reading this list (runningItems, within 5 s) wants it too, Programs shown or not.
+         if(live && (state.programsVisible!==false || Date.now()-(state.stripReadAt || 0)<5000) && !state.ocActivityBusy && Date.now()>=state.ocActivityNextPoll)void pollOpenCodeActivity();
          // The selected Manager's model/context/busy readback: its own GET lane, never a Claude read.
          if(live && state.session?.manager && !state.ocManagerBusy && Date.now()>=state.ocManagerNextPoll)void pollOpenCodeManager();
         // Open glances on their own modest cadence, only while open: never part of the reads above.
@@ -7032,7 +7113,7 @@
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
@@ -7041,9 +7122,11 @@
     const history=createClaudeHistory();document.currentScript?.conversationDependencies?.observe?.(history);void history.list();
     (document.currentScript?.conversationDependencies?.clock || globalThis).setInterval(()=>void history.poll(),600);
     // View's root widget asks this list where a socket sits and to show a session (through /m, or the desktop pane);
-    // the editor's ↳ New sub-session asks it for the listed Managers' names.
+    // the editor's ↳ New sub-session asks it for the listed Managers' names; the editor's Running strip reads what runs (running)
+    // and opens one entry's conversation (openRunning).
     globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,
-      selectManager:history.selectManagerFamily,compactHeader:history.compactHeader,shown:history.programsShown,managerNames:()=>(history.state.managerNames || []).map(names=>[...names])});
+      selectManager:history.selectManagerFamily,compactHeader:history.compactHeader,shown:history.programsShown,managerNames:()=>(history.state.managerNames || []).map(names=>[...names]),
+      running:history.runningItems,openRunning:history.openRunning});
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again, the current Manager (read, open) for the

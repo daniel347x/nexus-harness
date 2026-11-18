@@ -1,0 +1,31 @@
+/* The Running strip (running-strip.js) at the very top of the desktop dictation pane, Claude mode only: a header line
+   (▾ Running · N) and one small text line per running program, quick program, quick worker, fork worker or forklift. */
+.running-strip { flex: none; display: flex; flex-direction: column; min-width: 0; font-size: 11.5px; line-height: 1.35; padding-bottom: 3px; border-bottom: 1px solid var(--line); }
+.running-strip[hidden], body:not(.claude-mode) .running-strip { display: none; }
+.rs-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.rs-toggle { flex: none; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+.rs-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Ten or fifteen lines fit; more scroll inside the strip, never pushing the box further down. */
+.rs-list { display: flex; flex-direction: column; min-width: 0; max-height: calc(15 * 1.35em + 2px); overflow-y: auto; }
+.rs-list[hidden] { display: none; }
+.rs-line { display: flex; align-items: baseline; gap: 6px; width: 100%; min-width: 0; margin: 0; padding: 0 2px 0 12px; border: 0; border-radius: 0;
+  background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.rs-line:hover, .rs-line:focus-visible { background: var(--panel); outline: none; }
+.rs-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rs-state { flex: none; color: var(--dim); }
+/* One colour per kind: orange full programs, yellow quick programs, blue quick and fork workers, violet forklifts. */
+.rs-line[data-kind="full"] .rs-name { color: #ff9f43; }
+.rs-line[data-kind="quick"] .rs-name { color: #ffd84d; }
+.rs-line[data-kind="quick-worker"] .rs-name, .rs-line[data-kind="fork"] .rs-name { color: #8fd3ff; }
+.rs-line[data-kind="forklift"] .rs-name { color: #c5a3ff; }
+/* The hover: that entry's Programs facts, beside the pointer, never taking a click. */
+.rs-card { position: fixed; z-index: 60; max-width: min(560px, 92vw); padding: 6px 9px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel); box-shadow: 0 4px 16px rgba(0,0,0,.5); color: var(--text); font-size: 12px; line-height: 1.4;
+  overflow-wrap: anywhere; pointer-events: none; }
+.rs-card[hidden] { display: none; }
+.rs-card-title { font-weight: 600; }
+.rs-card-kind, .rs-card-line { color: var(--dim); }
+.rs-card-head { margin-top: 4px; font-weight: 600; }
+.rs-card-session { padding-left: 8px; }
+.rs-card-wait { padding-left: 20px; color: var(--dim); }
+.rs-card-foot { margin-top: 4px; color: var(--dim); font-style: italic; }

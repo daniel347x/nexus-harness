@@ -2096,6 +2096,30 @@ Code: `static/older-manager.js` (the decisions and the paint), `older-manager.cs
 (`app.js`), `olderView`/`renderOlder` (`m.js`), `currentManager`/`openCurrentManager` (`sessions.js`). Activation: a page reload.
 Checks: `older-manager.test.cjs`, and the `older-manager` and `phone-older-manager` suites.
 
+### ▾ Running: what is running, at the top of the dictation pane (desktop)
+
+What is running, without opening Programs (Dan, Manager-Session-305): a small section of its own at the very top of the
+dictation column, under its title, apart from the box. Its header, **▾ Running · N**, folds it to that one line (▸, with
+the counts by kind; remembered in this browser). Under it, one small text line per running item, by name: **full
+programs** (orange), then **quick programs** (yellow), then freestanding **quick workers** and **fork workers** (blue) and
+**forklifts** (violet). Managers are never listed, nor Other rows. **Running** is Programs' own *Running now*: at least one
+session busy or waiting (a background wait on a worker or a shell, an OpenCode Conductor's own shell included), in it or
+under it; an item that goes idle drops off. The right of each line says *busy*, *waiting* or the counts. More than about
+fifteen lines scroll inside the section.
+
+- **Hover** a line for its Programs entry: the name, its handle, kind, Manager Session and session count, first and last
+  turn, then each active session with its role and what it waits on.
+- **Click** a line to open its one active session in the Conversation pane (shown if it was hidden), or the Conductor when
+  several are active (a freestanding tree: its lead). An entry gone idle meanwhile says so on the header.
+- **Where it reads:** nothing of its own. Once a second it reads the sessions frame's Programs list
+  (`opcSidebar.running`, `sessions.js` `runningItems`: the same rows, reads and activity map as Running now) and repaints
+  only on a change; while it reads, OpenCode's two-second activity lane keeps running even with Programs hidden. Claude mode
+  only; it hides itself on the legacy OpenCode surface, before the list answers, and says *paused* while Programs shows 📦
+  History. No phone or iPad version.
+
+Code: `static/running-strip.js` (`mount`), `running-strip.css`, `runningItems`/`openRunning` (`sessions.js`). Activation: a
+page reload. Checks: `tests/running-strip.test.cjs`, and the `Running strip:` cases in `tests/claude-live-sessions.test.cjs`.
+
 ### Claude accounts: new-work default and separate full restart
 
 **Use ‹label› for new work** changes only the default for new native generations, immediately,

@@ -1,0 +1,138 @@
+// The Running strip (static/running-strip.js) at the top of the desktop dictation pane: the production module in a small
+// DOM double, fed opcSidebar.running snapshots as sessions.js shapes them (its own side: claude-live-sessions.test.cjs,
+// "Running strip:"). No server, no frame page, no network.
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+const source = fs.readFileSync(path.join(__dirname, '../static/running-strip.js'), 'utf8');
+const html = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
+
+class Node {
+  constructor(tag = 'div', doc = null) { this.tag = tag; this.doc = doc; this.children = []; this.parentNode = null; this.dataset = {}; this.attributes = {}; this.style = {}; this.hidden = false; this.content = ''; this.className = ''; this.listeners = new Map(); }
+  get textContent() { return this.content + this.children.map(c => c.textContent).join(''); }
+  set textContent(v) { this.content = String(v); for (const c of this.children) c.parentNode = null; this.children = []; }
+  get firstChild() { return this.children[0] || null; }
+  get lastChild() { return this.children.at(-1) || null; }
+  get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n === this.doc?.root; }
+  get offsetWidth() { return 300; }
+  get offsetHeight() { return 80; }
+  append(...nodes) { for (const n of nodes) { n.remove(); n.parentNode = this; this.children.push(n); } }
+  replaceChildren(...nodes) { for (const c of this.children) c.parentNode = null; this.children = []; this.append(...nodes); }
+  remove() { if (this.parentNode) { const p = this.parentNode; p.children.splice(p.children.indexOf(this), 1); this.parentNode = null; } }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  addEventListener(name, f) { this.listeners.set(name, f); }
+  querySelector(sel) { const cls = sel.slice(1); const walk = n => { if (String(n.className).split(' ').includes(cls)) return n; for (const c of n.children) { const hit = walk(c); if (hit) return hit; } return null; }; return walk(this); }
+  getBoundingClientRect() { return {left: 10, top: 40, bottom: 56}; }
+}
+
+function fixture({snapshot = null, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}} = {}) {
+  const doc = {hidden: false, listeners: new Map(), body: {classList: {contains: c => c === 'claude-mode' && fixture.mode}},
+    defaultView: {innerWidth: 1200, innerHeight: 800, addEventListener() {}}, addEventListener(name, f) { this.listeners.set(name, f); }};
+  fixture.mode = mode;
+  doc.createElement = tag => new Node(tag, doc);
+  // The strip's markup exactly as index.html carries it (classes and order).
+  const root = new Node('body', doc); doc.root = root;
+  const box = new Node('section', doc); box.id = 'running-strip'; box.hidden = true; root.append(box);
+  const head = new Node('div', doc); head.className = 'rs-head';
+  const toggle = new Node('button', doc); toggle.className = 'rs-toggle'; toggle.textContent = '▾ Running';
+  const summary = new Node('span', doc); summary.className = 'rs-summary dim'; head.append(toggle, summary);
+  const list = new Node('div', doc); list.className = 'rs-list';
+  const card = new Node('div', doc); card.className = 'rs-card'; card.hidden = true;
+  box.append(head, list, card);
+  doc.getElementById = id => (id === 'running-strip' ? box : null);
+  const state = {snapshot, reveals: [], opens: [], timers: new Map(), id: 0};
+  const sidebar = {running: () => state.snapshot, openRunning: key => { state.opens.push(key); return opened(key); }};
+  const timers = {setTimeout: (f, ms) => { state.timers.set(++state.id, f); return state.id; }, clearTimeout: id => state.timers.delete(id),
+    setInterval: () => 0, clearInterval() {}};
+  const storage = {data: new Map(Object.entries(stored)), getItem(k) { return this.data.get(k) ?? null; }, setItem(k, v) { this.data.set(k, v); }};
+  const ctx = {JSON, Date, Math, Object, String, Number, Map, Array}; ctx.globalThis = ctx;
+  vm.runInNewContext(source, ctx);
+  const strip = ctx.opcRunningStrip.mount(doc, {frame: () => ({contentWindow: {opcSidebar: state.snapshot === 'none' ? undefined : sidebar}}), storage, timers,
+    revealPane: pane => state.reveals.push(pane)});
+  const fire = () => { for (const [id, f] of [...state.timers]) { state.timers.delete(id); f(); } };
+  return {doc, box, toggle, summary, list, card, strip, state, storage, fire, api: ctx.opcRunningStrip};
+}
+const program = (key, kind, name, extra = {}) => ({key, kind, name, handle: '[ap:' + key.slice(2) + ']', busy: 1, waiting: 0, title: name,
+  lines: ['[ap:' + key.slice(2) + '] · ' + kind + ' program · from Manager-Session-305 · 3 sessions', 'First: Wed Nov 18, 4:20 PM ET', 'Last: Wed Nov 18, 4:31 PM ET'],
+  sessions: [{key: 's:cc-1', text: 'Conductor: [ap:' + key.slice(2) + ']-001 · waiting', waits: ['🔔 waits on build it · Quick worker · [ap:' + key.slice(2) + '] · socket [ap:SOCKQW] — not blocking']},
+    {key: 's:cc-2', text: 'Quick worker: [ap:SOCKQW] · build it · busy', waits: []}], opens: 'its Conductor', ...extra});
+const live = items => ({schemaVersion: 1, source: 'live', items});
+const SNAP = live([program('p:FULL01', 'full', 'Full one'), program('p:QUIK01', 'quick', 'Quick one', {busy: 1, waiting: 1}),
+  {key: 's:cc-9', kind: 'quick-worker', name: 'Strip job', handle: '[ap:SOCKST]', busy: 0, waiting: 1, title: 'Strip job', lines: ['Quick worker · Claude Code · [ap:SOCKST]'], sessions: [], opens: 'it'}]);
+const names = f => f.list.children.map(r => [r.dataset.kind, r.firstChild.textContent, r.lastChild.textContent]);
+
+test('index.html carries the strip at the top of the dictation pane, right under its title, with its stylesheet and script', () => {
+  const at = html.indexOf('<div class="pane-title">Dictation</div>'), strip = html.indexOf('<section id="running-strip"'), target = html.indexOf('<section id="target-row"');
+  assert.ok(at > 0 && at < strip && strip < target, 'title, then the strip, then the target row');
+  assert.match(html, /<link rel="stylesheet" href="running-strip\.css">/);
+  assert.ok(html.indexOf('<script src="running-strip.js"></script>') > html.indexOf('<script src="app.js"></script>'));
+  for (const cls of ['rs-head', 'rs-toggle', 'rs-summary', 'rs-list', 'rs-card']) assert.match(html.slice(strip, target), new RegExp('class="' + cls + '[" ]'));
+});
+
+test('Claude mode shows one small line per running item, in the order Programs gives, coloured by kind; OpenCode mode hides it', () => {
+  const f = fixture({snapshot: SNAP});
+  assert.equal(f.box.hidden, false);
+  assert.equal(f.toggle.textContent, '▾ Running'); assert.equal(f.toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(f.summary.textContent, '· 3');
+  assert.deepEqual(names(f), [['full', 'Full one', 'busy'], ['quick', 'Quick one', '1 busy · 1 waiting'], ['quick-worker', 'Strip job', 'waiting']]);
+  assert.equal(f.list.hidden, false);
+  assert.match(f.list.children[1].getAttribute('aria-label'), /^quick program: Quick one, 1 busy · 1 waiting\. Opens its Conductor in the Conversation pane$/);
+  fixture.mode = false; f.strip.tick(true); assert.equal(f.box.hidden, true, 'the legacy OpenCode surface has no Programs list to read');
+});
+
+test('a repaint keeps each line by key: the same snapshot changes nothing, a gone entry drops off, the rest keep their nodes', () => {
+  const f = fixture({snapshot: SNAP}), rows = [...f.list.children];
+  f.strip.tick(); assert.deepEqual(f.list.children, rows);
+  f.state.snapshot = live([SNAP.items[0], {...SNAP.items[2], busy: 1, waiting: 0}]); f.strip.tick();
+  assert.equal(f.list.children[0], rows[0]); assert.equal(f.list.children[1], rows[2], 'the quick worker line is the same node');
+  assert.deepEqual(names(f), [['full', 'Full one', 'busy'], ['quick-worker', 'Strip job', 'busy']]);
+  assert.equal(f.summary.textContent, '· 2');
+});
+
+test('▾/▸ folds it to the header line with counts by kind, remembered in this browser', () => {
+  const f = fixture({snapshot: SNAP});
+  f.toggle.onclick();
+  assert.equal(f.list.hidden, true); assert.equal(f.toggle.textContent, '▸ Running'); assert.equal(f.toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(f.summary.textContent, '· 1 full program, 1 quick program, 1 quick worker');
+  assert.equal(f.storage.data.get('pane_running_strip_open'), 'false');
+  const again = fixture({snapshot: SNAP, stored: {pane_running_strip_open: 'false'}});
+  assert.equal(again.list.hidden, true, 'a reload keeps it folded');
+});
+
+test('hover shows that entry\'s Programs facts and its active sessions; leaving hides it', () => {
+  const f = fixture({snapshot: SNAP}), row = f.list.children[1];
+  row.onpointerenter(); assert.equal(f.card.hidden, true, 'a short delay before it shows'); f.fire();
+  assert.equal(f.card.hidden, false);
+  const lines = f.card.children.map(c => [c.className, c.textContent]);
+  assert.deepEqual(lines.slice(0, 2), [['rs-card-title', 'Quick one'], ['rs-card-kind', 'quick program · 1 busy · 1 waiting']]);
+  assert.ok(lines.some(([c, t]) => c === 'rs-card-line' && /^\[ap:QUIK01\] · quick program · from Manager-Session-305/.test(t)));
+  assert.deepEqual(lines.filter(([c]) => ['rs-card-head', 'rs-card-session', 'rs-card-wait'].includes(c)).map(([, t]) => t),
+    ['Active now', 'Conductor: [ap:QUIK01]-001 · waiting', '🔔 waits on build it · Quick worker · [ap:QUIK01] · socket [ap:SOCKQW] — not blocking', 'Quick worker: [ap:SOCKQW] · build it · busy']);
+  assert.deepEqual(lines.at(-1), ['rs-card-foot', 'Click: open its Conductor in the Conversation pane']);
+  assert.equal(f.card.style.top, '58px'); assert.equal(f.card.style.left, '10px');
+  f.state.snapshot = live([SNAP.items[0], {...SNAP.items[1], title: 'Quick one, renamed'}]); f.strip.tick();
+  assert.equal(f.card.children[0].textContent, 'Quick one, renamed', 'an open hover follows its entry');
+  row.onpointerleave(); assert.equal(f.card.hidden, true);
+  row.onpointerenter(); f.fire(); f.state.snapshot = live([SNAP.items[0]]); f.strip.tick(); assert.equal(f.card.hidden, true, 'an entry gone idle takes its hover with it');
+});
+
+test('a click shows the Conversation pane and asks Programs to open the entry; an entry gone meanwhile says so', () => {
+  const f = fixture({snapshot: SNAP});
+  f.list.children[0].onclick();
+  assert.deepEqual(f.state.reveals, ['conversation']); assert.deepEqual(f.state.opens, ['p:FULL01']);
+  const g = fixture({snapshot: SNAP, opened: () => null});
+  g.list.children[2].onclick();
+  assert.deepEqual(g.state.opens, ['s:cc-9']); assert.equal(g.summary.textContent, '· that entry is not listed any more');
+});
+
+test('its header says plainly when there is nothing to list or nothing to read', () => {
+  assert.equal(fixture({snapshot: live([])}).summary.textContent, '· nothing running');
+  const empty = fixture({snapshot: live([])}); assert.equal(empty.list.hidden, true);
+  assert.equal(fixture({snapshot: {schemaVersion: 1, source: 'history', items: []}}).summary.textContent, '· paused while Programs shows 📦 History');
+  assert.equal(fixture({snapshot: {schemaVersion: 1, source: 'loading', items: []}}).summary.textContent, '· reading the Programs list…');
+  assert.equal(fixture({snapshot: 'none'}).box.hidden, true, 'no Programs list to read (frame loading, older page): no strip');
+  assert.equal(fixture({snapshot: {schemaVersion: 2, items: []}}).box.hidden, true, 'an unknown shape is not read');
+  const back = fixture({snapshot: 'none'}); back.state.snapshot = SNAP; back.strip.tick();
+  assert.equal(back.box.hidden, false); assert.equal(back.list.children.length, 3, 'it appears once the list answers');
+});

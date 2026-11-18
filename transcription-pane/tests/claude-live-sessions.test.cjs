@@ -3390,3 +3390,57 @@ for(const sidebarOnly of [false,true])test('section filters: shared paging, sect
   f.el('sessions-scroll').clientHeight=0; // This DOM stub has no layout; actual scrolling is covered by browser fixtures.
   f.api.revealInList('s:'+quiet.at(-1).executionId);assert.equal(f.el('sessions-role').value,'all','View reveal still restores All before opening paths');
 });
+
+// ---------------------------------------------------------------- the editor's Running strip reads this list (runningItems, openRunning)
+const busyLive={state:'ready',lifecycle:'live',liveState:{primary_turn_open:true,background_tasks:{}}};
+const stripRows=()=>{
+  const full=cond(950,'FULL01',1,{lineage:{quickProgram:false,title:'[ap:FULL01]-001 · Full one'},createdAt:2000,...busyLive});
+  const qc=cond(951,'QUIK01',1,{lineage:{title:'[ap:QUIK01]-001 · ⚡ Quick one'},createdAt:3000,state:'ready',lifecycle:'live',
+    liveState:{primary_turn_open:false,background_tasks:{t1:{task_type:'local_bash',started_at:3001,tool_input:{command:'bash /r/scripts/oc_seat.sh wait '+cc(952)+' --max 540'}}}}});
+  const qw=seat(952,{program:'QUIK01',kind:'seat',conductorN:1,title:'[ap:QUIK01]-001 ▸ ⚡ worker · build it'},{createdAt:3100,socket:'[ap:SOCKQW]',...busyLive});
+  const idle=cond(953,'IDLE01',1,{lineage:{title:'[ap:IDLE01]-001 · ⚡ Idle one'},createdAt:4000});
+  const lead=seat(954,{kind:'seat',quick:true,managerSession:'305',title:'▸ ⚡ quick worker · Strip job'},{managerSession:'305',socket:'[ap:SOCKST]',createdAt:5000,...busyLive});
+  const fork=seat(955,{kind:'seat',quick:true,title:'Manager-Session-219 ▸ ⚡ quick fork worker · fix Y'},{createdAt:6000,...busyLive});
+  const forklift=seat(956,{kind:'seat',quick:true,title:'Manager-Session-305 ▸ 🚜 forklift · launch X'},{createdAt:7000,...busyLive});
+  const manager={...host,sessionRef:'mgr305',uuid:U(957),executionId:cc(957),title:'Manager-Session-305',sessionLabel:'Manager-Session-305',...busyLive};
+  return {full,qc,qw,idle,lead,fork,forklift,manager,claude:[full,qc,qw,idle,lead,fork,forklift,manager]};
+};
+const stripFixture=(r,{oc=[],active=[]}={})=>fixture(sessionsOf(...r.claude),{opencode:url=>url==='/api/opencode/programs'?ocEnv(oc):
+  url==='/api/opencode/activity'?{schemaVersion:1,backend:'opencode',status:'complete',observedAt:Date.now()/1000,active,sessions:[]}:undefined});
+test('Running strip: runningItems lists running full then quick programs, then quick workers, fork workers and forklifts; Managers, an OpenCode Manager and quiet programs never',async()=>{
+  const r=stripRows(),ocManager=ocRow('ocmgr01',{program:undefined,kind:'manager',title:'Manager-Session-306',busy:true,createdAt:9000});
+  const f=stripFixture(r,{oc:[ocManager],active:[ocManager.id]});
+  assert.equal(f.api.runningItems().source,'loading','before the first list read there is no tree');
+  await f.api.list();await f.api.ocList();await f.api.pollOpenCodeActivity();
+  const snap=JSON.parse(JSON.stringify(f.api.runningItems())),items=snap.items; // out of the page's realm
+  assert.equal(snap.source,'live');
+  assert.deepEqual(items.map(i=>[i.kind,i.name]),[['full','Full one'],['quick','Quick one'],['quick-worker','Strip job'],['fork','🍴 fix Y'],['forklift','🚜 launch X']]);
+  assert.ok(!items.some(i=>/Manager-Session-30[56]$|Idle one/.test(i.name)),'no Manager row, no OpenCode Manager, no quiet program');
+  const quick=items[1];
+  assert.deepEqual([quick.busy,quick.waiting,quick.handle,quick.opens],[1,1,'[ap:QUIK01]','its Conductor']);
+  assert.match(quick.lines[0],/^\[ap:QUIK01\] · quick program · from Manager-Session-184 · 2 sessions$/);
+  assert.deepEqual(quick.sessions.map(s=>s.text),['Conductor: [ap:QUIK01]-001 · waiting','Quick worker: [ap:SOCKQW] · build it · busy']);
+  assert.match(quick.sessions[0].waits[0],/^🔔 waits on build it · Quick worker · \[ap:QUIK01\] · socket \[ap:SOCKQW\]/);
+  assert.deepEqual([items[0].busy,items[0].waiting,items[0].opens],[1,0,'its one active session']);
+  const lead=items[2];assert.equal(lead.handle,'[ap:SOCKST]');assert.ok(lead.lines.some(l=>/for Manager-Session-305/.test(l)),lead.lines.join(' | '));
+  assert.ok(f.api.state.stripReadAt>0,'a read marks the strip as a reader of this list');
+});
+test('Running strip: openRunning opens the one active session, else the newest Conductor; a gone entry opens nothing; 📦 History pauses the read',async()=>{
+  const r=stripRows(),f=stripFixture(r);await f.api.list();
+  assert.equal(f.api.openRunning('p:FULL01').key,'s:'+r.full.executionId,'one active session: that session');
+  await f.flush();assert.equal(f.api.state.session?.sessionRef,r.full.sessionRef,'its conversation is the one open');
+  assert.deepEqual(['p:QUIK01','conductor'],[f.api.runningItems().items[1].key,f.api.openRunning('p:QUIK01').role],'two active: the Conductor');
+  await f.flush();assert.equal(f.api.state.session?.sessionRef,r.qc.sessionRef);
+  assert.equal(f.api.openRunning('s:'+r.fork.executionId).key,'s:'+r.fork.executionId);
+  assert.equal(f.api.openRunning('p:NOPE00'),null);
+  f.api.state.archive={};assert.deepEqual(JSON.parse(JSON.stringify(f.api.runningItems())),{schemaVersion:1,source:'history',items:[]});
+  assert.equal(f.api.openRunning('p:FULL01'),null,'History never opens a live entry from the strip');
+});
+test('Running strip: a strip read keeps OpenCode activity polling while Programs is hidden; without one, the hidden pane keeps its pause',async()=>{
+  const r=stripRows(),f=stripFixture(r);await f.api.list();
+  const reads=()=>f.ocRequests.filter(url=>url==='/api/opencode/activity').length;
+  f.api.state.programsVisible=false;f.api.state.ocActivityNextPoll=0;
+  await f.api.poll();await f.flush();assert.equal(reads(),0,'Programs hidden and no strip read: paused as before');
+  f.api.runningItems();await f.api.poll();await f.flush();assert.equal(reads(),1,'the strip read within five seconds wants the lane');
+  f.api.state.stripReadAt=Date.now()-6000;f.api.state.ocActivityNextPoll=0;await f.api.poll();await f.flush();assert.equal(reads(),1,'a stale strip read no longer does');
+});

@@ -1,0 +1,136 @@
+/* The Running strip: a small section at the very top of the desktop dictation pane (Claude mode), one text line per running
+   full program, quick program, quick worker, fork worker and forklift; Managers are never listed. Its data is the Programs
+   pane's own: the sessions frame's opcSidebar.running, the same rows, reads and activity map that fill Running now. This
+   module reads nothing from the server and keeps no store; only its own fold (▸/▾) is remembered in this browser. */
+(() => {
+  'use strict';
+  const OPEN_KEY = 'pane_running_strip_open', TICK_MS = 1000, HOVER_MS = 120, NOTE_MS = 4000;
+  const KIND = Object.freeze({full: 'full program', quick: 'quick program', 'quick-worker': 'quick worker', fork: 'fork worker', forklift: 'forklift'});
+  const PLURAL = Object.freeze({full: 'full programs', quick: 'quick programs', 'quick-worker': 'quick workers', fork: 'fork workers', forklift: 'forklifts'});
+  const SOURCE = Object.freeze({unavailable: 'Programs list not loaded', loading: 'reading the Programs list…', history: 'paused while Programs shows 📦 History'});
+  function element(doc, tag, text, cls) { const node = doc.createElement(tag); if (text !== undefined) node.textContent = text; if (cls) node.className = cls; return node; }
+  // "busy", "2 busy", "waiting", "1 busy · 1 waiting": what its Programs row's badges count.
+  function stateText(item) {
+    const busy = Number(item.busy) || 0, waiting = Number(item.waiting) || 0;
+    if (!busy && !waiting) return 'active';
+    return [busy ? (busy === 1 && !waiting ? 'busy' : busy + ' busy') : null, waiting ? (waiting === 1 && !busy ? 'waiting' : waiting + ' waiting') : null].filter(Boolean).join(' · ');
+  }
+  function counted(items) {
+    const n = new Map(); for (const item of items) n.set(item.kind, (n.get(item.kind) || 0) + 1);
+    return [...n].map(([kind, count]) => count + ' ' + (count === 1 ? KIND[kind] || kind : PLURAL[kind] || kind)).join(', ');
+  }
+  // @beacon[
+  //   id=opc-pane@mountRunningStrip,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads the sessions frame's opcSidebar.running and repaints only on change, one small coloured line per running program or freestanding quick job, kept by key so a line under the pointer is never rebuilt. Hover shows that entry's Programs facts; a click reveals the Conversation pane and asks opcSidebar.openRunning to open the one active session or the Conductor. ▸/▾ folds it to its header line, remembered.,
+  // ]
+  function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
+    revealPane = pane => globalThis.opcRevealPane?.(pane)} = {}) {
+    const box = doc.getElementById('running-strip'); if (!box) return null;
+    const toggle = box.querySelector('.rs-toggle'), summary = box.querySelector('.rs-summary'), list = box.querySelector('.rs-list'), card = box.querySelector('.rs-card');
+    let open = true; try { open = storage?.getItem(OPEN_KEY) !== 'false'; } catch (_) { /* display preference only */ }
+    let shown = null, items = new Map(), hover = null, hoverTimer = null, note = null;
+    const rows = new Map();
+    const sidebar = () => { try { return frame()?.contentWindow?.opcSidebar || null; } catch (_) { return null; } };
+    function read() {
+      const api = sidebar();
+      if (typeof api?.running !== 'function') return {source: 'unavailable', items: []};
+      try { const snap = api.running(); return snap?.schemaVersion === 1 && Array.isArray(snap.items) ? snap : {source: 'unavailable', items: []}; }
+      catch (_) { return {source: 'unavailable', items: []}; }
+    }
+    function summaryText(snap) {
+      if (note && Date.now() < note.until) return '· ' + note.text;
+      if (snap.source !== 'live') return '· ' + (SOURCE[snap.source] || SOURCE.unavailable);
+      if (!snap.items.length) return '· nothing running';
+      return '· ' + (open ? String(snap.items.length) : counted(snap.items));
+    }
+    function fill(row, item) {
+      const name = item.name || item.handle || '(no name recorded)', state = stateText(item);
+      row.dataset.kind = item.kind;
+      row.firstChild.textContent = name; row.lastChild.textContent = state;
+      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + '. Opens ' + (item.opens || 'it') + ' in the Conversation pane');
+    }
+    function line(item) {
+      const row = element(doc, 'button', undefined, 'rs-line'); row.type = 'button'; row.dataset.key = item.key;
+      row.append(element(doc, 'span', '', 'rs-name'), element(doc, 'span', '', 'rs-state'));
+      row.onpointerenter = () => { timers.clearTimeout(hoverTimer); hoverTimer = timers.setTimeout(() => showCard(row.dataset.key, row), HOVER_MS); };
+      row.onpointerleave = hideCard; row.onfocus = () => showCard(row.dataset.key, row); row.onblur = hideCard;
+      row.onclick = () => activate(row.dataset.key);
+      return row;
+    }
+    function paint(snap, force = false) {
+      const signature = JSON.stringify([open, snap, note && Date.now() < note.until ? note.text : null]);
+      if (!force && signature === shown) return; shown = signature;
+      items = new Map(snap.items.map(item => [item.key, item]));
+      toggle.textContent = (open ? '▾' : '▸') + ' Running';
+      toggle.setAttribute('aria-expanded', String(open));
+      summary.textContent = summaryText(snap);
+      // Lines are kept by key and moved only when the order changes, so the one under the pointer keeps its hover.
+      for (const [key, row] of rows) if (!items.has(key)) { row.remove(); rows.delete(key); }
+      const ordered = snap.items.map(item => { let row = rows.get(item.key); if (!row) { row = line(item); rows.set(item.key, row); } fill(row, item); return row; });
+      if (ordered.some((row, i) => list.children[i] !== row) || list.children.length !== ordered.length) list.replaceChildren(...ordered);
+      list.hidden = !open || !ordered.length;
+      if (hover) { const row = rows.get(hover.key); if (!row || list.hidden) hideCard(); else { hover.anchor = row; fillCard(items.get(hover.key)); place(row); } }
+    }
+    function tick(force = false) {
+      const native = !!doc.body?.classList?.contains?.('claude-mode');
+      if (!native) { box.hidden = true; hideCard(); return; }
+      if (doc.hidden && !force) return;
+      const snap = read();
+      // Nothing to read (the sessions frame still loading, or a page without this list): no strip at all.
+      box.hidden = snap.source === 'unavailable';
+      if (box.hidden) { hideCard(); return; }
+      paint(snap, force);
+    }
+    // The hover: the same facts its Programs entry shows (name, handle, kind, sessions, turn times), then each active session.
+    function fillCard(item) {
+      if (!item) return;
+      const parts = [element(doc, 'div', item.title || item.name, 'rs-card-title'), element(doc, 'div', (KIND[item.kind] || item.kind) + ' · ' + stateText(item), 'rs-card-kind')];
+      for (const text of item.lines || []) parts.push(element(doc, 'div', text, 'rs-card-line'));
+      if (item.sessions?.length) {
+        parts.push(element(doc, 'div', 'Active now', 'rs-card-head'));
+        for (const session of item.sessions) {
+          parts.push(element(doc, 'div', session.text, 'rs-card-session'));
+          for (const wait of session.waits || []) parts.push(element(doc, 'div', wait, 'rs-card-wait'));
+        }
+      }
+      parts.push(element(doc, 'div', 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot'));
+      card.replaceChildren(...parts);
+    }
+    function place(anchor) {
+      const view = doc.defaultView, at = anchor.getBoundingClientRect(), width = card.offsetWidth, height = card.offsetHeight;
+      const room = view?.innerHeight || 800, left = Math.max(4, Math.min(at.left, (view?.innerWidth || 1200) - width - 4));
+      card.style.left = left + 'px';
+      card.style.top = (at.bottom + 2 + height > room ? Math.max(4, at.top - height - 2) : at.bottom + 2) + 'px';
+    }
+    function showCard(key, anchor) {
+      timers.clearTimeout(hoverTimer);
+      const item = items.get(key); if (!item || !anchor?.isConnected) return;
+      hover = {key, anchor}; fillCard(item); card.hidden = false; place(anchor);
+    }
+    function hideCard() { timers.clearTimeout(hoverTimer); hover = null; card.hidden = true; }
+    function activate(key) {
+      hideCard();
+      try { revealPane('conversation'); } catch (_) { /* the pane toggles are the editor's own; a missing one changes nothing */ }
+      let opened = null; try { opened = sidebar()?.openRunning?.(key) || null; } catch (_) { opened = null; }
+      if (!opened) { note = {text: 'that entry is not listed any more', until: Date.now() + NOTE_MS}; tick(true); timers.setTimeout(() => tick(true), NOTE_MS + 50); }
+      return opened;
+    }
+    toggle.onclick = () => {
+      open = !open; try { storage?.setItem(OPEN_KEY, String(open)); } catch (_) { /* display preference only */ }
+      if (!open) hideCard(); tick(true);
+    };
+    toggle.title = 'Show or hide the running lines (remembered). One line per running item, busy or waiting, from the Programs pane: ' +
+      'orange = full program, yellow = quick program, blue = quick worker or fork worker, violet = forklift. Managers are not listed. ' +
+      'Hover a line for its Programs entry; click it to open its one active session (else its Conductor) in the Conversation pane.';
+    doc.addEventListener?.('visibilitychange', () => tick());
+    doc.defaultView?.addEventListener?.('resize', hideCard);
+    list.addEventListener?.('scroll', hideCard);
+    const timer = timers.setInterval(() => tick(), TICK_MS);
+    tick(true);
+    return {tick, paint, read, activate, open: () => open, stop: () => timers.clearInterval(timer)};
+  }
+  const current = typeof document !== 'undefined' && document.getElementById('running-strip') ? mount() : null;
+  globalThis.opcRunningStrip = Object.freeze({mount, current, stateText});
+})();
