@@ -565,7 +565,7 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-    //   comment=The one rounds list for desktop and phone: each assistant text message has its own reply row, preview, jump and whole-message reader, even with calls; each user message appears once in order. Textless tools, thinking and metadata add no reply row. Every settled starrable message has its own existing ☆, note controls and menu; Manager messages also have their own explicit read dot. The star filter admits individual items and all unread entries. Rows update in place under stable message keys, retaining the list's reading position and last-opened marker. Notes, stars, menus and holds are siblings of the jump, never accidental jumps. The list is one whole target per row for handles (data-opc-no-handles) except each row's note line, opted back in (data-opc-handles): a handle there opens View. Display only, with no request or conversation scroll of its own.,
+    //   comment=The shared desktop/phone rounds list: one keyed row per assistant text message and each user message once, with existing stars notes menus read dots and whole-message reads. Cosmetic message read/star attributes use those same marks, never notes. Filtering retains unread entries; in-place paints keep list position and last-opened markers. Controls are siblings of the jump; only note handles open View. No request or conversation scroll of its own.,
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null}) {
     const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.key, li]));
@@ -607,6 +607,10 @@
       }
       li.dataset.round = id; li.at = {seq: message ? message.seq : info.seq, epoch: info.epoch ?? null}; li.whole = whole;
       const button = li.jumpButton, [wake, meta] = button.firstChild.children, unread = fresh(state);
+      if (!message && typeof read === 'boolean') {
+        const value = String(read); if (li.dataset.messageRead !== value) li.dataset.messageRead = value;
+      } else delete li.dataset.messageRead;
+      li.toggleAttribute('data-message-starred', !message && !!store && !!item && store.isStarred(item.key));
       // The round Dan last jumped to in this conversation (page memory): its rows carry a thin edge and ↩ before the time.
       const last = opened != null && opened === id;
       if (last) li.dataset.opened = 'true'; else delete li.dataset.opened;

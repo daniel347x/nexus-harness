@@ -1,0 +1,193 @@
+<!doctype html><meta charset="utf-8"><title>Assistant message colors: four states on both pages</title>
+<style>body{margin:0;background:#151820;color:#e1e5eb;font:14px system-ui}iframe{width:1100px;height:900px;border:0}iframe.phone{width:390px;height:844px}pre{white-space:pre-wrap}</style>
+<div id="frames"></div><pre id="results">Running…</pre>
+<script>
+// Actual pages, marks and item stars, with transport kept in this parent across page remounts.
+// The first four replies are the visual fixture: read, unread, read + starred, unread + starred.
+// No live store, Manager, Send or provider is used.
+(async()=>{
+  const checks=[],check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,why)=>{for(let i=0;i<1600;i++){if(fn())return;await sleep(5);}throw Error(why+' did not settle');};
+  const safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  window.fixtures={};
+  try {
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const shared=['../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
+      'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','tool-reading.js','vendor/highlight.min.js','diff-view.js',
+      'refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','edit-records.js','note-editor.js','marks.js','item-stars.js','seen-latest.js'];
+    const names=['m.html','m.css','m.js','sessions.html','sessions.css','sessions.js','note-editor.css','glare.css',...shared];
+    const files=Object.fromEntries(await Promise.all(names.map(async name=>[name,await read(name)])));
+    const rgb=value=>(value.match(/[\d.]+/g)||[]).map(Number);
+    const over=(fg,bg)=>{const a=fg[3]??1;return fg.slice(0,3).map((v,i)=>v*a+bg[i]*(1-a));};
+    const luminance=c=>c.slice(0,3).map(v=>v/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4).reduce((s,v,i)=>s+v*[.2126,.7152,.0722][i],0);
+    const contrast=(a,b)=>{const x=luminance(a),y=luminance(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);};
+    for(const device of ['desktop','phone'])for(const backend of ['claude','opencode']) {
+      const phone=device==='phone',id=device+'-'+backend,uuid='77777777-7777-4777-8777-'+(phone?'1':'2').repeat(12),sid='ses_assistantcolors'+device;
+      const session=backend==='claude'?'claude:cc-'+uuid:'opencode:'+sid,title='Manager-Session-701 · '+id;
+      const fx=fixtures[id]={E:[],stars:{},reads:{},posts:[],errors:[],revision:0,readRevision:0};
+      const add=(kind,extra={})=>{const seq=fx.E.length,e={seq,uuid:id+'-row-'+seq,recordRef:id+'-record-'+seq,scope:'main',kind,status:'stored',
+        text:'',partial:false,calls:[],thinking:[],orphanResults:[],time:1761000000+seq,...extra};
+        if(['user','assistant'].includes(kind)&&e.text.trim())e.star={key:'item:'+session+'@'+e.uuid,ref:id+'-ref-'+seq};fx.E.push(e);return e;};
+      const messages=[];
+      for(const words of ['Read, not starred','Unread, not starred','Read and starred','Unread and starred']) {
+        add('user',{text:'Show this state.'});
+        messages.push(add('assistant',{text:'## '+words+'\n\nAn active assistant message. Its red stays recognizable; a favorite stands out at a glance.'}));
+        add('result',{receipt:{subtype:'success',is_error:false}});
+      }
+      add('user',{text:'Also show prose beside tools.'});
+      const mid=add('assistant',{text:'This assistant message precedes a tool.'});
+      const beside=add('assistant',{text:'This assistant message has a tool, whose blue body must not change.',calls:[
+        {block:0,id:'call-1',callRef:'call-ref-1',messageId:'message-1',name:'Bash',status:'stored',inputBytes:10,outputBytes:10,previewData:null,
+          star:{key:'item:'+session+'@tool-message@call-1',ref:'tool-ref'}}]});
+      add('result',{receipt:{subtype:'success',is_error:false}});
+      const entry=e=>({kind:e?'message':'call',role:'assistant',session,seq:e?.seq??beside.seq,time:e?.time??beside.time,pinned_at:e?.time??beside.time,excerpt:e?.text.slice(0,160)||'Bash'});
+      for(const e of [messages[0],messages[2],mid,beside])fx.reads[e.star.key]={read:true,at:1762000000};
+      for(const e of [messages[2],messages[3],mid,beside])fx.stars[e.star.key]=entry(e);
+      const claude={backend:'claude',source:'host',role:'Manager',realRole:'manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+id,
+        sessionRef:'session-'+id,scopes:[{label:'main',scopeRef:'scope-'+id}],title,lifecycle:'live',capabilities:{history:true,nativeInput:false,controls:false,subagents:false}};
+      const oc={backend:'opencode',source:'opencode',id:sid,sessionRef:sid,scopes:[{label:'main',scopeRef:'main'}],title,agent:'manager',ocRole:'manager',
+        manager:{sessionId:sid},capabilities:{history:true,nativeInput:false,controls:false,subagents:false}};
+      const opened=backend==='claude'?claude:oc;
+      fx.transport=async(url,init={})=>{
+        url=String(url);const q=Object.fromEntries(new URL(url,location.href).searchParams),body=init.body?JSON.parse(init.body):null;
+        if(body)fx.posts.push([url,body]);
+        if(url.startsWith('/api/marks/round-reads')) {
+          if(body){for(const[k,v]of Object.entries(body.set)){if(v===null)delete fx.reads[k];else fx.reads[k]={read:v,at:Date.now()/1000};}fx.readRevision++;}
+          return {schemaVersion:1,kind:'round-reads',session,since:0,revision:String(fx.readRevision),reads:fx.reads};
+        }
+        if(url.startsWith('/api/item-stars')) {
+          if(body) {
+            const e=fx.E.find(e=>e.star?.key===body.key);
+            if(body.starred===true)fx.stars[body.key]=entry(e);
+            if(body.starred===false)delete fx.stars[body.key];
+            fx.revision++;
+          }
+          return {schemaVersion:1,revision:String(fx.revision),stars:fx.stars,retainedNotes:{},...(body?{key:body.key,entry:fx.stars[body.key]||null}:{})};
+        }
+        if(url.startsWith('/api/claude/sessions'))return {schemaVersion:1,backend:'claude',sessions:backend==='claude'?[claude]:[],hasMore:false,status:'complete'};
+        if(url.startsWith('/api/opencode/programs'))return {schemaVersion:1,backend:'opencode',sessions:[],status:'complete'};
+        if(url.startsWith('/api/opencode/managers'))return {schemaVersion:1,backend:'opencode',managers:[],status:'complete'};
+        if(url.startsWith('/api/claude/state'))return {schemaVersion:1,backend:'claude',source:'host',role:'Manager',uuid,executionId:claude.executionId,generation:1,
+          capabilities:claude.capabilities,lifecycle:'live',liveState:{primary_turn_open:false,native_session_state:'idle'}};
+        if(url.startsWith('/api/'+backend+'/events'))return {schemaVersion:1,backend,source:backend==='claude'?'host':'opencode',
+          ...(backend==='claude'?{uuid,executionId:claude.executionId,generation:1,targetRef:claude.targetRef,role:'Manager'}:{}),
+          sessionRef:opened.sessionRef,scopeRef:opened.scopes[0].scopeRef,fileEpoch:'epoch-'+id,events:q.cursor?[]:fx.E,eventUpdates:[],
+          hasMore:false,rowsAhead:false,nextCursor:null,deltaCursor:'delta',status:'complete',change:'append',busy:false,
+          sessionInfo:{id:sid,title,agent:'manager'},branches:[],traces:[],diagnostics:[],...(q.lean?{lean:true}:{})};
+        if(url==='/api/pins')return {schemaVersion:1,pins:{}};
+        if(url==='/api/tool-selection')return {epoch:'mail',revision:0,selection:null};
+        if(url.startsWith('/api/history/'))return {schemaVersion:1,backend:'history',status:'complete',claude:[],opencode:[],units:[],hasMore:false};
+        throw Error('No live request permitted: '+url);
+      };
+      const mount=async()=>{
+        fx.api=null;
+        const mock=`window.fixture=parent.fixtures[${JSON.stringify(id)}];
+          addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason?.stack||e.reason)));
+          const store=new Map();Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k),get length(){return store.size;},key:i=>[...store.keys()][i]??null}});
+          window.fetch=async(...a)=>new Response(JSON.stringify(await fixture.transport(...a)),{headers:{'Content-Type':'application/json'}});`;
+        const script=phone?files['m.js']+'\nfixture.api=phoneManager;':
+          'document.currentScript.conversationDependencies={observe:api=>fixture.api=api};\n'+files['sessions.js'];
+        const markup=files[phone?'m.html':'sessions.html'].replace(/<link[^>]+>/g,'').replace(/<script src="[^"]+"><\/script>/g,'')
+          .replace('</head>',()=>'<style>'+files[phone?'m.css':'sessions.css']+files['note-editor.css']+files['glare.css']+'</style></head>')
+          .replace('</body>',()=>[mock,...shared.map(n=>files[n]),script].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        const frame=document.createElement('iframe');frame.className=device;document.getElementById('frames').append(frame);frame.srcdoc=markup;await new Promise(r=>frame.onload=r);
+        const w=frame.contentWindow,d=w.document,api=fx.api,el=name=>d.getElementById((phone?'m-':'')+name);
+        if(phone)api.openSession({type:'open-session',schemaVersion:1,session:backend==='claude'?{...claude,scopeRef:claude.scopes[0].scopeRef,label:'Manager'}:
+          {backend:'opencode',id:sid,title,label:'Manager',kind:'manager',role:'Manager',ocRole:'manager'}},{readOnly:true});
+        else await api.browse(opened);
+        await until(()=>(phone?api.state.viewing?.chat?.loaded:!api.state.loading&&api.state.order.length)&&w.opcItemStars.available&&api.state.rounds?.total===2,id+' initial marks');
+        el(phone?'latest':'history-latest-badge').click();
+        const list=el(phone?'rounds-list':'history-rounds-list');
+        await until(()=>list.children.length===11,id+' rounds');
+        const row=e=>[...(phone?api.state.viewing.chat.rows:api.state.rows).values()].find(r=>r[phone?'event':'speakEvent']?.uuid===e.uuid)?.node;
+        const round=e=>[...list.children].find(n=>n.whole?.uuid===e.uuid);
+        const target=e=>row(e).classList.contains(phone?'m-tools':'turn-tools')?row(e).querySelector(phone?'.m-prose':'.event-prose'):row(e);
+        const style=n=>w.getComputedStyle(n),look=n=>{const s=style(n);return [s.backgroundColor,s.backgroundImage,s.borderLeftColor,s.boxShadow].join('|');};
+        const bg=n=>{const s=style(n);return s.backgroundColor+'|'+s.backgroundImage;};
+        const color=n=>style(n).borderLeftColor;
+        return {frame,w,d,api,el,list,row,round,target,style,look,bg,color};
+      };
+      let view=await mount();
+      const inspect=label=>{
+        const {row,round,target,style,look,bg,color}=view,targets=messages.map(target),jumps=messages.map(e=>round(e).querySelector('.round-jump'));
+        check(id+': '+label+' four distinct message backgrounds',new Set(targets.map(bg)).size===4);
+        check(id+': '+label+' four distinct message left bars',new Set(targets.map(color)).size===4);
+        check(id+': '+label+' four distinct Rounds backgrounds',new Set(jumps.map(bg)).size===4);
+        check(id+': '+label+' four distinct Rounds left bars',new Set(jumps.map(color)).size===4);
+        check(id+': '+label+' read red stays saturated, not disabled',rgb(color(targets[0]))[0]>1.8*rgb(color(targets[0]))[1]&&
+          targets.every(n=>style(n).opacity==='1'&&style(n).filter==='none')&&style(targets[0]).backgroundImage==='none'&&(rgb(style(targets[0]).backgroundColor)[3]??1)===1);
+        const baseline=targets[1].cloneNode(true);baseline.removeAttribute('data-message-read');baseline.removeAttribute('data-message-starred');
+        targets[1].after(baseline);check(id+': '+label+' unread and unstarred message is exactly the existing red',look(targets[1])===look(baseline));baseline.remove();
+        const oldRound=round(messages[1]).cloneNode(true);oldRound.removeAttribute('data-message-read');oldRound.removeAttribute('data-message-starred');
+        round(messages[1]).after(oldRound);check(id+': '+label+' unread and unstarred Rounds row is unchanged',look(jumps[1])===look(oldRound.querySelector('.round-jump')));oldRound.remove();
+        for(const [i,n]of [...targets,...jumps].entries()) {
+          const s=style(n),text=i<4?style(n.querySelector(phone?'.m-prose':'.event-prose')||n).color:style(n.querySelector('.round-text')).color;
+          const backgrounds=[s.backgroundColor,...(s.backgroundImage.match(/rgba?\([^)]+\)/g)||[])].map(rgb).map(c=>over(c,[21,25,34]));
+          check(id+': '+label+' readable text in '+(i<4?'message ':'Rounds ')+(i%4+1),backgrounds.every(b=>contrast(rgb(text),b)>=4.5));
+        }
+        check(id+': '+label+' both unread circles retain their red and accessible state',messages.filter((_,i)=>i%2).every(e=>
+          [...row(e).querySelectorAll(phone?'.m-read':'.event-read')].every(n=>!n.hidden&&n.textContent==='●'&&n.getAttribute('aria-pressed')==='false'&&style(n).color==='rgb(255, 107, 97)')));
+        check(id+': '+label+' stars keep their existing gold on the new tint',[2,3].every(i=>style(row(messages[i]).querySelector(phone?'.m-head > .m-star':'.event-label > .event-star')).color===(phone?'rgb(255, 215, 94)':'rgb(232, 189, 88)')));
+      };
+      inspect('on load');
+      check(id+': opening and painting never writes a mark',fx.posts.length===0);
+      const {row,round,target,look,w,d,api}=view;
+      const tool=row(beside).querySelector(phone?'.m-tool':'.tool-bar'),toolBefore=look(tool);
+      check(id+': prose beside tools and earlier mid-round prose get the starred tint without changing classification',
+        row(mid).classList.contains(phone?'m-mid':'turn-mid')&&row(beside).classList.contains(phone?'m-tools':'turn-tools')&&
+        target(mid).style.opacity===''&&view.style(target(mid)).backgroundImage!=='none'&&view.style(target(beside)).backgroundImage!=='none');
+      const stateBefore=look(target(messages[2])),roundBefore=look(round(messages[2]).querySelector('.round-jump'));
+      fx.stars[messages[2].star.key].note='A note must not change this color.';fx.revision++;await w.opcItemStars.refresh();
+      check(id+': notes do not introduce a fifth color',look(target(messages[2]))===stateBefore&&look(round(messages[2]).querySelector('.round-jump'))===roundBefore&&fx.posts.length===0);
+      row(messages[2]).querySelector(phone?'.m-head > .m-read':'.event-label > .event-read').click();
+      await until(()=>api.state.rounds.total===3&&row(messages[2]).dataset.messageRead==='false'&&fx.posts.length===1,id+' read toggle');
+      check(id+': the header dot changes both views live with one existing read write',fx.posts.length===1&&
+        JSON.stringify(fx.posts[0][1].set)===JSON.stringify({[messages[2].star.key]:false})&&
+        round(messages[2]).dataset.messageRead==='false'&&look(target(messages[2]))!==stateBefore);
+      round(messages[2]).querySelector('.round-read').click();
+      await until(()=>api.state.rounds.total===2&&row(messages[2]).dataset.messageRead==='true'&&fx.posts.length===2,id+' Rounds read toggle');
+      check(id+': the Rounds dot restores the message color with one existing read write',fx.posts.length===2&&look(target(messages[2]))===stateBefore);
+      row(messages[0]).querySelector(phone?'.m-head > .m-star':'.event-label > .event-star').click();
+      await until(()=>row(messages[0]).hasAttribute('data-message-starred')&&round(messages[0]).hasAttribute('data-message-starred')&&fx.posts.length===3,id+' star toggle');
+      check(id+': a conversation star changes both views live with one existing star write',fx.posts.length===3&&fx.posts[2][1].key===messages[0].star.key&&
+        fx.posts[2][1].starred===true&&look(target(messages[0]))===stateBefore);
+      round(messages[0]).querySelector('.round-star').click();
+      await until(()=>!row(messages[0]).hasAttribute('data-message-starred')&&!round(messages[0]).hasAttribute('data-message-starred')&&fx.posts.length===4,id+' Rounds star toggle');
+      check(id+': a Rounds unstar restores the read red with no read write',fx.posts.length===4&&fx.posts[3][1].starred===false&&api.state.rounds.total===2);
+      const besideBefore=look(target(beside));
+      await w.opcItemStars.set({key:beside.calls[0].star.key,ref:beside.calls[0].star.ref},true);
+      check(id+': a tool star never changes its parent message or blue tool body',look(target(beside))===besideBefore&&look(tool)===toolBefore);
+      delete fx.stars[beside.calls[0].star.key];fx.revision++;await w.opcItemStars.refresh();
+      d.documentElement.dataset.glare='on';inspect('in glare');delete d.documentElement.dataset.glare;
+      const posts=fx.posts.length;
+      view.frame.remove();view=await mount();inspect('after page remount');
+      check(id+': reload restores both marks and all four colors without writing',fx.posts.length===posts);
+      check(id+': no uncaught page errors ['+fx.errors.join(' | ')+']',fx.errors.length===0);
+      if(backend==='claude'&&!new URLSearchParams(location.search).has('keep')) {
+        // Contact sheets of the actual rendered nodes, not a separately drawn palette. No app state is changed.
+        // The shared headless CDP driver captures each named sheet; ?keep=1 remains a convenient manual fixture.
+        for(const surface of phone?['messages','rounds']:['both']) {
+          const {d,frame}=view,preview=d.createElement('div'),css=d.createElement('style');
+          css.textContent='.color-preview{position:fixed;inset:0;z-index:9999;background:#151820;padding:16px;display:grid;gap:20px;align-content:start;overflow:auto}.color-preview.both{grid-template-columns:1fr 1fr}.color-preview h2{margin:0 0 12px;font:600 17px system-ui}.color-preview ol{max-height:none!important;overflow:visible!important}.color-preview .m-row{font-size:16px}';
+          preview.className='color-preview '+surface;
+          const column=(name,nodes,id)=>{const section=d.createElement('section'),head=d.createElement('h2'),body=d.createElement(id?'ol':'div');
+            head.textContent=name; if(id)body.id=id;
+            for(const node of nodes) {const copy=node.cloneNode(true);copy.querySelectorAll('.event-note,.m-note,.round-note,.round-note-add,.event-note-add,.m-note-add').forEach(n=>n.remove());body.append(copy);}
+            section.append(head,body);preview.append(section);};
+          if(surface!=='rounds')column(device+' · Conversation',messages.map(view.row));
+          if(surface!=='messages')column(device+' · Rounds',messages.map(view.round),phone?'m-rounds-list':'history-rounds-list');
+          d.head.append(css);d.body.append(preview);frame.scrollIntoView({block:'start'});
+          const token=id+'-'+surface;window.shotRequest={name:token,token};
+          await until(()=>window.shotApplied===token,id+' screenshot '+surface);
+          preview.remove();css.remove();
+        }
+      }
+      // Keep the four-state fixture visible when opened by hand with ?keep=1.
+      if(!new URLSearchParams(location.search).has('keep'))view.frame.remove();
+    }
+  } catch(e) {checks.push({name:e.stack||String(e),passed:false,errors:Object.fromEntries(Object.entries(fixtures).map(([k,v])=>[k,v.errors]))});}
+  const result={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks};
+  document.body.dataset.testPassed=String(!result.failed);document.getElementById('results').textContent=JSON.stringify(result,null,2);
+})();
+</script>

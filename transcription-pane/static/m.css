@@ -212,8 +212,13 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 .m-row { min-width: 0; margin: 0 0 8px; overflow-wrap: anywhere; }
 .m-user, .m-final, .m-mid { padding: 5px 10px 7px; border-left: 4px solid; border-radius: 0 8px 8px 0; }
 .m-user { margin-top: 14px; background: var(--you-bg); border-left-color: var(--you-accent); box-shadow: inset 0 0 0 1px var(--you-border); }
-.m-final { background: var(--final-bg); border-left-color: var(--final-accent); box-shadow: inset 0 0 0 1px var(--final-border); }
-.m-mid { background: var(--mid-bg); border-left-width: 3px; border-left-color: var(--mid-accent); }
+.m-final { background: var(--message-bg, var(--final-bg)); border-left-color: var(--message-accent, var(--final-accent)); box-shadow: inset 0 0 0 1px var(--message-border, var(--final-border)); }
+.m-mid { background: var(--message-bg, var(--mid-bg)); border-left-width: 3px; border-left-color: var(--message-accent, var(--mid-accent)); }
+/* Existing marks, projected by paintRead; same palette as sessions.css. Read stays saturated and active.
+   Favorites keep red and add indigo, with more red while unread. Never dim text or recolor the read dot or star. */
+.m-row[data-message-read="true"] { --message-bg: #24191e; --message-accent: #d6534b; --message-border: #8e3c39; }
+.m-row[data-message-starred] { --message-bg: linear-gradient(105deg,#3c202d,#30233e 56%,#262442); --message-accent: #c494f5; --message-border: #95608d; }
+.m-row[data-message-starred][data-message-read="false"] { --message-bg: linear-gradient(105deg,#50252e,#43243b 56%,#2c2547); --message-accent: #ff718d; --message-border: #b65b7c; }
 .m-tools, .m-thinking-row { margin-bottom: 3px; }
 .m-row:first-child { margin-top: 0; }
 .m-head { display: flex; align-items: center; gap: 8px; min-height: 22px; font-size: 12px; font-weight: 650; letter-spacing: .03em; }
@@ -300,7 +305,7 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) :is(th, td) { min-width: 8ch; padding: 5px 8px; border: 1px solid #627083; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) th { background: #303a4a; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) hr { border: 0; border-top: 1px solid #627083; margin: .9em 0; }
-.m-tools > .m-prose { margin: 2px 0 3px; padding: 3px 8px; border-left: 2px solid var(--mid-accent); border-radius: 0 3px 3px 0; background: var(--mid-bg); }
+.m-tools > .m-prose { margin: 2px 0 3px; padding: 3px 8px; border-left: 2px solid var(--message-accent, var(--mid-accent)); border-radius: 0 3px 3px 0; background: var(--message-bg, var(--mid-bg)); }
 
 /* Tool calls: the desktop's gentle blue bars, collapsed; tap for input and output */
 .m-tool { margin: 3px 0; border: 1px solid transparent; border-left: 2px solid var(--tool-accent); border-radius: 4px; background: var(--tool-bg); }
@@ -730,6 +735,11 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds-list [data-wake="you"] .round-jump { border-left-color: var(--you-accent); background: var(--you-bg); box-shadow: inset 0 0 0 1px var(--you-border); }
 #m-rounds-list [data-wake="you"][data-unread] .round-jump { box-shadow: inset 0 0 0 2px var(--final-accent); }
 #m-rounds-list [data-wake="you"][data-unread="first"] .round-jump { box-shadow: inset 0 0 0 3px #ff8f87; }
+/* The same four message states, starting from this list's own stronger unread red. Its rings and dots stay unchanged. */
+#m-rounds-list [data-message-read="true"] .round-jump { background: #362127; border-left-color: #d6534b; }
+#m-rounds-list [data-message-starred] .round-jump { background: linear-gradient(105deg,#432532,#36263f 56%,#2c2747); border-left-color: #c494f5; }
+#m-rounds-list [data-message-starred][data-message-read="false"] .round-jump { background: linear-gradient(105deg,#62303b,#4d2b42 56%,#392b52); border-left-color: #ff718d; }
+#m-rounds-list [data-message-starred][data-state="first"] .round-jump { background: linear-gradient(105deg,#6b343d,#532d45 56%,#392b52); }
 /* The read dot (seen-latest.js toggleRead): a 36 px gutter before the row, the row's full height (a thumb-sized target
    for a three-to-six-line row), its dot on the first line; ● red while unread, ○ dim while read; rows without one keep
    the gutter empty, so every row stays aligned. */

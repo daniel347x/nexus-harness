@@ -5422,11 +5422,18 @@
     //   id=opc-pane@desktopPaintRead,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=Paints a message's header and bottom read circles from the shared readReplies index, never its tool/final display class. Both show the same read state and use the existing toggle; placeReadEnd retains the existing reply/read pair and last-line geometry.,
+    //   comment=Projects the existing message read and star marks onto cosmetic row attributes and paints both read circles from readReplies, never the tool/final display class. Notes do not affect the tint; both circles keep their existing toggle and last-line reply/read geometry.,
     // ]
     function paintRead(row) {
-      const dot=row?.read;if(!dot)return;
+      if(!row)return;
       const entry=typeof row.starData?.key==='string'?state.readKeys?.get(row.starData.key):null;
+      // Presentation only, from the same marks the controls already use. Never invent a read state for a non-Manager.
+      if(typeof entry?.read==='boolean') {
+        const value=String(entry.read);if(row.node.dataset.messageRead!==value)row.node.dataset.messageRead=value;
+      } else delete row.node.dataset.messageRead;
+      row.node.toggleAttribute('data-message-starred',row.speakEvent?.kind==='assistant' && row.speakEvent.isMeta!==true &&
+        !!row.copySource && !!row.starData && globalThis.opcItemStars?.isStarred?.(row.starData.key)===true);
+      const dot=row.read;if(!dot)return;
       const on=!!entry,before=row.readOn;
       const title=entry?.read?'Read: click to mark this round unread':'Unread: click to mark this round read';
       for(const each of row.readEnd?[dot,row.readEnd]:[dot]) {

@@ -270,6 +270,13 @@ also carries its round's **●** just before its
 📝/☆ (`paintRead`: red while unread, always shown; ○ on hover while read; a click toggles it), so the ★ column at the
 far right never moves; the same ● sits again at the reply's bottom right, in the free space at the end of its last line
 (`placeReadEnd`, as on the phone, below), toggling the same round.
+**Assistant message colors (desktop and `/m`):** unread, unstarred replies keep the existing red.
+Read replies use a lesser saturated red, never faded text or a disabled look. A starred reply mixes
+red with indigo, with a violet left bar when read and a redder rose bar and background when unread.
+The Rounds list uses the same idea from its stronger red; its unread rings stay. The existing read
+dots and star icons are unchanged, notes add no color state, and both views repaint from the same
+read and item-star marks immediately on a toggle. Prose beside tools uses the tint too; tool bodies
+stay blue. Reload the desktop App and `/m` to activate; no server restart.
 Turns are told apart: your messages green, final answers (assistant prose with no tool
 call before the next user turn) red, prose inside a tool-using round an orange bar on a
 dim red ground, tool calls a gentle blue. Hovering a block lights its left bar bright blue. Claude Code stores every tool result as a `user` record whose
@@ -5609,6 +5616,11 @@ never Inspecting or sending; the tool column's head-row ☆ for the held call, o
 gone on ✕ clear and for a call with no star; a failed save rolled back with a toast; a row that settles gains its ☆ in
 place. In 📦 History, a star saved at live row 443 lands on History row 230 (outside its newest page); an archived
 call in the already-open copy flashes its own bar, with no Send, Inspect or star write.
+`assistant-colors` renders all four read/star states in the actual desktop and phone pages, on both live backends,
+and retains named contact sheets of those rendered nodes. It checks distinct backgrounds and left bars, unchanged
+plain unread red and read dots, saturated read red, readable text, live toggles through either view, notes and tool
+colors unchanged, glare and mark restoration after a page remount. It fails before the color change. No live store
+or provider is used; the remount is not a native iPhone or durable browser-process recovery claim.
 `rounds-messages` checks both actual pages with both live backends: a long answer beside a tool, above the resident
 window, and its one-word closing message each have independent ☆, note saves, read dots, menus, whole-text reads and
 exact jumps; textless tools and thinking add none. Its conversation checks cover the header circle and bottom reply/read

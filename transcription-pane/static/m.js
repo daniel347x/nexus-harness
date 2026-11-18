@@ -1768,11 +1768,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phonePaintRead,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=Paints a message's header and bottom read circles from the shared readReplies index, never its tool/final display class. Reveals the existing message header when it carries a read control, including text beside calls, without reclassifying the row or its tools; classify keeps that header shown while its circle is, and paintReads holds the line Dan reads across a first reveal (iOS WebKit has no scroll anchoring). Both circles use the existing toggle and last-line reply/read pair.,
+  //   comment=Projects existing read and star marks onto cosmetic message attributes, with no note tint, and paints both read circles from readReplies. Reveals a header carrying its circle without reclassifying tools; classify keeps it shown and paintReads holds the reading line across its first reveal. Toggles and last-line reply/read geometry stay unchanged.,
   // ]
   function paintRead(row) {
-    const dot=row?.read; if (!dot) return;
+    if (!row) return;
     const entry=readEntry(row);
+    // Presentation only; an absent read mark stays absent, including every non-Manager conversation.
+    if (typeof entry?.read === 'boolean') {
+      const value=String(entry.read); if (row.node.dataset.messageRead !== value) row.node.dataset.messageRead=value;
+    } else delete row.node.dataset.messageRead;
+    row.node.toggleAttribute('data-message-starred',row.event?.kind === 'assistant' && row.event.isMeta !== true &&
+      prose(row.event) && !!row.event.star && globalThis.opcItemStars?.isStarred?.(row.event.star.key) === true);
+    const dot=row.read; if (!dot) return;
     const on=!!entry, before=row.readOn;
     if (on && row.head.hidden) row.head.hidden=false;
     const title=entry?.read ? 'Read: tap to mark this round unread' : 'Unread: tap to mark this round read';

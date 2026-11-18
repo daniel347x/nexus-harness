@@ -923,6 +923,12 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-rounds-list [data-wake=you] .round-jump { border-left-color:var(--you-accent); background:var(--you-bg); box-shadow:inset 0 0 0 1px var(--you-border); }
 #history-rounds-list [data-wake=you][data-unread] .round-jump { box-shadow:inset 0 0 0 2px var(--final-accent); }
 #history-rounds-list [data-wake=you][data-unread=first] .round-jump { box-shadow:inset 0 0 0 3px #ff8f87; }
+/* Read is still an active red, not a disabled row. Favorites mix red with indigo; unread favorites keep more red.
+   Unstarred unread rows above, including the first-unread ring, are unchanged. User rows keep their green. */
+#history-rounds-list [data-message-read=true] .round-jump { background:#362127; border-left-color:#d6534b; }
+#history-rounds-list [data-message-starred] .round-jump { background:linear-gradient(105deg,#432532,#36263f 56%,#2c2747); border-left-color:#c494f5; }
+#history-rounds-list [data-message-starred][data-message-read=false] .round-jump { background:linear-gradient(105deg,#62303b,#4d2b42 56%,#392b52); border-left-color:#ff718d; }
+#history-rounds-list [data-message-starred][data-state=first] .round-jump { background:linear-gradient(105deg,#6b343d,#532d45 56%,#392b52); }
 /* The read dot (seen-latest.js toggleRead) in a left gutter before the row, never inside it: ● red while unread, ○ dim
    while read; rows without one keep the gutter empty, so every row stays aligned. */
 #history-rounds-list .round-read { flex:none; width:24px; padding:5px 0 0; font-size:15px; line-height:1.2; text-align:center; border:0; border-radius:6px; background:none; color:var(--text-faint); }
@@ -1087,12 +1093,17 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .history-event.turn-user { background:var(--you-bg); border-left:4px solid var(--you-accent); box-shadow:inset 0 0 0 1px var(--you-border); border-radius:0 6px 6px 0; margin-top:14px; }
 .turn-user .event-role { color:var(--you-label); }
 /* 2 · final answers: red */
-.history-event.turn-final { background:var(--final-bg); border-left:4px solid var(--final-accent); box-shadow:inset 0 0 0 1px var(--final-border); border-radius:0 6px 6px 0; }
+.history-event.turn-final { background:var(--message-bg,var(--final-bg)); border-left:4px solid var(--message-accent,var(--final-accent)); box-shadow:inset 0 0 0 1px var(--message-border,var(--final-border)); border-radius:0 6px 6px 0; }
 .turn-final .event-role,.turn-final .event-model { color:var(--final-label); }
 /* 3 · prose inside a working round: orange bar on a dim red ground, findable while scrolling */
-.history-event.turn-mid { background:var(--mid-bg); border-left-color:var(--mid-accent); }
+.history-event.turn-mid { background:var(--message-bg,var(--mid-bg)); border-left-color:var(--message-accent,var(--mid-accent)); }
 .turn-mid .event-role,.turn-tools .event-role,.turn-mid .event-model,.turn-tools .event-model { color:var(--mid-label); }
-.turn-tools .event-prose:not(:empty) { border-left:2px solid var(--mid-accent); padding:3px 8px; background:var(--mid-bg); border-radius:0 3px 3px 0; }
+.turn-tools .event-prose:not(:empty) { border-left:2px solid var(--message-accent,var(--mid-accent)); padding:3px 8px; background:var(--message-bg,var(--mid-bg)); border-radius:0 3px 3px 0; }
+/* Cosmetic projections of the existing marks, not theme-wide overrides: the red read dots, stars, user messages,
+   thinking and blue tool blocks keep their colors. The same palette lives in m.css. No opacity or text dimming. */
+.history-event[data-message-read=true] { --message-bg:#24191e; --message-accent:#d6534b; --message-border:#8e3c39; }
+.history-event[data-message-starred] { --message-bg:linear-gradient(105deg,#3c202d,#30233e 56%,#262442); --message-accent:#c494f5; --message-border:#95608d; }
+.history-event[data-message-starred][data-message-read=false] { --message-bg:linear-gradient(105deg,#50252e,#43243b 56%,#2c2547); --message-accent:#ff718d; --message-border:#b65b7c; }
 /* 4 · tool calls: very gentle blue */
 .history-event.turn-tools { background:transparent; border-left-color:var(--tool-accent); padding-top:2px; padding-bottom:2px; }
 .history-event.turn-thinking { background:transparent; border-left-color:var(--thinking-border); padding-top:2px; padding-bottom:2px; }
