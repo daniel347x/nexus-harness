@@ -100,8 +100,11 @@
   }
   function legacyReply(key, value, parsed) {
     if (!parsed || typeof parsed !== 'object' || String(key).includes('~')) return null;
-    if (parsed.schemaVersion !== 1 || !parsed.instruction || typeof parsed.instruction.text !== 'string') return null;
-    if (key !== config.prefix + parsed.key) return null;
+    if (parsed.schemaVersion !== 1 || key !== config.prefix + parsed.key) return null;
+    if (!parsed.turn || typeof parsed.turn.session !== 'string' || typeof parsed.turn.excerpt !== 'string') return null;
+    if (!parsed.instruction || typeof parsed.instruction.text !== 'string' || !Number.isFinite(parsed.at)) return null;
+    if (parsed.holding && typeof parsed.holding.text !== 'string') return null;
+    if (Array.isArray(parsed.pills) && parsed.pills.some(pill => !pill || typeof pill.text !== 'string' || typeof pill.id !== 'string' || typeof pill.summary !== 'string' || !Number.isSafeInteger(pill.color) || pill.color < 0)) return null;
     const alt = parsed.instruction.alt;
     return {
       targetKind: 'replyInstruction', key: parsed.key, id: 'i:' + parsed.key, text: parsed.instruction.text, base: null, keep: true,
@@ -164,8 +167,8 @@
   function assembled(key) {
     let entries = [];
     try { entries = replyEdits().read({ key, includeResolved: true }); } catch (_) { return null; }
-    const instruction = entries.filter(entry => entry.record.id === 'i:' + key).sort((a, b) => b.record.rev - a.record.rev)[0]
-      || entries.find(entry => entry.record.targetKind === 'replyInstruction' && entry.record.meta?.reply);
+    const instruction = entries.filter(entry => entry.record.targetKind === 'replyInstruction' && entry.record.meta?.reply && entry.record.key === key)
+      .sort((a, b) => b.record.at - a.record.at || b.record.rev - a.record.rev)[0];
     if (!instruction?.record.meta?.reply) return null;
     const reply = JSON.parse(JSON.stringify(instruction.record.meta.reply));
     reply.instruction = { ...(reply.instruction || {}), text: instruction.record.text, alt: instruction.record.original != null ? { text: instruction.record.original, kind: 'original' } : instruction.record.parked != null ? { text: instruction.record.parked, kind: 'refined' } : null };

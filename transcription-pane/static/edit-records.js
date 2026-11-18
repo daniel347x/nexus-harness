@@ -215,7 +215,7 @@
         let parsed;
         try { parsed = JSON.parse(value); } catch (_) { continue; }
         if (valid(parsed) && physical(parsed) === key) continue;
-        if (value === 'null') { remove({ key, value }); continue; } // The retired editor's empty bookkeeping slot.
+        if (!legacy && value === 'null') { remove({ key, value }); continue; } // The retired note editor's empty bookkeeping slot. Another family may keep those bytes.
         const fields = legacy ? legacy(key, value, parsed) : noteLegacy(key, value, parsed);
         if (!fields) continue;
         let conversion = conversions.get(key);
