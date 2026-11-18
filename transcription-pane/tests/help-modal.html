@@ -164,7 +164,7 @@
       ['packet','frame','references block','curated decision list','table of contents','block id','inline packet','earlier-record dock','manifest','dossier','delta','ceiling','decision','final']
         .every(t=>terms.has(t))&&/sessions/.test(terms.get('other-sources index').text)&&!/outside references its decisions name/.test(everything));
     // ---- The allocator tab: the allocator as it runs from 18 November 2026 (Allocator-NNN, one Opus agent), checked against the
-    // code on main at 27a4befd (oc_posture.py, usage_db_quota.py, oc_allocator_agent.py, oc_seat_posture.py, oc_kimi_seats.py) and its own pages
+    // code on main at 995bc532 (oc_posture.py, usage_db_quota.py, oc_allocator_agent.py, oc_seat_posture.py, oc_kimi_seats.py) and its own pages
     const asec=id=>alloc.sections.find(s=>s.id===id)||{items:[],lead:[]},aall=alloc.sections.flatMap(entriesOf),aent=id=>JSON.stringify(aall.find(e=>e.id===id)||{});
     const atables=id=>asec(id).items.filter(i=>i.table).map(i=>i.table);
     const sectionIds=new Map(content.tabs.flatMap(t=>(t.sections||[]).map(s=>[s.id,s])));
@@ -195,13 +195,13 @@
       has(aent('al-wall'),/95 − 3/,/WALL_MARGIN = 3\.0/,/per window kind/)&&
       has(aent('al-decided'),/cold < on line < hot < wall/,/a tie goes to the primary window/,/kimi, ollama → monthly/)&&
       has(aent('al-claude'),/line − 10 ÷ 24/,/share = programs' Claude \$ ÷ all Claude \$/,/BUFFER_POINTS_A_DAY = 10\.0/,/no allocator page says it is measured by API-dollar share/,/\(1\.70\)/,/\(0\.96\)/)&&
-      has(aent('al-peak'),/one band hotter/,/no band to lift/)&&has(aent('al-stale'),/still prints a band/,/unknown, never as room/));
-    check('allocator: your windows question, literally: in your words, then four rules (each window on its own, logins summed per window kind, the worst window decides, a call drains the plan it was sent through), the cases one by one with the sum worked, the routes, and the DeepSeek plans with no band, their estimate only in oc.sh usage',
+      has(aent('al-peak'),/one band hotter/,/on its estimated band/)&&has(aent('al-stale'),/still prints a band/,/unknown, never as room/));
+    check('allocator: your windows question, literally: in your words, then four rules (each window on its own, logins summed per window kind, the worst window decides, a call drains the plan it was sent through), the cases one by one with the sum worked, the routes, and the DeepSeek plans, banded from an estimate of our own calls',
       /How does it work when you have a five-hour window/.test(asec('al-windows').lead[0])&&
       has(asec('al-windows').lead.join(' '),/1 · Every window of every login is measured on its own/,/2 · Logins are added/,/the sum/,/3 · A subscription reads as its worst window/,/4 · A call drains the plan it was sent through/)&&
       entriesOf(asec('al-windows')).map(e=>e.id).join(' ')==='al-w-logins al-w-windows al-w-lengths al-w-route al-w-models al-w-deepseek al-w-not'&&
       has(aent('al-w-logins'),/0\.383 \+ 0\.085 \+ 0\.441 = 0\.909/)&&has(aent('al-w-route'),/zai-coding-plan → glm/,/opencode-go → go/,/commandcode → cmdcode/,/ollama-cloud → ollama/)&&
-      has(aent('al-w-deepseek'),/\*\*No band\.\*\*/,/the allocator does not read it/,/÷ window share × 100/));
+      has(aent('al-w-deepseek'),/\*\*Banded from an estimate\.\*\*/,/labelled \*estimated\*/,/÷ window share × 100/,/776b38dc/));
     check('allocator: the worked example recomputes: every line, sum, lane, share, burn and ratio it shows follows from the readings and formulas it shows (Claude on line at 0.96, hot at 1.70 without the share; Kimi cold at 0.14 by five hours, hot at 1.58 by its month, decided by monthly); how to replay it, with its caveat',
       (()=>{const ex=JSON.stringify(asec('al-example')),f2=x=>x.toFixed(2),f3=x=>x.toFixed(3);
         const lines=[[58,96.609],[88,82.609],[44,115.609]].map(([u,h])=>(95-u)/h),sum=lines.reduce((a,b)=>a+b,0),lane=sum-10/24,share=70.28/124.57,prog=0.836*share;
@@ -224,9 +224,9 @@
       entriesOf(asec('al-obeys')).map(e=>e.id).join(' ')==='al-o-ceiling al-o-closed al-o-seats al-o-conductor al-o-pause al-o-kept al-o-real al-o-silence al-o-word al-o-quick al-o-seed al-o-launch'&&
       has(aent('al-o-ceiling'),/never start work to reach it/)&&has(aent('al-o-kept'),/quick_state\.allocator/,/\[\[ConductorState\]\]/)&&
       has(aent('al-o-seed'),/Allocator seed advice/,/oc\.sh posture/)&&has(aent('al-o-launch'),/🎛️ posture/,/warns, never refuses/,/`posture_lines`/));
-    check('allocator: covered and not covered, plainly, in tables (DeepSeek\'s peak by judgment, Go no, a stale meter healed and unknown, Claude\'s five hours no, several logins yes); where it stands with its marks: Today with what ends it, Not yet, Not settled with the least-certain risk first',
+    check('allocator: covered and not covered, plainly, in tables (DeepSeek\'s peak by code and judgment, Go an estimate, a stale meter healed and unknown, Claude\'s five hours no, several logins yes); where it stands with its marks: Today with what ends it, Not yet, Not settled with the least-certain risk first',
       (()=>{const rows=atables('al-covered').flatMap(t=>t.rows),row=name=>rows.find(r=>r[0].includes(name))||['','',''];
-        return atables('al-covered').every(t=>t.columns.join('|')==='Case|Covered?|How, exactly')&&rows.length>=20&&/^\*\*By judgment\*\*/.test(row('DeepSeek\'s peak')[1])&&/^\*\*No\*\*/.test(row('Go (DeepSeek)')[1])&&
+        return atables('al-covered').every(t=>t.columns.join('|')==='Case|Covered?|How, exactly')&&rows.length>=20&&/^\*\*Yes\*\*: code and judgment/.test(row('DeepSeek\'s peak')[1])&&/^\*\*Partly\*\*: an estimate/.test(row('Go (DeepSeek)')[1])&&
           /^\*\*No\*\*/.test(row('five-hour session limit')[1])&&/^\*\*Yes\*\*/.test(row('Several logins')[1])&&/unknown, never room/.test(row('stale meter')[2]);})()&&
       (()=>{const marks=alloc.sections.flatMap(s=>s.items.filter(i=>i.mark)),today=asec('al-today').items.filter(i=>i.mark),by=m=>today.filter(i=>i.mark===m);
         return marks.every(i=>['Today','Not yet','Not settled'].includes(i.mark)&&i.note)&&by('Today').length>=5&&by('Today').every(i=>/\*Ends when\*/.test(i.note))&&by('Not yet').length>=3&&
@@ -240,7 +240,7 @@
       links.length>=25&&links.every(m=>sectionIds.has(m[1])&&(!m[2]||sectionIds.get(m[1]).items.some(i=>i.id===m[2])))&&
       !/efficient set|decision moment|rule fill|problem file|price tag|gentle start|accepted work/i.test(JSON.stringify(alloc))&&
       /model@level/.test(terms.get('seat').text)&&!/seat allocator.s words for a program/i.test(terms.get('policy').text)&&
-      !/receipt/i.test(JSON.stringify(alloc))&&/the allocator tab rewritten/.test(content.checked)&&/27a4befd/.test(content.checked)&&!/1J8RYL|bda7b229/.test(content.checked));
+      !/receipt/i.test(JSON.stringify(alloc))&&/the allocator tab rewritten/.test(content.checked)&&/995bc532/.test(content.checked)&&!/1J8RYL|bda7b229/.test(content.checked));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));

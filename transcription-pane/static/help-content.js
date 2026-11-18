@@ -35,7 +35,7 @@ window.opcHelpContent = {
     + 'again that evening, the boom\'s two modes, `-v --no-summary` and `ask`, against `oc_view*.py` and `oc_ask.py` as built; '
     + '2026-11-16 · what the boom\'s readers receive, stage by stage, against `oc_view_story.py`, `oc_view_research.py`, `oc_view_sources.py`, `oc_view_run.py`, '
     + '`oc_view_summary.py`, `oc_view_answer.py`, `oc_view_cache.py` and `oc_pack.py` at `75603a9`; '
-    + '2026-11-18 · the allocator tab rewritten for the allocator as it runs from that day (one Opus agent, Allocator-NNN; the old solver\'s tab and its Glossary removed): against `oc_posture.py`, `usage_db_quota.py` (`pace_report`, `_segments`, `_burns`), `oc_allocator_agent.py`, `oc_seat_posture.py`, `oc_kimi_seats.py`, `oc_usage_ledger.py`, `oc_usage_wake.py` and `config/allocator-providers.json` on `main` at `27a4befd`; the allocator\'s job page, status page, seat ladders, menu and wake records; and its reading of 20:23 UTC that day, which the worked example traces and `oc.sh posture --at` replays.',
+    + '2026-11-18 · the allocator tab rewritten for the allocator as it runs from that day (one Opus agent, Allocator-NNN; the old solver\'s tab and its Glossary removed): against `oc_posture.py`, `usage_db_quota.py` (`pace_report`, `_segments`, `_burns`), `oc_allocator_agent.py`, `oc_seat_posture.py`, `oc_kimi_seats.py`, `oc_usage_ledger.py`, `oc_usage_wake.py` and `config/allocator-providers.json` on `main` at `995bc532` (the DeepSeek plans banded from estimates since `776b38dc`); the allocator\'s job page, status page, seat ladders, menu and wake records; and its reading of 20:23 UTC that day, which the worked example traces and `oc.sh posture --at` replays.',
   glance: {
     title: 'At a glance',
     sub: 'three kinds, one rule each',
@@ -1561,18 +1561,18 @@ window.opcHelpContent = {
           {
             id: 'al-peak', cat: 'al-ask', name: 'Peak hours',
             in: 'Hours when a provider counts every call double.',
-            lives: 'GLM (z.ai) reads one band hotter in its peak, weekdays 06:00–10:00 UTC. Go (DeepSeek) has a peak too, weekdays 01:00–04:00 and 06:00–10:00 UTC, but no band to lift.',
-            back: '**Code** for GLM; the allocator\'s rule for DeepSeek.',
+            lives: 'In its peak a subscription reads one band hotter: GLM (z.ai) on weekdays 06:00–10:00 UTC; Go (DeepSeek) on weekdays 01:00–04:00 and 06:00–10:00 UTC, on its estimated band.',
+            back: '**Code**; the allocator\'s rule also keeps DeepSeek seats out of the peak.',
             brief: [
               {title: 'DeepSeek in its peak', lines: [
-                'Go has no meter, so no band, so nothing to lift. What keeps DeepSeek out of its peak is a rule of the allocator\'s (among its *never* lines: no DeepSeek in its peak hours) and of the helper cast: no DeepSeek seat is named then. `oc.sh usage` shows the peak as *⏰ ×2 peak*.',
+                'Go has no real meter: its band comes from an estimate of our own calls, and is lifted in its peak like GLM\'s. What keeps DeepSeek seats out of the peak is a rule of the allocator\'s (among its *never* lines: no DeepSeek in its peak hours) and of the helper cast. `oc.sh usage` shows the peak as *⏰ ×2 peak*.',
               ]},
             ],
             runLabel: 'Exactly',
             run: [
               'in peak: cold → on line, on line → hot; hot and wall stay',
               'z.ai: weekdays 14:00–18:00 Asia/Singapore (06:00–10:00 UTC), ×2',
-              'Go:   weekdays 01:00–04:00 and 06:00–10:00 UTC, ×2       (no band to lift)',
+              'Go:   weekdays 01:00–04:00 and 06:00–10:00 UTC, ×2       (on its estimated band)',
             ],
             fine: [
               '- Ollama, Command Code and Open Design have no peak clock.',
@@ -1621,7 +1621,6 @@ window.opcHelpContent = {
             fields: [
               ['The five groups', '*conductor* · *authors* (prompt authors, pre-passes) · *auditors* · *doing* (implementers, repair legs, quick workers) · *other*: by the session\'s row code first, then its role, then its agent and title.'],
               ['Outside programs', 'Managers, Manager jobs, forks and other, per subscription.'],
-              ['Without a meter', 'Go, Command Code and Open Design show API dollars only.'],
             ],
             fine: [
               '- API dollars at list prices only share the meter out between programs; the meter is the measure.',
@@ -1694,7 +1693,7 @@ window.opcHelpContent = {
             'The line already spreads each window\'s room over the hours left in *that* window. A five-hour window has a big line (Kimi\'s: 32.7 points an hour) and a month a tiny one (0.16), and each burn is compared only with its own line.',
           ]},
           {cat: 'al-correct', title: 'What it does not do', lines: [
-            'Project one window onto another: spending a five-hour window also spends the week only as each meter moves. And band the DeepSeek plans that have no meter: Go, Command Code, Open Design.',
+            'Project one window onto another: spending a five-hour window also spends the week only as each meter moves. And see the DeepSeek plans directly: Go, Command Code and Open Design have no meter, so their bands come from an estimate of our own calls.',
           ]},
         ],
         items: [
@@ -1779,8 +1778,8 @@ window.opcHelpContent = {
           {
             id: 'al-w-models', cat: 'al-ask', name: 'Several models on one plan', toc: 'Several models',
             in: 'DeepSeek, GLM and Kimi drawing on Go; GLM and DeepSeek on Ollama.',
-            lives: 'A plan with a meter (Kimi, z.ai, Ollama): the meter moves with every model, so its burn holds them all. A plan without one (Go, Command Code, Open Design): only `oc.sh usage`\'s estimate adds them up.',
-            back: '**Code**; the estimate is `oc.sh usage`\'s alone.',
+            lives: 'A plan with a meter (Kimi, z.ai, Ollama): the meter moves with every model, so its burn holds them all. A plan without one (Go, Command Code, Open Design): their estimate adds the models up, each against its own allowance, and that estimate is banded.',
+            back: '**Code**.',
             fine: [
               '- The programs\' shares of a metered plan are then set by the API dollars on that route.',
             ],
@@ -1788,8 +1787,8 @@ window.opcHelpContent = {
           {
             id: 'al-w-deepseek', cat: 'al-ask', name: 'The DeepSeek plans', toc: 'DeepSeek plans',
             in: 'Go, Command Code and Open Design: each with its own five-hour, weekly and monthly allowance.',
-            lives: '**No band.** No meter in the ledger: the reading shows their spend in API dollars only. `oc.sh usage` estimates each window from our own calls; the allocator does not read it.',
-            back: '**Code** (spend only); the estimate is `oc.sh usage`\'s.',
+            lives: '**Banded from an estimate.** No real meter: every 5 minutes each window\'s percent is worked out from our own calls at list prices and stored; the reading bands it like a meter, labelled *estimated*, the month breaking a tie.',
+            back: '**Code**.',
             brief: [
               {title: 'The estimate, exactly', lines: [
                 'For each window: the sum, over the models used, of the dollars spent on that model in the window divided by that model\'s allowance in dollars; divided by the window\'s share; capped at 100%. Our own calls at list prices only: work on the same account from anywhere else is not seen.',
@@ -1808,7 +1807,8 @@ window.opcHelpContent = {
               '# 18 November, 20:23 UTC: Go five hours 0.64% · week 22.2% · month 13.39%',
             ],
             fine: [
-              '- An estimate older than 45 minutes is stale; it wakes itself by loading the calls.',
+              '- Its age is the age of the last call load; an old one is flagged stale, and still banded, like a stale meter.',
+              '- Until the evening of 18 November (commit `776b38dc`) these plans had no band: spend in API dollars only.',
               '- Code: `scripts/oc_usage_ledger.py` (`_share_used`).',
             ],
           },
@@ -2347,7 +2347,7 @@ window.opcHelpContent = {
             ],
             fields: [
               ['Which seats', 'A quick program\'s Conductor and worker; a fresh quick worker. Not a helper.'],
-              ['The next open seat', 'The first on that role\'s ladder (preferred, then acceptable, then last resort) whose subscription is known and neither hot nor at a wall. Go, Command Code, Open Design and OpenRouter, having no band, count as open. A quick program\'s Conductor is never offered Kimi: its four seats are kept for full programs.'],
+              ['The next open seat', 'The first on that role\'s ladder (preferred, then acceptable, then last resort) whose subscription is known and neither hot nor at a wall. A subscription with no stored reading (OpenRouter) counts as open. A quick program\'s Conductor is never offered Kimi: its four seats are kept for full programs.'],
             ],
             fine: [
               '- The ladders are read live (8 seconds at most), else from the old allocator\'s cached copy.',
@@ -2374,17 +2374,17 @@ window.opcHelpContent = {
               ['**Several logins of one subscription**, each with its own reset', '**Yes**: code', 'Per window kind, their lines and burns are summed; a login near its reset counts as refilled. {{al-windows/al-w-logins|Several logins}}'],
               ['**Several windows on one login** (five hours, a week, a month)', '**Yes**: code', 'Each banded on its own; the worst decides, a tie going to the primary window.'],
               ['**GLM on a DeepSeek plan**', '**Yes**, whose quota it is: code', 'By the call\'s route: GLM through Go drains Go, through Command Code drains Command Code, through Ollama drains Ollama, through z.ai drains GLM.'],
-              ['**Several models on one plan**', '**Partly**', 'Kimi, z.ai, Ollama: the meter moves with every model. Go, Command Code, Open Design: only `oc.sh usage`\'s estimate adds them, and the allocator does not read it.'],
+              ['**Several models on one plan**', '**Yes**: code', 'Kimi, z.ai, Ollama: the meter moves with every model. Go, Command Code, Open Design: their estimate adds each model against its own allowance.'],
               ['**Spending one window also spends another**', '**Only as the meters move**', 'No projection from one window onto another.'],
             ],
           }},
-          {group: 'Subscriptions without a band', cat: 'al-correct'},
+          {group: 'The DeepSeek plans, and peak hours', cat: 'al-correct'},
           {table: {
             columns: ['Case', 'Covered?', 'How, exactly'],
             rows: [
-              ['**Go (DeepSeek)**: its quota', '**No**', 'No meter in the ledger: spend in API dollars only, no band. `oc.sh usage` estimates its five-hour, weekly and monthly windows from our own calls at list prices.'],
-              ['**Command Code, Open Design**', '**No**', 'Spend only, in API dollars; no band.'],
-              ['**DeepSeek\'s peak hours** (weekdays 01:00–04:00 and 06:00–10:00 UTC)', '**By judgment**', 'In no band, since Go has none. The allocator names no DeepSeek seat in its peak; `oc.sh usage` shows *⏰ ×2 peak*.'],
+              ['**Go (DeepSeek)**: its quota', '**Partly**: an estimate, banded', 'No real meter. Its five-hour, weekly and monthly windows are worked out from our own calls at list prices every 5 minutes and banded, labelled *estimated*. Work on the account from anywhere else is not seen.'],
+              ['**Command Code, Open Design**', '**Partly**: an estimate, banded', 'As for Go.'],
+              ['**DeepSeek\'s peak hours** (weekdays 01:00–04:00 and 06:00–10:00 UTC)', '**Yes**: code and judgment', 'Go\'s estimated band reads one band hotter in its peak, and the allocator names no DeepSeek seat then. Command Code, Open Design and Ollama have no peak clock.'],
               ['**GLM\'s peak hours** (weekdays 06:00–10:00 UTC)', '**Yes**: code', 'One band hotter.'],
             ],
           }},
@@ -2431,6 +2431,7 @@ window.opcHelpContent = {
           {mark: 'Today', note: '**A stale meter read as unknown, then healed.** Grok\'s meter, stale for 181 minutes at 19:26, was read as unknown, and was current again by 20:18 ([ap:AIKX9G], [ap:MYTJDR]). *Ends when* a meter stays stale past its wake.'},
           {mark: 'Today', note: '**A hot subscription deliberately not stepped.** Kimi reads hot by its month under Conversation view\'s Kimi Conductor; the step would move about 0.6 points an hour onto Claude, the scarcer subscription ([ap:MYTJDR]). *Ends when* Kimi\'s 95% projects within 3 days, or its month resets on 9 December.'},
           {mark: 'Today', note: '**Quick launches print the posture** of their seats since 20:03 UTC on 18 November (commit `9bf3535b`). *Ends when* that check changes.'},
+          {mark: 'Today', note: '**The DeepSeek plans are banded from estimates** since the evening of 18 November (commit `776b38dc`): Go, Command Code and Open Design, from our own calls at list prices. *Ends when* a plan gets a real meter.'},
           {group: 'Not yet', sub: 'never happened so far', cat: 'al-layer'},
           {mark: 'Not yet', note: '**No `pause` and no `closed:` has been sent.** Every line so far is `run`. No Conductor has yet obeyed a pause or moved a role off a closed subscription.'},
           {mark: 'Not yet', note: '**No login switch by the allocator.** Every proposal so far has been *stay*; Claude\'s new work has been on `work` since 08:29 UTC on 18 November, set before the allocator went live.'},
@@ -2538,8 +2539,7 @@ window.opcHelpContent = {
             columns: ['Page', 'It says', 'The code, or the fact'],
             rows: [
               ['Job page §P4', 'Claude\'s ratio is *the programs\' own burn ÷ (line − the buffer)*.', 'The programs\' burn is the meter\'s burn × the programs\' share of Claude API dollars. No page says so; without it Claude would have read hot at 20:23 on 18 November instead of on line.'],
-              ['Job page §P4', 'In their peak hours *Go and GLM* read one band hotter.', 'Only GLM: Go has no band.'],
-              ['Job page §P4', 'Bands Claude, ChatGPT, Kimi, GLM, Grok, *Go/DeepSeek* and *OpenRouter cash*.', 'Bands Claude, ChatGPT, Grok, Kimi, GLM and Ollama; not Go, not OpenRouter.'],
+              ['Job page §P4', 'Bands Claude, ChatGPT, Kimi, GLM, Grok, *Go/DeepSeek* and *OpenRouter cash*.', 'Bands Claude, ChatGPT, Grok, Kimi, GLM and Ollama from meters, and Go, Command Code and Open Design from estimates; not OpenRouter.'],
               ['Job page §P4', 'A wall when every login *of the family* is within 3 points.', 'Per window kind; and a tie between windows goes to the primary window, which no page mentions.'],
               ['Job page §P4', 'A ChatGPT week whose clock has not started *has nothing expiring*, for the line.', 'Only the login proposal knows it; the line counts its room in full.'],
               ['Job page §P5d', 'Claude moves to *the login under 90% whose reset is soonest*.', 'That login also needs at least 10 points left to 95%.'],
@@ -2666,7 +2666,7 @@ window.opcHelpContent = {
         {term: 'Receipt', text: 'A word the scripts use for several things, none of them an answer: a forklift\'s report Anchor Point; the id of a sent message, which `--wait-on` takes to re-attach; the record of a test run. This Help says *report* and *delivery confirmation* instead.'},
       ]},
       {title: 'The allocator: the reading', terms: [
-        {term: 'Subscription', also: ['subscriptions', 'family', 'families', 'subscription family'], text: 'One plan with all its logins, as the allocator counts it: Claude (three Max logins), ChatGPT (two), Grok, Kimi, GLM on z.ai and Ollama; and, with no meter, Go, Command Code and Open Design. The code calls it a family: `METER_FAMILIES` names them by meter, `CALL_FAMILIES` by a call\'s route.'},
+        {term: 'Subscription', also: ['subscriptions', 'family', 'families', 'subscription family'], text: 'One plan with all its logins, as the allocator counts it: Claude (three Max logins), ChatGPT (two), Grok, Kimi, GLM on z.ai and Ollama; and Go, Command Code and Open Design, which have no meter and are banded from estimates. The code calls it a family: `METER_FAMILIES` names them by meter, `CALL_FAMILIES` by a call\'s route.'},
         {term: 'Login', also: ['logins'], text: 'One account on one plan: `personal`, `work` and `third` for Claude; `personal` and `work` for ChatGPT; `main` for a plan with one account. Each has its own meter.'},
         {term: 'Window', also: ['windows', 'window kind', 'five-hour window', 'weekly window', 'monthly window'], text: 'One limit of a login\'s meter, with its own reset: `5h`, `weekly`, `monthly` (Kimi also reports `monthly:code`). Each window is read on its own; the windows of one kind are added across logins.'},
         {term: 'Point', also: ['points'], text: 'One percent of one login\'s window. Claude\'s three logins make 300 points a week; Kimi\'s one login, 100 a month. Lines and burns are in points an hour.'},
@@ -2679,10 +2679,10 @@ window.opcHelpContent = {
         {term: 'Decided by', also: ['primary window'], text: 'The window whose band is the subscription\'s: the worst, a tie going to the primary window (weekly for Claude, ChatGPT, Grok and GLM; monthly for Kimi and Ollama). `decided_by`, `PRIMARY_WINDOW`.'},
         {term: 'Your lane', also: ['lane', 'buffer', 'Claude buffer'], text: 'Your own Claude use (your Managers, their forks and their jobs), which the allocator does not govern: 10 points a day (0.4167 an hour) come off Claude\'s line for it, and only the programs\' share of the burn is set against the rest. `BUFFER_POINTS_A_DAY = 10.0`, a constant in `oc_posture.py`.'},
         {term: 'Programs\' share', also: ['programs\' burn'], text: 'Of all Claude API dollars in the last six hours, the part spent by programs. Claude\'s burn × that share is the programs\' burn. `claude_program_share_h6`, `programs_burn_h6`.'},
-        {term: 'Peak hours', also: ['peak'], text: 'Hours a provider counts every call double: z.ai weekdays 06:00–10:00 UTC (GLM reads one band hotter); Go weekdays 01:00–04:00 and 06:00–10:00 UTC (no band; the allocator names no DeepSeek seat then). `PEAK_FAMILIES`; `PEAK_CLOCKS` in `usage_db_prices.py`.'},
+        {term: 'Peak hours', also: ['peak'], text: 'Hours a provider counts every call double: z.ai weekdays 06:00–10:00 UTC (GLM reads one band hotter); Go weekdays 01:00–04:00 and 06:00–10:00 UTC (on its estimated band; and the allocator names no DeepSeek seat then). `PEAK_FAMILIES`; `PEAK_CLOCKS` in `usage_db_prices.py`.'},
         {term: 'Stale meter', also: ['stale', 'stale meters'], text: 'A meter whose reading is over 15 minutes old, or not ok: flagged, and still banded, by the code; unknown, never room, to the allocator. `STALE_AFTER`, `stale`.'},
         {term: 'Meter wake', text: 'A reader renewing a stale meter by itself: one tiny Grok call for Grok, a call load for the DeepSeek plans\' ledger. `after_read` and `trigger` in `oc_usage_wake.py`; by hand, `oc.sh usage --wake ‹provider›`.'},
-        {term: 'Ledger estimate', text: 'For Go, Command Code and Open Design, which have no meter: a window\'s percent worked out from our own calls at list prices, model by model against each model\'s allowance. Only `oc.sh usage` shows it (`_share_used` in `oc_usage_ledger.py`); the allocator does not read it.'},
+        {term: 'Ledger estimate', text: 'For Go, Command Code and Open Design, which have no meter: a window\'s percent worked out from our own calls at list prices, model by model against each model\'s allowance. Stored every 5 minutes and banded by the reading, labelled *estimated* (`_share_used` in `oc_usage_ledger.py`).'},
         {term: 'Role group', also: ['role groups', 'landed'], text: 'Who in a program spent it: conductor, authors, auditors, doing, other. A group is *landed* when its last call is over 15 minutes old. `role_group`, `GROUPS`, `LANDED_AFTER`.'},
         {term: 'Login proposal', also: ['proposal'], text: 'The reading\'s suggestion of which login should take new work: stay, switch at 95%, or rescue room about to expire. A sort with no memory: `propose_logins`.'},
         {term: 'Banked reset', also: ['banked resets'], text: 'A saved reset on a Claude login, which you may spend with a click. Never counted as room by the allocator; only `oc.sh usage` shows them.'},
