@@ -175,6 +175,10 @@ Command Code's `ledger:commandcode` has Flash $100 and Fast $60 monthly limits, 
 50% windows, and the billing-month anchor. Open Design's `ledger:opendesign` models only Flash's $600 Coding Plan
 pool, a rolling 7-day 25% window until its reset mode is known, and the billing month; Top Model overflow is not
 modeled. Both purchase anchors are `2026-11-18T04:30:00-05:00`.
+Open Design's saved Cloud API key receives `401 {"error":"unauthenticated"}` from the `amr-api.open-design.ai`
+routes `/api/v1/me`, `/api/v1/workspaces`, `/api/v1/billing/summary` and `/api/v1/wallet/balance`.
+Workspace-scoped billing and concurrency remain unverified because workspace discovery is also refused;
+keep the ledger estimate, not a provider-reported meter.
 Posture recognizes Ollama's stored monthly meter and each new provider's separate spend family; the two ledger
 pools have no posture meter, just like Go. The normalized live usage snapshot still includes all three accounts.
 
