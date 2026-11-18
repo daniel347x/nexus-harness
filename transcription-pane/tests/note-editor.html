@@ -603,7 +603,8 @@
       delete visualViewport.height;E.close();E.configure({sheet:false});globalThis.fetch=realFetch;localStorage.clear();
     }
     // Every note caller uses this one editor: no subject-specific keyboard paths to miss a session, a retained item or
-    // a saved/Recent view. The real-touch trusted-event proof is in message-in-view; here the no-click iOS lift is replayed.
+    // a saved/Recent view. The real-touch trusted-event proof is in message-in-view; here the no-click iOS lift is replayed,
+    // then the click that may follow it.
     for(const sheet of [false,true])for(const [name,key,context] of [
       ['message','item:keyboard-message',{item:'item:keyboard-message'}],['tool call','item:keyboard-call',{item:'item:keyboard-call',call:true}],
       ['starred/retained item','item:keyboard-starred',{item:'item:keyboard-starred'}],['session','session:keyboard',{session:'session:keyboard'}],
@@ -615,8 +616,14 @@
         let calls=0,blurred=0;const focus=b.focus.bind(b),blur=b.blur.bind(b);b.focus=(...a)=>{calls++;return focus(...a);};b.blur=(...a)=>{blurred++;return blur(...a);};b.setSelectionRange(0,2);b.scrollTop=0;
         const down=new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch',isPrimary:true,pointerId:9,clientX:10,clientY:10});kbd.dispatchEvent(down);
         check('phone '+name+': ⌨ never takes focus on its press',down.defaultPrevented&&document.activeElement===b&&blurred===0);
-        kbd.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerType:'touch',isPrimary:true,pointerId:9,clientX:10,clientY:10}));kbd.click();
-        check('phone '+name+': lift without a native click refocuses once at the end; late click swallowed',calls===1&&blurred===0&&document.activeElement===b&&b.selectionStart===b.value.length&&b.selectionEnd===b.value.length&&b.scrollTop>=b.scrollHeight-b.clientHeight-1&&!kbd.hidden);
+        kbd.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerType:'touch',isPrimary:true,pointerId:9,clientX:10,clientY:10}));
+        check('phone '+name+': the lift alone (iOS may send no click) refocuses once at the end',calls===1&&blurred===0&&document.activeElement===b&&b.selectionStart===b.value.length&&b.selectionEnd===b.value.length&&b.scrollTop>=b.scrollHeight-b.clientHeight-1&&!kbd.hidden);
+        // m.js's ⌨ focuses again in the click that follows its lift; the reply ⌨, its click swallowed, left Dan's iPhone a blank keyboard (303).
+        b.setSelectionRange(0,2);b.scrollTop=0;const click=new MouseEvent('click',{bubbles:true,cancelable:true});kbd.dispatchEvent(click);
+        check('phone '+name+': the click that follows the lift is never swallowed: it refocuses at the end again, as the main box\'s ⌨ does',calls===2&&!click.defaultPrevented&&blurred===0&&document.activeElement===b&&b.selectionStart===b.value.length&&b.selectionEnd===b.value.length&&b.scrollTop>=b.scrollHeight-b.clientHeight-1);
+        kbd.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch',isPrimary:true,pointerId:10,clientX:10,clientY:10}));
+        kbd.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerType:'touch',isPrimary:true,pointerId:10,clientX:10,clientY:60}));
+        check('phone '+name+': a finger that moved off the tap acts on nothing',calls===2&&blurred===0);
         Object.defineProperty(visualViewport,'height',{configurable:true,get:()=>innerHeight-300});visualViewport.dispatchEvent(new Event('resize'));check('phone '+name+': measured keyboard hides ⌨',kbd.hidden);
         Object.defineProperty(visualViewport,'height',{configurable:true,get:()=>innerHeight});visualViewport.dispatchEvent(new Event('resize'));check('phone '+name+': dismissal with focus kept reveals ⌨',!kbd.hidden&&document.activeElement===b);
         if(name==='message'){

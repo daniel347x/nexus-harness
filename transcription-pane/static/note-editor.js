@@ -232,7 +232,6 @@
   // iOS may shrink innerHeight along with the keyboard. As in m.js resume, a focus alone is never evidence of a keyboard.
   const viewportHeight = () => globalThis.visualViewport?.height ?? globalThis.innerHeight;
   let keyboardHome = viewportHeight(), keyboardWidth = globalThis.innerWidth;
-  const keyboardButtons = new WeakMap();
   function measureKeyboard() {
     const height = viewportHeight(), width = globalThis.innerWidth;
     if (width !== keyboardWidth) { keyboardHome = height; keyboardWidth = width; }
@@ -245,7 +244,7 @@
   //   id=opc-pane@noteEditorTextEntry,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone's shared reply and note text-box wrapper: a reserved right column with the main box's ⌨ only while the measured keyboard is down. Its cancelled press keeps the field's focus; liftTaps runs the end-caret scroll and focus synchronously inside pointerup even when iOS sends no click, with native click for mouse keyboard and VoiceOver. A focus alone never hides it; measured contraction does, and a full viewport reveals it even with stale focus; a rotation retires the tap's old height. End scrolling follows the keyboard resize until Dan navigates scrolls or blurs. Desktop keeps the original textarea alone; abort removes the window's resize listeners.,
+  //   comment=The phone's shared reply and note text-box wrapper: a reserved right column with the main box's ⌨ only while the measured keyboard is down. ⌨ is m.js's ⌨ event for event: its cancelled press keeps the field's focus; its own touch pointerup (a finger that stayed within 12 px) runs the end-caret scroll and focus synchronously even when iOS sends no click; and its click when one comes (a touch's or a mouse keyboard or VoiceOver activation) runs it again and is never swallowed: the lift alone left a blank keyboard on Dan's iPhone in the reply box (303). It is not on liftTaps. A focus alone never hides it; measured contraction does, and a full viewport reveals it even with stale focus; a rotation retires the tap's old height. End scrolling follows the keyboard resize until Dan navigates scrolls or blurs. Desktop keeps the original textarea alone; abort removes the window's resize listeners.,
   // ]
   function textEntry(box, sheet = config.sheet) {
     if (!sheet) return { node: box, abort() {} };
@@ -265,9 +264,21 @@
       atTap = viewportHeight(); endPin = true;
       toEnd(); box.focus(); toEnd();  // never blur; WebKit needs this focus inside the user's tap, not after an await or frame
     };
-    keyboardButtons.set(keyboard, resume);
-    keyboard.addEventListener('pointerdown', event => event.preventDefault());
-    keyboard.addEventListener('click', resume);  // mouse, keyboard and VoiceOver; a touch's late click is swallowed by liftTaps
+    // m.js's ⌨, event for event: the press is cancelled (the field keeps any focus it has), a touch's lift focuses at once
+    // (iOS may send no click), and the click, when one comes, focuses again. That click is never swallowed: with the lift's
+    // focus alone the reply box's ⌨ raised a blank keyboard on Dan's iPhone every time (303), while the main box's ⌨, which
+    // focuses in both, brings Wispr Flow back. A finger that moved off the tap acts on nothing.
+    let press = null;
+    keyboard.addEventListener('pointerdown', event => {
+      event.preventDefault();
+      press = event.pointerType !== 'mouse' && event.isPrimary ? { id: event.pointerId, x: event.clientX, y: event.clientY } : null;
+    });
+    keyboard.addEventListener('pointercancel', () => { press = null; });
+    keyboard.addEventListener('pointerup', event => {
+      const t = press; press = null;
+      if (t && event.pointerId === t.id && Math.hypot(event.clientX - t.x, event.clientY - t.y) <= 12) resume();
+    });
+    keyboard.addEventListener('click', resume);  // a touch whose click does come, a mouse, the keyboard, VoiceOver
     for (const type of ['pointerdown', 'keydown', 'wheel', 'touchmove', 'blur']) box.addEventListener(type, () => { endPin = false; }, { passive: true });
     globalThis.visualViewport?.addEventListener('resize', fit); globalThis.addEventListener('resize', fit);
     node.append(box, keyboard); fit();
@@ -1207,13 +1218,10 @@
     if (open.opener?.isConnected && open.opener.tagName === 'BUTTON') try { open.opener.focus({ preventScroll: true }); } catch (_) { /* gone */ }
     return true;
   }
-  // ⌨ in either window acts inside the lift's trusted event even with the keyboard down (m.js's rule). ⤢ in this window
-  // keeps its shared tap rule; the window's other buttons keep the click they have always had.
-  if (globalThis.addEventListener) liftTaps(event => {
-    const button = event.target.closest?.('.opc-note-kbd'), activate = button && keyboardButtons.get(button);
-    if (activate) return { control: button, activate };
-    return current && config.sheet && keyboardUp(current.box) && current.layer.contains(event.target) ? event.target.closest?.('.opc-msg-grow') : null;
-  });
+  // ⤢ in this window keeps its shared tap rule; ⌨ in either window acts on its own lift and click (textEntry, m.js's rule),
+  // so its click is never swallowed here; the window's other buttons keep the click they have always had.
+  if (globalThis.addEventListener) liftTaps(event =>
+    current && config.sheet && keyboardUp(current.box) && current.layer.contains(event.target) ? event.target.closest?.('.opc-msg-grow') : null);
   // Quiet kept versions. The count is actual only after an on-demand read; availability without a number is not a guess.
   // A failed read never blocks Save. No poll, dialog, confirmation or expiry.
   const versionMemory = new Map(), versionLoaders = new Map(), versionWatchers = new Set();

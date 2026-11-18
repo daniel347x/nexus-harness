@@ -79,7 +79,7 @@
     engine().liftTaps(event => {
       const on = view && config.sheet && keyboardUp() && view.layer.contains(event.target);
       const control = on ? event.target.closest?.('a, button, label, .opc-reply-help-sheet') : null;
-      return control && control.tagName !== 'A' && !control.classList.contains('opc-note-kbd') ? control : null;  // ⌨ has the shared down-keyboard rule
+      return control && control.tagName !== 'A' && !control.classList.contains('opc-note-kbd') ? control : null;  // ⌨ acts on its own lift and click (textEntry)
     });
   }
 
