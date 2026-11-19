@@ -51,10 +51,7 @@
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     // ---------------------------------------------------------------- the phone (/m)
-    const [html,css,marked,purify,markdown,defaults,core,refineSettings,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,marks]=await Promise.all([
-      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','m.js','tool-reading.js','refine-view.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js','marks.js'].map(read));
+    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marks]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js'].map(read));
     const uuid='44444444-4444-4444-8444-444444444444',P=conversation('claude:cc-'+uuid);
     const A={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
       scopes:[{label:'main',scopeRef:'main-'+uuid}],title:'Rounds Manager',createdAt:'2026-10-20T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};

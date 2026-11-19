@@ -10,7 +10,7 @@
   const ask=async(kind,payload)=>{const token=++serial;window[kind+'Request']={...payload,token};await until(()=>window[kind+'Applied']===token,kind);};
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,app,defaults,refineCore,refineSettings,refineView,ocJournal,drafts,historyHTML,historyJS,css,order]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','opencode-manager.js','drafts.js','sessions.html','sessions.js','sessions.css','manager-order.js'].map(read));
+    const [html, conversationReader, app, defaults, refineCore, refineSettings, refineView, ocJournal, drafts, historyHTML, historyJS, css, order]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'opencode-manager.js', 'drafts.js', 'sessions.html', 'sessions.js', 'sessions.css', 'manager-order.js'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),scripts=parts=>parts.map(s=>'<script>'+safe(s)+'<\/script>').join('');

@@ -81,10 +81,7 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
-    const [html, css, marked, purify, markdown, defaults, core, refineSettings, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, itemStars, editRecords, noteEditor, noteCSS, draftsJs, replyJs, replyCSS]=await Promise.all([
-      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','m.js','tool-reading.js','refine-view.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js','item-stars.js','edit-records.js','note-editor.js','note-editor.css','drafts.js','reply.js','reply.css'].map(read));
+    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, itemStars, editRecords, noteEditor, noteCSS, draftsJs, replyJs, replyCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'drafts.js', 'reply.js', 'reply.css'].map(read));
     // ================================================================ the phone (/m): Manager A (noted rows), Manager B
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',ub='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const manager=(uuid,title,created)=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,

@@ -11,7 +11,7 @@
       state:((s)=>({backend:s?.backend,target:s?.ocManagerTarget,sending:!!s?.sending,validating:!!s?.targetValidationAbort,refining:!!s?.refineAbort}))(document.getElementById('pane').contentWindow?.fixture?.api?.state)}))};
   try {
     const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
-    const [html, app, shared, defaults, core, refineSettings, view, sessions, sessionsCss, managerOrder]=await Promise.all(['index.html','app.js','opencode-manager.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','sessions.html','sessions.css','manager-order.js'].map(read));
+    const [html, conversationReader, app, shared, defaults, core, refineSettings, view, sessions, sessionsCss, managerOrder]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'opencode-manager.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'sessions.html', 'sessions.css', 'manager-order.js'].map(read));
     const [pickerJS,marksJS,pickerCSS]=await Promise.all(['model-picker.js','marks.js','model-picker.css'].map(read));
     const form=sessions.match(/<section id="claude-new-manager-row"[\s\S]*?<\/section>/)[0];
     const env=d=>({schemaVersion:1,backend:'opencode',...d}),a='ses_desktopAAAA',b='ses_desktopBBBB',worker='ses_desktopWORK';

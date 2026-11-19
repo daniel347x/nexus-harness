@@ -7,7 +7,7 @@
   const until=async(fn,label)=>{for(let i=0;i<200;i++){if(fn())return;await sleep(10);}throw new Error(label+' did not settle');};
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,js,css,index,inspector]=await Promise.all(['sessions.html','sessions.js','sessions.css','index.html','tool-inspector.js'].map(read));
+    const [html, conversationReader, js, css, index, inspector]=await Promise.all(['sessions.html', 'conversation-reader.js', 'sessions.js', 'sessions.css', 'index.html', 'tool-inspector.js'].map(read));
     const reading=await read('tool-reading.js');
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
@@ -49,7 +49,7 @@
         else if(url==='/api/claude/inspect'){const c=JSON.parse(opts.body);parent.liveFixture.mail={epoch:'mail',revision:parent.liveFixture.mail.revision+1,selection:{...c,source:'host',identity:parent.liveFixture.identity,toolName:'mcp__workflowy__node',sessionTitle:'Manager',scope:'main'}};data=parent.liveFixture.mail;}
         else throw new Error('No live history request: '+url);return new Response(JSON.stringify(data));};
     `;
-    const frame=document.getElementById('history');frame.srcdoc=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>const actual=opcToolPreview;window.opcToolPreview={...actual,preview:(...a)=>{fixture.previewCalls++;return actual.preview(...a);}};<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+    const frame=document.getElementById('history');frame.srcdoc=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>const actual=opcToolPreview;window.opcToolPreview={...actual,preview:(...a)=>{fixture.previewCalls++;return actual.preview(...a);}};<\/script><script>${safe(conversationReader)}<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     await new Promise(r=>frame.onload=r);await sleep(100);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id),api=w.fixture.api,ed=editorFrame.contentWindow.document,e=id=>ed.getElementById(id);
     // A fresh Programs load starts collapsed (3dabcd2); the fixture opens the sections it reads, as a reader does.

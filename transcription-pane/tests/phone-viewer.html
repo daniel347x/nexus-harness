@@ -11,9 +11,9 @@
   try {
     const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async(name,from=base)=>(await fetch(new URL(name,from))).text();
-    const [html,css,marked,purify,markdown,defaults,core,refineSettings,app,reading,refineView,previews,records,progHtml,sessionsCss,progCss,sessionsJs,seenLatest,highlighter,diffView,diffCss,handleLinks]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,refineSettings,conversationReader,app,reading,refineView,previews,records,progHtml,sessionsCss,progCss,sessionsJs,seenLatest,highlighter,diffView,diffCss,handleLinks]=await Promise.all([
       read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),read('refine-core.js'),read('refine-settings.js'),
-      read('m.js'),read('tool-reading.js'),read('refine-view.js'),read('tool-preview-core.js',shared),read('tool-record-text.js',shared),
+      read('conversation-reader.js'),read('m.js'),read('tool-reading.js'),read('refine-view.js'),read('tool-preview-core.js',shared),read('tool-record-text.js',shared),
       read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js'),read('seen-latest.js'),read('vendor/highlight.min.js'),read('diff-view.js'),read('diff-view.css'),read('handle-links.js')]);
     const quotaHalt=await read('quota-halt.js'); // both pages load it before their own script
     const managerOrder=await read('manager-order.js');
@@ -109,7 +109,7 @@
         throw new Error('No real transport permitted: '+url);
       };`;
     const frame=document.getElementById('phone');
-     frame.srcdoc=inline(html,[css,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,managerOrder,app+'\nwindow.top.viewerFixture.api=phoneManager;',handleLinks]);
+     frame.srcdoc=inline(html,[css,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,managerOrder,conversationReader,app+'\nwindow.top.viewerFixture.api=phoneManager;',handleLinks]);
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow;d=w.document;api=fx.api;
     // The View tab's frame is recorded, not loaded (glimpse-view.html covers the page itself).
@@ -126,7 +126,7 @@
     const selected=api.state.selected,revision=api.state.selectionRevision,draftRevision=api.state.draftRevision;
     // Programs: the actual sidebar page in the phone's own frame, so its chips post to the actual listener.
     const programs=el('programs-frame');
-     programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,records,previews,quotaHalt,managerOrder,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.viewerFixture.programs=history;'),handleLinks]);
+     programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,records,previews,quotaHalt,managerOrder,conversationReader,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.viewerFixture.programs=history;'),handleLinks]);
     el('view-programs').click();
      const item=t=>[...pd.querySelectorAll('#sessions-list .session-item, #sessions-pinned .session-item')].find(n=>n.querySelector('.role-word')?.textContent===t);
      await until(()=>(pd=programs.contentDocument)&&fx.programs&&!fx.programs.state.inventoryBusy&&fx.programs.state.inventory.length===3,'Programs inventory');

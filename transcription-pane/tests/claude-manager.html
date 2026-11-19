@@ -10,7 +10,7 @@
   const contentText=content=>typeof content==='string'?content:content.map(part=>part.text).join('');
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html, app, defaults, refineCore, refineSettings, inspector, accountsJS, gptAccountsJS]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','tool-inspector.js','account-switch.js','chatgpt-accounts.js'].map(read));
+    const [html, conversationReader, app, defaults, refineCore, refineSettings, inspector, accountsJS, gptAccountsJS]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'tool-inspector.js', 'account-switch.js', 'chatgpt-accounts.js'].map(read));
     const reading=await read('tool-reading.js');
     const shared=await(await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-record-text.js',base))).text();
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),ref=c=>c.repeat(32),env=x=>({schemaVersion:1,backend:'claude',...x});

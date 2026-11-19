@@ -9,7 +9,7 @@
   const check=(name,passed)=>{rows.push({name,passed:!!passed});if(!passed)throw new Error(name);};
   try {
     const base=new URL('../static/',location.href), read=async name=>(await fetch(new URL(name,base))).text();
-    const [html, app, defaults, refineCore, refineSettings, inspector]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','tool-inspector.js'].map(read));
+    const [html, conversationReader, app, defaults, refineCore, refineSettings, inspector]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'tool-inspector.js'].map(read));
     const reading=await read('tool-reading.js');const refineView=await read('refine-view.js');
     const shared=await(await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-record-text.js',base))).text();
     const mock=`

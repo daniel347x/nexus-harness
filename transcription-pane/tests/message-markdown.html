@@ -7,10 +7,7 @@
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try {
     const base=new URL('../static/',location.href),read=async path=>(await fetch(new URL(path,base))).text();
-    const [html,css,js,marked,purify,renderer,fixture,shared,core]=await Promise.all([
-      'sessions.html','sessions.css','sessions.js','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
-      '../tests/fixtures/message-markdown.md','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
+    const [html, css, conversationReader, js, marked, purify, renderer, fixture, shared, core]=await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'sessions.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', '../tests/fixtures/message-markdown.md', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const mock=`
       window.fixture={requests:[],errors:[],source:${JSON.stringify(fixture)},parses:0};

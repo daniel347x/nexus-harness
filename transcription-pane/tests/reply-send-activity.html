@@ -17,8 +17,8 @@
   const ocRow={id:SID,sessionId:SID,backend:'opencode',kind:'manager',role:'Manager',manager:true,title:'Manager-Session-300',agent:'manager',
     model:'openai/gpt-6.1',createdAt:'2026-11-04T04:00:00Z',busy:false,directory:'/w/manager-sessions'};
   try{
-    const [viewerHtml,viewerJs,seen]=await Promise.all(['sessions.html','sessions.js','seen-latest.js'].map(read));
-    const [desktop,phone,app,m,...libs]=await Promise.all(['index.html','m.html','app.js','m.js','vendor/marked.umd.js','vendor/purify.min.js',
+    const [viewerHtml, conversationReader, viewerJs, seen]=await Promise.all(['sessions.html', 'conversation-reader.js', 'sessions.js', 'seen-latest.js'].map(read));
+    const [desktop, phone, app, m, ...libs]=await Promise.all(['index.html','m.html','app.js','m.js','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','opencode-manager.js','drafts.js','edit-records.js','note-editor.js','reply.js','manager-order.js','status-toast.js'].map(read));
     async function page(device,backend='claude'){
       document.getElementById('pane')?.remove();const isPhone=device==='phone';

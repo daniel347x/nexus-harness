@@ -6,7 +6,7 @@
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html, app, defaults, refineCore, refineSettings, inspector, historyHTML, historyJS, historyCSS]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','tool-inspector.js','sessions.html','sessions.js','sessions.css'].map(read));
+    const [html, conversationReader, app, defaults, refineCore, refineSettings, inspector, historyHTML, historyJS, historyCSS]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'tool-inspector.js', 'sessions.html', 'sessions.js', 'sessions.css'].map(read));
     const reading=await read('tool-reading.js');const refineView=await read('refine-view.js');
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));

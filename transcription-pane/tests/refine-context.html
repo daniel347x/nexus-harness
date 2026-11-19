@@ -9,7 +9,7 @@
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   try {
     const base = new URL('../static/', location.href), read = async name => (await fetch(new URL(name, base))).text();
-    const [html, app, defaults, refineCore, refineSettings] = await Promise.all(['index.html', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js'].map(read));
+    const [html, conversationReader, app, defaults, refineCore, refineSettings] = await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js'].map(read));
     const mock = `
       window.fixture = {errors:[], requests:[], copies:[], deferProvider:false, pending:null};
       addEventListener('error', e => fixture.errors.push(e.message));
