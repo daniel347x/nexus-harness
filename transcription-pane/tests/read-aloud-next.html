@@ -169,10 +169,10 @@
         if(url.startsWith('/api/claude/sessions'))return reply(env({sessions:[fixture.M],hasMore:false,status:'complete'}));
         if(url.startsWith('/api/claude/state'))return reply(env({...who,capabilities:c.capabilities,lifecycle:'live',liveState:{native_session_state:'idle',primary_turn_open:false,background_tasks:{}}}));
         if(url.startsWith('/api/claude/events')){
-          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100);
+          const at=q.cursor?Number(q.cursor.split('-')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100);
           const end=Math.min(E.length,at+100),more=end<E.length;
           return reply(env({...who,sessionRef:c.sessionRef,scopeRef:c.scopes[0].scopeRef,fileEpoch:'epoch',events:E.slice(at,end).map(e=>JSON.parse(JSON.stringify(e))),eventUpdates:[],
-            status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end}));
+            status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward-'+end:null,deltaCursor:'delta-'+end}));
         }
         throw new Error('No real transport permitted: '+url);
       };

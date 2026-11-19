@@ -44,10 +44,10 @@
         else if(url.startsWith('/api/claude/events')){
           if(q.sessionRef!==A.sessionRef||q.scopeRef!==A.scopes[0].scopeRef)throw new Error('wrong conversation');
           // No position: the newest page. fromSeq: from that row. A cursor (forward or delta): on from its position.
-          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,fixture.total-100);
+          const at=q.cursor?Number(q.cursor.split('-')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,fixture.total-100);
           const {events,end}=fixture.page(at,q.cursor||q.fromSeq!==undefined?100:fixture.total-at),more=end<fixture.total;
           data=env({...who,sessionRef:A.sessionRef,scopeRef:A.scopes[0].scopeRef,fileEpoch:'epoch',events,eventUpdates:[],status:'complete',hasMore:more,rowsAhead:more,
-            nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end});
+            nextCursor:more?'forward-'+end:null,deltaCursor:'delta-'+end});
         }else throw new Error('No real transport permitted: '+url);
         return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
       };
@@ -137,9 +137,9 @@
       reads().slice(before).some(u=>/fromSeq=100\b/.test(u))&&same(resident(),visible(0,199))&&chat().start);
     for(let i=0;i<10&&chat().start;i++)await touchTo(conv.scrollHeight);
     check('scrolling on reaches the newest row: the whole conversation 0–450 on screen, and the view is the live tail again (⤒ First released)',
-      same(resident(),visible(0,450))&&!chat().start&&chat().delta==='delta:451'&&el('first').getAttribute('aria-pressed')==='false');
+      same(resident(),visible(0,450))&&!chat().start&&chat().delta==='delta-451'&&el('first').getAttribute('aria-pressed')==='false');
     phoneFixture.total=453;before=reads().length;await until(()=>resident().at(-1)===452&&settled(),'joined delta');
-    check('the joined view reads on by its delta: new rows arrive at the end',reads().slice(before).some(u=>u.includes('cursor=delta%3A451')));
+    check('the joined view reads on by its delta: new rows arrive at the end',reads().slice(before).some(u=>u.includes('cursor=delta-451')));
 
     // A turn opened from View whose row is loaded (the whole conversation, read down from ⤒ First): scrolled to in place.
     before=reads().length;was=chat();
