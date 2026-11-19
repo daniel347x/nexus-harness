@@ -512,8 +512,8 @@ and the unchanged program-header **☆/★** keep that whole unit in the live un
 limit or expiry; it is distinct from the selected Manager's placement at the top.
 In the whole-tree live view, a **program header's ★** also puts it in **Favorite programs**,
 the expandable section directly below **Running now**, above Manager Sessions and the other homes,
-on desktop and phone Programs. It is one flat list: full programs first, then quick programs, each
-in its home order, with every favorite shown (no Show more). The ★ store's program key (`SessionPins`, read and written
+on desktop and phone Programs. It is one flat list: most recent activity first, full and quick
+programs together, a time not known below the ones that have one, with every favorite shown (no Show more). The ★ store's program key (`SessionPins`, read and written
 by the page through the marks layer's `stars` kind) is the only favorite store; session, worker and helper stars keep their existing meaning and never
 add favorites here. Every new program is starred automatically at birth: `oc.sh quick` stars its root
 as soon as its AP-ID is assigned (fork, fresh or scouted, forklifted or not); a full program's first
@@ -526,8 +526,8 @@ other per-favorite fields. While off, the full entry is remembered under `retain
 in that same JSON file, not in active `pins`: no favorite, Cards membership,
 live-list star inclusion or history-trim protection. Session stars and the separate
 visual 📌 store keep deleting outright.
-A running favorite's full tree stays in Running now, with its yellow stub at
-the top of Favorite programs; an idle favorite's full tree is in Favorite programs. Both leave a
+A running favorite's full tree stays in Running now, with its yellow stub in Favorite programs
+in that same activity order, not forced above a more recently active favorite; an idle favorite's full tree is in Favorite programs. Both leave a
 yellow stub at home in their newest-created position (starred programs do not get the live-first
 boost there); an idle stub says **in Favorite programs**. Home paging still applies to positional
 stubs. Unstar returns the program to the ordinary home/Running now rule. Favorite programs remembers

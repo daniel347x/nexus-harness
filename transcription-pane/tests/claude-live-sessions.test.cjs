@@ -1051,11 +1051,11 @@ for(const sidebarOnly of [false,true])test(`Favorite programs placement, order, 
   const group=kind=>f.el('sessions-list').children.find(g=>g.dataset.group==='programs:'+kind);
   const keys=kind=>group(kind).children.filter(n=>n.className==='program' || n.className==='session-stub').map(n=>n.className==='program'?n.children[0].dataset.anchor:n.dataset.anchor.replace('stub:programs:favorite:','').replace('stub:',''));
   assert.deepEqual(f.el('sessions-list').children.slice(0,2).map(g=>g.dataset.group),['programs:running','programs:favorite']);
-  assert.equal(headingLabel(group('favorite').children[0]),'Favorite programs');assert.match(group('favorite').children[0].title,/full programs first.*quick programs/i);
-  assert.deepEqual(keys('favorite'),['p:FAVRUN','p:FAVQRN','p:FAVNEW','p:FAVOLD','p:FAVQN1','p:FAVQO1'],'running stubs first, then full before quick in home order');
+  assert.equal(headingLabel(group('favorite').children[0]),'Favorite programs');assert.match(group('favorite').children[0].title,/most recent activity/i);
+  assert.deepEqual(keys('favorite'),['p:FAVQRN','p:FAVQN1','p:FAVQO1','p:FAVNEW','p:FAVOLD','p:FAVRUN'],'no activity evidence: newest creation, not kind or a running stub first');
   assert.deepEqual(keys('full'),['p:PLAIN2','p:PLAIN1','p:FAVNEW','p:FAVOLD','p:FAVRUN'],'starred live/running home stubs keep chronology, unstarred live keeps its boost');
   assert.deepEqual(keys('quick'),['p:FAVQRN','p:FAVQN1','p:FAVQO1']);
-  assert.deepEqual(find(group('favorite'),'program').map(p=>p.children[0].dataset.anchor),['p:FAVNEW','p:FAVOLD','p:FAVQN1','p:FAVQO1']);
+  assert.deepEqual(find(group('favorite'),'program').map(p=>p.children[0].dataset.anchor),['p:FAVQN1','p:FAVQO1','p:FAVNEW','p:FAVOLD']);
   assert.deepEqual(find(group('running'),'program').map(p=>p.children[0].dataset.anchor),['p:FAVQRN','p:FAVRUN']);
   assert.ok(find(group('favorite'),'session-stub').every(n=>n.textContent.endsWith(' · shown at top')));
   assert.equal(find(group('full'),'session-stub').filter(n=>n.textContent.endsWith(' · in Favorite programs')).length,2);
@@ -1071,6 +1071,67 @@ for(const sidebarOnly of [false,true])test(`Favorite programs placement, order, 
   assert.ok(find(group('full'),'program').some(p=>p.children[0].dataset.anchor==='p:FAVNEW'));
   assert.deepEqual(f.pinRequests.filter(([,o])=>o?.method==='POST').map(([,o])=>JSON.parse(o.body).key),['program:FAVRUN','program:FAVNEW']);
   f.el('sessions-role').value='conductor';f.el('sessions-role').onchange();assert.equal(group('favorite'),undefined,'role views retain their existing flattened placement');
+});
+
+for(const sidebarOnly of [false,true])test(`Favorite programs order by activity across full, quick and stubs, and Last keeps host activity on ${sidebarOnly?'phone':'desktop'}`,async()=>{
+  const now=Date.parse('2026-11-19T21:00:00Z'),atIso=iso=>Date.parse(iso)/1000;
+  const turn=(first,last)=>({status:'complete',records:1,models:['claude-opus-5-5'],levels:['high'],modelsComplete:true,levelsComplete:true,firstAt:first,lastAt:last});
+  const hostAt=atIso('2026-11-19T20:57:00Z'),tied=atIso('2026-11-19T18:00:00Z'),oldAt=atIso('2026-11-01T16:00:00Z'),runAt=atIso('2026-10-01T16:00:00Z'),start=atIso('2026-11-19T15:00:00Z');
+  const oldFull=cond(901,'OLDFL1',1,{lineage:{quickProgram:false},createdAt:9000,lifecycle:'ended',turnFacts:turn(1000,oldAt)});
+  const newQuick=cond(902,'NEWQK1',1,{createdAt:1000,lifecycle:'ended',turnFacts:turn(1100,tied)});
+  const oldRun=cond(903,'OLDRUN',1,{lineage:{quickProgram:false},createdAt:10000,lifecycle:'live',state:'ready',liveState:{primary_turn_open:true,last_activity_at:runAt},turnFacts:turn(1200,runAt)});
+  const hostOnly=cond(904,'HOST01',1,{createdAt:start,lifecycle:'ended',liveState:{last_activity_at:hostAt}});
+  const unknown=cond(905,'UNKN01',1,{lineage:{quickProgram:false},createdAt:9500,lifecycle:'ended'});
+  const tieNew=cond(906,'TIE002',1,{createdAt:7000,lifecycle:'ended',turnFacts:turn(1000,tied)});
+  const tieOld=cond(907,'TIE001',1,{lineage:{quickProgram:false},createdAt:4000,lifecycle:'ended',turnFacts:turn(1000,tied)});
+  const cores=['OLDFL1','NEWQK1','OLDRUN','HOST01','UNKN01','TIE002','TIE001'];
+  const f=fixture(sessionsOf(oldFull,newQuick,oldRun,hostOnly,unknown,tieNew,tieOld),{sidebarOnly,opencode:()=>ocEnv([]),
+    pins:()=>({schemaVersion:1,pins:Object.fromEntries(cores.map(core=>['program:'+core,{pinned_at:1}]))}),
+    showcase:()=>({schemaVersion:1,showcase:{'program:OLDFL1':{pinned_at:1}}})});
+  f.setNow(now);await f.api.list();await f.api.ocList();await f.api.loadStars();await f.api.loadShowcase();await f.flush();
+  const favorite=f.el('sessions-list').children.find(g=>g.dataset.group==='programs:favorite');
+  const keys=favorite.children.filter(n=>n.className==='program' || n.className==='session-stub').map(n=>n.className==='program'?n.children[0].dataset.anchor:n.dataset.anchor.replace('stub:programs:favorite:','').replace('stub:',''));
+  assert.match(favorite.children[0].title,/most recent activity/i);
+  assert.doesNotMatch(favorite.children[0].title,/full programs first/i);
+  assert.deepEqual(keys,['p:HOST01','p:TIE002','p:TIE001','p:NEWQK1','p:OLDFL1','p:OLDRUN','p:UNKN01'],'activity, then creation, unknown last; kind and running stubs do not lead');
+  const stubText=anchor=>favorite.children.find(n=>n.className==='session-stub' && n.dataset.anchor.endsWith(anchor))?.textContent;
+  assert.equal(stubText('p:OLDFL1'),'↑ Pane round 7: programs · shown in Pinned');
+  assert.equal(stubText('p:OLDRUN'),'↑ Pane round 7: programs · shown at top');
+  assert.equal(f.api.state.placed.get('p:OLDRUN'),'running');
+  assert.ok(find(f.el('sessions-list').children.find(g=>g.dataset.group==='programs:running'),'program').some(p=>p.children[0].dataset.anchor==='p:OLDRUN'));
+  assert.equal(f.api.state.placed.get('p:OLDFL1'),'showcase','a pin still places the full row in Pinned');
+  const meta=core=>find(f.el('sessions-list'),'program-meta').find(n=>n.textContent.includes('[ap:'+core+']'));
+  const hostTimes=find(meta('HOST01'),'session-times')[0];
+  assert.equal(hostTimes.textContent,'(first 2026-11-19 10:00 ET · last 2026-11-19 15:57 ET)');
+  assert.match(hostTimes.title,/host last_activity_at/);
+  assert.equal(find(meta('HOST01').parentNode,'program-duration-label')[0].textContent,'—','host activity does not invent a turn duration');
+  assert.match(find(meta('UNKN01'),'session-times')[0].textContent,/last —/,'a creation stamp is not Last activity');
+  assert.equal(f.api.state.tree.programs.find(p=>p.core==='UNKN01').facts.activityAt,null);
+  assert.notEqual(f.api.state.tree.programs.find(p=>p.core==='HOST01').facts.activityAt,now/1000);
+});
+
+test('programFacts Last uses host or sibling activity and never a seal, now, or a missing endpoint',()=>{
+  const f=fixture(),now=Date.parse('2026-11-19T21:00:00Z'),atIso=iso=>Date.parse(iso)/1000;
+  f.setNow(now);
+  const start=atIso('2026-11-19T15:00:00Z'),complete=atIso('2026-11-19T16:00:00Z'),host=atIso('2026-11-19T20:57:00Z');
+  const facts=(first,last,status='complete')=>({status,records:1,models:['claude-opus-5-5'],levels:['high'],modelsComplete:status==='complete',levelsComplete:status==='complete',firstAt:first,...(last?{lastAt:last}:{})});
+  let p=f.api.lineageTree([cond(910,'HOST01',1,{createdAt:start,lifecycle:'ended',liveState:{last_activity_at:host}})]).programs[0];
+  assert.equal(p.facts.activityAt,host);assert.equal(p.facts.activityExact,false);assert.equal(p.facts.lastAt,null);assert.equal(p.facts.duration,null);
+  assert.match(p.facts.basis,/host last_activity_at/);assert.match(p.facts.basis,/never the seal or the current time/i);
+  p=f.api.lineageTree([cond(911,'MIX001',1,{createdAt:start,turnFacts:facts(start,complete)}),seat(912,{program:'MIX001',kind:'seat',conductorN:1},{createdAt:null,turnFacts:undefined})]).programs[0];
+  assert.equal(p.facts.activityAt,complete,'a member with no endpoint does not erase the known end');assert.equal(p.facts.lastAt,null);assert.equal(p.facts.duration,null);
+  p=f.api.lineageTree([cond(913,'SCAN01',1,{createdAt:start,turnFacts:facts(start,complete)}),
+    seat(914,{program:'SCAN01',kind:'seat',conductorN:1},{createdAt:start+10,turnFacts:facts(start+10,null,'scanning'),liveState:{last_activity_at:host}})]).programs[0];
+  assert.equal(p.facts.activityAt,host);assert.equal(p.facts.activityExact,false);assert.equal(p.facts.lastAt,null);assert.equal(p.facts.duration,null);
+  assert.match(p.facts.basis,/still being read/);
+  p=f.api.lineageTree([cond(915,'EXACT1',1,{createdAt:start,turnFacts:facts(start,complete)})]).programs[0];
+  assert.equal(p.facts.activityAt,complete);assert.equal(p.facts.lastAt,complete);assert.equal(p.facts.activityExact,true);assert.equal(p.facts.duration,complete-start);
+  p=f.api.lineageTree([cond(916,'UNKN01',1,{createdAt:start,lifecycle:'ended'})]).programs[0];
+  assert.equal(p.facts.activityAt,null);assert.equal(p.facts.lastAt,null);assert.notEqual(p.facts.activityAt,now/1000);
+  const oc=ocRow('mixoc',{program:'MIXOC2',createdAt:start});
+  p=f.api.lineageTree([cond(917,'MIXOC2',1,{createdAt:start,turnFacts:facts(start,complete)})],[oc]).programs[0];
+  assert.equal(p.facts.lastAt,null,'an OpenCode row with no stamp still keeps the turn-ledger end unknown');
+  assert.equal(p.facts.activityAt,complete,'that missing stamp does not erase the Claude end');assert.equal(p.facts.duration,null);
 });
 
 for(const sidebarOnly of [false,true])test(`Favorite programs unpaged, section persistence and fold controls on ${sidebarOnly?'phone':'desktop'}`,async()=>{
@@ -1771,8 +1832,10 @@ test('Dan: a program row shows its sessions\' earliest first and latest last tur
   const meta=core=>find(f.el('sessions-list'),'program-meta').find(n=>n.textContent.includes('[ap:'+core+']'));
    assert.deepEqual(meta('TIMES1').children.map(n=>n.className),['meta-status',undefined,'session-times'],'the facts, then the times: each its own wrap unit');
    assert.ok(meta('TIMES1').classList.contains('meta-times'));
-   assert.equal(find(meta('TIMES1'),'session-times')[0].textContent,'(first 2026-10-08 21:14 ET · last —)','a member still being read leaves the end unknown');
-   assert.match(find(meta('TIMES1'),'session-times')[0].title,/^First: Thu Oct 8, 9:14 PM ET\nlast turn: unknown \(1 transcript still being read\)\nThe earliest first turn and the latest turn across its listed sessions/);
+   assert.equal(find(meta('TIMES1'),'session-times')[0].textContent,'(first 2026-10-08 21:14 ET · last 2026-10-12 11:00 ET)','a member still being read does not erase the known end');
+   assert.match(find(meta('TIMES1'),'session-times')[0].title,/^First: Thu Oct 8, 9:14 PM ET\nLast: Mon Oct 12, 11:00 AM ET\nThe earliest first turn and the latest activity across its listed sessions/);
+    assert.match(find(meta('TIMES1'),'session-times')[0].title,/still being read/);
+    assert.equal(find(meta('TIMES1').parentNode,'program-duration-label')[0].textContent,'—','a missing turn end still leaves duration unknown');
    assert.equal(find(meta('TIMES2'),'session-times').length,0,'nothing known: no placeholder');assert.ok(!meta('TIMES2').classList.contains('meta-times'));
   // The transcript is read: the next refresh fills the end in, the latest across the program.
   s={...s,turnFacts:facts(at('2026-10-10T12:00:00Z'),at('2026-10-19T03:52:40Z'))};rows=[c,s,bare];await f.api.list();
@@ -1998,7 +2061,7 @@ test('U9.unknown: a scanning Claude member never creates a falsely short duratio
   const scanning=seat(301,{program:'U9SCAN',kind:'seat',conductorN:1},{createdAt:first+10,turnFacts:u9Facts(first+10,null,'scanning'),liveState:{last_activity_at:first+20}});
   const f=fixture(sessionsOf(c,scanning));f.setNow(Date.parse('2026-10-17T16:00:00Z'));await f.api.list();
   let p=f.api.state.tree.programs[0];assert.ok(p.facts);assert.equal(p.facts.firstAt,first);assert.equal(p.facts.lastAt,null);assert.equal(p.facts.duration,null);assert.equal(p.facts.durationFraction,0);
-  const head=()=>find(f.el('sessions-list'),'program-head')[0];assert.equal(find(head(),'program-meter-duration')[0].textContent,'—');assert.match(head().title,/^First: .*\nlast turn: unknown \(1 transcript still being read\)\n/);assert.match(find(head(),'program-meter-duration')[0].title,/still being read/);
+  const head=()=>find(f.el('sessions-list'),'program-head')[0];assert.equal(find(head(),'program-meter-duration')[0].textContent,'—');assert.match(head().title,/^First: Thu Oct 15, 7:02 PM ET\nLast: Thu Oct 15, 7:04 PM ET\n/,'the complete member\'s turn is Last; the scan does not erase it');assert.match(find(head(),'program-meter-duration')[0].title,/still being read/);
   scanning.turnFacts=u9Facts(first+10,first+172800);f.api.state.inventory=[c,scanning];const reads=f.requests.length;f.api.inventory();p=f.api.state.tree.programs[0];
   assert.equal(p.facts.duration,172800);assert.equal(find(head(),'program-meter-duration')[0].textContent,'2d');assert.equal(f.requests.length,reads);
 });

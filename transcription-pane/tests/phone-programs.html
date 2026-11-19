@@ -1003,27 +1003,26 @@
     const favPins={'program:FAVF01':{pinned_at:1},'program:FAVF02':{pinned_at:2},'program:FAVQ01':{pinned_at:3},'program:FAVQ02':{pinned_at:4},'program:FAVR01':{pinned_at:5},'program:FAVR02':{pinned_at:6}};
     Object.assign(fx.pins,favPins);
     fx.extra.push(
-      favSeat(51,'FAVF01','Favorite full newer',false,6000,{lifecycle:'ended'}),
-      favSeat(52,'FAVF02','Favorite full older live',false,5000,{liveState:{primary_turn_open:false}}),
+      favSeat(51,'FAVF01','Favorite full newer',false,6000,{lifecycle:'ended',turnFacts:{status:'complete',records:1,models:[],levels:[],modelsComplete:false,levelsComplete:false,firstAt:1000,lastAt:3000}}),
+      favSeat(52,'FAVF02','Favorite full older live',false,5000,{liveState:{primary_turn_open:false},turnFacts:{status:'complete',records:1,models:[],levels:[],modelsComplete:false,levelsComplete:false,firstAt:1000,lastAt:4000}}),
       favSeat(53,'FAVL01','Favorite live unstarred',false,4000,{liveState:{primary_turn_open:false}}),
-      favSeat(54,'FAVQ01','Favorite quick newer',true,7000,{lifecycle:'ended'}),
-      favSeat(55,'FAVQ02','Favorite quick older',true,5500,{lifecycle:'ended'}),
-      favSeat(56,'FAVR01','Favorite running full',false,8000,{liveState:{primary_turn_open:true}}),
-      favSeat(57,'FAVR02','Favorite running quick',true,8100,{liveState:{primary_turn_open:true}}));
+      favSeat(54,'FAVQ01','Favorite quick newer',true,7000,{lifecycle:'ended',turnFacts:{status:'complete',records:1,models:[],levels:[],modelsComplete:false,levelsComplete:false,firstAt:1000,lastAt:9000}}),
+      favSeat(55,'FAVQ02','Favorite quick older',true,5500,{lifecycle:'ended',turnFacts:{status:'complete',records:1,models:[],levels:[],modelsComplete:false,levelsComplete:false,firstAt:1000,lastAt:8000}}),
+      favSeat(56,'FAVR01','Favorite running full',false,8000,{liveState:{primary_turn_open:true},turnFacts:{status:'complete',records:1,models:[],levels:[],modelsComplete:false,levelsComplete:false,firstAt:1000,lastAt:5000}}),
+      favSeat(57,'FAVR02','Favorite running quick',true,8100,{liveState:{primary_turn_open:true,last_activity_at:1000}}));
     await redraw(()=>!!groupOf('Full programs')&&!!groupOf('Quick programs'));
     await fx.history.loadStars();fx.history.inventory(true);await sleep(30);
     // Full programs arrived only in this fixture phase; browse their newly folded home for the stub checks.
     if(groupOf('Full programs').querySelector('.section-toggle').getAttribute('aria-expanded')==='false')groupOf('Full programs').querySelector('h3').click();
     const favPhoneHead=favHeading(),favPhoneItems=favItemsIn(favGroup()).map(n=>(n.classList.contains('program')?'full:':'stub:')+favNameOf(n)).join('|'),favPhoneRun=favTitlesIn(groupOf('Running now')).join(',');
-    check('Favorite programs: running favorites keep their full row only in Running now and lead as plain yellow stubs, full then quick ['+favPhoneHead+' · '+favPhoneItems+' · running: '+favPhoneRun+']',
+    check('Favorite programs: running favorites keep their full row only in Running now; yellow stubs follow activity ['+favPhoneHead+' · '+favPhoneItems+' · running: '+favPhoneRun+']',
       favHeading()==='Favorite programs · 6 programs'&&
       favTitlesIn(groupOf('Running now')).includes('Favorite running full')&&favTitlesIn(groupOf('Running now')).includes('Favorite running quick')&&
       !favTitlesIn(favGroup()).includes('Favorite running full')&&!favTitlesIn(favGroup()).includes('Favorite running quick')&&
-      favItemsIn(favGroup())[0]?.classList.contains('session-stub')&&favItemsIn(favGroup())[0].textContent==='↑ Favorite running full · shown at top'&&
-      favItemsIn(favGroup())[1]?.classList.contains('session-stub')&&favItemsIn(favGroup())[1].textContent==='↑ Favorite running quick · shown at top'&&
-      favItemsIn(favGroup())[0].children.length===0&&favItemsIn(favGroup())[1].children.length===0&&favItemsIn(favGroup()).slice(2).every(n=>n.classList.contains('program')));
-    check('Favorite programs: one flat list, full programs before quick, each kind newest-created first',
-      favItemsIn(favGroup()).slice(2).map(favNameOf).join('|')==='Favorite full newer|Favorite full older live|Favorite quick newer|Favorite quick older');
+      favItemsIn(favGroup()).filter(n=>n.classList.contains('session-stub')).map(n=>n.textContent).join('|')==='↑ Favorite running full · shown at top|↑ Favorite running quick · shown at top'&&
+      favItemsIn(favGroup()).filter(n=>n.classList.contains('session-stub')).every(n=>n.children.length===0));
+    check('Favorite programs: one flat list by latest activity, full and quick together, an old running stub below newer work',
+      favItemsIn(favGroup()).map(favNameOf).join('|')==='Favorite quick newer|Favorite quick older|Favorite running full|Favorite full older live|Favorite full newer|Favorite running quick');
     check('Favorite programs: an idle starred program is drawn fully in Favorite programs and leaves the stub at home that says where it is',
       !favTitlesIn(groupOf('Full programs')).includes('Favorite full newer')&&
       favStubsIn(groupOf('Full programs')).includes('↑ Favorite full newer · in Favorite programs')&&

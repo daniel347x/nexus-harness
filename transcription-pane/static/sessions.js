@@ -597,7 +597,7 @@
     //   id=opc-pane@rowTimes,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The "(first 2026-10-08 21:14 ET · last 2026-10-18 23:52 ET)" parenthetical in Eastern time: on a session row's status line right of its models (its own first and latest turn), and on a program row's meta line (its sessions' earliest start and latest end, from programFacts); an end not known yet reads "—"; nothing at all while neither is known. Wraps only between its two halves, so a narrow list moves it down instead of cutting the models or a time.,
+    //   comment=The "(first 2026-10-08 21:14 ET · last 2026-10-18 23:52 ET)" parenthetical in Eastern time: on a session row's status line right of its models (its own first and latest turn), and on a program row's meta line (earliest start and latest activity from programFacts, a disclosed host or stamp fallback when the turn ledger is missing); an end not known yet reads "—"; nothing at all while neither is known. Wraps only between its two halves, so a narrow list moves it down instead of cutting the models or a time.,
     // ]
     function rowTimes(firstAt,lastAt,hover,basis='Its own first and latest turn (a prompt, answer, tool call or result), Eastern time') {
       const first=easternStamp(firstAt),last=easternStamp(lastAt);
@@ -2019,11 +2019,11 @@
     //   id=opc-pane@programFacts,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One fresh program aggregate from listed members only: honest Claude/OpenCode endpoints (the program row's first/last parenthetical and hover), the name's fade by days since the program's last activity (any member's latest known moment: host activity, last turn, else its start) over the host-reported list window, first-turn age for the age cell, and a square-root duration scale capped at four days. Unknown endpoints stay unknown; no reads or carried state.,
+    //   comment=One fresh program aggregate from listed members only: honest Claude/OpenCode turn endpoints for duration, and one activity time for the Last parenthetical and Favorite recency (completed turn, else host last_activity_at, else an OpenCode updated/idle stamp). A missing scan or one absent endpoint does not erase the others; unknown means no evidence. The name fades by days since any member's latest known moment over the host-reported list window. No reads or carried state.,
     // ]
     function programFacts(members,now,listWindowDays) {
       const stamp=v=>typeof v==='number' && Number.isFinite(v) && v>0 && Number.isFinite(new Date(v*1000).getTime())?v:null;
-      let first=Infinity,last=-Infinity,active=-Infinity,missingStarts=0,missingEnds=0,scanning=0,claude=0,createdStarts=0,opencode=0;
+      let first=Infinity,last=-Infinity,active=-Infinity,activity=-Infinity,activityExact=true,hostFallbacks=0,estimateFallbacks=0,missingStarts=0,missingEnds=0,scanning=0,claude=0,createdStarts=0,opencode=0;
       for(const {backend,row} of members) {
         let start,end,seen=null;
         if(backend==='claude') {
@@ -2037,6 +2037,28 @@
           const ends=[stamp(row.updatedAt),stamp(row.idleAt)].filter(v=>v!==null);
           end=ends.length?Math.max(...ends):null;
         }
+        // Last and Favorite recency: latest real activity, never a start, a seal or now. A missing
+        // turn scan does not erase host last_activity_at, and one member without an endpoint does
+        // not erase the others. An inverted stamp is not an end. OpenCode updated/idle stay estimates.
+        const usable=v=>v!==null && !(start!==null && v<start);
+        const ocTurn=backend==='opencode' && row.turnFacts?.status==='complete'?stamp(row.turnFacts.lastAt):null;
+        let memberAt=null,memberExact=false,memberSource=null;
+        if(backend==='claude') {
+          if(usable(end) && (seen===null || end>=seen)){memberAt=end;memberExact=true;memberSource='turn';}
+          else if(seen!==null){memberAt=seen;memberExact=false;memberSource='host';}
+          else if(usable(end)){memberAt=end;memberExact=true;memberSource='turn';}
+        } else {
+          const turn=usable(ocTurn)?ocTurn:null,estimate=usable(end)?end:null;
+          if(turn!==null && (estimate===null || turn>=estimate)){memberAt=turn;memberExact=true;memberSource='turn';}
+          else if(estimate!==null){memberAt=estimate;memberExact=false;memberSource='estimate';}
+          else if(turn!==null){memberAt=turn;memberExact=true;memberSource='turn';}
+        }
+        if(memberAt!==null) {
+          if(memberAt>activity){activity=memberAt;activityExact=memberExact;}
+          else if(memberAt===activity && !memberExact)activityExact=false;
+          if(memberSource==='host')hostFallbacks++;
+          if(memberSource==='estimate')estimateFallbacks++;
+        }
         // The name's clock: this member's latest known moment (its host activity, its latest turn, else its start).
         const moments=[seen,end,start].filter(v=>v!==null);if(moments.length)active=Math.max(active,...moments);
         // Missing starts/ends cannot be silently omitted from a min/max across the whole program.
@@ -2044,7 +2066,8 @@
         if(end!==null && start!==null && end<start)end=null;
         if(end===null)missingEnds++;else last=Math.max(last,end);
       }
-      const firstAt=missingStarts?null:first,lastAt=missingEnds?null:last;
+      const firstAt=missingStarts?null:first,lastAt=missingEnds?null:last,activityAt=activity===-Infinity?null:activity;
+      if(activityAt===null)activityExact=false;
       const duration=firstAt!==null && lastAt!==null?lastAt-firstAt:null;
       // The existing 18px track: at least 2px when known, square-root growth through four days.
       const durationFraction=duration===null?0:Math.max(1/9,Math.sqrt(Math.min(duration,4*86400)/(4*86400)));
@@ -2063,8 +2086,14 @@
       const basis=[claude?'Claude Code: own first/latest turn ledger'+(createdStarts?'; creation stamp used for '+createdStarts+' missing first turn'+(createdStarts===1?'':'s')+' (estimate)':'')+'; an unread or missing end stays unknown.':null,
         opencode?'OpenCode: session creation to max(updated, idle) stamps — estimates of turns, not exact message times.':null,
         missingStarts?missingStarts+' member start(s) unknown.':null,missingEnds?missingEnds+' member end(s) '+why+'.':null,
-        'Listed sessions only; duration ends at latest turn, never the seal or the current time.'].filter(Boolean).join('\n');
-      return {firstAt,lastAt,duration,durationFraction,durationLabel,ageDays,ageLabel,ageBucket,activeAt,activeDays,nameFade,why,basis};
+        'Listed sessions only; duration ends at latest turn, never the seal or the current time.',
+        activityAt===null?'Last activity unknown: no completed turn, host last_activity_at or session stamp.':
+          (activityExact && !hostFallbacks && !estimateFallbacks?'Last activity is a completed turn ledger.':
+            'Last activity'+(activityExact?' includes a completed turn;':' is not only a completed turn ledger:')+
+            (hostFallbacks?' '+hostFallbacks+' host last_activity_at'+(hostFallbacks===1?' stamp':' stamps')+' where a turn ledger was missing or older.':'')+
+            (estimateFallbacks?' '+estimateFallbacks+' OpenCode updated/idle stamp'+(estimateFallbacks===1?'':'s')+' (estimates).':'')+
+            ' Never a seal time or the current time.')].filter(Boolean).join('\n');
+      return {firstAt,lastAt,duration,durationFraction,durationLabel,ageDays,ageLabel,ageBucket,activeAt,activeDays,nameFade,activityAt,activityExact,why,basis};
     }
 
     // @beacon[
@@ -3796,7 +3825,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with collapsed fresh-view defaults and shared family order, filters, marks, anchors and detail lanes. The live Running filter shows only the existing Running now group, with the same placements and folds. An open actions menu holds background replacements even during its opening click: a viewport-fitted body portal can cause pointerleave before the click's list hint clears. Explicit actions and History authority stay unchanged.,
+    //   comment=Rebuild shared sidebar trees with collapsed fresh-view defaults and shared family order, filters, marks, anchors and detail lanes. Favorite programs order by latest activity, full and quick together, unknown below; other sections keep their placement. The live Running filter shows only the existing Running now group, with the same placements and folds. An open actions menu holds background replacements even during its opening click: a viewport-fitted body portal can cause pointerleave before the click's list hint clears. Explicit actions and History authority stay unchanged.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -3850,7 +3879,7 @@
         title:'Visually pinned entries, running or quiet, all listed here without Show more. 📌 unpins; ★ favorites and 📇 cards are independent.'}:kind==='running'?{key:'programs:running',label:'Running now',programs:true,
         title:'Everything active now: programs, Manager Sessions and other sessions with something busy (the yellow spinner) or waiting, in them or under them. Each keeps a dim stub at its usual place.'}:
         kind==='favorite'?{key:'programs:favorite',label:'Favorite programs',programs:true,
-        title:'Programs starred with ★: full programs first, then quick programs, each in home order. Running programs stay in Running now, with yellow stubs here at the top. Every favorite is listed, without Show more; session stars do not add favorites.'}:
+        title:'Programs starred with ★, most recent activity first, full and quick together; a time not known sits below. Running programs stay in Running now, with yellow stubs here in that same order. Every favorite is listed, without Show more; session stars do not add favorites.'}:
         {key:'programs:'+kind,label:kind==='quick'?'Quick programs':'Full programs',programs:true,
         title:(kind==='quick'?'Quick programs (Conductor-based)':'Full programs')+': each program → its Conductor sessions by number → the seats each one started → their helpers, Claude Code and OpenCode together. A session whose parent is not listed sits one level higher, with a note.'};
       // A group holds programs (program groups) and entries, backend-neutral: a flat root row
@@ -4125,7 +4154,7 @@
       //   id=opc-pane@programBlock,
       //   slice_labels=opc-pane,opc-history,
       //   kind=ast,
-      //   comment=One desktop/phone program row: stored title (its brightness by days since the last activity, programFacts; a program busy or waiting now is active today) meters shared folds and show-starred plus a small independent bookmark mark and menu toggle in both sources, and its seal control (⋯ Seal/Unseal live only; the 🔒 line below the head, with the status word in a seal filter). History retains read-only cards and the 🔒 marker and hides program stars/showcase and seal presses; live placement is unchanged.,
+      //   comment=One desktop/phone program row: stored title (its brightness by days since the last activity, programFacts; a program busy or waiting now is active today), Last from that same activity evidence rather than only a complete turn ledger, meters, shared folds and show-starred plus a small independent bookmark mark and menu toggle in both sources, and its seal control (⋯ Seal/Unseal live only; the 🔒 line below the head, with the status word in a seal filter). History retains read-only cards and the 🔒 marker and hides program stars/showcase and seal presses; live placement is unchanged.,
       // ]
       function programBlock(p,groupKey) {
         const entry={...p,groupKey},runs=folds.get(p.key),keys=programKeys(p,runs);
@@ -4183,10 +4212,10 @@
         title.append(overflowMenu(rare,'Program actions','program-menu'));
         // The meta line, then the program's first and latest turn as on a session row: the hover's own
         // facts (no read), so it fills in on the refresh that completes them and is absent while neither is known.
-        const meta=element('span',undefined,'program-meta'),hover=turnTimes(facts.firstAt,facts.lastAt,facts.why);
+        const meta=element('span',undefined,'program-meta'),hover=turnTimes(facts.firstAt,facts.activityAt,facts.why);
         meta.append(element('span',['[ap:'+p.core+']',p.managerSession?'from Manager-Session-'+p.managerSession:null,p.count+' session'+(p.count===1?'':'s'),p.conductorListed?null:'Conductor not listed'].filter(Boolean).join(' · '),'meta-status'));
         const liveMark=alsoLive('program:'+p.core);if(liveMark)meta.append(liveMark);
-        const times=rowTimes(facts.firstAt,facts.lastAt,hover,'The earliest first turn and the latest turn across its listed sessions, Eastern time\n'+basis);
+        const times=rowTimes(facts.firstAt,facts.activityAt,hover,'The earliest first turn and the latest activity across its listed sessions, Eastern time\n'+basis);
         if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}
         head.append(toggle,title,meta);
         head.title=hover+'\n'+p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
@@ -4265,11 +4294,17 @@
         if(running)for(const entry of group.entries)if(isManager(entry))box.append(entry.node?drawEntry(entry,group.key):item(entry.row));
         if(group.programs && whole) {
           // A starred program's home stub keeps its chronological position, even while running.
-          // Unstarred live programs retain their old boost. Favorites reuse that same home order
-          // within full/quick; only their Running now stubs are lifted to the very top.
+          // Unstarred live programs retain their old boost. Favorites follow latest activity
+          // (programFacts.activityAt), full and quick and their stubs together; unknown sits below.
           const homeOrder=(a,b)=>Number(b.live && !programStarred(b))-Number(a.live && !programStarred(a)) || b.newest-a.newest;
-          const programs=group.programs.sort(running?(a,b)=>Number(b.live)-Number(a.live) || b.newest-a.newest:favorite?(a,b)=>
-            Number(placements.get(b.key)==='running')-Number(placements.get(a.key)==='running') || Number(a.kind==='quick')-Number(b.kind==='quick') || homeOrder(a,b):homeOrder);
+          const programActivityAt=p=>p.facts && typeof p.facts.activityAt==='number'?p.facts.activityAt:null;
+          const byCore=(a,b)=>a.core<b.core?-1:a.core>b.core?1:0;
+          const favoriteOrder=(a,b)=>{
+            const aa=programActivityAt(a),bb=programActivityAt(b);
+            if(aa===null || bb===null)return Number(bb!==null)-Number(aa!==null) || b.newest-a.newest || byCore(a,b);
+            return bb-aa || b.newest-a.newest || byCore(a,b);
+          };
+          const programs=group.programs.sort(running?(a,b)=>Number(b.live)-Number(a.live) || b.newest-a.newest:favorite?favoriteOrder:homeOrder);
           const limit=favorite || showcase?programs.length:Math.max(PROGRAM_PAGE,state.groupShown.get(group.key) || 0);
           programs.forEach((p,i)=>{if((i<limit || selectedIn(p)) && includeEntry(p)){
             const place=placements.get(p.key),here=showcase || running || (favorite?place==='favorite':place==='home');
