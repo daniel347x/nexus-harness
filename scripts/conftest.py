@@ -50,6 +50,14 @@ def _no_live_doorbell_registry(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _private_inbox_agent_state(tmp_path, monkeypatch):
+    """No test may read or write the live inbox agent's state (oc_inbox_agent): routing, reply routes and the
+    `Inbox:` line would otherwise change with whether Dan's inbox agent covers."""
+    import oc_inbox_agent
+    monkeypatch.setattr(oc_inbox_agent, "STATE_DIR", tmp_path / "inbox-agent")
+
+
+@pytest.fixture(autouse=True)
 def _no_live_seat_posture(monkeypatch):
     """No quick launch under test reads the live allocator posture or ladders (oc_seat_posture); its own tests opt in."""
     monkeypatch.setenv("OC_SEAT_POSTURE", "off")

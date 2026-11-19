@@ -30,6 +30,14 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
         no session id (a terminal)    `Dan rules|writes: … (relayed by Manager-Session-NNN)`
         --allocator (any caller)     `Seat allocator writes: … (from Seat allocator, not Dan)` (no reply route;
                                       --rules refused; send stamp sender `allocator`, sender_kind `allocator`)
+        the inbox agent              `Inbox-NNN writes: …` (oc_inbox_agent; never rules; its batches to the primary
+                                      carry no reply route, since the primary answers them in its own chat)
+        its fan-out (code only)      the primary's own head, `Manager-Session-NNN writes|rules, under [ap:X]:` or
+                                      `Dan rules:`, with the inbox in the tail: `(from Manager-Session-NNN via
+                                      Inbox-NNN, not Dan; reply with oc.sh steer --manager)` / `(relayed by
+                                      Manager-Session-NNN via Inbox-NNN)`
+     While the inbox agent covers, a Manager's own message to a program says `reply with oc.sh steer --manager` (the
+     Manager on duty) instead of `--manager NNN`, so the reply is batched too (manager_reply; a sub-session keeps its own).
      The parse also reads the older non-ruling verb `asks` (histories and records written before `writes`).
      NNN from --session, else scripts/.oc_config.json → manager_session, else a prompt (never a guess). A worker
      target's message gets no reply clause from a Manager (a worker reaches no Manager). A conversation known not to
@@ -87,11 +95,14 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
     · refused, nothing sent: a folded page, yourself, an unknown sender, target or current Manager, a missing target
       conversation, a --session from a conversation known not to be a Manager (a borrowed stamp). A non-Manager's
       closed or older target is shown the exact command to steer the current Manager instead
-    Bare --manager (or --manager current) is the Manager on duty, oc_managers.current_target: the program inbox (an
+    Bare --manager (or --manager current) is the Manager on duty, oc_managers.current_target: the inbox agent while it
+    covers or is starting (oc_inbox_agent: the message arrives tagged 📥N, run_inbox), else the program inbox (an
     open sub-session tagged #mgr-inbox; several: the most recent, with a warning in the header), else the current
-    primary (a Manager sender: the current primary); none → refused with the fallback, nothing sent. --manager primary
-    is the current primary itself, never the inbox, from any sender (the halt watch's and the watch's escalation,
-    whichever primary they belong to; none reachable → refused, the sender keeps the message). A Manager
+    primary (a Manager sender: the current primary); none → refused with the fallback, nothing sent. --manager inbox is
+    the inbox agent itself (a Manager's word to it; refused when none is registered or it stood down). --manager primary
+    is the current primary itself, never an inbox, from any sender (the halt watch's and the watch's escalation, the
+    inbox agent's own batches; none reachable → refused, the sender keeps the message), except the Seat allocator's
+    --manager primary, which goes to the inbox agent while it covers (its notices are batched too). A Manager
     sender is the --session stamp (else .oc_config.json, which a sub-session must not use: unknown, pass --session). The message is labelled as the sender's, never Dan's:
     `Manager-Session-X writes: ‹text› (from Manager-Session-X, not Dan; reply with oc.sh steer --manager X)`, or
     `Conductor -NNN of [ap:P] writes: … (from Conductor -NNN of [ap:P], not Dan; reply with oc.sh steer "[ap:P]")`;
@@ -166,16 +177,22 @@ OWNER_REMINDER = (   # a steer from the owner of the worker's contract (its Cond
 )
 
 # The label grammar, one parse for every reader (the Manager App, oc_history.queued_origin): a message opens with
-# LABEL_HEAD and ends with LABEL_TAIL (compose). `sender` is one of oc_managers.identity_of's labels or Seat allocator. The verb is
-# `rules` (authority) or WRITES (any other message: it assumes nothing about what the message is); the parse also
-# reads `asks`, the older spelling of the same non-ruling verb, so earlier histories and records still read.
+# LABEL_HEAD and ends with LABEL_TAIL (compose). `sender` is one of oc_managers.identity_of's labels, Seat allocator or
+# the inbox agent's Inbox-NNN. The verb is `rules` (authority) or WRITES (any other message: it assumes nothing about
+# what the message is); the parse also reads `asks`, the older spelling of the same non-ruling verb, so earlier histories
+# and records still read. A primary's answer fanned out by the inbox agent keeps the primary's own head and names the
+# inbox in its tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)` or `(relayed by Manager-Session-NNN via
+# Inbox-NNN)` (groups `via`, `rvia`).
 WRITES = "writes"
 ALLOCATOR_SENDER = "Seat allocator"
+INBOX_CAP = 8000            # characters of one inbox agent batch to the primary (the batch carries every item inline)
 SENDER_PATTERN = (r"Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
-                  r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+|Seat allocator")
+                  r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+|Seat allocator"
+                  r"|Inbox-\d{3,}")
 LABEL_HEAD = re.compile(rf"^(?:(?P<sender>{SENDER_PATTERN}) (?P<kind>writes|asks|rules)"
                         r"(?:, under (?P<under>\[ap:[A-Z0-9]+\]))?|Dan (?P<dan>writes|asks|rules)): ")
-LABEL_TAIL = re.compile(r"\((?:from (?P<from>.+?), not Dan|relayed by (?P<relay>Manager-Session-\d{3,4}(?:-[a-z])?))"
+LABEL_TAIL = re.compile(r"\((?:from (?P<from>.+?)(?: via (?P<via>Inbox-\d{3,}))?, not Dan"
+                        r"|relayed by (?P<relay>Manager-Session-\d{3,4}(?:-[a-z])?)(?: via (?P<rvia>Inbox-\d{3,}))?)"
                         r"(?:; reply with (?P<reply>[^)]*))?\)\s*$")
 WORKING_NOTES_RE = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?📁\s*Working notes\b")
 
@@ -227,21 +244,23 @@ def manager_session_and_source(args: argparse.Namespace) -> tuple[str, str]:
 #   id=oc_steer@compose,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one composer of LABEL_HEAD … LABEL_TAIL: sender None relays Dan; otherwise SENDER speaks for itself. Seat allocator writes: has the fixed suffix (from Seat allocator, not Dan) with no reply route; voice selects it for --allocator and run refuses --rules. Existing sender and ruling labels keep their bytes. One space before a one-line suffix or a blank line for a multi-line body; a worker reminder sits just before the suffix.,
+#   comment=The one composer of LABEL_HEAD … LABEL_TAIL: sender None relays Dan; otherwise SENDER speaks for itself. Seat allocator writes: has the fixed suffix (from Seat allocator, not Dan) with no reply route; voice selects it for --allocator and run refuses --rules. `via` (the inbox agent's fan-out) keeps the primary's own head and names the inbox in the tail, `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)` or `(relayed by Manager-Session-NNN via Inbox-NNN)`. Existing sender and ruling labels keep their bytes. One space before a one-line suffix or a blank line for a multi-line body; a worker reminder sits just before the suffix.,
 # ]
 def compose(text: str, rules: bool, nnn: str | None, worker_reminder: bool = False, *, sender: str | None = None,
-            under: str | None = None, reply: str | None = None, reminder: str | None = None) -> str:
+            under: str | None = None, reply: str | None = None, reminder: str | None = None,
+            via: str | None = None) -> str:
     """One message in the label grammar. `sender` None: Dan's word relayed by Manager-Session-`nnn`; else that sender's
     own (`under`: the delegation a Manager rules under). `rules` False: WRITES, a message of any kind (a question,
     information, an answer), never a ruling. Seat allocator is its own sender with no reply route.
-    `reply`: the oc.sh line that reaches any other sender."""
+    `reply`: the oc.sh line that reaches any other sender. `via`: the inbox agent that relays these words unchanged."""
     verb = "rules" if rules else WRITES
     route = f"; reply with {reply}" if reply else ""
+    through = f" via {via}" if via else ""
     if sender is None:
-        prefix, suffix = f"Dan {verb}: ", f"(relayed by Manager-Session-{nnn}{route})"
+        prefix, suffix = f"Dan {verb}: ", f"(relayed by Manager-Session-{nnn}{through}{route})"
     else:
         prefix = f"{sender} {verb}" + (f", under {under}" if under else "") + ": "
-        suffix = f"(from {sender}, not Dan{route})"
+        suffix = f"(from {sender}{through}, not Dan{route})"
     if worker_reminder:
         # a worker dispatched before check 14 existed has no clause telling it what to do with a steer;
         # the reminder makes the message self-describing at the cost of one line
@@ -298,14 +317,40 @@ def steer_stamp(message: str, who: dict | None) -> dict:
     return stamp
 
 
+def manager_reply(nnn: str | None) -> str:
+    """The reply route a Manager's own message to a program carries: `oc.sh steer --manager NNN`, or the bare
+    `oc.sh steer --manager` (the Manager on duty) while the inbox agent covers and NNN is a primary, so that a
+    program's reply to the primary is batched like every other message instead of waking it at once."""
+    if nnn and "-" not in str(nnn):
+        try:
+            import oc_inbox_agent
+            if oc_inbox_agent.target(check_host=False):
+                return "oc.sh steer --manager"
+        except Exception:  # noqa: BLE001 - an unreadable inbox state keeps today's route
+            pass
+    return f"oc.sh steer --manager {nnn}"
+
+
 def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = None, *, to_worker: bool = False,
-          allocator: bool = False) -> dict:
-    """How a program steer from this caller is labelled → {sender, under, reply, reminder, kind} for compose. A Manager
-    (or a caller with no session id, or a Manager's fork) relays Dan's ruling with --rules alone; a Manager's --asks and
-    --rules --under are its own; any other known sender speaks for itself. A worker target gets no reply route to a
-    Manager (a worker reaches no Manager), and an owner's reminder line from its Conductor or lead. Any other session
-    (one known only by its id included) speaks for itself and never relays Dan's ruling.
-    --allocator always speaks as Seat allocator, with no delegation or reply route, regardless of caller."""
+          allocator: bool = False, relay: dict | None = None) -> dict:
+    """How a program steer from this caller is labelled → {sender, under, reply, reminder, kind, via} for compose. A
+    Manager (or a caller with no session id, or a Manager's fork) relays Dan's ruling with --rules alone; a Manager's
+    --asks and --rules --under are its own; any other known sender speaks for itself. A worker target gets no reply
+    route to a Manager (a worker reaches no Manager), and an owner's reminder line from its Conductor or lead. Any other
+    session (one known only by its id included) speaks for itself and never relays Dan's ruling.
+    --allocator always speaks as Seat allocator, with no delegation or reply route, regardless of caller.
+    `relay` (the inbox agent's fan-out, from code only: {number, via, dan, under}) is the primary's own label, the
+    words and authority it wrote in its batch reply, with the inbox named in the tail and the Manager on duty as the
+    reply route."""
+    if relay:
+        number, via = relay["number"], relay["via"]
+        if relay.get("dan"):
+            return {"sender": None, "under": None, "reply": None, "reminder": WORKER_REMINDER, "via": via,
+                    "kind": f"Dan rules · relayed by Manager-Session-{number} via {via}"}
+        sender, ruled = f"Manager-Session-{number}", relay.get("under")
+        return {"sender": sender, "under": ruled, "reply": None if to_worker else "oc.sh steer --manager",
+                "reminder": WORKER_REMINDER, "via": via,
+                "kind": f"{sender} {'rules, under ' + ruled if ruled else WRITES} · the primary's own words, via {via}"}
     if allocator:
         return {"sender": ALLOCATOR_SENDER, "under": None, "reply": None, "reminder": WORKER_REMINDER,
                 "kind": f"{ALLOCATOR_SENDER} {WRITES} · its own, not Dan's"}
@@ -317,7 +362,7 @@ def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = No
                 "kind": f"Dan {'rules' if rules else WRITES} · relayed by Manager-Session-{nnn}"}
     if kind == "manager":
         sender = f"Manager-Session-{nnn}"
-        return {"sender": sender, "under": under, "reply": None if to_worker else f"oc.sh steer --manager {nnn}",
+        return {"sender": sender, "under": under, "reply": None if to_worker else manager_reply(nnn),
                 "reminder": WORKER_REMINDER,
                 "kind": f"{sender} {'rules, under ' + under if under else WRITES} · its own, not Dan's"}
     owner = kind in ("conductor", "worker", "lead seat")
@@ -333,6 +378,10 @@ def rules_refusal(who: dict | None, program: str | None, *, target_program: str 
     (its own record unread) no one. Only a Manager relays Dan's ruling (its fork as it, and a caller with no session id
     is Dan's own terminal): any other session's is refused."""
     kind = oc_managers.kind_of(who)
+    if kind == "inbox":
+        return (f"{who.get('label') or 'the inbox agent'} never rules: a ruling reaches a program only as the "
+                "primary's own words, fanned out by `oc.sh inbox_agent tick`/`collect`; send your own words as a "
+                "message instead (--asks)")
     if (who or {}).get("unread"):
         return (f"{who['label']}'s own session record could not be read, so it is known only by its id and its ruling "
                 "can be labelled neither as Dan's nor as a Manager's: send it as a message instead (--asks), or again "
@@ -726,6 +775,19 @@ def claude_send(host, eid: str, verdict: str, record: dict, message: str, *, cha
                              **({"only_if_idle": True} if only_if_idle else {}))
 
 
+def delivered_hook(manager: dict | None, conversation: str, message_id: str | None, detail: str) -> None:
+    """Tell the caller's on_delivered (a Manager-target context's, from code only: the inbox agent's log and its batch
+    reader) which conversation and message the send became; a hook failure is one printed line, never a resend."""
+    hook = (manager or {}).get("on_delivered")
+    if not hook:
+        return
+    try:
+        hook({"conversation": conversation, "message_id": message_id, "target": (manager or {}).get("target"),
+              "detail": detail})
+    except Exception as e:  # noqa: BLE001
+        print(f"⚠️  delivered, but its delivery hook failed ({type(e).__name__}: {str(e)[:160]}); not resent")
+
+
 def _host_refused_busy(e: oc_backend.SeatError) -> bool:
     """The host's Send refused because a turn began between the observation and the send: nothing was delivered."""
     return not e.lost and "busy" in str(e)
@@ -756,13 +818,14 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     role = str(record.get("role") or "?")
     is_worker = not manager and (role in oc_backend.SEAT_ROLES
                                  or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS)
+    relay = getattr(args, "relay", None)
     v = voice(who, args.rules, nnn, getattr(args, "under", None), to_worker=is_worker,
-              allocator=getattr(args, "allocator", False))
+              allocator=getattr(args, "allocator", False), relay=relay)
     message = manager["message"] if manager else compose(text, args.rules, nnn,
                                                          worker_reminder=is_worker and not args.no_reminder,
                                                          sender=v["sender"], under=v["under"], reply=v["reply"],
-                                                         reminder=v["reminder"])
-    refusal = None if manager or not args.rules else rules_refusal(
+                                                         reminder=v["reminder"], via=v.get("via"))
+    refusal = None if manager or relay or not args.rules else rules_refusal(
         who, args.program, target_program=record.get("program"), target_parent=record.get("parent"))
     steers = oc_claude.host_steers(host)
     verdict, reason = claude_gate(record, claude_recovery(host, eid, record, wait=True), steers=steers,
@@ -936,6 +999,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             detail = (f"accepted and durable on the host (message {mid}) but not yet acknowledged by Claude; it was "
                       "NOT resent")
             print(f"⚠️  {detail}. Check `oc.sh seat info {eid}` before anything else.")
+    delivered_hook(manager, eid, mid, detail)
     if not manager:   # a Manager answers in its own chat: no doorbell on it
         print(oc_doorbell.seat_wake_line(eid, STEER_ARMS_NOTHING))
 
@@ -1031,12 +1095,13 @@ async def record_steer(program: str | None, short: str, row: dict | None, sid: s
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve and send on either backend with existing sender ruling record-only recovery and halted-card rules; allocator remains its own voice. A proven Manager's Claude queue watch uses the shared outcome-first notification boundary; workers and internal waits keep raw codes. Manager targets retain run_manager routing.,
+#   comment=Resolve and send on either backend with existing sender ruling record-only recovery and halted-card rules; allocator remains its own voice. The inbox agent's fan-out (args.relay, set by oc_inbox_agent in its own process, never a flag) speaks in the primary's own label and authority via the inbox; the inbox agent itself never rules. A proven Manager's Claude queue watch uses the shared outcome-first notification boundary; workers and internal waits keep raw codes. Manager targets retain run_manager routing.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on either backend; --allocator never relays Dan or needs a Manager stamp.
     Record failures never redeliver, and only confirmed Conductors stamp a resume."""
     allocator = getattr(args, "allocator", False)
+    relay = getattr(args, "relay", None)
     if allocator and args.rules:
         print("REFUSED: --allocator cannot use --rules; the Seat allocator never speaks for Dan. Nothing sent.")
         return 1
@@ -1050,16 +1115,19 @@ async def run(args: argparse.Namespace) -> int:
     who = identify()
     kind = oc_managers.kind_of(who)
     under = getattr(args, "under", None)
-    if under and kind != "manager":
+    if under and kind != "manager" and not relay:
         print(f"❌ --under is a Manager's own ruling under a recorded delegation; this session "
               f"({who.get('label') or who.get('conversation') or 'no session id'}) is not a Manager. Nothing sent.")
         return 1
-    if args.rules and kind in ("conductor", "helper", "session"):
+    if args.rules and kind in ("conductor", "helper", "session", "inbox") and not relay:
         refusal = rules_refusal(who, args.program)
         if refusal:
             print(f"REFUSED: {refusal}. Nothing sent.")
             return 1
-    if allocator:
+    source = None
+    if relay:
+        nnn = relay["number"]   # the primary whose batch reply this line is: its own label and authority
+    elif allocator:
         nnn = None
     elif kind in ("manager", "unknown") or (kind == "session" and args.rules and who.get("fork")):
         if kind == "session" and args.session is None and who.get("stamp"):
@@ -1078,7 +1146,7 @@ async def run(args: argparse.Namespace) -> int:
     except Exception as e:  # noqa: BLE001
         sessions, oc_error = None, str(e)   # only a Claude target can still be steered (resolve_conductor decides)
     session, root_name, short, row = await resolve_conductor(args.program, args.sid, sessions, oc_error)
-    stamp = (nnn, source) if nnn else None
+    stamp = (nnn, source) if nnn and source else None
     if session.get("backend") == "claude":
         if (session.get("record") or {}).get("role") == "Manager":
             return await run_manager(args, text, session["id"], who=who, stamp=stamp)
@@ -1098,7 +1166,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Deliver Manager messages with existing current/inbox/primary routing labels target status and reopen rights; preserve the true caller through Claude queue watches so only a proven Manager gets clean outcome-first deadline notifications. Allocator rights voice and genuine errors stay unchanged.,
+#   comment=Deliver Manager messages with existing current/inbox/primary routing labels target status and reopen rights; preserve the true caller through Claude queue watches so only a proven Manager gets clean outcome-first deadline notifications. While the inbox agent covers, the Manager on duty (bare --manager), `--manager inbox` and the allocator's --manager primary go to it (run_inbox); --manager primary from anyone else still reaches the primary itself. The inbox agent's own batches carry no reply route and may run to INBOX_CAP. A caller's on_delivered hook (code only) hears the delivered message id. Allocator rights voice and genuine errors stay unchanged.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None) -> int:
@@ -1114,11 +1182,12 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     non = allocator or oc_managers.kind_of(who) in oc_managers.NON_MANAGER
     caller_label = ALLOCATOR_SENDER if allocator else who.get("label", "the caller")
     under = getattr(args, "under", None)
+    inbox = str(handle or "").strip().lower() == "inbox"
 
     def refused(line: str, target: str | None = None, instead: str | None = None, sender: str | None = None) -> int:
         print("=" * 96)
         to = (f"Manager-Session-{target}" if target else "the current primary" if primary
-              else "the Manager on duty" if current else handle)
+              else "the inbox agent" if inbox else "the Manager on duty" if current else handle)
         print(f"STEER → {to}"
               + (f"   from Manager-Session-{sender}" if sender else f"   from {caller_label}" if non else ""))
         print(f"REFUSED: {line}. Nothing sent.")
@@ -1142,10 +1211,13 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         if not stamp:
             _, nnn = await verify_manager_session(nnn, source)   # a stale config number is synced here
         sender, note = oc_managers.sender_identity(state, nnn, source)
-    if current or primary:
-        duty = oc_managers.current_target(state, manager=not non, primary=primary)
+    if current or primary or inbox:
+        duty = (oc_managers.inbox_target(state) if inbox else
+                oc_managers.current_target(state, manager=not non, primary=primary, allocator=allocator))
         if duty["id"] is None:
             return refused(duty["why"], sender=sender)
+        if duty.get("kind") == "inbox":
+            return await run_inbox(args, text, state, duty, who=who, allocator=allocator, sender=sender, note=note)
         tid, conv = duty["id"], duty["conversation"]
         why = duty["how"] if primary else f"the Manager on duty: {duty['how']}"
         warnings = duty.get("warnings") or []
@@ -1159,9 +1231,11 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     if non and args.rules:
         return refused(f"{caller_label} never rules a Manager, so send it as a message (--asks): rulings come from "
                        "Dan, through a Manager", tid)
-    if non and len(text) > MANAGER_CAP:
+    from_inbox = not allocator and oc_managers.kind_of(who) == "inbox"
+    cap = INBOX_CAP if from_inbox else MANAGER_CAP
+    if non and len(text) > cap:
         return refused(f"the message is {len(text):,} characters, and one from {caller_label} to a Manager is at most "
-                       f"{MANAGER_CAP:,}: put the detail in a node and pass its handle", tid)
+                       f"{cap:,}: put the detail in a node and pass its handle", tid)
     if note:
         print(note)
     if conv is None:
@@ -1203,7 +1277,8 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         kind = v["kind"]
         record_name = f"📨 Steer · for Manager-Session-{tid} · from {ALLOCATOR_SENDER} · {today()}"
     elif non:
-        message = compose_manager(text, False, None, label=who["label"], reply=who.get("reply"))
+        # the inbox agent's batch is answered in the primary's own chat, never by a steer back: no reply route
+        message = compose_manager(text, False, None, label=who["label"], reply=None if from_inbox else who.get("reply"))
         kind, record_name = (f"{who['label']} {WRITES} · its own, not Dan's",
                              f"📨 Steer · for the Manager (Manager-Session-{tid}) · from {who['label']} · {today()}")
     else:
@@ -1212,7 +1287,8 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
                 f" · from Manager-Session-{sender}")
         record_name = f"📨 Steer · for Manager-Session-{tid} · from Manager-Session-{sender} · {today()}"
     ctx = {"message": message, "header": header, "kind": kind, "record_parent": record_parent,
-           "record_where": record_where, "record_name": record_name}
+           "record_where": record_where, "record_name": record_name, "target": tid,
+           "on_delivered": getattr(args, "on_delivered", None)}
     short = f"Manager-Session-{tid}"
     if conv["backend"] == "claude":
         target = claude_target(conv["id"])
@@ -1229,6 +1305,97 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     except Exception as e:  # noqa: BLE001
         raise SystemExit(f"OpenCode unavailable: {e}") from None
     return await run_opencode(args, resolve_sid_prefix(conv["id"], sessions), short, None, text, sender, manager=ctx)
+
+
+# @beacon[
+#   id=oc_steer@run_inbox,
+#   slice_labels=opc-basic,opc-allocator-agent,
+#   kind=ast,
+#   comment=One message to the inbox agent, labelled as its true sender exactly as it would reach a Manager (a program's own words, never a ruling; a Manager's, a relay of Dan's ruling or its own under a delegation; the Seat allocator's), its body tagged 📥N (oc_inbox_agent.admit before the send, arrived once delivered), recorded where a message to a Manager would be (a non-Manager's always; a Manager's or the allocator's with no program in the inbox's page), then delivered through run_claude or run_opencode.,
+# ]
+async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict, *, who: dict, allocator: bool,
+                    sender: str | None, note: str | None) -> int:
+    """Deliver one message to the covering inbox agent (oc_managers.current_target / inbox_target chose it)."""
+    import oc_inbox_agent
+    agent = duty["inbox"]
+    kind = oc_managers.kind_of(who)
+    non = allocator or kind in oc_managers.NON_MANAGER
+    label = ALLOCATOR_SENDER if allocator else who.get("label") if non else f"Manager-Session-{sender}"
+    under = getattr(args, "under", None)
+
+    def refused(line: str) -> int:
+        print("=" * 96)
+        print(f"STEER → the inbox agent {agent['title']}   from {label}")
+        print(f"REFUSED: {line}. Nothing sent.")
+        return 1
+
+    if not allocator and kind == "inbox":
+        return refused(f"{label} is the inbox agent: its batches go to the primary (--manager primary)")
+    if non and args.rules:
+        return refused(f"{label} never rules a Manager, so send it as a message (--asks): rulings come from Dan, "
+                       "through a Manager")
+    if non and len(text) > MANAGER_CAP:
+        return refused(f"the message is {len(text):,} characters, and one from {label} to the Manager on duty is at "
+                       f"most {MANAGER_CAP:,}: put the detail in a node and pass its handle")
+    if note:
+        print(note)
+    if allocator:
+        sender_kind, program, reply_route = "allocator", None, None
+    elif non:
+        sender_kind, program, reply_route = kind, who.get("program"), who.get("reply")
+    else:
+        sender_kind, program, reply_route = "manager", None, f"oc.sh steer --manager {sender}"
+    verb = "rules" if args.rules else WRITES
+    n = oc_inbox_agent.admit(session=agent["session"], sender=label, sender_kind=sender_kind, program=program,
+                             reply=reply_route, sid=None, verb=verb, under=under, text=text)
+    body = oc_inbox_agent.tagged(n, text)
+    if allocator:
+        message, kind_line = compose(body, False, None, sender=ALLOCATOR_SENDER), f"{ALLOCATOR_SENDER} {WRITES}"
+    elif non:
+        message = compose_manager(body, False, None, label=label, reply=reply_route)
+        kind_line = f"{label} {WRITES} · its own, not Dan's"
+    else:
+        message = compose_manager(body, args.rules, sender, None, under=under)
+        kind_line = (f"{'Dan rules, relayed' if args.rules and not under else 'rules, under ' + under if under else WRITES}"
+                     f" · from Manager-Session-{sender}")
+    header = [f"Inbox: {agent['title']} ({agent['session']}, {agent['status']}) ← {label}",
+              f"conversation: {duty['how']}", f"item: {oc_inbox_agent.TOKEN}{n}"] + [f"⚠️  {w}" for w in
+                                                                                    duty.get("warnings") or []]
+    if non:
+        args.record = True   # a program's message to the Manager on duty is always recorded
+    record_parent = record_where = None
+    if args.record or args.dry_run:
+        seat = kind in ("worker", "lead seat", "helper")
+        if non and seat and who.get("socket"):
+            record_parent, record_where = who["socket"], f"its socket {who['socket']}"
+        elif non and who.get("program"):
+            record_parent, record_where = await program_record_home(who["program"])
+        elif non and who.get("socket"):
+            record_parent, record_where = who["socket"], f"its socket {who['socket']}"
+        else:
+            record_parent, record_where = agent.get("page"), f"the inbox's page {agent.get('page')}"
+        header.append(f"record: in {record_where}" + (" (always, from a non-Manager sender)" if non else ""))
+    chained = getattr(args, "on_delivered", None)
+
+    def delivered(info: dict) -> None:
+        oc_inbox_agent.arrived(n, message_id=info.get("message_id"), conversation=info.get("conversation"))
+        if chained:
+            chained(info)
+
+    ctx = {"message": message, "header": header, "kind": kind_line, "record_parent": record_parent,
+           "record_where": record_where, "target": agent["title"], "on_delivered": delivered,
+           "record_name": f"📨 Steer · for the inbox agent ({agent['title']}) · from {label} · {today()}"}
+    short = agent["title"]
+    if agent["backend"] == "claude":
+        target = claude_target(agent["session"])
+        target["title"] = target["title"] or short
+        return await run_claude(args, target, short, None, text, sender, manager=ctx, who=who)
+    try:
+        sessions = oc_sessions()
+    except Exception as e:  # noqa: BLE001
+        raise SystemExit(f"OpenCode unavailable: {e}") from None
+    return await run_opencode(args, resolve_sid_prefix(agent["session"], sessions), short, None, text, sender,
+                              manager=ctx)
 
 
 async def manager_record_home(state: dict, target: dict) -> tuple[str | None, str]:
@@ -1262,7 +1429,7 @@ async def manager_record_home(state: dict, target: dict) -> tuple[str | None, st
 #   id=oc_steer@run_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One OpenCode delivery: status and when it will be read, voice's caller label or fixed Seat allocator sender, existing ruling and worker rules, and the same record homes. POST prompt carries the matching send stamp and is confirmed by its own msg_ id; a delivered Conductor steer stamps a halted card. manager is as in run_claude.,
+#   comment=One OpenCode delivery: status and when it will be read, voice's caller label, fixed Seat allocator sender or the inbox agent's relay of the primary's words, existing ruling and worker rules, and the same record homes. POST prompt carries the matching send stamp and is confirmed by its own msg_ id (a Manager-target context's on_delivered hears it); a delivered Conductor steer stamps a halted card. manager is as in run_claude.,
 # ]
 async def run_opencode(args: argparse.Namespace, session: dict, short: str, row: dict | None, text: str,
                        nnn: str | None, manager: dict | None = None, who: dict | None = None) -> int:
@@ -1270,13 +1437,14 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
     sid = session["id"]
     is_worker = not manager and is_worker_session(session)
     md = session.get("metadata") or {}
+    relay = getattr(args, "relay", None)
     v = voice(who, args.rules, nnn, getattr(args, "under", None), to_worker=is_worker,
-              allocator=getattr(args, "allocator", False))
+              allocator=getattr(args, "allocator", False), relay=relay)
     message = manager["message"] if manager else compose(text, args.rules, nnn,
                                                          worker_reminder=is_worker and not args.no_reminder,
                                                          sender=v["sender"], under=v["under"], reply=v["reply"],
-                                                         reminder=v["reminder"])
-    refusal = None if manager or not args.rules else rules_refusal(
+                                                         reminder=v["reminder"], via=v.get("via"))
+    refusal = None if manager or relay or not args.rules else rules_refusal(
         who, args.program, target_program=md.get("program"),
         target_parent=md.get("parent_seat") or session.get("parentID"))
     status_ok, status = oc_status()
@@ -1359,6 +1527,7 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
     print((f"✅ {state}: " if ok else "❌ NOT confirmed: ") + detail)
     if not ok:
         return 1
+    delivered_hook(manager, sid, mid, detail)
     if manager:
         return await record_delivered(args, short, row, sid, message, st, detail, worker_socket=None, is_worker=False,
                                       manager=manager) if args.record else 0
@@ -1373,15 +1542,19 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
     return 0
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
+    """The command line, shared by main() and in-process callers (oc_inbox_agent sends its batches and relays through
+    it, so every label and route is this script's own)."""
     ap = argparse.ArgumentParser(description="send a message to a program's live Conductor or worker, or to a Manager "
                                              "session (--manager), labelled with its true sender")
     ap.add_argument("program", nargs="?", help="program root handle, e.g. [ap:Y3DWY2] (omitted with --manager)")
     ap.add_argument("--manager", metavar="NNN|NNN-x|ID", nargs="?", const="current",
                     help="steer a Manager conversation instead: its session number (260, 258-a) or its id (cc-…, "
-                         "ses_…); no value (or `current`): the Manager on duty, the program inbox (#mgr-inbox) else "
-                         "the current primary; `primary`: the current primary itself, never the inbox (the halt "
-                         "watch's and the watch's escalation); Dan's steering rules decide (`oc.sh managers --help`)")
+                         "ses_…); no value (or `current`): the Manager on duty, the inbox agent while it covers, else "
+                         "the program inbox (#mgr-inbox), else the current primary; `inbox`: the inbox agent itself; "
+                         "`primary`: the current primary itself, never an inbox (the halt watch's, the watch's and "
+                         "the inbox agent's own batches; the allocator's notices go to the inbox agent while it "
+                         "covers); Dan's steering rules decide (`oc.sh managers --help`)")
     ap.add_argument("--file", required=True, help="UTF-8 file holding the steer text; '-' = stdin")
     kind = ap.add_mutually_exclusive_group(required=True)
     kind.add_argument("--rules", action="store_true", help="a ruling (authority): from a Manager (or its fork), "
@@ -1417,6 +1590,11 @@ def main() -> None:
                                     "(verified by readback; needs its turn closed, else --queue). OpenCode: not implemented yet")
     ap.add_argument("--variant", choices=("low", "medium", "high", "xhigh", "max"),
                     help="Claude Code targets: switch its thinking level first (as --model). OpenCode: not implemented yet")
+    return ap
+
+
+def main() -> None:
+    ap = build_parser()
     args = ap.parse_args()
     if bool(args.program) == bool(args.manager):
         ap.error("give a program root, or --manager (not both)")

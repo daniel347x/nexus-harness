@@ -23,10 +23,13 @@ Steering between Managers (Dan's rules; `oc.sh steer --manager` enforces them wi
     be a Manager never acts as one (its --session)
   · refused: a folded page (it cannot be reopened); yourself; an unknown sender, target or current Manager; a target
     whose conversation cannot be found. A non-Manager's closed or older target is pointed at the current Manager
-The Manager on duty (bare `oc.sh steer --manager`, current_target): the program inbox (an open sub-session of any primary
+The Manager on duty (bare `oc.sh steer --manager`, current_target): the inbox agent while it covers or is starting
+(oc_inbox_agent, `Inbox:` line; it batches for the primary), else the program inbox (an open sub-session of any primary
 whose page carries #mgr-inbox; several: the most recent by session number, with a warning; a closed page never), else
 the current primary, saying no inbox is open; neither reachable → refused, nothing sent. `--manager primary` is the
-current primary itself, never the inbox (how the halt watch and the watch reach it).
+current primary itself, never an inbox (how the halt watch, the watch and the inbox agent's batches reach it), except
+for the Seat allocator, whose notices the inbox agent takes while it covers. A registered inbox agent session calls as
+kind `inbox`, label Inbox-NNN (as_inbox).
 The watch (current_watch): the most recent open sub-session whose page carries #mgr-watch runs it; several → a warning
 (the others stand down); a page carrying both tags is both, with a note.
 """
@@ -55,7 +58,8 @@ INBOX_TAG = "mgr-inbox"   # on a sub-session's page: it takes the programs' ques
 _INBOX_RE = re.compile(r"(?:^|\s)#mgr-inbox(?=\s|$)")
 WATCH_TAG = "mgr-watch"   # on a sub-session's page: it runs the watch (the hourly liveness and quota loop)
 _WATCH_RE = re.compile(r"(?:^|\s)#mgr-watch(?=\s|$)")
-NON_MANAGER = ("conductor", "worker", "lead seat", "helper", "session")   # caller_identity's known non-Manager kinds
+NON_MANAGER = ("conductor", "worker", "lead seat", "helper", "session", "inbox")   # caller_identity's non-Managers
+INBOX_ID = "inbox"        # current_target's id for the inbox agent (oc_inbox_agent), never a Manager-Session number
 UNREACHED = "decide by your HALT table, or HALT as before; nothing was sent"   # no Manager can be reached now
 UNREACHED_MANAGER = "nothing was sent: keep the message, say it in your own chat, and send it again at your next wake"
 
@@ -291,7 +295,7 @@ def read_own(backend: str | None, cid: str):
 #   id=oc-managers@caller_identity,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Who is calling, from its own environment, never a flag: caller_of (its runtime by nearest ancestor, its id) and, unless the Manager inventory already names it, ONE read of its own host record or OpenCode session → manager · conductor · worker · lead seat · helper · session (a Manager's fork, flagged `fork`: its --rules relays Dan's ruling as its Manager; anything else known not to be a Manager, or an id whose own record cannot be read: never a Manager's label or Dan's relay) · unknown (no session id: a terminal, today's behaviour), with its program, socket, Conductor number, lead, a fork's own result AP, its SENDER label and the reply command. The basis of every true label in oc_steer and oc_ask.,
+#   comment=Who is calling, from its own environment, never a flag: caller_of (its runtime by nearest ancestor, its id) and, unless the Manager inventory already names it, ONE read of its own host record or OpenCode session → manager · conductor · worker · lead seat · helper · session (a Manager's fork, flagged `fork`: its --rules relays Dan's ruling as its Manager; anything else known not to be a Manager, or an id whose own record cannot be read: never a Manager's label or Dan's relay) · inbox (a registered inbox agent session, oc_inbox_agent.registered: label Inbox-NNN, never rules) · unknown (no session id: a terminal, today's behaviour), with its program, socket, Conductor number, lead, a fork's own result AP, its SENDER label and the reply command. The basis of every true label in oc_steer and oc_ask.,
 # ]
 def caller_identity(env=None, *, runtime: str | None = "auto", convs: dict | None = None, ok: dict | None = None,
                     read=None) -> dict:
@@ -304,15 +308,32 @@ def caller_identity(env=None, *, runtime: str | None = "auto", convs: dict | Non
     record = None
     if caller["conversation"] and not caller["manager"]:
         record = (read or read_own)(caller["backend"], caller["conversation"])
-    return identity_of(caller, record)
+    return as_inbox(identity_of(caller, record))
+
+
+def as_inbox(who: dict) -> dict:
+    """A registered inbox agent session (oc_inbox_agent.registered) speaks as itself: kind `inbox`, label Inbox-NNN,
+    its page as its socket, no program; a Manager never is one. Any other identity passes through unchanged."""
+    if who.get("manager") or not who.get("conversation"):
+        return who
+    try:
+        import oc_inbox_agent
+        found = oc_inbox_agent.registered(who["conversation"])
+    except Exception:  # noqa: BLE001 - an unreadable inbox state leaves the identity as read
+        found = None
+    if not found:
+        return who
+    return {**who, "kind": "inbox", "manager": False, "label": found["title"], "reply": "oc.sh steer --manager",
+            "program": None, "socket": _ap(found.get("page")), "conductor_n": None, "inbox": found}
 
 
 # ----------------------------------------------------------------------------- the one state, and the rules on it
 
 def assemble(newest, pages: list[dict], convs: dict[str, dict], ok: dict[str, bool], caller: dict, *,
-             session: str | None = None, notes=()) -> dict:
+             session: str | None = None, notes=(), inbox: dict | None = None) -> dict:
     """Pure. The state both `oc.sh managers` and `oc_steer --manager` read: the current primary, its sub-sessions with
-    their conversations, the caller, and (caller known) steer_rule for each of the others."""
+    their conversations, the caller, (caller known) steer_rule for each of the others, and `inbox`, the inbox agent's
+    status (oc_inbox_agent.status; None: not read, as the host's coverage reader)."""
     notes = list(notes)
     current = f"{newest[0]:03d}" if newest else None
 
@@ -347,7 +368,7 @@ def assemble(newest, pages: list[dict], convs: dict[str, dict], ok: dict[str, bo
     if not me and caller.get("manager") and len(caller.get("numbers") or []) == 1:
         me, how = caller["numbers"][0], f"its own conversation {caller['conversation']}"
     state = {"current": current, "sessions": sessions, "caller": {**caller, "id": me, "how": how}, "notes": notes,
-             "conversations": convs, "reads": ok}
+             "conversations": convs, "reads": ok, "inbox_agent": inbox}
     if me:
         state["may_steer"] = {s["id"]: steer_rule(state, me, s["id"]) for s in sessions if s["id"] != me}
     elif kind_of(caller) in NON_MANAGER:
@@ -361,7 +382,7 @@ def assemble(newest, pages: list[dict], convs: dict[str, dict], ok: dict[str, bo
 #   id=oc-managers@manager_state,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The shared Manager directory and unchanged primary/inbox routing, plus selected watch versus receipt-backed host coverage and the allocator agent's status (oc_allocator_agent.status; unreadable reads unknown). An unreadable or stale bridge is unknown, never confirmed coverage; the host uses its own records rather than polling itself.,
+#   comment=The shared Manager directory and its primary/inbox routing, plus selected watch versus receipt-backed host coverage, the allocator agent's status (oc_allocator_agent.status) and the inbox agent's (oc_inbox_agent.status, read with the pages so the Manager on duty can be it); either unreadable reads unknown. An unreadable or stale bridge is unknown, never confirmed coverage; the host uses its own records rather than polling itself.,
 # ]
 async def manager_state(*, session: str | None = None, env=None, runtime: str | None = "auto", who: dict | None = None,
                         read=None) -> dict:
@@ -381,13 +402,14 @@ async def manager_state(*, session: str | None = None, env=None, runtime: str | 
             notes.append(f"Workflowy UNKNOWN ({str(e)[:140]}): the current Manager and the sub-session pages are not known")
             return None, []
 
-    (newest, found), (convs, ok, more) = await asyncio.gather(pages(), asyncio.to_thread(read_conversations))
+    (newest, found), (convs, ok, more), inbox = await asyncio.gather(
+        pages(), asyncio.to_thread(read_conversations), asyncio.to_thread(read_inbox_agent))
     rt = oc_doorbell.nearest_runtime(env) if runtime == "auto" else runtime
     if kind_of(who) in NON_MANAGER and not caller_of(convs, ok, env, rt).get("manager"):
         caller = who
     else:
         caller = caller_identity(env, runtime=rt, convs=convs, ok=ok, read=read)
-    state = assemble(newest, found, convs, ok, caller, session=session, notes=notes + more)
+    state = assemble(newest, found, convs, ok, caller, session=session, notes=notes + more, inbox=inbox)
     coverage = await asyncio.to_thread(read_coverage)
     state["watch"].update(watch_health(state, coverage))
     state["allocator"] = await asyncio.to_thread(read_allocator)
@@ -401,6 +423,48 @@ def read_allocator():
         return oc_allocator_agent.status()
     except Exception as e:  # noqa: BLE001
         return {"status": "unknown", "session": None, "reason": f"unreadable ({str(e)[:120]})"}
+
+
+def read_inbox_agent():
+    """The inbox agent's status (`oc.sh inbox_agent status`), or unknown; never fails the directory. Unknown never
+    takes the programs' messages: they go to the Manager on duty as before."""
+    try:
+        import oc_inbox_agent
+        return oc_inbox_agent.status()
+    except Exception as e:  # noqa: BLE001
+        return {"status": "unknown", "session": None, "reason": f"unreadable ({str(e)[:120]})"}
+
+
+def inbox_conversation(agent: dict) -> dict:
+    """The inbox agent as a conversation entry (describe's shape)."""
+    sid = agent["session"]
+    return {"id": sid, "backend": "claude" if str(sid).startswith("cc-") else "opencode",
+            "numbers": [], "title": agent.get("title") or "Inbox", "status": agent["status"], "busy": None,
+            "active_at": agent.get("last_wake_at")}
+
+
+def inbox_how(agent: dict) -> str:
+    return (f"the inbox agent {agent.get('title') or 'Inbox'} ({agent['status']}): it settles bookkeeping itself and "
+            "batches the rest to the primary about every 15 minutes (hourly while Claude runs hot)")
+
+
+def inbox_target(state: dict) -> dict:
+    """`--manager inbox`: the registered inbox agent itself, covering, starting or overdue (a word to an overdue inbox
+    wakes it), never a stood-down or unregistered one → current_target's shape, kind `inbox`."""
+    agent = state.get("inbox_agent") or {}
+    if agent.get("status") in ("covering", "starting", "overdue") and agent.get("session"):
+        return {"id": INBOX_ID, "kind": "inbox", "conversation": inbox_conversation(agent), "why": "",
+                "warnings": [f"the inbox agent is overdue: {agent.get('reason')}"] if agent["status"] == "overdue"
+                else [], "how": inbox_how(agent), "inbox": _inbox_entry(agent)}
+    return {"id": None, "kind": "inbox", "conversation": None, "how": "", "warnings": [],
+            "why": f"no inbox agent covers ({agent.get('status') or 'unknown'}: {agent.get('reason') or 'not read'})"}
+
+
+def _inbox_entry(agent: dict) -> dict:
+    sid = agent["session"]
+    return {"session": sid, "title": agent.get("title") or "Inbox", "page": agent.get("page"),
+            "status": agent["status"], "reason": agent.get("reason"),
+            "backend": "claude" if str(sid).startswith("cc-") else "opencode"}
 
 
 def read_coverage():
@@ -575,12 +639,14 @@ def recency(sid: str) -> tuple[int, str]:
 #   id=oc-managers@current_target,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The Manager on duty, which bare `oc.sh steer --manager` reaches (no lookup by the caller): the program inbox (an open sub-session whose page carries #mgr-inbox, of any primary; several → the most recent by session number, with a warning naming the others; one whose conversation is missing is skipped) → the current primary's conversation, saying plainly that no inbox is open → nobody (id None, with why and the fallback: a Conductor decides by its HALT table or HALTs; a Manager keeps the message for its next wake; nothing sent). A closed page is never the inbox. A Manager sender, and `primary` (`--manager primary`: how the halt watch and the watch reach the primary, whichever primary they belong to), skip the inbox. `oc.sh managers` prints it as `Programs ask:`, its warnings under it; oc_steer prints them in the steer's header.,
+#   comment=The Manager on duty, which bare `oc.sh steer --manager` reaches (no lookup by the caller): the inbox agent while it covers or is starting (oc_inbox_agent; id `inbox`, kind `inbox`, with a warning when a #mgr-inbox sub-session is open too, which then gets none) → the program inbox (an open sub-session whose page carries #mgr-inbox, of any primary; several → the most recent by session number, with a warning naming the others; one whose conversation is missing is skipped) → the current primary's conversation, saying plainly that no inbox is open → nobody (id None, with why and the fallback: a Conductor decides by its HALT table or HALTs; a Manager keeps the message for its next wake; nothing sent). A closed page is never the inbox. A Manager sender, and `primary` (`--manager primary`: how the halt watch, the watch and the inbox agent's own batches reach the primary), skip both inboxes; `allocator` (the Seat allocator's notices) reaches the inbox agent while it covers, even for `primary`. `oc.sh managers` prints it as `Programs ask:`, its warnings under it; oc_steer prints them in the steer's header.,
 # ]
-def current_target(state: dict, *, manager: bool = False, primary: bool = False) -> dict:
-    """→ {id, conversation, how, why, warnings}. id None: no Manager can be reached now (`why` says so and ends with
-    the fallback). `warnings`: several open inboxes (the most recent takes the questions). `manager`: the sender is a
-    Manager, for whom `current` is the current primary. `primary`: the current primary itself, never the inbox."""
+def current_target(state: dict, *, manager: bool = False, primary: bool = False, allocator: bool = False) -> dict:
+    """→ {id, conversation, how, why, warnings} (and, for the inbox agent, kind `inbox` and `inbox`, its entry). id
+    None: no Manager can be reached now (`why` says so and ends with the fallback). `warnings`: several open inboxes
+    (the most recent takes the questions). `manager`: the sender is a Manager, for whom `current` is the current
+    primary. `primary`: the current primary itself, never an inbox. `allocator`: the Seat allocator, whose notices the
+    inbox agent takes while it covers."""
     warnings: list[str] = []
 
     def none(why):
@@ -588,6 +654,17 @@ def current_target(state: dict, *, manager: bool = False, primary: bool = False)
                 "why": f"no current Manager can be reached now ({why}): "
                        f"{UNREACHED_MANAGER if manager else UNREACHED}"}
 
+    agent = state.get("inbox_agent") or {}
+    if (agent.get("status") in ("covering", "starting") and agent.get("session")
+            and (allocator or not (manager or primary))):
+        subs = [s["id"] for s in state.get("sessions") or [] if s["kind"] == "sub" and s["state"] == "open"
+                and s.get("inbox")]
+        if subs:
+            warnings.append(f"the inbox agent {agent.get('title') or 'Inbox'} takes the programs' messages; the open "
+                            f"#{INBOX_TAG} sub-session{'s' if len(subs) > 1 else ''} {', '.join(subs)} get"
+                            f"{'' if len(subs) > 1 else 's'} none while it covers")
+        return {"id": INBOX_ID, "kind": "inbox", "conversation": inbox_conversation(agent), "why": "",
+                "warnings": warnings, "how": inbox_how(agent), "inbox": _inbox_entry(agent)}
     if state.get("current") is None:
         return none("the current Manager is UNKNOWN: the Manager Sessions Dock could not be read")
     sessions, missing, chosen = state.get("sessions") or [], [], None
@@ -702,8 +779,12 @@ def render(state: dict) -> str:
         lines.append(f"  {mark} {s['id']}  of {s['parent']} · page {s['page']} · {describe(s['conversation'])}{topic}"
                      f"{inbox}{watch}")
     ask = state.get("programs_ask") or current_target(state)
-    lines.append(f"Programs ask: Manager-Session-{ask['id']}, {ask['how']} · {describe(ask['conversation'])} "
-                 "(bare `oc.sh steer --manager`)" if ask["id"] else f"Programs ask: nobody: {ask['why']}")
+    if ask.get("kind") == "inbox":
+        lines.append(f"Programs ask: {ask['how']} · {describe(ask['conversation'])} (bare `oc.sh steer --manager`; "
+                     "the allocator's notices too)")
+    else:
+        lines.append(f"Programs ask: Manager-Session-{ask['id']}, {ask['how']} · {describe(ask['conversation'])} "
+                     "(bare `oc.sh steer --manager`)" if ask["id"] else f"Programs ask: nobody: {ask['why']}")
     lines.extend(f"  ⚠️  {w}" for w in ask.get("warnings") or [])
     watch = state.get("watch") or current_watch(state)
     lines.append(f"Watch: sub-session {watch['id']} (#{WATCH_TAG}) · {describe(watch['conversation'])}"
@@ -722,6 +803,10 @@ def render(state: dict) -> str:
         import oc_allocator_agent
         lines.append("Allocator: " + oc_allocator_agent.line({"title": None, "page": None, "host": None,
                                                              **allocator}))
+    agent = state.get("inbox_agent")
+    if agent is not None:
+        import oc_inbox_agent
+        lines.append("Inbox: " + oc_inbox_agent.line({"title": None, "page": None, "host": None, **agent}))
     lines.append(you_line(state))
     if state.get("may_steer"):
         lines.append("You may steer: " + " · ".join(
@@ -732,15 +817,15 @@ def render(state: dict) -> str:
 
 def public(state: dict) -> dict:
     """The JSON form: everything but the full conversation inventory."""
-    return {k: state[k] for k in ("current", "sessions", "programs_ask", "watch", "allocator", "caller", "may_steer",
-                                  "notes") if k in state}
+    return {k: state[k] for k in ("current", "sessions", "programs_ask", "watch", "allocator", "inbox_agent", "caller",
+                                  "may_steer", "notes") if k in state}
 
 
 # @beacon[
 #   id=oc-managers@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only Manager directory with unchanged steering rules and selected-watch plus confirmed-coverage health in text and JSON, and one Allocator: line (covering · starting · overdue · stopped) under Watch:; closed and superseded watches stand down. Exit 1 when the current primary is unknown.,
+#   comment=Read-only Manager directory with unchanged steering rules and selected-watch plus confirmed-coverage health in text and JSON, one Allocator: line and one Inbox: line (covering · starting · overdue · stopped) under Watch:, and a Programs ask: line naming the inbox agent while it covers; closed and superseded watches stand down. Exit 1 when the current primary is unknown.,
 # ]
 def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):

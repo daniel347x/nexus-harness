@@ -575,3 +575,70 @@ def test_the_status_says_whom_programs_ask():
     assert ("Programs ask: Manager-Session-260, the current primary, as no inbox is open (no open sub-session carries "
             "#mgr-inbox) · cc-0260 (Claude Code) · busy") in oc_managers.render(state())
     assert oc_managers.public(duty_state())["programs_ask"]["id"] == "260-a"
+
+
+# ------------------------------------------------------------------------------------ the inbox agent (oc_inbox_agent)
+
+def inbox_state(status="covering", pages=INBOX, caller=None):
+    agent = {"status": status, "session": "ses_inbox1", "title": "Inbox-001", "page": "[ap:INBX01]",
+             "reason": "last wake 2026-11-19 07:00 UTC", "last_wake_at": 1.0, "host": None}
+    return oc_managers.assemble(oc_common.newest_session_row(DOCKS), oc_managers.pages_of(pages), CONVS,
+                                {"claude": True, "opencode": True},
+                                caller or {"conversation": None, "backend": None, "manager": None, "numbers": []},
+                                inbox=agent)
+
+
+def test_the_inbox_agent_is_the_manager_on_duty_while_it_covers_and_today_s_route_otherwise():
+    s = inbox_state()
+    duty = oc_managers.current_target(s)
+    assert (duty["id"], duty["kind"], duty["conversation"]["id"]) == ("inbox", "inbox", "ses_inbox1")
+    assert duty["how"].startswith("the inbox agent Inbox-001 (covering): it settles bookkeeping itself")
+    assert duty["warnings"] == ["the inbox agent Inbox-001 takes the programs' messages; the open #mgr-inbox "
+                                "sub-session 260-a gets none while it covers"]
+    assert duty["inbox"] == {"session": "ses_inbox1", "title": "Inbox-001", "page": "[ap:INBX01]",
+                             "status": "covering", "reason": "last wake 2026-11-19 07:00 UTC", "backend": "opencode"}
+    assert oc_managers.current_target(s, manager=True)["id"] == "260"              # a Manager: the primary
+    assert oc_managers.current_target(s, primary=True)["id"] == "260"              # --manager primary: the primary
+    assert oc_managers.current_target(s, primary=True, allocator=True)["id"] == "inbox"   # the allocator's notices
+    assert oc_managers.current_target(inbox_state("starting"))["id"] == "inbox"
+    for fallen in ("overdue", "stopped", "unknown"):
+        assert oc_managers.current_target(inbox_state(fallen))["id"] == "260-a"   # exactly as today
+        assert oc_managers.current_target(inbox_state(fallen), primary=True, allocator=True)["id"] == "260"
+    assert oc_managers.current_target(inbox_state("overdue", pages=PAGES))["id"] == "260"
+    assert oc_managers.current_target(duty_state())["id"] == "260-a"               # a directory read without it
+
+
+def test_the_inbox_handle_reaches_the_registered_inbox_unless_it_stood_down():
+    overdue = oc_managers.inbox_target(inbox_state("overdue"))
+    assert overdue["id"] == "inbox" and overdue["warnings"] == [
+        "the inbox agent is overdue: last wake 2026-11-19 07:00 UTC"]
+    stopped = oc_managers.inbox_target(inbox_state("stopped"))
+    assert stopped["id"] is None and stopped["why"].startswith("no inbox agent covers (stopped")
+
+
+def test_the_status_names_the_inbox_agent_on_its_own_line_and_where_programs_ask():
+    s = inbox_state()
+    text = oc_managers.render(s)
+    assert ("Programs ask: the inbox agent Inbox-001 (covering): it settles bookkeeping itself and batches the rest "
+            "to the primary about every 15 minutes (hourly while Claude runs hot) · ses_inbox1 (OpenCode) · covering "
+            "(bare `oc.sh steer --manager`; the allocator's notices too)") in text
+    assert "\nInbox: covering · Inbox-001 ses_inbox1 · page [ap:INBX01] · last wake 2026-11-19 07:00 UTC\n" in text
+    assert text.index("Watch:") < text.index("Inbox:")
+    j = oc_managers.public(s)
+    assert j["inbox_agent"]["status"] == "covering" and j["programs_ask"]["id"] == "inbox"
+    assert "Inbox:" not in oc_managers.render(duty_state())
+
+
+def test_a_registered_inbox_session_calls_as_inbox_n_and_may_reach_the_primary():
+    import oc_inbox_agent
+    oc_inbox_agent.start("[ap:INBX01]", launcher=lambda page, title, agent, target: "ses_inbox1", check_host=False)
+    read = oc_managers.identity_of(opencode_caller("ses_inbox1"), {"id": "ses_inbox1", "agent": "quick-grok47sub-high",
+                                                                   "metadata": {"kind": "seat", "socket": "[ap:INBX01]"}})
+    assert read["kind"] == "worker"
+    who = oc_managers.as_inbox(read)
+    assert (who["kind"], who["label"], who["socket"], who["program"], who["reply"]) == (
+        "inbox", "Inbox-001", "[ap:INBX01]", None, "oc.sh steer --manager")
+    assert oc_managers.kind_of(who) in oc_managers.NON_MANAGER
+    assert oc_managers.steer_rule(duty_state(), None, "260", who=who)["allowed"]
+    other = oc_managers.identity_of(opencode_caller("ses_other"), {"id": "ses_other", "metadata": {"kind": "seat"}})
+    assert oc_managers.as_inbox(other) is other

@@ -67,6 +67,7 @@ ROWS: dict[str, str] = {
     "MGR_TOOL.finder": "finder",
     "MGR_TOOL.watch": "watch",
     "MGR_TOOL.allocator": "allocator agent (Allocator-NNN)",
+    "MGR_TOOL.inbox": "inbox agent (Inbox-NNN)",
     "MGR_TOOL.status": "story-so-far and status checks",
     "MGR_TOOL.steer_relay": "steer and relay",
     "PREPASS": "Pre-pass",
@@ -213,7 +214,7 @@ KINDS: tuple[str, ...] = (
 )
 SENDER_KINDS: tuple[str, ...] = (
     "manager", "conductor", "worker", "lead seat", "helper", "fork", "session", "unknown",
-    "host", "script", "human", "runtime", "allocator",
+    "host", "script", "human", "runtime", "allocator", "inbox",
 )
 ROW_BY = ("default", "role", "override")
 

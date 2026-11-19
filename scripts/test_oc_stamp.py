@@ -53,6 +53,15 @@ def test_the_allocator_agent_has_its_own_row_beside_the_watch():
     assert S.row_refusal("MGR_TOOL.allocator") == ("MGR_TOOL.allocator", None)
 
 
+def test_the_inbox_agent_has_its_own_row_beside_the_allocator():
+    """`oc.sh inbox_agent start` launches Inbox-NNN on MGR_TOOL.inbox; --row accepts it; it sends as kind inbox."""
+    assert S.ROWS["MGR_TOOL.inbox"] == "inbox agent (Inbox-NNN)"
+    codes = list(S.ROWS)
+    assert codes.index("MGR_TOOL.inbox") == codes.index("MGR_TOOL.allocator") + 1
+    assert S.row_refusal("MGR_TOOL.inbox") == ("MGR_TOOL.inbox", None)
+    assert "inbox" in S.SENDER_KINDS
+
+
 AMENDMENT_3 = {  # contract [ap:CLOD2S] Amendment 3, item 1, verbatim
     "IMPL": "Implementer", "RESEARCH": "Research and analysis", "PROSE": "Prose", "PREPASS": "Pre-pass base",
     "SPEC_AUTHOR": "Spec author", "PROMPT_AUTHOR": "Prompt author", "CONSOLIDATOR": "Consolidator",
@@ -359,7 +368,7 @@ def test_relay_stamp_entries_are_additive_and_keep_the_family_order():
     assert "oc_relay" in S.LAUNCHERS
     # Frozen at fd254255, including dictionary order and every existing description. Later additive rows (the
     # allocator agent's MGR_TOOL.allocator, after MGR_TOOL.watch) are left out of the frozen hash the same way.
-    later = {"MGR_TOOL.allocator"}
+    later = {"MGR_TOOL.allocator", "MGR_TOOL.inbox"}
     old = {
         "ROWS": ({k: v for k, v in S.ROWS.items() if k not in additions and k not in later},
                  "69b204f0ebc8b8a0b12a42bfb953d6e3ba10c5465932552473c34ae119b594ea"),

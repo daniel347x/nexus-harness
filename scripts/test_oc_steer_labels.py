@@ -190,3 +190,80 @@ def test_allocator_rules_cli_is_refused_in_one_plain_line(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert captured.out == "REFUSED: --allocator cannot use --rules; the Seat allocator never speaks for Dan. Nothing sent.\n"
     assert captured.err == ""
+
+
+# ------------------------------------------------------------------------------------ the inbox agent (oc_inbox_agent)
+
+INBOX_WHO = {**ADHOC, "kind": "inbox", "label": "Inbox-001", "reply": "oc.sh steer --manager", "program": None,
+             "socket": "[ap:INBX01]"}
+
+
+def relay_message(kind, under=None, to_worker=False):
+    """One line of a primary's batch reply as the inbox agent fans it out (oc_inbox_agent.relay_send → voice relay)."""
+    relay = {"number": "306", "via": "Inbox-001", "dan": kind == "dan", "under": under}
+    rules = kind != "writes"
+    v = oc_steer.voice(INBOX_WHO, rules, "306", under, to_worker=to_worker, relay=relay)
+    return oc_steer.compose(TEXT, rules, "306", worker_reminder=to_worker, sender=v["sender"], under=v["under"],
+                            reply=v["reply"], reminder=v["reminder"], via=v.get("via"))
+
+
+RELAYS = [  # (message, sender, kind, under, dan, reply)
+    (relay_message("writes"), "Manager-Session-306", "writes", None, None, "oc.sh steer --manager"),
+    (relay_message("rules", "[ap:9YT8P2]"), "Manager-Session-306", "rules", "[ap:9YT8P2]", None,
+     "oc.sh steer --manager"),
+    (relay_message("dan"), None, None, None, "rules", None),
+    (relay_message("writes", to_worker=True), "Manager-Session-306", "writes", None, None, None),
+]
+
+
+@pytest.mark.parametrize("message, sender, kind, under, dan, reply", RELAYS)
+def test_a_relay_keeps_the_primarys_own_head_and_names_the_inbox_in_its_tail(message, sender, kind, under, dan, reply):
+    head, tail = oc_steer.LABEL_HEAD.match(message), oc_steer.LABEL_TAIL.search(message)
+    assert head and tail, message
+    assert (head["sender"], head["kind"], head["under"], head["dan"]) == (sender, kind, under, dan), message
+    assert tail["reply"] == reply and (tail["via"] or tail["rvia"]) == "Inbox-001", message
+    if sender:
+        assert tail["from"] == sender and "not Dan" in message
+    else:
+        assert tail["relay"] == "Manager-Session-306"
+    assert oc_claude_view.queued_message({'type': 'attachment', 'attachment': {
+        'type': 'queued_command', 'prompt': message}})['origin'] == "steer"
+
+
+def test_the_relay_exact_strings():
+    assert relay_message("writes") == (f"Manager-Session-306 writes: {TEXT} (from Manager-Session-306 via Inbox-001, "
+                                       "not Dan; reply with oc.sh steer --manager)")
+    assert relay_message("rules", "[ap:9YT8P2]") == (
+        f"Manager-Session-306 rules, under [ap:9YT8P2]: {TEXT} (from Manager-Session-306 via Inbox-001, not Dan; "
+        "reply with oc.sh steer --manager)")
+    assert relay_message("dan") == f"Dan rules: {TEXT} (relayed by Manager-Session-306 via Inbox-001)"
+
+
+def test_the_inbox_agent_speaks_as_itself_and_never_rules():
+    v = oc_steer.voice(INBOX_WHO, False, None)
+    own = oc_steer.compose(TEXT, False, None, sender=v["sender"], reply=v["reply"])
+    assert own == f"Inbox-001 writes: {TEXT} (from Inbox-001, not Dan; reply with oc.sh steer --manager)"
+    batch = oc_steer.compose_manager(TEXT, False, None, label="Inbox-001", reply=None)   # answered in the primary's chat
+    assert batch == f"Inbox-001 writes: {TEXT} (from Inbox-001, not Dan)"
+    for message in (own, batch):
+        head, tail = oc_steer.LABEL_HEAD.match(message), oc_steer.LABEL_TAIL.search(message)
+        assert (head["sender"], head["kind"], tail["from"], tail["via"]) == ("Inbox-001", "writes", "Inbox-001", None)
+        assert oc_claude_view.queued_message({'type': 'attachment', 'attachment': {
+            'type': 'queued_command', 'prompt': message}})['origin'] == "steer"
+    assert "never rules" in oc_steer.rules_refusal(INBOX_WHO, "[ap:PROG01]")
+
+
+def test_a_primarys_reply_route_names_the_manager_on_duty_while_the_inbox_agent_covers():
+    import oc_inbox_agent
+    assert program_message(MANAGER, False).endswith("reply with oc.sh steer --manager 261)")
+    oc_inbox_agent.beat("ses_inbox00000000000000001", "[ap:INBX01]")
+    assert oc_steer.voice(MANAGER, False, "261")["reply"] == "oc.sh steer --manager"
+    assert oc_steer.voice(MANAGER, False, "261-a")["reply"] == "oc.sh steer --manager 261-a"   # a sub-session's own
+    assert oc_steer.voice(MANAGER, True, "261")["reply"] is None                              # Dan's relay: none
+    assert oc_steer.compose_manager(TEXT, False, "260").endswith("reply with oc.sh steer --manager 260)")   # Manager to Manager
+
+
+def test_the_usage_ledger_reads_the_inbox_agent_as_its_own_sender():
+    import usage_db_turns
+    assert usage_db_turns._sender_kind("Inbox-001") == "inbox"
+    assert usage_db_turns.LABEL_RX.match(f"Inbox-001 writes: {TEXT} (from Inbox-001, not Dan)")["sender"] == "Inbox-001"

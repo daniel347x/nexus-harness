@@ -1,0 +1,447 @@
+"""oc.sh inbox_agent offline: covering · starting · overdue · stopped on a fake clock, never two, the handoff, every
+item's disposition (hold · done · reply), the batch as the primary reads it, the reply guard (only lines echoing the
+batch's id; none → asked once, never guessed) and the fan-out, each line once under the primary's own words.
+
+The state directory is a temporary folder (conftest), and the launcher, the liveness read, the primary, its reply and
+the relays are stubs: nothing here reaches Workflowy, OpenCode or the Claude host."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import oc_inbox_agent as inbox  # noqa: E402
+
+T0 = 1_795_000_000.0
+MIN = 60.0
+ONE, TWO = "ses_inbox000000000000000001", "ses_inbox000000000000000002"
+PAGE = "[ap:INBX01]"
+
+
+def alive(_session):
+    return True, "alive (OpenCode)"
+
+
+def dead(_session):
+    return False, "its OpenCode session is gone"
+
+
+def ticking(_timer):
+    return True
+
+
+def idle(_timer):
+    return False
+
+
+def launcher_for(session):
+    calls = []
+
+    def launch(page, title, agent_name, target):
+        calls.append((page, title, agent_name, target))
+        return session
+    return launch, calls
+
+
+def started(tmp_path, now=T0, session=ONE):
+    launch, _ = launcher_for(session)
+    return inbox.start(PAGE, now=now, state_dir=tmp_path, launcher=launch, alive=alive)
+
+
+def message(tmp_path, *, sender="Conductor -004 of [ap:PROGA1]", program="[ap:PROGA1]",
+            reply='oc.sh steer "[ap:PROGA1]"', text="May I add one test file outside my write list?", now=T0,
+            kind="conductor", session=ONE):
+    """What oc_steer.run_inbox does around one delivery: admit (📥N), then arrived."""
+    n = inbox.admit(session=session, sender=sender, sender_kind=kind, program=program, reply=reply, sid=None,
+                    verb="writes", under=None, text=text, now=now, state_dir=tmp_path)
+    inbox.arrived(n, message_id=f"msg_{n}", conversation=session, now=now, state_dir=tmp_path)
+    return n
+
+
+def report(tmp_path, now, **kw):
+    kw.setdefault("alive", alive)
+    kw.setdefault("timer_alive", idle)
+    return inbox.status(now=now, state=inbox.load(tmp_path), **kw)
+
+
+cold = lambda: ("cold", "Claude cold")   # noqa: E731
+hot = lambda: ("hot", "Claude hot")      # noqa: E731
+
+
+# ------------------------------------------------------------------------------------ lifecycle
+
+def test_nobody_registered_reads_stopped(tmp_path):
+    out = report(tmp_path, T0)
+    assert out["status"] == "stopped" and inbox.EXIT["stopped"] == 5 and inbox.target(state={}) is None
+
+
+def test_start_launches_grok_on_its_row_and_reads_starting_then_overdue_if_nothing_is_settled(tmp_path):
+    launch, calls = launcher_for(ONE)
+    out = inbox.start(PAGE, now=T0, state_dir=tmp_path, launcher=launch, alive=alive)
+    assert out["status"] == "starting" and inbox.EXIT["starting"] == 3
+    assert calls == [(PAGE, "Inbox-001", "quick-grok47sub-high", "0.3")]
+    assert report(tmp_path, T0 + 20 * MIN)["status"] == "starting"
+    late = report(tmp_path, T0 + 31 * MIN)
+    assert late["status"] == "overdue" and "never settled" in late["reason"]
+    assert inbox.target(state=inbox.load(tmp_path), check_host=False, now=T0 + MIN)["session"] == ONE   # starting
+    assert inbox.target(state=inbox.load(tmp_path), check_host=False, now=T0 + 31 * MIN) is None        # overdue
+
+
+def test_never_two_and_the_handoff_moves_the_open_items(tmp_path):
+    started(tmp_path)
+    n = message(tmp_path, now=T0 + MIN)
+    launch, calls = launcher_for(TWO)
+    with pytest.raises(ValueError, match="never two inbox agents"):
+        inbox.start(PAGE, now=T0 + 2 * MIN, state_dir=tmp_path, launcher=launch, alive=alive)
+    with pytest.raises(ValueError, match="the current inbox agent is"):
+        inbox.start(PAGE, successor_of=TWO, now=T0 + 2 * MIN, state_dir=tmp_path, launcher=launch, alive=alive)
+    assert calls == []
+    out = inbox.start("[ap:INBX02]", successor_of=ONE, now=T0 + 3 * MIN, state_dir=tmp_path, launcher=launch,
+                      alive=alive)
+    assert out["session"] == TWO and out["title"] == "Inbox-002" and calls[0][1] == "Inbox-002"
+    assert inbox.load(tmp_path)["items"][str(n)]["session"] == TWO
+    after = inbox.stop(ONE, now=T0 + 4 * MIN, state_dir=tmp_path)
+    assert after["session"] == TWO and after["status"] == "starting"
+
+
+def test_an_overdue_inbox_may_be_replaced_and_a_stopped_one_reads_stopped(tmp_path):
+    started(tmp_path)
+    inbox.beat(ONE, now=T0 + MIN, state_dir=tmp_path)
+    assert report(tmp_path, T0 + 2 * MIN, alive=dead)["status"] == "overdue"
+    launch, _ = launcher_for(TWO)
+    out = inbox.start("[ap:INBX02]", now=T0 + 2 * MIN, state_dir=tmp_path, launcher=launch, alive=dead)
+    assert out["session"] == TWO
+    inbox.stop(TWO, now=T0 + 3 * MIN, state_dir=tmp_path)
+    assert report(tmp_path, T0 + 4 * MIN)["status"] == "stopped"
+
+
+def test_a_hand_launched_inbox_is_adopted_by_its_first_beat_and_covers_while_idle(tmp_path):
+    out, warning = inbox.beat(ONE, PAGE, now=T0, state_dir=tmp_path)
+    assert warning is None and out["status"] == "covering" and out["session"] == ONE and out["title"] == "Inbox-001"
+    assert report(tmp_path, T0 + 6 * 60 * MIN)["status"] == "covering"   # no messages, no timer: still covering
+    assert report(tmp_path, T0 + MIN, alive=dead)["status"] == "overdue"
+    unknown = report(tmp_path, T0 + MIN, alive=lambda s: (None, "OpenCode unreadable (refused)"))
+    assert unknown["status"] == "covering" and unknown["host"].startswith("OpenCode unreadable")
+
+
+def test_an_item_without_a_disposition_for_twenty_minutes_reads_overdue(tmp_path):
+    inbox.beat(ONE, PAGE, now=T0, state_dir=tmp_path)
+    n = message(tmp_path, now=T0 + MIN)
+    assert report(tmp_path, T0 + 20 * MIN)["status"] == "covering"
+    late = report(tmp_path, T0 + 22 * MIN)
+    assert late["status"] == "overdue" and f"item {n} from Conductor -004 of [ap:PROGA1]" in late["reason"]
+    inbox.done(n, "ack: no reply needed", now=T0 + 23 * MIN, state_dir=tmp_path)
+    assert report(tmp_path, T0 + 24 * MIN)["status"] == "covering"
+
+
+def test_a_due_batch_with_no_tick_reads_overdue_ten_minutes_after_its_time(tmp_path):
+    inbox.beat(ONE, PAGE, now=T0, state_dir=tmp_path)
+    n = message(tmp_path, now=T0)
+    inbox.hold(n, "asks a small grant", now=T0, state_dir=tmp_path, band_reader=cold)
+    assert report(tmp_path, T0 + 24 * MIN)["status"] == "covering"
+    assert report(tmp_path, T0 + 26 * MIN, timer_alive=ticking)["status"] == "covering"
+    late = report(tmp_path, T0 + 26 * MIN)
+    assert late["status"] == "overdue" and "has not gone out" in late["reason"]
+
+
+@pytest.mark.parametrize("model, agent, warned", [
+    (None, "quick-grok47sub-high", False), ("grok", "quick-grok47sub-high", False), ("kimi", "quick-kimi31-max", False),
+    ("kimi31-max", "quick-kimi31-max", False), ("gpt", "quick-sol62-xhigh", False), ("sol62-xhigh", "quick-sol62-xhigh", False),
+    ("fable", "quick-grok47sub-high", True)])
+def test_the_model_choice_warns_on_an_unknown_name_and_never_refuses(model, agent, warned):
+    chosen, warning = inbox.agent_for(model, None)
+    assert chosen == agent and bool(warning) == warned
+    assert inbox.agent_for("kimi", "quick-anything") == ("quick-anything", None)
+
+
+def test_the_launch_reads_an_opencode_or_claude_id(monkeypatch):
+    class Done:
+        def __init__(self, out):
+            self.stdout, self.stderr, self.returncode = out, "", 0
+    monkeypatch.setattr(inbox.subprocess, "run", lambda *a, **k: Done(
+        "⚡ QUICK WORKER ses_2f1aBcD000 · quick-grok47sub-high (xai/grok-4.7 · high) · socket [ap:INBX01]\n"))
+    assert inbox.launch(PAGE, "Inbox-001", "quick-grok47sub-high") == "ses_2f1aBcD000"
+
+
+# ------------------------------------------------------------------------------------ items
+
+def test_a_message_is_admitted_tagged_and_logged_only_once_delivered(tmp_path):
+    started(tmp_path)
+    n = inbox.admit(session=ONE, sender="Seat allocator", sender_kind="allocator", program=None, reply=None, sid=None,
+                    verb="writes", under=None, text="stuck: Conductor -190 idle since 05:10", now=T0, state_dir=tmp_path)
+    assert inbox.tagged(n, "x") == f"📥{n} · x"
+    assert inbox.open_items(inbox.load(tmp_path)) == []                                       # sending: not yet in
+    assert [e["event"] for e in inbox.read_log(tmp_path)] == ["start"]
+    inbox.arrived(n, message_id="msg_1", conversation=ONE, now=T0 + 1, state_dir=tmp_path)
+    assert [i["n"] for i in inbox.open_items(inbox.load(tmp_path))] == [n]
+    (entry,) = [e for e in inbox.read_log(tmp_path) if e["event"] == "in"]
+    assert entry["sender"] == "Seat allocator" and entry["n"] == n and entry["message_id"] == "msg_1"
+
+
+def test_the_first_hold_opens_a_fifteen_minute_window_or_an_hour_while_claude_reads_hot(tmp_path):
+    started(tmp_path)
+    a, b = message(tmp_path), message(tmp_path, text="second")
+    first = inbox.hold(a, "asks a grant", recommends="yes", now=T0, state_dir=tmp_path, band_reader=cold)
+    assert first["due"] == T0 + 15 * MIN and first["ticking"] is False
+    second = inbox.hold(b, "another", now=T0 + 5 * MIN, state_dir=tmp_path,
+                        band_reader=lambda: pytest.fail("an open window reads no posture"))
+    assert second["due"] == T0 + 15 * MIN
+    other = tmp_path / "hot"
+    inbox.beat(ONE, PAGE, now=T0, state_dir=other)
+    c = message(other)
+    assert inbox.hold(c, "x", now=T0, state_dir=other, band_reader=hot)["due"] == T0 + 60 * MIN
+    d = message(other, text="urgent")
+    assert inbox.hold(d, "HALT on a critical program", urgent=True, now=T0 + MIN, state_dir=other)["due"] == T0 + MIN
+
+
+def test_a_settled_item_takes_no_second_disposition_and_an_unknown_one_is_named(tmp_path):
+    started(tmp_path)
+    n = message(tmp_path)
+    inbox.done(n, "progress note", now=T0, state_dir=tmp_path)
+    with pytest.raises(ValueError, match="already done"):
+        inbox.hold(n, "x", now=T0, state_dir=tmp_path, band_reader=cold)
+    with pytest.raises(ValueError, match="no inbox item 99"):
+        inbox.done(99, state_dir=tmp_path)
+    assert [e["event"] for e in inbox.read_log(tmp_path)] == ["start", "in", "done"]
+
+
+@pytest.mark.parametrize("reply, expected", [
+    ('oc.sh steer "[ap:PROGA1]"', ("[ap:PROGA1]", None)),
+    ('oc.sh steer "[ap:PROGA1]" --sid cc-1234abcd', ("[ap:PROGA1]", "cc-1234abcd")),
+    (None, (None, None))])
+def test_a_reply_goes_to_the_senders_own_route(reply, expected):
+    assert inbox.route_of({"reply": reply, "program": None}) == expected
+
+
+def test_the_inbox_answers_bookkeeping_itself_through_the_senders_route(tmp_path):
+    started(tmp_path)
+    n = message(tmp_path, sender="worker on [ap:SOCK01]", reply='oc.sh steer "[ap:PROGA1]" --sid cc-1234abcd',
+                kind="worker")
+    sent = []
+    rc = inbox.reply(n, "Your report is recorded; no reply is needed.", now=T0, state_dir=tmp_path,
+                     send=lambda argv: (sent.append(argv), (0, "ok"))[1])
+    assert rc == 0 and sent[0][:3] == ["[ap:PROGA1]", "--asks", "--record"] and sent[0][-2:] == ["--sid", "cc-1234abcd"]
+    assert inbox.load(tmp_path)["items"][str(n)]["state"] == "answered"
+    allocator = message(tmp_path, sender="Seat allocator", program=None, reply=None, kind="allocator")
+    with pytest.raises(ValueError, match="takes no reply"):
+        inbox.reply(allocator, "noted", state_dir=tmp_path, send=lambda argv: pytest.fail("never sent"))
+
+
+# ------------------------------------------------------------------------------------ the batch and its reply
+
+def held_batch(tmp_path):
+    started(tmp_path)
+    a = message(tmp_path, now=T0)
+    b = message(tmp_path, sender="Conductor -011 of [ap:PROGB2]", program="[ap:PROGB2]",
+                reply='oc.sh steer "[ap:PROGB2]"', text="HALT [ap:HALT01]: auditor vs Conductor", now=T0 + MIN)
+    c = message(tmp_path, sender="Seat allocator", program=None, reply=None, kind="allocator",
+                text="stuck: seat a successor?", now=T0 + 2 * MIN)
+    inbox.hold(a, "asks a small grant: one test file outside its write list", recommends="yes", now=T0 + 3 * MIN,
+               state_dir=tmp_path, band_reader=cold)
+    inbox.hold(b, "HALT [ap:HALT01]: the auditor and the Conductor disagree", recommends="the auditor's option",
+               now=T0 + 3 * MIN, state_dir=tmp_path)
+    inbox.hold(c, "Conductor -190 of [ap:6MU3WV] idle since 05:10 with no handoff: seat a successor?",
+               now=T0 + 3 * MIN, state_dir=tmp_path)
+    return a, b, c
+
+
+def test_the_batch_reads_as_one_message_with_the_reply_format(tmp_path):
+    a, b, c = held_batch(tmp_path)
+    items = inbox.waiting(inbox.load(tmp_path))
+    text = inbox.compose_batch("B0007", items, title="Inbox-001", now=T0 + 18 * MIN)
+    assert text.splitlines()[0].startswith("📦 Batch B0007 · 3 items · Inbox-001 · ")
+    assert f"B0007.1 · Conductor -004 of [ap:PROGA1] · 📥{a} " in text and "Recommends: yes" in text
+    assert f"B0007.3 · Seat allocator · 📥{c} " in text
+    assert "`B0007.N → [ap:PROG]: your words`" in text and "`B0007 (hold)`" in text and "I ignore the rest" in text
+    assert inbox.compose_batch("B0008", items[:1], title="Inbox-001", now=T0, urgent=True).startswith(
+        "⚡ Urgent B0008 · 1 item ·")
+
+
+def test_the_reply_guard_takes_only_this_batchs_lines():
+    reply = "\n".join([
+        "Here is what I decided for Dan's programs:",
+        "B0007.1 → [ap:PROGA1]: Yes, take the extra test file: your Brief's write grant covers it.",
+        "- **B0007.2** -> [ap:PROGB2] (rules, under [ap:9YT8P2]): Decide it as the auditor recommends.",
+        "B0007.3 (noted)",
+        "B0006.1 → [ap:PROGA1]: an older batch's line",
+        "→ [ap:PROGA1]: no batch id",
+        "B0007.9 → [ap:PROGA1]: no such item",
+        "B0007.2 → PROGB2: no handle",
+        "*assistant message final*",
+        "`B0007 → [ap:PROGC3] (Dan rules): Stop after this unit.`",
+    ])
+    lines, odd = inbox.parse_reply(reply, "B0007", 3)
+    assert lines == [
+        {"item": 1, "target": "[ap:PROGA1]", "kind": "writes", "under": None,
+         "text": "Yes, take the extra test file: your Brief's write grant covers it."},
+        {"item": 2, "target": "[ap:PROGB2]", "kind": "rules", "under": "[ap:9YT8P2]",
+         "text": "Decide it as the auditor recommends."},
+        {"item": 3, "settle": "noted"},
+        {"item": None, "target": "[ap:PROGC3]", "kind": "dan", "under": None, "text": "Stop after this unit."}]
+    assert odd == ["B0007.9 → [ap:PROGA1]: no such item", "B0007.2 → PROGB2: no handle"]
+    assert inbox.parse_reply("B0007 (hold)", "B0007", 3)[0] == [{"item": None, "settle": "hold"}]
+    assert inbox.parse_reply("Thanks, noted all of these.", "B0007", 3) == ([], [])
+
+
+class Primary:
+    """The current primary: takes each send (a batch, then perhaps one follow-up) and answers from a script."""
+
+    def __init__(self, *answers, rc=0):
+        self.answers, self.sent, self.rc = list(answers), [], rc
+
+    def send(self, text, *, urgent, max_s, state_dir=None):
+        self.sent.append((text, urgent))
+        if self.rc:
+            return {"rc": self.rc, "conversation": None, "message_id": None, "number": None, "record": None,
+                    "output": "⏳ steer still waiting: still mid-turn"}
+        return {"rc": 0, "conversation": "cc-primary", "message_id": f"m{len(self.sent)}", "number": "306",
+                "record": "[ap:REC001]", "output": "📨 recorded"}
+
+    def wait(self, conversation, message_id, *, deadline):
+        return self.answers.pop(0) if self.answers else ("not yet", "its turn on the question is still running")
+
+
+class Relays:
+    def __init__(self, rc=0):
+        self.calls, self.rc = [], rc
+
+    def __call__(self, **kw):
+        self.calls.append(kw)
+        return self.rc, f"📨 recorded under its Working notes as #prog-steer--expand → [ap:REL{len(self.calls):03d}]"
+
+
+def run_tick(tmp_path, primary, relays, **kw):
+    lines = []
+    code = inbox.tick(state_dir=tmp_path, sleep=lambda s: None, clock=lambda: T0 + 20 * MIN, sender=primary.send,
+                      waiter=primary.wait, relay=relays, publisher=lambda **_: None, out=lines.append, **kw)
+    return code, "\n".join(lines)
+
+
+def test_tick_sends_one_batch_when_due_and_fans_out_each_line_under_the_primarys_words(tmp_path):
+    a, b, c = held_batch(tmp_path)
+    answer = ("B0001.1 → [ap:PROGA1]: Yes, take it.\n"
+              "B0001.2 → [ap:PROGB2] (rules, under [ap:9YT8P2]): Decide it as the auditor recommends.\n"
+              "B0001.3 (noted)\nI'll tell Dan about the rest myself.")
+    primary, relays = Primary(("answered", answer)), Relays()
+    code, out = run_tick(tmp_path, primary, relays)
+    assert code == 0, out
+    assert len(primary.sent) == 1 and primary.sent[0][1] is False and primary.sent[0][0].startswith("📦 Batch B0001")
+    assert [(r["target"], r["kind"], r["under"], r["number"], r["via"], r["sid"]) for r in relays.calls] == [
+        ("[ap:PROGA1]", "writes", None, "306", "Inbox-001", None),
+        ("[ap:PROGB2]", "rules", "[ap:9YT8P2]", "306", "Inbox-001", None)]
+    items = inbox.load(tmp_path)["items"]
+    assert (items[str(a)]["state"], items[str(b)]["state"], items[str(c)]["state"]) == ("relayed", "relayed", "noted")
+    assert "✅ B0001 answered: 2 sent, 1 noted, 0 failed, 0 still open" in out
+    events = [e["event"] for e in inbox.read_log(tmp_path)]
+    assert events.count("batched") == 1 and events.count("answered") == 1 and events.count("relayed") == 2
+    assert inbox.load(tmp_path)["batches"]["B0001"]["state"] == "answered"
+    # collecting again sends nothing twice
+    assert inbox.collect("B0001", state_dir=tmp_path, relay=relays, out=lambda *_: None) == 0
+    assert len(relays.calls) == 2
+
+
+def test_a_worker_asker_gets_the_answer_in_its_own_session(tmp_path):
+    started(tmp_path)
+    n = message(tmp_path, sender="worker on [ap:SOCK01]", reply='oc.sh steer "[ap:PROGA1]" --sid cc-1234abcd',
+                kind="worker")
+    inbox.hold(n, "asks which spec governs", now=T0, state_dir=tmp_path, band_reader=cold)
+    primary, relays = Primary(("answered", "B0001.1 → [ap:PROGA1]: The locked spec, rev 3.")), Relays()
+    assert run_tick(tmp_path, primary, relays)[0] == 0
+    assert relays.calls[0]["sid"] == "cc-1234abcd"
+
+
+def test_an_unanswered_item_rides_the_next_batch_with_its_count(tmp_path):
+    a, b, c = held_batch(tmp_path)
+    primary, relays = Primary(("answered", "B0001.1 → [ap:PROGA1]: Yes.")), Relays()
+    code, out = run_tick(tmp_path, primary, relays)
+    assert code == 0 and "2 still open" in out and "arm the tick again" in out
+    state = inbox.load(tmp_path)
+    assert [i["n"] for i in inbox.waiting(state)] == [b, c] and state["items"][str(b)]["asked"] == 1
+    assert "asked 1× before" in inbox.compose_batch("B0002", inbox.waiting(state), title="Inbox-001", now=T0)
+
+
+def test_a_reply_with_no_line_for_the_batch_is_asked_about_once_never_guessed(tmp_path):
+    a, b, c = held_batch(tmp_path)
+    primary = Primary(("answered", "Thanks; I'll look at these with Dan."),
+                      ("answered", "B0001 (hold)"))
+    relays = Relays()
+    code, out = run_tick(tmp_path, primary, relays)
+    assert code == 0 and relays.calls == []
+    assert len(primary.sent) == 2 and primary.sent[1][0].startswith("📥 B0001: your reply had no answer line for it")
+    assert [i["n"] for i in inbox.waiting(inbox.load(tmp_path))] == [a, b, c]
+    assert all(i.get("asked", 0) == 0 for i in inbox.waiting(inbox.load(tmp_path)))    # held, not unanswered
+
+
+def test_two_replies_with_no_line_leave_the_items_for_the_next_batch(tmp_path):
+    a, b, c = held_batch(tmp_path)
+    primary = Primary(("answered", "Noted."), ("answered", "Still thinking."))
+    code, out = run_tick(tmp_path, primary, Relays())
+    assert code == 4 and "Nothing was guessed or sent" in out and len(primary.sent) == 2
+    state = inbox.load(tmp_path)
+    assert state["batches"]["B0001"]["state"] == "unanswered" and len(inbox.waiting(state)) == 3
+
+
+def test_a_primary_still_mid_turn_keeps_the_items_and_a_quiet_tick_sends_nothing(tmp_path):
+    held_batch(tmp_path)
+    code, out = run_tick(tmp_path, Primary(rc=2), Relays())
+    assert code == 2 and "not sent" in out
+    state = inbox.load(tmp_path)
+    assert state["batches"]["B0001"]["state"] == "unsent" and len(inbox.waiting(state)) == 3
+    empty = tmp_path / "empty"
+    inbox.beat(ONE, PAGE, now=T0, state_dir=empty)
+    assert run_tick(empty, Primary(), Relays()) == (0, "Nothing waits: no batch sent.")
+
+
+def test_no_reply_yet_is_collected_later(tmp_path):
+    held_batch(tmp_path)
+    primary, relays = Primary(), Relays()
+    code, out = run_tick(tmp_path, primary, relays)
+    assert code == 2 and "oc.sh inbox_agent collect B0001" in out
+    assert inbox.load(tmp_path)["batches"]["B0001"]["state"] == "sent"
+    primary.answers.append(("answered", "B0001.1 → [ap:PROGA1]: Yes.\nB0001.2 (noted)\nB0001.3 (noted)"))
+    assert inbox.collect("B0001", state_dir=tmp_path, sender=primary.send, waiter=primary.wait, relay=relays,
+                         publisher=lambda **_: None, out=lambda *_: None) == 0
+    assert len(relays.calls) == 1 and inbox.waiting(inbox.load(tmp_path)) == []
+
+
+def test_an_urgent_item_goes_at_once_as_urgent(tmp_path):
+    started(tmp_path)
+    n = message(tmp_path, text="HALT on a critical program")
+    inbox.hold(n, "HALT [ap:HALT02] on critical unified archiving", urgent=True, now=T0, state_dir=tmp_path)
+    primary = Primary(("answered", "B0001.1 → [ap:PROGA1] (Dan rules): Hold until morning."))
+    relays = Relays()
+    assert run_tick(tmp_path, primary, relays)[0] == 0
+    assert primary.sent[0][1] is True and primary.sent[0][0].startswith("⚡ Urgent B0001")
+    assert relays.calls[0]["kind"] == "dan"
+
+
+def test_the_log_reads_as_the_inbox_history(tmp_path):
+    a, b, c = held_batch(tmp_path)
+    run_tick(tmp_path, Primary(("answered", "B0001.1 → [ap:PROGA1]: Yes.\nB0001.2 (noted)\nB0001.3 (noted)")),
+             Relays())
+    text = inbox.render_log(inbox.read_log(tmp_path))
+    assert text.startswith("## ") and f"📥{a} in · Conductor -004 of [ap:PROGA1]" in text
+    assert f"⏸ {a} held for the next batch" in text and "📦 B0001 → Manager-Session-306" in text
+    assert "💬 B0001 answered by the primary · 3 line(s)" in text and "➜ B0001 → [ap:PROGA1] · writes · Yes." in text
+    assert f"✓ {b} noted by the primary (B0001)" in text
+
+
+def test_the_command_prints_status_and_exits_with_its_code(tmp_path, capsys):
+    assert inbox.main(["status", "--no-host"]) == 5
+    inbox.beat(ONE, PAGE, now=T0)
+    capsys.readouterr()
+    assert inbox.main(["status", "--json", "--no-host"]) in (0, 4)
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["session"] == ONE and shown["page"] == PAGE
+    assert inbox.main(["queue"]) == 0 and "No open items." in capsys.readouterr().out
+
+
+def test_the_registered_session_is_known_as_itself(tmp_path):
+    started(tmp_path)
+    found = inbox.registered(ONE, inbox.load(tmp_path))
+    assert found == {"session": ONE, "title": "Inbox-001", "page": PAGE, "current": True}
+    assert inbox.registered("ses_someone_else", inbox.load(tmp_path)) is None and inbox.registered(None) is None
