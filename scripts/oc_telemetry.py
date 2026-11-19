@@ -64,9 +64,11 @@ from contextlib import closing, contextmanager
 import gzip
 import json
 import os
+import posixpath
 import re
 import shlex
 import sqlite3
+import stat
 import statistics
 import sys
 import tempfile
@@ -74,8 +76,8 @@ import time
 if os.name != "nt":  # Windows CLI entry re-executes in WSL before using the cache.
     import fcntl
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
-from pathlib import Path
+from functools import partial
+from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -86,7 +88,7 @@ from oc_search import to_wsl_path  # noqa: E402
 
 HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
 CACHE_DIR = Path(os.environ.get("OC_TELEMETRY_DIR") or Path.home() / ".local/state/opencode-companion/telemetry")
-EXTRACT_VERSION = 18          # delivered mid-turn messages share the live reader's indexes and recognition
+EXTRACT_VERSION = 19          # file-tool cwd, named worktrees and shell exit status
 CACHE_IDLE_SECONDS = 7 * 24 * 3600   # regenerable parses, not conversation retention
 CACHE_SWEEP_SECONDS = 6 * 3600
 CACHE_TOUCH_SECONDS = 3600           # also spares newly published/in-use entries from a sweep
@@ -173,6 +175,11 @@ SID_RX = re.compile(r"\b(ses_[0-9A-Za-z]{20,40}|cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a
 # unit and leg labels come from its title. Its role is the session_role line.
 JOB_ROOT_RX = re.compile(r"\bof job (\[ap:[0-9A-Z]+\]|[0-9a-f]{8})")
 SESSION_ROLE_RX = re.compile(r"\bsession_role:\s*[*`]*([A-Za-z][A-Za-z_]*(?: [A-Za-z][A-Za-z_]*){0,2})")
+WORKTREE_FIELD_RX = re.compile(
+    r"(?im)^[ \t]*(?:\d+\s*\|[ \t]*)?(?:[-*][ \t]+)?\*{0,2}(?:worktree(?: path)?|working_directory)"
+    r"\*{0,2}(?:[ \t]*:\*{0,2})?[ \t]+(?:`([^`\n]+)`|\"([^\"\n]+)\"|'([^'\n]+)'|([^\s]+))"
+)
+SHELL_PATH_LITERAL_RX = re.compile(r"""['"]((?:/|~/|(?:\.\.?/)*tmp/|[A-Za-z]:[\\/])[^'"\n]+)['"]""")
 
 
 def norm_tool(name: str | None) -> str:
@@ -214,7 +221,7 @@ def _json_head(out: str) -> dict:
 
 
 def compact_call(name: str | None, inp) -> dict:
-    """Executed test/refresh/wait facts and explicit background or join identities; finish_call adds output facts."""
+    """Keep path and working-directory inputs, execution facts and join identities; finish_call adds output facts."""
     tool = norm_tool(name)
     inp = inp if isinstance(inp, dict) else {}
     raw = json.dumps(inp, ensure_ascii=False, default=str)
@@ -223,6 +230,10 @@ def compact_call(name: str | None, inp) -> dict:
     except UnicodeEncodeError:
         in_len = len(raw.encode("utf-8", "surrogatepass"))
     c: dict = {"tool": tool, "in_len": in_len}
+    if tool in FILE_READ or tool in FILE_EDIT or tool in SHELL:
+        wd = inp.get("workdir") or inp.get("cwd") or inp.get("working_directory")
+        if isinstance(wd, str) and wd:
+            c["wd"] = wd
     if tool.startswith("wf."):
         p = params_of(inp)
         c["verb"] = str(inp.get("verb") or "")
@@ -278,9 +289,6 @@ def compact_call(name: str | None, inp) -> dict:
         join = shell_join(cmd)
         if join:
             c.update(join)
-        wd = str(inp.get("workdir") or inp.get("cwd") or "")
-        if wd:
-            c["wd"] = wd
         c["desc"] = "$ " + re.sub(r"\s+", " ", cmd)[:80]
     elif tool == "taskoutput":
         c["desc"] = tool
@@ -292,7 +300,7 @@ def compact_call(name: str | None, inp) -> dict:
 
 
 def finish_call(c: dict, out: str, ok: bool) -> None:
-    """Output facts: sizes/results plus daemon lifetime receipts and exact task-output/job identity links. A lone surrogate in tool output is counted, not a crash."""
+    """Keep output facts, including explicit worktree fields on note reads and exact background job links."""
     out = out or ""
     try:
         c["out_len"] = len(out.encode())
@@ -357,6 +365,10 @@ def finish_call(c: dict, out: str, ok: bool) -> None:
         m = SESSION_ROLE_RX.search(out[:2500])
         if m:
             c["srole"] = m.group(1).strip()
+    if ok and ((tool == "wf.node" and verb == "read") or (tool == "wf.anchor" and verb == "point.read")):
+        roots = sorted({next(x for x in m.groups() if x) for m in WORKTREE_FIELD_RX.finditer(out)})
+        if roots:
+            c["worktrees"] = roots  # analysis uses these only from the session's own socket
     if tool.startswith("wf.") and verb in WF_MUT_VERBS:
         d = _json_head(out) if out[:1] == "{" else {}
         det = d.get("detail") if isinstance(d.get("detail"), dict) else {}
@@ -383,7 +395,7 @@ def tool_output(state: dict) -> str:
 
 
 def oc_step(pos: int, mid: str, mtype: str, created: int, data: dict) -> dict:
-    """Compact stream clocks, wait/test/background launch facts and synthetic shell-ID receipts, not bodies."""
+    """Compact stream clocks, tool results and shell exits, background launches and receipts, not bodies."""
     if mtype != "assistant":
         text = data.get("text") if isinstance(data.get("text"), str) else ""
         rec = {"i": pos, "id": mid, "k": mtype, "t": created or 0, "text": text[:2000]}
@@ -401,8 +413,13 @@ def oc_step(pos: int, mid: str, mtype: str, created: int, data: dict) -> dict:
             continue
         st = part.get("state") or {}
         c = compact_call(part.get("name"), st.get("input"))
-        finish_call(c, tool_output(st), not st.get("error"))
-        job = (st.get("metadata") or {}).get("shellID")
+        meta = st.get("metadata") or {}
+        if c["tool"] in SHELL and isinstance(meta.get("exit"), int) and meta["exit"] != 0:
+            # Some grep/diff commands deliberately use nonzero to mean no matches or differences.
+            # Keep that separate from the general tool-result status.
+            c["shell_exit"] = meta["exit"]
+        finish_call(c, tool_output(st), not st.get("error") and st.get("status") not in ("pending", "running", "error"))
+        job = meta.get("shellID")
         if c["tool"] in SHELL and job:
             c["background_job"] = job
         calls.append(c)
@@ -523,8 +540,10 @@ class ClaudeParser:
             step = self.steps[pos]
             for b in content if isinstance(content, list) else []:
                 if isinstance(b, dict) and b.get("type") == "tool_use":
-                    step["calls"].append(compact_call(b.get("name"), b.get("input")))
-                    step["calls"][-1].update(out_len=0, ok=True)
+                    call = compact_call(b.get("name"), b.get("input"))
+                    # Do not place a file edit or learn a checkout from a live call still waiting for its result.
+                    call.update(out_len=0, ok=call["tool"] not in FILE_EDIT and call["tool"] not in SHELL)
+                    step["calls"].append(call)
                     if b.get("id"):
                         self.pending[b["id"]] = [pos, len(step["calls"]) - 1]
             u = msg.get("usage")
@@ -1159,8 +1178,8 @@ class Inventory:
         if self.con is None:
             return []
         out = []
-        for sid, title, agent, md, parent, created, updated in self.con.execute(
-                "select id, title, agent, metadata, parent_id, time_created, time_updated from session_v2 " + where,
+        for sid, title, agent, md, parent, created, updated, cwd in self.con.execute(
+                "select id, title, agent, metadata, parent_id, time_created, time_updated, directory from session_v2 " + where,
                 args):
             try:
                 meta = json.loads(md) if md else {}
@@ -1170,7 +1189,7 @@ class Inventory:
             out.append({"sid": sid, "backend": "opencode", "title": title or "", "agent": agent or meta.get("agent") or "",
                         "model": meta.get("model") or "", "program": meta.get("program"), "socket": meta.get("socket"),
                         "kind": meta.get("kind"), "parent": parent or meta.get("parent_seat"),
-                        "created": created or 0, "updated": updated or 0,
+                        "created": created or 0, "updated": updated or 0, "cwd": cwd or "",
                         "forked_from": meta.get("forked_from") or meta.get("warm_sid")})
         return out
 
@@ -1181,7 +1200,8 @@ class Inventory:
                 "socket": r.get("socket"), "kind": labels.get("kind") or r.get("role"),
                 "host_role": r.get("role"), "parent": r.get("parent") or labels.get("parent_seat"),
                 "created": int((r.get("first_launched_at") or 0) * 1000),
-                "updated": int((r.get("last_activity_at") or 0) * 1000), "record": r, "host_db": str(self.host_db)}
+                "updated": int((r.get("last_activity_at") or 0) * 1000), "cwd": r.get("cwd") or "",
+                "record": r, "host_db": str(self.host_db)}
 
     def program(self, prog: str) -> list[dict]:
         out = [s for s in self._oc("where instr(title, ?) > 0 or instr(metadata, ?) > 0", [prog, prog])
@@ -1238,39 +1258,99 @@ def load_steps(inv: Inventory, s: dict, use_cache: bool = True) -> tuple[list[di
 
 # ---------------------------------------------------------------------------------------------- the rules
 #
-# Path rules: a repository is a folder under REPOS (the quick-worker folder is never a project); its tmp/ and tmp_*
-# files, the external oc-scratch area, /tmp, /mnt/c/tmp, tool-output spills, caches and test receipts are scratch; .md/.txt/.rst files and docs/
-# folders are docs. Docs and scratch reads are not source reads; a docs edit is an edit.
+# Checkout evidence can put source under a scratch umbrella; it does not turn neighboring output into source.
+# Checkout-local tmp paths, test receipts, caches and tool-output spills remain scratch. Docs are not source reads.
 
 REPOS = "/mnt/e/__daniel347x/__Dan_Root/__repos/"
-NOT_PROJECT = ("quick-worker", "oc-scratch")
-SCRATCH_RX = re.compile(r"^(/tmp/|/mnt/c/tmp/|/home/[^/]+/\.local/share/opencode/tool-output/|/root/|/home/[^/]+/\.cache/)"
-                        r"|/tmp/|/tests/\.runs/|\.last_run\.json$|/\.pytest_cache/|/__pycache__/")
-DOC_RX = re.compile(r"(\.md|\.txt|\.rst)$|/docs?/", re.I)
+AMBIENT_SCRATCH = ("/tmp", "/mnt/c/tmp", REPOS + "oc-scratch")
+NON_CHECKOUT_RX = re.compile(r"^(/home/[^/]+/(?:\.local/share/opencode/tool-output|\.cache)|/root)(?:/|$)"
+                             r"|/tests/\.runs(?:/|$)|\.last_run\.json$|/\.pytest_cache(?:/|$)|/__pycache__(?:/|$)")
+CHECKOUT_TMP_RX = re.compile(r"/tmp(?:/|$)|/tmp_")
+WORKTREE_ROOT_RX = re.compile(
+    rf"^(?:(?:/home/[^/]+/|{re.escape(REPOS)})oc-worktrees/[^/]+|/mnt/c/tmp/(?:[^/]+/)*?wt)(?=/|$)"
+)
+DOC_RX = re.compile(r"(\.md|\.txt|\.rst)$|/docs?(?:/|$)", re.I)
 SRC_EXT = re.compile(r"\.(py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|sh|ps1|sql|json|jsonl|toml|ya?ml|css|html|ini|cfg|lock)$",
-                     re.I)
+                      re.I)
 
 
-def path_kind(path: str) -> str:
-    """repo-src | repo-doc | scratch | other; oc-scratch and historical repo tmp stay scratch."""
+def job_path(path: str, cwd: str = "") -> str:
+    """Normalize a literal WSL/Windows path, using recorded cwd, never the classifier's cwd."""
     p = (path or "").replace("\\", "/")
     if re.match(r"^[A-Za-z]:/", p):
         p = "/mnt/" + p[0].lower() + p[2:]
-    if SCRATCH_RX.search(p):
+    if p.startswith("~/"):
+        p = Path.home().as_posix() + p[1:]
+    elif p.startswith(("$", "~")):
+        return ""  # no environment or shell expansion
+    if p and cwd and not p.startswith("/"):
+        p = posixpath.join(cwd, p)
+    return posixpath.normpath(p) if p else ""
+
+
+def inside_path(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + "/")
+
+
+class CheckoutPaths:
+    """Nearest witnessed or on-disk Git root; memoize ancestor stats only for this analysis."""
+
+    def __init__(self, witnessed=()):
+        self.witnessed = frozenset(witnessed)
+        self.roots: dict[str, str] = {}
+
+    def root(self, path: str) -> str:
+        pending = []
+        for folder in (path, *map(str, PurePosixPath(path).parents)):
+            if folder in self.roots:
+                root = self.roots[folder]
+                break
+            if folder == "/":
+                root = ""
+                break
+            if folder in self.witnessed:
+                root = folder
+                break
+            pending.append(folder)
+            try:
+                mode = os.stat(folder + "/.git").st_mode
+            except (OSError, ValueError):
+                continue
+            if stat.S_ISREG(mode) or stat.S_ISDIR(mode):
+                root = folder
+                break
+        else:
+            root = ""
+        self.roots.update(dict.fromkeys(pending, root))
+        return root
+
+
+def path_kind(path: str, checkouts: CheckoutPaths | None = None) -> str:
+    """repo-src | repo-doc | scratch | other, including Git checkouts outside the primary repository prefix."""
+    p = job_path(path)
+    if not p.startswith("/"):
+        return "other"
+    if NON_CHECKOUT_RX.search(p) or inside_path(p, REPOS + "quick-worker"):
         return "scratch"
-    if p.startswith(REPOS):
-        rest = p[len(REPOS):]
-        repo = rest.split("/", 1)[0]
-        if repo in NOT_PROJECT or rest.startswith(repo + "/tmp/") or "/tmp_" in rest:
+    ambient_scratch = any(inside_path(p, root) for root in AMBIENT_SCRATCH)
+    if m := WORKTREE_ROOT_RX.match(p):
+        root = m[0]
+    elif p.startswith(REPOS) and not ambient_scratch:
+        root = REPOS + p[len(REPOS):].split("/", 1)[0]
+    else:
+        root = (checkouts if checkouts is not None else CheckoutPaths()).root(p)
+    if root:
+        relative = p[len(root):]
+        if CHECKOUT_TMP_RX.search(relative):
             return "scratch"
-        return "repo-doc" if DOC_RX.search(p) else "repo-src"
-    return "other"
+        return "repo-doc" if DOC_RX.search(relative) else "repo-src"
+    return "scratch" if ambient_scratch or "/tmp/" in p else "other"
 
 
 # Shell commands remain heuristic, always flagged at B1. Write parsing blanks quotes/heredocs so awk comparisons
 # aren't redirects. Read parsing keeps quoted file arguments and inspects Python -c/heredoc bodies without running
 # them: paths must feed a file-content read and that content must reach print/stdout (not just a count/hash/listing).
-SH_WRITE_RX = re.compile(r"(?:^|[;&|(]\s*)(?:sed\s+-i|perl\s+-pi|git\s+(?:apply|checkout\s+--|restore|am)\b|patch\s+-p)"
+SH_WRITE_RX = re.compile(r"(?:^|[;&|(]\s*)(?:perl\s+-pi|git\s+(?:apply|checkout\s+--|restore|am)\b|patch\s+-p)"
                          r"|\bwrite_text\(|\.write\(|open\([^)]*['\"][wa]b?\+?['\"]")
 SH_REDIRECT_RX = re.compile(r"(?<![0-9&])>>?\s*([^\s;&|<>]+)")
 SH_COPY_RX = re.compile(r"(?:^|[;&|]\s*)(?:cp|mv|install|rsync)\s+(?:-\S+\s+)*\S+\s+(\S+)")
@@ -1370,7 +1450,67 @@ def shell_commands(cmd: str, include_summaries: bool = False) -> tuple[list[list
     return commands, scripts
 
 
-def python_source_read(script: str, resolve) -> tuple[str, str]:
+def cd_target(words: list[str], cwd: str) -> str:
+    args = words[2:] if words[:2] == ["cd", "--"] else words[1:]
+    return job_path(args[0], cwd) if words[0] == "cd" and len(args) == 1 and args[0] != "-" else ""
+
+
+def git_directory(args: list[str], cwd: str) -> tuple[list[str], str]:
+    """Git's literal -C is relative to the shell cwd, or to the previous -C."""
+    while args[:1] == ["-C"] and len(args) > 1:
+        cwd, args = job_path(args[1], cwd), args[2:]
+    return args, cwd
+
+
+def worktree_add_path(args: list[str]) -> str:
+    """The worktree add destination, not a branch name, option value or starting ref."""
+    options = iter(args)
+    for arg in options:
+        if arg in ("-b", "-B", "--reason"):
+            next(options, None)
+        elif arg == "--":
+            return next(options, "")
+        elif not arg.startswith("-"):
+            return arg
+    return ""
+
+
+def session_checkouts(steps: list[dict], socket: str, cwd: str) -> CheckoutPaths:
+    """Recover roots from the own socket or recorded Git commands, even after the checkout is removed."""
+    roots = set()
+
+    def remember(path):
+        if path and path.startswith("/") and path != "/" and path not in AMBIENT_SCRATCH:
+            roots.add(path)
+
+    for step in steps:
+        for call in step.get("calls", ()):
+            if socket and call.get("ok") and (call.get("h") or {}).get("node_handle") == socket:
+                for path in call.get("worktrees", ()):
+                    remember(job_path(path))  # a named root must be absolute
+            cmd = call.get("cmd", "")
+            if call["tool"] not in SHELL or not call.get("ok") or call.get("shell_exit") or "git" not in cmd:
+                continue
+            pwd = job_path(call.get("wd", ""), cwd) or cwd
+            commands, _ = shell_commands(cmd)
+            # For Git-use evidence, don't infer success from a sequence that can mask a failed probe.
+            simple = not re.search(r"[|;&\n]", cmd.replace("&&", "").strip()) and all(
+                w[0].rsplit("/", 1)[-1] in ("cd", "git", "pwd") for w in commands)
+            for words in commands:
+                if words[0] == "cd":
+                    pwd = cd_target(words, pwd)
+                elif words[0].rsplit("/", 1)[-1] == "git":
+                    args, folder = git_directory(words[1:], pwd)
+                    if args[:2] == ["worktree", "add"] and not {"--help", "-h"} & set(args[2:]):
+                        remember(job_path(worktree_add_path(args[2:]), folder))
+                    elif simple and (args[:1] == ["status"] or args[:2] == ["worktree", "list"]
+                                     or (args[:1] == ["rev-parse"] and
+                                         ("--show-toplevel" in args or "HEAD" in args))):
+                        remember(folder)
+    return CheckoutPaths(roots)
+
+
+def python_source_read(script: str, resolve, kind_of=path_kind) -> tuple[str, str]:
     """Conservative literal/data-flow trace for printed Python file windows (Path.read_text, open().read/readlines).
 
     Values carry literal path candidates separately from source text. Loops/containers, line slices, joins and f-strings
@@ -1428,7 +1568,7 @@ def python_source_read(script: str, resolve) -> tuple[str, str]:
                 return {resolve(".")}, set()
             if name in ("read_text", "read", "readlines"):
                 paths = receiver[0]
-                src = {resolve(p) for p in paths if path_kind(resolve(p)) == "repo-src" and SRC_EXT.search(p)}
+                src = {resolved for p in paths if SRC_EXT.search(p) and kind_of(resolved := resolve(p)) == "repo-src"}
                 return set(), src or ({"?"} if not paths else set())
             if name in ("len", "hash", "sum", "any", "all", "index", "rindex", "find", "rfind", "count") or name.startswith(("sha", "md5")) \
                     or name in ("digest", "hexdigest", "stat", "exists", "parse"):
@@ -1483,7 +1623,7 @@ def python_source_read(script: str, resolve) -> tuple[str, str]:
     return ("src-read-unknown", "Python file output has a dynamic path, condition or unsupported transform") if shown else ("", "")
 
 
-def shell_source_read(commands: list[list[str]], resolve, shown_paths: tuple[str, ...]) -> tuple[str, str]:
+def shell_source_read(commands: list[list[str]], resolve, shown_paths: tuple[str, ...], kind_of=path_kind) -> tuple[str, str]:
     """Content readers with explicit source arguments or observed code-hit/diff paths; never listing/count modes."""
     uncertain = ("", "")
     for words in commands:
@@ -1492,9 +1632,9 @@ def shell_source_read(commands: list[list[str]], resolve, shown_paths: tuple[str
         name = words[0].rsplit("/", 1)[-1].removesuffix(".exe")
         args = words[1:]
         if name == "git":
-            if args[:1] == ["-C"] and len(args) > 2:
-                folder, args = args[1], args[2:]
-                local_resolve = lambda p: folder.rstrip("/") + "/" + p
+            if args[:1] == ["-C"]:
+                args, folder = git_directory(args, resolve("."))
+                local_resolve = partial(job_path, cwd=folder)
             else:
                 local_resolve = resolve
             if not args or args[0] not in ("show", "diff", "grep", "blame", "log"):
@@ -1521,10 +1661,10 @@ def shell_source_read(commands: list[list[str]], resolve, shown_paths: tuple[str
             if name == "show" and ":" in arg and not re.match(r"^[A-Za-z]:[/\\]", arg):
                 arg = arg.split(":", 1)[1]  # git show REV:path
             p = local_resolve(arg)
-            if path_kind(p) == "repo-src" and SRC_EXT.search(p):
+            if kind_of(p) == "repo-src" and SRC_EXT.search(p):
                 return "src-read?", f"shell read {p[-60:]}"
         if name in ("grep", "rg") and not shown_paths and any(
-                path_kind(local_resolve(p)) == "repo-src" and not SRC_EXT.search(p) for p in candidates):
+                kind_of(local_resolve(p)) == "repo-src" and not SRC_EXT.search(p) for p in candidates):
             uncertain = "src-read-unknown", "shell content search has no observed or explicit source-file path"
     return uncertain
 
@@ -1533,53 +1673,76 @@ def shell_source_read(commands: list[list[str]], resolve, shown_paths: tuple[str
 #   id=oc-telemetry@shell_kind,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Memoized shell classification without execution: quoted source arguments, observed git-grep/diff paths (timeout/env wrappers too) and printed Python file windows are heuristic reads; listings/counts/comparisons/docs/scratch aren't. Opaque output stays uncertain; tool edits outrank shell writes.,
+#   comment=Classifies shell source reads and writes without execution, resolving literal paths in the recorded cwd or leading cd and using the same checkout rules as file tools. Listings, docs and scratch are not source reads; shell boundaries stay heuristic.,
 # ]
-@lru_cache(maxsize=4096)
-def shell_kind(cmd: str, workdir: str, shown_paths: tuple[str, ...] = ()) -> tuple[str, str]:
+def shell_kind(cmd: str, workdir: str, shown_paths: tuple[str, ...] = (), checkouts=None) -> tuple[str, str]:
     """(category, note) for a shell command; source reads/writes are heuristic, opaque Python output is uncertain."""
     c = cmd or ""
-    m = re.match(r"\s*cd\s+(\S+)", c)
-    cwd = (m.group(1).strip("'\"") if m else "") or workdir or ""
-    in_repo = path_kind(cwd.rstrip("/") + "/x.py") == "repo-src"
-
-    def resolve(t: str) -> str:
-        t = t.strip("'\"")
-        if t.startswith("/") or re.match(r"^[A-Za-z]:", t):
-            return t
-        if t.startswith("$") or t.startswith("~"):
-            return "/tmp/" + t  # environment-relative: unknown, treated like scratch
-        return (cwd.rstrip("/") + "/" + t) if cwd else t
-
     if SH_DELEGATE_RX.search(c):
         return "delegate", "helper seat command"
+    commands, scripts = shell_commands(c)
+    cwd = job_path(workdir)
+    if commands and commands[0][0] == "cd":
+        cwd = cd_target(commands[0], cwd)
+    resolve = partial(job_path, cwd=cwd)
+    kind_of = partial(path_kind, checkouts=checkouts)
     bare = re.sub(r"<<-?\s*'?(\w+)'?\n.*?\n\1\b", " HEREDOC ", c, flags=re.S)
-    bare = re.sub(r"'[^']*'", "''", bare)
-    bare = re.sub(r'"[^"]*"', '""', bare)
-    targets = [resolve(t) for t in SH_REDIRECT_RX.findall(bare) + SH_COPY_RX.findall(bare) + SH_TEE_RX.findall(bare)]
+    quotes = {}
+
+    def mask(match):
+        key = f"__OC_QUOTE_{len(quotes)}__"
+        quotes[key] = match[0][1:-1]
+        return key
+
+    bare = re.sub(r"'[^']*'|\"[^\"]*\"", mask, bare)
+    targets = [resolve(quotes.get(t, t))
+               for t in SH_REDIRECT_RX.findall(bare) + SH_COPY_RX.findall(bare) + SH_TEE_RX.findall(bare)]
     targets = [t for t in targets if not t.startswith("/dev/") and t not in ("&1", "&2")]
-    repo_writes = [t for t in targets if path_kind(t) in ("repo-src", "repo-doc")]
+    repo_writes = [t for t in targets if kind_of(t) in ("repo-src", "repo-doc")]
     if repo_writes:
         return "src-edit?", f"shell write → {repo_writes[0][-70:]}"
-    if SH_WRITE_RX.search(bare) or re.search(r"\bsed\s+-i|write_text\(|open\([^)]*['\"][wa]", c):
-        if in_repo and not re.search(r"/mnt/c/tmp|/tmp/", c):
+    in_place = []
+    for words in commands:
+        if words[0].rsplit("/", 1)[-1] != "sed" or not any(
+                arg.startswith(("-i", "--in-place")) for arg in words[1:]):
+            continue
+        args = iter(words[1:])
+        script_seen = False
+        for arg in args:
+            if arg in ("-e", "-f", "--expression", "--file"):
+                next(args, None)
+                script_seen = True
+            elif arg.startswith(("-e", "-f", "--expression=", "--file=")):
+                script_seen = True
+            elif not arg.startswith("-"):
+                if script_seen:
+                    in_place.append(resolve(arg))
+                script_seen = True
+    if any(kind_of(p) in ("repo-src", "repo-doc") for p in in_place):
+        return "src-edit?", "shell in-place edit"
+    if not in_place and (SH_WRITE_RX.search(bare) or re.search(r"write_text\(|open\([^)]*['\"][wa]", c)):
+        # Keep opaque write heuristics, but test actual scratch paths rather than banning a checkout under tmp.
+        literals = [arg for words in commands for arg in words[1:] if arg.startswith(("/", "~/"))]
+        literals.extend(SHELL_PATH_LITERAL_RX.findall(c))
+        if (cwd and kind_of(resolve("x.py")) == "repo-src"
+                and not any(kind_of(resolve(p)) == "scratch" for p in literals)
+                and not any(kind_of(p) == "scratch" for p in targets)):
             return "src-edit?", "shell write (sed -i / python write) in a repository folder"
     heredoc_cat = re.search(r"cat\s+>>?\s*(\S+)\s*<<", c)
-    if heredoc_cat and path_kind(resolve(heredoc_cat.group(1))) == "scratch":
+    if heredoc_cat and kind_of(resolve(heredoc_cat.group(1))) == "scratch":
         return "scratch", "scratch script written"
-    commands, scripts = shell_commands(c)
     if any((PYTHON_RX.fullmatch(words[0]) or words[0].rsplit("/", 1)[-1] in ("pytest", "npm", "node")
             or words[0].endswith("run_tests.py")) and SH_TEST_RX.search(" ".join(words)) for words in commands):
         # Numbered test diagnostics can look like grep hits. A runner plus tail/cat of its log isn't source recon.
         return "test", ""
     uncertain = ("", "")
     for script in scripts:
-        kind, note = python_source_read(script, resolve)
+        kind, note = python_source_read(script, resolve, kind_of)
         if kind == "src-read?":
             return kind, note
         if kind:
             uncertain = kind, note
-    kind, note = shell_source_read(commands, resolve, shown_paths)
+    kind, note = shell_source_read(commands, resolve, shown_paths, kind_of)
     if kind:
         return kind, note
     if uncertain[0]:
@@ -1591,8 +1754,8 @@ def shell_kind(cmd: str, workdir: str, shown_paths: tuple[str, ...] = ()) -> tup
     return "other", ""
 
 
-def base_category(c: dict) -> tuple[str, str]:
-    """The context-free category of one call: src-read · src-read? · src-read-unknown · src-edit · src-edit? · doc-read · wf-read ·
+def base_category(c: dict, checkouts=None, cwd: str = "") -> tuple[str, str]:
+    """One call before Workflowy target attribution: src-read · src-read? · src-read-unknown · src-edit · src-edit? · doc-read · wf-read ·
     wf-mut (resolved by target in classify) · test · probe · scratch · delegate · ctx · other."""
     tool = c["tool"]
     if tool == "context_status":
@@ -1615,11 +1778,12 @@ def base_category(c: dict) -> tuple[str, str]:
         if verb in WF_MUT_VERBS:
             return "wf-mut", ""
         return "wf-read", ""
+    wd = job_path(c.get("wd", ""), cwd) or cwd
     if tool in FILE_READ:
         if not c.get("ok", True) or c.get("read_result") in ("empty", "listing") or tool in FILE_LIST:
             return "probe", "no source contents (failed/empty read or names only)"
-        path = c.get("path", "")
-        k = path_kind(path)
+        path = job_path(c.get("path", "") or ("." if tool == "grep" else ""), wd)
+        k = path_kind(path, checkouts)
         if tool in ("read", "view") and k == "repo-src" and c.get("read_result") != "content" and not SRC_EXT.search(path):
             return "probe", "directory or unrecognised file type (no source-content evidence)"
         return {"repo-src": ("src-read", path[-60:]), "repo-doc": ("doc-read", path[-60:]),
@@ -1628,11 +1792,15 @@ def base_category(c: dict) -> tuple[str, str]:
         paths = [c["path"]] if c.get("path") else c.get("files", [])
         if not c.get("ok", True):
             return "other", "failed edit"
-        if {path_kind(x) for x in paths} & {"repo-src", "repo-doc"}:
-            return "src-edit", (paths[0] if paths else "")[-60:]
+        for path in paths:
+            path = job_path(path, wd)
+            if path_kind(path, checkouts) in ("repo-src", "repo-doc"):
+                return "src-edit", path[-60:]
         return "scratch", "scratch write"
     if tool in SHELL:
-        kind, note = shell_kind(c.get("cmd", ""), c.get("wd", ""), tuple(c.get("shown_paths", [])))
+        kind, note = shell_kind(c.get("cmd", ""), wd, tuple(c.get("shown_paths", [])), checkouts)
+        if kind == "src-edit?" and (not c.get("ok", True) or c.get("shell_exit")):
+            return "other", "failed shell write"
         if kind in ("src-read?", "src-read-unknown") and (not c.get("ok", True) or c.get("read_result") == "empty"):
             return "probe", "no source contents returned"
         return kind, note
@@ -1648,15 +1816,15 @@ REGISTER_TITLE_RX = re.compile(r"\] [^\n]{0,40}(?:SymbolRegister|Ledger-bound)")
 #   id=oc-telemetry@classify,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Target-based telemetry: own-subtree mutations are reports and helper sockets are delegation; file reads require source contents (not empty searches/listings), docs/scratch stay separate, shell/Python reads use flagged parsing and observed code paths (base_category, shell_kind).,
+#   comment=Classifies file tools and parsed shell commands against the session's checkouts; docs and scratch stay separate. Own-subtree mutations are reports and helper sockets are delegation.,
 # ]
-def classify(c: dict, ctx: dict) -> tuple[str, str]:
+def classify(c: dict, ctx: dict, checkouts=None, cwd: str = "") -> tuple[str, str]:
     """One call's category in its context: a Workflowy mutation is report writing when its target is the worker's own
     (the socket, the leg's job root, what they created, a node titled as a socket / leg / human account / register),
     delegation when it is a helper's socket, and real work otherwise; a read of a helper's socket is its result.
     Source reads exclude listings/empty results; parsed shell/Python output and observed code paths stay heuristic
     or uncertain, never confused with test-runner diagnostics."""
-    cat, note = base_category(c)
+    cat, note = base_category(c, checkouts, cwd)
     h = c.get("h", {})
     if c["tool"].startswith("wf.") and c.get("verb") in ("read", "point.read", "search") \
             and h.get("node_handle") in ctx["helpers"]:
@@ -1773,9 +1941,9 @@ def point(call: tuple | None, how: str = "") -> dict | None:
 #   id=oc-telemetry@analyze_segment,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Places job boundaries and retains each classified call: first source contents, first real edit, first own write after the last file edit; an uncertain read is flagged, not used as a boundary.,
+#   comment=Places job boundaries on classified calls in the primary checkout or a worktree: first source contents, first real edit, first own write after the last file edit; uncertain reads only flag.,
 # ]
-def analyze_segment(steps: list[dict], a: int, b: int, ctx: dict, sid: str) -> dict:
+def analyze_segment(steps: list[dict], a: int, b: int, ctx: dict, sid: str, checkouts=None, cwd: str = "") -> dict:
     """Place boundaries from classified calls, retaining uncertain earlier source candidates as review flags."""
     seg = {"index": None, "start_idx": steps[a]["i"], "end_idx": steps[b - 1]["i"], "follow_up": a > 0,
            "t_start": steps[a]["t"], "t_end": max(s["t"] for s in steps[a:b]) or steps[a]["t"],
@@ -1788,7 +1956,7 @@ def analyze_segment(steps: list[dict], a: int, b: int, ctx: dict, sid: str) -> d
         if s["k"] == "user" and s is not steps[a]:
             seg["flags"].append((NOTE, "steer", f"user message inside the job at #{s['i']} (a steer, not a new job)"))
         for c in s.get("calls", []):
-            cat, note = classify(c, ctx)
+            cat, note = classify(c, ctx, checkouts, cwd)
             learn(c, cat, ctx)
             seg["categories"][cat] = seg["categories"].get(cat, 0) + 1
             rec = (s["i"], s["t"], s.get("occ") or 0, cat, note, c.get("desc", c["tool"]), c)
@@ -1916,17 +2084,18 @@ def socket_of(steps: list[dict], meta_socket: str | None) -> str:
 
 
 def analyze_session(s: dict, steps: list[dict], shared: dict | None = None) -> dict:
-    """One session's job segments, with the family's shared knowledge (own nodes, helper sockets, titles learned by
-    earlier legs of the same job) folded in; excludes copied fork history before learning anything from this session."""
+    """Analyze own history using session-local checkout facts and shared Workflowy targets from earlier legs."""
     steps = own_steps(s, steps)
     ctx = new_ctx(socket_of(steps, s.get("socket")))
+    cwd = job_path(s.get("cwd") or "")
+    checkouts = session_checkouts(steps, ctx["socket"], cwd)
     if shared:
         ctx["own"] |= shared["own"]
         ctx["helpers"] |= shared["helpers"]
         ctx["titles"].update(shared["titles"])
     segs = []
     for n, (a, b) in enumerate(segment_bounds(steps)):
-        seg = analyze_segment(steps, a, b, ctx, s["sid"])
+        seg = analyze_segment(steps, a, b, ctx, s["sid"], checkouts, cwd)
         seg["index"] = n
         seg["phases"] = phases(seg)
         segs.append(seg)

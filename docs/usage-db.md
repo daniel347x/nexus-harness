@@ -435,8 +435,11 @@ across roles. `calls.activity` is what that call did (source read, edit,
 Workflowy read, test, report writing, helper, prose, …). `calls.segment_id` is
 `session_id#n`; a follow-up job in the same session is its own segment.
 
-The role is `sessions.seat_role`. A quick worker with no role word is not treated
-as an implementer. Where a boundary cannot be determined, `phase` stays NULL.
+For implementer phases, a valid launch row (`IMPL` or a registered `IMPL.*`)
+wins over `sessions.seat_role`, including for quick workers and forks. Only
+unstamped sessions fall back to the legacy implementer role. Other phase
+families still use `seat_role`. Where no boundary is found, calls stay in
+the last phase reached; sessions without a phase reading keep NULL.
 
 | Role | 1 | 2 | 3 | 4 |
 |---|---|---|---|---|
@@ -446,7 +449,13 @@ as an implementer. Where a boundary cannot be determined, `phase` stays NULL.
 | Conductor | loading | active (first ACT) | wrap-up | post-handoff |
 | helper, Manager, and every other role | activity only | | | |
 
-Implementer boundaries are telemetry's own. For the other readings, phase 2
+Implementer boundaries are telemetry's own. Reads of source and edits of
+source or docs count in a Git checkout or worktree just as in a primary
+checkout. The classifier uses recorded working directories, literal `cd`,
+the session's Git commands or named socket worktree, standard worktree paths,
+and a `.git` file or directory on disk. It does not treat entire scratch areas
+as repositories; checkout-local scratch and test receipts stay excluded.
+For the other readings, phase 2
 starts at the first source, doc or Workflowy read that is not the worker's own
 socket; phase 3 at the first non-report write; phase 4 at the first report after
 that write, or at the first report if there is no other write. An opaque command

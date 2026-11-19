@@ -2,8 +2,8 @@
 
 Phase is forward-only inside a job segment: the latest boundary already crossed,
 never what the call itself did. Activity is that call. A follow-up job is its own
-segment. The role is the ledger's sessions.seat_role. Boundaries and categories
-come from oc_telemetry; this module does not classify a tool a second way.
+segment. Implementer eligibility uses the launch stamp when present, otherwise
+the legacy role. The boundaries and categories come from oc_telemetry.
 
 A boundary that cannot be determined is absent. The call then stays in the last
 phase that was determined, or NULL when the role has no phase reading or the
@@ -15,6 +15,7 @@ import re
 import sqlite3
 import time
 
+from oc_stamp import ROWS
 from oc_telemetry import HOST_DB, OC_DB, Inventory, analyze_session, classify, load_steps, norm_handle, own_steps, segment_bounds
 
 ACTIVITY = {
@@ -50,11 +51,13 @@ REPORT = "[ap:USCX03]"
 SHARE_CAP = 40
 
 
-def family_of(seat_role):
-    """The phase reading for a ledger role, or None when that role gets activity only."""
+def family_of(seat_role, stamp_row=None, stamp_v=None):
+    """Implementer is decided by the launch row when stamped; other families retain their legacy rule."""
+    if stamp_row in ROWS and stamp_row.split(".", 1)[0] == "IMPL":
+        return "implementer"
     role = (seat_role or "").strip().lower()
     if role == "implementer":
-        return "implementer"
+        return "implementer" if stamp_v is None and stamp_row is None else None
     if role == "conductor":
         return "conductor"
     if role in ("adjudicator", "adjudicator / verdict") or "auditor" in role:
@@ -241,6 +244,8 @@ def _session_dict(inv, row):
     if row["socket"] and not found.get("socket"):
         found["socket"] = row["socket"]
     found["seat_role"] = row["seat_role"]
+    found["stamp_v"] = row["stamp_v"]
+    found["stamp_row"] = row["stamp_row"]
     found["program_root"] = row["program_root"] if "program_root" in row.keys() else None
     return found
 
@@ -302,18 +307,16 @@ def _stamp_conductor(db, session, steps, shared):
     return _write_stamps(db, sid, by_call)
 
 
-def _stamp_loaded(db, session, steps, shared):
-    """Stamp one loaded session from telemetry's segments. Unmatched calls are left as they are."""
+def worker_stamps(session, steps, shared, family):
+    """Project one worker history to exact ledger call IDs, without writing."""
     sid = session["sid"]
-    family = family_of(session.get("seat_role"))
-    if family == "conductor":
-        return _stamp_conductor(db, session, steps, shared)
+    prefix = "claude:" if session.get("backend") == "claude" else "opencode:"
     names = PHASE_NAMES.get(family)
     owned = own_steps(session, steps)
     analysis = analyze_session(session, steps, shared)
     bounds = segment_bounds(owned)
     if len(bounds) != len(analysis["segments"]):
-        return 0
+        return {}
     by_id = {}
     for segment, (start, end) in zip(analysis["segments"], bounds):
         cuts = None
@@ -329,12 +332,18 @@ def _stamp_loaded(db, session, steps, shared):
             if step.get("k") != "assistant" or not step.get("id"):
                 continue
             number = phase_at(step["i"], cuts) if cuts else None
-            by_id[step["id"]] = (names[number] if number else None, number,
-                                 activity_of(tools.get(step["id"])), segment_id)
-    if not by_id:
-        return 0
-    prefix = "claude:" if session.get("backend") == "claude" else "opencode:"
-    return _write_stamps(db, sid, {prefix + str(message_id): stamp for message_id, stamp in by_id.items()})
+            by_id[prefix + str(step["id"])] = (names[number] if number else None, number,
+                                              activity_of(tools.get(step["id"])), segment_id)
+    return by_id
+
+
+def _stamp_loaded(db, session, steps, shared):
+    """Stamp one loaded session from telemetry's segments. Unmatched calls are left as they are."""
+    family = family_of(session.get("seat_role"), session.get("stamp_row"), session.get("stamp_v"))
+    if family == "conductor":
+        return _stamp_conductor(db, session, steps, shared)
+    stamps = worker_stamps(session, steps, shared, family)
+    return _write_stamps(db, session["sid"], stamps) if stamps else 0
 
 
 def _groups(rows, wanted):
@@ -358,7 +367,7 @@ def _groups(rows, wanted):
 #   id=usage-db-phases@stamp_phases,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Stamps phase and activity on ledger calls from telemetry's classifier, and a Conductor's four phases from its first ACT; an unreadable session stays NULL.,
+#   comment=Stamps phase and activity from telemetry's classifier, including worktrees and implementers identified by launch row. Conductor phases use the first ACT; unreadable history is left alone.,
 # ]
 def stamp_phases(db, since=None, until=None, opencode_db=None, host_db=None, progress=None):
     """Stamp calls in the window (both bounds optional: all loaded calls). Quiet. Does not guess."""
@@ -373,7 +382,7 @@ def stamp_phases(db, since=None, until=None, opencode_db=None, host_db=None, pro
     sql = "SELECT DISTINCT session_id FROM calls" + (" WHERE " + " AND ".join(where) if where else "")
     wanted = {row[0] for row in db.execute(sql, params)}
     rows = [dict(row) for row in db.execute(
-        "SELECT id, backend, seat_role, socket, title, agent, first_call, program_root FROM sessions "
+        "SELECT id, backend, seat_role, stamp_v, stamp_row, socket, title, agent, first_call, program_root FROM sessions "
         "WHERE id IN (SELECT DISTINCT session_id FROM calls)")]
     groups = _groups(rows, wanted)
     inv = Inventory(opencode_db or OC_DB, host_db or HOST_DB)

@@ -6,9 +6,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from usage_db_phases import family_of  # noqa: E402
+from usage_db_phases import family_of, stamp_phases  # noqa: E402
 from usage_db_sources import classify_sessions, role  # noqa: E402
 from usage_db_store import connect  # noqa: E402
 
@@ -152,3 +154,58 @@ def test_relay_header_role_reaches_the_ledger_for_all_three_seats():
         actual.append(role({"title": title, "metadata": {"quick": True}})[0])
         assert oc_stamp.role_row(slot) == row
     assert actual == [r[2] for r in roles]
+
+
+@pytest.mark.parametrize("legacy,row,version,expected", [
+    ("quick worker", "IMPL", 1, "implementer"),
+    ("fork / forklift", "IMPL.repair", 1, "implementer"),
+    ("step up implementer", "IMPL.step_up", 1, "implementer"),
+    ("quick worker", "HELPER.Implementer", 1, None),
+    ("implementer", "AUDIT_IMPL", 1, None),
+    ("findings auditor", "AUDIT_IMPL", 1, "auditor"),
+    ("implementer", "IMPL.unknown", 1, None),
+    ("implementer", None, 1, None),
+    ("implementer", None, None, "implementer"),
+    ("some title with implementer in it", None, None, None),
+])
+def test_implementer_family_uses_valid_launch_rows_before_legacy_role(legacy, row, version, expected):
+    assert family_of(legacy, row, version) == expected
+
+
+def test_stamped_quick_worker_gets_implementer_phases_in_the_ledger(tmp_path, monkeypatch):
+    import oc_telemetry as telemetry
+
+    monkeypatch.setattr(telemetry, "CACHE_DIR", tmp_path / "cache")
+    sid = "ses_phase_fixture"
+    worktree = tmp_path / "checkout"
+    worktree.mkdir()
+    (worktree / ".git").mkdir()
+    source = tmp_path / "opencode.sqlite"
+    with sqlite3.connect(source) as native:
+        native.execute("CREATE TABLE session_v2 (id, title, agent, metadata, parent_id, time_created, "
+                       "time_updated, directory)")
+        native.execute("CREATE TABLE session_message (session_id, seq, id, type, time_created, time_updated, data)")
+        native.execute("INSERT INTO session_v2 VALUES (?, 'quick worker', 'agent', '{}', NULL, 0, 0, ?)",
+                       (sid, str(worktree)))
+        events = [
+            ("read", {"path": "docs/guide.md"}),
+            ("read", {"path": "src/module.py"}),
+            ("patch", {"patchText": "*** Update File: docs/guide.md"}),
+            ("read", {"path": "src/module.py"}),
+        ]
+        for i, (name, inputs) in enumerate(events, 1):
+            data = {"content": [{"type": "tool", "name": name, "state": {
+                "input": inputs, "content": [{"text": "Read file\ncontents"}]}}]}
+            native.execute("INSERT INTO session_message VALUES (?, ?, ?, 'assistant', ?, ?, ?)",
+                           (sid, i, f"m{i}", i, i, json.dumps(data)))
+    with connect(tmp_path / "ledger.sqlite") as ledger:
+        ledger.execute("INSERT INTO sessions(id, backend, seat_role, stamp_v, stamp_row) "
+                       "VALUES (?, 'opencode', 'quick worker', 1, 'IMPL.repair')", (sid,))
+        ledger.executemany("INSERT INTO calls(id, session_id, timestamp) VALUES (?, ?, ?)",
+                           [(f"opencode:m{i}", sid, i) for i in range(1, 5)])
+        assert stamp_phases(ledger, opencode_db=source, host_db=tmp_path / "no-host")["calls_updated"] == 4
+        assert [tuple(row) for row in ledger.execute("SELECT phase_n, activity FROM calls ORDER BY timestamp")] == [
+            (1, "doc read"), (2, "source read"), (3, "edit"), (3, "source read"),
+        ]
+        assert ledger.execute("SELECT seat_role FROM sessions").fetchone()[0] == "quick worker"
+        assert stamp_phases(ledger, opencode_db=source, host_db=tmp_path / "no-host")["calls_updated"] == 0

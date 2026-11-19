@@ -516,6 +516,123 @@ def test_path_kind(path, kind):
     assert T.path_kind(path) == kind
 
 
+@pytest.mark.parametrize("marker", ["gitfile", "gitdir"])
+def test_checkout_marker_under_tmp_does_not_make_its_neighbors_source(tmp_path, marker):
+    root = tmp_path / "program-061" / "branch"
+    root.mkdir(parents=True)
+    if marker == "gitfile":
+        (root / ".git").write_text("gitdir: /repo/.git/worktrees/branch\n", encoding="utf-8")
+    else:
+        (root / ".git").mkdir()
+    assert T.path_kind(str(root / "new" / "source.py")) == "repo-src"
+    assert T.path_kind(str(root / "docs" / "make.py")) == "repo-doc"
+    for path in ("tmp/scratch.py", "tmp_script.py", "tests/.runs/result.json", "tests/.last_run.json",
+                 ".pytest_cache/data.json", "src/__pycache__/data.py", "../branch-scratch/probe.py"):
+        assert T.path_kind(str(root / path)) == "scratch"
+
+
+@pytest.mark.parametrize("root", [
+    "/home/fixture-user/oc-worktrees/removed-branch",
+    "/mnt/c/tmp/phase-fixture/removed-branch/wt",
+    T.REPOS + "oc-worktrees/removed-branch",
+])
+def test_conventional_worktree_paths_outlive_checkout(root):
+    assert T.path_kind(root + "/src/edit.py") == "repo-src"
+    assert T.path_kind(root + "/docs/guide.md") == "repo-doc"
+    assert T.path_kind(root + "/tmp/probe.py") == "scratch"
+
+
+def job_call(tool, inputs, output="done", ok=True):
+    call = T.compact_call(tool, inputs)
+    T.finish_call(call, output, ok)
+    return call
+
+
+def job_steps(*calls):
+    return [{"i": 0, "k": "user", "t": 1, "text": "job"}] + [
+        {"i": i, "id": str(i), "k": "assistant", "t": 1 + i, "occ": i * 1000, "calls": [call]}
+        for i, call in enumerate(calls, 1)
+    ]
+
+
+def test_removed_worktree_reads_and_document_patch_place_boundaries():
+    root = "/mnt/c/tmp/phase-fixture/removed checkout"
+    steps = job_steps(
+        job_call("shell", {"cwd": REPO, "command": f"git worktree add --lock --reason 'proof branch' "
+                 f"-b branch '{root}' origin/main"}, "Preparing worktree\nHEAD is now at abc123"),
+        job_call("Read", {"file_path": "/mnt/c/tmp/phase-fixture/scratch/check.py"}, "x = 1"),
+        job_call("Read", {"file_path": "docs/guide.md", "cwd": root}, "guide"),
+        job_call("shell", {"command": f"cd '{root}/src' && sed -n '1,4p' main.py"}, "x = 1"),
+        job_call("Edit", {"file_path": root + "/src/main.py"}, "not applied", ok=False),
+        job_call("patch", {"workdir": root, "patchText": "*** Update File: docs/guide.md\n@@\n-old\n+new"}),
+        job_call("read", {"path": r"C:\tmp\phase-fixture\removed checkout\src\main.py"}, "Read file main.py\nx = 1"),
+        job_call("workflowy_node", {"verb": "append_note", "params": {"node_handle": "[ap:SOCKET]"}}),
+    )
+    (segment,) = T.analyze_session({"sid": "ses_fixture", "socket": "[ap:SOCKET]"}, steps)["segments"]
+    assert [p["cat"] for p in segment["placed"]][1:] == [
+        "scratch", "doc-read", "src-read?", "other", "src-edit", "src-read", "report",
+    ]
+    assert bd(segment, "first_source_read") == (4, 4000)
+    assert bd(segment, "first_edit") == (6, 6000)
+    assert bd(segment, "first_report_write") == (8, 8000)
+
+
+def test_own_socket_and_git_working_directory_supply_roots_without_leaking_to_other_sessions():
+    root = T.REPOS + "oc-scratch/opencode-companion/phase-fixture"
+    named, git, unrelated = (root + suffix for suffix in ("/named worktree", "/git worktree", "/other"))
+    steps = job_steps(
+        job_call("workflowy_node", {"verb": "read", "params": {"node_handle": "[ap:SOCKET]"}},
+                 f"[name: not editable] [ap:SOCKET] Test\n\n- **Worktree:** `{named}`"),
+        job_call("workflowy_node", {"verb": "read", "params": {"node_handle": "[ap:HELPER]"}},
+                 f"[name: not editable] [ap:HELPER] Test\n\nworking_directory: {unrelated}"),
+        job_call("bash", {"command": "cd 'git worktree' && git status --short", "workdir": root}, ""),
+        job_call("read", {"path": unrelated + "/scratch.py"}, "Read file scratch.py\na = 1"),
+        job_call("read", {"path": "src/a.py", "workdir": git}, "Read file a.py\na = 1"),
+        job_call("edit", {"path": "src/a.py"}),
+        job_call("edit", {"path": git + "-neighbor/src/a.py"}),
+    )
+    session = {"sid": "ses_fixture", "socket": "[ap:SOCKET]", "cwd": named}
+    (segment,) = T.analyze_session(session, steps)["segments"]
+    assert [p["cat"] for p in segment["placed"]][3:] == ["scratch", "src-read", "src-edit", "scratch"]
+    (other,) = T.analyze_session({"sid": "ses_other", "cwd": named}, steps[-2:])["segments"]
+    assert other["boundaries"]["first_edit"] is None
+
+
+def test_shell_worktree_read_and_write_still_exclude_scratch_targets():
+    root = "/mnt/c/tmp/phase-fixture/wt"
+    assert T.shell_kind("git -C wt show HEAD:src/a.py", root.rsplit("/", 1)[0])[0] == "src-read?"
+    assert T.shell_kind("sed -i 's/old/new/' src/a.py", root)[0] == "src-edit?"
+    assert T.shell_kind("printf '%s' new > 'docs/guide.md'", root)[0] == "src-edit?"
+    assert T.shell_kind("printf '%s' new > '../scratch/guide.md'", root)[0] != "src-edit?"
+    assert T.shell_kind("sed -i -e 's/old/new/' tmp/mock.py", root)[0] != "src-edit?"
+    assert T.shell_kind("""python3 -c "Path('tmp/mock.py').write_text('x')" """, root)[0] != "src-edit?"
+
+
+def test_unsuccessful_or_quoted_git_add_does_not_make_scratch_a_checkout():
+    root = "/mnt/c/tmp/phase-fixture/not-a-checkout"
+    command = f"git -C {REPO} worktree add {root} HEAD"
+    steps = job_steps(job_call("bash", {"command": command}, "fatal: not a valid object name", ok=False),
+                      job_call("bash", {"command": f"echo '{command}'"}, command),
+                      job_call("write", {"path": root + "/probe.py"}))
+    (segment,) = T.analyze_session({"sid": "ses_fixture"}, steps)["segments"]
+    assert segment["boundaries"]["first_edit"] is None
+
+
+def test_open_code_shell_exit_and_pending_edit_do_not_set_worktree_boundary():
+    root = "/mnt/c/tmp/phase-fixture/not-a-checkout"
+    step = T.oc_step(1, "msg_shell", "assistant", 2, {"content": [
+        {"type": "tool", "name": "shell", "state": {"status": "completed", "metadata": {"exit": 128},
+         "input": {"command": f"git -C {REPO} worktree add {root} HEAD"}}},
+        {"type": "tool", "name": "edit", "state": {"status": "running", "input": {
+            "path": root + "/wt/src/file.py"}}},
+    ]})
+    assert step["calls"][0]["shell_exit"] == 128
+    steps = [step, *job_steps(job_call("write", {"path": root + "/probe.py"}))[-1:]]
+    (segment,) = T.analyze_session({"sid": "ses_fixture"}, steps)["segments"]
+    assert [p["cat"] for p in segment["placed"]] == ["other", "other", "scratch"]
+    assert segment["boundaries"]["first_edit"] is None
+
+
 @pytest.mark.parametrize("title,role", [
     ("[ap:Z362II]-018 ▸ ⚖️ RESULT · [ap:DZA9UW] · IMPLEMENTER · Leg 6 · continues", "IMPLEMENTER"),
     ("▸ ⚡ quick worker · Astra implementer: install report-bloat spec", "IMPLEMENTER"),
@@ -609,7 +726,7 @@ def test_claude_parser_matches_oc_claude_view_indexes_and_usage():
     for r in recs:
         p.feed(r)
     view = oc_claude_view.transcript_messages(recs)
-    assert len(p.steps) == 9 and T.EXTRACT_VERSION == 18
+    assert len(p.steps) == 9
     assert [s["k"] for s in p.steps] == [m["type"] for m in view]
     for s, m in zip(p.steps, view):
         if s["k"] == "assistant":
@@ -684,14 +801,15 @@ def test_cache_round_trip(tmp_path, monkeypatch):
     assert T.cache_get("ses_abc") is None          # an older extraction format is never reused
 
 
-def test_t4_v17_cache_is_reparsed_with_delivered_messages(tmp_path, monkeypatch):
+@pytest.mark.parametrize("old_version", [17, 18])
+def test_old_cache_is_reparsed_with_delivered_messages(tmp_path, monkeypatch, old_version):
     monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "telemetry")
     path = tmp_path / "native.jsonl"
     path.write_text("".join(json.dumps(r) + "\n" for r in claude_records()))
     with monkeypatch.context() as old:
-        old.setattr(T, "EXTRACT_VERSION", 17)
+        old.setattr(T, "EXTRACT_VERSION", old_version)
         T.cache_put("cc-test", {"backend": "claude", "steps": [{"i": 0}], "offset": path.stat().st_size})
-    assert T.EXTRACT_VERSION == 18 and T.cache_get("cc-test") is None
+    assert T.cache_get("cc-test") is None
     parsed, how = T.load_claude(path, T.cache_get("cc-test"))
     assert how == "read" and len(parsed["steps"]) == 9
 
