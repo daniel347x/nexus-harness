@@ -1,0 +1,85 @@
+/* 🎛️ 📥 Standing agents (standing-agents.js): the Programs pane's group for the allocator agent and the inbox agent, and
+   the inbox's history sheet. Desktop sidebar and phone Programs; it reads the sessions.css theme variables. */
+.standing-agents { margin:2px 0 8px; }
+.standing-agents .sa-head { display:flex; align-items:baseline; gap:6px; width:100%; min-width:0; margin:6px 0 2px; padding:2px;
+  background:none; border:0; border-radius:4px; color:var(--section-heading-color,#a9b8ff); font:inherit; text-align:left; cursor:pointer; }
+.standing-agents .sa-head:focus-visible { outline:1px solid var(--focus,#a9c9ff); }
+.sa-caret { flex:none; font-size:var(--section-heading-toggle-fs,12px); }
+.sa-title { flex:none; font-size:var(--section-heading-fs,15px); font-weight:650; letter-spacing:.04em; text-transform:uppercase; white-space:nowrap; }
+.sa-sum { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--fs-small,12.5px); color:var(--text-2,#b8bfcb); }
+.sa-head[data-attention=true] .sa-sum { color:var(--gauge-red,#ff4d4d); }
+.sa-body { display:grid; gap:3px; }
+.sa-body[hidden] { display:none; }
+/* each agent: an entry frame like the Programs rows (sessions.css --entry-border / --entry-bg) */
+.sa-row { padding:4px 6px 5px; border-radius:4px; background:var(--entry-bg,#1a1f29); outline:1px solid var(--entry-border,#c8742f); outline-offset:-1px; }
+.sa-row[data-status=overdue] { outline-color:var(--gauge-red,#ff4d4d); }
+.sa-line1 { display:flex; align-items:center; gap:6px; min-width:0; }
+.sa-icon { flex:none; }
+.sa-name { flex:none; font-weight:600; color:var(--text,#e1e5eb); }
+.sa-who { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text-2,#b8bfcb); font-size:var(--fs-small,12.5px); }
+.sa-word { flex:none; padding:0 6px; border-radius:9px; border:1px solid currentColor; font-size:var(--fs-tiny,11px); line-height:16px; }
+.sa-covering { color:#5fd38d; } .sa-starting { color:#7fb2ff; } .sa-overdue { color:#ff8a80; } .sa-stopped { color:var(--text-dim,#8b93a1); }
+.sa-unknown { color:var(--text-faint,#666e7c); }
+.sa-actions { display:flex; gap:4px; margin-left:auto; flex:none; }
+.sa-actions button, .sa-foot button { padding:1px 7px; border:1px solid var(--line,#3a4352); border-radius:4px; background:var(--surface-2,#202630);
+  color:var(--text,#e1e5eb); font:inherit; font-size:var(--fs-small,12.5px); cursor:pointer; }
+.sa-actions button:hover:not(:disabled), .sa-foot button:hover { border-color:var(--line-strong,#627083); background:var(--surface-hi,#303a4a); }
+.sa-actions button:disabled { opacity:.45; cursor:default; }
+.sa-detail, .sa-reason, .sa-note { margin:2px 0 0 22px; font-size:var(--fs-small,12.5px); color:var(--text-dim,#8b93a1); overflow-wrap:anywhere; }
+.sa-reason { color:var(--text-2,#b8bfcb); }
+.sa-row[data-status=overdue] .sa-reason { color:#ff8a80; }
+.sa-note { color:#e9c479; }
+.sa-reason[hidden], .sa-note[hidden] { display:none; }
+.sa-foot { display:flex; align-items:center; gap:6px; justify-content:flex-end; font-size:var(--fs-micro,10.5px); color:var(--text-faint,#666e7c); }
+.sa-foot .sa-checked { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+/* the inbox's history: a pop-over on the desktop, the whole Programs frame on the phone */
+.sa-sheet { position:fixed; inset:0; z-index:60; display:flex; align-items:center; justify-content:center; background:rgba(8,10,14,.62); }
+.sa-sheet[hidden] { display:none; }
+.sa-sheet-card { display:flex; flex-direction:column; width:min(760px,94vw); max-height:88vh; padding:10px 12px; box-sizing:border-box;
+  border:1px solid var(--line-strong,#627083); border-radius:8px; background:var(--surface,#1c212b); color:var(--text,#e1e5eb);
+  font-size:var(--fs-base,14px); box-shadow:0 10px 40px rgba(0,0,0,.5); }
+.sa-sheet-card.sa-phone { width:100%; height:100%; max-height:none; border:0; border-radius:0; padding:8px 10px env(safe-area-inset-bottom); }
+.sa-sheet-head { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.sa-sheet-head strong { margin-right:auto; font-size:15px; }
+.sa-seg { display:inline-flex; }
+.sa-sheet button { padding:2px 8px; border:1px solid var(--line,#3a4352); background:var(--surface-2,#202630); color:var(--text,#e1e5eb);
+  font:inherit; font-size:var(--fs-small,12.5px); border-radius:4px; cursor:pointer; }
+.sa-seg .sa-win { border-radius:0; margin-left:-1px; }
+.sa-seg .sa-win:first-child { border-radius:4px 0 0 4px; margin-left:0; } .sa-seg .sa-win:last-child { border-radius:0 4px 4px 0; }
+.sa-sheet button[aria-pressed=true], .sa-sheet .sa-tab[aria-selected=true] { border-color:var(--focus,#a9c9ff); color:var(--focus,#a9c9ff); background:var(--surface-hi,#303a4a); }
+.sa-tabs { display:flex; gap:4px; margin:8px 0 4px; }
+.sa-legend { margin:4px 0; font-size:var(--fs-small,12.5px); color:var(--text-2,#b8bfcb); }
+.sa-counts { margin:2px 0; font-size:var(--fs-small,12.5px); color:var(--text,#e1e5eb); }
+.sa-sheet-status, .sa-where { margin:2px 0; font-size:var(--fs-tiny,11px); color:var(--text-dim,#8b93a1); }
+.sa-sheet-status:empty { display:none; }
+.sa-sheet-body { flex:1 1 auto; min-height:120px; overflow:auto; overscroll-behavior:contain; margin:4px 0; padding-right:2px; }
+.sa-card { margin:0 0 6px; padding:6px 8px; border-radius:6px; background:var(--entry-bg,#1a1f29); outline:1px solid var(--line,#3a4352); outline-offset:-1px; }
+.sa-card-head { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 8px; }
+.sa-card-id { font-weight:650; }
+.sa-card-from { min-width:0; overflow-wrap:anywhere; color:var(--text-2,#b8bfcb); }
+.sa-card-time { color:var(--text-dim,#8b93a1); font-size:var(--fs-small,12.5px); }
+.sa-chip { margin-left:auto; padding:0 6px; border-radius:9px; border:1px solid currentColor; font-size:var(--fs-tiny,11px); line-height:16px; white-space:nowrap; }
+.sa-state-open, .sa-state-held, .sa-state-with-primary { color:#7fb2ff; } .sa-state-urgent { color:#f0a030; }
+.sa-state-settled, .sa-state-answered { color:var(--text-2,#b8bfcb); } .sa-state-relayed, .sa-state-noted { color:#5fd38d; }
+.sa-state-relay-failed, .sa-state-reply-failed { color:#ff8a80; }
+.sa-text { margin:4px 0; white-space:pre-wrap; overflow-wrap:anywhere; font-size:var(--fs-small,12.5px); color:var(--text,#e1e5eb); }
+.sa-fold > summary { cursor:pointer; margin:4px 0 0; font-size:var(--fs-small,12.5px); color:var(--text-2,#b8bfcb); overflow-wrap:anywhere; }
+.sa-fold > .sa-text { max-height:40vh; overflow:auto; padding:4px 6px; border-left:2px solid var(--line,#3a4352); }
+.sa-step { display:grid; grid-template-columns:1.6em 3.4em minmax(0,1fr); column-gap:4px; margin:3px 0 0; font-size:var(--fs-small,12.5px); }
+.sa-step-icon { text-align:center; } .sa-step-time { color:var(--text-dim,#8b93a1); font-variant-numeric:tabular-nums; }
+.sa-step-what { color:var(--text-2,#b8bfcb); overflow-wrap:anywhere; }
+.sa-step-text { grid-column:3; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--text,#e1e5eb); }
+.sa-step-relayed .sa-step-what { color:#5fd38d; } .sa-step-done .sa-step-what, .sa-step-replied .sa-step-what { color:var(--text-dim,#8b93a1); }
+.sa-step:is(.sa-step-asked-again,.sa-step-unanswered,.sa-step-unsent) .sa-step-what { color:#e9c479; }
+.sa-day { margin:10px 0 2px; font-size:var(--fs-tiny,11px); font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--section-heading-color,#a9b8ff); }
+.sa-empty { color:var(--text-dim,#8b93a1); }
+/* the phone: thumb-sized targets (44 px), as the rest of phone Programs */
+.phone-programs .sa-actions button { min-height:44px; min-width:64px; font-size:15px; }
+.phone-programs .standing-agents .sa-head { min-height:44px; align-items:center; }
+.phone-programs .sa-foot button, .sa-sheet-card.sa-phone button { min-height:44px; min-width:44px; font-size:15px; }
+.phone-programs .sa-line1 { flex-wrap:wrap; }
+.phone-programs .sa-who { white-space:normal; }
+.phone-programs .sa-detail, .phone-programs .sa-reason, .phone-programs .sa-note { margin-left:4px; font-size:13.5px; }
+.sa-phone .sa-step { font-size:13.5px; } .sa-phone .sa-text { font-size:13.5px; }
+body.sa-sheet-open { overflow:hidden; }

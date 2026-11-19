@@ -68,6 +68,8 @@
 <div id="sessions-scroll">
 <details class="mini-more" id="sessions-info"><summary>list info · key to the telemetry</summary><p id="sessions-status" role="status"></p><p id="sessions-filter-status"></p><div id="telemetry-key" class="tele-key"></div></details>
 <details id="sessions-native-history" class="mini-more"><summary>Stored native history</summary><p>Host sessions above include ended programs. Unmanaged transcripts load only here, not during activity refresh.</p><button id="sessions-load-history" class="link">Load / refresh stored transcripts</button></details>
+<!-- 🎛️ 📥 Standing agents (standing-agents.js): the allocator and inbox agents' status, conversations and history; a child of the scroller, so the list's reading anchor holds through its changes. -->
+<link rel="stylesheet" href="/standing-agents.css"><section id="standing-agents" class="standing-agents" aria-label="Standing agents"></section>
 <div id="sessions-list"></div>
 </div>
 <section id="subagents-block" class="session-children" aria-label="Selected parent subagents" hidden><div id="subagents-list" class="child-list"></div>
@@ -148,5 +150,5 @@
 <div id="item-stars" class="opc-stars-host" role="dialog" aria-modal="true" aria-label="The large reader" hidden></div>
 <script src="/tool-record-text.js"></script><script src="/tool-preview-core.js"></script>
 <!-- U59 loads A4 for native long-source admission, not a live View opener. -->
-<script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/tool-reading.js"></script><script src="/refine-defaults.js"></script><script src="/refine-core.js"></script><script src="/refine-settings.js"></script><script src="/edit-records.js"></script><script src="/note-editor.js"></script><script src="/marks.js"></script><script src="/item-stars.js"></script><script src="/seen-latest.js"></script><script src="/quota-halt.js"></script><script src="/manager-order.js"></script><script src="/read-aloud-doc.js"></script><script src="/read-aloud.js"></script><script src="/sessions.js"></script><script src="/sessions-quota.js"></script><script src="/handle-links.js"></script>
+<script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/tool-reading.js"></script><script src="/refine-defaults.js"></script><script src="/refine-core.js"></script><script src="/refine-settings.js"></script><script src="/edit-records.js"></script><script src="/note-editor.js"></script><script src="/marks.js"></script><script src="/item-stars.js"></script><script src="/seen-latest.js"></script><script src="/quota-halt.js"></script><script src="/manager-order.js"></script><script src="/read-aloud-doc.js"></script><script src="/read-aloud.js"></script><script src="/sessions.js"></script><script src="/sessions-quota.js"></script><script src="/standing-agents.js"></script><script src="/handle-links.js"></script>
 </body></html>

@@ -923,6 +923,27 @@ first (a tree by its root); rows carry their backend flag and, having no program
 Manager-Session-NNN". A busy or waiting tree moves to Running now whole, with a stub at home, like a program; the
 role filter flattens it with a `Quick workers ▸ …` breadcrumb; selecting a session opens its lead.
 
+**Standing agents.** At the top of the list, above every section, **Standing agents** holds Dan's two standing
+operational sessions, 🎛️ the allocator agent and 📥 the inbox agent, on the desktop and phone Programs alike
+(`static/standing-agents.js` and `.css`, in its own `<section>` of the scroller). Folded, its heading shows both statuses
+(`🎛️ covering · 📥 stopped`, red while one is overdue); a tap opens it, remembered on this device. Each row is its agent's
+own `oc.sh allocator_agent status --json` / `oc.sh inbox_agent status --json`, read through `GET /api/standing-agents`
+every 20 s while Programs shows (↻ reads again): the status word, its Allocator-NNN or Inbox-NNN title, what it is doing in
+Eastern time (the allocator's last and next wake; the inbox's batch out with the primary, held items and when the batch is
+due, items still waiting for a disposition), its session page, and, when it is not covering, the CLI's own reason.
+**▤** (phone **Chat ›**) opens its conversation as its Programs row does: the desktop through `opcSidebar.openRunning`,
+the phone as Read › (an OpenCode inbox by its `ses_` id, a Claude allocator through the live host listing's handles).
+**📜 History** (phone **History ›**): the inbox's opens a sheet over Programs (a pop-over on the desktop, the whole frame
+on the phone) from `GET /api/standing-agents/inbox-log` (24 h · 7 days · All): **Items** (one card per item, newest
+first: what came in, then held, settled or answered by the inbox, batched, answered by the primary, relayed), **Batches**
+(each batch as the primary read it, its reply, its relays) and **Log** (every event). The allocator keeps no message log:
+its 📜 opens its Dock [ap:5HJ140] in 📄 View, read as a Dock (each Allocator-NNN page with its ⏱️ wake records). The
+server side is `standing_agents.StandingAgents`: one `bash scripts/oc.sh … --json` child per reading in its own process
+group off the request thread, its object unchanged, a status reused 15 s and a log window 10 s, stopped after 60 s;
+nothing is stored, and the two sessions stay in Quick workers and helpers as before. Activation: the guarded pane-server
+restart (the two routes), then a desktop and `/m` reload; until then the group says it needs that restart, and the
+allocator's Dock still opens.
+
 Every full/quick program root, in Running now or its home section, also has three fixed-width,
 right-aligned cells: blue count blocks (1–3 / 4–7 / 8–15 / 16–31 / 32–63 / 64+) plus the same session
 count, a yellow duration bar (square-root scale capped at four days, at least 2px of the 18px track
@@ -6060,6 +6081,16 @@ gets ⋯ measured. `boom.test.cjs` drives the component's model in a VM (bodies,
 failures, ages on the server's clock); `test_boom_bridge.py` the bridge and its route (fixed argv and cwd, refused
 bodies, 600 s reuse and refresh, coalescing without gating, exit-2 partial data, unusable children as 502, a page gone
 while waiting, quiet-restart accounting, process-group cleanup, loopback and Serve origins).
+
+Standing agents: the browser suite `standing-agents` runs the actual `standing-agents.js` and `.css` in a desktop Programs
+page and a phone Programs frame over one inert transport (both statuses folded and open, Eastern times, ▤ through
+`opcSidebar.openRunning`, Chat › as `/m`'s open-session message for an OpenCode and a Claude session, the allocator's Dock
+read as a Dock in the desktop View pane and `/m`'s View tab, the inbox's Items · Batches · Log sheet, its windows, Escape,
+the route missing before a restart, 44 px phone targets); `node --test transcription-pane/tests/standing-agents.test.cjs`
+its pure helpers and both Programs pages' hooks; `test_standing_agents.py` the owner and its two routes (fixed argv and
+cwd, exits 0·3·4·5 as readings and anything else as that agent's own error, 15 s and 10 s reuse and refresh, shared
+children, a page gone while waiting, the 60 s stop of a silent child's whole group, refused queries, loopback and Serve
+origins). A worktree outside `__repos` cannot run the browser suites (`browser_scratch.py` looks for that ancestor).
 
 `view-size-source` loads the actual shared View host as phone and desktop frames: held-byte KB size in normal mode and
 hidden in Maximized, replacement/empty/failed renders, and clicks on Source/Rendered labels and notes visibly changing

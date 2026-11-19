@@ -61,6 +61,10 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   {schemaVersion 1, mode program, handle, refresh?} → `oc.sh view --json` run as a child off
                                   the request thread (boom_bridge.py), its envelope unchanged plus servedAt and cacheHit; a
                                   program's payload is reused for 600 s unless refresh; same origin policy as /m
+  GET  /api/standing-agents[?refresh=1]  🎛️ 📥 the allocator agent's and the inbox agent's own `status --json`, unchanged,
+                                  each read by an oc.sh child off the request thread (standing_agents.py), reused 15 s
+  GET  /api/standing-agents/inbox-log?since=24h|7d|all[&refresh=1]  the inbox's history (`oc.sh inbox_agent log --json`),
+                                  its events unchanged; read-only, nothing stored; same origin policy as /m
   GET  /api/program-cards          every favorite grouped from Library cards/pins and existing live/seal evidence;
                                     mark locks stay in WSL lock_dir
   GET  /api/program-cards?core=CORE[&fresh=1] one card, starred or not; fresh heals from Workflowy within ~2 s,
@@ -177,6 +181,7 @@ import note_writer  # noqa: E402  (Claude writes the note: one sealed one-shot C
 import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for every declared mark kind)
 from view_writer import resolve_writer, WriterSources  # noqa: E402  (read-only View attribution, request-local)
 import boom_bridge  # noqa: E402  (💥 Boom: oc.sh view --json children off the request thread)
+import standing_agents  # noqa: E402  (🎛️ 📥 Standing agents: status and the inbox's log, oc.sh children off the request thread)
 from cloudflare_access import AccessDenied, AccessVerifier  # noqa: E402  (the Cloudflare door's own JWT check)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
@@ -326,6 +331,7 @@ class PaneActivity:
 
 _activity = PaneActivity()
 _boom = boom_bridge.BoomBridge(activity=_activity)  # 💥 Boom's one owner; a child it runs holds start.sh restart
+_standing = standing_agents.StandingAgents()  # 🎛️ 📥 the Standing agents group's one owner: oc.sh status/log readings
 
 
 # @beacon[
@@ -3017,6 +3023,41 @@ class Handler(BaseHTTPRequestHandler):
         except (ReaderError, ToolError) as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': 'error', 'error': str(error)})
 
+    # @beacon[
+    #   id=opc-pane@Handler._standing_agents_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET /api/standing-agents (both standing agents' status) and GET /api/standing-agents/inbox-log?since=24h|7d|all (the inbox's history) behind the shared loopback/Serve origin guard, GET only, refresh=1 optional: standing_agents.StandingAgents (server.standing_agents in tests, else the one _standing) reads them through oc.sh children off the request thread, answered under the 16 MiB final-wire convention (status: 200 with each agent's reading or its own error; a log: 200, or 502 with a plain error; 400 a bad query, 404 another path). A page gone while waiting gets no answer.,
+    # ]
+    def _standing_agents_route(self, path, query):
+        """🎛️ 📥 Standing agents: fixed readings only; the commands and children belong to standing_agents."""
+        try:
+            self._claude_origin()
+            log = path == "/api/standing-agents/inbox-log"
+            if path != "/api/standing-agents" and not log:
+                raise ToolError(404, "unknown standing-agents route")
+            if self.command != "GET":
+                raise ToolError(405, "standing agents are GET only")
+            try:
+                q = parse_qs(query, strict_parsing=True, max_num_fields=4) if query else {}
+            except ValueError:
+                raise ToolError(400, "invalid standing-agents query") from None
+            allowed = {"refresh", "since"} if log else {"refresh"}
+            if set(q) - allowed or any(len(v) != 1 for v in q.values()) or q.get("refresh", ["1"]) != ["1"]:
+                raise ToolError(400, "standing agents take only refresh=1" + (" and since=24h|7d|all" if log else ""))
+            owner = getattr(self.server, "standing_agents", None) or _standing
+            if log:
+                reply = owner.inbox_log(q.get("since", ["24h"])[0], refresh="refresh" in q, gone=self._client_gone)
+            else:
+                reply = owner.status(refresh="refresh" in q, gone=self._client_gone)
+            if reply is None:
+                return None  # nobody is listening any more; the reading is kept for the next ask
+            return self._glimpse_json(*reply)
+        except standing_agents.StandingError as error:
+            return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
+        except (ReaderError, ToolError) as error:
+            return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
+
     def _client_gone(self):
         """True once the page has gone away (its Cancel, a closed window): the request's connection reads as closed."""
         try:
@@ -4385,6 +4426,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._note_writer_route(parsed.query)
         if parsed.path == "/api/boom":
             return self._boom_route(parsed.query)
+        if parsed.path == "/api/standing-agents" or parsed.path.startswith("/api/standing-agents/"):
+            return self._standing_agents_route(parsed.path, parsed.query)
         if parsed.path == '/api/program-cards' or parsed.path.startswith('/api/program-cards/'):
             return self._program_cards_route(parsed.path, parsed.query)
         if parsed.path == '/api/program-seal':
@@ -4526,6 +4569,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/boom":
             return self._json(403, {"schemaVersion": 1, "status": "error",
                                     "error": "Boom grants no cross-origin preflight"})
+        if path == "/api/standing-agents" or path.startswith("/api/standing-agents/"):
+            return self._json(403, {"schemaVersion": 1, "ok": False,
+                                    "error": "standing agents grant no cross-origin preflight"})
         if path == '/api/program-cards' or path.startswith('/api/program-cards/'):
             return self._json(403, {'schemaVersion': 1, 'status': 'origin',
                                     'error': 'program cards grant no cross-origin preflight'})

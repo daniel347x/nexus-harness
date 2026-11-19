@@ -1,0 +1,213 @@
+<!doctype html><meta charset="utf-8"><title>🎛️ 📥 Standing agents: actual standing-agents.js/.css in a desktop Programs page and a phone Programs frame, inert transport</title>
+<style>body{margin:0}iframe{border:0;display:block}pre{white-space:pre-wrap}</style>
+<iframe id="desktop" title="the desktop Programs page (sessions.html's scroller, sessions.css)" style="width:1100px;height:760px"></iframe>
+<iframe id="phone" title="phone Programs (m-programs.html's scroller in /m's frame)" style="width:390px;height:760px"></iframe>
+<iframe id="glimpse-frame" title="/m's View frame, a stand-in" style="width:20px;height:20px"></iframe>
+<pre id="results">running…</pre>
+<script>
+// standing-agents.js and .css are loaded as served (transcription-pane/static) into two pages built like the Programs pages:
+// the desktop sidebar (sessions.html's #sessions-scroll with its section before #sessions-list, sessions.css, a View pane
+// frame) and phone Programs (m-programs.html's body class and data-view, inside this page as /m frames it). Only the
+// transport is replaced (every request recorded and answered from the fixtures below; anything else is refused), and the
+// openers it reaches (the sidebar's openRunning, the desktop View pane, /m's opcOpenInView and View frame, /m's
+// open-session message) are spies. No real CLI, host, OpenCode, Workflowy or pane server.
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});return !!ok;},must=(name,ok)=>{if(!check(name,ok))throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what)=>{for(let i=0;i<400;i++){try{if(fn())return true;}catch(_){}await sleep(5);}throw new Error(what+' did not settle');};
+  const part=async(name,fn)=>{try{await fn();}catch(e){checks.push({name:name+': '+e.message,passed:false});}};
+  const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  const S='/transcription-pane/static/',NOW=Date.UTC(2026,10,19,7,40);  // 02:40 ET
+  const ALLOC='cc-24c06f08-958c-4225-ae2b-9bc83632d943',INBOX_SID='ses_inbox0001abcd';
+  const allocator={ok:true,exit:0,readAt:NOW,status:{status:'covering',session:ALLOC,page:'[ap:R7RI2Z]',title:'Allocator-004',last_wake_at:'2026-11-19 07:16 UTC',
+    next_wake_at:'2026-11-19 08:06 UTC',wakes:4,host:'alive (ready)',reason:'last wake 2026-11-19 07:16 UTC; next 2026-11-19 08:06 UTC'}};
+  const inboxStopped={ok:true,exit:5,readAt:NOW,status:{status:'stopped',session:null,page:null,title:null,agent:null,last_wake_at:null,next_wake_at:null,wakes:0,
+    host:null,reason:'no inbox agent has registered',open:0,unhandled:0,due_at:null,out:null}};
+  const inboxCovering={ok:true,exit:0,readAt:NOW,status:{status:'covering',session:INBOX_SID,page:'[ap:P4IUX5]',title:'Inbox-001',agent:'quick-grok47sub-high',
+    last_wake_at:'2026-11-19 07:31 UTC',next_wake_at:'2026-11-19 07:45 UTC',due_at:'2026-11-19 07:45 UTC',wakes:9,host:'alive (OpenCode)',reason:'last wake …',open:2,unhandled:1,out:'B0003'}};
+  const T=s=>NOW/1000-3200+s;  // the hour before now, all on the same Eastern day
+  const EVENTS=[
+    {at:T(0),event:'start',session:INBOX_SID,title:'Inbox-001',agent:'quick-grok47sub-high'},
+    {at:T(60),event:'in',n:1,sender:'Conductor -001 of [ap:ABC123]',program:'[ap:ABC123]',text:'Received; nothing needed.'},
+    {at:T(70),event:'done',n:1,note:'acknowledgement'},
+    {at:T(120),event:'in',n:2,sender:'Conductor -002 of [ap:DEF456]',program:'[ap:DEF456]',text:'May I merge U3?'},
+    {at:T(130),event:'held',n:2,summary:'asks to merge U3',recommends:'merge'},
+    {at:T(140),event:'in',n:3,sender:'Seat allocator',text:'spike: runaway'},
+    {at:T(150),event:'urgent',n:3,summary:'runaway spike'},
+    {at:T(160),event:'in',n:4,sender:'worker on [ap:GHI789]',program:'[ap:GHI789]',text:'Where is the record?'},
+    {at:T(170),event:'replied',n:4,to:'[ap:GHI789]',text:'Under [ap:XYZ123].',rc:0},
+    {at:T(900),event:'batched',batch:'B0001',items:[2,3],urgent:false,to:'Manager-Session-306',text:'📦 Batch B0001 · 2 items\nB0001.1 Conductor -002 of [ap:DEF456] …'},
+    {at:T(1500),event:'answered',batch:'B0001',lines:2,ignored:[],text:'B0001.1 → [ap:DEF456]: Yes, merge.\nB0001.2 (noted)'},
+    {at:T(1501),event:'relayed',batch:'B0001',item:2,target:'[ap:DEF456]',kind:'writes',under:null,text:'Yes, merge.',rc:0},
+    {at:T(1502),event:'noted',batch:'B0001',n:3},
+    {at:T(1600),event:'in',n:5,sender:'Conductor -001 of [ap:ABC123]',program:'[ap:ABC123]',text:'HALT: which way? '+'x'.repeat(400)},
+    {at:T(1610),event:'held',n:5,summary:'HALT: asks which way'},
+    {at:T(2500),event:'batched',batch:'B0002',items:[5],to:'Manager-Session-306',text:'📦 Batch B0002 · 1 item'},
+    {at:T(3000),event:'answered',batch:'B0002',lines:1,text:'B0002.1 → [ap:ABC123] (rules, under [ap:QQQQQQ]): Left.'},
+    {at:T(3001),event:'relayed',batch:'B0002',item:5,target:'[ap:ABC123]',kind:'rules',under:'[ap:QQQQQQ]',text:'Left.',rc:1},
+    {at:T(3100),event:'asked-again',batch:'B0002',rc:0}];
+  // ---- the one inert transport: each side's requests recorded and answered here
+  const fx=window.saFixture={now:NOW,asked:[],agents:{allocator,inbox:inboxStopped},route404:false,claudeRows:[],running:[],runningAnswer:{key:'s:'+ALLOC,role:'quick-worker',name:'Allocator-004'},
+    shown:[],viewOpens:[],phoneOpens:[],messages:[],errors:[]};
+  const respond=(status,data)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
+  fx.fetch=async(side,url)=>{
+    fx.asked.push([side,url]);const u=new URL(url,location.href);
+    if(u.pathname==='/api/standing-agents')return fx.route404?respond(404,{error:'not found'}):respond(200,{schemaVersion:1,agents:fx.agents,servedAt:NOW,cacheHit:false});
+    if(u.pathname==='/api/standing-agents/inbox-log')return fx.route404?respond(404,{error:'not found'}):
+      respond(200,{schemaVersion:1,since:u.searchParams.get('since'),ok:true,readAt:NOW,events:EVENTS,servedAt:NOW,cacheHit:false});
+    if(u.pathname==='/api/claude/sessions')return respond(200,{schemaVersion:1,sessions:fx.claudeRows,hasMore:false,nextCursor:null,storeRef:'store-1'});
+    fx.errors.push('No real transport permitted: '+url);throw new Error('No real transport permitted: '+url);
+  };
+  // /m around the phone frame: its opener, its View frame and its open-session listener (m.js), as spies
+  window.opcOpenInView=(h,o)=>fx.phoneOpens.push([h,o]);
+  const stub='<script>window.opcGlimpseView={openHandle:(h,how,o)=>{top.saFixture.viewOpens.push([h,how,o]);return Promise.resolve(true);}};<\/script>';
+  const stubUrl=()=>URL.createObjectURL(new Blob([stub],{type:'text/html'}));
+  const gf=document.getElementById('glimpse-frame');await new Promise(r=>{gf.onload=r;gf.src=stubUrl();});
+  addEventListener('message',event=>{if(event.source===document.getElementById('phone').contentWindow)fx.messages.push(event.data);});
+  const page=(side)=>'<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="'+S+'sessions.css"></head>'+
+    '<body'+(side==='phone'?' class="phone-programs" data-view="programs"':'')+' style="margin:0;background:#151820;color:#e1e5eb;font:14px system-ui">'+
+    '<aside style="width:'+(side==='phone'?'auto':'420px')+'"><div id="sessions-scroll" style="height:700px;overflow:auto">'+
+    '<link rel="stylesheet" href="'+S+'standing-agents.css"><section id="standing-agents" class="standing-agents" aria-label="Standing agents"></section>'+
+    '<div id="sessions-list">'+Array.from({length:40},(_,i)=>'<div class="session-item" style="height:40px">program '+i+'</div>').join('')+'</div></div></aside>'+
+    (side==='desktop'?'<iframe id="desktop-view-frame" style="width:300px;height:200px"></iframe>':'')+
+    '<script>const fx=parent.saFixture;addEventListener("error",e=>fx.errors.push("'+side+': "+e.message));addEventListener("unhandledrejection",e=>fx.errors.push("'+side+': "+String(e.reason)));'+
+    'Date.now=()=>fx.now;try{localStorage.removeItem("pane_standing_agents_open_v1");}catch(_){}window.fetch=(url)=>fx.fetch("'+side+'",String(url));'+
+    (side==='desktop'?'window.opcSidebar=Object.freeze({openRunning:key=>{fx.running.push(key);return fx.runningAnswer;},shown:()=>true});'+
+      'window.opcDesktopView=Object.freeze({show:p=>fx.shown.push(p)});':'')+'<\/script>'+
+    '<script src="'+S+'standing-agents.js"><\/script></body></html>';
+  const load=async side=>{const f=document.getElementById(side);await new Promise(r=>{f.onload=r;f.srcdoc=page(side);});return f.contentWindow;};
+  const asked=(side,path)=>fx.asked.filter(([s,u])=>s===side&&u.startsWith(path)).map(([,u])=>u);
+  const visible=n=>!!n&&n.getClientRects().length>0&&getComputedStyle(n).visibility!=='hidden';
+
+  await part('desktop',async()=>{
+    const w=await load('desktop'),d=w.document,Q=s=>d.querySelector(s),QA=s=>[...d.querySelectorAll(s)];
+    await until(()=>w.opcStandingAgents?.instance,'the module mounted on the page\'s own section');
+    await until(()=>Q('.sa-sum').textContent.includes('covering'),'the first status read');
+    check('mounted into the page\'s own section, folded, with one status read and no other request',Q('#standing-agents .sa-head .sa-title').textContent==='Standing agents'&&
+      Q('.sa-body').hidden&&Q('.sa-head').getAttribute('aria-expanded')==='false'&&same(asked('desktop',''),['/api/standing-agents']));
+    check('the folded heading carries both statuses ['+Q('.sa-sum').textContent+']',Q('.sa-sum').textContent==='🎛️ covering · 📥 stopped');
+    const head=Q('.sa-head').getBoundingClientRect(),list=d.getElementById('sessions-list').getBoundingClientRect();
+    check('the group sits at the top of the scroller, above the list, one line high folded ('+Math.round(head.height)+' px)',head.top<list.top&&head.height<40&&
+      d.getElementById('sessions-scroll').firstElementChild.tagName==='LINK');
+    Q('.sa-head').click();
+    check('a click opens it, remembered on this device',!Q('.sa-body').hidden&&Q('.sa-head').getAttribute('aria-expanded')==='true'&&w.localStorage.getItem('pane_standing_agents_open_v1')==='1');
+    const row=id=>Q('.sa-row[data-agent="'+id+'"]'),txt=(id,s)=>row(id).querySelector(s).textContent;
+    check('the allocator: covering, its title, wakes in Eastern time and its page ['+txt('allocator','.sa-detail')+']',txt('allocator','.sa-word')==='covering'&&
+      row('allocator').querySelector('.sa-word').classList.contains('sa-covering')&&txt('allocator','.sa-who')==='Allocator-004'&&
+      txt('allocator','.sa-detail')==='last wake 02:16 (24 min ago) · next 03:06 (in 26 min) ET · page [ap:R7RI2Z]'&&row('allocator').querySelector('.sa-reason').hidden);
+    check('the inbox, stopped: the CLI\'s own reason, and no conversation to open',txt('inbox','.sa-word')==='stopped'&&txt('inbox','.sa-detail')==='not running'&&
+      txt('inbox','.sa-reason')==='no inbox agent has registered'&&!row('inbox').querySelector('.sa-reason').hidden&&row('inbox').querySelector('.sa-open').disabled&&
+      !row('allocator').querySelector('.sa-open').disabled);
+    check('desktop buttons: ▤ and 📜 History',txt('allocator','.sa-open')==='▤'&&txt('allocator','.sa-history')==='📜 History');
+    // its conversation: the sidebar's own opener, by the tree key a Programs row has
+    row('allocator').querySelector('.sa-open').click();
+    check('▤ opens the allocator through opcSidebar.openRunning(s:'+ALLOC.slice(0,11)+'…)',same(fx.running,['s:'+ALLOC])&&row('allocator').querySelector('.sa-note').hidden);
+    fx.runningAnswer=null;row('allocator').querySelector('.sa-open').click();
+    check('a session Programs does not list says where to find it',/not in Programs' live list right now/.test(txt('allocator','.sa-note'))&&!row('allocator').querySelector('.sa-note').hidden);
+    // its history: the Dock in the View pane, read as a Dock
+    const vf=d.getElementById('desktop-view-frame');
+    row('allocator').querySelector('.sa-history').click();
+    check('with no View loaded, 📜 History starts View at the Dock, read as a Dock ['+vf.getAttribute('src')+']',
+      vf.getAttribute('src')==='/glimpse.html?handle=%5Bap%3A5HJ140%5D&how=dock&from=outside&where=Programs'&&same(fx.shown,['view']));
+    await new Promise(r=>{vf.onload=r;vf.src=stubUrl();});
+    row('allocator').querySelector('.sa-history').click();
+    check('with View loaded, 📜 History opens the Dock there as a Dock and shows the View pane',same(fx.viewOpens.at(-1),['[ap:5HJ140]','dock',{from:'outside',where:'Programs'}])&&
+      same(fx.shown,['view','view'])&&row('allocator').querySelector('.sa-note').hidden);
+    // a covering inbox, read again by ↻
+    fx.agents={allocator,inbox:inboxCovering};fx.runningAnswer={key:'s:'+INBOX_SID};
+    Q('.sa-foot .sa-refresh').click();
+    await until(()=>txt('inbox','.sa-word')==='covering','the refreshed reading');
+    check('↻ reads again with refresh=1 ('+asked('desktop','/api/standing-agents').join(' ')+')',asked('desktop','/api/standing-agents').at(-1)==='/api/standing-agents?refresh=1');
+    check('the covering inbox: its batch out, held items, the due time and its page ['+txt('inbox','.sa-detail')+']',
+      txt('inbox','.sa-detail')==='B0003 out with the primary · 2 held · batch due 02:45 (in 5 min) · 1 waiting for its disposition · last wake 02:31 (9 min ago) ET · page [ap:P4IUX5]'&&
+      row('inbox').querySelector('.sa-reason').hidden&&!row('inbox').querySelector('.sa-open').disabled);
+    row('inbox').querySelector('.sa-open').click();
+    check('▤ opens the inbox by its ses_ id the same way',fx.running.at(-1)==='s:'+INBOX_SID);
+    // the inbox's history sheet
+    const hist=row('inbox').querySelector('.sa-history');hist.click();
+    await until(()=>Q('.sa-sheet-body .sa-card'),'the history sheet\'s first reading');
+    const sheet=Q('.sa-sheet'),card=Q('.sa-sheet-card').getBoundingClientRect();
+    check('📜 History opens the sheet over the page and reads the last 24 h',!sheet.hidden&&sheet.getAttribute('role')==='dialog'&&
+      same(asked('desktop','/api/standing-agents/inbox-log'),['/api/standing-agents/inbox-log?since=24h'])&&card.width<=760&&card.width>500);
+    check('it says plainly that the inbox decides nothing',/^The inbox decides nothing\./.test(Q('.sa-legend').textContent)&&/the primary's own words, verbatim/.test(Q('.sa-legend').textContent));
+    check('the tally ['+Q('.sa-counts').textContent+']',Q('.sa-counts').textContent==='5 in · 1 settled by the inbox · 1 answered by the inbox · 2 held · 1 urgent · 2 batches · 2 answered by the primary · 2 relayed · 1 relays failed · 1 noted');
+    const cards=()=>QA('.sa-sheet-body .sa-item');
+    check('Items: one card per item, newest first, each with its fate ('+cards().map(c=>c.dataset.n+':'+c.querySelector('.sa-chip').textContent).join(', ')+')',
+      same(cards().map(c=>c.dataset.n),['5','4','3','2','1'])&&same(cards().map(c=>c.querySelector('.sa-chip').textContent),
+        ['relay failed','answered by the inbox','noted by the primary','answered · relayed','settled by the inbox']));
+    const two=cards().find(c=>c.dataset.n==='2');
+    check('an item\'s thread: in, held with its recommendation, batched, answered, relayed verbatim',two.querySelector('.sa-card-from').textContent==='Conductor -002 of [ap:DEF456] · [ap:DEF456]'&&
+      same([...two.querySelectorAll('.sa-step-icon')].map(n=>n.textContent),['⏸','📦','💬','➜'])&&/recommends: merge/.test(two.textContent)&&/Yes, merge\./.test(two.textContent));
+    check('a long message folds, the rest shows whole',!!cards()[0].querySelector('details.sa-fold')&&!cards()[3].querySelector('details.sa-fold'));
+    cards()[0].querySelector('details.sa-fold').open=true;await sleep(20);
+    Q('.sa-tab[data-tab="batches"]').click();
+    const batches=QA('.sa-sheet-body .sa-batch');
+    check('Batches: newest first, each with its items, the batch as sent, the primary\'s reply and its relays',same(batches.map(b=>b.dataset.batch),['B0002','B0001'])&&
+      /Items: 📥2 📥3/.test(batches[1].textContent)&&same([...batches[1].querySelectorAll('summary')].map(s=>s.textContent.replace(/^💬 \S+ /,'💬 ')),
+        ['The batch as the primary read it','💬 · the primary\'s reply · 2 answer lines'])&&/relayed to \[ap:DEF456\]/.test(batches[1].textContent)&&
+      /noted by the primary/.test(batches[1].textContent)&&/asked the primary once again/.test(batches[0].textContent)&&/FAILED \(exit 1\)/.test(batches[0].textContent));
+    Q('.sa-tab[data-tab="log"]').click();
+    check('Log: every event, newest first, under its Eastern day',QA('.sa-sheet-body .sa-log .sa-step').length===EVENTS.length&&!!Q('.sa-day')&&
+      QA('.sa-sheet-body .sa-log .sa-step-icon')[0].textContent==='⚠️');
+    Q('.sa-tab[data-tab="items"]').click();
+    check('a fold left open stays open through a repaint',cards()[0].querySelector('details.sa-fold').open);
+    Q('.sa-win[data-since="7d"]').click();
+    await until(()=>asked('desktop','/api/standing-agents/inbox-log').length===2,'the 7-day read');
+    check('7 days reads that window',asked('desktop','/api/standing-agents/inbox-log').at(-1)==='/api/standing-agents/inbox-log?since=7d'&&
+      Q('.sa-win[data-since="7d"]').getAttribute('aria-pressed')==='true');
+    check('it names its Workflowy copy: the session page and the Dock',Q('.sa-where').textContent==='In Workflowy: its session page [ap:P4IUX5] (📜 Inbox log · date, 📨 each batch) · the 📥 INBOX Dock 5d596123');
+    d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    check('Escape closes it and gives the focus back to 📜 History',sheet.hidden&&d.activeElement===hist);
+    // before the pane server has the route: say so, keep the Dock reachable
+    fx.route404=true;Q('.sa-foot .sa-refresh').click();
+    await until(()=>Q('.sa-foot .sa-checked').textContent==='Status needs the pane server restarted once','the missing route');
+    check('a pane server without the route: the restart it needs, no conversation, the Dock still named',Q('.sa-sum').textContent==='🎛️ ? · 📥 ?'&&
+      row('allocator').querySelector('.sa-open').disabled&&row('inbox').querySelector('.sa-open').disabled&&
+      /^Needs the pane server restarted once to read its status\. 🎛️ ALLOCATOR: \[ap:5HJ140\]$/.test(txt('allocator','.sa-detail')));
+    fx.route404=false;
+    check('nothing else was asked of the transport, and no page error',fx.errors.length===0&&fx.asked.every(([s,u])=>s!=='desktop'||u.startsWith('/api/standing-agents')));
+  });
+
+  await part('phone',async()=>{
+    fx.agents={allocator,inbox:inboxCovering};
+    const w=await load('phone'),d=w.document,Q=s=>d.querySelector(s),QA=s=>[...d.querySelectorAll(s)];
+    await until(()=>Q('.sa-sum').textContent.includes('covering · 📥 covering'),'the phone\'s first read');
+    Q('.sa-head').click();
+    const row=id=>Q('.sa-row[data-agent="'+id+'"]'),btn=(id,s)=>row(id).querySelector(s);
+    const h=n=>n.getBoundingClientRect().height;
+    check('phone labels Chat › and History ›, thumb-sized ('+[h(btn('allocator','.sa-open')),h(btn('inbox','.sa-history')),h(Q('.sa-head'))].map(Math.round).join('/')+' px)',
+      btn('allocator','.sa-open').textContent==='Chat ›'&&btn('inbox','.sa-history').textContent==='History ›'&&h(btn('allocator','.sa-open'))>=44&&
+      h(btn('inbox','.sa-history'))>=44&&h(Q('.sa-head'))>=44);
+    const sec=Q('#standing-agents'),over=[sec,...QA('.sa-row')].filter(n=>n.scrollWidth>n.clientWidth+1);
+    check('nothing in the group runs past its width on the phone ('+sec.clientWidth+' px wide'+(over.length?'; overflowing: '+over.map(n=>n.className+' '+n.scrollWidth).join(', '):'')+')',!over.length&&sec.clientWidth<=390);
+    btn('inbox','.sa-open').click();
+    await until(()=>fx.messages.length===1,'the inbox\'s open-session message');
+    check('Chat › on the OpenCode inbox asks /m to open it read-only by its ses_ id',same(fx.messages[0],
+      {type:'open-session',schemaVersion:1,session:{backend:'opencode',id:INBOX_SID,title:'Inbox-001',label:'Quick worker'}}));
+    fx.claudeRows=[{source:'host',executionId:'cc-other',sessionRef:'ref-other',scopes:[{label:'main',scopeRef:'scope-other'}]},
+      {source:'host',executionId:ALLOC,uuid:'24c06f08-0000-4000-8000-000000000000',sessionRef:'ref-alloc',role:'worker',displayRole:'quick-worker',roleSource:'host',
+        scopes:[{label:'sub',scopeRef:'scope-sub'},{label:'main',scopeRef:'scope-main'}]}];
+    btn('allocator','.sa-open').click();
+    await until(()=>fx.messages.length===2,'the allocator\'s open-session message');
+    check('Chat › on the Claude allocator reads the live host listing once and hands /m that row\'s own handles',
+      same(asked('phone','/api/claude/sessions'),['/api/claude/sessions?details=0&live=1'])&&same(fx.messages[1],{type:'open-session',schemaVersion:1,session:{backend:'claude',
+        sessionRef:'ref-alloc',scopeRef:'scope-main',executionId:ALLOC,uuid:'24c06f08-0000-4000-8000-000000000000',source:'host',title:'Allocator-004',label:'Quick worker',
+        role:'worker',displayRole:'quick-worker',roleSource:'host'}}));
+    fx.claudeRows=[];btn('allocator','.sa-open').click();
+    await until(()=>/not live on the host right now/.test(row('allocator').querySelector('.sa-note').textContent),'the not-live note');
+    check('an allocator the host does not hold live says where its record is, and sends nothing',fx.messages.length===2);
+    btn('allocator','.sa-history').click();
+    check('History › on the allocator opens /m\'s View tab, then reads the Dock there as a Dock',same(fx.phoneOpens.at(-1),['[ap:5HJ140]',{from:'outside',where:'Programs'}])&&
+      same(fx.viewOpens.at(-1),['[ap:5HJ140]','dock',{from:'outside',where:'Programs'}]));
+    btn('inbox','.sa-history').click();
+    await until(()=>Q('.sa-sheet-body .sa-card'),'the phone sheet');
+    const r=Q('.sa-sheet-card').getBoundingClientRect();
+    check('the inbox\'s history fills the Programs frame on the phone ('+Math.round(r.width)+'×'+Math.round(r.height)+')',Q('.sa-sheet-card').classList.contains('sa-phone')&&
+      r.width>=389&&r.height>=759&&QA('.sa-sheet-card button').every(b=>h(b)>=44));
+    check('no page error on the phone',fx.errors.length===0);
+  });
+
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

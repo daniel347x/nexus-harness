@@ -49,6 +49,8 @@
       <div id="sessions-scroll">
         <details class="mini-more" id="sessions-info"><summary>list info · key to the telemetry</summary><p id="sessions-status" role="status"></p><p id="sessions-filter-status"></p><div id="telemetry-key" class="tele-key"></div></details>
         <details id="sessions-native-history" class="mini-more"><summary>Stored native history</summary><p>Host sessions above include ended programs. Unmanaged transcripts load only here, not during activity refresh.</p><button id="sessions-load-history" class="link">Load / refresh stored transcripts</button></details>
+        <!-- 🎛️ 📥 Standing agents (standing-agents.js): the allocator and inbox agents' status, Chat and history; a child of the scroller. -->
+        <link rel="stylesheet" href="/standing-agents.css"><section id="standing-agents" class="standing-agents" aria-label="Standing agents"></section>
         <div id="sessions-list"></div>
       </div>
     </aside>
@@ -66,6 +68,7 @@
   <script src="/item-stars.js"></script>
   <script src="/seen-latest.js"></script>
   <script src="/sessions.js"></script>
+  <script src="/standing-agents.js"></script>
   <script src="/handle-links.js"></script>
 </body>
 </html>
