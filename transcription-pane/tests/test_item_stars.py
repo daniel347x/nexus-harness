@@ -459,13 +459,25 @@ class Routes(unittest.TestCase):
                 return {'id': sid}, 10
 
         class Archive:
+            """Route stays for History event pages. Key-only resolve asks sessions(keys=), as HistoryArchive does."""
+
+            def __init__(self):
+                self.session_calls = []
+                self.route_calls = []
+
             def route(self, path, query):
+                self.route_calls.append((path, query))
                 return {'claude': [], 'opencode': [], 'missing': ['x']}
+
+            def sessions(self, unit=None, keys=None):
+                self.session_calls.append(list(keys or []))
+                return {'claude': [], 'opencode': [], 'missing': list(keys or [])}
 
         self.rows = rows
         self.reads = []
+        self.archive = Archive()
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        self.httpd.item_stars, self.httpd.opencode_conversation, self.httpd.history_archive = self.store, OpenCode(), Archive()
+        self.httpd.item_stars, self.httpd.opencode_conversation, self.httpd.history_archive = self.store, OpenCode(), self.archive
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
@@ -581,9 +593,22 @@ class Routes(unittest.TestCase):
                 raise AssertionError('never open a tombstone as a live conversation')
 
         class Archive:
-            def route(self, path, query):
+            def __init__(self):
+                self.session_calls = []
+                self.route_calls = []
+
+            def _rows(self):
                 return {'claude': [{'sessionRef': 'h_session', 'scopes': [{'scopeRef': 'h_main'}],
-                                    'title': 'kept copy', 'archived': {'key': CLAUDE, 'prunedAt': None}}]}
+                                    'title': 'kept copy', 'archived': {'key': CLAUDE, 'prunedAt': None}}],
+                        'opencode': []}
+
+            def route(self, path, query):
+                self.route_calls.append((path, query))
+                return self._rows()
+
+            def sessions(self, unit=None, keys=None):
+                self.session_calls.append(list(keys or []))
+                return self._rows()
 
         archive = Archive()
         self.httpd.claude_reader, self.httpd.history_archive = Claude(), archive
@@ -599,12 +624,24 @@ class Routes(unittest.TestCase):
 
     def test_resolve_history_projects_recorded_role_and_program_not_a_send_claim(self):
         class Archive:
-            def route(self, path, query):
+            def __init__(self):
+                self.session_calls = []
+                self.route_calls = []
+
+            def _rows(self):
                 return {'claude': [], 'opencode': [{
                     'id': 'ses_mgr000000001', 'sessionRef': 'h_oc', 'scopes': [{'scopeRef': 'h_main'}],
                     'title': 'Manager-Session-9', 'kind': 'manager', 'role': 'Manager', 'manager': True,
                     'fileEpoch': 'h_epoch', 'program': 'AB12CD', 'lineage': {'program': 'SHOULD'},
                     'archived': {'key': 'opencode:ses_mgr000000001'}}]}
+
+            def route(self, path, query):
+                self.route_calls.append((path, query))
+                return self._rows()
+
+            def sessions(self, unit=None, keys=None):
+                self.session_calls.append(list(keys or []))
+                return self._rows()
 
         archive = Archive()
         self.httpd.history_archive = archive
