@@ -1045,6 +1045,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const box=$('conversation'), c=box.getBoundingClientRect(), on=thumbStrip?.part();
     return on && on.bottom-on.top > 40 ? on : {top:c.top+box.clientTop,bottom:c.top+box.clientTop+box.clientHeight};
   }
+  // @beacon[
+  //   id=opc-pane@phoneJumpToProse,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=A double tap aligns the resident message prose to the visible top above the keyboard. The scroll uses the normal Following check and becomes the held reading line without fetching a page or toggling the message.,
+  // ]
+  function phoneJumpToProse(prose) {
+    const box=$('conversation'), from=box.scrollTop;
+    box.scrollTop=Math.round(from+prose.getBoundingClientRect().top-readingPart().top);
+    if (box.scrollTop !== from) {
+      state.stripConvAt=box.scrollTop; state.scrollIntent=-INTENT_MS;
+      followCheck(); thumbStrip?.reading();
+    }
+  }
   // Dan's place in the conversation, where the rounds sheet opens (seen-latest.js placeRounds): the row across the middle
   // of what he reads (readingPart, where a round tapped in the sheet lands), else the last row above that line, else the
   // first; {seq, epoch}, or null with no row on screen. Under the maximized text box (the conversation not displayed),
@@ -5940,7 +5954,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup with the one composer under every view (Chat, Programs, ★ Starred, View, Context), restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred and the ★ tab following the server's item stars, and the stars' display hints, setContext), the conversation note lines' reading guard (item-stars.js holdReading), the Edit Note window's whole-screen layout (note-editor.js configure), the reply view's layout, host (passing its automatic-Send wait flag) and ↩ chips (reply.js configure, shelf), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls with the shared picker's deliberate-thinking selection hold, Context/Programs/★/View and keyboard-aware maximize/thumb-strip controls, ⌨ keyboard at the end (its pointerdown cancelled, its touch pointerup and click the focusing tap) and ⌄ (the dock) in the box's reserved column, and the target chip's tap. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup with the one composer under every view (Chat, Programs, ★ Starred, View, Context), restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred and the ★ tab following the server's item stars, and the stars' display hints, setContext), the conversation note lines' reading guard (item-stars.js holdReading), the Edit Note window's whole-screen layout (note-editor.js configure), the reply view's layout, host (passing its automatic-Send wait flag) and ↩ chips (reply.js configure, shelf), First, the Latest pill's rounds sheet, positional paging and the double tap to the message prose, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls with the shared picker's deliberate-thinking selection hold, Context/Programs/★/View and keyboard-aware maximize/thumb-strip controls, ⌨ keyboard at the end (its pointerdown cancelled, its touch pointerup and click the focusing tap) and ⌄ (the dock) in the box's reserved column, and the target chip's tap. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -6103,6 +6117,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (state.stripConvAt === null || conversation.scrollTop !== state.stripConvAt) { state.stripConvAt=null; followCheck(); }
       edgePage();
     },{passive:true});
+    globalThis.opcSeenLatest?.wireMessageDoubleTap?.(conversation,'.m-row','.m-prose',phoneJumpToProse);
     // Outdoor glare mode (glare.js) grows the text: a conversation following its newest message keeps following it.
     window.addEventListener('opc-glare',()=>{if (state.follow) { const n=$('conversation'); n.scrollTop=n.scrollHeight; }});
     document.addEventListener('selectionchange',()=>eachTool(call=>{if (call.deferred) paintTool(call);}));

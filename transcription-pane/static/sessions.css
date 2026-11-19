@@ -830,6 +830,8 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .ribbon-session { margin-left:auto; color:var(--text-faint); font-size:var(--fs-tiny); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
 
 #history-viewport { flex:1; min-height:200px; overflow:auto; overflow-anchor:none; border:1px solid var(--line); border-radius:5px; background:var(--bg); }
+/* Keep native text selection and pinch zoom, including in nested code and table scrollers. */
+#history-viewport, .history-event :is(pre,table) { touch-action:manipulation; }
 #history-events { padding:2px 0 10px; }
 #running-tools { flex:none; max-height:25vh; overflow:auto; margin-bottom:4px; padding:5px 9px; background:var(--running-bg); border-left:3px solid var(--running-border); font-size:var(--fs-small); }
 .running-tools[hidden] { display:none; }

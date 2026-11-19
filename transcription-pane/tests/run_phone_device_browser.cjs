@@ -2,7 +2,8 @@
 // 744×1133, rotated 844×390) and touch emulation, with focus enabled so a synthetic focus behaves like the real page.
 // The fixture asks for a layout with window.deviceRequest {width, height, mobile}; this applies it and resolves the
 // page's deviceRequest handshake (mobile defaults true; mobile:false gives a desktop layout). window.tapAt asks for a trusted mouse click (or kind:'touch' tap) at a fixed point (the browser's own
-// focus/blur and hit-testing, not element.click). window.wheelAt {x, y, deltaY, count, interval} asks for that many trusted
+// focus/blur and hit-testing, not element.click); count:2 repeats at the same point, and holdMs holds the last touch.
+// window.wheelAt {x, y, deltaY, count, interval} asks for that many trusted
 // wheel events; window.gestureAt {x, y, yDistance, steps, interval} for a trusted touch drag released while still moving,
 // which flings on (Chrome's own compositor momentum). window.touchDownAt {x, y} puts a trusted finger down and keeps it
 // there until the page sets window.touchUpAt (true), which lifts it in place: what the page models meanwhile (a keyboard
@@ -47,12 +48,16 @@ const metrics=(width,height,mobile=true)=>({width,height,deviceScaleFactor:2,mob
       }
       const tap=await evaluate('window.tapAt?JSON.stringify(window.tapAt):""');
       if(tap){
-        const {x,y,kind}=JSON.parse(tap);await evaluate('window.tapAt=null');
-        if(kind==='touch'){
-          await call('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x,y,id:1}]});
-          await call('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
-        }else for(const type of ['mousePressed','mouseReleased'])await call('Input.dispatchMouseEvent',{
-          type,x,y,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
+        const {x,y,kind,count=1,holdMs=0}=JSON.parse(tap);await evaluate('window.tapAt=null');
+        for(let clickCount=1;clickCount<=count;clickCount++){
+          if(clickCount>1)await sleep(80);
+          if(kind==='touch'){
+            await call('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x,y,id:1}]});
+            if(clickCount===count && holdMs)await sleep(holdMs);
+            await call('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+          }else for(const type of ['mousePressed','mouseReleased'])await call('Input.dispatchMouseEvent',{
+            type,x,y,button:'left',buttons:type==='mousePressed'?1:0,clickCount});
+        }
         await evaluate('window.tapped=true');
       }
       const key=await evaluate('window.keyRequest?JSON.stringify(window.keyRequest):""');

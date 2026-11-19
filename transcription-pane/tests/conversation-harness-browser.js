@@ -229,6 +229,114 @@
   function HClone(value){return JSON.parse(JSON.stringify(value));}
 
   // @beacon[
+  //   id=opc-pane-tests@checkMessageDoubleTap,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=Trusted inputs on both real conversation presenters exercise prose landing, disclosure and reading behavior, and the unclaimed native hold path at phone size.,
+  // ]
+  async function checkMessageDoubleTap(){
+    const measurements=[];
+    for(const device of ['phone','desktop']){
+      const phone=device==='phone',fixture=H.makeScaleFixture({source:'host-stored',rows:13});
+      const token=device;
+      window.deviceRequest={width:phone?390:1400,height:phone?844:1000,mobile:phone,token};
+      await until(()=>window.deviceApplied===token,'device layout');
+      const reply=fixture.events[12];
+      reply.text='## The real reply starts here\n\n'+('Paragraph with more words to read.\n\n').repeat(40);
+      reply.textBytes=H.bytes(reply.text);
+      reply.thinking[0].text=('Selectable thinking text with more words.\n').repeat(38);
+      const reader=H.makeReader({fixtures:[fixture],origin:location.origin});
+      const actor=await mountConversationShell({device,id:'gesture-'+device,reader});
+      try{
+        await actor.dispatch({type:'open',source:fixture.source});
+        const {w,d,api}=actor,box=d.getElementById(phone?'m-conversation':'history-viewport');
+        const rows=phone?(api.state.viewing?.chat || api.state.chat).rows:api.state.rows;
+        const row=seq=>[...rows.values()].find(r=>(r.event?.seq ?? r.seq)===seq);
+        const body=r=>phone?r.body:r.prose;
+        const thinking=row(12).node.querySelector('details'),pre=thinking.querySelector('pre'),summary=thinking.querySelector('summary');
+        const top=()=>box.getBoundingClientRect().top+box.clientTop;
+        const jumpOffset=r=>body(r).getBoundingClientRect().top-top();
+        const place=(n,offset)=>{box.scrollTop+=n.getBoundingClientRect().top-top()-offset;};
+        const tap=async(n,count,holdMs=0)=>{
+          let x=n.getBoundingClientRect().left+20,y=n.getBoundingClientRect().top+9;
+          if(!n.contains(d.elementFromPoint(x,y)))throw Error(device+' tap must hit '+n.className);
+          for(let win=w;win!==window;win=win.parent){
+            const f=win.frameElement,r=f.getBoundingClientRect();x+=r.left+f.clientLeft;y+=r.top+f.clientTop;
+          }
+          window.tapped=false;window.tapAt={x:Math.round(x),y:Math.round(y),kind:phone?'touch':'mouse',count,holdMs};
+          await until(()=>window.tapped,device+' trusted input');await sleep(60);
+        };
+        thinking.open=true;await sleep(100);
+        place(pre,70);await sleep(100);
+        const original=box.scrollTop,scale=w.visualViewport.scale;
+        const selections=[];
+        d.addEventListener('selectionchange',()=>{const text=w.getSelection().toString();if(text)selections.push(text);});
+        await tap(pre,1);
+        check(device+': one tap in open thinking does not jump',Math.abs(box.scrollTop-original)<2);
+        await sleep(380);
+        await tap(pre,2);
+        measurements.push({device,initialOffset:jumpOffset(row(12)),scale:w.visualViewport.scale});
+        check(device+': double tap from open thinking aligns the actual reply with the visible top',Math.abs(jumpOffset(row(12)))<=1 && thinking.open,measurements.at(-1));
+        check(device+': no selection flash or zoom, and Following pauses like a reading scroll',
+          selections.length===0 && w.getSelection().isCollapsed && w.visualViewport.scale===scale && !api.state.follow);
+        const feed=reader.datasets.get(fixture.source).events;
+        feed.push({...feed[10],seq:13,uuid:'new-fixture-user',recordRef:'new-fixture-record',star:null});
+        await actor.dispatch({type:'read'});
+        if(phone){
+          check('phone: a new prompt folds earlier thinking without moving the landed prose',
+            !thinking.open && Math.abs(jumpOffset(row(12)))<=1);
+        }
+        place(summary,95);await sleep(380);
+        const before=thinking.open;
+        await tap(summary,1);
+        check(device+': the thinking disclosure still toggles on a single tap',thinking.open!==before);
+        await sleep(380);
+        await tap(summary,2);
+        check(device+': two taps on the disclosure toggle twice without jumping to prose',thinking.open!==before && Math.abs(jumpOffset(row(12)))>30);
+        w.getSelection().removeAllRanges(); // The disclosure keeps its native mouse behavior, including any text selection.
+        place(body(row(10)),100);await sleep(400);
+        await tap(body(row(10)).firstElementChild,2);
+        check(device+': the green user card lands on its own message',Math.abs(jumpOffset(row(10)))<=1,
+          {offset:jumpOffset(row(10)),selection:w.getSelection().toString()});
+        if(phone){
+          place(body(row(12)),100);await sleep(420);
+          const paragraph=body(row(12)).querySelector('p'),beforeHold=box.scrollTop,holdEvents=[];
+          for(const type of ['touchstart','touchend','touchcancel','contextmenu','selectstart'])
+            box.addEventListener(type,e=>holdEvents.push({type,trusted:e.isTrusted,event:e}));
+          await tap(paragraph,2,780);
+          check('phone: a tap followed by a hold does not jump',Math.abs(box.scrollTop-beforeHold)<2);
+          const pair=holdEvents.splice(0).map(({type,trusted,event})=>({type,trusted,prevented:event.defaultPrevented}));
+          await sleep(420);
+          await tap(paragraph,1,850);
+          const single=holdEvents.map(({type,trusted,event})=>({type,trusted,prevented:event.defaultPrevented}));
+          const selection=w.getSelection().toString();
+          check('phone: a plain hold and a hold after a tap leave native selection events uncancelled', [pair,single].every(sequence=>
+            sequence.some(e=>e.type==='selectstart' && e.trusted) && sequence.every(e=>!e.prevented)),
+          {pair,single,selection});
+          // Desktop Chrome emits selectstart but does not reproduce the phone's native long-press selection UI.
+          // Verify that this exact prose remains selectable, and an existing selection never jumps.
+          const range=d.createRange();range.selectNodeContents(paragraph);w.getSelection().removeAllRanges();w.getSelection().addRange(range);
+          const selected=w.getSelection().toString();
+          await tap(paragraph,2);
+          check('phone: a selected range blocks a prose jump',selected.trim().length>0 && Math.abs(box.scrollTop-beforeHold)<2);
+        }
+        w.getSelection().removeAllRanges();
+        box.scrollTop=box.scrollHeight;await sleep(400);
+        const end=box.scrollTop,height=box.scrollHeight;
+        box.scrollTop=end-12;await sleep(80);
+        await tap(body(row(13)).firstElementChild,2);
+        check(device+': a short last message clamps to the natural bottom without adding space',
+          jumpOffset(row(13))>30 && Math.abs(box.scrollTop-end)<2 && box.scrollHeight===height,
+          {offset:jumpOffset(row(13)),top:box.scrollTop,end});
+        check(device+': gesture does not write marks or stars',reader.mutations.length===0 &&
+          reader.requests.every(r=>r.method==='GET'));
+      }finally{actor.dispose();}
+    }
+    check('the two actual presenters reported no uncaught errors',errors.length===0,errors);
+    return {measurements,environment:'Trusted CDP input in isolated Chrome; not physical iPhone or Safari.'};
+  }
+
+  // @beacon[
   //   id=opc-pane-tests@measureOriginLocalBaseline,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
@@ -600,7 +708,9 @@
   try{
     check('fixture origin is ephemeral loopback, never production',/^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(location.origin)&&!['9911','9899'].includes(location.port));
     const manifest=await(await fetch('fixtures/conversation/manifest.json')).json(),traceFile=await(await fetch('fixtures/conversation/traces.json')).json();
-    if(scenario==='baseline'){
+    if(scenario==='double-tap'){
+      window.conversationFixtureEvidence=await checkMessageDoubleTap();
+    }else if(scenario==='baseline'){
       const baseline=await measureConversationBaseline(manifest);
       window.conversationFixtureEvidence={...baseline,timings,availability,errors,environment:{userAgent:navigator.userAgent,origin:location.origin,
         engine:'headless desktop Chrome',phoneEvidence:'phone-style Chrome only, not iPhone/WebKit',transport:'in-memory fixture Library and protocol slices',acceptanceThreshold:null}};

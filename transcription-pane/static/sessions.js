@@ -79,7 +79,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner with optional C13 reader clock and limits injection; default IO and scheduling delegate to current browser methods and the existing bootstrap is preserved. Programs returns use foldTree; History guards live writes and placement; desktop rounds re-host with one feeder/painter.,
+  //   comment=Shared viewer/sidebar owner with optional C13 reader clock and limits injection; default IO and scheduling delegate to current browser methods and the existing bootstrap is preserved. Programs returns use foldTree; History guards live writes and placement; desktop rounds re-host with one feeder/painter. The viewer wires the shared message double tap to its local reading scroll.,
   // ]
   function createClaudeHistory(doc = document, {reader,clock:timers,limits={}} = doc.currentScript?.conversationDependencies || {}) {
     // C13 dependencies only: default IO/scheduling keep the original late browser lookup.
@@ -5203,6 +5203,24 @@
       if(own || v.clientWidth!==state.readingWidth)return false;
       rememberReading();return true;
     }
+    // @beacon[
+    //   id=opc-pane@desktopJumpToProse,
+    //   slice_labels=opc-pane,opc-conversation,
+    //   kind=ast,
+    //   comment=A double tap or click aligns the resident message prose to the visible top. It uses the ordinary Following check and replaces the width anchor without reading a page or toggling the message.,
+    // ]
+    function jumpToProse(prose) {
+      const v=$('history-viewport'),from=v.scrollTop;
+      v.scrollTop=Math.round(from+prose.getBoundingClientRect().top-v.getBoundingClientRect().top-v.clientTop);
+      if(v.scrollTop!==from){followReadingScroll();rememberReading({landed:true});}
+    }
+    // The Following policy of an ordinary reading scroll, shared with the message-start landing.
+    function followReadingScroll() {
+      const at=atLatest();
+      if(state.follow && !at)setFollow(false,{byScroll:true});
+      else if(!state.follow && state.selectionPause && !at){state.selectionPause=false;ribbon();} // now a reading pause
+      else if(!state.follow && state.followPaused && at && !state.next)setFollow(true,{byScroll:true});
+    }
     function atLatest() {const v=$('history-viewport');return v.scrollHeight-v.scrollTop-v.clientHeight<24;}
     function stickToLatest() {const v=$('history-viewport');v.scrollTop=v.scrollHeight;}
     // The one follow invariant: "Following" lit means pinned to the last pixel. Every path that
@@ -7066,6 +7084,7 @@
       const viewport=$('history-viewport'),intent=()=>{state.scrollIntent=Date.now();};
       viewport.addEventListener?.('wheel',intent,{passive:true});viewport.addEventListener?.('touchmove',intent,{passive:true});
       viewport.addEventListener?.('pointerdown',intent);viewport.addEventListener?.('keydown',e=>{if(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(e.key))intent();});
+      globalThis.opcSeenLatest?.wireMessageDoubleTap?.(viewport,'.history-event','.event-prose',jumpToProse);
       // The view changes height when the expander opens or the window resizes: keep following.
       // So does the content itself: any growth (a new row, a streaming row, a subagent group
       // gaining entries, a disclosure opening) re-pins while following, whatever path caused it.
@@ -7076,10 +7095,7 @@
         // The floating Rounds pill (and the notes badge) follows every scroll, the viewer's own included (a few unseen rows measured).
         const note=state.roundsNote;latestBadge();if(state.roundsNote!==note)ribbon();
         if(!readingScrolled() || Date.now()-state.scrollIntent>1500)return;
-        const at=atLatest();
-        if(state.follow && !at)setFollow(false,{byScroll:true});
-        else if(!state.follow && state.selectionPause && !at){state.selectionPause=false;ribbon();} // now a reading pause
-        else if(!state.follow && state.followPaused && at && !state.next)setFollow(true,{byScroll:true});
+        followReadingScroll();
         // Like any long page: near the top the earlier messages load, near the bottom the later
         // ones (when the newest are not loaded), keeping the reading position where it is.
         if(viewport.scrollTop<EDGE_PX && !atStart())void edgeLoad(-1);

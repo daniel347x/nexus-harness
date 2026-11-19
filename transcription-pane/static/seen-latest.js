@@ -832,6 +832,76 @@
   function placeOpening(list, at) {
     return placeRounds(list, list.querySelector('[data-state="first"]') ? 'first' : at);
   }
+  // @beacon[
+  //   id=opc-pane@wireMessageDoubleTap,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=Recognizes two nearby short releases on the same visible message card and hands its prose to the local reading scroller. Controls, moving presses, holds and active text selections stay native. Only a matched second touch release or mouse press is cancelled to avoid native word selection.,
+  // ]
+  function wireMessageDoubleTap(scroller, card, body, land) {
+    const doc = scroller.ownerDocument, gap = 350, hold = 275, slop = 10;
+    const controls = 'summary,button,a,input,textarea,select,label,[role="button"],[role="link"],[contenteditable]';
+    let press = null, first = null, lastTouch = -Infinity;
+    const clear = () => { press = first = null; };
+    const selected = () => doc.getSelection()?.isCollapsed === false;
+    const distance = (x, y, p) => Math.hypot(x - p.x, y - p.y);
+    const proseAt = target => {
+      if (target.closest?.(controls)) return null;
+      const row = target.closest?.(card);
+      const prose = row && scroller.contains(row) ? row.querySelector(':scope > ' + body) : null;
+      return prose?.getBoundingClientRect().height ? prose : null;
+    };
+    const down = (event, point, kind) => {
+      const previous = first;
+      clear();
+      const prose = !selected() && proseAt(event.target);
+      if (!prose) return;
+      const {clientX: x, clientY: y} = point, top = scroller.scrollTop;
+      const second = previous?.prose === prose && previous.kind === kind &&
+        event.timeStamp - previous.at <= gap && distance(x, y, previous) <= 24 && Math.abs(top - previous.top) <= slop;
+      press = {prose, x, y, kind, id: point.identifier, at: event.timeStamp, second, top};
+      // Mouse word selection starts at the second down, not at dblclick. Leave the first down and ordinary drag alone.
+      if (kind === 'mouse' && second && event.detail === 2) event.preventDefault();
+    };
+    const move = point => {
+      if (press && distance(point.clientX, point.clientY, press) > slop) clear();
+    };
+    const up = (event, point, kind) => {
+      const p = press;
+      clear();
+      if (!p || p.kind !== kind || p.id !== point.identifier || selected() ||
+          event.timeStamp - p.at > hold || distance(point.clientX, point.clientY, p) > slop ||
+          Math.abs(scroller.scrollTop - p.top) > slop || proseAt(event.target) !== p.prose) return;
+      if (!p.second) { first = {...p, at: event.timeStamp}; return; }
+      if (kind === 'touch' && !event.cancelable) return;
+      event.preventDefault();
+      land(p.prose);
+    };
+    const noteTouch = event => { lastTouch = event.timeStamp; };
+    scroller.addEventListener('touchstart', event => {
+      noteTouch(event);
+      if (event.touches?.length === 1) down(event, event.touches[0], 'touch'); else clear();
+    }, {passive: true});
+    scroller.addEventListener('touchmove', event => {
+      if (press?.kind === 'touch' && event.touches?.length === 1) move(event.touches[0]); else clear();
+    }, {passive: true});
+    scroller.addEventListener('touchend', event => {
+      noteTouch(event);
+      if (event.touches?.length === 0 && event.changedTouches?.length === 1) up(event, event.changedTouches[0], 'touch'); else clear();
+    }, {passive: false});
+    scroller.addEventListener('touchcancel', clear, {passive: true});
+    const realMouse = event => !(event.sourceCapabilities?.firesTouchEvents ?? (event.timeStamp - lastTouch < gap));
+    scroller.addEventListener('mousedown', event => {
+      if (!realMouse(event)) return;
+      if (event.button || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) clear();
+      else down(event, event, 'mouse');
+    });
+    scroller.addEventListener('mousemove', event => { if (press?.kind === 'mouse') move(event); }, {passive: true});
+    doc.addEventListener('mouseup', event => {
+      if (press?.kind === 'mouse' && realMouse(event)) up(event, event, 'mouse');
+    });
+    scroller.addEventListener('contextmenu', clear);
+  }
   globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, unread, paintBadge, paintNotes, pulseBadge, paintRounds, placeRounds, placeOpening, summary, listSummary, markAllRead, undoToast, firstLine,
-    readReplies, roundOf, nextUnread, unreadBelow, PULSE_MS, UNDO_MS});
+    readReplies, roundOf, nextUnread, unreadBelow, wireMessageDoubleTap, PULSE_MS, UNDO_MS});
 })();
