@@ -166,6 +166,10 @@ button:disabled { opacity: .5; cursor: default; }
 .m-added-menu small { display: block; font-size: 12.5px; font-weight: 400; color: var(--dim); }
 .m-lines { display: flex; flex-wrap: wrap; column-gap: 10px; font-size: 13px; line-height: 1.35; color: var(--dim); }
 .m-lines > :empty { display: none; }
+/* Maximized Chat reserves one line even with no status. Clip the whole line so a long
+   reconnect notice takes only the space left after the preceding status parts. */
+body[data-maximized="chat"] .m-lines { display: block; flex: none; block-size: 1lh; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+body[data-maximized="chat"] .m-lines > :not(:empty) ~ :not(:empty) { margin-inline-start: 10px; }
 #m-state[data-busy="true"] { color: var(--running-text); }
 #m-state[data-busy="true"]::before { content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: var(--running-border); vertical-align: 1px; animation: m-pulse 1.4s ease-in-out infinite; }
 @keyframes m-pulse { 50% { opacity: .25; } }

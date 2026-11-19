@@ -1,0 +1,89 @@
+<!doctype html><meta charset="utf-8"><title>Expanded conversation status line</title>
+<style>iframe { display:block; border:0; }</style>
+<pre id="results">Running…</pre>
+<script>
+(async () => {
+  const checks=[], measurements=[], check=(name,passed)=>checks.push({name,passed});
+  const load=async (name,styles,width,height)=>{
+    const read=async file=>(await fetch('../static/'+file)).text();
+    const [html,...css]=await Promise.all([name+'.html',...styles].map(read));
+    const frame=document.createElement('iframe');
+    frame.width=width; frame.height=height;
+    await new Promise(resolve=>{
+      frame.onload=resolve;
+      // Use the shipped layout without booting the Manager or making any API requests.
+      frame.srcdoc=html.replace(/<link\b[^>]*>|<script\b[^>]*>[\s\S]*?<\/script>/gi,'')
+        .replace('</head>','<style>'+css.join('\n')+'</style></head>');
+      document.body.append(frame);
+    });
+    return frame.contentDocument;
+  };
+  const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  const long='Reconnecting to the same conversation: the host is temporarily unavailable and the messages on screen stay while the app retries. '.repeat(8).trim();
+  const measure=(status,viewport,marker)=>{
+    const rect=viewport.getBoundingClientRect();
+    return {height:status.getBoundingClientRect().height, top:rect.top, bottom:rect.bottom,
+      scroll:viewport.scrollTop, marker:marker.getBoundingClientRect().top};
+  };
+  const markerIn=(doc,id,viewport)=>{
+    const marker=doc.createElement('div'); marker.textContent='Reading this turn';
+    Object.assign(marker.style,{height:'1200px',paddingTop:'160px'});
+    doc.getElementById(id).append(marker); viewport.scrollTop=120;
+    return marker;
+  };
+  try {
+    const phone=await load('m',['m.css','glare.css'],390,844), p=id=>phone.getElementById('m-'+id);
+    const line=phone.querySelector('.m-lines'), state=p('state'), notice=p('read-status'), chat=p('conversation');
+    p('list-status').textContent=''; state.textContent='Live · idle';
+    const marker=markerIn(phone,'m-messages',chat);
+    const normal=measure(line,chat,marker);
+    notice.textContent=long;
+    check('Normal phone Chat still wraps a long notice',measure(line,chat,marker).height>normal.height);
+    notice.textContent='';
+    // setMaximized('chat') sets these same layout flags.
+    phone.body.classList.add('m-maximized'); phone.body.dataset.maximized='chat';
+    p('chat').classList.add('m-maximized-panel');
+    for (const glare of ['off','on']) {
+      phone.documentElement.dataset.glare=glare;
+      const oneLine=parseFloat(phone.defaultView.getComputedStyle(line).lineHeight);
+      const idle=measure(line,chat,marker);
+      notice.textContent='Loading earlier messages…';
+      const short=measure(line,chat,marker);
+      notice.textContent=long;
+      const blip=measure(line,chat,marker);
+      check('Phone ('+glare+'): the status line stays one line and the reading place is unchanged',
+        Math.abs(idle.height-oneLine)<0.1 && idle.scroll>0 && same(idle,short) && same(idle,blip));
+      check('Phone ('+glare+'): clipped notice keeps its full text in the live status node',
+        line.scrollWidth>line.clientWidth && phone.defaultView.getComputedStyle(line).textOverflow==='ellipsis' && notice.textContent===long);
+      notice.textContent=''; state.textContent='';
+      const empty=measure(line,chat,marker);
+      state.textContent='Live · idle';
+      check('Phone ('+glare+'): clearing and restoring all text never moves the conversation',same(idle,empty) && same(idle,measure(line,chat,marker)));
+      measurements.push({surface:'Phone, glare '+glare,idle,short,blip,empty});
+    }
+
+    const desktop=await load('sessions',['sessions.css'],900,900), d=id=>desktop.getElementById(id);
+    desktop.body.classList.add('embedded');
+    const activity=d('history-activity'), viewport=d('history-viewport');
+    d('history-session-name').hidden=false; d('history-session-name').textContent='Manager Session 308';
+    d('history-new').hidden=false; activity.dataset.offer='false'; activity.textContent='last event 2 s ago';
+    const turn=markerIn(desktop,'history-events',viewport), before=measure(activity,viewport,turn);
+    activity.textContent=long;
+    check('Desktop with Programs visible still wraps long activity text',measure(activity,viewport,turn).height>before.height);
+    activity.textContent='last event 2 s ago';
+    desktop.documentElement.classList.add('hide-sidebar');
+    const idle=measure(activity,viewport,turn);
+    activity.textContent=long;
+    const blip=measure(activity,viewport,turn);
+    check('Expanded desktop: long activity clips without moving the reading place',
+      idle.scroll>0 && same(idle,blip) && activity.scrollWidth>activity.clientWidth &&
+      desktop.defaultView.getComputedStyle(activity).textOverflow==='ellipsis' && activity.textContent===long);
+    activity.textContent='last event 2 s ago';
+    check('Expanded desktop: clearing the blip never moves the conversation',same(idle,measure(activity,viewport,turn)));
+    measurements.push({surface:'Desktop',idle,blip});
+  } catch (error) { check(error.stack,false); }
+  const passed=checks.filter(c=>c.passed).length, failed=checks.length-passed;
+  document.getElementById('results').textContent=JSON.stringify({passed,failed,checks,measurements},null,2);
+  document.body.dataset.testPassed=String(failed===0);
+})();
+</script>
