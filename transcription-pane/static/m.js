@@ -314,10 +314,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const {schemaVersion,backend,...fields} = identity(t);
     return new URLSearchParams({...fields,...extra}).toString();
   }
+  function conversationReader() { const api=globalThis.opcConversationReader; if (!api) throw new Error('conversation-reader.js is not loaded'); return api; }
   function envelope(data, t=null, backend='claude') {
-    if (!data || data.schemaVersion !== 1 || data.backend !== backend ||
-        (t && ['targetRef','executionId','generation','uuid'].some(k=>data[k] !== t[k])))
-      throw new Error('Manager response identity/schema mismatch; draft retained');
+    try { conversationReader().normalizePage(data, {backend, ...(t ? {targetRef: t.targetRef, executionId: t.executionId, generation: t.generation} : {})}); }
+    catch (e) { throw Object.assign(new Error('Manager response identity/schema mismatch; draft retained'), {outcome: e.outcome}); }
+    if (t && data.uuid !== t.uuid) throw Object.assign(new Error('Manager response identity/schema mismatch; draft retained'), {outcome: 'changedBinding'});
     return data;
   }
   async function request(url, body, {signal, budget=12000, backend='claude', onTransport}={}) {
@@ -335,9 +336,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       onTransport?.();
       const response = await transport(url,options);
       const data = JSON.parse(await response.text());
-      if (!response.ok) { const e = new Error(data.message || data.error || 'HTTP '+response.status); e.status=response.status; e.code=data.status; throw e; }
+      const classified = conversationReader().classifyTransport(response.status, data && typeof data === 'object' ? data : null);
+      if (!response.ok || classified.outcome === 'changedBinding' || classified.outcome === 'missing') {
+        const e = new Error(data.message || data.error || 'HTTP '+response.status);
+        e.status=classified.httpStatus; e.code=classified.serverStatus; e.httpStatus=classified.httpStatus; e.serverStatus=classified.serverStatus; e.outcome=classified.outcome;
+        throw e;
+      }
       envelope(data,null,backend);
-      if (RESYNC.has(data.status)) { const e = new Error(data.error || data.status); e.code=data.status; throw e; }
       return data;
     } finally { clearTimeout(timer); signal?.removeEventListener('abort',cancel); }
   }
@@ -398,13 +403,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStateThroughGap,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The read-only preflight of a required Send or control: repeats while the host cannot answer (HTTP 502 or an expired read), with no elapsed cutoff, and check throws the moment the text or Manager moves. Polling stays on one fast request; no POST ever comes through here.,
+  //   comment=The read-only preflight of a required Send or control: waits only while conversation-reader classifyGap says the host cannot answer, with no elapsed cutoff, and check throws the moment the text or Manager moves. The wait stays here; no POST ever comes through here.,
   // ]
   async function stateThroughGap(t, check) {
     for (;;) {
       check();
       try { return envelope(await request('/api/claude/state?'+query(t)),t); }
-      catch (e) { if (e.status !== 502 && e.name !== 'AbortError') throw e; }
+      catch (e) { if (!conversationReader().classifyGap(e).wait) throw e; }
       notice('Waiting for the Claude host · nothing sent yet · choosing another Manager cancels this');
       await delay(2000);
     }
@@ -2130,7 +2135,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // The newest message, Following (the rounds pop-up's ↓ Latest). No round's read state changes: rounds passed over
   // stay as Dan marked them (seen-latest.js).
   function phoneLatest() {
-    if (shown()?.start && rebindShown()) { void phoneReadChat(); return; }
+    const chat=shown();
+    // A finished History conversation has no live tail. Stay on what is loaded; do not rebind or re-read.
+    if (chat?.terminal || chat?.reader?.backend === 'history') { const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck(); return; }
+    if (chat?.start && rebindShown()) { void phoneReadChat(); return; }
     const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck();
   }
   function followCheck() {
@@ -2220,10 +2228,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (events.length) chat.hi=Math.max(...events.map(e=>e.seq));
     const touched=applyEvents(chat,events);
     keepAnchor(anchor); trackRows(touched,false);
-    if (data.status !== 'indexing' && data.deltaCursor && (!events.length || (data.rowsAhead ?? data.hasMore) === false)) {
+    const normalized=conversationReader().normalizePage(data,{backend:chat.reader.backend,sessionRef:chat.sessionRef,scopeRef:chat.scopeRef,epoch:chat.fileEpoch||undefined,page:true,fromSeq:from});
+    if (conversationReader().isTerminalHistory(normalized)) {
+      Object.assign(chat,{start:false,from:undefined,delta:null,next:null,seek:false,terminal:true,keep:chat.top});
+      $('first').setAttribute('aria-pressed','false');
+      followCheck();
+    } else if (data.status !== 'indexing' && normalized.deltaCursor && (!events.length || normalized.coverage.atEnd)) {
       // The newest row is on screen: from here this is the live tail, read on by its delta, every loaded row kept while
       // the conversation stays open. The rows that arrive later while he reads above are new to him.
-      Object.assign(chat,{start:false,from:undefined,delta:data.deltaCursor,next:null,seek:false,keep:chat.top});
+      Object.assign(chat,{start:false,from:undefined,delta:normalized.deltaCursor,next:null,seek:false,keep:chat.top});
       $('first').setAttribute('aria-pressed','false');
       followCheck();
     }
@@ -2624,7 +2637,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if(chat.reader.backend==='opencode')chat.runningCalls=Array.isArray(data.runningCalls)?data.runningCalls:null;
       chat.fileEpoch=data.fileEpoch; chat.sessionRef=data.sessionRef; chat.scopeRef=data.scopeRef;
       if (chat.reader.backend !== 'opencode') chat.targetRef=typeof data.targetRef === 'string' && data.targetRef ? data.targetRef : null; // Read Aloud's context path
-      chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null;
+      const pageFacts=conversationReader().normalizePage(data,{backend:chat.reader.backend,sessionRef:data.sessionRef,scopeRef:data.scopeRef,epoch:data.fileEpoch,page:true});
+      if (conversationReader().isTerminalHistory(pageFacts)) { chat.terminal=true; chat.start=false; chat.delta=null; chat.next=null; }
+      else { chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null; }
       chat.tailChain=fromTail && !!chat.next;
       const scroll=$('conversation'), top=scroll.scrollTop, anchor=!state.follow && !chat.start ? readingAnchor(true) : null;
       const events=earlier.length ? [...earlier,...data.events] : data.events, positions=events.map(e=>e.seq).filter(Number.isSafeInteger);

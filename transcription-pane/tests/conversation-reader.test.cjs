@@ -1,6 +1,8 @@
 // U13 G1: one page-result normalizer. Fixtures are the real envelope shapes, not live stores.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const {normalizePage, classifyTransport, classifyGap, isTerminalHistory, resolveBinding, createConversationReader} = require('../static/conversation-reader.js');
 
 const row = (extra = {}) => ({seq: 0, uuid: 'row-1', rowId: 'row-1', semanticKind: 'user', prose: {availability: 'stored', hasProse: true}, aliases: ['native-1'], text: 'kept', ...extra});
@@ -172,6 +174,15 @@ test('resolveBinding returns the route outcome and never an empty success', asyn
   });
   assert.equal(broken.outcome, 'unavailable');
   assert.equal(broken.binding, null);
+});
+
+test('phone end-join consumes coverage.atEnd and does not require a delta', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../static/m.js'), 'utf8');
+  const later = source.slice(source.indexOf('async function pageLater'), source.indexOf('function readingAnchor'));
+  assert.match(later, /isTerminalHistory\(normalized\)/);
+  assert.doesNotMatch(later, /data\.deltaCursor && \(!events\.length/);
+  const latest = source.slice(source.indexOf('function phoneLatest'), source.indexOf('function followCheck'));
+  assert.match(latest, /chat\?\.terminal \|\| chat\?\.reader\?\.backend === 'history'/);
 });
 
 test('createConversationReader.read normalizes one fetched page and refuses a foreign body', async () => {

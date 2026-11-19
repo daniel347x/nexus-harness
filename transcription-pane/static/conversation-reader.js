@@ -106,7 +106,10 @@
     if (data.eventUpdates !== undefined && !Array.isArray(data.eventUpdates)) throw readError('unavailable', 'invalid protocol data');
     if (data.summaryUpdates !== undefined && !Array.isArray(data.summaryUpdates)) throw readError('unavailable', 'invalid protocol data');
     if (want.page && !Array.isArray(data.events)) throw readError('unavailable', 'invalid protocol data');
+    if (want.page && data.events.length > 100) throw readError('unavailable', 'invalid protocol data');
     if (want.page && typeof data.hasMore !== 'boolean') throw readError('unavailable', 'invalid protocol data');
+    if (want.page && data.hasMore && !/^[A-Za-z0-9_-]{1,256}$/.test(data.nextCursor || '')) throw readError('unavailable', 'invalid protocol data');
+    if (data.fileEpoch != null && !/^[A-Za-z0-9_-]{1,256}$/.test(data.fileEpoch)) throw readError('unavailable', 'invalid protocol data');
     if (typeof data.status === 'string' && CHANGED.has(data.status)) throw readError('changedBinding', data.error || data.status, {serverStatus: data.status});
     if (mismatch(want, data)) throw readError('changedBinding', 'response identity does not match the open conversation');
     const epoch = typeof data.fileEpoch === 'string' ? data.fileEpoch : null;
