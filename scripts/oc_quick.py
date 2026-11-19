@@ -268,6 +268,15 @@ def validate_claude_conductor(model: str, variant: str, *, dry_run: bool = False
     return choice
 
 
+def launch_output(out: str) -> tuple[str, str | None]:
+    """oc_launch's output as shown, and the inbox agent's watch line: its own wake line (or, while the inbox agent
+    covers, the line saying the inbox's bell watches this program: oc_launch.inbox_watch) is left out here, because
+    the summary prints it once, last."""
+    watched = next((line for line in out.splitlines() if line.startswith("📥 ") and " watches " in line), None)
+    shown = "\n".join(line for line in out.rstrip().splitlines() if not line.startswith("🛎️") and line != watched)
+    return shown, watched
+
+
 def printed_sid(out: str) -> str | None:
     """The Conductor's id from oc_launch's output (`sid: ses_…`, or `sid: cc-…` for a Claude Conductor)."""
     m = re.search(r"^\s*sid:\s*(ses_\S+|cc-[0-9a-f-]{36})", out, flags=re.M)
@@ -363,7 +372,7 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch a quick program with existing row Purpose/runtime checks and Opus-first Conductor default; preflight immediate Kimi starts before writes, then use the shared seat/Conductor start gates and preserve their exit 10. Scouted workers wait for their actual start gate; posture remains warning-only and suggests non-Kimi Conductor alternatives. Retain root/card/job ordering fork inheritance and the single final wake line.,
+#   comment=Launch a quick program with existing row Purpose/runtime checks and Opus-first Conductor default; preflight immediate Kimi starts before writes, then use the shared seat/Conductor start gates and preserve their exit 10. Scouted workers wait for their actual start gate; posture remains warning-only and suggests non-Kimi Conductor alternatives. Retain root/card/job ordering fork inheritance and the single final wake line, which is the inbox agent's watch line while it covers (oc_launch registered the program with its bell).,
 # ]
 def main() -> int:
     """Launch one quick program with a Purpose card and birth star, never a Board row.
@@ -553,8 +562,8 @@ def main() -> int:
     print(f"🚀 starting the Conductor: oc_launch.py {root} --seeded --quick --model {a.model} --variant {a.variant}", flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
-    # oc_launch's own wake line names the same Conductor: the summary below prints it once, last.
-    print("\n".join(line for line in out.rstrip().splitlines() if not line.startswith("🛎️")))
+    shown, watched = launch_output(out)
+    print(shown)
     conductor = printed_sid(out)
     created = None if conductor else created_sid(out)
 
@@ -572,7 +581,7 @@ def main() -> int:
               "starts a second Conductor. (An unbound OpenCode Conductor is bound by hand, as oc_launch printed above.)")
         print(f"     {relaunch_command(root, a.model, a.variant, a.authority, a.title)}")
     if conductor or created:
-        print(oc_doorbell.seat_wake_line(conductor or created, oc_doorbell.NO_NOTICE))
+        print(watched or oc_doorbell.seat_wake_line(conductor or created, oc_doorbell.NO_NOTICE))
     print(RULE)
     return 0 if (proc.returncode == 0 and conductor) else (
         oc_kimi_seats.LIMIT_EXIT if proc.returncode == oc_kimi_seats.LIMIT_EXIT else 1)

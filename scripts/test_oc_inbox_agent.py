@@ -743,3 +743,20 @@ def test_watching_needs_a_covering_inbox_and_the_log_tells_the_doorbells_story(t
     assert "🔔 watching [ap:PROGQ1] (ses_cond000000000000000001) · by oc.sh quick" in text
     assert "🔔 1 rang · finished · [ap:PROGQ1] finished, Result ready: [ap:RESQ01]" in text
     assert "🔕 no longer watching [ap:PROGQ1]" in text
+
+
+def test_a_conductor_start_registers_its_program_while_the_inbox_covers_and_prints_todays_bytes_otherwise(
+        tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    import oc_launch
+    monkeypatch.setattr(inbox, "STATE_DIR", tmp_path)
+    args = SimpleNamespace(self_resume=False, quick=True)
+    assert oc_launch.inbox_watch(COND, "[ap:PROGQ1]", args) is None and capsys.readouterr() == ("", "")
+    covering(tmp_path)
+    monkeypatch.setattr(inbox, "host_alive", alive)
+    said = oc_launch.inbox_watch(COND, "[ap:PROGQ1]", args)
+    assert said.startswith("📥 Inbox-001 watches [ap:PROGQ1] (Conductor ses_cond") and "arm no doorbell" in said
+    w = inbox.load(tmp_path)["watches"][COND]
+    assert (w["program"], w["conductor"], w["by"], w["state"]) == ("[ap:PROGQ1]", True, "oc.sh quick", "open")
+    resumed = oc_launch.inbox_watch(COND2, "[ap:PROGQ1]", SimpleNamespace(self_resume=True, quick=False))
+    assert resumed and inbox.load(tmp_path)["watches"][COND]["target"] == COND2   # one watch, retargeted

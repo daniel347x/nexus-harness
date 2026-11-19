@@ -577,7 +577,7 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend with existing registry numbering reservation recovery and verified binding; gate Kimi Code before writes through create/send/bind, excluding the same program's replaced predecessor on resume or self-resume. Archive closed rows as before and retain birth cards seal checks and wake lines.,
+#   comment=Seat either Conductor backend with existing registry numbering reservation recovery and verified binding; gate Kimi Code before writes through create/send/bind, excluding the same program's replaced predecessor on resume or self-resume. Archive closed rows as before and retain birth cards seal checks and wake lines; while the inbox agent covers, the program is registered with its bell (inbox_watch) and that line replaces the wake line.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind, then move the handed-off row.
@@ -1159,9 +1159,29 @@ async def run(args: argparse.Namespace) -> int:
         print(f"  backend: Claude Code on Max · id {sid} · look: oc.sh seat info {sid}")
     print(f"  bound: {bind_field} written {today()}")
     from oc_doorbell import NO_NOTICE, handoff_line, seat_wake_line
-    print(handoff_line(f"-{n:03d} ({sid})") if args.self_resume else seat_wake_line(sid, NO_NOTICE))
+    watched = inbox_watch(sid, program, args)   # while the inbox agent covers, its bell rings for this program
+    print(handoff_line(f"-{n:03d} ({sid})") if args.self_resume else watched or seat_wake_line(sid, NO_NOTICE))
     print(RULE)
     return 2 if handoff_incomplete else 0
+
+
+# @beacon[
+#   id=oc-launch@inbox_watch,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Every Conductor start (oc.sh launch, oc.sh quick's, a forklift's, a self-resume) registers its program with the inbox agent's bell while the inbox covers or is starting (oc_inbox_agent.watch: the Conductor and its program, nothing read), so the program's stop rides the inbox's next batch instead of waking the Manager; returns the line printed in place of the wake line. Not covering: None, and the wake line stands byte for byte. A failure warns and never fails the launch.,
+# ]
+def inbox_watch(sid: str, program: str, args) -> str | None:
+    try:
+        import oc_inbox_agent
+        result = oc_inbox_agent.watch(sid, program=program, conductor=True,
+                                      by="self-resume" if args.self_resume else
+                                      "oc.sh quick" if getattr(args, "quick", False) else "oc.sh launch")
+    except Exception as exc:  # noqa: BLE001 - the Manager's own doorbell stands
+        print(f"⚠️ the inbox agent did not register {program} ({' '.join(str(exc).split())[:160]}): the wake line "
+              "below stands", file=sys.stderr)
+        return None
+    return oc_inbox_agent.watch_line(result) if result.get("registered") else None
 
 
 def main() -> None:

@@ -480,3 +480,19 @@ def test_phase_two_gets_only_the_budget_remaining_after_phase_one_and_lookup(wor
     monkeypatch.setattr(oc_seat, "launched_conductors", lookup)
     assert oc_seat.forklift_wait(FORK, doorbell="program", max_s=60, caller=CALLER, clock=lambda: t[0]) == 0
     assert [(sid, max_s) for sid, max_s, _ in calls] == [(FORK, 60), (row["execution_id"], 40)]
+
+
+def test_a_covering_inbox_takes_the_program_part_and_the_forklift_rings_only_at_its_launch(world, monkeypatch, capsys):
+    import oc_inbox_agent as ia
+    ia.start("[ap:INBX01]", launcher=lambda *a: "ses_inbox1", check_host=False)
+    ia.beat("ses_inbox1")
+    row, st = conductor(21)
+    add(world, (row, st))
+    cid = row["execution_id"]
+    assert ia.watch(cid, program="[ap:ROOT21]", conductor=True, by="oc.sh quick",
+                    alive=lambda s: (True, "alive"))["registered"]
+    code, waits = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program")
+    out = capsys.readouterr().out
+    assert code == 0 and [w[0] for w in waits.calls] == [FORK]       # no second wait: the inbox's bell has its program
+    assert world["registry"].log == [("arm", FORK), ("disarm", FORK)]
+    assert f"📥 Inbox-001 already watches [ap:ROOT21] (Conductor {cid})" in out

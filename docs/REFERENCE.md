@@ -821,7 +821,8 @@ and its final message leads with that ID. A `⚠️ … not pre-created` line in
 error, or no reply within 20 s) means the fork creates its own.
 The call is its doorbell: worker completion or forklift launch/no-launch, with the final message printed.
 `--doorbell program` follows a quick program's Conductor to its first stop, within what is left of the same `--max`;
-`--doorbell none` rings nothing.
+while the inbox agent covers, its bell holds that program instead and the forklift's doorbell rings at the launch,
+naming the inbox. `--doorbell none` rings nothing.
 Re-arm a forklift with `oc.sh seat wait --forklift ses_… --max 3000` (`cc-…` on Claude).
 A reported STEERED, WAITING or ASK DAN route is a clean exit 0, as is a confirmed launch. Manager doorbells also
 exit 0 when still running or handed over: read the first outcome line, re-arm only still running, and stop on handover.
@@ -863,6 +864,8 @@ The bracket says why nothing will wake the caller; the command is exact (the id,
 caller's `--tail`, `--keep-others` and `--force`); the background form is the caller's own runtime's, told by its
 nearest process ancestor (OpenCode: the shell tool's `background: true`, which has no timeout), and both forms when
 neither (a terminal). A self-resume prints the handoff form instead: no doorbell on the successor. A done prints none.
+While the inbox agent covers, `oc.sh launch` and `oc.sh quick` print its watch line instead (`📥 Inbox-NNN watches
+[ap:PROG] …`): its bell rings for that program, and the caller arms no doorbell of its own (*The inbox agent*).
 
 The same `seat wait --socket` surface recognizes a typed `boom_view_run` before native session allocation.
 Ordinary exit 0 means local account publication, or a completed metadata check that reused the known account;
@@ -896,6 +899,10 @@ and `--all` every Manager. Fresh seats carry only that numeric provenance stamp,
 exact creating-conversation id; the output says so. Unknown task targets/liveness, queued
 inbox work and unavailable backend reads are explicit. A launch-only forklift bell does not watch its running program,
 and a program bell does not follow a successor Conductor. No restart required.
+The inbox agent's waits are listed under their own heading: its bell (live or down) and each program it watches, open
+or rang, with whether a wait holds it now. A start the inbox watches counts as watched (`inbox/Inbox-NNN`). They are
+read from the inbox's state, never registered as a Manager's waiters. While the inbox covers, the Manager arms no
+doorbell of its own on a program it launches: the launch registered it with the inbox.
 
 ## Watch coverage and the primary's check-in
 
@@ -982,8 +989,22 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   naming the inbox in the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)`. Only those lines are sent;
   a reply without one is asked about once, never guessed; unanswered items ride the next batch. `collect BATCH`
   re-attaches to a batch still out.
+- **Doorbells:** while it covers or is starting, every Conductor start (`oc.sh launch`, `oc.sh quick`, a forklift's,
+  a self-resume) registers its program with the inbox, printed in place of the wake line; by hand,
+  `watch (SESSION | "[ap:PROG]") [--program "[ap:P]"]` (exit 3 when it does not cover: arm your own), `unwatch`,
+  `watches [--json]`. Its one `bell`, run in its background shell with no time limit, keeps a `seat wait` on each
+  watched Conductor, re-arms a wait still running or UNKNOWN itself, and follows a handover to the program's newest
+  live Conductor. Each stop becomes an item held for the next batch with what the script found: `[ap:X] finished,
+  Result ready: [ap:R]` (quick_state done and its socket's Result; a full program's current card), `[ap:X] halted:
+  ‹question›`, a PARTIAL, `stopped without a Result or HALT` (quick_state, card and last words) or gone. The bell ends,
+  waking the inbox, only for a HALT (the halt bar: `rule N` when it clearly answers, else it rides the batch) or when
+  a ring waits with no tick running; any other stop needs no wake. A stop the check-in already holds is one item. A
+  rang program that takes new input is watched again (its ring, if no batch carried it yet, superseded); the same
+  final message never rings twice. Watches move with `--successor-of`. `status` adds `watching` and `bell`
+  (live · down); `Inbox:` ends `watching N, bell …`. A finish never wakes the primary on its own: it rides a batch.
 - **History:** `log [--since 24h] [--json]`, and after each batch the day's history as `📜 Inbox log · YYYY-MM-DD`
-  under the inbox's session page (readable in the Manager App's 📄 View). `queue` lists the open items.
+  under the inbox's session page (readable in the Manager App's 📄 View). `queue` lists the open items. Doorbell
+  events: `watch`, `unwatch`, `rang`, `rewatch`, `handover`, `merged`.
 - **The hourly check-in:** while no `#mgr-watch` page is open the inbox is the watch (*Watch coverage*, above): the
   bare `oc.sh view`, `-v --since 1h --no-summary` only for a candidate, quota (`oc.sh usage`) unless the allocator
   covers, and each finding into the batch with `finding KEY --text … [--program "[ap:P]"] [--urgent] [--again |

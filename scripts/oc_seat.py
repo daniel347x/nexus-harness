@@ -3830,8 +3830,23 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
 #   id=oc-seat@forklift_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Either runtime's two-phase forklift bell keeps raw wait codes exact re-arms remaining budget and handover checks. A successful own final report with STEERED WAITING or ASK DAN is a clean routing outcome; missing results failed waits unignited or multiple Conductors remain attention. Program mode watches only its own quick Conductor and prints its result; Manager CLI notification normalization is outside this owner.,
+#   comment=Either runtime's two-phase forklift bell keeps raw wait codes exact re-arms remaining budget and handover checks. A successful own final report with STEERED WAITING or ASK DAN is a clean routing outcome; missing results failed waits unignited or multiple Conductors remain attention. Program mode watches only its own quick Conductor and prints its result, unless the inbox agent watches the program (its launch registered it while the inbox covers): it then returns at the launch, naming the inbox. Manager CLI notification normalization is outside this owner.,
 # ]
+def inbox_watching(cid: str) -> str | None:
+    """The covering inbox agent's line for a program it watches (oc_launch registered it at its Conductor's start), or
+    None: then a doorbell behaves exactly as before."""
+    try:
+        import oc_inbox_agent
+        state = oc_inbox_agent.load()
+        w = oc_inbox_agent.watching(cid, state=state)
+        if not w:
+            return None
+        title = ((state.get("sessions") or {}).get(state.get("current")) or {}).get("title")
+        return oc_inbox_agent.watch_line({"registered": True, "already": True, "watch": w, "title": title})
+    except Exception:  # noqa: BLE001 - unreadable: the doorbell stands as before
+        return None
+
+
 def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                   keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic) -> int:
     """The forklift's doorbell (UnitSpec [ap:MAUHDF] P6, with CF-02). `caller` is oc_doorbell.identify_caller's result:
@@ -3928,11 +3943,17 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
         cid = conductor["id"]
         print(f"🚀 launched: {cid} · {conductor['root']} · {'quick' if conductor['quick'] else 'full'}",
               flush=True)
+        inbox = inbox_watching(cid)   # its launch registered the program with the covering inbox agent's bell
+        if inbox:
+            print(inbox, flush=True)
         if doorbell == "launch":
             return oc_doorbell.Outcome(0, f"🚜 forklift launched: {conductor['root']} · {cid}")
         if not conductor["quick"]:
             print("   a full program's doorbell rings at its launch only", flush=True)
             return oc_backend.EXIT_DONE
+        if inbox:   # the program part is the inbox's: its stop rides the next batch; this doorbell rang for the launch
+            return oc_doorbell.Outcome(0, f"🚜 forklift launched: {conductor['root']} · {cid} · the inbox agent "
+                                          "watches its program")
         if bell:
             bell.disarm()
             bell = None

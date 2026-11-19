@@ -996,3 +996,12 @@ def test_write_root_never_reads_or_edits_the_board(monkeypatch):
     monkeypatch.setattr(oc_quick, 'Workflowy', WF)
     asyncio.run(oc_quick.write_root('[ap:ROOT01]', 'root note'))
     assert calls == [('node', 'edit', {'node_handle': '[ap:ROOT01]', 'note': 'root note', 'return_diff': False})]
+
+
+def test_the_launch_output_keeps_todays_bytes_and_moves_the_inbox_agents_watch_line_last():
+    import oc_quick as q
+    today = "LAUNCHED · ⚡ x\n  sid: ses_c1\n🛎️ No doorbell: nothing will wake you when ses_c1 stops\n"
+    assert q.launch_output(today) == ("LAUNCHED · ⚡ x\n  sid: ses_c1", None)
+    line = ("📥 Inbox-001 watches [ap:ROOT01] (Conductor ses_c1): its stop rides the inbox's next batch to the "
+            "Manager; arm no doorbell of your own.")
+    assert q.launch_output(f"LAUNCHED · ⚡ x\n  sid: ses_c1\n{line}\n") == ("LAUNCHED · ⚡ x\n  sid: ses_c1", line)
