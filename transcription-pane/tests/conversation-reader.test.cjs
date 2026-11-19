@@ -181,8 +181,6 @@ test('phone end-join consumes coverage.atEnd and does not require a delta', () =
   const later = source.slice(source.indexOf('async function pageLater'), source.indexOf('function readingAnchor'));
   assert.match(later, /isTerminalHistory\(normalized\)/);
   assert.doesNotMatch(later, /data\.deltaCursor && \(!events\.length/);
-  const latest = source.slice(source.indexOf('function phoneLatest'), source.indexOf('function followCheck'));
-  assert.match(latest, /chat\?\.terminal \|\| chat\?\.reader\?\.backend === 'history'/);
 });
 
 test('createConversationReader.read normalizes one fetched page and refuses a foreign body', async () => {

@@ -2136,8 +2136,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // stay as Dan marked them (seen-latest.js).
   function phoneLatest() {
     const chat=shown();
-    // A finished History conversation has no live tail. Stay on what is loaded; do not rebind or re-read.
-    if (chat?.terminal || chat?.reader?.backend === 'history') { const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck(); return; }
+    // A conversation read to its end has no live tail. Stay on what is loaded; do not rebind or re-read.
+    if (chat?.terminal) { const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck(); return; }
     if (chat?.start && rebindShown()) { void phoneReadChat(); return; }
     const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck();
   }
