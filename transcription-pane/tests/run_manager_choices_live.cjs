@@ -122,7 +122,7 @@ async function managerChoicesLive(origin, receipt, chromePath) {
       await until(() => evaluate(`${doc}.getElementById(${id('opencode-new-model','new-oc-model')}).options.length>1`), 'real OpenCode catalog');
       await choose('opencode-new-agent','new-agent','manager-gpt');
       const filterId=phone?'m-new-oc-model-filter':'opencode-new-model-filter';
-      await evaluate(`(()=>{const f=${doc}.getElementById('${filterId}');f.value='SOL FAST CHATGPT';f.dispatchEvent(new f.ownerDocument.defaultView.Event('input',{bubbles:true}));})()`);
+      await evaluate(`(()=>{const f=${doc}.getElementById('${filterId}');f.value='GPT-6.1 SOL FAST CHATGPT';f.dispatchEvent(new f.ownerDocument.defaultView.Event('input',{bubbles:true}));})()`);
       const filtered=await evaluate(`[...${doc}.getElementById(${id('opencode-new-model','new-oc-model')}).options].filter(o=>o.value!=='').map(o=>({value:o.value,text:o.textContent,key:o.dataset.key}))`);
       page.filtered=filtered;
       assert.deepEqual(filtered.map(o=>o.key),['openai/gpt-6.1-sol-fast'],'filter must distinguish the subscription route from cash');
