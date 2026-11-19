@@ -91,6 +91,14 @@ def test_incomplete_scry_never_reaches_planner(damage,monkeypatch,capsys):
     assert "inventory_incomplete" in capsys.readouterr().err
 
 
+def test_file_terrain_null_note_is_an_empty_note():
+    folder = {"id":"folder","name":"📁 Unit W3-U7","note":None,"parent_id":"root","children":[],"children_status":"complete"}
+    terrain = {"export_root_id":"root","export_root_name":"program","export_root_note":None,"nodes":[folder],
+               "export_root_children_status":"complete","original_ids_seen":["root","folder"]}
+    inventory = I.inventory_from_scry({"mode":"file","node_count":2},terrain=terrain)
+    assert [row["note"] for row in inventory["rows"]] == ["",""]
+
+
 def test_file_original_ids_and_complete_status_are_checked():
     terrain = {"export_root_id":"root","export_root_name":"program","export_root_note":"","nodes":[],
                "export_root_children_status":"complete","original_ids_seen":["root","missing"]}
