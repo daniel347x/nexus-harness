@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const {pane, streamResponse, messageEvents} = require('./pane-fixture.cjs');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 const start = app.indexOf('async function resolveTarget() {');
@@ -18,7 +19,7 @@ test('late followed-session GET cannot overwrite a newer manual target', async (
     renderTarget() {}, refreshContext() {}, $: () => ({}),
     invalidateTarget() { state.targetRevision = (state.targetRevision || 0) + 1; },
   };
-  vm.createContext(ctx); vm.runInContext(app.slice(start, end), ctx);
+  vm.createContext(ctx); vm.runInContext(__u13Reader+'\n'+app.slice(start, end), ctx);
   const pending = ctx.resolveTarget();
   mode = 'ses_manual'; state.target = { id: 'ses_manual', title: 'manual' };
   release({ data: { title: 'old followed title', agent: 'manager' } }); await pending;
@@ -33,7 +34,7 @@ test('late session GET cannot overwrite a target replaced during the request', a
     renderTarget() {}, refreshContext() {}, $: () => ({}),
     invalidateTarget() { state.targetRevision = (state.targetRevision || 0) + 1; },
   };
-  vm.createContext(ctx); vm.runInContext(app.slice(start, end), ctx);
+  vm.createContext(ctx); vm.runInContext(__u13Reader+'\n'+app.slice(start, end), ctx);
   const pending = ctx.resolveTarget(); state.target = { id: 'ses_second', title: 'newer' };
   release({ data: { title: 'older' } }); await pending;
   assert.equal(state.target.id, 'ses_second'); assert.equal(state.target.title, 'newer');

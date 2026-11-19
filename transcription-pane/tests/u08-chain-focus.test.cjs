@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const {pane, streamResponse, messageEvents} = require('./pane-fixture.cjs');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 
@@ -28,7 +29,7 @@ test('loadFirstMessages fill keeps a destination edited during the read and stil
     return elements.get(id);
   };
   const context = vm.createContext({nm, state: {}, claudeRequest: () => pending.promise});
-  vm.runInContext(owner('loadFirstMessages'), context);
+  vm.runInContext(__u13Reader+'\n'+owner('loadFirstMessages'), context);
   const done = context.loadFirstMessages(true);
   const manager = nm('claude-first-manager'), sub = nm('claude-first-sub');
   manager.value = 'NEWER MANAGER WORDS'; manager.setSelectionRange(6, 6);
@@ -53,7 +54,7 @@ test('openNewSub does not replace words typed during the first-message read or m
     loadFirstMessages: () => pending.promise.then(() => ({subSession: 'TEMPLATE THAT MUST NOT WIN'})),
     managerOrder: () => ({nextSub: () => ({id: '247-a', parent: 'Manager-Session-247', name: 'Manager-Session-247-a'}), opening: text => text}),
   });
-  vm.runInContext(['windowOverBox', 'openNewSub'].map(owner).join('\n'), context);
+  vm.runInContext(__u13Reader+'\n'+['windowOverBox', 'openNewSub'].map(owner).join('\n'), context);
   const done = context.openNewSub();
   assert.equal(form.hidden, false, 'the form is visible while the default read waits');
   box.value = 'before after'; box.setSelectionRange(7, 7); box.ranged = false;
@@ -79,7 +80,7 @@ test('untouched openNewSub still fills and focuses', async () => {
     loadFirstMessages: async () => ({subSession: 'Saved opening'}),
     managerOrder: () => ({nextSub: () => ({id: '247-a', parent: 'Manager-Session-247', name: 'Manager-Session-247-a'}), opening: text => text}),
   });
-  vm.runInContext(['windowOverBox', 'openNewSub'].map(owner).join('\n'), context);
+  vm.runInContext(__u13Reader+'\n'+['windowOverBox', 'openNewSub'].map(owner).join('\n'), context);
   await context.openNewSub();
   assert.equal(box.value, 'Saved opening');
   assert.equal(box.focuses, 1);
@@ -107,7 +108,7 @@ test('legacy Send keeps a passed chain witness and still returns focus for an or
       clearSentDraft() { box.value = ''; return true; }, freezeRefineTarget: () => ({draftId: null}),
     };
     vm.createContext(ctx);
-    vm.runInContext(appSend, ctx);
+    vm.runInContext(__u13Reader+'\n'+appSend, ctx);
     return {ctx, box, witness, newer};
   }
   const chained = harness(true);

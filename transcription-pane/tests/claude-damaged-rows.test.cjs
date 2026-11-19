@@ -5,7 +5,8 @@
 // and keeps it through a slow or failed read of that same conversation. Desktop (sessions.js) and phone (m.js).
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const {webcrypto}=require('node:crypto');
 const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
@@ -75,7 +76,7 @@ function desktopFixture(srv) {
     BroadcastChannel:class{postMessage(){}},fetch:async url=>{
       if(url.startsWith('/api/opencode/'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline',sessions:[]}));
       const d=await srv.handle(url);return d.__status?new Response(JSON.stringify(d.body),{status:d.__status}):new Response(JSON.stringify(d));}};
-  vm.runInNewContext(shared+'\n'+core+'\n'+source,context);
+  vm.runInNewContext(__u13Reader+'\n'+shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
   return {api,el};
 }
@@ -256,7 +257,7 @@ function phoneFixture() {
       return new Response(JSON.stringify({schemaVersion:1,backend:'claude',status:'unavailable',error:'offline fixture: '+url}),{status:503});}};
   vm.createContext(ctx);
   vm.runInContext('globalThis.window=globalThis;',ctx);
-  vm.runInContext(REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
+  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
   const phone=ctx.__phone;
   const settle=async(n=4)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
   const bindManagerChat=()=>{

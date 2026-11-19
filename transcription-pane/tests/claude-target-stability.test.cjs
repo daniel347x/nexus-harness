@@ -1,5 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict');
-const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const {pane,messageEvents,streamResponse}=require('./pane-fixture.cjs');
 const ref=c=>c.repeat(32),uuid='11111111-1111-4111-8111-111111111111';
 const target=()=>({schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),
@@ -199,7 +200,7 @@ async function parityPhone(events){
     }};
   vm.createContext(ctx);
   const read=name=>fs.readFileSync(path.join(__dirname,'../static',name),'utf8');
-  vm.runInContext(read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
+  vm.runInContext(__u13Reader+'\n'+read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
   ctx.phone.state.target=t;ctx.phone.state.selected=t.executionId;
   el('m-draft').value='raw words';
   const outcome=await ctx.phone.refine();
