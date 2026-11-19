@@ -49,11 +49,12 @@ Four tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js
   commands and files, and where its pages differ from the code. Its own `glance` sets out the five steps from your words
   to a Conductor's next worker; its row `columns` are *In plain words · Exactly · Who works it out*.
 - **📥 Inbox · batched Manager messages** (`id: 'inbox'`, `sections`): the inbox agent, a short guide: how it works (with
-  one message's path, start to end), what reaches it (program finishes included), what it settles (bookkeeping, and what
-  the old halt bar clearly answers) and leaves to the primary, the batch, how the primary answers (the batch-id grammar and
-  its guard), what each program receives (the relay labels), when it is not covering, starting and checking it, and where
-  it stands (what is ruled and still being built); then commands, pages and code. Its own `glance` sets out five
-  steps from a program's message to its answer; its row `columns` are *In plain words · Exactly · Who does it*.
+  one message's path, start to end), what reaches it (every program's stop, through its bell; its hourly check-in's
+  findings while it is the watch), what it settles (bookkeeping, and the halts its halt bar clearly answers) and leaves to
+  the primary, the batch, how the primary answers (the batch-id grammar and its guard), what each program receives (the
+  relay labels), when it is not covering, starting and checking it (its history in Programs → Standing agents too), and
+  where it stands; then commands, pages and code. Its own `glance` sets out five steps from a program's message to its
+  answer; its row `columns` are *In plain words · Exactly · Who does it*.
 - **Glossary** (`id: 'glossary'`, `glossary`): grouped terms for every tab, with a box that narrows them. A `[[term]]`
   anywhere in the content is dotted and shows its definition on hover or tap.
 
@@ -71,7 +72,8 @@ When a work, question or message mode changes, update the content and its `check
 The allocator tab describes the allocator agent and `oc.sh posture` as built (rewritten by [ap:E74ZGR] when the agent
 went live; the old solver's build, [ap:MDQ6N8], is closed). A change to the allocator's code or its pages keeps that tab,
 its Glossary terms and `checked` current too. The inbox tab describes the inbox agent (`oc_inbox_agent.py`, its routing in
-`oc_steer.py` and `oc_managers.py`, its job page [ap:Z08PJ3]) the same way. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
+`oc_steer.py` and `oc_managers.py`, its doorbell registration in `oc_launch.py` and `oc_seat.py`, its job page [ap:Z08PJ3],
+its Standing agents history) the same way. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
 Activation for Help content: a page reload, no server restart. The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
