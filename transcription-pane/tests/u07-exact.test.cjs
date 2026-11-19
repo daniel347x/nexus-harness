@@ -52,6 +52,31 @@ test('ack_preserves_persisted_newer_tab', () => {
 });
 
 test('write_between_read_and_clear', () => {
+  // Other-tab interleaving: T2 writes its own version between T's witness read and delete.
+  const storage = memory();
+  const t = open(storage, 'tab-t');
+  const d = t.load('before');
+  const witness = t.witnessOf(d.id);
+  const t2 = open(storage, 'tab-t2');
+  t2.load('');
+  const before = storage.getItem;
+  storage.getItem = function (key) {
+    if (key === witness.key && !storage.getItem.fired) {
+      storage.getItem.fired = true;
+      t2.setText(d.id, 't2 wrote between read and clear');
+    }
+    return before.call(this, key);
+  };
+  assert.equal(t.sent(d.id, d.rev, 'before', { ...witness, release: () => true }), true);
+  assert.equal(storage.getItem(witness.key), null, 'the acknowledged version is removed');
+  const left = [...storage.map.entries()].filter(([, value]) => {
+    try { return JSON.parse(value).text === 't2 wrote between read and clear'; } catch (_) { return false; }
+  });
+  assert.equal(left.length, 1, 'T2\'s version survives');
+  assert.equal(JSON.parse(left[0][1]).owner, 'tab-t2');
+});
+
+test('write_between_read_and_clear same tab keeps the edited draft', () => {
   const storage = memory();
   const t = open(storage, 'tab-t');
   const d = t.load('before');
@@ -64,10 +89,9 @@ test('write_between_read_and_clear', () => {
     }
     return before.call(this, key);
   };
-  assert.equal(t.sent(d.id, d.rev, 'before', witness), true);
-  const left = versions(storage, d.id);
-  assert.ok(left.some(key => JSON.parse(storage.getItem(key)).text === 'written between read and clear'));
-  assert.equal(storage.getItem(witness.key), null);
+  assert.equal(t.sent(d.id, d.rev, 'before', { ...witness, release: () => true }), false);
+  assert.notEqual(t.live(d.id)?.mark, 'sent');
+  assert.equal(t.get(d.id).text, 'written between read and clear');
 });
 
 test('refine_tuple_quota_failure', () => {
@@ -130,8 +154,13 @@ test('concurrent clear and index write leaves the other version', () => {
   assert.equal(t.sent(d.id, d.rev, 'mine', witness), true);
   const again = open(storage, 'tab-t3');
   again.load('');
-  assert.ok(again.list().some(item => item.text === 'mine') === false || versions(storage, d.id).length === 0 || again.get(d.id));
-  assert.ok(versions(storage, d.id).every(key => !key.includes('~tab-t~') && !key.endsWith('~0') || JSON.parse(storage.getItem(key)).owner !== 'tab-t'));
+  const holdsMine = value => { try { return JSON.parse(value).text === 'mine'; } catch (_) { return false; } };
+  assert.equal([...storage.map.values()].some(holdsMine), false, 'no stored version holds the acknowledged words');
+  assert.equal(again.list().some(item => item.text === 'mine'), false, 'a fresh load does not list the acknowledged draft');
+  for (const item of again.list()) {
+    if (!item.text) continue;
+    assert.ok([...storage.map.values()].some(value => { try { return JSON.parse(value).text === item.text; } catch (_) { return false; } }), 'a listed chip is not what storage holds');
+  }
 });
 
 test('storage delete failure is sent-but-kept and does not resend', () => {
@@ -159,6 +188,28 @@ test('pane restart with the same owner clears a pending receipt once', () => {
   const after = [...storage.map.keys()];
   restarted.sent(d.id, rev, 'pending', witness);
   assert.deepEqual([...storage.map.keys()], after, 'a second receipt deletes nothing else');
+  const third = open(storage, 'tab-same');
+  third.load('');
+  assert.equal(third.list().some(item => item.text === 'pending'), false, 'a third load does not list the acknowledged draft');
+  assert.equal([...storage.map.values()].some(value => { try { return JSON.parse(value).text === 'pending'; } catch (_) { return false; } }), false, 'no stored version holds pending');
+});
+
+test('pane restart of a refined draft clears the adopted copy and hands the original once', () => {
+  const storage = memory();
+  const s = open(storage, 'tab-same');
+  const d = s.load('dictated words');
+  s.transition(d.id, { text: 'refined words', alt: { text: 'dictated words', kind: 'original' } });
+  const witness = s.witnessOf(d.id);
+  const rev = s.get(d.id).rev;
+  const restarted = open(storage, 'tab-same');
+  restarted.load('');
+  const holder = [];
+  assert.equal(restarted.sent(d.id, rev, 'refined words', { ...witness, release: words => { holder.push(...words); return true; } }), true);
+  assert.deepEqual(holder, ['dictated words']);
+  const third = open(storage, 'tab-same');
+  third.load('');
+  assert.equal(third.list().some(item => item.text === 'refined words'), false);
+  assert.equal([...storage.map.values()].some(value => { try { return JSON.parse(value).text === 'refined words'; } catch (_) { return false; } }), false);
 });
 
 test('total-count retirement leaves no eligible residue and keeps a protected original', () => {
@@ -187,18 +238,28 @@ test('MN1 refined send and reply cycles: raw key counts and bytes', () => {
     const witness = s.witnessOf(d.id);
     assert.equal(s.sent(d.id, s.get(d.id).rev, 'refined ' + i, { ...witness, release: words => { holder.push(...words); return true; } }), true);
   }
+  // One second-Refine cycle and one reload. Residue is versions still holding an acknowledged text, not text === base
+  // (drafts' base is always null, so that comparison never sees a stranded revision).
+  const twice = s.add('second refine');
+  s.transition(twice.id, { text: 'once', alt: { text: 'raw second', kind: 'original' } });
+  s.transition(twice.id, { text: 'twice', alt: { text: 'once', kind: 'original' } });
+  const twiceWitness = s.witnessOf(twice.id);
+  assert.equal(s.sent(twice.id, s.get(twice.id).rev, 'twice', { ...twiceWitness, release: words => { holder.push(...words); return true; } }), true);
+  const reloaded = open(storage, 'tab-mn');
+  reloaded.load('');
   const keys = [...storage.map.keys()];
   const versioned = keys.filter(key => key.includes('~'));
   const bytes = versioned.reduce((sum, key) => sum + storage.getItem(key).length, 0);
   const records = versioned.map(key => JSON.parse(storage.getItem(key)));
   const protectedRecords = records.filter(record => record.original != null || record.parked != null || record.text === protectedText);
-  const eligible = records.filter(record => record.text === record.base && record.original == null && record.parked == null);
+  const holdingAcknowledged = records.filter(record => record.text === 'twice' || record.text === 'once' || /^refined \d+$/.test(record.text)).length;
   console.log(JSON.stringify({
     totalKeys: keys.length, versionedKeys: versioned.length, serializedBytes: bytes,
-    protectedRecords: protectedRecords.length, eligibleResolved: eligible.length,
+    protectedRecords: protectedRecords.length, holdingAcknowledged,
   }));
-  assert.equal(eligible.length, 0);
-  assert.ok(protectedRecords.length > 0 || holder.length === 12);
+  assert.equal(holdingAcknowledged, 0, 'settled drafts leave no version holding the acknowledged words');
+  assert.ok(protectedRecords.length > 0 || holder.length >= 12);
+  assert.equal(reloaded.list().some(item => item.text === 'twice'), false);
 });
 
 test('MN1 two tabs and reply cycles: per-prefix total keys and bytes, protected separate from eligible-resolved', () => {
@@ -216,7 +277,14 @@ test('MN1 two tabs and reply cycles: per-prefix total keys and bytes, protected 
     const witness = tab.witnessOf(d.id);
     assert.equal(tab.sent(d.id, tab.get(d.id).rev, 'refined ' + i, { ...witness, release: words => { handed.push(...words); return true; } }), true);
   }
-  assert.equal(handed.length, 12, 'every cycle handed its original to the bounded holder');
+  const second = a.add('second refine');
+  a.transition(second.id, { text: 'once more', alt: { text: 'raw second', kind: 'original' } });
+  a.transition(second.id, { text: 'twice more', alt: { text: 'once more', kind: 'original' } });
+  const secondWitness = a.witnessOf(second.id);
+  assert.equal(a.sent(second.id, a.get(second.id).rev, 'twice more', { ...secondWitness, release: words => { handed.push(...words); return true; } }), true);
+  const reloaded = open(storage, 'mn-a');
+  reloaded.load('');
+  assert.equal(handed.length, 14, 'every cycle, including the second Refine, handed its originals to the bounded holder');
   assert.equal(versions(storage, kept.id).length, 1, 'the unsent draft keeps exactly one version');
   assert.equal(versions(storage, parked.id).length, 1, 'the parked draft keeps exactly one version');
 
@@ -266,15 +334,15 @@ test('MN1 two tabs and reply cycles: per-prefix total keys and bytes, protected 
     const bytes = versioned.reduce((sum, key) => sum + storage.getItem(key).length, 0);
     const all = versioned.map(key => JSON.parse(storage.getItem(key)));
     const protectedRecords = all.filter(record => record.original != null || record.parked != null || record.text.includes('must stay'));
-    const eligible = all.filter(record => record.text === record.base && record.original == null && record.parked == null);
-    return { totalKeys: keys.length, versionedKeys: versioned.length, serializedBytes: bytes, protectedRecords: protectedRecords.length, eligibleResolved: eligible.length };
+    const holdingAcknowledged = all.filter(record => record.text === 'twice more' || record.text === 'once more' || /^refined \d+$/.test(record.text) || /^refined instruction /.test(record.text) || /^pill words /.test(record.text)).length;
+    return { totalKeys: keys.length, versionedKeys: versioned.length, serializedBytes: bytes, protectedRecords: protectedRecords.length, holdingAcknowledged };
   };
   const draftsTable = table('pane_drafts_v1');
   const replyTable = table('pane_replies_v1:');
   console.log('MN1 two-tab drafts ' + JSON.stringify(draftsTable));
   console.log('MN1 two-tab reply ' + JSON.stringify(replyTable));
-  assert.equal(draftsTable.eligibleResolved, 0, 'drafts: no eligible-resolved slot survives settlement');
-  assert.equal(replyTable.eligibleResolved, 0, 'reply: no eligible-resolved slot survives settlement');
+  assert.equal(draftsTable.holdingAcknowledged, 0, 'drafts: no stored version still holds an acknowledged text');
+  assert.equal(replyTable.holdingAcknowledged, 0, 'reply: no stored version still holds an acknowledged text');
   assert.ok(draftsTable.protectedRecords >= 2, 'the unsent draft and the parked result are protected');
   assert.ok(replyTable.protectedRecords >= 2, 'both tabs\' kept reply originals are protected');
   assert.ok(draftsTable.versionedKeys <= 20, 'raw count recorded, not a threshold: two tabs, twelve settled cycles, two kept drafts, one index');
@@ -308,4 +376,160 @@ test('R1 hand-off failure keeps the refined version', () => {
   assert.equal(s.sent(d.id, d.rev, 'after', { ...witness, release: words => { holder.push(...words); return true; } }), true);
   assert.deepEqual(holder, ['before']);
   assert.equal(storage.getItem(witness.key), null);
+});
+
+function chips(store) { return store.list().filter(item => item.text.trim()); }
+function holds(storage, text) {
+  return [...storage.map.values()].some(value => { try { return JSON.parse(value).text === text; } catch (_) { return false; } });
+}
+
+test('two Refines then a reload shows one chip and keeps the older original stored', () => {
+  const storage = memory();
+  const t = open(storage, 'tab');
+  const d = t.load('');
+  t.setText(d.id, 'raw dictation T0');
+  t.transition(d.id, { text: 'refined R1', alt: { text: 'raw dictation T0', kind: 'original' } });
+  t.setText(d.id, 'refined R1 plus more dictation D');
+  t.transition(d.id, { text: 'refined R1 plus refined R2', alt: { text: 'refined R1 plus more dictation D', kind: 'original' } });
+  const next = open(storage, 'tab');
+  next.load('');
+  assert.equal(chips(next).length, 1);
+  assert.equal(chips(next)[0].text, 'refined R1 plus refined R2');
+  assert.ok([...storage.map.values()].some(value => { try { return JSON.parse(value).original === 'raw dictation T0'; } catch (_) { return false; } }));
+});
+
+test('Undo Refine then a reload shows one chip', () => {
+  const storage = memory();
+  const t = open(storage, 'tab-undo');
+  const d = t.load('');
+  t.setText(d.id, 'raw dictation T0');
+  t.transition(d.id, { text: 'refined R', alt: { text: 'raw dictation T0', kind: 'original' } });
+  t.swapAlt(d.id);
+  const next = open(storage, 'tab-undo');
+  next.load('');
+  assert.equal(chips(next).length, 1);
+  assert.equal(chips(next)[0].text, 'raw dictation T0');
+});
+
+test('Use Refine result then a reload shows one chip', () => {
+  const storage = memory();
+  const t = open(storage, 'tab-use');
+  const d = t.load('');
+  t.setText(d.id, 'raw dictation T0');
+  t.setText(d.id, 'raw dictation T0 edited while refining');
+  t.transition(d.id, { alt: { text: 'refined R', kind: 'refined' } });
+  t.swapAlt(d.id);
+  const next = open(storage, 'tab-use');
+  next.load('');
+  assert.equal(chips(next).length, 1);
+  assert.equal(chips(next)[0].text, 'refined R');
+});
+
+test('two Refines then the exact ACK clears the own line and hands both originals', () => {
+  const storage = memory();
+  const t = open(storage, 'tab-ack');
+  const d = t.load('');
+  t.setText(d.id, 'raw dictation T0');
+  t.transition(d.id, { text: 'refined R1', alt: { text: 'raw dictation T0', kind: 'original' } });
+  t.setText(d.id, 'refined R1 plus more dictation D');
+  t.transition(d.id, { text: 'refined R1 plus refined R2', alt: { text: 'refined R1 plus more dictation D', kind: 'original' } });
+  const witness = t.witnessOf(d.id);
+  const holder = [];
+  assert.equal(t.sent(d.id, t.get(d.id).rev, 'refined R1 plus refined R2', { ...witness, release: words => { holder.push(...words); return true; } }), true);
+  assert.ok(holder.includes('raw dictation T0'));
+  assert.ok(holder.includes('refined R1 plus more dictation D'));
+  const next = open(storage, 'tab-ack');
+  next.load('');
+  assert.equal(chips(next).length, 0);
+  assert.equal(holds(storage, 'refined R1 plus refined R2') || holds(storage, 'refined R1 plus more dictation D'), false);
+});
+
+test('Undo Refine then the exact ACK leaves no chip', () => {
+  const storage = memory();
+  const t = open(storage, 'tab-undo-ack');
+  const d = t.load('');
+  t.setText(d.id, 'raw dictation T0');
+  t.transition(d.id, { text: 'refined R', alt: { text: 'raw dictation T0', kind: 'original' } });
+  t.swapAlt(d.id);
+  const witness = t.witnessOf(d.id);
+  assert.equal(t.sent(d.id, t.get(d.id).rev, 'raw dictation T0', { ...witness, release: () => true }), true);
+  const next = open(storage, 'tab-undo-ack');
+  next.load('');
+  assert.equal(chips(next).length, 0);
+});
+
+test('two Refines then Delete leaves no chip and the restore slot is the current text', () => {
+  const storage = memory();
+  const t = open(storage, 'tab-del');
+  const d = t.load('');
+  t.setText(d.id, 'raw dictation T0');
+  t.transition(d.id, { text: 'refined R1', alt: { text: 'raw dictation T0', kind: 'original' } });
+  t.transition(d.id, { text: 'refined R2', alt: { text: 'refined R1', kind: 'original' } });
+  const holder = [];
+  t.remove(d.id, { release: words => { holder.push(...words); return true; } });
+  assert.equal(t.deleted().text, 'refined R2');
+  assert.ok(holder.includes('raw dictation T0'));
+  const next = open(storage, 'tab-del');
+  next.load('');
+  assert.equal(chips(next).length, 0);
+});
+
+test('another owner\'s divergent version stays listed', () => {
+  const storage = memory();
+  const t = open(storage, 'tab-own');
+  const d = t.load('');
+  t.setText(d.id, 'mine');
+  const other = open(storage, 'tab-other');
+  other.load('');
+  other.setText(d.id, 'theirs');
+  const next = open(storage, 'tab-own');
+  next.load('');
+  assert.ok(next.list().some(item => item.text === 'mine'));
+  assert.ok(next.list().some(item => item.text === 'theirs'));
+});
+
+test('a shared owner exchange drains without growing the stored draft', () => {
+  const map = new Map();
+  const queue = [];
+  const hooked = onWrite => ({
+    map, get length() { return map.size; }, key: i => [...map.keys()][i] ?? null,
+    getItem(k) { return map.has(k) ? map.get(k) : null; },
+    setItem(k, v) { map.set(k, String(v)); onWrite(k); },
+    removeItem(k) { const had = map.has(k); map.delete(k); if (had) onWrite(k); },
+  });
+  const a = open(hooked(() => queue.push('b')), 'dup-owner');
+  const d = a.load('');
+  a.setText(d.id, 'words in a draft');
+  queue.length = 0;
+  const b = open(hooked(() => queue.push('a')), 'dup-owner');
+  b.load('');
+  const before = [...map.entries()].filter(([key]) => key.includes('~')).map(([key, value]) => key + '=' + value.length).sort().join('|');
+  let steps = 0;
+  while (queue.length && steps < 20) {
+    const to = queue.shift();
+    steps++;
+    (to === 'a' ? a : b).sync({ key: 'pane_drafts_v1' });
+  }
+  const after = [...map.entries()].filter(([key]) => key.includes('~')).map(([key, value]) => key + '=' + value.length).sort().join('|');
+  assert.equal(queue.length, 0, 'still queued after ' + steps);
+  assert.ok(steps < 8, 'steps ' + steps);
+  assert.equal(after, before);
+  assert.equal(a.get(d.id).text, 'words in a draft');
+});
+
+test('an edit after Send, with the box moved, keeps the draft visible', () => {
+  const storage = memory();
+  const t = open(storage, 'phone-tab');
+  const draft = t.load('');
+  t.setText(draft.id, 'first words');
+  const witness = t.witnessOf(draft.id);
+  const rev = t.get(draft.id).rev;
+  t.setText(draft.id, 'first words plus words dictated after Send');
+  t.openEmpty();
+  assert.equal(t.sent(draft.id, rev, 'first words', { ...witness, release: () => true }), false);
+  assert.notEqual(t.live(draft.id)?.mark, 'sent');
+  assert.equal(t.get(draft.id).text, 'first words plus words dictated after Send');
+  const next = open(storage, 'phone-tab');
+  next.load('');
+  assert.ok(next.list().some(item => item.text === 'first words plus words dictated after Send'));
 });

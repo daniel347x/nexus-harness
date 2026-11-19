@@ -242,7 +242,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         await navigator.clipboard.writeText(drafts.get(id)?.text || ''); notice('Draft copied.');
       } else if (kind === 'delete') {
         jobs.get(id)?.controller.abort();
-        drafts.remove(id); showActiveDraft(); notice('Draft deleted. Hold any draft chip → Restore deleted draft brings it back.');
+        drafts.remove(id, { release: words => handOriginals(words) }); showActiveDraft(); notice('Draft deleted. Hold any draft chip → Restore deleted draft brings it back.');
       } else if (kind === 'restore') { drafts.restoreDeleted(); showActiveDraft(); notice('Deleted draft restored.'); }
     } catch (e) { notice('Draft not changed: '+e.message,true); }
   }
@@ -2809,7 +2809,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneApplyOcReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Exact OpenCode evidence clears only its unchanged same-target draft (an origin-bound Send's draft by id, whatever is selected) or exact restored phone draft. A checked release retires this operation's UI progress too: a late poll keeps its stored receipt without clearing words or replacing newer Send status. Normal waiting/pending/delivered-with-clear stays quiet; current failures and sent-but-kept outcomes remain visible.,
+  //   comment=Exact OpenCode evidence clears only its unchanged same-target draft (an origin-bound Send's draft by id, whatever is selected) or exact restored phone draft. A draft whose words changed after Send stays on its chip and is not described as cleared; that rule is drafts.sent's, shared with the Claude receipt. A checked release retires this operation's UI progress too: a late poll keeps its stored receipt without clearing words or replacing newer Send status. Normal waiting/pending/delivered-with-clear stays quiet; current failures and sent-but-kept outcomes remain visible.,
   // ]
   function phoneApplyOcReceipt(record,{quiet=false}={}) {
     if (record.releasedAt) { renderJournals(); return record; } // Shared poll/execute already retained its exact evidence.
@@ -2917,7 +2917,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneApplyReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Matches durable host UUID/generation/original/submitted evidence after reading this UUID's current stored disposition, including another tab's checked release. Only ACK or safe queued steer clears the unchanged same-Manager draft (an origin-bound Send's draft by id, whatever is selected) or exact restored phone draft; released late evidence stays without clearing. Routine acceptance/queued/delivered-with-clear remains quiet.,
+  //   comment=Matches durable host UUID/generation/original/submitted evidence after reading this UUID's current stored disposition, including another tab's checked release. Only ACK or safe queued steer clears the unchanged same-Manager draft (an origin-bound Send's draft by id, whatever is selected) or exact restored phone draft; a draft whose words changed after Send stays visible and is not described as cleared, the same rule as the OpenCode receipt. Released late evidence stays without clearing. Routine acceptance/queued/delivered-with-clear remains quiet.,
   // ]
   function phoneApplyReceipt(op, data) {
     // A deliberate release may have landed while this read was in flight.

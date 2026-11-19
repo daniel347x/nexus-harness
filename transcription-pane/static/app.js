@@ -319,7 +319,7 @@ async function draftAction(kind, id) {
       status(await copyText(drafts.get(id)?.text || '') ? 'draft copied' : 'clipboard unavailable', 'ok');
     } else if (kind === 'delete') {
       const ctrl = jobs.get(id); if (ctrl) { ctrl.reason_ = 'user'; ctrl.abort(); }
-      drafts.remove(id); showActiveDraft(); status('draft deleted · hold (or right-click) any draft chip → Restore deleted draft brings it back', 'ok');
+      drafts.remove(id, { release: words => words.every(text => retainOriginal(text, 'Send')) }); showActiveDraft(); status('draft deleted · hold (or right-click) any draft chip → Restore deleted draft brings it back', 'ok');
     } else if (kind === 'restore') { drafts.restoreDeleted(); showActiveDraft(); status('deleted draft restored', 'ok'); }
   } catch (e) { status('draft not changed: ' + e.message, 'err'); }
 }

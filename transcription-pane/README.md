@@ -2058,9 +2058,14 @@ Storage is per browser profile and origin, as the one draft was (no sync between
 text, the words from before its last Refine, and a parked result are one verified version under the existing prefix
 (`pane_drafts_v1:<id>~<owner>~<rev>`, phone `pane_m_v1:drafts:<id>~<owner>~<rev>`). The index only orders and names;
 colour travels on the version. A version another tab wrote is its own key, so a late receipt cannot erase it, and load
-adds a key the index misses. An old single-key draft is read before the first new write. A Send receipt removes only
-the version it acknowledged; the words from before Refine, and a result still waiting in the menu, go to the bounded
-originals list first (desktop ↩ originals, phone `pane_m_v1:original`) and stay if that write does not stick. Checks:
+adds a key the index misses. This page's own older revision stays stored and is not a second chip. An old single-key
+draft is read before the first new write. A reload claims the stored version without a new key, so the first edit still
+saves and a receipt observed after the reload still clears those words. A Send receipt settles this page's own line of
+that draft only after the words from before Refine, including ones held only by an older revision, and a result still
+waiting in the menu, have gone to the bounded originals list (desktop ↩ originals, phone `pane_m_v1:original`); if that
+write does not stick, the draft stays. A draft edited after Send stays on its chip and is not described as cleared.
+Another tab's version is left alone. Two documents that share a tab's session do not republish each other's drafts.
+Checks:
 `tests/drafts.test.cjs` and `tests/u07-exact.test.cjs`. Activation: a page reload (desktop and `/m`).
 
 ### The banner on an older Manager (desktop and phone)
