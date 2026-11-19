@@ -142,6 +142,18 @@ def test_conductor_prompt_is_preamble_body_doctrine_runtime_and_stands_alone():
     assert roles["conductor"]["tools"] == roles["worker"]["tools"]   # all-or-nothing: same built-ins, Edit/Write/web included
 
 
+def test_conductor_gpt_choices_use_6_2_without_a_subscription_multiplier():
+    result = sp.compose_conductor_prompt(strict=True)
+    runtime = " ".join(sp.NATIVE_CONDUCTOR_RUNTIME.split())
+    assert sp.NATIVE_CONDUCTOR_RUNTIME.strip() in result["text"]
+    assert "`quick-sol62-fast-‹level›`" in runtime
+    assert "`quick-sol62-‹level›`" in runtime
+    assert "2 times the Standard rate in API pricing; subscription points unmeasured" in runtime
+    assert "quick-sol61" not in runtime
+    assert "2.5" not in runtime
+    assert result["warnings"] == []
+
+
 def test_conductor_doctrine_is_the_sources_with_only_the_declared_overrides():
     text = sp.compose_conductor_prompt()["text"]
     body = sp.without_frontmatter(sp.AGENT_DIR.joinpath("conductor.md").read_text(encoding="utf-8"),

@@ -118,6 +118,17 @@ def test_current_prompt_residual_scan_is_clean_and_runtime_is_excluded():
     assert '--fork-from' in manager.NATIVE_RUNTIME
 
 
+def test_native_manager_gpt_choices_use_6_2_without_a_subscription_multiplier():
+    result = manager.compose_manager_prompt(strict=True)
+    runtime = " ".join(manager.NATIVE_RUNTIME.split())
+    assert manager.NATIVE_RUNTIME.strip() in result["text"]
+    assert "`quick-sol62-…`" in runtime
+    assert "2 times the Standard rate in API pricing; subscription points unmeasured" in runtime
+    assert "quick-sol61" not in runtime
+    assert "2.5" not in runtime
+    assert result["warnings"] == []
+
+
 def test_manager_prompts_say_warm_forks_cost_nothing_extra_and_keep_the_login_override():
     for prompt in (SOURCE.read_text(encoding='utf-8'), manager.NATIVE_RUNTIME):
         text = ' '.join(prompt.split())

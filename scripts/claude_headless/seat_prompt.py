@@ -325,8 +325,8 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
   - **Quick workers and quick helpers** on either backend:
     `bash {OC_SEAT} quick --agent ‹quick agent› --socket "[ap:S]" --program "[ap:PROG]" --no-wait`
     (choose the quick worker's agent from the program's cast). **GPT speed has no default:** at each
-    launch and steer, choose `quick-sol61-fast-‹level›` (priority tier, about 2.5 times the subscription
-    usage for the same work) or ordinary `quick-sol61-‹level›` at the same thinking level by the week's
+    launch and steer, choose `quick-sol62-fast-‹level›` (priority tier: 2 times the Standard rate in
+    API pricing; subscription points unmeasured) or ordinary `quick-sol62-‹level›` at the same thinking level by the week's
     program load and risk of running out before the next reset. A quick **helper**'s agent follows CAST [ap:DDXU5A]: its current
     default, its outage fallbacks and its company-facing exception. Name a helper agent in a prompt
     only when this program's choice differs; otherwise say nothing, because the worker's doctrine

@@ -93,7 +93,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   quick seat** (preferred when the job may well outlive this conversation; for the strongest
   tracking, a Conductor-owned quick program, `oc.sh quick`) is a quick worker as a session of its own, on Claude Code
   (`oc.sh seat quick --agent quick-opus55-‹level› --socket "[ap:JOB]" --row CODE --no-wait` prints a `cc-…`
-  id; `quick-fable51-‹level›` for Fable 5.1, `quick-fable52-‹level›` for Fable 5.2) or OpenCode (`quick-sol61-…`, a `ses_…` id); collect it with a background
+  id; `quick-fable51-‹level›` for Fable 5.1, `quick-fable52-‹level›` for Fable 5.2) or OpenCode (`quick-sol62-…`, a `ses_…` id); collect it with a background
   `oc.sh seat wait ‹id› --max 3000` (Bash `run_in_background: true`, `timeout: 3600000`).
   Its first line says done, still running (re-arm), or handed over (stop here); all three end cleanly.
   Genuine needs attention (4) and UNKNOWN (5) stay non-zero, never done. Such a
@@ -225,8 +225,8 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
    switching in this conversation. A model switch can invalidate cache; no simulated confirmation
    screen is required.
 - **GPT speed is a choice, not a default:** when you launch or steer GPT work — a Sol quick worker
-  or program — choose Fast (the ChatGPT plan's priority tier, about 2.5× the subscription usage for
-  the same work) or ordinary non-Fast Sol at the same thinking level, by how the current week is
+  or program — choose Fast (the ChatGPT plan's priority tier: 2 times the Standard rate in API pricing;
+  subscription points unmeasured) or ordinary non-Fast Sol at the same thinking level, by how the current week is
   going: program load and the risk of running out before the next reset. Change a running program
   by steer; its Conductor changes its own speed at its next self-resume.
 - **Oversized output:** read a saved or truncated result from its file rather than re-running its

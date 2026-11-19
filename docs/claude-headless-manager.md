@@ -534,7 +534,7 @@ outside is not part of it. Dan may change the default or name a different helper
 program; never supply the native identity as `--parent-seat`. Work that must outlive the
 conversation goes through the scripts (`oc.sh quick`, or `oc.sh seat quick --agent quick-opus55-‹level›`
 as a top-level seat). **GPT speed has no default:** at each launch and steer, choose Fast (the
-priority tier — about 2.5× the subscription usage for the same work) or ordinary non-Fast Sol at the
+priority tier — 2 times Standard API pricing for GPT-6.2 Sol, with subscription points unmeasured) or ordinary non-Fast Sol at the
 same thinking level, by the week's program load and the risk of running out of allotment before the
 next reset. Pass `--worker-speed fast|standard` and, for a Sol Conductor, `--conductor-speed fast|standard`
 explicitly; the quick launcher's Fast/xhigh fallback is mechanical, not the policy default. Change a
