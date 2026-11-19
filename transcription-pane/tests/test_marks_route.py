@@ -237,7 +237,7 @@ class MarksRoute(RouteCase):
         assert kind is registry.kind('round-reads') and isinstance(kind, marks.RoundReadsKind)
         assert kind.store.folder == Path(self.settings.mark_path('round_reads'))
         assert kind.store.lock_dir == Path(self.settings.mark_lock('round_reads'))
-        assert set(marks.KINDS) == {'round-reads', 'view-saved', 'stars', 'showcase', 'bookmarks', 'session-notes', 'view-roots'}
+        assert set(marks.KINDS) == {'round-reads', 'view-saved', 'model-choices', 'stars', 'showcase', 'bookmarks', 'session-notes', 'view-roots'}
         saved = registry.kind('view-saved')
         assert isinstance(saved, marks.ViewSavedKind) and isinstance(saved.store, MarkDocument)
         assert saved.store.path == Path(self.settings.mark_path('view_saved'))

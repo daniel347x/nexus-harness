@@ -37,6 +37,15 @@
       return value;
     }},
     'view-roots': {shape: 'document', prefix: 'view:', what: 'Recent roots change'},
+    'model-choices': {shape: 'document', prefix: 'model:', what: 'Model choice', project(value, current) {
+      const next = {...(current || {pinned: false})};
+      if ('pinned' in value) next.pinned = value.pinned;
+      if (value.used) {
+        next.usedAt = Date.now() / 1000;
+        if (value.variant) next.variant = value.variant; else delete next.variant;
+      }
+      return next;
+    }},
   });
   let timer = null, noteNode = null, noteTimer = null;
 

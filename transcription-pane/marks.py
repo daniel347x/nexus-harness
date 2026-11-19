@@ -31,24 +31,28 @@ import view_roots  # the View-root key (KEY) and inner-history checks Recent roo
 
 NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,63}\Z')
 # The entity-key grammar every mark is attached by: the canonical forms (a program by its core, a session by its
-# session key, a message or call by its item key) and a View root by Recent roots' own root key (view_roots.KEY), so a
-# root's marks and its Recent-roots entry join by key at read time.
+# session key, a message or call by its item key), a View root by Recent roots' own root key (view_roots.KEY), so a
+# root's marks and its Recent-roots entry join by key at read time, and a model by the OpenCode catalog's
+# provider/model: the provider one nonempty segment without a slash, the model free-form (slashes, colons, hyphens,
+# dots and other release-name characters), never whitespace or a control character in either part.
+_CONTROL = r'\x00-\x1f\x7f-\x9f'
 ENTITY = {
     'program': re.compile(r'program:[A-Z0-9]{6}\Z'),
     'session': re.compile(r'session:' + item_keys.SESSION.pattern),
     'item': item_keys.KEY,
     'view': re.compile(r'view:(?:' + view_roots.KEY.pattern + r')\Z'),
+    'model': re.compile(r'model:[^\s' + _CONTROL + r'/]+/[^\s' + _CONTROL + r']+\Z'),
 }
 
 
 def entity(key):
-    """The form of an entity key: 'program', 'session', 'item' or 'view'; ValueError for anything else."""
+    """The form of an entity key: 'program', 'session', 'item', 'view' or 'model'; ValueError for anything else."""
     if isinstance(key, str) and len(key) <= 512:
         for form, pattern in ENTITY.items():
             if pattern.fullmatch(key) and (form != 'item' or item_keys.valid(key)):
                 return form
-    raise ValueError('an entity key is program:<CORE>, session:<session key>, item:<session key>@<message>[/<call>] '
-                     'or view:<root key>')
+    raise ValueError('an entity key is program:<CORE>, session:<session key>, item:<session key>@<message>[/<call>], '
+                     'view:<root key> or model:<provider>/<model>')
 
 
 def _number(value):
@@ -286,6 +290,80 @@ class ViewSavedKind(DocumentKind):
         except ValueError:
             return False
         return _number(value.get('saved')) and ('noted' not in value or _number(value['noted']))
+
+
+# @beacon[
+#   id=opc-pane@ModelChoicesKind,
+#   slice_labels=opc-pane,opc-marks,
+#   kind=ast,
+#   comment=Shared OpenCode model choices in one Library document keyed model:<provider>/<model>: partial pin/use commands merge inside MarkDocument's fresh locked check so devices preserve each other's fields; every use stamps server time and keeps its full catalog variant text, Default clears the old variant, pin/unpin keeps the use, nothing expires or is capped, and null removes an entry.,
+# ]
+class ModelChoicesKind(DocumentKind):
+    """`model-choices`: Dan's shared saved and recent OpenCode models, keyed `model:<provider>/<model>`.
+
+    Each entry is {pinned: bool, usedAt?: <server time>, variant?: <thinking variant>}: `pinned` is the durable pin,
+    `usedAt` the last use on any device, `variant` the variant that use left (absent = Default). A command is partial
+    — {pinned: bool} and/or {used: true, variant?: <nonempty text>} — and merges into the entry a fresh locked read
+    yields, so a pin from one device and a use from another preserve each other's independent fields. A pin or unpin
+    keeps usedAt and variant; a use stamps usedAt every time and keeps the pin; a use without a variant clears it
+    (Default). Nothing expires, is pruned or is capped; null removes an entry through DocumentKind.
+    """
+
+    name, mark, forms = 'model-choices', 'model_choices', frozenset({'model'})
+    FIELDS = frozenset({'pinned', 'usedAt', 'variant'})
+    COMMANDS = frozenset({'pinned', 'used', 'variant'})
+
+    @classmethod
+    def _variant(cls, value):
+        """A variant name: nonempty catalog text, with no extra model-specific length limit."""
+        if not isinstance(value, str) or not value:
+            raise ValueError('a variant is nonempty catalog text')
+        return value
+
+    @classmethod
+    def _command(cls, value):
+        """The checked partial command {pinned: bool?, used: true?, variant: text?}; ValueError for anything else."""
+        if (not isinstance(value, dict) or not value or set(value) - cls.COMMANDS
+                or not set(value) & {'pinned', 'used'}):
+            raise ValueError('a model choice command is {pinned: true|false} and/or {used: true, variant?: text}')
+        command = {}
+        if 'pinned' in value:
+            if type(value['pinned']) is not bool:
+                raise ValueError('pinned is true or false')
+            command['pinned'] = value['pinned']
+        if 'used' in value:
+            if value['used'] is not True:
+                raise ValueError('used is true')
+            command['used'] = True
+        if 'variant' in value:
+            if 'used' not in value:
+                raise ValueError('a variant goes with a use')
+            command['variant'] = cls._variant(value['variant'])
+        return command
+
+    def check(self, key, value, old, now):
+        """Merge the partial command into `old` (the locked fresh read's entry); fields not in the command stay."""
+        command = self._command(value)
+        fresh = {field: old[field] for field in ('pinned', 'usedAt', 'variant')
+                 if isinstance(old, dict) and field in old}
+        fresh['pinned'] = command.get('pinned', fresh.get('pinned', False))
+        if 'used' in command:
+            fresh['usedAt'] = now
+            if 'variant' in command:
+                fresh['variant'] = command['variant']
+            else:
+                fresh.pop('variant', None)
+        return {field: fresh[field] for field in ('pinned', 'usedAt', 'variant') if field in fresh}
+
+    def accepts(self, value):
+        """A stored value, on read: the canonical {pinned, usedAt?, variant?} shape only."""
+        if not isinstance(value, dict) or set(value) - self.FIELDS or type(value.get('pinned')) is not bool:
+            return False
+        if 'usedAt' in value and not (_number(value['usedAt']) and value['usedAt'] >= 0):
+            return False
+        if 'variant' in value and not (isinstance(value['variant'], str) and bool(value['variant'])):
+            return False
+        return True
 
 
 def operation_id(body):
@@ -650,15 +728,15 @@ class ViewRootsKind(LegacyKind):
         return note_saves.attach(reply, results, revision)
 
 
-KINDS = {kind.name: kind for kind in (RoundReadsKind, ViewSavedKind, StarsKind, ShowcaseKind, BookmarksKind,
-                                      SessionNotesKind, ViewRootsKind)}
+KINDS = {kind.name: kind for kind in (RoundReadsKind, ViewSavedKind, ModelChoicesKind, StarsKind, ShowcaseKind,
+                                      BookmarksKind, SessionNotesKind, ViewRootsKind)}
 
 
 # @beacon[
 #   id=opc-marks@Registry,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The marks layer's kind registry: one instance of each kind KINDS declares (round-reads, view-saved, and U2's stars, showcase, bookmarks, session-notes and view-roots over their legacy stores), made on its first request unless the server handed it in with its shared store, so every route and tab of one pane server writes through one store instance per file. Promised-batch kinds answer their writes with the one operation receipt shape (marks.operation_receipt: operation id, captured kind, confirmed|uncertain, per-key prior and result values).,
+#   comment=The marks layer's kind registry: one instance of each kind KINDS declares (round-reads, view-saved, model-choices, and U2's stars, showcase, bookmarks, session-notes and view-roots over their legacy stores), made on its first request unless the server handed it in with its shared store, so every route and tab of one pane server writes through one store instance per file. Promised-batch kinds answer their writes with the one operation receipt shape (marks.operation_receipt: operation id, captured kind, confirmed|uncertain, per-key prior and result values).,
 # ]
 class Registry:
     """One instance of each declared kind, made on its first request, so a kind's store (locks, caches) is shared."""

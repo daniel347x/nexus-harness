@@ -7,7 +7,7 @@ function snapshot(phone) {
     ['manager-new-runtime','opencode-new-agent','opencode-new-model','opencode-new-variant','claude-new-effort'];
   const select = (id, values, value, visible=true) => ({id,value,visible,options:values.map(v=>({value:v,text:v}))});
   const model = select(ids[2],[phone?'35':'openai/gpt-6.1-sol-fast'],phone?'35':'openai/gpt-6.1-sol-fast');
-  model.options[0].text = phone ? 'GPT-6.1 Sol Fast · openai' : 'openai/gpt-6.1-sol-fast · GPT-6.1 Sol Fast';
+  model.options[0].text = 'GPT-6.1 Sol Fast · ChatGPT subscription · openai';
   model.options.push({value:'other',text:'Another model'});
   return {claudeModel:'claude-opus-5-5',selects:[select(ids[0],['claude','opencode'],'opencode'),
     select(ids[1],['manager','manager-gpt'],'manager-gpt'),model,

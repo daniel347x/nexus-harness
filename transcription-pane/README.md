@@ -1608,6 +1608,26 @@ goes out (*New Manager, way-out controls and honest refusals*). Its MCP
 connection status is information, not a launch gate or proof that a first turn has its tools ready.
 No CodeNomad tab, extension, PC visit or TUI is needed on the phone.
 
+The OpenCode model picker shared by **＋ New Manager** and **↳ Sub-session**, on desktop and `/m`,
+has **Filter** (case-insensitive, matching provider, model id/name and route label) and **☆ Save / ★ Saved**.
+Saved models lead permanently, followed by the twelve most recently started models, then **ChatGPT subscription**,
+other subscription routes and the remaining models grouped by provider. An `openai` model says **ChatGPT subscription**;
+the same name on `openrouter` says **API / cash**. Kimi Code, z.ai GLM, Grok, OpenCode Go, Ollama Cloud,
+Command Code and Open Design routes are labelled too. These identify routes, not entitlement on every login.
+Every enabled model OpenCode exposes is admitted, including new GPT releases and local catalog definitions;
+the picker has no exclusive list of GPT ids. A filter never changes provider/model identity or silently chooses
+another model, and thinking stays coupled to the chosen catalog model. A recent model recalls its last valid
+thinking level. The phone's hold-chip tune panel and desktop's existing Manager model controls use the same filter
+and order. Changing a picker never changes a running Manager until the existing Apply or launch action.
+
+Pins and successful launch choices are shared between desktop and phone through the existing marks layer's
+`model-choices` kind (`app-marks/model-choices.json` in the Manager Library, WSL lock, the same ten-second refresh
+cadence). They survive reloads and restarts, with no age expiry or automatic deletion; only the top recent group
+is limited to twelve. Pinning and recording a use update independent fields under the store's existing lock.
+A failed preference save never holds a launch or changes its receipt. **Activation:** reload desktop and `/m`
+for filtering and labels; the new shared marks kind also needs one guarded pane-server restart, owned by the
+Conversation view program's restart queue. No OpenCode or Claude-host restart is needed for this picker.
+
 Existing genuine OpenCode Managers share **Manager Sessions** on desktop and the phone's chip
 strip with Claude Managers. Select one to read and target that same Manager. Selection is GET-only:
 it never sends, resumes or wakes a process, and keeps your draft. A sleeping/ended native Claude
@@ -5499,6 +5519,13 @@ switches back to Claude. It never presses Send/Start/Launch, selects a conversat
 non-GET/HEAD request. `live.json` retains every option/value, console/exception, failed request and
 choice-ready latency; PNGs show both boxes. A green fake-server run is not a substitute. A real
 launch, first reply and working tools still need Dan's deliberate live click.
+`model-picker.test.cjs` checks route labels, future GPT ids, provider/name/id filtering and saved/recent order.
+The `model-picker` browser suite uses the real desktop and phone markup with 612 inert catalog entries and the
+real marks client: original option indexes, no accidental selection on an empty filter, shared pins, reload
+persistence and recalled thinking. The `opencode-managers` and `phone-opencode-managers` suites additionally
+load the shared picker in the actual adapters and verify the launched provider/model/variant and recent-use write.
+The live cold-page gate checks subscription labelling and type-to-filter without saving or launching anything.
+These headless Chrome receipts are not a physical iPhone/WebKit or model-entitlement proof.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
 covers user/assistant tables/lists/code, malicious HTML/links, plain streaming to
 final Markdown, selection deferral, unchanged-body parse caching, narrow layout,

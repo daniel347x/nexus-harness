@@ -3524,8 +3524,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       (applied.variant || null) !== (ref.variant || null);
     return changed ? ref : null;
   }
-  // The model/thinking sheet for an OpenCode Manager: the real location-specific catalog (a select; 400+ models is
-  // normal) and that model's own thinking variants. It reads the session's actual model for the applied readback and
+  // The model/thinking sheet for an OpenCode Manager: the shared searchable subscription-labelled saved/recent
+  // picker over its real location-specific catalog and that model's thinking variants. It reads actual applied settings and
   // never invents a Claude effort. A setter applies while the Manager is busy (native affects future calls).
   function renderOcTune() {
     const tune=state.tune; if (!tune) return;
@@ -3543,7 +3543,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const select=$('tune-oc-model');
     const models=(tune.models || []).map((m,i)=>({m,i})).sort((a,b)=>String(a.m.name || a.m.id).localeCompare(String(b.m.name || b.m.id)));
     const signature=models.map(e=>ocModelKey(e.m)).join('|')+'#applied:'+ocModelKey(applied);
-    if (select.dataset.signature !== signature) {
+    const picker=globalThis.opcModelPicker?.mount(select,{optionValue:(m,i)=>String(i)});
+    const chosen=tune.pick.model || ocModelById(tune.models,applied);
+    if (picker) picker.update(tune.models,chosen);
+    else if (select.dataset.signature !== signature) {
       select.replaceChildren();
       for (const {m,i} of models) {
         const option=element('option',(m.name || m.id || m.providerID)+' · '+m.providerID);
@@ -3552,9 +3555,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (!models.length) select.append(element('option','Reading the catalog…'));
       select.dataset.signature=signature;
     }
-    const chosen=tune.pick.model || ocModelById(tune.models,applied);
     const chosenOption=models.find(e=>chosen && e.m.providerID === chosen.providerID && e.m.id === chosen.id);
-    if (chosenOption) select.value=String(chosenOption.i);
+    if (!picker && chosenOption) select.value=String(chosenOption.i);
     const variants=Object.keys(chosen?.variants || {});
     const vbox=$('tune-oc-variants');
     const choices=[{value:'',label:'Default'},...variants.map(v=>({value:v,label:v}))];
@@ -3595,6 +3597,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function pickOcModel(index) {
     const tune=state.tune; if (!tune || tune.busy) return;
+    if (index === '') return;
     const model=(tune.models || [])[Number(index)]; if (!model) return;
     tune.pick.model=model; tune.picked.model=true; tune.picked.variant=false;
     const variants=Object.keys(model.variants || {});
@@ -4105,12 +4108,22 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function fillOcLaunchVariants() {
     const select=$('new-oc-variant'), model=ocLaunchModel(), variants=model ? Object.keys(model.variants || {}) : [], previous=select.value;
+    if (globalThis.opcModelPicker && !model) { newChoice(); return; }
     select.replaceChildren(element('option','model default'));
     select.firstChild.value='';
     for (const v of variants) { const option=element('option',v); option.value=v; select.append(option); }
-    select.value=variants.includes(previous) ? previous : variants.includes('medium') ? 'medium' : variants[0] || '';
+    const picker=globalThis.opcModelPicker?.get($('new-oc-model'));
+    const modelKey=ocModelKey(model), saved=select.dataset.model !== modelKey || picker?.canDefault() ? picker?.preferredVariant() : null;
+    select.value=saved ?? (variants.includes(previous) ? previous : variants.includes('medium') ? 'medium' : variants[0] || '');
+    select.dataset.model=modelKey;
     newChoice();
   }
+  // @beacon[
+  //   id=opc-pane@loadOcLaunchDefaults,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phone New Manager and Sub-session share the real workspace catalog and a searchable subscription-labelled saved/recent picker with original catalog indexes and coupled thinking; persona and MCP information retain their existing launch semantics.,
+  // ]
   async function loadOcLaunchDefaults() {
     if (!ocApi || ocLaunch.reading || ocLaunch.loaded) return;
     ocLaunch.reading=true;
@@ -4126,12 +4139,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       for (const name of (ocLaunch.agents.length ? ocLaunch.agents : ['manager','manager-gpt'])) { const option=element('option',name); option.value=name; agent.append(option); }
       agent.value=ocLaunch.agents.includes(previousAgent) ? previousAgent : ocLaunch.agent;
       const model=$('new-oc-model');
-      model.replaceChildren();
-      for (const [i,m] of ocLaunch.models.entries()) {
-        const option=element('option',(m.name || m.id)+(m.providerID ? ' · '+m.providerID : ''));
-        option.value=String(i); model.append(option);
+      const picker=globalThis.opcModelPicker?.mount(model,{optionValue:(m,i)=>String(i),changed:()=>fillOcLaunchVariants()});
+      if (picker) picker.update(ocLaunch.models);
+      else {
+        model.replaceChildren();
+        for (const [i,m] of ocLaunch.models.entries()) {
+          const option=element('option',(m.name || m.id)+(m.providerID ? ' · '+m.providerID : ''));
+          option.value=String(i); model.append(option);
+        }
+        if (!ocLaunch.models.length) { const option=element('option','No catalog model available'); option.value=''; model.append(option); }
       }
-      if (!ocLaunch.models.length) { const option=element('option','No catalog model available'); option.value=''; model.append(option); }
       fillOcLaunchVariants();
       const mcp=$('new-mcp');
       text(mcp,ocLaunch.mcp === null ? 'MCP state was not reported for this workspace; it is information only.' :
@@ -4249,7 +4266,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchOpenCodeManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone OpenCode launch closes its New Manager or ↳ box before preparation awaits; refusal/failed/conflict hands its opening back without overwriting a draft. The shared journal persists one exact create intent, polls lost replies query-only and hands the first message to Send only after adoption. given = {name, opening, sub} from ↳.,
+  //   comment=Phone OpenCode launch closes its New Manager or ↳ box before preparation and journals one exact create intent; a created receipt remembers its model/thinking in shared recent models without holding adoption. Refusal returns its opening without overwriting a draft; lost replies remain query-only. given = {name, opening, sub} from ↳.,
   // ]
   async function phoneLaunchOpenCode(given={}) {
     // A native launch in flight owns the one launch slot; an OpenCode launch owns it only while still launching. A
@@ -4307,13 +4324,17 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneAdoptOpenCodeLaunch,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Adopts the exact created OpenCode Manager unless a newer selection won; every cancelled adoption hands its opening to a draft. Self-selection updates the saved witness so a reload through readiness retains the first message until the one Send journal owns it.,
+  //   comment=Records a created OpenCode model/thinking once in shared recent choices then adopts that exact Manager unless a newer selection won; cancelled adoption returns its opening to a draft. The saved witness and first message survive reload until the one Send journal owns them.,
   // ]
   async function adoptOpenCodeLaunch(record) {
     if (state.launch?.operationId && record?.operationId && state.launch.operationId !== record.operationId) return;
     const launch=state.launch || {}, sid=record?.nativeId, target=record?.receipt?.target;
     const opening=typeof record.opening === 'string' && record.opening.trim() ? record.opening : null;
     if (!ocApi.valid(target) || target.sessionId !== sid) return notice('The launch answered a session whose exact identity did not verify; nothing selected. This intent is checked, never created again.',true);
+    if (!record.modelChoiceRemembered) {
+      globalThis.opcModelPicker?.remember(record.intent.model);
+      record={...record,modelChoiceRemembered:true}; ocApi.save(record);
+    }
     // Another tab's persisted selection epoch/target is authority too: never adopt into a selection this tab has not
     // seen (the same page can have two open phone tabs).
     const storedEpoch=Math.max(0,parseInt(read(KEYS.selectionEpoch) || '0',10) || 0), storedTarget=read(KEYS.target);
@@ -6010,7 +6031,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('new-runtime').addEventListener('change',()=>{showRuntimePanels();});
     $('new-agent').addEventListener('change',()=>newChoice());
     $('new-oc-model').addEventListener('change',()=>fillOcLaunchVariants());
-    $('new-oc-variant').addEventListener('change',()=>newChoice());
+    $('new-oc-variant').addEventListener('change',()=>{globalThis.opcModelPicker?.get($('new-oc-model'))?.hold();newChoice();});
     for (const id of ['new-model','new-effort']) for (const kind of ['input','change'])
       $(id).addEventListener(kind,()=>{$(id).dataset.chosen='1'; newChoice();});
     // The menu closes on any tap outside it; Escape closes the menu, then the View, then New Manager.

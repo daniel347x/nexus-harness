@@ -1702,18 +1702,34 @@ async function loadOpenCodeManagerCatalog(target=state.ocManagerTarget) {
     if (openCodeManagerApi().same(target,state.ocManagerTarget)) { state.ocManagerCatalog=data.models; renderOpenCodeManager(true); }
   } catch (e) { if (openCodeManagerApi().same(target,state.ocManagerTarget)) state.ocManagerError='Model catalog: '+e.message; }
 }
+// @beacon[
+//   id=opc-pane@fillOpenCodeModels,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Desktop launch and existing Manager model choices use the shared filter subscription labels and saved/recent order while keeping provider/model option values and catalog thinking levels; saved thinking is restored only when choosing its model.,
+// ]
 function fillOpenCodeModels(select, variants, catalog, model=null) {
   if (!select || !variants) return;
   const key=m=>m.providerID+'/'+m.id;
   const chosen=model ? key(model) : select.value;
-  if (catalog) {
+  const picker=globalThis.opcModelPicker?.mount(select,{
+    changed:()=>fillOpenCodeModels(select,variants,select.id === 'opencode-new-model' ? state.ocLaunchCatalog : state.ocManagerCatalog),
+  });
+  if (picker && variants.dataset.pickerWired !== '1') {
+    variants.addEventListener('change',()=>picker.hold()); variants.dataset.pickerWired='1';
+  }
+  if (catalog && picker) picker.update(catalog,model);
+  else if (catalog) {
     select.replaceChildren(...catalog.map(m=>new Option(key(m)+(m.name && m.name !== m.id ? ' · '+m.name : ''),key(m))));
     if ([...select.options].some(o=>o.value === chosen)) select.value=chosen;
   }
   const hit=(catalog || []).find(m=>key(m) === select.value), previous=variants.value;
+  if (picker && !hit) return;  // Filtering is not a new thinking choice.
   const levels=Array.isArray(hit?.variants) ? hit.variants : Object.keys(hit?.variants || {});
   variants.replaceChildren(new Option('Default',''),...levels.map(v=>new Option(v,v)));
-  variants.value=model && key(model) === select.value ? model.variant || '' : levels.includes(previous) ? previous : '';
+  const saved=select.dataset?.variantModel !== select.value || picker?.canDefault() ? picker?.preferredVariant() : null;
+  variants.value=model && key(model) === select.value ? model.variant || '' : saved ?? (levels.includes(previous) ? previous : '');
+  if (select.dataset) select.dataset.variantModel=select.value;
 }
 function selectedOpenCodeModel(select,variants) {
   const value=select?.value || '', slash=value.indexOf('/');
@@ -2001,7 +2017,7 @@ async function openNewManager(here = false) {
 //   id=opc-pane@newManagerRuntime,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The runtime choice shared by ＋ New Manager and ↳ Sub-session selects native Claude fields or real OpenCode catalog/persona/variant choices (a chosen persona, model and level survive a re-read); workspace MCP status is informational and changing it never changes the current Manager. False when the catalog read failed.,
+//   comment=The runtime choice shared by ＋ New Manager and ↳ Sub-session selects native Claude or real OpenCode catalog/persona/variant choices through the shared searchable subscription-labelled saved/recent picker; chosen model and thinking survive re-reads. MCP status is informational and the current Manager is untouched. False when the catalog read failed.,
 // ]
 async function newManagerRuntime() {
   const openCode=nm('manager-new-runtime')?.value === 'opencode';
@@ -2023,7 +2039,7 @@ async function newManagerRuntime() {
 //   id=opc-pane@launchOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop OpenCode launch closes its New Manager or ↳ Sub-session box before awaiting preparation; refusals reopen the draft while uncertainty stays closed. Persists the launch intent and first message before one create; lost replies only query the same launch. given = {name, opening, form} from ↳ Sub-session.,
+//   comment=Desktop OpenCode launch closes its New Manager or ↳ Sub-session box before preparation and journals its first message before one create; a created receipt remembers the chosen model/thinking in shared recent models without holding adoption. Refusals reopen and lost replies only query the same launch. given = {name, opening, form} from ↳.,
 // ]
 async function launchOpenCodeManager(given={}) {
   if (state.ocLaunching) return false;
@@ -2049,7 +2065,7 @@ async function launchOpenCodeManager(given={}) {
 //   id=opc-pane@adoptOpenCodeLaunch,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Query-only desktop OpenCode launch recovery adopts the exact created session unless a newer selection won; never repeats create. A missing pane receipt retires only its observation with creation unknown and hands its opening back once, as failed/superseded launches do; adoption uses the one Send route.,
+//   comment=Query-only desktop OpenCode launch recovery remembers a created model/thinking once through shared recent choices then adopts that exact session unless a newer selection won; never repeats create. Missing pane receipts retire observation with creation unknown and return the opening once; adoption uses the one Send route.,
 // ]
 async function adoptOpenCodeLaunch(given=null) {
   if (!globalThis.opcOpenCodeManager || state.ocAdopting) return;
@@ -2072,6 +2088,10 @@ async function adoptOpenCodeLaunch(given=null) {
       api.save({...record,adopted:true}); continue;
     }
     if (!api.acknowledged(record) || record.receipt.state !== 'created') continue;
+    if (!record.modelChoiceRemembered) {
+      globalThis.opcModelPicker?.remember(record.intent.model);
+      record={...record,modelChoiceRemembered:true}; api.save(record);
+    }
     if (record.launchSelection !== ls.get(K.managerTarget) ||
         record.launchPage === state.pageEpoch && record.launchRevision !== state.targetRevision) {
       if (record.opening) openingNotSent(record.opening, 'you chose another Manager first');

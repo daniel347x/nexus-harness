@@ -20,13 +20,12 @@ function verifyChoices(snapshot, {phone = false, runtime, selected = false} = {}
   } else {
     assert.deepEqual(values(agent).sort(), ['manager','manager-gpt']);
     assert.ok(model.options.length > 1, 'catalog must be populated, not a loading placeholder');
-    assert.ok(model.options.some(o => o.value === 'openai/gpt-6.1-sol-fast' || o.text === 'GPT-6.1 Sol Fast · openai'), 'real Sol Fast catalog entry must exist');
+    assert.ok(model.options.some(o => o.text.includes('GPT-6.1 Sol Fast') && o.text.includes('ChatGPT subscription')), 'real Sol Fast catalog entry must say ChatGPT subscription');
     assert.ok([agent,model,variant].every(s => s.visible), 'all OpenCode controls must be visible');
     assert.ok(!effort.visible, 'Claude effort must be hidden');
     if (selected) {
       assert.equal(agent.value, 'manager-gpt');
-      assert.equal(model.options.find(o => o.value === model.value)?.text,
-        phone ? 'GPT-6.1 Sol Fast · openai' : 'openai/gpt-6.1-sol-fast · GPT-6.1 Sol Fast');
+      assert.match(model.options.find(o => o.value === model.value)?.text, /GPT-6\.1 Sol Fast · ChatGPT subscription · openai/);
       assert.ok(values(variant).includes('xhigh'), 'Sol Fast must offer xhigh');
       assert.equal(variant.value, 'xhigh');
     }
@@ -37,7 +36,7 @@ function verifyChoices(snapshot, {phone = false, runtime, selected = false} = {}
 //   id=opc-pane-tests@managerChoicesLive,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Cold real-origin desktop and phone Manager-choice smoke check: real iframe/startup/catalog, exact manager-gpt/Sol Fast/xhigh and shared New Manager choices; records options console errors and failed requests, blocks every non-GET/HEAD and never launches or sends.,
+//   comment=Cold real-origin desktop and phone Manager-choice smoke check: real iframe/startup/catalog subscription labels and filter plus exact manager-gpt/Sol Fast/xhigh shared New Manager choices; records options errors and requests, blocks every non-GET/HEAD and never launches sends or saves.,
 // ]
 async function managerChoicesLive(origin, receipt, chromePath) {
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -122,9 +121,15 @@ async function managerChoicesLive(origin, receipt, chromePath) {
       await choose('manager-new-runtime','new-runtime','opencode');
       await until(() => evaluate(`${doc}.getElementById(${id('opencode-new-model','new-oc-model')}).options.length>1`), 'real OpenCode catalog');
       await choose('opencode-new-agent','new-agent','manager-gpt');
-      const sol = await evaluate(`[...${doc}.getElementById(${id('opencode-new-model','new-oc-model')}).options].find(o=>o.value==='openai/gpt-6.1-sol-fast'||o.textContent==='GPT-6.1 Sol Fast · openai')?.value`);
+      const filterId=phone?'m-new-oc-model-filter':'opencode-new-model-filter';
+      await evaluate(`(()=>{const f=${doc}.getElementById('${filterId}');f.value='SOL FAST CHATGPT';f.dispatchEvent(new f.ownerDocument.defaultView.Event('input',{bubbles:true}));})()`);
+      const filtered=await evaluate(`[...${doc}.getElementById(${id('opencode-new-model','new-oc-model')}).options].filter(o=>o.value!=='').map(o=>({value:o.value,text:o.textContent,key:o.dataset.key}))`);
+      page.filtered=filtered;
+      assert.deepEqual(filtered.map(o=>o.key),['openai/gpt-6.1-sol-fast'],'filter must distinguish the subscription route from cash');
+      const sol=filtered[0]?.value;
       assert.ok(sol, 'Sol Fast must exist');
       await choose('opencode-new-model','new-oc-model',sol);
+      await evaluate(`(()=>{const f=${doc}.getElementById('${filterId}');f.value='';f.dispatchEvent(new f.ownerDocument.defaultView.Event('input',{bubbles:true}));})()`);
       await choose('opencode-new-variant','new-oc-variant','xhigh');
       page.choiceReadyMs = Date.now() - started;
       const sub = await snapshot('sub-session OpenCode · manager-gpt · Sol Fast · xhigh','opencode',true);

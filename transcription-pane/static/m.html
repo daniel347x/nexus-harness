@@ -7,6 +7,7 @@
   <title>Managers</title>
   <link rel="manifest" href="/m.webmanifest" crossorigin="use-credentials">
   <link rel="stylesheet" href="/m.css">
+  <link rel="stylesheet" href="/model-picker.css">
   <link rel="stylesheet" href="/account-switch.css">
   <link rel="stylesheet" href="/status-toast.css">
   <link rel="stylesheet" href="/teams-break.css">
@@ -72,8 +73,10 @@
                   <div class="m-new-fields" id="m-new-oc-fields" hidden>
                     <label for="m-new-agent">Manager persona</label>
                     <select id="m-new-agent" title="The installed primary Manager persona this conversation runs as"><option value="manager">manager</option><option value="manager-gpt">manager-gpt</option></select>
-                    <label for="m-new-oc-model">Model (this workspace's real catalog)</label>
-                    <select id="m-new-oc-model"><option value="">Reading the catalog…</option></select>
+                    <div class="oc-model-picker">
+                      <label for="m-new-oc-model">Model (this workspace's real catalog)</label>
+                      <select id="m-new-oc-model"><option value="">Reading the catalog…</option></select>
+                    </div>
                     <label for="m-new-oc-variant">Thinking</label>
                     <select id="m-new-oc-variant"><option value="">model default</option></select>
                     <div id="m-new-mcp" class="m-new-hint"></div>
@@ -276,8 +279,10 @@
         <div class="m-tune-label" id="m-tune-effort-label">Thinking</div>
         <div id="m-tune-efforts" class="m-tune-choices" role="radiogroup" aria-label="Thinking level"><button type="button" role="radio" data-value="low">low</button><button type="button" role="radio" data-value="medium">medium</button><button type="button" role="radio" data-value="high">high</button><button type="button" role="radio" data-value="xhigh">xhigh</button><button type="button" role="radio" data-value="max">max</button></div>
         <div id="m-tune-oc" hidden>
-          <label class="m-tune-label" for="m-tune-oc-model">Model · this workspace's real catalog</label>
-          <select id="m-tune-oc-model" aria-label="Model"></select>
+          <div class="oc-model-picker">
+            <label class="m-tune-label" for="m-tune-oc-model">Model · this workspace's real catalog</label>
+            <select id="m-tune-oc-model" aria-label="Model"></select>
+          </div>
           <div class="m-tune-label">Thinking</div>
           <div id="m-tune-oc-variants" class="m-tune-choices" role="radiogroup" aria-label="Thinking variant"></div>
           <p id="m-tune-oc-variants-empty" class="m-tune-hint"></p>
@@ -338,6 +343,7 @@
   <script src="/older-manager.js"></script>
   <script src="/status-toast.js"></script>
   <script src="/opencode-manager.js"></script>
+  <script src="/model-picker.js"></script>
   <script src="/drafts.js"></script>
   <script src="/m.js"></script>
   <script src="/rounds-timing.js"></script>

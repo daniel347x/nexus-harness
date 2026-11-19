@@ -17,6 +17,7 @@
       read('account-switch.js'),read('account-switch.css'),read('teams-break.css'),read('glare.css'),read('opencode-manager.js'),read('teams-break.js'),read('handle-links.js'),read('manager-order.js')]);
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const [draftsJS,draftsCSS]=await Promise.all(['drafts.js','drafts.css'].map(name=>read(name)));
+    const [pickerJS,marksJS,pickerCSS]=await Promise.all(['model-picker.js','marks.js','model-picker.css'].map(name=>read(name)));
     const SID_A='ses_'+'a'.repeat(12)+'A'.repeat(14), SID_B='ses_'+'b'.repeat(12)+'B'.repeat(14),
       SID_W='ses_'+'c'.repeat(12)+'C'.repeat(14), SID_LAUNCH='ses_'+'d'.repeat(12)+'D'.repeat(14);
     const WIT_A='a'.repeat(64), WIT_B='b'.repeat(64), WIT_L='d'.repeat(64);
@@ -35,7 +36,7 @@
       targets:[target(SID_A,WIT_A),target(SID_B,WIT_B)],sessions:new Map(),messages:new Map(),ops:new Map(),holdAck:new Set(),holdAckAll:false,
       lossSendOnce:false,lossLaunchOnce:false,conflictNext:false,busy:false,hideProgramsA:false,failClaudeInventory:false,holdModel:false,deferManager:false,witnessBump:false,completeLaunchOnReceipt:false,pendingLaunch:null,
       interruptedResult:true,interruptUncertain:false,controlApplied:true,now:Date.parse('2026-10-21T12:00:00Z'),seq:0,providerCalls:0,
-      claudeReceipts:new Map(),postErrors:[]};
+      claudeReceipts:new Map(),postErrors:[],modelChoices:{}};
     fx.W.manager=false; fx.W.kind='worker'; fx.W.role='Worker';
     fx.targets.push(target(SID_LAUNCH,WIT_L));
     window.phoneOcFixture=fx;
@@ -104,6 +105,16 @@
           return json({choices:[{finish_reason:'stop',message:{content:'Refined '+body.messages[body.messages.length-1].content.slice(0,12)}}]});
         }
         const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=options.body?JSON.parse(options.body):null;
+        if(u.pathname==='/api/marks/model-choices'){
+          for(const [key,value] of Object.entries(body?.set||{})){
+            const next={...(fx.modelChoices[key]||{pinned:false})};
+            if('pinned' in value)next.pinned=value.pinned;
+            if(value.used){next.usedAt=fx.now/1000;if(value.variant)next.variant=value.variant;else delete next.variant;}
+            fx.modelChoices[key]=next;
+          }
+          return json({schemaVersion:1,kind:'model-choices',revision:String(fx.requests.length),entries:fx.modelChoices});
+        }
+        if(u.pathname==='/api/marks/round-reads')return json({schemaVersion:1,kind:'round-reads',revision:'0',reads:{},since:0,session:null});
         let data;
         // A stopped Claude host: its own routes answer as the pane does then (launch defaults and first messages are pane-served).
         if(fx.claudeDown&&/^\\/api\\/claude\\/(sessions|state|events|receipt|control-receipt|send|control|launch-manager|reconnect|context|target)$/.test(u.pathname)){
@@ -236,9 +247,9 @@
     let w,d,api,box,withDrafts=false;
     const frame=document.getElementById('phone');
     const mount=async()=>{
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+teamsCss+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+glareCss+'</style>'+(withDrafts?'<style>'+draftsCSS+'</style>':'')+'</head>')
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+pickerCSS+'</style><style>'+accountsCSS+'</style><style>'+teamsCss+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+glareCss+'</style>'+(withDrafts?'<style>'+draftsCSS+'</style>':'')+'</head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'')
-        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,accountsJS,teamsJs,handleLinks,...(withDrafts?[draftsJS]:[]),app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,marksJS,pickerJS,accountsJS,teamsJs,handleLinks,...(withDrafts?[draftsJS]:[]),app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);
       w=frame.contentWindow;d=w.document;api=phoneOcFixture.api;
       await until(()=>api&&!api.state.listBusy&&!api.state.pollBusy,'phone start');
@@ -402,6 +413,7 @@
     // The hold-chip sheet: real catalog and variants, an applied setter while busy, readback for future calls.
     fx.busy=true;await api.openTune(SID_A);await until(()=>api.state.tune&&api.state.tune.data&&api.state.tune.models.length>=2,'tune catalog');
     check('the held-chip sheet is the OpenCode catalog, not Claude thinking',!el('tune-oc').hidden&&el('tune-efforts').hidden&&el('tune-oc-model').options.length>=2);
+    check('the held-chip sheet gets the same shared filter and save controls',!!el('tune-oc-model-filter')&&!!el('tune-oc-model-save'));
     // The display is name-sorted (Alpha Sol before Zeta Flash) while pickOcModel must still read the ORIGINAL model.
     const solOption=[...el('tune-oc-model').options].find(o=>o.textContent.includes('Alpha Sol'));
     el('tune-oc-model').value=solOption.value;el('tune-oc-model').dispatchEvent(new w.Event('change'));
@@ -533,8 +545,14 @@
     await until(()=>el('new-oc-model').options.length===3&&el('new-agent').options.length>=2,'sub-session catalog');
     el('new-options').open=true;
     el('new-agent').value='manager-gpt';el('new-agent').dispatchEvent(new w.Event('change'));
+    el('new-oc-model-filter').value='sOl FAST ChatGPT';
+    el('new-oc-model-filter').dispatchEvent(new w.Event('input',{bubbles:true}));
+    check('actual phone adapter filters to the subscription GPT with its original catalog index',
+      [...el('new-oc-model').options].filter(o=>o.value!=='').length===1 &&
+      [...el('new-oc-model').options].find(o=>o.value==='2')?.textContent.includes('ChatGPT subscription'));
     el('new-oc-model').value='2';el('new-oc-model').dispatchEvent(new w.Event('change'));
     el('new-oc-variant').value='xhigh';el('new-oc-variant').dispatchEvent(new w.Event('change'));
+    el('new-oc-model-filter').value='';el('new-oc-model-filter').dispatchEvent(new w.Event('input',{bubbles:true}));
     check('OpenCode in the ↳ box shows persona, catalog model and thinking (the Claude fields hidden) and names the choice',
       w.getComputedStyle(el('new-oc-fields')).display!=='none'&&w.getComputedStyle(el('new-claude-fields')).display==='none'&&
       rectM('new-oc-variant').width>0&&/manager-gpt/.test(el('new-choice').textContent));
@@ -545,7 +563,9 @@
       crisisLaunch.name==='Manager-Session-226-a'&&crisisLaunch.agent==='manager-gpt'&&crisisLaunch.model.providerID==='openai'&&
       crisisLaunch.model.id==='gpt-6.1-sol-fast'&&crisisLaunch.model.variant==='xhigh'&&
       sendIntents().at(-1).original==='Sub-session 226-a of Manager-Session-226.\n\nReason for this sub-session: the Claude host is down'&&
-      sendIntents().at(-1).target.sessionId===api.state.selected&&api.state.selected===fx.ops.get(crisisLaunch.operationId)?.nativeId);
+       sendIntents().at(-1).target.sessionId===api.state.selected&&api.state.selected===fx.ops.get(crisisLaunch.operationId)?.nativeId);
+    check('successful phone sub-session remembers the actual subscription model and thinking',
+      fx.modelChoices['model:openai/gpt-6.1-sol-fast']?.variant==='xhigh');
     check('… with the sub-session box closed, the draft untouched and no Claude host launch or Send ['+fx.claudeHost.join(', ')+']',
       el('sub-form').hidden&&box.value==='Phone crisis draft.'&&!fx.claudeHost.some(p=>/launch-manager|\/send$|reconnect/.test(p))&&
       !fx.requests.some(([u])=>u.startsWith('/api/claude/launch-manager')));

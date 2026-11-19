@@ -1,0 +1,96 @@
+<!doctype html><meta charset="utf-8"><title>Shared model picker · real desktop and phone markup, inert shared marks</title>
+<style>iframe{width:390px;height:844px;border:0}#desktop{width:1000px}pre{white-space:pre-wrap}</style>
+<iframe id="desktop"></iframe><iframe id="phone"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  try {
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const [desktopHTML,phoneHTML,picker,marks,css]=await Promise.all(['sessions.html','m.html','model-picker.js','marks.js','model-picker.css'].map(read));
+    const sol={providerID:'openai',id:'gpt-6.1-sol',name:'GPT-6.1 Sol',variants:{low:{},medium:{},high:{},xhigh:{},max:{}}};
+    const fast={...sol,id:'gpt-6.1-sol-fast',name:'GPT-6.1 Sol Fast'};
+    const cash={providerID:'openrouter',id:'openai/gpt-6.1-sol',name:'GPT-6.1 Sol',variants:{medium:{}}};
+    const models=[cash,...Array.from({length:608},(_,i)=>({providerID:'openrouter',id:'other/'+i,name:'Other model '+i})),
+      sol,fast,{...sol,id:'gpt-6.2-astra',name:'GPT-6.2 Astra'}];
+    window.fx={models,entries:{},writes:[],revision:0,errors:[]};
+    fx.transport=async(url,init={})=>{
+      if (!String(url).startsWith('/api/marks/model-choices')) throw Error('Unexpected fixture request: '+url);
+      if (init.method==='POST') {
+        const body=JSON.parse(init.body);fx.writes.push(body);
+        for (const [key,value] of Object.entries(body.set)) {
+          const old=fx.entries[key]||{pinned:false},next={...old};
+          if ('pinned' in value) next.pinned=value.pinned;
+          if (value.used) { next.usedAt=++fx.revision; if(value.variant)next.variant=value.variant;else delete next.variant; }
+          fx.entries[key]=next;fx.revision++;
+        }
+      }
+      return new Response(JSON.stringify({schemaVersion:1,kind:'model-choices',revision:String(fx.revision),entries:fx.entries}));
+    };
+    async function mount(phone) {
+      const frame=document.getElementById(phone?'phone':'desktop'),html=phone?phoneHTML:desktopHTML;
+      const id=phone?'m-new-oc-model':'opencode-new-model',vid=phone?'m-new-oc-variant':'opencode-new-variant';
+      const mock=`window.fetch=(...args)=>parent.fx.transport(...args);
+        window.setInterval=()=>0;
+        addEventListener('error',e=>parent.fx.errors.push(e.message));
+        addEventListener('unhandledrejection',e=>parent.fx.errors.push(String(e.reason)));`;
+      frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
+        .replace('</body>',()=>[mock,marks,picker].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+      await new Promise(r=>frame.onload=r);
+      const w=frame.contentWindow,d=w.document;
+      const style=d.createElement('style');style.textContent=css;d.head.append(style);
+      for (const node of d.querySelectorAll('[hidden]')) node.hidden=false;
+      const select=d.getElementById(id),variant=d.getElementById(vid);
+      const fill=()=>{
+        const model=api.selected(),previous=variant.value,saved=api.preferredVariant();
+        variant.replaceChildren(new w.Option('Default',''),...Object.keys(model?.variants||{}).map(v=>new w.Option(v,v)));
+        variant.value=saved??([...variant.options].some(o=>o.value===previous)?previous:'');
+      };
+      const api=w.opcModelPicker.mount(select,{...(phone?{optionValue:(m,i)=>String(i)}:{}),changed:fill});
+      select.addEventListener('change',fill);api.update(models);fill();
+      await w.opcMarks.kind('model-choices').refresh();
+      return {w,d,api,select,variant,store:w.opcMarks.kind('model-choices'),fill};
+    }
+    const desktop=await mount(false),phone=await mount(true);
+    for (const [name,page] of [['desktop',desktop],['phone',phone]]) {
+      check(name+' lists all 612 catalog models with subscription GPT first',page.select.options.length===612 &&
+        page.select.options[0].dataset.key==='openai/gpt-6.2-astra' && page.select.options[0].textContent.includes('ChatGPT subscription'));
+      page.api.filter.value='sOl FAST CHATGPT';page.api.filter.dispatchEvent(new page.w.Event('input',{bubbles:true}));
+      const enter=new page.w.KeyboardEvent('keydown',{key:'Enter',cancelable:true,bubbles:true});
+      page.api.filter.dispatchEvent(enter);
+      check(name+' Enter in the filter never submits a launch form',enter.defaultPrevented);
+      const match=[...page.select.options].find(o=>o.dataset.key==='openai/gpt-6.1-sol-fast');
+      check(name+' narrows to Sol Fast without admitting cash routes',!!match && [...page.select.options].filter(o=>o.value!=='').length===1);
+      page.select.value=match.value;page.select.dispatchEvent(new page.w.Event('change',{bubbles:true}));
+      check(name+' preserves provider/model identity and coupled xhigh',page.api.selected().id===fast.id &&
+        [...page.variant.options].some(o=>o.value==='xhigh'));
+      page.variant.value='xhigh';
+      check(name+' filter controls fit their real container',page.api.filter.getBoundingClientRect().width>50 &&
+        page.api.save.getBoundingClientRect().right<=page.select.parentNode.getBoundingClientRect().right+1);
+      page.api.filter.value='no such model';page.api.filter.dispatchEvent(new page.w.Event('input',{bubbles:true}));
+      check(name+' unmatched filter does not silently select catalog index zero',page.select.value==='' && page.api.selected()===null);
+      page.api.resetFilter();page.fill();
+      check(name+' clearing filter restores the deliberately chosen model',page.api.selected().id===fast.id);
+    }
+    phone.api.save.click();await sleep(30);await desktop.store.refresh();
+    check('phone pin appears permanently at the top on desktop',desktop.select.options[0].dataset.key==='openai/gpt-6.1-sol-fast' &&
+      desktop.select.options[0].parentNode.label==='★ Saved models');
+    desktop.w.opcModelPicker.remember({...sol,variant:'xhigh'});await sleep(30);
+    const cold=await mount(true);
+    check('cold phone reload retains saved and recent models from the shared store',cold.select.options[0].dataset.key==='openai/gpt-6.1-sol-fast' &&
+      [...cold.select.options].some(o=>o.dataset.key==='openai/gpt-6.1-sol'&&o.parentNode.label==='Recent models'));
+    const solOption=[...cold.select.options].find(o=>o.dataset.key==='openai/gpt-6.1-sol');
+    cold.select.value=solOption.value;cold.select.dispatchEvent(new cold.w.Event('change',{bubbles:true}));
+    check('recent model restores its last valid thinking level',cold.variant.value==='xhigh');
+    check('preference writes are only explicit pins and successful-use recording',fx.writes.length===2 &&
+      fx.writes[0].set['model:openai/gpt-6.1-sol-fast'].pinned===true &&
+      fx.writes[1].set['model:openai/gpt-6.1-sol'].variant==='xhigh');
+    desktop.w.opcModelPicker.remember(sol);await sleep(30);await cold.store.refresh();cold.fill();
+    check('a stored Default thinking choice restores Default, not a previous level',cold.variant.value==='');
+    check('no browser errors',fx.errors.length===0);
+    document.body.dataset.testPassed='true';
+  } catch(error) {checks.push({name:'fixture completes',passed:false,error:error.stack});document.body.dataset.testPassed='false';}
+  document.getElementById('results').textContent=JSON.stringify(checks,null,2);
+})();
+</script>

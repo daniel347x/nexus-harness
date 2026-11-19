@@ -4,6 +4,7 @@
   <meta charset="utf-8">
     <title>🎙️ Manager App · OpenCode / Claude</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="model-picker.css">
   <link rel="stylesheet" href="account-switch.css">
   <link rel="stylesheet" href="status-toast.css">
   <link rel="stylesheet" href="teams-break.css">
@@ -129,7 +130,7 @@
     <div id="opencode-observation" role="status"></div>
     <div id="opencode-context" role="status"></div>
     <div class="row">
-      <label>Manager model <select id="opencode-model"></select></label>
+      <div class="oc-model-picker"><label for="opencode-model">Manager model</label><select id="opencode-model"></select></div>
       <label>thinking <select id="opencode-variant"><option value="">Default</option></select></label>
       <button id="opencode-model-apply" class="mini">Apply model / thinking</button>
       <button id="opencode-refresh" class="mini">Refresh state / receipts</button>
@@ -306,6 +307,8 @@
   <script src="read-aloud.js"></script>
   <script src="refine-view.js"></script>
   <script src="opencode-manager.js"></script>
+  <script src="marks.js"></script>
+  <script src="model-picker.js"></script>
   <script src="status-toast.js"></script>
   <script src="drafts.js"></script>
   <script src="manager-order.js"></script>

@@ -1,0 +1,10 @@
+.oc-model-picker { display: grid; gap: 5px; min-width: 0; width: 100%; }
+.oc-model-tools { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.oc-model-tools input { flex: 1; min-width: 0; width: 100%; box-sizing: border-box; font: inherit; }
+.oc-model-tools button { flex: 0 0 auto; white-space: nowrap; }
+.oc-model-tools button[aria-pressed="true"] { color: #ffd66e; border-color: #ffd66e; }
+.oc-model-picker select { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.oc-model-count { display: block; color: var(--dim, #b0b8c6); font-size: 12px; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .oc-model-tools input, .oc-model-tools button, .oc-model-picker select { min-height: 44px; font-size: 16px; }
+}
