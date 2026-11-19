@@ -6,7 +6,7 @@ format owner. No function interrupts a session.
 
 program is an AP handle, or {"program": "[ap:ROOT]", "name": "program words"}.
 A decision is {"action": "throttle", "lines": 2, "why": "One sentence.",
-"seats": {"implementers": [{"seat": "gpt-6.1-sol-fast@xhigh", "lines": 2}]},
+"seats": {"implementers": [{"seat": "gpt-6.2-sol-fast@xhigh", "lines": 2}]},
 "audit_level": "standard", "detail": "Optional context."}. Only action and why
 are always required; throttle and hold also require lines. Seat lists retain
 fill order. An absent seat or audit field means unchanged.

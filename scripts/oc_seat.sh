@@ -4,11 +4,11 @@
 # warm: Manager-Session-066; no registry, one handle → session map: Manager-Session-068; the manifest opens with the
 # snapshot map, then the SkyView, and no worker clause is passed on the command line: Manager-Session-069 ([ap:QBMHEQ]).
 #
-#   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh dispatch --agent sol61-xhigh \
+#   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh dispatch --agent sol62-xhigh \
 #        --socket "[ap:S]" --program "[ap:PROG]" --no-wait   # a program WORKER, fresh, top-level (never the subagent tool);
 #        --lead = a fresh LEAD SEAT, no seat base; an anthropic/* agent (opus55…, fable51…, fable52…) runs on Claude Code on Max and prints cc-…
 #   bash …/oc_seat.sh create --program "[ap:PROG]" \
-#        --agent sol61-xhigh --role lead --manifest-ap "[ap:M]" --label NAME   # → sb-… : HOLD IT (OpenCode agents only)
+#        --agent sol62-xhigh --role lead --manifest-ap "[ap:M]" --label NAME   # → sb-… : HOLD IT (OpenCode agents only)
 #   bash …/oc_seat.sh fork --base sb-… --socket "[ap:S]" --no-wait            # a lead seat
 #   bash …/oc_seat.sh fork --base sb-… --socket "[ap:T]" --parent-seat ses_… --no-wait   # a lead forking a helper
 #   bash …/oc_seat.sh wait ses_… --max 540          # exit 0 done · 2 still running

@@ -138,7 +138,7 @@ stamps it on the base: --variant V, else the agent file's level (the `#variant` 
 it and `resume` keeps it; `fork --variant` / `resume --variant` switch it on that one session (a fork whose level changes
 after the warm-up may miss the cache). Give --variant whenever the program's cast, `seats` or Brief names a level. A
 dispatched worker runs at its agent file's level unless `dispatch --variant`: the cast names a level-suffixed agent for
-it (sol61-max, opus55-xhigh, …).
+it (sol62-max, opus55-xhigh, …).
 
 A base parked on an EARLIER DAY misses the cache on its first fork (OpenCode's system prompt carries the date): `fork`
 warns and `list` marks it stale.
@@ -151,7 +151,7 @@ context_status lands at the worker target), fresh=true, seat_role worker | lead.
 `cancel`/`resolve` work on what it starts; the socket guard counts it.
 
 READ-ONCE PRE-PASSES. `dispatch --lead --pre-pass` on either backend starts a fresh reading conversation, not an sb
-snapshot. Pin the desired model explicitly (e.g. --model openai/gpt-6.1-sol-fast#xhigh); one pre-pass serves one model.
+snapshot. Pin the desired model explicitly (e.g. --model openai/gpt-6.2-sol-fast#xhigh); one pre-pass serves one model.
 Its socket assigns reading then a stop. Copy its returned id, wait for completion, then fork that SAME completed
 base directly for every independent job, each on its own socket (not the previous author's fork). The new message
 marks inherited conversation as already-read background, not authority to continue the old task/write its socket.
