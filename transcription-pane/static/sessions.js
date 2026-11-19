@@ -247,7 +247,17 @@
     // Inventory, subagent and Claude history pages expect Claude; only an OpenCode conversation page expects OpenCode.
     function conversationReader() { const api=globalThis.opcConversationReader; if(!api)throw new Error('conversation-reader.js is not loaded'); return api; }
     // Schema and backend only. Page identity, end and gap class live in conversation-reader.js.
-    function envelope(data,backend='claude') { try { conversationReader().normalizePage(data,{backend}); } catch(e) { throw Object.assign(new Error('wrong history schema/backend'),{outcome:e.outcome}); } }
+    function envelope(data,backend='claude') { try { conversationReader().normalizePage(data,{backend}); } catch(e) { throw Object.assign(new Error('wrong history schema/backend'),{outcome:e.outcome==='changedBinding'?'unavailable':e.outcome}); } }
+    // Page reads keep the reader's class. A page that claims another backend is a refusal, not a resync.
+    // An identity or epoch mismatch keeps changedBinding, in the notice Dan already had.
+    function readPage(data, expected) {
+      try { return conversationReader().normalizePage(data, expected); }
+      catch (e) {
+        if (expected && expected.backend && data && data.backend !== expected.backend) throw Object.assign(new Error('wrong history schema/backend'), {outcome:'unavailable'});
+        if (e && e.outcome === 'changedBinding' && e.message === 'response identity does not match the open conversation') throw Object.assign(new Error('history identity/FileEpoch changed; reload/reselect'), {outcome:'changedBinding', code:409, status:'stale-epoch'});
+        throw e;
+      }
+    }
     // The registry role: the only role that carries authority (Send, controls, targeting).
     function role(row) { return row.parentUuid && row.role==='subagent' ? 'subagent' : row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
     const ROLE_BADGE=Object.freeze({manager:'Manager',conductor:'Conductor','lead-seat':'Lead seat','quick-worker':'Quick worker',helper:'Helper',worker:'Worker',base:'Base',subagent:'Subagent',history:'History',unknown:'Unknown host role'});
@@ -6452,7 +6462,7 @@
         // OpenCode and 📦 History conversations have one linear scope and are never a target: no leaf, branches or child activity.
         const oc=isOpenCode(state.session),hist=archived(state.session),flat=oc || hist;
         const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return 0;
-        const normalized=conversationReader().normalizePage(data,{backend:hist?'history':oc?'opencode':'claude',source:hist?'history':oc?'opencode':undefined,sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,epoch:state.epoch||undefined,page:true,fromSeq:cursor&&typeof cursor==='object'?cursor.fromSeq:undefined});
+        const normalized=readPage(data,{backend:hist?'history':oc?'opencode':'claude',source:hist?'history':oc?'opencode':undefined,sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,epoch:state.epoch||undefined,page:true,fromSeq:cursor&&typeof cursor==='object'?cursor.fromSeq:undefined});
         if(resyncing) {
           // The restarted server rebuilds its index from the start: wait (each read drains more of
           // it) until it stands, so no row on screen is compared with a half-built copy.
@@ -6505,7 +6515,7 @@
           state.indexingContinuation=null;
         } else if(mode!=='older') {
           // Earlier pages leave the forward cursors as they were: they still continue the newest row.
-          state.next=normalized.coverage.atEnd?null:normalized.forwardCursor;state.rowsAhead=normalized.coverage.newerKnown;
+          state.next=normalized.coverage.atEnd?null:normalized.forwardCursor;state.rowsAhead=typeof data.rowsAhead==='boolean'?data.rowsAhead:null;
           state.delta=normalized.deltaCursor;state.indexingContinuation=normalized.metadataContinuation;
         }
         state.failures=0;state.nextPoll=state.indexingContinuation?0:readStartedAt+pollDelay();

@@ -97,13 +97,13 @@
   //   id=opc-conversation@normalizePage,
   //   slice_labels=opc-conversation,opc-pane,
   //   kind=ast,
-  //   comment=Maps one host, native, OpenCode or History page to the shared reader result. atEnd is forward exhaustion; a null History delta is neither "not at end" nor a rebind. Invalid protocol data throws unavailable and carries no rows. A foreign binding or epoch is changedBinding, never applied.,
+  //   comment=Maps one host, native, OpenCode or History page to the shared reader result. atEnd is forward exhaustion; a null History delta is neither "not at end" nor a rebind. Invalid protocol data throws unavailable and carries no rows. A non-array eventUpdates is the live-update schema error. A foreign binding or epoch is changedBinding, never applied.,
   // ]
   function normalizePage(data, expected) {
     const want = expected || {};
     if (!plainObject(data) || data.schemaVersion !== 1 || typeof data.backend !== 'string') throw readError('unavailable', 'invalid protocol data');
     if (data.events !== undefined && !Array.isArray(data.events)) throw readError('unavailable', 'invalid protocol data');
-    if (data.eventUpdates !== undefined && !Array.isArray(data.eventUpdates)) throw readError('unavailable', 'invalid protocol data');
+    if (data.eventUpdates !== undefined && !Array.isArray(data.eventUpdates)) throw readError('unavailable', 'invalid live event update schema');
     if (data.summaryUpdates !== undefined && !Array.isArray(data.summaryUpdates)) throw readError('unavailable', 'invalid protocol data');
     if (want.page && !Array.isArray(data.events)) throw readError('unavailable', 'invalid protocol data');
     if (want.page && data.events.length > 100) throw readError('unavailable', 'invalid protocol data');
