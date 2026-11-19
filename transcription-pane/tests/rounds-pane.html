@@ -154,6 +154,14 @@
     await open();const saved=li(55),own=mine(55),starPosts=inert.starPosts.length;
     check('notes and 📝 stay on their own rows, with ✎ and ⋯ siblings of the jump',saved.querySelector('.round-note .opc-item-note-edit')&&saved.querySelector('.round-note').textContent.includes('A saved note')&&
       !own.querySelector('.round-note-add').hidden&&saved.querySelector('.round-more')?.parentElement===saved);
+    const collapse=panel.querySelector('[data-note-fold="collapse"]'),expand=panel.querySelector('[data-note-fold="expand"]');
+    const noteFold=()=>li(55).querySelector('.round-note-fold');
+    collapse.click();await frames();
+    check('docked Collapse all is outside the scrolling list and leaves a closed note stub',shown(panel)&&shown(collapse)&&!list.contains(collapse)&&!noteFold().open);
+    button('rounds').click();await frames();pill.click();await frames();
+    check('the same collapsed note survives moving to the pop-up',shown(panel)&&panel.parentElement!==he('rounds-pane')&&!noteFold().open);
+    button('rounds').click();await frames();expand.click();await frames();
+    check('docked Expand all opens the note without replacing the list',panel.parentElement===he('rounds-pane')&&noteFold().open);
     show(li(54));await frames();li(54).querySelector('.round-star').click();await until(()=>inert.starPosts.length===starPosts+1,'star');
     check('☆ writes only that item and remains in the pane',inert.starPosts.at(-1).key===C.R[54].reply.star.key&&li(54).querySelector('.round-star').textContent==='★'&&shown(panel));
     own.querySelector('.round-note-add').click();await until(()=>hd.querySelector('.opc-note-editor'),'note editor');

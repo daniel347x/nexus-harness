@@ -888,7 +888,7 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-rounds-list > li > .round-read { grid-column:1; grid-row:1 / span 2; margin-right:4px; }
 #history-rounds-list > li > .round-jump { grid-column:2; grid-row:1; }
 #history-rounds-list > li > .round-star { grid-column:3; grid-row:1; margin-left:4px; }
-#history-rounds-list > li > .round-note { grid-column:2 / span 2; grid-row:2; margin:2px 0 1px 8px; }
+#history-rounds-list > li > .round-note-fold { grid-column:2 / span 2; grid-row:2; margin:2px 0 1px 8px; }
 #history-rounds-list > li > .round-note-add { grid-column:3; grid-row:2; margin:2px 0 0 4px; padding:2px 0; opacity:.8; }
 /* A press-and-hold on a row (seen-latest.js wireHold) turns off text selection on it for that press only. */
 #history-rounds-list .round-jump[data-round-press] { -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
@@ -943,6 +943,11 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-rounds-list .round-star { flex:none; width:30px; padding:0; font-size:16px; border:0; border-radius:6px; background:var(--surface-2); color:var(--text-dim); cursor:pointer; }
 #history-rounds-list .round-star[aria-pressed=true],#history-rounds-starred[aria-pressed=true] { color:#ffd75e; }
 #history-rounds-starred { flex:none; padding:1px 8px; }
+#history-rounds .round-note-actions button { padding:3px 6px; font-size:var(--fs-small); }
+@container (max-width:180px) {
+  #history-rounds .round-note-actions { column-gap:4px; }
+  #history-rounds .round-note-actions button { padding:3px 2px; font-size:11px; }
+}
 #history-rounds .rounds-foot { flex:none; display:flex; gap:8px; margin-top:auto; }
 #history-rounds .rounds-foot button { flex:1 1 0; padding:6px 10px; font-weight:650; border-radius:6px; }
 #history-rounds .rounds-foot button[hidden] { display:none; }

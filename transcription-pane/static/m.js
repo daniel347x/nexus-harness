@@ -2437,7 +2437,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const s=state.rounds || NO_ROUNDS, lib=globalThis.opcSeenLatest, store=globalThis.opcItemStars?.available ? globalThis.opcItemStars : null, only=!!store && !!state.roundsStarred;
     const chat=shown(), reads=roundReads(chat), opened=state.roundsOpened?.key === (chat && thinkingMemory(chat).conversation) ? state.roundsOpened.id : null;
     const listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound,stars:{store,only},reads,opened,you:chat?.you || 'You',
-      hold:globalThis.opcItemStars?.readWhole ? phoneRoundWhole : null}) : 0;
+      hold:globalThis.opcItemStars?.readWhole ? phoneRoundWhole : null,onNoteLayout:()=>{ roundsHead(); growRounds(); }}) : 0;
     $('rounds-empty').hidden=listed > 0; roundsHead(s);
     if (s.total) $('rounds-summary').dataset.unseen='true'; else delete $('rounds-summary').dataset.unseen;  // red while any round is unread
     // Mark all read: only with a store, once the whole conversation's rounds are in (its outline arrived or failed).

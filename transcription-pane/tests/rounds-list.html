@@ -85,6 +85,39 @@
     return null;};
   // A row brought into its list's own view (centred), so a press at its text lands on it.
   const show=(list,row)=>{const r=row.getBoundingClientRect(),l=list.getBoundingClientRect();list.scrollTop+=Math.round(r.top-l.top-(l.height-r.height)/2);return row;};
+  const noteFold=row=>row?.querySelector(':scope > .round-note-fold');
+  const rowNote=row=>noteFold(row)?.querySelector('.round-note');
+  const reviewNoteFolds=async({w,S,R,list,panel,filter,row,other,without,prefix})=>{
+    const d=w.document,api=w.opcItemStars,{tap}=presser(w,d);
+    const click=node=>{const b=node.getBoundingClientRect();return tap({x:b.left+b.width/2,y:b.top+b.height/2},prefix==='phone'?'touch':'mouse');};
+    const collapse=panel.querySelector('[data-note-fold="collapse"]'),expand=panel.querySelector('[data-note-fold="expand"]');
+    await api.note(R[2].reply.star.key,('A long note, one line at a time.\n\n').repeat(70));
+    await until(()=>rowNote(row())?.textContent.includes('A long note'),prefix+' long note');
+    const nodes=[...list.children],postCount=S.posts.length,top=list.getBoundingClientRect().top,bodyHeight=rowNote(row()).getBoundingClientRect().height;
+    check(prefix+' folds: notes start open; a turn without a note has no visible stub',
+      noteFold(row()).open&&noteFold(other()).open&&bodyHeight>400&&noteFold(without()).getBoundingClientRect().height===0);
+    // Start well inside the long note, where its jump is off screen.
+    list.scrollTop+=rowNote(row()).getBoundingClientRect().top-top+250;
+    await sleep(30);
+    const before=list.scrollHeight;
+    click(collapse);
+    const stub=noteFold(row()).querySelector('summary'),jump=row().querySelector('.round-jump').getBoundingClientRect();
+    check(prefix+' folds: pinned Collapse all keeps this turn in view and each note takes only one line',
+      !noteFold(row()).open&&!noteFold(other()).open&&stub.getBoundingClientRect().height<=24&&
+      list.scrollHeight<before-400&&jump.bottom>top&&jump.top<list.getBoundingClientRect().bottom&&!panel.hidden&&
+      nodes.every((node,i)=>list.children[i]===node));
+    show(list,row());click(stub);
+    check(prefix+' folds: the note stub opens only its own note without a write or a jump',
+      noteFold(row()).open&&!noteFold(other()).open&&S.posts.length===postCount&&!panel.hidden);
+    filter.click();await sleep(25);
+    check(prefix+' folds: filter still removes non-favorites and rebuilt notes keep their own state',
+      filter.getAttribute('aria-pressed')==='true'&&!without()&&noteFold(row()).open&&!noteFold(other()).open);
+    filter.click();await sleep(25);
+    click(expand);
+    check(prefix+' folds: pinned Expand all restores all notes, not just the current one',
+      noteFold(row()).open&&noteFold(other()).open&&rowNote(row()).getBoundingClientRect().height===bodyHeight&&S.posts.length===postCount&&!panel.hidden);
+    await api.note(R[2].reply.star.key,'early note');
+  };
   // Handle ranges the page tinted inside an element (handle-links.js's one Highlight).
   const tinted=(w,el)=>{w.opcHandleLinks.flush();const h=w.CSS.highlights.get('opc-handle');return h?[...h].filter(r=>el.contains(r.startContainer)).length:0;};
   // D · success-only return to the rounds queue. Every new workflow ends with a full-view Note Save that MUST close it,
@@ -92,7 +125,7 @@
   const reviewWholeNotes=async({w,S,R,list,panel,host,filter,row,conversationRow,prefix,desktop=false})=>{
     const d=w.document,api=w.opcItemStars,target=R[34].reply,key=target.star.key,editor=()=>d.querySelector('.opc-note-editor'),big=()=>host.querySelector('.opc-stars-expanded');
     const text=line=>line?.querySelector('.opc-item-note-text')?.innerText.replace(/\n+$/,'') ?? null;
-    const shownNote=()=>{const line=row().querySelector(':scope > .round-note');return line&&!line.hidden?text(line):null;};
+    const shownNote=()=>{const line=rowNote(row());return line&&!line.hidden?text(line):null;};
     const type=value=>{const box=editor().querySelector('textarea');box.value=value;box.dispatchEvent(new w.Event('input',{bubbles:true}));};
     const edit=()=>{const note=big().querySelector('.opc-whole-note');(note&&!note.hidden?note.querySelector('.opc-item-note-edit'):big().querySelector('.opc-whole-note-add')).click();};
     const save=async()=>{editor().querySelector('.opc-note-save').click();await until(()=>!editor(),prefix+' note saved');};
@@ -169,8 +202,8 @@
           held.length=0;await open();const outlineCloses=closes;edit();type('um outline the round');
           editor().querySelector('.opc-note-ras').click();editor().querySelector('.opc-note-ras-refine').click();
           await until(()=>held.length,prefix+' outline refine');
-          const line=()=>row().querySelector(':scope > .round-note'),mark=()=>line()?.dataset.notePending || '',style=()=>line()?w.getComputedStyle(line()).outlineStyle:'';
-          const only=()=>[...list.querySelectorAll('[data-note-pending]')].every(n=>n.parentNode===row());
+          const line=()=>rowNote(row()),mark=()=>line()?.dataset.notePending || '',style=()=>line()?w.getComputedStyle(line()).outlineStyle:'';
+          const only=()=>[...list.querySelectorAll('[data-note-pending]')].every(n=>n.closest('li')===row());
           const pending=!editor()&&!!big()&&closes===outlineCloses&&mark()==='pending'&&style()==='dashed'&&only();
           filter.click();await sleep(30);filter.click();await sleep(30);
           const repainted=mark()==='pending'&&style()==='dashed'&&only();
@@ -198,7 +231,7 @@
     const open=async row=>{show(list,row);await sleep(30);const b=more(row);if(!isOpen(b))tap(centre(b),desktop?'mouse':'touch');await sleep(30);return isOpen(b);};
     const pick=async(row,label)=>{await open(row);const item=[...(panelOf(more(row))?.children || [])].find(x=>x.textContent===label);item?.click();await sleep(40);return !!item;};
     const closeMenus=()=>{for(const p of d.querySelectorAll('.opc-item-menu:popover-open'))p.hidePopover();};
-    const noteShown=row=>{const line=row.querySelector(':scope > .round-note');return !!line&&!line.hidden&&line.getBoundingClientRect().height>0;};
+    const noteShown=row=>{const line=rowNote(row);return !!line&&!line.hidden&&line.getBoundingClientRect().height>0;};
     const asked=[],realConfirm=w.confirm;let answer=false;w.confirm=text=>{asked.push(text);return answer;};
     const step=async(name,fn)=>{try{await fn();}catch(e){record(prefix+' G '+name+': '+(e.message || e),false);}finally{closeMenus();editor()?.querySelector('.opc-note-cancel')?.click();if(big())api.closeReader();await sleep(20);}};
     const word=n=>(desktop?'D':'P')+String(n).padStart(2,'0');
@@ -414,19 +447,23 @@
     el('view-chat').click();await sleep(30);
     });
     // ---- B · notes in the rounds list: the conversation's note line under a row's item, its ✎ and 📝 to the Edit Note window
+    await piece('phone folds',async()=>{
+      if(sheet.hidden)pill.click();await until(()=>!sheet.hidden&&li('P02')&&replies().length===40,'the sheet for note folds');
+      await reviewNoteFolds({w,S:PS,R:PR,list,panel:sheet,filter:el('rounds-starred'),row:()=>li('P02'),other:()=>li('P39'),without:()=>li('P36'),prefix:'phone'});
+    });
     await piece('phone B',async()=>{
     for(const n of el('messages').querySelectorAll('.m-flash'))n.classList.remove('m-flash');
     if(sheet.hidden)pill.click();await until(()=>!sheet.hidden&&li('P39')&&replies().length===40,'the sheet for notes');await sleep(40);
-    const r39=show(list,li('P39')),n39=r39.querySelector(':scope > .round-note'),m39=mine('P39'),add39=m39.querySelector(':scope > .round-note-add');
+    const r39=show(list,li('P39')),n39=rowNote(r39),m39=mine('P39'),add39=m39.querySelector(':scope > .round-note-add');
     check('phone B: a starred reply\'s note shows under its row, yellow, whole, as Markdown (a heading, a list, a link to a new tab), outside the jump, with its ✎ '+JSON.stringify({text:noteText(n39)}),
       shownNode(n39)&&n39.classList.contains('opc-item-note')&&!r39.querySelector('.round-jump').contains(n39)&&n39.getBoundingClientRect().top>=r39.querySelector('.round-jump').getBoundingClientRect().bottom-1&&
       n39.querySelector('.opc-item-note-text').dataset.rendering==='markdown'&&!!n39.querySelector('h1')&&n39.querySelectorAll('li').length===1&&n39.querySelector('a')?.getAttribute('target')==='_blank'&&
       w.getComputedStyle(n39).color==='rgb(255, 227, 163)'&&shownNode(n39.querySelector('.opc-item-note-edit')));
     check('phone B: a starred message with no note has its 📝 under its ★ and no note line; a row with nothing noted shows neither',
-      shownNode(add39)&&!shownNode(m39.querySelector(':scope > .round-note'))&&Math.abs(add39.getBoundingClientRect().left-m39.querySelector('.round-star').getBoundingClientRect().left)<=1&&
-      add39.getBoundingClientRect().top>=m39.querySelector('.round-star').getBoundingClientRect().bottom-1&&!shownNode(li('P36').querySelector(':scope > .round-note'))&&!shownNode(li('P36').querySelector(':scope > .round-note-add')));
+      shownNode(add39)&&!shownNode(rowNote(m39))&&Math.abs(add39.getBoundingClientRect().left-m39.querySelector('.round-star').getBoundingClientRect().left)<=1&&
+      add39.getBoundingClientRect().top>=m39.querySelector('.round-star').getBoundingClientRect().bottom-1&&!shownNode(rowNote(li('P36')))&&!shownNode(li('P36').querySelector(':scope > .round-note-add')));
     check('phone B: an unstarred message keeps its retained note in the list (☆, the note shown)',mine('P37').querySelector('.round-star').textContent==='☆'&&
-      noteText(mine('P37').querySelector(':scope > .round-note'))==='kept note on an unstarred message');
+      noteText(rowNote(mine('P37')))==='kept note on an unstarred message');
     // Taps on a note, its link or its ✎ never jump (the sheet stays, nothing flashed); a link opens in a new tab.
     const opened=[],realOpen=w.open;w.open=(...args)=>{opened.push(args);return null;};
     tap(at(w,n39,'first point'),'touch');await sleep(40);
@@ -436,13 +473,13 @@
     check('phone B: ✎ opens the Edit Note window on that note, over the sheet, never jumping',!!editor()&&editor().querySelector('textarea').value===NOTE39&&!sheet.hidden&&flashes()===0);
     const posts=PS.posts.length;typeNote('edited from the list');editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved');await sleep(40);
     check('phone B: Save posts that reply\'s note once and the row shows it at once; the sheet still open',
-      PS.posts.length===posts+1&&PS.posts.at(-1).key===PR[39].reply.star.key&&PS.posts.at(-1).text==='edited from the list'&&typeof PS.posts.at(-1).base==='string'&&typeof PS.posts.at(-1).operationId==='string'&&!('note' in PS.posts.at(-1))&&noteText(li('P39').querySelector(':scope > .round-note'))==='edited from the list'&&
+      PS.posts.length===posts+1&&PS.posts.at(-1).key===PR[39].reply.star.key&&PS.posts.at(-1).text==='edited from the list'&&typeof PS.posts.at(-1).base==='string'&&typeof PS.posts.at(-1).operationId==='string'&&!('note' in PS.posts.at(-1))&&noteText(rowNote(li('P39')))==='edited from the list'&&
       !sheet.hidden);
     add39.click();await sleep(30);
     check('phone B: 📝 opens the Edit Note window, empty, titled for Dan\'s message '+JSON.stringify(editor()?.querySelector('.opc-note-title')?.textContent),
       !!editor()&&editor().querySelector('textarea').value===''&&editor().querySelector('.opc-note-title').textContent==='📝 Note · 💬 You · P Manager'&&!sheet.hidden);
     typeNote('his message noted');editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved 📝');await sleep(40);
-    check('phone B: Save shows the note under his row and the 📝 leaves',PS.posts.at(-1).key===PR[39].you.star.key&&noteText(mine('P39').querySelector(':scope > .round-note'))==='his message noted'&&
+    check('phone B: Save shows the note under his row and the 📝 leaves',PS.posts.at(-1).key===PR[39].you.star.key&&noteText(rowNote(mine('P39')))==='his message noted'&&
       !shownNode(mine('P39').querySelector(':scope > .round-note-add')));
     const r36=show(list,li('P36')),s36=r36.querySelector('.round-star');await sleep(20);const x36=s36.getBoundingClientRect();
     s36.click();await until(()=>PS.stars[PR[36].reply.star.key],'P36 starred');await sleep(40);
@@ -459,8 +496,8 @@
     for(const n of el('messages').querySelectorAll('.m-flash'))n.classList.remove('m-flash');
     if(sheet.hidden)pill.click();await until(()=>!sheet.hidden&&li('P39')&&replies().length===40,'the sheet for note handles');
     await w.opcItemStars.note(PR[39].reply.star.key,'Picks up [ap:NOTE01], then QHUADB and 1edcc8a5.');
-    await until(()=>noteText(li('P39')?.querySelector(':scope > .round-note'))?.startsWith('Picks up'),'the note with handles');await sleep(120);
-    const n39=show(list,li('P39')).querySelector(':scope > .round-note'),jumps=()=>[...list.querySelectorAll('.round-jump')].reduce((s,b)=>s+tinted(w,b),0);await sleep(20);
+    await until(()=>noteText(rowNote(li('P39')))?.startsWith('Picks up'),'the note with handles');await sleep(120);
+    const n39=rowNote(show(list,li('P39'))),jumps=()=>[...list.querySelectorAll('.round-jump')].reduce((s,b)=>s+tinted(w,b),0);await sleep(20);
     check('phone H: the note\'s three handles are tinted, the rows\' previews still none '+JSON.stringify({note:tinted(w,n39),previews:jumps()}),
       n39.hasAttribute('data-opc-handles')&&tinted(w,n39)===3&&jumps()===0);
     phoneFixture.opened.length=0;
@@ -536,7 +573,7 @@
       shownNode(big().querySelector('.opc-whole-note-add')));
     big().querySelector('.opc-whole-note-add').click();await sleep(30);typeNote('noted in the reader');editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved in the reader');await sleep(40);
     record('phone C: 📝 → Save closes the full view and shows the note under the row in the list',!big()&&el('stars').hidden&&!sheet.hidden&&
-      noteText(li('P35').querySelector(':scope > .round-note'))==='noted in the reader');
+      noteText(rowNote(li('P35')))==='noted in the reader');
     big()?.querySelector('.opc-stars-expanded-close').click();await sleep(20);
     // Dan's own message reads whole too; a finger that moves (a scroll) opens nothing.
     const p39=await hold(show(list,mine('P39')));fire(p39,'pointerup','touch');await sleep(20);
@@ -651,9 +688,13 @@
     const dshown=node=>!!node&&!node.hidden&&node.getBoundingClientRect().height>0;
     const deditor=()=>dd.querySelector('.opc-note-editor'),dbig=()=>de('item-stars').querySelector('.opc-stars-expanded'),dreader=()=>dbig()?.querySelector('.opc-stars-reader');
     const press=(node,type)=>node.dispatchEvent(new dw.PointerEvent(type,{bubbles:true,cancelable:true,composed:true,isPrimary:true,pointerId:1,button:0,pointerType:'mouse'}));
+    await piece('desktop folds',async()=>{
+      if(dpanel.hidden)badge.click();await until(()=>!dpanel.hidden&&dli('D02')&&dreplies().length===40,'the panel for note folds');
+      await reviewNoteFolds({w:dw,S:DS,R:DR,list:dlist,panel:dpanel,filter:de('history-rounds-starred'),row:()=>dli('D02'),other:()=>dli('D39'),without:()=>dli('D36'),prefix:'desktop'});
+    });
     await piece('desktop B',async()=>{
     if(dpanel.hidden)badge.click();await until(()=>!dpanel.hidden&&dli('D39')&&dreplies().length===40,'desktop panel for notes');await sleep(40);
-    const d39=show(dlist,dli('D39')),dn39=d39.querySelector(':scope > .round-note');
+    const d39=show(dlist,dli('D39')),dn39=rowNote(d39);
     check('desktop B: the starred reply\'s note shows under its row as Markdown, outside the jump, with its ✎; Dan\'s starred message without one its 📝',
       dshown(dn39)&&dnoteText(dn39).includes('first point')&&!!dn39.querySelector('h1')&&!d39.querySelector('.round-jump').contains(dn39)&&dshown(dmine('D39').querySelector(':scope > .round-note-add')));
     dn39.querySelector('.opc-item-note-edit').click();await sleep(30);
@@ -661,15 +702,15 @@
     check('desktop B: ✎ opens the Edit Note window; a press in it is not outside the rounds panel',!!deditor()&&deditor().querySelector('textarea').value===NOTE39&&!dpanel.hidden);
     deditor().querySelector('textarea').value='desktop edit';deditor().querySelector('textarea').dispatchEvent(new dw.Event('input',{bubbles:true}));
     deditor().querySelector('.opc-note-save').click();await until(()=>!deditor(),'desktop saved');await sleep(40);
-    check('desktop B: Save repaints the row\'s note; the panel still open',DS.posts.at(-1).key===DR[39].reply.star.key&&dnoteText(dli('D39').querySelector(':scope > .round-note'))==='desktop edit'&&!dpanel.hidden);
+    check('desktop B: Save repaints the row\'s note; the panel still open',DS.posts.at(-1).key===DR[39].reply.star.key&&dnoteText(rowNote(dli('D39')))==='desktop edit'&&!dpanel.hidden);
     });
     // ---- H · a handle in a row's note is live, as on the phone: a click opens View and never jumps, a right-click its menu.
     await piece('desktop H',async()=>{
     deditor()?.querySelector('.opc-note-cancel')?.click();
     if(dpanel.hidden)badge.click();await until(()=>!dpanel.hidden&&dli('D39')&&dreplies().length===40,'desktop panel for note handles');
     await dw.opcItemStars.note(DR[39].reply.star.key,'Picks up [ap:NOTE01], then 1edcc8a5.');
-    await until(()=>dnoteText(dli('D39')?.querySelector(':scope > .round-note'))?.startsWith('Picks up'),'the desktop note with handles');await sleep(120);
-    const dn39=show(dlist,dli('D39')).querySelector(':scope > .round-note'),flashed=()=>de('history-events').querySelectorAll('.reveal-flash').length;await sleep(20);
+    await until(()=>dnoteText(rowNote(dli('D39')))?.startsWith('Picks up'),'the desktop note with handles');await sleep(120);
+    const dn39=rowNote(show(dlist,dli('D39'))),flashed=()=>de('history-events').querySelectorAll('.reveal-flash').length;await sleep(20);
     for(const n of de('history-events').querySelectorAll('.reveal-flash'))n.classList.remove('reveal-flash');
     check('desktop H: the note\'s handles are tinted, the rows\' previews still none',tinted(dw,dn39)===2&&[...dlist.querySelectorAll('.round-jump')].every(b=>tinted(dw,b)===0));
     deskFixture.opened.length=0;
@@ -738,10 +779,14 @@
       if(dpanel.hidden){badge.click();await sleep(60);}
       const fills=async(label,frame,hide,column,wide)=>{
         desk.style.width=frame+'px';root.classList.toggle('hide-sidebar',hide);main.style.setProperty('--side-width','75%');await sleep(40);
-        const p=box(pane),b=box(dpanel),pill=box(badge),inside=[de('history-rounds-close'),de('history-rounds-latest')].every(n=>{const r=box(n);return r.left>=b.left&&r.right<=b.right&&r.top>=b.top&&r.bottom<=b.bottom;});
+        const p=box(pane),b=box(dpanel),pill=box(badge),actions=dpanel.querySelector('.round-note-actions');
+        const inside=[de('history-rounds-close'),de('history-rounds-latest'),...actions.children].every(n=>{const r=box(n);return r.left>=b.left&&r.right<=b.right&&r.top>=b.top&&r.bottom<=b.bottom;});
         const margin=Math.min(b.left-p.left,p.right-b.right,b.top-p.top),hit=dd.elementFromPoint(pill.left+pill.width/2,pill.top+pill.height/2);
-        check('desktop F: at a '+label+' column the open panel fills most of the pane, the pill clear below it '+[p.width,p.height,b.width,b.height].map(Math.round),
-          column(p.width)&&b.width/p.width>=wide&&b.height/p.height>=.85&&margin>=10&&b.bottom<=pill.top&&hit===badge&&inside&&dlist.clientHeight/b.height>=.75);
+        // Preserve the old minimum list share after accounting for the new pinned row, not arbitrary extra panel chrome.
+        const toolbar=box(actions).height,room=b.height-toolbar-parseFloat(dw.getComputedStyle(dpanel).rowGap);
+        check('desktop F: at a '+label+' column the open panel fills most of the pane, the pill clear below it '+
+          JSON.stringify({pane:p.width,panel:b.width,list:dlist.clientHeight,toolbar,room,inside,pillHit:hit===badge}),
+          column(p.width)&&b.width/p.width>=wide&&b.height/p.height>=.85&&margin>=10&&b.bottom<=pill.top&&hit===badge&&inside&&toolbar<=30&&dlist.clientHeight/room>=.75);
         return p;
       };
       await fills('very wide',1800,true,w=>w>=1600,.95);

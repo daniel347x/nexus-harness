@@ -562,15 +562,46 @@
     else if (box.width !== width) { box.width = width; box.dataset.clip = 'whole'; measure.push(box); }
   }
   // @beacon[
+  //   id=opc-pane@roundNoteFolds,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=Owns note disclosure for one Rounds list: the bulk default and per-item overrides live only in this page. The pinned buttons update mounted notes without repainting rows or changing filters and keep the first visible turn in view as heights change.,
+  // ]
+  function roundNoteFolds(list) {
+    if (list.roundNoteFolds) return list.roundNoteFolds;
+    const actions = list.parentElement?.querySelector?.('.round-note-actions');
+    if (!actions) return null;
+    const folds = list.roundNoteFolds = {actions, open: true, overrides: new Map(), onLayout: null};
+    for (const button of actions.querySelectorAll('[data-note-fold]')) button.addEventListener('click', () => {
+      const top = list.getBoundingClientRect().top;
+      const anchor = [...list.children].find(row => row.getBoundingClientRect().bottom > top);
+      const y = anchor?.getBoundingClientRect().top;
+      folds.open = button.dataset.noteFold === 'expand';
+      folds.overrides.clear();
+      for (const row of list.children) if (row.noteFold) row.noteFold.open = folds.open;
+      if (anchor) {
+        const box = anchor.getBoundingClientRect();
+        // If the viewport began deep inside a note that is now gone, show the note's turn instead.
+        const target = y + box.height <= top ? top : y;
+        const move = Math.round(box.top - target);
+        if (move) list.scrollTop += move;
+      }
+      folds.onLayout?.();
+    });
+    return folds;
+  }
+  // @beacon[
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-    //   comment=The shared desktop/phone rounds list: one keyed row per assistant text message and each user message once, with existing stars notes menus read dots and whole-message reads. Cosmetic message read/star attributes use those same marks, never notes. Filtering retains unread entries; in-place paints keep list position and last-opened markers. Controls are siblings of the jump; only note handles open View. No request or conversation scroll of its own.,
+  //   comment=The shared desktop and phone Rounds list: one keyed row per assistant text message and each user message once, with stars, notes, menus, read dots and whole-message reads. Note disclosures use the page's bulk default and keyed overrides across repaints and filters. Filtering retains unread entries; in-place paints keep list position and last-opened markers. Controls are siblings of the jump; only note handles open View. No request or conversation scroll of its own.,
   // ]
-  function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null}) {
+  function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null}) {
     const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.key, li]));
     const store = stars?.store?.available ? stars.store : null, only = !!(store && stars.only), marks = reads?.available ? reads : null;
     const notes = !!store && typeof store.noteLine === 'function' && typeof store.noteButton === 'function', menus = !!store && typeof store.itemMenu === 'function';
+    const folds = notes ? roundNoteFolds(list) : list.roundNoteFolds;
+    if (folds) { folds.actions.hidden = !notes; folds.onLayout = onNoteLayout; }
     const press = wireHold(list); press.open = typeof hold === 'function' ? li => hold({round: li.dataset.round, message: li.message, item: li.whole, what: li.what, li}) : null;
     const listed = s.rounds.map(entry => ({id: entry.id, info: entry.info, read: entry.read,
       state: entry.id === s.first ? 'first' : entry.read === false ? 'unread' : 'read'}));
@@ -674,9 +705,26 @@
           li.noteAdd = store.noteButton(() => li.noteItem, () => li.noteHint, 'opc-item-note-add round-note-add');
           li.noteLine = store.noteLine(() => li.noteItem, () => li.noteHint, 'round-note');
           li.noteLine.setAttribute('data-opc-handles', '');
-          li.append(li.noteAdd, li.noteLine);
+          li.append(li.noteAdd);
+          if (folds) {
+            const fold = li.noteFold = doc.createElement('details'), stub = doc.createElement('summary');
+            fold.className = 'round-note-fold';
+            stub.textContent = 'Note';
+            stub.addEventListener('click', event => {
+              event.preventDefault();
+              const key = li.noteItem.key, open = !fold.open;
+              if (open === folds.open) folds.overrides.delete(key); else folds.overrides.set(key, open);
+              fold.open = open;
+              folds.onLayout?.();
+            });
+            fold.append(stub, li.noteLine); li.append(fold);
+          } else li.append(li.noteLine);
         } else { store.paintNote?.(li.noteAdd); store.paintNote?.(li.noteLine); }
-      } else if (li.noteLine) { li.noteAdd.remove(); li.noteLine.remove(); li.noteAdd = li.noteLine = null; }
+        if (li.noteFold) li.noteFold.open = folds.overrides.get(item.key) ?? folds.open;
+      } else if (li.noteLine) {
+        li.noteAdd.remove(); (li.noteFold || li.noteLine).remove();
+        li.noteAdd = li.noteLine = li.noteFold = null;
+      }
       // The row's ⋯ (item-stars.js itemMenu): the ★ list's own entry menu for this row's item, at the jump's top right, a
       // sibling never inside it (a press on it is never the row's hold or jump): its note, its star (the ☆'s own toggle,
       // never asked: one conversation's view), ↩ Reply, Copy, ⤢ Large view (this row's own press-and-hold reader) and

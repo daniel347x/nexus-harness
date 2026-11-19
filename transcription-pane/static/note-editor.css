@@ -19,6 +19,16 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-version-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 4px; font: inherit; }
 .opc-note-versions-status { margin: 0 0 6px; font-size: 12.5px; color: var(--text-dim, #8b93a1); }
 .opc-item-note[data-versions-only]::before { content: none; }
+
+/* The Rounds note buttons sit outside the scrolling list on both hosts. Only a visible note gets a stub. */
+.round-note-actions { flex: none; display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.round-note-actions[hidden] { display: none; }
+.round-note-actions button { flex: 1; white-space: nowrap; color: #ffe3a3; }
+.round-note-fold:not(:has(> .round-note:not([hidden]))) { display: none; }
+.round-note-fold > summary { padding: 0 5px; border-radius: 4px; background: rgba(255, 215, 94, .09); color: #ffe3a3;
+  cursor: pointer; font-size: 12px; line-height: 18px; user-select: none; }
+.round-note-fold > .round-note { padding: 4px 5px 0; }
+.round-note-fold > .round-note::before { content: none; }
 .opc-note-where, .opc-note-restored { flex: none; margin: 0; font-size: 12.5px; color: var(--text-dim, #8b93a1); overflow-wrap: anywhere; }
 .opc-note-restored { color: #e9c479; }
 /* The note's own yellow, as it reads on the row and in the ★ list. 16px or more, so iOS never zooms into it. */
