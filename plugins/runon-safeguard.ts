@@ -11,7 +11,7 @@ export const CLEANUP_ENABLED = true   // Ordinary Sol whole-field repair of a de
 const REPOSITORY = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion"
 const VOCABULARY = join(homedir(), ".local/share/opencode-companion/runon-vocabulary.json")
 const ALERT_PARENT = "[ap:ELHX6D]"
-export const CLEANUP_MODEL = { providerID: "openai", id: "gpt-6.1-sol", effort: "xhigh" }
+export const CLEANUP_MODEL = { providerID: "openai", id: "gpt-6.2-sol", effort: "xhigh" }
 // The flagged write waits for its repair (measured median about 3.5 minutes on dense
 // real fields, slowest 7.6). Past this the original lands unchanged, once.
 const CLEANUP_DEADLINE_MS = 900_000

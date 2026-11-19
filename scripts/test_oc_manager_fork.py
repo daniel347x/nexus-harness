@@ -492,7 +492,7 @@ def test_kimi_manager_fork_gates_once_before_claim_or_allocation_without_excludi
     assert not native["events"] and not native["receipts"]
     assert not (claims_file(native, tmp_path) or {}).get(CALL)
     text = capsys.readouterr().out
-    assert ME in text and "limit 4" in text and "sol61-max" in text
+    assert ME in text and "limit 4" in text and "sol62-max" in text
 
 
 def test_unknown_kimi_manager_fork_count_warns_once_and_starts(native, tmp_path, monkeypatch, capsys):

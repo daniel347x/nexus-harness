@@ -351,21 +351,36 @@ schedule. Thinking-level cohorts are observational, not controlled comparisons.
 
 Other providers' public token-class list prices are stored as **dollar proxies**,
 not subscription bills. Catalog prices come from the local OpenCode model catalog;
-a `LIST_PRICES` row in `scripts/usage_db_prices.py` (Kimi, Go DeepSeek, exact
+a `LIST_PRICES` row in `scripts/usage_db_prices.py` (GPT-6.2 Sol/Astra, Kimi, Go DeepSeek, exact
 OpenRouter DeepSeek `-1017`, and Claude Haiku/Sonnet 5.5 today) wins over it, which is where a new subscription's published prices go when the
 catalog lacks the model or prices the plan route at $0 (docs/subscription-providers.md).
 OpenCode Go's DeepSeek calls made in DeepSeek's peak (01:00–04:00 and 06:00–10:00 UTC on
 weekdays) are priced at double the stored off-peak row.
 They also drive the registry's `ledger` estimate for plans with no usage endpoint;
 the quota sampler never stores a ledger reading as a meter reading. The proxy omits the API
-long-context surcharge for subscription comparisons. Claude's default cache-write
-TTL price may understate a one-hour write; GPT priority uses the supplied 2.5×
-subscription-use approximation. Neither assumption is a fitted quota formula.
+long-context surcharge for older subscription comparisons. GPT-6.2 API-equivalent prices include the published
+long-context schedule; that does not assert a subscription surcharge. Claude's default cache-write
+TTL price may understate a one-hour write; older GPT priority uses the supplied 2.5×
+subscription-use approximation. GPT-6.2 Fast uses the published 2× API multiplier, not a measured subscription
+multiplier. Neither assumption is a fitted quota formula.
 These proxies are not invoices: `source_cost_usd` retains the charge recorded by
 OpenCode, and OpenRouter seat rates use that charge. An advertised model listing
 can differ from the endpoint that served the call. Catalog `prices.observed_at`
 is the local seed time, not a fresh vendor verification; reviewed overrides name
 their review date in `source`.
+
+GPT-6.2 Standard API USD per million tokens, from [OpenAI pricing](https://developers.openai.com/api/docs/pricing)
+(reviewed 2026-11-19):
+
+| Model | Input ≤272K | Cached input ≤272K | Output ≤272K | Input >272K | Cached input >272K | Output >272K |
+|---|---:|---:|---:|---:|---:|---:|
+| GPT-6.2 Sol | 2 | 0.10 | 10 | 4 | 0.20 | 15 |
+| GPT-6.2 Astra | 8 | 0.40 | 40 | 16 | 0.80 | 60 |
+
+Thirty-minute cache writes cost $2.50 / $5 for Sol and $10 / $20 for Astra, short / long; 12-hour writes cost twice
+those rates. Fast API doubles every rate. Current GPT-6.1 Sol prices match 6.2 Sol, including cache reads;
+the $0.20 / $0.40 cache comparison is GPT-6 Sol, not GPT-6.1 Sol. The allocator bootstrap carries both schedules
+and applies them to observed short/long token mixes; new-model point estimates remain unmeasured priors.
 
 ## Meter calibration
 

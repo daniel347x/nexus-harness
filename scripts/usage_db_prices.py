@@ -19,6 +19,16 @@ from allocator_providers import load_provider_data
 
 GLM = {"glm-5.3": (6.9, 1.7, 24.0), "glm-5.3-flash": (2.3, 0.56, 8.0)}
 FAST_MULTIPLIER = 2.5  # Subscription-use proxy, not a published token weighting.
+GPT62_FAST_MULTIPLIER = 2.0  # Published API Fast price, not a measured subscription-point multiplier.
+GPT62_SOURCE = ("https://developers.openai.com/api/docs/pricing; "
+                "https://developers.openai.com/api/docs/models/gpt-6.2-sol; "
+                "https://developers.openai.com/api/docs/models/gpt-6.2-astra "
+                "(reviewed 2026-11-19; Standard, 30-minute cache write; above 272K input all input/cache "
+                "rates double and output is 1.5 times; Fast API is 2 times, subscription points unmeasured)")
+GPT62_PRICES = {
+    "gpt-6.2-sol": {"input": 2.0, "cache_read": 0.10, "cache_write": 2.5, "output": 10.0},
+    "gpt-6.2-astra": {"input": 8.0, "cache_read": 0.40, "cache_write": 10.0, "output": 40.0},
+}
 KIMI_SOURCE = "https://platform.kimi.ai/docs/pricing/chat; https://www.kimi.ai/resources/kimi-k3-1-pro-pricing"
 GO_SOURCE = ("https://opencode.ai/docs/console/go/ (off-peak; double during DeepSeek's peak, 01:00-04:00 and "
              "06:00-10:00 UTC on weekdays, applied per call by price_calls)")
@@ -68,6 +78,15 @@ LIST_PRICES = {
     ("anthropic", "claude-fable-5-2"): (
         {"input": 8, "cache_read": 0.2, "cache_write": 10, "output": 40}, FABLE_52_SOURCE),
 }
+for _model, _short in GPT62_PRICES.items():
+    _cost = {**_short, "tiers": [{"tier": {"type": "context", "size": 272000},
+                                 **{key: value * (1.5 if key == "output" else 2)
+                                    for key, value in _short.items()}}]}
+    LIST_PRICES[("openai", _model)] = (_cost, GPT62_SOURCE)
+    LIST_PRICES[("openrouter", "openai/" + _model)] = (_cost, GPT62_SOURCE)
+    if _model.endswith("-sol"):
+        LIST_PRICES[("openai", _model + "-fast")] = (
+            {**_cost, "priority_multiplier": GPT62_FAST_MULTIPLIER}, GPT62_SOURCE)
 
 
 # The peak clocks, read from the one provider data file (config/allocator-providers.json, through
@@ -342,10 +361,33 @@ def glm_cost(row, model="glm-5.3-flash", peak=True):
 
 
 # @beacon[
+#   id=usage-db-prices@gpt62_cost,
+#   slice_labels=opc-basic,opc-allocator,
+#   kind=ast,
+#   comment=One GPT-6.2 API-price calculation for the ledger and allocator priors including cached input long context and priority; returns no price for another provider or model and claims no subscription weighting.,
+# ]
+def gpt62_cost(provider, model, tokens, *, priority=False):
+    """Published API-equivalent dollars for these tokens; None outside the two GPT-6.2 routes."""
+    if provider not in ("openai", "openrouter"):
+        return None
+    base = str(model).removeprefix("openai/").removesuffix("-fast")
+    rates = GPT62_PRICES.get(base)
+    if rates is None:
+        return None
+    long = sum(tokens.get(k) or 0 for k in ("input_uncached", "cache_read", "cache_write")) > 272000
+    total = sum((tokens.get(token) or 0) * rates[key] * ((1.5 if key == "output" else 2) if long else 1)
+                for token, key in (("input_uncached", "input"), ("cache_read", "cache_read"),
+                                   ("cache_write", "cache_write"), ("output", "output"), ("reasoning", "output")))
+    if provider == "openai" and (priority or str(model).endswith("-fast")):
+        total *= GPT62_FAST_MULTIPLIER
+    return total / 1e6
+
+
+# @beacon[
 #   id=usage-db-prices@seed_prices,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Stores sourced GLM peak and off-peak rates plus public API list prices with LIST_PRICES winning; reads the shared OpenCode v2 catalog with actual source provenance and warned fallbacks and never fabricates a zero-dollar subscription price.,
+#   comment=Stores sourced GLM and public API prices with explicit overrides winning including GPT-6.2 cached input and long-context tiers; catalog fallbacks retain provenance and subscription routes never become zero-dollar list prices.,
 # ]
 def seed_prices(db, catalog=None):
     """Seed published rates from the shared catalog and explicit overrides, retaining the catalog's actual source."""
@@ -399,7 +441,7 @@ def seed_prices(db, catalog=None):
 #   id=usage-db-prices@price_calls,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Prices actual GLM credits and Go list dollars at call time using the provider data's peak days hours and billing multipliers; retains the explicit GPT priority proxy and public no-long-context API prices.,
+#   comment=Prices GLM and Go by their native clocks and GPT-6.2 at published API rates including long-context cache reads and Fast at two times; older GPT calls retain their existing no-long-context subscription yardstick and priority proxy.,
 # ]
 def price_calls(db):
     db.create_function("usage_peak", 1, is_peak, deterministic=True)
@@ -414,10 +456,14 @@ def price_calls(db):
         rates.setdefault((p["provider"], p["model"]), {})[p["token_class"]] = p["rate"] / p["per_tokens"]
     updates = []
     for row in db.execute("SELECT * FROM calls WHERE usage_known=1"):
+        values = dict(row)
+        published = gpt62_cost(row["provider"], row["model"], values, priority=row["service_tier"] == "priority")
+        if published is not None:
+            updates.append((published, row["id"]))
+            continue
         price = rates.get((row["provider"], row["model"]))
         if not price:
             continue
-        values = dict(row)
         if any(values.get(k) and k not in price for k in ("input_uncached", "cache_read", "cache_write", "output", "reasoning")):
             continue
         total = sum((values.get(k) or 0) * rate for k, rate in price.items())

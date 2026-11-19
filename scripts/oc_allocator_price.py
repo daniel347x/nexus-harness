@@ -250,7 +250,7 @@ def _multiplier(program, window, context):
 #   id=oc-allocator-price@list_rate,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prices missing cells from target-native schedules before dollar aliases; documentation maintainers may borrow the observed prose worker profile and every cache or profile substitution stays visible.,
+#   comment=Prices missing cells from native schedules before dollar aliases including GPT-6.2 context-banded cached input from observed profiles; borrowed profiles and unknown context or subscription multipliers stay explicit.,
 # ]
 def _list_rate(seat, role, ladder, window, context):
     """Prefer native schedules and name approved profile or cache substitutions."""
@@ -259,15 +259,18 @@ def _list_rate(seat, role, ladder, window, context):
     listing = (context.get("list_prices") or {}).get(seat) or {}
     profiles = context.get("tokens_per_hour") or bootstrap.get("tokens_per_hour", {})
     tokens = profiles.get(role) or profiles.get(_role(role))
+    profile_key = role if profiles.get(role) else _role(role)
     substitutions = []
     if not tokens and _role(role) == "documentation maintainer":
         tokens = profiles.get("prose worker") or profiles.get("block:implementers")
         if tokens:
+            profile_key = "prose worker" if profiles.get("prose worker") else "block:implementers"
             substitutions.append("profile borrowed from the prose worker block "
                                  "(documentation maintainer has no profile of its own)")
     if not tokens and bootstrap:
         from allocator_telemetry import _block
         tokens = profiles.get("block:" + _block(_role(role)))
+        profile_key = "block:" + _block(_role(role))
     if not listing:
         providers = bootstrap.get("providers", {})
         candidates = providers.get(window["account"], providers.get(window["pool"], []))
@@ -277,6 +280,29 @@ def _list_rate(seat, role, ladder, window, context):
         listing = next((item for item in listings if item.get(window["unit"])), {})
         if not listing and window["unit"] == "points":
             listing = next((item for item in listings if item.get("usd")), {})
+    context_profiles = (context.get("tokens_per_hour_by_context") or
+                        (bootstrap.get("tokens_per_hour_by_context", {})
+                         if not context.get("tokens_per_hour") else {})).get(profile_key)
+    use_api_tiers = listing.get("usd_tiers") and (
+        window["unit"] == "usd" or (window["unit"] == "points" and not listing.get("points")))
+    if use_api_tiers and context_profiles:
+        factor = (1 if window["unit"] == "usd" else
+                  bootstrap.get("usd_to_native", {}).get(window["account"], {}).get("factor"))
+        if factor:
+            total = 0.0
+            for profile in context_profiles:
+                prices = dict(listing.get("usd", {}))
+                for tier in listing["usd_tiers"]:
+                    if profile["context_min"] >= tier["context_min"]:
+                        prices.update(tier["rates"])
+                if not all(key in prices for key, value in profile["tokens"].items() if value):
+                    return None, []
+                total += sum(value * prices.get(key, 0) for key, value in profile["tokens"].items())
+            substitutions.append("published short and long API cache rates applied to the observed context mix; "
+                                 "subscription-point conversion is a prior, not a measured new-model multiplier")
+            return total * factor, substitutions
+    if use_api_tiers and not context_profiles:
+        substitutions.append("context mix unavailable; short API schedule used as an unmeasured prior")
     native = dict(listing.get(window["unit"]) or {})
     if not native and window["unit"] == "points":
         factor = bootstrap.get("usd_to_native", {}).get(window["account"], {}).get("factor")

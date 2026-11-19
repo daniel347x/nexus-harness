@@ -61,6 +61,61 @@
         "chunkTimeout": 3600000
       },
       "models": {
+        "gpt-6.2-sol": {
+          "name": "GPT-6.2 Sol",
+          "modelID": "gpt-6.2-sol",
+          "family": "gpt-sol",
+          "releaseDate": "2026-11-17",
+          "package": "@opencode/ai/providers/openai/responses",
+          "compatibility": { "supportsEffortUpdates": false },
+          "capabilities": {
+            "tools": true,
+            "freeform": ["text", "lark", "regex"],
+            "input": ["text", "image"],
+            "output": ["text"],
+            "temperature": false,
+            "reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh", "max"] }
+          },
+          "limit": { "context": 872000, "input": 872000, "output": 128000 },
+          "cost": []
+        },
+        "gpt-6.2-sol-fast": {
+          "name": "GPT-6.2 Sol Fast",
+          "modelID": "gpt-6.2-sol",
+          "family": "gpt-sol",
+          "releaseDate": "2026-11-17",
+          "package": "@opencode/ai/providers/openai/responses",
+          "compatibility": { "supportsEffortUpdates": false },
+          "body": { "service_tier": "priority" },
+          "capabilities": {
+            "tools": true,
+            "freeform": ["text", "lark", "regex"],
+            "input": ["text", "image"],
+            "output": ["text"],
+            "temperature": false,
+            "reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh", "max"] }
+          },
+          "limit": { "context": 872000, "input": 872000, "output": 128000 },
+          "cost": []
+        },
+        "gpt-6.2-astra": {
+          "name": "GPT-6.2 Astra",
+          "modelID": "gpt-6.2-astra",
+          "family": "gpt-astra",
+          "releaseDate": "2026-11-17",
+          "package": "@opencode/ai/providers/openai/responses",
+          "compatibility": { "supportsEffortUpdates": false },
+          "capabilities": {
+            "tools": true,
+            "freeform": ["text", "lark", "regex"],
+            "input": ["text", "image"],
+            "output": ["text"],
+            "temperature": false,
+            "reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh", "max"] }
+          },
+          "limit": { "context": 872000, "input": 872000, "output": 128000 },
+          "cost": []
+        },
         "gpt-6.1-sol": { "limit": { "context": 872000, "input": 872000, "output": 128000 } },
         "gpt-6.1-sol-fast": { "limit": { "context": 872000, "input": 872000, "output": 128000 } },
         "gpt-6-astra": { "limit": { "context": 872000, "input": 872000, "output": 128000 } },

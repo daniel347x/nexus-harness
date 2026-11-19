@@ -402,6 +402,9 @@ RATE_MODEL_AGENTS = {
     ("anthropic", "claude-opus-5-5"): "opus55",
     ("openai", "gpt-6.1-sol"): "sol61",
     ("openai", "gpt-6.1-sol-fast"): "sol61-fast",
+    ("openai", "gpt-6.2-sol"): "sol62",
+    ("openai", "gpt-6.2-sol-fast"): "sol62-fast",
+    ("openai", "gpt-6.2-astra"): "astra62",
     ("xai", "grok-4.7"): "grok47sub",
     ("zai-coding-plan", "glm-5.3"): "glm53sub",
     ("zai-coding-plan", "glm-5.3-flash"): "glm53sub-flash",
@@ -465,7 +468,7 @@ def _rate_agent(session, calls):
         return "unknown"
     if provider == "xai" and model == "grok-4.7" and level == "xhigh":
         return "grok47"
-    if level == "high" and base in ("opus55", "sol61"):
+    if level == "high" and base in ("opus55", "sol61", "sol62", "astra62"):
         return base
     return base + "-" + level
 

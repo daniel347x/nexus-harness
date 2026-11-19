@@ -386,6 +386,11 @@ def _fallback(db, cell, rate_rows, runs, fits, until):
                     if hours and rates and all(not v or k in rates for k, v in profile.items()) else None)
 
         values["api_usd"] = price("usd", "standard")
+        from usage_db_prices import gpt62_cost
+        published = [(gpt62_cost(cell["provider"], cell["model"], c), _weight(c["timestamp"], until))
+                     for r in complete for c in r["members"]]
+        if hours and published and all(value is not None for value, _ in published):
+            values["api_usd"] = sum(value * weight for value, weight in published) / hours
         if unit == "usd":
             values["pool_units"] = values["api_usd"]
         elif unit == "credits":
@@ -414,13 +419,15 @@ def _fallback(db, cell, rate_rows, runs, fits, until):
 #   id=allocator-telemetry@pricing_bootstrap,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Captures list prices and observed role or block token profiles on the same read-only snapshot; unused catalog models can be priced without seeding the ledger and native conversions retain their account identity.,
+#   comment=Captures list prices and observed role or block token profiles on one read-only snapshot including GPT-6.2 short and long cached-input schedules and context mixes; unused models need no ledger seed and native conversions retain account identity.,
 # ]
 def pricing_bootstrap(db, runs, fits, until, *, catalog=None):
     """Inputs for unmeasured native rates, not a second measured-rate estimator.
 
     The local catalog covers admitted models with no calls or seeded price row.
-    Ledger prices override it. Token profiles use complete observed runs only;
+    Ledger prices override it. Explicit GPT-6.2 schedules include cached input
+    in both context bands; profiles keep those bands without inventing a token rate.
+    Token profiles use complete observed runs only;
     no invented token rate, account assignment or database write is made.
     """
     catalog = catalog or Path.home() / ".cache/opencode/models.json"
@@ -442,15 +449,25 @@ def pricing_bootstrap(db, runs, fits, until, *, catalog=None):
                 "usd": {token: cost[key] / 1e6 for token, key in mapping.items()
                         if cost.get(key) is not None}}
     for (provider, model), (cost, _source) in LIST_PRICES.items():
+        multiplier = cost.get("priority_multiplier", 1)
         listings.setdefault(provider, {})[model] = {
-            "usd": {token: cost[key] / 1e6 for token, key in mapping.items()
-                    if cost.get(key) is not None}}
+            "usd": {token: cost[key] * multiplier / 1e6 for token, key in mapping.items()
+                     if cost.get(key) is not None}}
+        if cost.get("tiers"):
+            listings[provider][model]["usd_tiers"] = [
+                {"context_min": tier["tier"]["size"],
+                 "rates": {token: tier[key] * multiplier / 1e6 for token, key in mapping.items()
+                           if tier.get(key) is not None}}
+                for tier in cost["tiers"]]
+            listings[provider][model]["source"] = _source
     for row in db.execute("SELECT * FROM prices WHERE context_min=0"):
         unit = row["unit"].lower()
         period = ("peak" if is_peak(until) else "off-peak") if unit == "credits" else "standard"
         if row["period"] == period and row["per_tokens"]:
+            explicit = LIST_PRICES.get((row["provider"], row["model"]), ({}, ""))[0]
+            multiplier = explicit.get("priority_multiplier", 1) if unit == "usd" else 1
             listings.setdefault(row["provider"], {}).setdefault(row["model"], {}).setdefault(
-                unit, {})[row["token_class"]] = row["rate"] / row["per_tokens"]
+                unit, {})[row["token_class"]] = row["rate"] * multiplier / row["per_tokens"]
     for provider, by_model in listings.items():
         pool, _ = _pool(provider, None, ledgers=ledgers)
         targets = set(ledgers.get(provider, {}).values()) or {pool.partition(":")[0]}
@@ -468,14 +485,23 @@ def pricing_bootstrap(db, runs, fits, until, *, catalog=None):
             block = _block(role)
             if block != "unknown":
                 groups["block:" + block].append(run)
-    profiles = {}
+    profiles, context_profiles = {}, {}
     for role, members in groups.items():
         hours = sum(r["weighted_seat_hours"] for r in members)
         if hours:
             profiles[role] = {token: sum((c[token] or 0) * _weight(c["timestamp"], until)
-                                       for r in members for c in r["members"]) / hours
-                              for token in TOKEN_CLASSES}
+                                        for r in members for c in r["members"]) / hours
+                               for token in TOKEN_CLASSES}
+            context_profiles[role] = [
+                {"context_min": minimum,
+                 "tokens": {token: sum((c[token] or 0) * _weight(c["timestamp"], until)
+                                       for r in members for c in r["members"]
+                                       if (sum(c[k] or 0 for k in ("input_uncached", "cache_read", "cache_write"))
+                                           > 272000) == bool(minimum)) / hours
+                            for token in TOKEN_CLASSES}}
+                for minimum in (0, 272000)]
     return {"list_prices": listings, "providers": providers, "tokens_per_hour": profiles,
+            "tokens_per_hour_by_context": context_profiles,
             "usd_to_native": {f"{_pool(provider, account, ledgers=ledgers)[0]}": {
                 "factor": fit["points_per_api_proxy_usd"], "window": fit.get("window")}
                 for (provider, account), fit in fits.items()

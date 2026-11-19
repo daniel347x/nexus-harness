@@ -76,9 +76,9 @@ from oc_common import (QUICK_PAGE, Workflowy, ap_core, load_config, normalize_se
 
 ROOT_TAGS = ["prog-root", "sift-programs--expand", "sift-sessions--suppress", "curated--suppress", "meta-meta--suppress"]
 ROUTES = ("fork", "fresh", "scouted")
-SOL_MODELS = {"standard": "openai/gpt-6.1-sol", "fast": "openai/gpt-6.1-sol-fast"}
+SOL_MODELS = {"standard": "openai/gpt-6.2-sol", "fast": "openai/gpt-6.2-sol-fast"}
 # The Conductor defaults to Claude (it reliably stays awake in a background wait); a Sol Conductor is opt-in.
-DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = "anthropic/claude-opus-5-5", "xhigh", "quick-sol61-fast-xhigh"
+DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = "anthropic/claude-opus-5-5", "xhigh", "quick-sol62-fast-xhigh"
 SOL_CONDUCTOR_VARIANT = "xhigh"
 RULE = "=" * 96
 
@@ -90,7 +90,7 @@ RULE = "=" * 96
 #   id=oc-quick@select_models,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve independent quick-program speed and thinking flags to persisted worker agents and a Conductor model; omitted selectors retain launcher fallbacks (Claude Opus 5.5 xhigh and a Sol Fast xhigh worker), not a GPT speed policy; reject competing selectors, never alter fork inheritance.,
+#   comment=Resolve independent quick-program speed and thinking flags to persisted worker agents and a Conductor model; omitted selectors use Claude Opus 5.5 xhigh and GPT-6.2 Sol Fast xhigh while explicit old agents and fork inheritance stay unchanged.,
 # ]
 def select_models(*, worker=None, worker_speed=None, worker_thinking=None, model=None,
                   conductor_speed=None, variant=None) -> tuple[str, str, str]:
@@ -109,7 +109,7 @@ def select_models(*, worker=None, worker_speed=None, worker_thinking=None, model
     for level in (worker_thinking, variant):
         if level is not None and level not in oc_seat.VARIANTS:
             raise ValueError(f"unsupported thinking level: {level}")
-    worker = worker or f"quick-sol61{'-fast' if (worker_speed or 'fast') == 'fast' else ''}-{worker_thinking or 'xhigh'}"
+    worker = worker or f"quick-sol62{'-fast' if (worker_speed or 'fast') == 'fast' else ''}-{worker_thinking or 'xhigh'}"
     if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", worker):
         raise ValueError("--worker must name a quick-* agent, never a dispatched cast agent")
     model = model or (SOL_MODELS[conductor_speed] if conductor_speed else DEFAULT_MODEL)

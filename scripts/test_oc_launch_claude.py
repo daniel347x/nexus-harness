@@ -230,7 +230,7 @@ def test_kimi_conductor_refuses_before_registry_writes_even_with_force(env, tmp_
     code, out = refused(model="kimi-code-plan-global/k3.1-pro", variant="max", force=True,
                         seeded=mode == "seeded", resume=mode == "resume")
     assert code == 10 and calls == [1]
-    assert "4 open seats, limit 4" in out and "sol61-max" in out
+    assert "4 open seats, limit 4" in out and "sol62-max (--model openai/gpt-6.2-sol --variant max)" in out
     assert not env.wf.writes and not env.created
 
 

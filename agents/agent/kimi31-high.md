@@ -1,5 +1,5 @@
 ---
-description: '[THINKING LEVEL HIGH] Same identity as kimi31-max at variant high. Kimi K3.1 Pro via Kimi Code DIRECT (provider kimi-code-plan-global, Dan''s Kimi Code subscription: flat rate, $0 per token) — 1,048,576-token window, 131,072 output, thinking always on (low · high · max). For spec-driven implementer seats: Sol-class at executing a detailed specification, about half of Sol or Opus at deciding for itself ([ap:KCTALZ]). Fallback: sol61-high. Never in a company-facing program (no Chinese model). Moonshot''s 429 "concurrent request limit" is Dan''s stop sign: the proxy passes it at once and the seat falls back.'
+description: '[THINKING LEVEL HIGH] Same identity as kimi31-max at variant high. Kimi K3.1 Pro via Kimi Code DIRECT (provider kimi-code-plan-global, Dan''s Kimi Code subscription: flat rate, $0 per token) — 1,048,576-token window, 131,072 output, thinking always on (low · high · max). For spec-driven implementer seats: Sol-class at executing a detailed specification, about half of Sol or Opus at deciding for itself ([ap:KCTALZ]). Fallback: sol62-high. Never in a company-facing program (no Chinese model). Moonshot''s 429 "concurrent request limit" is Dan''s stop sign: the proxy passes it at once and the seat falls back.'
 mode: subagent
 model: kimi-code-plan-global/k3.1-pro#high
 permissions:

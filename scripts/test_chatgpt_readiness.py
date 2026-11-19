@@ -50,7 +50,7 @@ class Native:
         if method == "GET" and path == "/api/model":
             directory = query["location[directory]"][0]
             delay = self.delays.get((self.active, directory), self.delays.get(self.active, 0))
-            return ([{"providerID": "openai", "id": "gpt-6.1-sol-fast", "enabled": True}]
+            return ([{"providerID": "openai", "id": "gpt-6.2-sol-fast", "enabled": True}]
                     if self.now >= delay else [])
         if method == "POST" and path.endswith("/activate"):
             self.activate(path.split("/")[3])
@@ -109,7 +109,8 @@ def test_ready_at_once_uses_native_api_and_one_named_low_effort_probe_then_clean
     assert native.now == 0 and native.sessions == {}
     create = next(b for m, p, b, _ in native.calls if m == "POST" and p == "/api/session")
     assert create["title"] == "ChatGPT account readiness probe"
-    assert create["model"] == {"providerID": "openai", "id": "gpt-6.1-sol-fast", "variant": "low"}
+    assert create["model"] == {"providerID": "openai", "id": "gpt-6.2-sol-fast", "variant": "low"}
+    assert result["proof"]["model"] == "openai/gpt-6.2-sol-fast"
     assert create["location"] == {"directory": "/tmp"}
     assert "atomic fleet switch" in result["detail"]
     assert not any(m == "GET" and p.startswith("/api/credential") for m, p, *_ in native.calls)

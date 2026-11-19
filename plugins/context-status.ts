@@ -48,6 +48,7 @@ const REGIME_DEFAULT_WINDOW = 1_000_000 // fallback only, used when the catalog 
  */
 // <context-profiles>
 const CONTEXT_PROFILE_DATA = [
+  { "name": "GPT-6.2 Sol and Astra", "match": "gpt-6\\.2-(sol|astra)", "window": 872000, "conductor": 0.70, "handoff": 0.65, "land_by": 0.70, "note": "The harness retains its 872K operating cap; upstream API limits and subscription defaults are separate, not a measured ceiling proof." },
   { "name": "GPT-6 / GPT-6.1 (Astra, Sol, Luna)", "match": "gpt-(6|5\\.6)", "conductor": 0.70, "handoff": 0.65, "land_by": 0.70 },
   { "name": "grok-4.x (window already cut at the reliable point)", "match": "grok-4", "window": 500000, "conductor": 0.9, "handoff": 0.9, "land_by": 0.9 },
   { "name": "Claude Opus 5.5", "match": "claude-opus-5[-.]5", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },

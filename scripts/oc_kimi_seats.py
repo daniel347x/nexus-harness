@@ -217,7 +217,7 @@ def fallback(agent=None, variant=None) -> str:
     level = variant if variant in ("low", "medium", "high", "xhigh", "max") else (
         "high" if str(agent or "").endswith("-high") else "max")
     quick = "quick-" if str(agent or "").startswith("quick-") else ""
-    return f"{quick}sol61-{level} (--model openai/gpt-6.1-sol --variant {level})"
+    return f"{quick}sol62-{level} (--model openai/gpt-6.2-sol --variant {level})"
 
 
 def require_room(model, *, agent=None, variant=None, exclude=(), dry_run=False, snapshot=None) -> None:

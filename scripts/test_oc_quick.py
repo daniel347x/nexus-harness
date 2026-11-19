@@ -501,10 +501,12 @@ class ProjectMaps(unittest.TestCase):
 
 class ModelSelection(unittest.TestCase):
     def test_defaults_and_independent_dimensions(self):
+        self.assertEqual(oc_quick.SOL_MODELS,
+                         {"standard": "openai/gpt-6.2-sol", "fast": "openai/gpt-6.2-sol-fast"})
         self.assertEqual(oc_quick.select_models(),
-                         ("quick-sol61-fast-xhigh", "anthropic/claude-opus-5-5", "xhigh"))
+                         ("quick-sol62-fast-xhigh", "anthropic/claude-opus-5-5", "xhigh"))
         self.assertEqual(oc_quick.select_models(conductor_speed="fast"),
-                         ("quick-sol61-fast-xhigh", "openai/gpt-6.1-sol-fast", "xhigh"))
+                         ("quick-sol62-fast-xhigh", "openai/gpt-6.2-sol-fast", "xhigh"))
         self.assertEqual(oc_quick.select_models(model="openai/gpt-6.1-sol")[1:], ("openai/gpt-6.1-sol", "xhigh"))
         for speed, model in oc_quick.SOL_MODELS.items():
             for level in oc_seat.VARIANTS:
@@ -531,14 +533,15 @@ class ModelSelection(unittest.TestCase):
 
     def test_worker_selection_persists_for_scouted_and_continuation(self):
         worker, _, _ = oc_quick.select_models(worker_speed="standard", worker_thinking="max")
+        self.assertEqual(worker, "quick-sol62-max")
         for route in oc_quick.ROUTES:
             pol, _ = oc_common.quick_policy(note(route=route, worker=worker))
-            self.assertEqual(pol["worker"], "quick-sol61-max")
+            self.assertEqual(pol["worker"], "quick-sol62-max")
 
     def test_manager_direct_generator_pins_fast_xhigh_and_keeps_override_syntax(self):
-        self.assertIn("model: openai/gpt-6.1-sol-fast#xhigh\n", manager_quick.HEADER)
-        self.assertIn("model openai/gpt-6.1-sol#medium", manager_quick.HEADER)
-        for spec in ("openai/gpt-6.1-sol#medium", "openai/gpt-6.1-sol-fast#max"):
+        self.assertIn("model: openai/gpt-6.2-sol-fast#xhigh\n", manager_quick.HEADER)
+        self.assertIn("model openai/gpt-6.2-sol#medium", manager_quick.HEADER)
+        for spec in ("openai/gpt-6.2-sol#medium", "openai/gpt-6.2-sol-fast#max"):
             ref = parse_model_ref(spec)
             self.assertEqual(ref["providerID"], "openai")
             self.assertIn(ref["variant"], oc_seat.VARIANTS)
@@ -548,10 +551,13 @@ class ModelSelection(unittest.TestCase):
 
     def test_fast_ceiling_and_profile_do_not_fall_back(self):
         cfg = json.loads((oc_seat.REPO / "config/opencode.json").read_text())
-        self.assertEqual(cfg["providers"]["openai"]["models"]["gpt-6.1-sol-fast"]["limit"],
-                         {"context": 872000, "input": 872000, "output": 128000})
+        for model in ("gpt-6.1-sol-fast", "gpt-6.2-sol-fast"):      # the migrated default and the retained old alias
+            self.assertEqual(cfg["providers"]["openai"]["models"][model]["limit"],
+                             {"context": 872000, "input": 872000, "output": 128000})
         self.assertEqual(cfg["model"], "anthropic/claude-haiku-5-5#high")
         self.assertEqual(oc_common.context_profile("gpt-6.1-sol-fast"), oc_common.context_profile("gpt-6.1-sol"))
+        self.assertEqual(oc_common.context_profile("gpt-6.2-sol-fast"), oc_common.context_profile("gpt-6.2-sol"))
+        self.assertEqual(oc_common.context_profile("gpt-6.2-sol-fast")["window"], 872000)  # retained harness cap
 
 
 class RuntimeAdmission(unittest.TestCase):
@@ -575,6 +581,18 @@ class RuntimeAdmission(unittest.TestCase):
             self.assertEqual(read.call_count, 4)
         with patch.object(oc_seat, "oc_models", return_value=[self.model]):
             oc_seat.validate_quick_runtime(self.ref)
+
+    def test_6_2_fast_never_accepts_a_6_1_underlying_model(self):
+        ref = parse_model_ref("openai/gpt-6.2-sol-fast#high")
+        sol62 = {"providerID": "openai", "id": "gpt-6.2-sol-fast", "modelID": "gpt-6.2-sol", "enabled": True,
+                 "body": {"service_tier": "priority"}, "variants": [{"id": v} for v in oc_seat.VARIANTS]}
+        with patch.object(oc_seat, "oc_models", return_value=[sol62]) as read:
+            oc_seat.validate_quick_runtime(ref)                       # the 6.2 alias against its own underlying model
+        read.assert_called_once_with()
+        with patch.object(oc_seat, "oc_models", return_value=[sol62 | {"modelID": "gpt-6.1-sol"}]) as read, \
+             self.assertRaisesRegex(SystemExit, "not the live priority-tier alias"):
+            oc_seat.validate_quick_runtime(ref)                       # a 6.1 underlying model is a definite refusal
+        self.assertEqual(read.call_count, 4)
 
     def test_healthy_catalog_needs_one_read_and_variant_order_does_not_matter(self):
         with patch.object(oc_seat, "oc_models", return_value=[self.model | {"variants": self.model["variants"][::-1]}]) as read:

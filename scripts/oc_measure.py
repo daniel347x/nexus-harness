@@ -233,6 +233,17 @@ async def tier_sizes(name: str, roots: list[str], wf) -> dict:
 # ----------------------------------------------------------------------------------------------- reports
 
 def cost_line(total_tokens: float, agent: str) -> str:
+    if agent.startswith(("sol62", "quick-sol62", "astra62", "quick-astra62")):
+        from usage_db_prices import gpt62_cost
+        model, _, _level = agent_model(agent).partition("#")
+        provider, _, model_id = model.partition("/")
+        per_turn = gpt62_cost(provider, model_id, {"cache_read": total_tokens})
+        warm = gpt62_cost(provider, model_id, {"cache_write": total_tokens})
+        if per_turn is not None and warm is not None:
+            band = "long context" if total_tokens > 272000 else "short context"
+            return (f"**API-equivalent cache read per turn: ≈ ${per_turn:.3f}** ({band}) · "
+                    f"one 30-minute cache write: ≈ ${warm:.3f}. "
+                    "Published API prices, not a subscription bill or measured point multiplier.")
     r = RATES.get(agent)
     if not r:
         return f"*(no rate table for `{agent}`: per-turn and warm-up costs not estimated)*"

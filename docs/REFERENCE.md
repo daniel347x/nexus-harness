@@ -1240,9 +1240,9 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
 
 ## Quick-run model selection
 
-`oc.sh quick` launches a **Sol worker** and a **Claude Opus 5.5/xhigh Conductor** (Claude Code, Dan's Max
+`oc.sh quick` launches a **GPT-6.2 Sol worker** and a **Claude Opus 5.5/xhigh Conductor** (Claude Code, Dan's Max
 subscription; it stays awake in a background wait, which Sol Conductors have failed to do). **GPT speed has no
-default:** at each launch and steer, choose Fast (the priority tier — about 2.5× the subscription usage for the
+default:** at each launch and steer, choose Fast (the priority tier — the older Sol subscription proxy is about 2.5×, not a measured 6.2 multiplier, for the
 same work) or ordinary non-Fast Sol at the same thinking level, by how the current week is going — program load
 and the risk of running out of allotment before the next reset. State it explicitly:
 `--worker-speed fast|standard`, `--worker-thinking low|medium|high|xhigh|max`,
@@ -1253,9 +1253,12 @@ Existing selectors remain; do not combine `--worker` with worker dimension flags
 Worker choices persist for scouted starts and fresh continuations; forks still inherit the Manager's model/level.
 Change a running program's speed by steer; its Conductor changes its own speed at its next self-resume.
 Manager-direct `subagent` uses `agent: manager-quick` and its native `model` override, e.g.
-`openai/gpt-6.1-sol#medium` or `openai/gpt-6.1-sol-fast#xhigh`; choose and pass speed and level explicitly on each
+`openai/gpt-6.2-sol#medium` or `openai/gpt-6.2-sol-fast#xhigh`; choose and pass speed and level explicitly on each
 fresh call. Omitted `model` uses the generated Fast/xhigh wrapper fallback, not a speed policy.
-New agents/defaults and Fast's 872K ceiling need the normal idle-only restart. Real quick launches refuse
+The fallback is `quick-sol62-fast-xhigh`; `quick-astra62-LEVEL` offers GPT-6.2 Astra.
+Old `sol61` / `astra` agents remain explicit choices. The retained 872K harness operating cap is not an upstream
+ceiling proof. Install agents/config through `restart_oc_server.sh --activate`; a warm restart keeps workers running.
+Real quick launches refuse
 missing agents or unsupported live models/levels before writes; dry-run reports pending agent activation.
 Before it starts anything, `oc.sh quick` (its Conductor and a fresh or scouted worker) and `oc.sh seat quick` (a fresh
 worker that is not a helper) print one `🎛️ posture` line: each seat's subscription family and its band from

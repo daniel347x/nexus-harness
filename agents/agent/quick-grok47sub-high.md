@@ -1,5 +1,5 @@
 ---
-description: '[QUICK WORKER · THINKING LEVEL HIGH] Grok 4.7 via xAI DIRECT on Dan''s Grok Ultra subscription (provider xai, OpenCode''s subscription OAuth: the Ultra weekly pool pays) — 500,000-token window. Implementation; fallback quick-sol61-high. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
+description: '[QUICK WORKER · THINKING LEVEL HIGH] Grok 4.7 via xAI DIRECT on Dan''s Grok Ultra subscription (provider xai, OpenCode''s subscription OAuth: the Ultra weekly pool pays) — 500,000-token window. Implementation; fallback quick-sol62-high. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
 mode: subagent
 model: xai/grok-4.7#high
 permissions:

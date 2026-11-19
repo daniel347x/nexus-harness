@@ -2039,12 +2039,13 @@ def _quick_model_problem(catalog, model_ref: dict) -> tuple[str, bool]:
             return "could not read GET /api/model: requested model has no usable thinking-level list", False
         if level not in {v["id"] for v in variants}:
             return f"{model_ref_str(model_ref)}: thinking level is not supported by the live model; nothing started", True
-    if model_ref["providerID"] == "openai" and model_ref["id"] == "gpt-6.1-sol-fast":
+    if model_ref["providerID"] == "openai" and model_ref["id"] in ("gpt-6.1-sol-fast", "gpt-6.2-sol-fast"):
+        expected_model = model_ref["id"].removesuffix("-fast")
         api_model = model.get("modelID")
         tier = model["body"].get("service_tier") if isinstance(model.get("body"), dict) else None
-        if (isinstance(api_model, str) and api_model != "gpt-6.1-sol") or (isinstance(tier, str) and tier != "priority"):
+        if (isinstance(api_model, str) and api_model != expected_model) or (isinstance(tier, str) and tier != "priority"):
             return "Sol Fast is not the live priority-tier alias; refusing to fall back to ordinary Sol", True
-        if api_model != "gpt-6.1-sol" or tier != "priority":
+        if api_model != expected_model or tier != "priority":
             return "could not read GET /api/model: Sol Fast's alias/priority metadata is incomplete", False
     return "", False
 
@@ -4430,7 +4431,7 @@ def main() -> int:
                        "folder: no seat base, no manifest; its socket's note is its prompt. With --fork-from: a fork "
                        "worker (a quick program's socket route [ap:XUWU84]); with "
                        "--fork-self: either runtime's Manager forking itself")
-    q.add_argument("--agent", help="a quick-* agent (quick-sol61[-fast]-‹level› · quick-astra-‹level› (low|medium|high|xhigh|max) · "
+    q.add_argument("--agent", help="a quick-* agent (quick-sol62[-fast]-‹level› · quick-astra62-‹level› (low|medium|high|xhigh|max); old 6.1/6 names still work · "
                    "quick-ds41go-flash · quick-ds41ollama-flash · quick-ds41cmdcode-flash · quick-ds41opendesign-flash · quick-ds41-flash on OpenCode; "
                    "quick-opus55-‹level› · quick-fable51-‹level› · quick-fable52-‹level› (medium|high|xhigh|max) · "
                    "quick-haiku55-‹level› "

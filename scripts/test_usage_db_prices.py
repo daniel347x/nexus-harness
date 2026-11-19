@@ -203,3 +203,19 @@ def test_seed_prices_says_out_loud_when_only_a_fallback_answered(tmp_path, monke
     db = usage_db_store.connect(tmp_path / "usage.sqlite")
     prices.seed_prices(db)
     assert "legacy v1 catalog" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("provider,model,cache", [
+    ("openai", "gpt-6.2-sol", .1), ("openai", "gpt-6.2-sol-fast", .1),
+    ("openai", "gpt-6.2-astra", .4), ("openrouter", "openai/gpt-6.2-sol", .1),
+    ("openrouter", "openai/gpt-6.2-astra", .4),
+])
+def test_gpt62_cached_input_is_seeded_at_short_and_long_primary_rates(tmp_path, provider, model, cache):
+    db = usage_db_store.connect(tmp_path / "usage.sqlite")
+    db.execute("INSERT INTO calls (id,session_id,timestamp,provider,model,usage_known) VALUES ('c','s',0,?,?,1)",
+               (provider, model))
+    prices.seed_prices(db, catalog={})
+    rows = {r["context_min"]: r["rate"] for r in db.execute(
+        "SELECT * FROM prices WHERE provider=? AND model=? AND token_class='cache_read'", (provider, model))}
+    # Stored rows are Standard API prices; Fast is applied once at actual-call pricing.
+    assert rows == {0: cache, 272000: cache * 2}
