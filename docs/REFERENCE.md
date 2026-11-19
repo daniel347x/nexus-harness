@@ -965,10 +965,10 @@ loop. An unreadable/stale bridge, a live process alone or an open page proves no
 ## The inbox agent
 
 `oc.sh inbox_agent` (`scripts/oc_inbox_agent.py`) runs Dan's inbox agent, Inbox-001, -002, …: one cheap standing
-OpenCode session (Grok 4.7 by default; `start --model kimi|gpt`) that takes the programs' messages to the Manager.
+session that takes the programs' messages to the Manager.
 Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08PJ3].
 
-- **Lifecycle**, as the allocator agent's: `start --page "[ap:P]" [--model …] [--successor-of ID]` (never two),
+- **Lifecycle**, as the allocator agent's: `start --page "[ap:P]" [--agent … | --model grok|kimi|gpt] [--successor-of ID]`,
   `status [--json]` (covering · starting · overdue · stopped, exit 0 · 3 · 4 · 5; `oc.sh managers` prints it as
   `Inbox:`), `beat`, `stop --session ID`. State and history live in
   `~/.local/state/opencode-companion/inbox-agent/` (`state.json`, `log.jsonl`).
@@ -1010,6 +1010,21 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   covers, and each finding into the batch with `finding KEY --text … [--program "[ap:P]"] [--urgent] [--again |
   --known]`: a new item (sender `Inbox-NNN check-in`) held once per KEY, its successor included. A quiet check sends
   nothing. Its job: [ap:Z08PJ3] *The hourly check-in*.
+
+## Standing agent seats and recovery
+
+On `start`, the inbox and allocator choose the first rung on their role's ladder [ap:UM3CSW] outside `hot` and
+`wall`, in tier order. With no cooler rung, they use the first `hot` rung; if all usable rungs read `wall`, they
+say so and take the first anyway. The pick line shows the band and skipped rungs. A broken reading keeps the old
+default (Grok 4.7 high for the inbox, Opus 5.5 max for the allocator). `--agent` and the inbox's `--model` still
+override and keep the quick seat posture warning.
+
+`oc.sh standing ensure` leaves healthy and deliberately stood-down agents alone, wakes overdue sessions it can
+still reach, and starts a ladder-picked successor for a missing session or a family at its wall. A successor
+gets the next numbered page in its Dock and reads its predecessor's handoff. Use `--dry-run` to see the plan
+without writing or sending, or `--json` for machine-readable outcomes. `scripts/start_after_reboot.sh` runs the
+same check after waiting briefly for OpenCode, the Claude host and a connected Workflowy tab. If the tab was
+not ready, open it and run `oc.sh standing ensure` once.
 
 ## Archive cut at a wave boundary
 

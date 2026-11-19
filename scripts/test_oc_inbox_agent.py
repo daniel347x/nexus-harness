@@ -440,6 +440,53 @@ def test_the_command_prints_status_and_exits_with_its_code(tmp_path, capsys):
     assert inbox.main(["queue"]) == 0 and "No open items." in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("flags,selected", [
+    ([], "quick-glm53sub-max"),
+    (["--model", "gpt"], "quick-sol62-xhigh"),
+    (["--model", "gpt", "--agent", "quick-kimi31-max"], "quick-kimi31-max"),
+    (["--model", "mystery"], "quick-grok47sub-high"),
+])
+def test_start_cli_selects_unless_an_override_is_given(monkeypatch, capsys, flags, selected):
+    import oc_seat_posture as posture
+
+    def bands():
+        assert not flags, "an explicit override must not read the standing ladder"
+        return {"grok": "hot", "glm": "cold"}, "14:19 UTC", None
+
+    monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)
+    monkeypatch.setattr(posture, "read_bands", bands)
+    monkeypatch.setattr(posture, "read_ladders", lambda: ({"inbox_agent": {
+        "preferred": ["grok47sub-high"], "acceptable": ["glm53sub-max"]}}, posture.LADDERS_PAGE))
+
+    def launch(_page, _title, seat, _target, *, posture_check):
+        assert seat == selected
+        assert posture_check == bool(flags)  # explicit picks retain the underlying quick seat warning
+        return ONE
+
+    monkeypatch.setattr(inbox, "launch", launch)
+    assert inbox.main(["start", "--page", PAGE, *flags]) == 0
+    out, err = capsys.readouterr()
+    assert ("grok47sub-high (grok hot)" in out) == (not flags)
+    assert ("not grok, kimi or gpt" in err) == ("mystery" in flags)
+
+
+def test_successor_inherits_an_outstanding_batch_when_its_collector_is_gone(tmp_path):
+    started(tmp_path)
+    n = message(tmp_path)
+    inbox.hold(n, "ask the Manager", state_dir=tmp_path, now=T0 + MIN, band_reader=cold)
+    with inbox.transaction(tmp_path) as state:
+        state.setdefault("batches", {})["B0001"] = {
+            "id": "B0001", "session": ONE, "items": [n], "state": "sent", "sent_at": T0 + MIN,
+        }
+    launch, _ = launcher_for(TWO)
+    out = inbox.start("[ap:INBX02]", successor_of=ONE, now=T0 + 2 * MIN, state_dir=tmp_path,
+                      launcher=launch, alive=dead)
+    assert out["out"] == "B0001" and out["session"] == TWO
+    state = inbox.load(tmp_path)
+    assert not inbox.waiting(state, TWO)  # a sent batch is collected, never sent again
+    assert state["batches"]["B0001"]["session"] == TWO
+
+
 def test_the_registered_session_is_known_as_itself(tmp_path):
     started(tmp_path)
     found = inbox.registered(ONE, inbox.load(tmp_path))

@@ -141,3 +141,89 @@ def test_cached_ladders_are_the_fallback_when_the_page_read_fails(tmp_path, monk
     monkeypatch.setattr(oc_common, "run_bounded", lambda *_a, **_k: (_ for _ in ()).throw(TimeoutError()))
     ladders, source = sp.read_ladders()
     assert ladders == LADDERS and "cached copy" in source
+
+
+STANDING = {"allocator_agent": {"preferred": ["opus55-max", "fable52-max"],
+                                "acceptable": "kimi31-max", "last_resort": ["sol62-high"]}}
+
+
+@pytest.fixture
+def standing_agents(tmp_path):
+    for name, model in {
+        "opus55-max": "anthropic/claude-opus-5-5#max",
+        "fable52-max": "anthropic/claude-fable-5-2#max",
+        "kimi31-max": "kimi-code-plan-global/k3.1-pro#max",
+        "sol62-high": "openai/gpt-6.2-sol#high",
+        "unmetered": "unknown/model",
+    }.items():
+        (tmp_path / f"quick-{name}.md").write_text(f"model: {model}\n", encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.parametrize("claude,kimi,gpt,expected,detail", [
+    ("on line", "cold", "cold", "opus55-max", "claude on line"),
+    ("hot", "on line", "cold", "kimi31-max", "fable52-max (claude hot)"),
+    ("wall", "hot", "cold", "sol62-high", "kimi31-max (kimi hot)"),
+    ("wall", "hot", "hot", "kimi31-max", "no cooler rung"),
+    ("wall", "wall", "wall", "opus55-max", "every usable rung is at its wall"),
+    (None, "cold", "cold", "opus55-max", "no band reading"),
+])
+def test_standing_tiers_and_fallbacks(standing_agents, claude, kimi, gpt, expected, detail):
+    pick = sp.pick_standing("allocator_agent", STANDING, {"claude": claude, "kimi": kimi, "chatgpt": gpt},
+                            FAMILIES, agents=standing_agents)
+    assert pick.agent == f"quick-{expected}"
+    assert detail in pick.detail
+
+
+def test_standing_skips_unlaunchable_rungs_and_uses_the_quick_wrappers_provider(standing_agents):
+    (standing_agents / "cast-only.md").write_text("model: anthropic/cast-only#high\n", encoding="utf-8")
+    (standing_agents / "sol62-high.md").write_text("model: unknown/other#high\n", encoding="utf-8")
+    ladders = {"inbox_agent": {"preferred": ["missing", "cast-only", "unmetered", "quick-sol62-high"]}}
+    pick = sp.pick_standing("inbox_agent", ladders, {"chatgpt": "cold"}, FAMILIES, agents=standing_agents)
+    assert pick.agent == "quick-sol62-high"
+    assert pick.detail == ("chatgpt cold · skipped: missing (no readable quick agent file), "
+                           "cast-only (no readable quick agent file), unmetered (family unknown)")
+
+
+@pytest.mark.parametrize("reading,ladder_read,warning", [
+    ((None, None, "database is locked"), None, "posture unreadable"),
+    (({"grok": "hot"}, "14:19 UTC", None), (None, sp.LADDERS_PAGE), "no usable rungs"),
+    (({"grok": "hot"}, "14:19 UTC", None), ({"inbox_agent": {"preferred": {"wrong": "shape"}}}, sp.LADDERS_PAGE),
+     "not a seat list"),
+])
+def test_standing_read_failure_warns_and_keeps_the_old_default(monkeypatch, reading, ladder_read, warning):
+    monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)
+    pick = sp.standing_seat("inbox_agent", "quick-grok47sub-high", reading=reading, ladder_read=ladder_read)
+    assert pick.agent == "quick-grok47sub-high" and warning in pick.detail
+    assert len(pick.detail.splitlines()) == 1 and "⚠️" in pick.detail
+
+
+def test_read_ladders_accepts_new_role_keys_and_old_ladders(monkeypatch):
+    import oc_common
+
+    class Workflowy:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def read_note(self, handle):
+            assert handle == sp.LADDERS_PAGE
+            return "seat ladders", """```yaml
+seat_ladders:
+  implementers: {preferred: [sol62-high]}
+  inbox_agent: {preferred: [grok47sub-high], acceptable: [glm53sub-max, ds41go-flash], last_resort: [sol62-high]}
+  allocator_agent: {preferred: [opus55-max, fable52-max], acceptable: [kimi31-max], last_resort: [sol62-high]}
+roles:
+  implementer: implementers
+  inbox agent: inbox_agent
+  allocator agent: allocator_agent
+```"""
+
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", Workflowy)
+    ladders, source = sp.read_ladders()
+    assert source == sp.LADDERS_PAGE
+    assert ladders["implementers"]["preferred"] == ["sol62-high"]
+    assert ladders["allocator_agent"]["preferred"] == ["opus55-max", "fable52-max"]
+    assert ladders["inbox_agent"]["acceptable"] == ["glm53sub-max", "ds41go-flash"]

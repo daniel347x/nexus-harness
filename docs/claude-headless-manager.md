@@ -1041,6 +1041,10 @@ silence. Select the exact registered conversation and Send a deliberate new mess
 reconnect/readiness is unproved, keep the draft and inspect the stated refusal. A new persona is a
 fresh Manager launch, not old-UUID resume. Never delete a lock file to manufacture ownership.
 
+**Standing agents are separate from that Manager reconnect.** The reboot script waits briefly for both
+runtimes and a connected Workflowy tab, then runs `oc.sh standing ensure` to restore the inbox and allocator.
+If the tab missed that wait, open it and run the command once. See [standing agent recovery](REFERENCE.md#standing-agent-seats-and-recovery).
+
 **Retention:** collection reclaims only the settled OS process, not host DB/raw generations or native
 JSONL/subagent files. Claude Code (2.1.300) runs its transcript sweep (default 30 days) only from
 the interactive TUI, never under `-p`, and skips it under empty setting sources unless an enabled

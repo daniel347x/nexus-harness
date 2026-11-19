@@ -470,6 +470,31 @@ def test_real_draft_fixture_and_each_author_ladder(statements):
                 for row in ladder["seats"])
 
 
+def test_standing_role_ladders_compile_without_changing_the_old_ladders(statements):
+    path = Path(__file__).parent / "fixtures/allocator/compile/draft-ladders.yaml"
+    block = yaml.safe_load(path.read_text(encoding="utf-8"))
+    statements["ladders"]["block"] = block
+    statements["programs"]["[ap:P]"]["policy"]["care"] = "open"
+    before = compile.compile_programs(statements, {}, str(compile.AGENTS_DIR))["programs"][0]["ladders"]
+    block["seat_ladders"].update(
+        inbox_agent={"preferred": ["grok47sub-high"], "acceptable": ["glm53sub-max", "ds41go-flash"],
+                     "last_resort": ["sol62-high"]},
+        allocator_agent={"preferred": ["opus55-max", "fable52-max"], "acceptable": ["kimi31-max"],
+                         "last_resort": ["sol62-high"]},
+    )
+    block["roles"].update({"inbox agent": "inbox_agent", "allocator agent": "allocator_agent"})
+    result = compile.compile_programs(statements, {}, str(compile.AGENTS_DIR))
+    after = result["programs"][0]["ladders"]
+    assert result["unresolved"] == []
+    assert {name: after[name] for name in before} == before
+    assert result["roles"]["inbox agent"] == "inbox_agent"
+    assert result["roles"]["allocator agent"] == "allocator_agent"
+    assert [s["seat"] for s in after["inbox_agent"]["seats"]] == [
+        "grok-4.7@high", "glm-5.3@max", "deepseek-v4.1-flash@max", "gpt-6.2-sol@high",
+    ]
+    assert [s["family"] for s in after["allocator_agent"]["seats"]] == ["claude", "claude", "kimi", "gpt"]
+
+
 def _demand_home(statements, source, section):
     """Install a section in one contract home, without touching other fields."""
     if source == "stage_configuration":

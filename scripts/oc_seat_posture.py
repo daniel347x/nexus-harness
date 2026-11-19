@@ -10,6 +10,8 @@ seat ladders page [ap:UM3CSW], read live; the allocator's cached statements when
 It warns and never refuses (Dan's headless rule): an unreadable posture or ladder is one line, and the launch goes on.
 Go, Command Code and Open Design use the posture's stored ledger estimates; a pool without a stored reading
 (including OpenRouter cash) has no band and counts as open.
+
+Standing agents use the same readings to pick, rather than merely suggest, a seat when no override was given.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -25,6 +28,7 @@ AGENTS = HERE.parent / "agents" / "agent"
 POSTURE = HERE / "oc_posture.py"
 LADDERS_PAGE = "[ap:UM3CSW]"
 SHORT = ("hot", "wall")
+OPEN = ("cold", "on line")
 TIERS = ("preferred", "acceptable", "last_resort")
 POSTURE_TIMEOUT_S = 25
 LADDERS_READ_S = 8
@@ -66,20 +70,21 @@ def family_of(model: str | None, families: dict[str, str]) -> str | None:
     return families.get(model.split("/", 1)[0])
 
 
-def read_bands(timeout: float = POSTURE_TIMEOUT_S) -> tuple[dict[str, str] | None, str | None, str | None]:
+def read_bands(timeout: float = POSTURE_TIMEOUT_S) -> tuple[dict[str, str | None] | None, str | None, str | None]:
     """(family → band, the reading's UTC time, None) from one posture run, or (None, None, why it failed)."""
     try:
         done = subprocess.run([sys.executable, "-X", "utf8", str(POSTURE), "--json", "--no-view", "--no-queue"],
                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
         if done.returncode != 0:
-            return None, None, (done.stderr or done.stdout or f"exit {done.returncode}").strip().splitlines()[-1][:160]
+            detail = (done.stderr.strip() or done.stdout.strip() or f"exit {done.returncode}")
+            return None, None, detail.splitlines()[-1][:160]
         report = json.loads(done.stdout)
+        bands = {row["family"]: row.get("band") for row in report.get("families") or [] if row.get("family")}
+        at = str(report.get("at") or "")
     except subprocess.TimeoutExpired:
         return None, None, f"no reading within {timeout:.0f} s"
-    except (OSError, ValueError) as e:
-        return None, None, str(e)[:160] or type(e).__name__
-    bands = {row["family"]: row.get("band") for row in report.get("families") or [] if row.get("family")}
-    at = str(report.get("at") or "")
+    except (OSError, ValueError, AttributeError, TypeError) as e:
+        return None, None, " ".join(str(e).split())[:160] or type(e).__name__
     return bands, (at[11:16] + " UTC" if len(at) >= 16 else at or None), None
 
 
@@ -123,6 +128,82 @@ def next_open(role: str, ladders: dict, bands: dict[str, str], families: dict[st
                 continue
             return str(seat), model
     return None
+
+
+@dataclass(frozen=True)
+class StandingSeat:
+    agent: str
+    detail: str
+
+
+# @beacon[
+#   id=oc-seat-posture@pick_standing,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=Picks a standing role's first launchable quick seat in tier order outside hot and wall, otherwise its first hot seat, otherwise its first wall seat. Uses the quick file's actual provider, skips missing files and unknown families, and names the band and every rung passed over. Kimi is allowed on the allocator's ladder.,
+# ]
+def pick_standing(role: str, ladders: dict, bands: dict[str, str | None], families: dict[str, str], *,
+                  agents: Path = AGENTS) -> StandingSeat | None:
+    ladder = ladders.get(role)
+    if not isinstance(ladder, dict):
+        return None
+    checked = []
+    for tier in TIERS:
+        seats = ladder.get(tier) or []
+        # The compiler also accepts a single seat as a scalar.
+        if isinstance(seats, str):
+            seats = [seats]
+        if not isinstance(seats, list):
+            raise ValueError(f"the {tier} tier is not a seat list")
+        for seat in seats:
+            if not isinstance(seat, str):
+                raise ValueError(f"the {tier} tier has an unreadable seat name")
+            agent = seat if seat.startswith("quick-") else f"quick-{seat}"
+            try:
+                model = model_of_agent(agent, agents) if re.fullmatch(r"quick-[A-Za-z0-9-]+", agent) else None
+            except (OSError, UnicodeError):
+                model = None
+            family = family_of(model, families)
+            band = bands.get(family)
+            if band not in OPEN + SHORT:
+                band = "unknown"
+            detail = f"{family} {band}" if family else "family unknown" if model else "no readable quick agent file"
+            checked.append((seat, agent, family, band, detail))
+            if family and band not in SHORT:
+                break
+        else:
+            continue
+        break
+
+    # Stable across equal bands. Unknown for a known family is not evidence that it is hot or at its wall.
+    usable = [i for i, row in enumerate(checked) if row[2]]
+    if not usable:
+        return None
+    order = {"cold": 0, "on line": 0, "unknown": 0, "hot": 1, "wall": 2}
+    index = min(usable, key=lambda i: order[checked[i][3]])
+    _, agent, _, band, detail = checked[index]
+    reason = {"hot": "; no cooler rung", "wall": "; every usable rung is at its wall, taking the first anyway",
+              "unknown": "; no band reading for this family, continuing"}.get(band, "")
+    skipped = ", ".join(f"{seat} ({why})" for i, (seat, _, _, _, why) in enumerate(checked) if i != index)
+    return StandingSeat(agent, f"{detail}{reason} · skipped: {skipped or 'none'}")
+
+
+def standing_seat(role: str, default: str, *, reading=None, ladder_read=None) -> StandingSeat:
+    """The standing launch decision and its one printable explanation. A read failure keeps the old default."""
+    if disabled():
+        return StandingSeat(default, "posture check off")
+    try:
+        bands, at, error = read_bands() if reading is None else reading
+        if not bands:
+            raise ValueError(f"posture unreadable ({error or 'no family bands'})")
+        ladders, source = read_ladders() if ladder_read is None else ladder_read
+        pick = pick_standing(role, ladders or {}, bands, call_families())
+        if not pick:
+            raise ValueError(f"ladder {source} unreadable or has no usable rungs")
+        return StandingSeat(pick.agent, f"{pick.detail} · {source}, {at or 'now'}")
+    except Exception as exc:  # noqa: BLE001 — the selection is never an admission gate
+        detail = " ".join(str(exc).split())[:200] or type(exc).__name__
+        return StandingSeat(default, f"⚠️ {detail}; using the default")
 
 
 def suggestion(role: str, seat: str, model: str, *, flag: str, agents: Path = AGENTS) -> str:

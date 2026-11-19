@@ -34,7 +34,7 @@ def unreadable(_session):
 def launcher_for(session):
     calls = []
 
-    def launch(page, title, agent_name):
+    def launch(page, title, agent_name, **_options):
         calls.append((page, title, agent_name))
         return session
     return launch, calls
@@ -183,3 +183,32 @@ def test_the_command_prints_status_and_exits_with_its_code(tmp_path, monkeypatch
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "covering" and report["session"] == ONE and report["page"] == "[ap:Z2LHDI]"
     assert (tmp_path / "state.json").exists()
+
+
+def test_successor_picks_an_opencode_seat_with_claude_at_its_wall(tmp_path, monkeypatch, capsys):
+    import oc_seat_posture as posture
+
+    monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)
+    monkeypatch.setattr(posture, "read_bands", lambda: ({"claude": "wall", "chatgpt": "cold"}, "14:19 UTC", None))
+    monkeypatch.setattr(posture, "read_ladders", lambda: ({"allocator_agent": {
+        "preferred": ["opus55-max", "fable52-max"], "last_resort": ["sol62-high"]}}, posture.LADDERS_PAGE))
+    launch, calls = launcher_for("ses_allocator000002")
+    agent.beat(ONE, "[ap:PAGE01]", 50 * MIN, now=T0, state_dir=tmp_path)
+    out = agent.start("[ap:PAGE02]", successor_of=ONE, now=T0 + MIN, state_dir=tmp_path, launcher=launch, alive=alive)
+    assert out["session"] == "ses_allocator000002" and out["agent"] == "quick-sol62-high"
+    assert calls == [("[ap:PAGE02]", "Allocator-002", "quick-sol62-high")]
+    said = capsys.readouterr().out.splitlines()
+    assert len(said) == 1 and "fable52-max (claude wall)" in said[0]
+
+
+@pytest.mark.parametrize("session", [ONE, "ses_allocator000002"])
+def test_launch_recognizes_both_runtime_receipts(monkeypatch, session):
+    from types import SimpleNamespace
+
+    def run(command, **kw):
+        assert command[2:6] == ["seat", "quick", "--agent", "quick-sol62-high"]
+        assert kw["env"]["OC_SEAT_POSTURE"] == "off"
+        return SimpleNamespace(stdout=f"⚡ QUICK WORKER {session}\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(agent.subprocess, "run", run)
+    assert agent.launch("[ap:PAGE01]", "Allocator-001", "quick-sol62-high", posture_check=False) == session

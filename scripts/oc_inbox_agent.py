@@ -187,28 +187,10 @@ def registered(conversation: str | None, state: dict | None = None) -> dict | No
 
 def host_alive(session: str) -> tuple[bool | None, str]:
     """(alive, why) from the Claude host's record or the OpenCode session; (None, why) when it cannot be read."""
-    if str(session).startswith("cc-"):
-        try:
-            import oc_claude
-            record = oc_claude.status(session)["record"]
-        except Exception as exc:  # noqa: BLE001 - an unreadable host is unknown, never dead
-            return None, f"host unreadable ({' '.join(str(exc).split())[:120]})"
-        owner, state = record.get("owner"), record.get("state")
-        if owner == "host" and state in ("ready", "launching", "initializing"):
-            return True, f"alive ({state})"
-        if owner == "gone" and record.get("last_input_uuid"):
-            return True, "its process ended; a message resumes it"
-        return False, f"the host has no live session ({owner or 'no owner'} · {state or 'no state'})"
-    try:
-        from oc_client import OpenCodeError, oc_session
-        session_record = oc_session(session)
-    except Exception as exc:  # noqa: BLE001
-        if getattr(exc, "status", None) == 404:
-            return False, "its OpenCode session is gone"
-        return None, f"OpenCode unreadable ({' '.join(str(exc).split())[:120]})"
-    if ((session_record or {}).get("time") or {}).get("archived"):
-        return False, "its OpenCode session is archived"
-    return True, "alive (OpenCode)"
+    from oc_standing import read_session
+
+    seen = read_session(session, resumable=True)
+    return seen.alive, seen.reason
 
 
 def _timer_alive(timer: dict | None) -> bool | None:
@@ -255,7 +237,7 @@ def due_at(state: dict, session: str | None = None) -> float | None:
 #   id=oc-inbox-agent@status,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Who covers the programs' messages now: covering, starting (launched, nothing settled yet, within 30 minutes), overdue (an item waiting 20 minutes for its disposition, a due batch not out 10 minutes after its time with no live tick, a sent batch with no live collector, or the session gone) or stopped; exit 0 · 3 · 4 · 5. Routing sends to the inbox while covering or starting and falls back to the primary otherwise. The liveness read is skipped when check_host is False. It also reports the session's program watches and whether its bell runs (watching, bell: live · down), which decide nothing.,
+#   comment=Who covers the programs' messages now: covering, starting (first 30 minutes), overdue (late item, batch without its timer, or missing session) or stopped; exit 0 · 3 · 4 · 5. Routes to the inbox while covering or starting. Reports the start and stand-down stamps, program watches, bell and session liveness, including for overdue sessions. No backend read with check_host=False.,
 # ]
 def status(*, now: float | None = None, state: dict | None = None, check_host: bool = True, alive=None,
            timer_alive=None) -> dict:
@@ -265,7 +247,8 @@ def status(*, now: float | None = None, state: dict | None = None, check_host: b
     current = state.get("current")
     record = (state.get("sessions") or {}).get(current) if current else None
     out = {"status": "stopped", "session": current, "page": None, "title": None, "agent": None,
-           "last_wake_at": None, "next_wake_at": None, "wakes": 0, "host": None,
+           "started_at": None, "stopped_at": None, "last_wake_at": None, "next_wake_at": None,
+           "wakes": 0, "host": None, "alive": None,
            "reason": "no inbox agent has registered", "open": 0, "unhandled": 0, "due_at": None, "out": None,
            "watching": 0, "bell": None}
     if not record:
@@ -280,11 +263,12 @@ def status(*, now: float | None = None, state: dict | None = None, check_host: b
     due = due_at(state, current)
     sent = [b for b in (state.get("batches") or {}).values() if b.get("session") == current and b.get("state") == "sent"]
     out.update(page=record.get("page"), title=record.get("title"), agent=record.get("agent"),
+               started_at=record.get("started_at"), stopped_at=record.get("stopped_at"),
                wakes=record.get("wakes", 0), last_wake_at=record.get("last_wake_at"), due_at=due,
                next_wake_at=due, open=len([i for i in items if i["state"] != "new"]),
                unhandled=len([i for i in items if i["state"] == "new"]),
                out=sent[0]["id"] if sent else None)
-    if record.get("stopped_at"):
+    if record.get("stopped_at") is not None:
         out.update(status="stopped", reason=f"stood down {iso(record['stopped_at'])}")
         return out
     ticking = (timer_alive or _timer_alive)(record.get("timer"))
@@ -310,11 +294,11 @@ def status(*, now: float | None = None, state: dict | None = None, check_host: b
         if sent:
             bits.append(f"batch {sent[0]['id']} out with the primary")
         out.update(status="covering", reason="; ".join(bits))
-    if check_host and out["status"] in ("covering", "starting"):
+    if check_host:
         live, why = (alive or host_alive)(current)
-        out["host"] = why
-        if live is False:
-            out.update(status="overdue", reason=f"{why}: the Manager restarts the inbox agent")
+        out.update(host=why, alive=live)
+        if live is False and out["status"] != "overdue":
+            out.update(status="overdue", reason=f"{why}: run oc.sh standing ensure")
     return out
 
 
@@ -409,11 +393,12 @@ def next_title(state: dict, successor_of: str | None) -> str:
     return f"Inbox-{max(numbers + [len(sessions), 1 if successor_of else 0]) + 1:03d}"
 
 
-def launch(page: str, title: str, agent: str, target_fraction: str = TARGET) -> str:
+def launch(page: str, title: str, agent: str, target_fraction: str = TARGET, *, posture_check: bool = True) -> str:
     """One quick seat on the inbox's own row and session page (its note holds the launch prompt) → its id."""
     command = ["bash", str(OC_SH), "seat", "quick", "--agent", agent, "--socket", page, "--row", ROW,
                "--title", title, "--target", str(target_fraction), "--no-wait"]
-    done = subprocess.run(command, capture_output=True, text=True, timeout=600, check=False)
+    env = None if posture_check else {**os.environ, "OC_SEAT_POSTURE": "off"}
+    done = subprocess.run(command, capture_output=True, text=True, timeout=600, check=False, env=env)
     sys.stdout.write(done.stdout)
     sys.stderr.write(done.stderr)
     found = re.search(r"QUICK WORKER (cc-[0-9a-f-]{36}|ses_[0-9A-Za-z]+)", done.stdout)
@@ -441,9 +426,9 @@ def agent_for(model: str | None, agent: str | None) -> tuple[str, str | None]:
 #   id=oc-inbox-agent@start,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Launches the next inbox agent on its session page (an OpenCode quick seat: Grok 4.7 by default, Kimi or GPT by --model; row MGR_TOOL.inbox, target 0.3) and registers it as starting. Never two: refuses while another session covers or is starting unless --successor-of names it, whose open items and watches move to the successor; an overdue or stopped inbox may be replaced.,
+#   comment=Launches the next inbox agent on its session page from its standing ladder unless an agent or model is named (fallback quick-grok47sub-high). Registers it as starting on row MGR_TOOL.inbox, target 0.3. Covering or starting requires an exact predecessor; its open items, watches and any sent batch without a collector move to the successor.,
 # ]
-def start(page: str, *, successor_of: str | None = None, title: str | None = None, agent: str = AGENT,
+def start(page: str, *, successor_of: str | None = None, title: str | None = None, agent: str | None = None,
           target_fraction: str = TARGET, now: float | None = None, state_dir=None, launcher=None,
           check_host: bool = True, alive=None) -> dict:
     now = time.time() if now is None else now
@@ -455,7 +440,15 @@ def start(page: str, *, successor_of: str | None = None, title: str | None = Non
         raise ValueError(f"{current['session']} is {current['status']}: never two inbox agents. Hand over with "
                          f"--successor-of {current['session']}, or stop it first.")
     title = title or next_title(state, successor_of)
-    session = (launcher or launch)(page, title, agent, target_fraction)
+    explicit = agent is not None
+    if not explicit:
+        from oc_seat_posture import standing_seat
+
+        pick = standing_seat("inbox_agent", AGENT)
+        agent = pick.agent
+        print(f"🎛️ inbox agent: {agent} · {pick.detail}", flush=True)
+    session = (launcher(page, title, agent, target_fraction) if launcher
+               else launch(page, title, agent, target_fraction, posture_check=explicit))
     with transaction(state_dir) as state:
         state.setdefault("sessions", {})[session] = {"page": page, "title": title, "started_at": now, "agent": agent,
                                                      "successor_of": successor_of, "wakes": 0}
@@ -467,6 +460,11 @@ def start(page: str, *, successor_of: str | None = None, title: str | None = Non
             for w in (state.get("watches") or {}).values():
                 if w.get("session") == successor_of and w.get("state") in WATCHED:
                     w.update(session=session, waiter=None)
+            predecessor = state["sessions"].get(successor_of) or {}
+            if _timer_alive(predecessor.get("timer")) is False:
+                for batch in (state.get("batches") or {}).values():
+                    if batch.get("session") == successor_of and batch.get("state") == "sent":
+                        batch["session"] = session
         state["current"] = session
         report = status(now=now, state=state, check_host=False)
     log_event("start", state_dir=state_dir, now=now, session=session, title=title, page=page, agent=agent,
@@ -1877,8 +1875,8 @@ def main(argv=None) -> int:
     shown.add_argument("--no-host", action="store_true", help="skip the session's liveness check")
     starts = verbs.add_parser("start", help="launch the next inbox agent on its session page")
     starts.add_argument("--page", required=True, help="the new session page (its note holds the launch prompt)")
-    starts.add_argument("--model", help="grok (default, Grok 4.7) · kimi · gpt")
-    starts.add_argument("--agent", help="any quick agent instead of --model")
+    starts.add_argument("--model", help="override the inbox ladder with grok · kimi · gpt")
+    starts.add_argument("--agent", help="override the inbox ladder and --model with a named quick agent")
     starts.add_argument("--successor-of", help="the covering inbox agent handing over")
     starts.add_argument("--title", help="default Inbox-NNN, the next number")
     starts.add_argument("--target", default=TARGET, help="context target, a fraction of the window (default 0.3)")
@@ -1945,15 +1943,17 @@ def main(argv=None) -> int:
         if args.verb == "status":
             report = status(check_host=not args.no_host)
             if args.json:
-                print(json.dumps({**report, **{k: iso(report[k]) for k in ("last_wake_at", "next_wake_at", "due_at")}},
-                                 indent=1, ensure_ascii=False))
+                print(json.dumps({**report, **{k: iso(report[k]) for k in (
+                    "started_at", "stopped_at", "last_wake_at", "next_wake_at", "due_at")}}, indent=1, ensure_ascii=False))
             else:
                 print("Inbox: " + line(report))
             return EXIT[report["status"]]
         if args.verb == "start":
-            agent, warning = agent_for(args.model, args.agent)
-            if warning:
-                print(f"⚠️  {warning}", file=sys.stderr)
+            agent = args.agent
+            if args.model is not None:
+                agent, warning = agent_for(args.model, agent)
+                if warning:
+                    print(f"⚠️  {warning}", file=sys.stderr)
             report = start(args.page, successor_of=args.successor_of, title=args.title, agent=agent,
                            target_fraction=args.target)
             print("Inbox: " + line(report))

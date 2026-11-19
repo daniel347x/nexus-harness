@@ -14,7 +14,7 @@ set -euo pipefail
 _OC_HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
-  echo "usage: bash $_OC_HERE/oc.sh ‹name› [args…]   (e.g. view, sessions, steer, launch, preflight, seal, peek, search, session, shelves, seat)"
+  echo "usage: bash $_OC_HERE/oc.sh ‹name› [args…]   (e.g. view, sessions, steer, launch, standing, preflight, seal, peek, search, session, shelves, seat)"
   echo "scripts:"; for f in "$_OC_HERE"/oc_*.py; do n="$(basename "$f" .py)"; echo "  ${n#oc_}"; done
   exit 2
 fi

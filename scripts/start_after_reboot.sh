@@ -63,3 +63,8 @@ else bash "$HERE/claude_host.sh" start >/dev/null && echo "Claude host: start re
 sleep 3
 for p in 4097 4096 9899 9911; do up "$p" && echo "  $p responding" || echo "  $p NOT responding"; done
 host_ok && echo "  Claude host healthy" || echo "  Claude host NOT healthy; see ~/.local/state/opencode-companion/claude-headless/service.log"
+
+# Recover only the standing roles, once their runtimes and a real Workflowy tab answer.
+WORKFLOWY_MCP_HTTP_DIAL_HOST="${WORKFLOWY_MCP_HTTP_DIAL_HOST:-$WIN_HOST}" \
+  "${CLEAN[@]}" bash "$HERE/oc.sh" standing ensure --wait-ready ||
+  echo "Standing agents: recovery incomplete; see the output above and retry oc.sh standing ensure." >&2
