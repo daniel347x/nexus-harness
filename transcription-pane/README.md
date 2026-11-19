@@ -2065,7 +2065,7 @@ version, whichever tab wrote or captured it, only after the words from before Re
 older revision of that same version, and a result still waiting in the menu, have gone to the bounded originals list
 (desktop ↩ originals, phone `pane_m_v1:original`); if that write does not stick, the draft stays. A draft edited after
 Send stays on its chip and is not described as cleared. A version another tab wrote that this page displayed and then
-edited or sent is taken over or cleared exactly. A version written independently, beside or after the displayed one,
+edited, sent or deleted is taken over or cleared exactly, including that version's own earlier line, after the originals hand-off. The saved version remembers that line, so a later Send or Delete still clears it after a reload. A colour or stopped-mark repair of a draft another tab wrote stays on this page until the next edit. A version written independently, beside or after the displayed one,
 is left alone and shown. Two documents that share a tab's session do not republish each other's drafts.
 Checks:
 `tests/drafts.test.cjs` and `tests/u07-exact.test.cjs`. Activation: a page reload (desktop and `/m`).

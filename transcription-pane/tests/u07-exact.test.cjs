@@ -720,3 +720,282 @@ test('WO-6 F1 a throwing read on an older revision refuses the delete', () => {
   storage.arm.on = false;
   assert.equal(storage.map.has(older), true);
 });
+
+// Foreign-line settlement. X is closed, or moved to another draft, before a clear assertion, so the
+// intentional open-tab re-save cannot disguise a failed clear. These cases fail on 2cf229da.
+
+function refine(store, id, next) {
+  store.mark(id, 'refining');
+  const full = store.get(id).text;
+  store.transition(id, { text: next, alt: { text: full, kind: 'original' } });
+  store.mark(id, 'refined');
+}
+function twiceForeign(storage) {
+  const x = open(storage, 'tab-x');
+  const d = x.load('');
+  x.setText(d.id, 'raw dictation T0');
+  refine(x, d.id, 'refined R1');
+  x.setText(d.id, 'refined R1\n\n---\n\nmore dictation');
+  refine(x, d.id, 'refined R2');
+  return { x, id: d.id };
+}
+const releaseOf = holder => words => { holder.push(...words); return true; };
+
+test('foreign-line: delete of a twice-refined draft from a new tab hands both originals and nothing returns', () => {
+  const storage = memory();
+  const { id } = twiceForeign(storage);
+  const y = open(storage, 'tab-y');
+  y.load('');
+  const holder = [];
+  y.remove(id, { release: releaseOf(holder) });
+  assert.ok(holder.includes('raw dictation T0'), 'the first original reaches the holder');
+  assert.ok(holder.includes('refined R1\n\n---\n\nmore dictation'), 'the second original reaches the holder');
+  const z = open(storage, 'tab-z');
+  z.load('');
+  assert.equal(chips(z).length, 0);
+  assert.equal(holds(storage, 'refined R1\n\n---\n\nmore dictation') || holds(storage, 'refined R2'), false);
+});
+
+test('foreign-line: three Refines then one Delete from a new tab leaves nothing', () => {
+  const storage = memory();
+  const x = open(storage, 'tab-x');
+  const d = x.load('');
+  x.setText(d.id, 'raw T0');
+  refine(x, d.id, 'refined R1');
+  refine(x, d.id, 'refined R2');
+  refine(x, d.id, 'refined R3');
+  const y = open(storage, 'tab-y');
+  y.load('');
+  const holder = [];
+  y.remove(d.id, { release: releaseOf(holder) });
+  assert.ok(holder.includes('raw T0'));
+  assert.ok(holder.includes('refined R1'));
+  assert.ok(holder.includes('refined R2'));
+  const z = open(storage, 'tab-z');
+  z.load('');
+  assert.equal(chips(z).length, 0);
+  assert.equal(holds(storage, 'refined R1') || holds(storage, 'refined R2') || holds(storage, 'refined R3'), false);
+});
+
+test('foreign-line: edit then Delete settles the source line', () => {
+  const storage = memory();
+  const { id } = twiceForeign(storage);
+  const y = open(storage, 'tab-y');
+  y.load('');
+  y.setText(id, 'refined R2 plus an edit in Y');
+  const holder = [];
+  y.remove(id, { release: releaseOf(holder) });
+  assert.ok(holder.includes('raw dictation T0'));
+  const z = open(storage, 'tab-z');
+  z.load('');
+  assert.equal(chips(z).length, 0);
+  assert.equal(holds(storage, 'refined R1\n\n---\n\nmore dictation'), false);
+});
+
+test('foreign-line: adopt then Send leaves no source-line chip', () => {
+  const storage = memory();
+  const { id } = twiceForeign(storage);
+  const y = open(storage, 'tab-y');
+  y.load('');
+  y.setText(id, 'refined R2 plus an edit in Y');
+  const holder = [];
+  const witness = y.witnessOf(id);
+  assert.equal(y.sent(id, y.get(id).rev, 'refined R2 plus an edit in Y', { ...witness, release: releaseOf(holder) }), true);
+  assert.ok(holder.includes('raw dictation T0'));
+  const z = open(storage, 'tab-z');
+  z.load('');
+  assert.equal(chips(z).length, 0);
+  assert.equal(holds(storage, 'refined R1\n\n---\n\nmore dictation') || holds(storage, 'refined R2'), false);
+});
+
+test('foreign-line: reload between edit and Send still settles the source line', () => {
+  const storage = memory();
+  const { id } = twiceForeign(storage);
+  const y = open(storage, 'tab-y');
+  y.load('');
+  y.setText(id, 'refined R2 plus an edit in Y');
+  const y2 = open(storage, 'tab-y');
+  y2.load('');
+  assert.equal(chips(y2).map(item => item.text).join('|'), 'refined R2 plus an edit in Y');
+  const holder = [];
+  const witness = y2.witnessOf(id);
+  assert.equal(y2.sent(id, y2.get(id).rev, y2.get(id).text, { ...witness, release: releaseOf(holder) }), true);
+  assert.ok(holder.includes('raw dictation T0'));
+  const z = open(storage, 'tab-z');
+  z.load('');
+  assert.equal(chips(z).length, 0);
+  assert.equal(holds(storage, 'refined R1\n\n---\n\nmore dictation'), false);
+});
+
+test('foreign-line: a new tab between edit and Send still settles the source line', () => {
+  const storage = memory();
+  const { id } = twiceForeign(storage);
+  const y = open(storage, 'tab-y');
+  y.load('');
+  y.setText(id, 'refined R2 plus an edit in Y');
+  const z = open(storage, 'tab-z');
+  z.load('');
+  const holder = [];
+  const witness = z.witnessOf(id);
+  assert.equal(z.sent(id, z.get(id).rev, z.get(id).text, { ...witness, release: releaseOf(holder) }), true);
+  assert.ok(holder.includes('raw dictation T0'));
+  const fresh = open(storage, 'tab-fresh');
+  fresh.load('');
+  assert.equal(chips(fresh).length, 0);
+  assert.equal(holds(storage, 'refined R1\n\n---\n\nmore dictation') || holds(storage, 'refined R2 plus an edit in Y'), false);
+});
+
+test('foreign-line: extra-chip Send settles that record line and leaves the independent edit', () => {
+  const storage = memory();
+  const x = open(storage, 'tab-x');
+  const d = x.load('');
+  x.setText(d.id, 'shared start');
+  const y = open(storage, 'tab-y');
+  y.load('');
+  refine(x, d.id, 'x refined once');
+  refine(x, d.id, 'x refined twice');
+  y.setText(d.id, 'shared start, edited in y');
+  const y2 = open(storage, 'tab-y');
+  y2.load('');
+  const extra = y2.list().find(item => item.id !== d.id && item.text === 'x refined twice');
+  assert.ok(extra, 'the later independent refine is a chip beside the edit');
+  const holder = [];
+  const witness = y2.witnessOf(extra.id);
+  assert.equal(y2.sent(extra.id, extra.rev, extra.text, { ...witness, release: releaseOf(holder) }), true);
+  assert.ok(holder.includes('x refined once') || holder.includes('shared start'));
+  const y3 = open(storage, 'tab-y');
+  y3.load('');
+  assert.equal(y3.list().some(item => item.text === 'x refined twice' || item.text === 'x refined once'), false);
+  assert.ok(y3.list().some(item => item.text === 'shared start, edited in y'));
+  assert.equal(holds(storage, 'x refined once') || holds(storage, 'x refined twice'), false);
+});
+
+test('foreign-line: a boot load does not adopt a foreign refining draft or a foreign colour repair', () => {
+  const storage = memory();
+  const x = open(storage, 'tab-x');
+  const d = x.load('');
+  x.setText(d.id, 'dictated words');
+  x.mark(d.id, 'refining');
+  const before = [...storage.map.keys()].filter(key => key.includes('~')).sort();
+  const y = open(storage, 'tab-y');
+  y.load('');
+  assert.equal(y.get(d.id).mark, 'failed');
+  assert.equal(y.get(d.id).owner, 'tab-x');
+  const after = [...storage.map.keys()].filter(key => key.includes('~')).sort();
+  assert.deepEqual(after, before, 'the stopped-mark repair did not write');
+  const yDraft = y.openEmpty();
+  y.setText(yDraft.id, 'second draft');
+  const witness = y.witnessOf(yDraft.id);
+  const record = JSON.parse(storage.getItem(witness.key));
+  record.meta.color = 0;
+  storage.setItem(witness.key, JSON.stringify(record));
+  const keys = [...storage.map.keys()].filter(key => key.includes('~')).sort();
+  const z = open(storage, 'tab-z');
+  z.load('');
+  const later = [...storage.map.keys()].filter(key => key.includes('~')).sort();
+  assert.deepEqual(later, keys, 'the colour repair did not adopt a foreign draft');
+  assert.equal(z.list().filter(item => item.text === 'dictated words' || item.text === 'second draft').length, 2);
+});
+
+test('foreign-line control: a once-refined foreign delete stays deleted', () => {
+  const storage = memory();
+  const x = open(storage, 'tab-x');
+  const d = x.load('');
+  x.setText(d.id, 'raw T0');
+  refine(x, d.id, 'refined once');
+  const y = open(storage, 'tab-y');
+  y.load('');
+  y.remove(d.id, { release: () => true });
+  const z = open(storage, 'tab-z');
+  z.load('');
+  assert.equal(chips(z).length, 0);
+  assert.equal(holds(storage, 'refined once'), false);
+});
+
+test('foreign-line control: same-tab Delete still hands the originals', () => {
+  const storage = memory();
+  const { x, id } = twiceForeign(storage);
+  const holder = [];
+  x.remove(id, { release: releaseOf(holder) });
+  assert.ok(holder.includes('raw dictation T0'));
+  assert.ok(holder.includes('refined R1\n\n---\n\nmore dictation'));
+  const z = open(storage, 'tab-z');
+  z.load('');
+  assert.equal(chips(z).length, 0);
+});
+
+test('foreign-line control: Restore deleted brings the text back and not the source line', () => {
+  const storage = memory();
+  const { id } = twiceForeign(storage);
+  const y = open(storage, 'tab-y');
+  y.load('');
+  y.remove(id, { release: () => true });
+  y.restoreDeleted();
+  const z = open(storage, 'tab-z');
+  z.load('');
+  assert.equal(chips(z).map(item => item.text).join('|'), 'refined R2');
+});
+
+test('foreign-line control: a later independent write survives Delete and Send', () => {
+  const storage = memory();
+  const { x, id } = twiceForeign(storage);
+  const y = open(storage, 'tab-y');
+  y.load('');
+  x.setText(id, 'written independently after Y loaded');
+  y.remove(id, { release: () => true });
+  const z = open(storage, 'tab-z');
+  z.load('');
+  assert.ok(z.list().some(item => item.text === 'written independently after Y loaded'));
+  assert.equal(holds(storage, 'refined R1\n\n---\n\nmore dictation'), false);
+  const x2 = open(storage, 'tab-x2');
+  const other = x2.load('');
+  x2.setText(other.id, 'a second draft');
+  const y2 = open(storage, 'tab-y2');
+  y2.load('');
+  x2.setText(other.id, 'second draft, written after y2 loaded');
+  const witness = y2.witnessOf(other.id);
+  assert.equal(y2.sent(other.id, y2.get(other.id).rev, 'a second draft', { ...witness, release: () => true }), true);
+  assert.equal(holds(storage, 'second draft, written after y2 loaded'), true);
+});
+
+test('foreign-line control: a failed holder hand-off removes nothing', () => {
+  const storage = memory();
+  const { id } = twiceForeign(storage);
+  const y = open(storage, 'tab-y');
+  y.load('');
+  const witness = y.witnessOf(id);
+  assert.throws(() => y.remove(id, { release: () => false }), /would not delete/);
+  assert.equal(storage.getItem(witness.key), witness.value);
+  assert.equal(holds(storage, 'refined R1\n\n---\n\nmore dictation'), true);
+  const send = open(storage, 'tab-send');
+  send.load('');
+  const ack = send.witnessOf(id);
+  assert.equal(send.sent(id, send.get(id).rev, 'refined R2', { ...ack, release: () => false }), false);
+  assert.equal(storage.getItem(ack.key), ack.value);
+});
+
+test('foreign-line control: a still-open tab re-saves the draft it is showing', () => {
+  const storage = memory();
+  const { x, id } = twiceForeign(storage);
+  const y = open(storage, 'tab-y');
+  y.load('');
+  y.remove(id, { release: () => true });
+  x.sync({ key: 'pane_drafts_v1:x' });
+  assert.equal(x.get(id) && x.get(id).text, 'refined R2');
+});
+
+test('foreign-line control: the writing tab on another draft does not bring the deleted line back', () => {
+  const storage = memory();
+  const { x, id } = twiceForeign(storage);
+  const other = x.openEmpty();
+  x.setText(other.id, 'another draft in the box');
+  const y = open(storage, 'tab-y');
+  y.load('');
+  y.remove(id, { release: () => true });
+  x.sync({ key: 'pane_drafts_v1:x' });
+  assert.equal(x.get(id), null);
+  const z = open(storage, 'tab-z');
+  z.load('');
+  assert.equal(z.list().some(item => item.text === 'refined R2' || item.text === 'refined R1\n\n---\n\nmore dictation'), false);
+  assert.ok(z.list().some(item => item.text === 'another draft in the box'));
+});
