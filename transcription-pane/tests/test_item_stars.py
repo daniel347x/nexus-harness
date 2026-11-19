@@ -585,12 +585,15 @@ class Routes(unittest.TestCase):
                 return {'claude': [{'sessionRef': 'h_session', 'scopes': [{'scopeRef': 'h_main'}],
                                     'title': 'kept copy', 'archived': {'key': CLAUDE, 'prunedAt': None}}]}
 
-        self.httpd.claude_reader, self.httpd.history_archive = Claude(), Archive()
+        archive = Archive()
+        self.httpd.claude_reader, self.httpd.history_archive = Claude(), archive
         key = 'item:' + CLAUDE + '@msg_report'
         code, where = self.request('/api/item-stars/resolve?' + urlencode({'key': key}))
         self.assertEqual((code, where['live'], where['trimmed'], where['history']['key']), (200, None, True, CLAUDE))
         self.assertEqual(where['history']['program'], None)
         self.assertNotIn('manager', where['history'])
+        self.assertEqual(archive.session_calls, [[CLAUDE]])
+        self.assertEqual(archive.route_calls, [])
         code, where = self.resolve_in(key, 'claude', ['old_host_handle', 'main'])
         self.assertEqual((code, where['available'], where['seq'], where['trimmed']), (200, False, None, True))
 
@@ -600,17 +603,31 @@ class Routes(unittest.TestCase):
                 return {'claude': [], 'opencode': [{
                     'id': 'ses_mgr000000001', 'sessionRef': 'h_oc', 'scopes': [{'scopeRef': 'h_main'}],
                     'title': 'Manager-Session-9', 'kind': 'manager', 'role': 'Manager', 'manager': True,
-                    'program': 'AB12CD', 'lineage': {'program': 'SHOULD'},
+                    'fileEpoch': 'h_epoch', 'program': 'AB12CD', 'lineage': {'program': 'SHOULD'},
                     'archived': {'key': 'opencode:ses_mgr000000001'}}]}
 
-        self.httpd.history_archive = Archive()
+        archive = Archive()
+        self.httpd.history_archive = archive
         code, where = self.request('/api/item-stars/resolve?' + urlencode({'key': 'item:opencode:ses_mgr000000001@msg_1'}))
         self.assertEqual(code, 200)
         self.assertEqual(where['history'], {
             'key': 'opencode:ses_mgr000000001', 'sessionRef': 'h_oc', 'scopeRef': 'h_main',
-            'title': 'Manager-Session-9', 'program': 'AB12CD', 'role': 'Manager', 'displayRole': None,
-            'roleSource': None, 'kind': 'manager', 'ocRole': None, 'archivedBackend': 'opencode'})
+            'fileEpoch': 'h_epoch', 'title': 'Manager-Session-9', 'program': 'AB12CD', 'role': 'Manager',
+            'displayRole': None, 'roleSource': None, 'kind': 'manager', 'ocRole': None,
+            'archivedBackend': 'opencode'})
         self.assertNotIn('manager', where['history'])
+        self.assertEqual(archive.session_calls, [['opencode:ses_mgr000000001']])
+        self.assertEqual(archive.route_calls, [])
+
+    def test_resolve_history_asks_sessions_keys_not_route(self):
+        """Key-only resolve reads HistoryArchive.sessions(keys=), the binding copy's surface, not route()."""
+        archive = self.httpd.history_archive
+        self.assertTrue(callable(getattr(archive, 'sessions', None)))
+        code, where = self.request('/api/item-stars/resolve?' + urlencode({'key': 'item:' + OC + '@msg_absent'}))
+        self.assertEqual(code, 200, where)
+        self.assertIsNone(where['history'])
+        self.assertEqual(archive.session_calls, [[OC]])
+        self.assertEqual(archive.route_calls, [])
 
     def test_resolve_destination_schema_and_unavailable_reader(self):
         key = 'item:' + OC + '@msg_gone'
@@ -668,6 +685,8 @@ class Routes(unittest.TestCase):
         self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': True})
         code, where = self.request('/api/item-stars/resolve?key=' + star['key'])
         self.assertEqual((code, where['live'], where['history'], where['session']), (200, {'backend': 'opencode', 'id': SID}, None, OC))
+        self.assertEqual(self.archive.session_calls, [[OC]])
+        self.assertEqual(self.archive.route_calls, [])
 
     def test_combined_unstar_and_note_route_uses_the_one_store_change(self):
         star = self.star_of('Please check the build')
