@@ -2233,9 +2233,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       Object.assign(chat,{start:false,from:undefined,delta:null,next:null,seek:false,terminal:true,keep:chat.top});
       $('first').setAttribute('aria-pressed','false');
       followCheck();
-    } else if (data.status !== 'indexing' && normalized.deltaCursor && (!events.length || normalized.coverage.atEnd)) {
-      // The newest row is on screen: from here this is the live tail, read on by its delta, every loaded row kept while
-      // the conversation stays open. The rows that arrive later while he reads above are new to him.
+    } else if (data.status !== 'indexing' && normalized.deltaCursor && (!events.length || normalized.coverage.newerKnown === false)) {
+      // The newest-row fact comes from rows ahead (the reader's newerKnown, the server's rowsAhead), never from a
+      // metadata-only continuation, so the page that brings the newest row joins the live tail.
       Object.assign(chat,{start:false,from:undefined,delta:normalized.deltaCursor,next:null,seek:false,keep:chat.top});
       $('first').setAttribute('aria-pressed','false');
       followCheck();
