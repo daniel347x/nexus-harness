@@ -163,7 +163,7 @@ test('the unjournaled required POSTs carry no browser timer; journaled Send and 
 function phoneNode(id){
   const node={id:id||'',children:[],dataset:{},attributes:{},style:{setProperty(){},removeProperty(){}},hidden:false,textContent:'',innerHTML:'',value:'',
     classList:{add(){},remove(){},toggle(){},contains(){return false;}},append(){},prepend(){},insertBefore(){},replaceChildren(){},remove(){},
-    setAttribute(){},getAttribute(){return null;},removeAttribute(){},addEventListener(){},removeEventListener(){},dispatchEvent(){},focus(){},blur(){},
+    setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},addEventListener(){},removeEventListener(){},dispatchEvent(){},focus(){},blur(){},
     scrollIntoView(){},closest(){return null;},querySelector(){return null;},querySelectorAll(){return [];},getClientRects(){return [];},
     getBoundingClientRect(){return {top:0,bottom:0,height:0};}};
   return node;

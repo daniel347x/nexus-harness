@@ -72,7 +72,7 @@ function fixture(hist, extra={}) {
     replaceChildren(...nodes){for(const n of this.children)n.parentNode=null;this.children=[];this.append(...nodes);}
     replaceWith(node){const p=this.parentNode,i=p.children.indexOf(this);node.remove();p.children[i]=node;node.parentNode=p;this.parentNode=null;}
     remove(){if(this.parentNode){const i=this.parentNode.children.indexOf(this);this.parentNode.children.splice(i,1);this.parentNode=null;}}
-    setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k]??null;}removeAttribute(k){delete this.attributes[k];}
+    setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k]??null;}removeAttribute(k){delete this.attributes[k];}toggleAttribute(name,force){const on=force===undefined?this.getAttribute(name)==null:!!force;on?this.setAttribute(name,''):this.removeAttribute(name);return on;}
     hidePopover(){}matches(){return false;}
     get scrollHeight(){return this.id==='history-viewport'?(elements.get('history-events')?.children.length||0)*100:100;}
     getBoundingClientRect(){let top=0;if(this.parentNode?.id==='history-events')top=this.parentNode.children.indexOf(this)*100-el('history-viewport').scrollTop;return {top,bottom:top+100,height:100};}
@@ -229,7 +229,7 @@ function phoneRules() {
   const storage={map:new Map(),get length(){return this.map.size;},key(i){return [...this.map.keys()][i] ?? null;},getItem(k){return this.map.get(k) ?? null;},setItem(k,v){this.map.set(k,String(v));},removeItem(k){this.map.delete(k);}};
   const ctx={console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,crypto:webcrypto,localStorage:storage,fetch:async()=>{throw new Error('offline');},
     setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){}};
-  ctx.document={getElementById:()=>null,addEventListener(){},createElement:()=>({style:{},dataset:{},classList:{toggle(){},add(){},remove(){}},append(){},replaceChildren(){},setAttribute(){},addEventListener(){}})};
+  ctx.document={getElementById:()=>null,addEventListener(){},createElement:()=>({style:{},dataset:{},classList:{toggle(){},add(){},remove(){}},append(){},replaceChildren(){},setAttribute(){},toggleAttribute(){},addEventListener(){}})};
   ctx.navigator={clipboard:{writeText:async()=>{}}};ctx.location={href:'http://pane.test/m',search:'',origin:'http://pane.test'};ctx.performance={now:()=>Date.now()};
   vm.createContext(ctx);
   vm.runInContext('globalThis.window=globalThis; window.matchMedia=()=>({matches:false,addEventListener(){},addListener(){}});',ctx);

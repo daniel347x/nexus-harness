@@ -271,7 +271,7 @@ function phoneRules(server,{storage=new Storage(),dom=false,ownership=false,draf
   const ctx={console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,crypto:webcrypto,
     localStorage:storage,fetch,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){}};
   const element=()=>({value:'',textContent:'',children:[],style:{setProperty(){}},dataset:{},classList:{toggle(){},add(){},remove(){}},
-    append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this.children=nodes;},setAttribute(){},
+    append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this.children=nodes;},setAttribute(){},toggleAttribute(){},
     addEventListener(name,fn){this['on'+name]=fn;},querySelector(){return null;},querySelectorAll(){return [];},setSelectionRange(){},
     scrollHeight:100,clientHeight:100,getBoundingClientRect(){return {top:0,bottom:100,height:100};}});
   const el=id=>{if(!elements.has(id))elements.set(id,element());return elements.get(id);};

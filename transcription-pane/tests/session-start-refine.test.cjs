@@ -141,7 +141,7 @@ test('desktop ＋: paragraphs go after the first message and their box empties o
 function phone() {
   const elements = new Map(), node = () => ({children:[],dataset:{},style:{setProperty(){},removeProperty(){}},hidden:false,textContent:'',value:'',disabled:false,selectionStart:0,selectionEnd:0,
     classList:{add(){},remove(){},toggle(){},contains(){return false;}},append(...n){this.children.push(...n);},replaceChildren(...n){this.children=n;},remove(){},
-    setAttribute(){},getAttribute(){return null;},removeAttribute(){},addEventListener(){},removeEventListener(){},focus(){},blur(){},
+    setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},addEventListener(){},removeEventListener(){},focus(){},blur(){},
     setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;},scrollIntoView(){},closest(){return null;},querySelector(){return null;},querySelectorAll(){return [];},
     getClientRects(){return [];},getBoundingClientRect(){return {top:0,bottom:0,height:0};}});
   const el = id => { if (!elements.has(id)) elements.set(id, node()); return elements.get(id); };
@@ -215,7 +215,7 @@ const CLAUDE = {source:'host', role:'Manager', scope:'main', uuid:OLD, execution
 function phonePinned({eventsMode = () => 'match', hold = false, holdSecond = false, noContext = false, opencode = false} = {}) {
   const elements = new Map(), node = () => ({children:[],dataset:{},style:{setProperty(){},removeProperty(){}},hidden:false,textContent:'',value:'',disabled:false,selectionStart:0,selectionEnd:0,
     classList:{add(){},remove(){},toggle(){},contains(){return false;}},append(...n){this.children.push(...n);},replaceChildren(...n){this.children=n;},remove(){},
-    setAttribute(){},getAttribute(){return null;},removeAttribute(){},addEventListener(){},removeEventListener(){},focus(){},blur(){},
+    setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},addEventListener(){},removeEventListener(){},focus(){},blur(){},
     setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;},scrollIntoView(){},closest(){return null;},querySelector(){return null;},querySelectorAll(){return [];},
     getClientRects(){return [];},getBoundingClientRect(){return {top:0,bottom:0,height:0};}});
   const el = id => { if (!elements.has(id)) elements.set(id, node()); return elements.get(id); };

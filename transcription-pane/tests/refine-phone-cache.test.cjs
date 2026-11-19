@@ -13,7 +13,7 @@ function phoneFixture({hold=false}={}) {
   const requests = [], bodies = [], urls = [];
   const el = id => {
     if (!elements.has(id)) elements.set(id, { value:'', dataset:{}, style:{}, textContent:'', hidden:false,
-      selectionStart:0, selectionEnd:0, classList:{add(){},remove(){}}, setAttribute(name,value){this[name]=String(value);},
+      selectionStart:0, selectionEnd:0, classList:{add(){},remove(){}}, setAttribute(name,value){this[name]=String(value);},toggleAttribute(name,force){const on=force===undefined?this[name]==null:!!force;if(on)this[name]='';else delete this[name];return on;},
       setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;}, querySelector(){return null;},
       replaceChildren(){}, append(){}, addEventListener(){}, removeEventListener(){} });
     return elements.get(id);

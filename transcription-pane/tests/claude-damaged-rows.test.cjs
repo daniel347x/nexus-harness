@@ -63,7 +63,7 @@ function desktopFixture(srv) {
     insertBefore(x,next){x.remove();x.parentNode=this;this.children.splice(next?this.children.indexOf(next):this.children.length,0,x);}
     replaceChildren(...items){for(const x of this.children)x.parentNode=null;this.children=[];this.append(...items);}
     remove(){if(this.parentNode){const p=this.parentNode;p.children.splice(p.children.indexOf(this),1);this.parentNode=null;}}
-    setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k];}removeAttribute(k){delete this.attributes[k];}addEventListener(n,f){this.listeners[n]=f;}
+    setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k];}removeAttribute(k){delete this.attributes[k];}toggleAttribute(name,force){const on=force===undefined?this.getAttribute(name)==null:!!force;on?this.setAttribute(name,''):this.removeAttribute(name);return on;}addEventListener(n,f){this.listeners[n]=f;}
     hidePopover(){}matches(){return false;}
     get scrollHeight(){return this.id==='history-viewport'?el('history-events').children.length*100:100;}
     getBoundingClientRect(){const top=this.parentNode?.id==='history-events'?this.parentNode.children.indexOf(this)*100-el('history-viewport').scrollTop:0;return {top,bottom:top+100};}
@@ -216,7 +216,7 @@ function phoneNode(tag,id) {
     insertBefore(x,next){x.parentNode=node;const at=next?node.children.indexOf(next):-1;if(at<0)node.children.push(x);else node.children.splice(at,0,x);node.childElementCount=node.children.length;},
     replaceChildren(...items){node.children=[];node.childElementCount=0;node.append(...items);},
     remove(){const p=node.parentNode;if(p){const at=p.children.indexOf(node);if(at>=0)p.children.splice(at,1);p.childElementCount=p.children.length;node.parentNode=null;}},
-    setAttribute(k,v){node.attributes[k]=String(v);},getAttribute(k){return node.attributes[k] ?? null;},removeAttribute(k){delete node.attributes[k];},
+    setAttribute(k,v){node.attributes[k]=String(v);},getAttribute(k){return node.attributes[k] ?? null;},removeAttribute(k){delete node.attributes[k];},toggleAttribute(name,force){const on=force===undefined?node.getAttribute(name)==null:!!force;on?node.setAttribute(name,''):node.removeAttribute(name);return on;},
     addEventListener(){},removeEventListener(){},dispatchEvent(){},focus(){},blur(){},scrollIntoView(){},closest(){return null;},
     querySelector(selector){return findFirst(node, selector);},querySelectorAll(selector){return findAll(node, selector);},getClientRects(){return [];},getBoundingClientRect(){return {top:0,bottom:0,height:0};}};
   Object.defineProperty(node,'firstChild',{get:()=>node.children[0] || null});

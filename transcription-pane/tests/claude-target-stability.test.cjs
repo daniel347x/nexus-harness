@@ -176,7 +176,7 @@ async function parityDesktop(events){
 async function parityPhone(events){
   const elements=new Map(),store=new Map([['refine_anthropic_api_key','offline-not-a-key']]);
   const el=id=>{ if(!elements.has(id)) elements.set(id,{value:'',dataset:{},style:{},textContent:'',hidden:false,
-    selectionStart:0,selectionEnd:0,classList:{add(){},remove(){}},setAttribute(name,value){this[name]=String(value);},
+    selectionStart:0,selectionEnd:0,classList:{add(){},remove(){}},setAttribute(name,value){this[name]=String(value);},toggleAttribute(name,force){const on=force===undefined?this[name]==null:!!force;if(on)this[name]='';else delete this[name];return on;},
     setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;},querySelector(){return null;},
     replaceChildren(){},append(){},addEventListener(){},removeEventListener(){}}); return elements.get(id); };
   const t={source:'host',role:'Manager',scope:'main',uuid,executionId:'cc-'+uuid,generation:1,targetRef:ref('T'),backend:'claude'};

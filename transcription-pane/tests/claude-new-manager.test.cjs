@@ -420,7 +420,7 @@ function phoneNode() {
     get firstChild(){return this.children[0]||null;},get lastChild(){return this.children.at(-1)||null;},
     classList:{add(){},remove(){},toggle(){},contains(){return false;}},
     append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this.children=nodes;},remove(){},
-    setAttribute(){},getAttribute(){return null;},removeAttribute(){},addEventListener(){},removeEventListener(){},
+    setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},addEventListener(){},removeEventListener(){},
     focus(){},blur(){},setSelectionRange(){},scrollIntoView(){},closest(){return null;},
     querySelector(selector){return selector.startsWith('.')?this.children.find(n=>n.className?.split(' ').includes(selector.slice(1)))||null:null;},
     querySelectorAll(){return [];},getClientRects(){return [];},getBoundingClientRect(){return {top:0,bottom:0,height:0};}};
