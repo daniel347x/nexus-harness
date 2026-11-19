@@ -429,5 +429,36 @@ class ApiTests(unittest.TestCase):
         page=self.page()
         self.assertIsNone(page["busy"]); self.assertEqual(page["runningCalls"], [])   # malformed: unknown, not idle
 
+    def test_u13_binding_on_this_opencode_service(self):
+        """Exact OpenCode binding on this file's Handler. Host inventory-filtered exactness,
+        invalid source, stale History epoch, and archived role/program stay
+        test_conversation_binding.py::Binding.test_exact_binding_while_a_sidebar_list_would_fail,
+        test_invalid_source_never_cross_addresses,
+        test_stale_history_epoch_is_changed_binding_not_another_conversation, and
+        test_history_keeps_recorded_role_and_program_and_a_missing_key_is_missing."""
+        sid = SID
+        other = 'ses_notthisfixture01'
+        def meta(asked):
+            if asked != sid:
+                raise pane.ReaderError(404, 'missing', 'no such session')
+            return {'id': sid, 'title': 'Fixture session', 'program': 'title-not-a-core'}, 4
+        self.server.opencode_conversation._metadata = meta
+        key = 'opencode:' + sid
+        code, data, _, _ = self.http('/api/conversation/binding?' + urlencode({'projection': 'opencode', 'sessionKey': key}), origin=False)
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data['descriptor']['sessionKey'], key)
+        self.assertEqual(data['descriptor']['roleFacts']['role'], 'unknown')
+        self.assertIs(data['descriptor']['roleFacts']['isManager'], False)
+        self.assertIsNone(data['descriptor']['program'])
+        self.assertEqual(data['binding']['sessionRef'], sid)
+        code, again, _, _ = self.http('/api/conversation/binding?' + urlencode({'projection': 'opencode', 'sessionKey': key}), origin=False)
+        self.assertEqual(again['binding']['sessionRef'], sid)
+        self.assertNotEqual(again['binding']['sessionRef'], other)
+        code, missing, _, _ = self.http('/api/conversation/binding?' + urlencode({'projection': 'opencode', 'sessionKey': 'opencode:' + other}), origin=False)
+        self.assertEqual((code, missing['outcome']), (404, 'missing'))
+        code, crossed, _, _ = self.http('/api/conversation/binding?' + urlencode({'projection': 'host', 'sessionKey': key}), origin=False)
+        self.assertEqual(code, 400, crossed)
+        self.assertNotEqual((crossed.get('binding') or {}).get('sessionRef'), sid)
+
 
 if __name__ == "__main__": unittest.main()
