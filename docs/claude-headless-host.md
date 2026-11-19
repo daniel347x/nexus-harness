@@ -724,6 +724,17 @@ no signal, kill, restart or program halt. `Supervisor.proved_loss` publishes wat
 preserving every existing Manager recovery exclusion. A superseded registration stays stopped
 even if its page is later re-elected; it needs a fresh check and timer.
 
+With no `#mgr-watch` page open, `current_watch` elects the registered inbox agent (covering,
+starting or overdue), read off its state file by `read_inbox`, with one OpenCode session read
+for liveness (a `cc-` inbox: the host's own records, never a call back into the host). Its hooks
+carry `session: "inbox"` on one slot, `watch:inbox`: arm only from the current inbox session,
+proved alive, with the page's own proof (`check_arm`); wake, progress and stop only from the
+conversation holding the registration. Overdue, unproved liveness or another session's
+registration is not covering; through a handoff the predecessor's armed check stands until the
+successor arms. The inbox counts toward notices only while it covers. Health advertises
+`watch_coordination.inbox: 1`, and `oc.sh timer --watch --inbox` never sends a hook to a host
+without it.
+
 On coverage takeover/fallback and primary changes, one factual **WATCH COVERAGE NOTICE**
 re-resolves `oc_managers.current_target(..., primary=True)` at send time, never
 `QuotaWake.current_manager` and never the inbox. Claude delivery reuses native reconnect and

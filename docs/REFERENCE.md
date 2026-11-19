@@ -906,6 +906,15 @@ and a program bell does not follow a successor Conductor. No restart required.
 receipts. Only **covering** transfers the primary's recurring check-in and self-started quota
 loop. An unreadable/stale bridge, a live process alone or an open page proves no coverage.
 
+- **With no `#mgr-watch` page open, the inbox agent is the watch** (`Watch: the inbox agent Inbox-NNN, as no
+  sub-session carries #mgr-watch`; JSON `watch.id` `inbox`, `kind` `inbox`), while it reads covering, starting or
+  overdue. After each completed check it runs `oc.sh timer 50m --watch --inbox --label check-in` in its own background
+  shell (`--watch-progress` and `--watch-stop` take `--inbox` too). It covers only with the current inbox session
+  proved alive, a completed check within 10 minutes and its timer's witness; overdue never covers. Through a handoff
+  the predecessor's armed check covers until the successor arms its own. It counts toward notices only while it
+  covers: its start sends the primary nothing, taking over one notice, losing coverage one. A page always wins: it
+  supersedes the inbox's registration, and a re-elected inbox needs a fresh check. A host without
+  `health.watch_coordination.inbox` is never called: the timer prints `Watch: registration not confirmed …`.
 - `oc.sh session sub --watch` publishes **starting**, never ready; the kind flags, page tags
   and opening templates are unchanged. After its first completed liveness/quota sweep, the
   watch starts **its own background shell**:
@@ -973,6 +982,11 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   re-attaches to a batch still out.
 - **History:** `log [--since 24h] [--json]`, and after each batch the day's history as `📜 Inbox log · YYYY-MM-DD`
   under the inbox's session page (readable in the Manager App's 📄 View). `queue` lists the open items.
+- **The hourly check-in:** while no `#mgr-watch` page is open the inbox is the watch (*Watch coverage*, above): the
+  bare `oc.sh view`, `-v --since 1h --no-summary` only for a candidate, quota (`oc.sh usage`) unless the allocator
+  covers, and each finding into the batch with `finding KEY --text … [--program "[ap:P]"] [--urgent] [--again |
+  --known]`: a new item (sender `Inbox-NNN check-in`) held once per KEY, its successor included. A quiet check sends
+  nothing. Its job: [ap:Z08PJ3] *The hourly check-in*.
 
 ## Archive cut at a wave boundary
 
