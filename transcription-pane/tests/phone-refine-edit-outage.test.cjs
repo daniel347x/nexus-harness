@@ -56,7 +56,7 @@ function fixture(eventsMode) {
         content: [{ type: 'text', text: 'clean' }] }))); });
     } };
   vm.createContext(ctx);
-  vm.runInContext(read('drafts.js') + '\n' + read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' +
+  vm.runInContext(read('edit-records.js') + '\n' + read('drafts.js') + '\n' + read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' +
     read('refine-settings.js') + '\n' +
     read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', ctx);
   const drafts = ctx.phone.drafts();

@@ -80,7 +80,7 @@
       await new Promise(r=>frame.onload=r);const w=frame.contentWindow,d=w.document;
       await until(()=>w.page?.drafts()&&(!isPhone||w.page.state.target),'page startup');
       const store=w.page.drafts(),stage=store.stage;
-      store.stage=function(text){const draft=stage.call(this,text);fx.stages.push({id:draft.id,text:draft.text,active:store.activeId(),rev:draft.rev,persisted:[...fx.store.values()].includes(JSON.stringify(draft))});return draft;};
+      store.stage=function(text){const draft=stage.call(this,text);fx.stages.push({id:draft.id,text:draft.text,active:store.activeId(),rev:draft.rev,persisted:[...fx.store.values()].some(v=>{try{const r=JSON.parse(v);return r.text===draft.text&&(r.id===draft.id||r.key===draft.id);}catch(_){return false;}})});return draft;};
       const box=d.getElementById(isPhone?'m-draft':'transcript'),$=s=>d.querySelector('.opc-reply '+s),edit=(node,text,type='insertText')=>{node.value=text;node.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:type,data:text}));};
       const select=async i=>{if(isPhone)await w.page.selectManager(fx.managers[i].executionId);else await w.page.select(fx.managers[i].targetRef);};
       const start=async(key=KEY)=>{const n=fx.providers.length;w.opcReply.open({star:{key,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First topic.'});edit($('textarea'),'My answer is yes.');$('.opc-note-ras').click();$('.opc-reply-rab-whole-short-send').click();await until(()=>fx.providers.length===n+1,'instruction Refine');};

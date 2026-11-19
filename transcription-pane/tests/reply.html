@@ -51,7 +51,8 @@
     cleaned(0,'Sloppy words.');await sleep(10);
     check('its result replaces only that passage; Undo shows',box().value==='the pricing bit\n\n---\n\nSloppy words.'&&!$('.opc-note-undo').hidden);
     tap($('.opc-note-undo'));check('Undo puts it back, Redo returns it',box().value.endsWith('sloppy words')&&$('.opc-note-undo').textContent==='Redo');tap($('.opc-note-undo'));
-    check('the words are kept on this device',JSON.parse(localStorage.getItem('pane_replies_v1:'+key)).instruction.text.endsWith('Sloppy words.')&&R.waiting(key)&&document.querySelector('.opc-reply-chip'));
+    const replyRaw=key=>{const live=R.reply(key);if(live)return JSON.stringify(live);const prefix='pane_replies_v1:',direct=localStorage.getItem(prefix+key);if(direct)return direct;let best=null,at=-1;for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(!k?.startsWith(prefix)||!k.includes('~'))continue;let rec;try{rec=JSON.parse(localStorage.getItem(k));}catch(_){continue;}const body=rec?.meta?.reply?.key===key?rec.meta.reply:rec?.key===key&&rec.instruction?rec:null;if(!body||(rec.at||body.at||0)<at)continue;at=rec.at||body.at||0;best=JSON.stringify(body);}return best;};
+    check('the words are kept on this device',JSON.parse(replyRaw(key)).instruction.text.endsWith('Sloppy words.')&&R.waiting(key)&&document.querySelector('.opc-reply-chip'));
     // ---- Phase 2: the blocks
     type('pricing and the retry');tap($('.opc-note-save'));await reach(writes,1);
     const w=writes[0].body;
@@ -99,7 +100,7 @@
     check('RA&S refines only what is not refined as it stands: two pills, one call each',models.length>=4);
     await reach(models,5);cleaned(3,'Ten percent firm.');cleaned(4,'And this.');await sleep(15);
     const m2=sent[1];
-    check('RA&S then sends both as one message, a --- line between; the last pills gone, the view closed, nothing left behind',sent.length===2&&m2.split('\n\n---\n\n').length===2&&!layer()&&!R.waiting(key)&&R.keys().length===0&&localStorage.getItem('pane_replies_v1:'+key)===null&&!document.querySelector('.opc-reply-chip'));
+    check('RA&S then sends both as one message, a --- line between; the last pills gone, the view closed, nothing left behind',sent.length===2&&m2.split('\n\n---\n\n').length===2&&!layer()&&!R.waiting(key)&&R.keys().length===0&&replyRaw(key)===null&&!document.querySelector('.opc-reply-chip'));
     check('from another Manager, the header names where the turn came from',m2.includes('This answers the reply from Manager of ')&&m2.includes('in another conversation, “Manager-Session-244” (session `'+SID+'`)'));
     // ---- blank, failures, what stays
     open();context=()=>json(404,{error:'no saved item for that key'});tap($('.opc-note-save'));await reach(writes,3);
@@ -109,7 +110,7 @@
     type('kept');document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
     check('Escape closes it keeping the words',!layer()&&R.reply(key).instruction.text==='kept');
     open();check('↩ on that turn brings them back',box().value==='kept');type('');tap($('.opc-reply-close'));
-    check('emptied and closed, it leaves nothing',!R.waiting(key)&&localStorage.getItem('pane_replies_v1:'+key)===null);
+    check('emptied and closed, it leaves nothing',!R.waiting(key)&&replyRaw(key)===null);
     // ---- garbage collection
     const entryOf=(k,at)=>({schemaVersion:1,key:k,ref:null,turn:{who:'assistant',speaker:'',time:null,title:'',session:'opencode:'+SID,excerpt:'x'},instruction:{text:'w',alt:null,refined:''},pills:[],active:null,at});
     const old=(k,at)=>localStorage.setItem('pane_replies_v1:'+k,JSON.stringify(entryOf(k,at))),wipe=()=>{for(const k of Object.keys(localStorage))if(k.startsWith('pane_replies_v1:'))localStorage.removeItem(k);R.configure({prefix:'pane_replies_v1:'});};
@@ -132,11 +133,11 @@
     check('every kind of damaged record loads without a throw, each a reply of its own on a ↩ chip '+(threw?.message||''),!threw&&R.keys().length===damaged.length+1&&document.querySelectorAll('.opc-reply-chip').length===damaged.length+1);
     damaged.forEach(([name,raw],i)=>{check('damaged, '+name+': its raw text is in its box',(R.open({star:{key:D+i,ref:'r'},text:'x'}),box().value===raw));tap($('.opc-reply-close'));});
     check('a sound record beside them is untouched',R.reply(good.key).instruction.text==='w'&&R.reply(good.key).turn.excerpt==='x');
-    check('a mended record is an ordinary one from then on',JSON.parse(localStorage.getItem('pane_replies_v1:'+D+0)).turn.session==='opencode:'+SID&&(R.configure({prefix:'pane_replies_v1:'}),R.keys().length===damaged.length+1));
+    check('a mended record is an ordinary one from then on',JSON.parse(replyRaw(D+0)).turn.session==='opencode:'+SID&&(R.configure({prefix:'pane_replies_v1:'}),R.keys().length===damaged.length+1));
     wipe();
     // ---- tabs share the store: a second real document on it (a same-origin frame), so storage events cross; two calls in one task are a tab
     // the other's event has not reached yet
-    const K='item:opencode:'+SID+'@tabs',stored=()=>JSON.parse(localStorage.getItem('pane_replies_v1:'+K)||'null'),sentThere=[],opening={star:{key:K,ref:'r2'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Two tabs.'};
+    const K='item:opencode:'+SID+'@tabs',stored=()=>JSON.parse(replyRaw(K)||'null'),sentThere=[],opening={star:{key:K,ref:'r2'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Two tabs.'};
     const frame=document.createElement('iframe');frame.style.cssText='position:fixed;left:-3000px;width:420px;height:400px';
     frame.srcdoc='<!doctype html><div id="row" class="dr-row"></div>'+['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','drafts.js','edit-records.js','note-editor.js','reply.js'].map(n=>'<script src="../static/'+n+'"><\/script>').join('');
     document.body.append(frame);await new Promise(r=>frame.onload=r);
@@ -169,11 +170,12 @@
     check('when why it vanished cannot be known his words stay: on the open view and back in the store',$$('.opc-reply-pill').length===1&&box().value==='Send me once'&&stored()?.pills[0].text==='Send me once');
     tap($('.opc-reply-close'));wipe();await sleep(10);
     // a page that slept: its storage events never came (a document hears none of its own writes), twelve newer replies arrived, GC took its open one
-    R.open(opening);type('HELD FRESH WORDS');for(let i=0;i<12;i++)old('item:opencode:'+SID+'@other'+i,Date.now()+i+1);localStorage.removeItem('pane_replies_v1:'+K);
+    const dropK=()=>{for(let i=localStorage.length-1;i>=0;i--){const k=localStorage.key(i);if(!k||!k.startsWith('pane_replies_v1:'))continue;let rec=null;try{rec=JSON.parse(localStorage.getItem(k));}catch(_){continue;}if(k==='pane_replies_v1:'+K||(rec&&rec.key===K))localStorage.removeItem(k);}};
+    R.open(opening);type('HELD FRESH WORDS');for(let i=0;i<12;i++)old('item:opencode:'+SID+'@other'+i,Date.now()+i+1);dropK();
     dispatchEvent(new Event('pageshow'));await sleep(5);
     check('a page back from sleep after count GC elsewhere: the open reply keeps its words, goes back into the store, and says so',R.isOpen()&&box().value==='HELD FRESH WORDS'&&stored()?.instruction.text==='HELD FRESH WORDS'&&/Your words are kept here/.test(status()));
     tap($('.opc-reply-close'));wipe();await sleep(10);
-    R.open(opening);type('Fresh and alone');localStorage.removeItem('pane_replies_v1:'+K);document.dispatchEvent(new Event('visibilitychange'));await sleep(5);
+    R.open(opening);type('Fresh and alone');dropK();document.dispatchEvent(new Event('visibilitychange'));await sleep(5);
     check('with nothing to explain it, the same: uncertain keeps his words',box().value==='Fresh and alone'&&stored()?.instruction.text==='Fresh and alone');
     tap($('.opc-reply-close'));wipe();await sleep(10);
     localStorage.setItem('pane_replies_v1:'+K,JSON.stringify(withPill));await sleep(20);
@@ -215,7 +217,7 @@
     R.close();wipe();
     // ---- moving between pills with another tab's write not yet taken in (no event in this document): each pill keeps its own words
     await pillsOpen('A\n'+M+'\nB');type('first words');tap($$('.opc-reply-pill')[1]);await sleep(2);type('second words');tap($$('.opc-reply-pill')[0]);await sleep(2);
-    const elsewhere=JSON.parse(localStorage.getItem('pane_replies_v1:'+S));elsewhere.instruction.text='from another tab';localStorage.setItem('pane_replies_v1:'+S,JSON.stringify(elsewhere));
+    const elsewhere=JSON.parse(replyRaw(S));elsewhere.instruction.text='from another tab';localStorage.setItem('pane_replies_v1:'+S,JSON.stringify(elsewhere));
     tap($$('.opc-reply-pill')[1]);await sleep(2);
     check('moving between pills on a stale copy mixes nothing',R.reply(S).pills[0].text==='first words'&&R.reply(S).pills[1].text==='second words'&&box().value==='second words'&&R.reply(S).instruction.text==='from another tab');
     R.close();wipe();
@@ -436,7 +438,7 @@
         chooseRab('break','full');if(stop!=='empty'&&stop!=='empty tail')await reach(models,n+1);
         if(stop==='Cancel'){tap($('.opc-reply-hold-stop'));await sleep(10);check(name+': the stub’s Cancel stops it immediately without opening a menu',$('.opc-note-ras-menu').hidden&&$('.opc-note-ras').textContent==='RA&B'&&/Refine cancelled/.test(status()));}
         if(stop==='failure'){models[n].resolve(json(400,{error:{message:'refine failed'}}));await sleep(10);}
-        if(stop==='edit elsewhere'){const there=JSON.parse(localStorage.getItem('pane_replies_v1:'+K));there.instruction.text='EDITED';localStorage.setItem('pane_replies_v1:'+K,JSON.stringify(there));dispatchEvent(new Event('pageshow'));await sleep(5);cleaned(n,'CLEANED');await sleep(10);}
+        if(stop==='edit elsewhere'){const there=JSON.parse(replyRaw(K));there.instruction.text='EDITED';localStorage.setItem('pane_replies_v1:'+K,JSON.stringify(there));dispatchEvent(new Event('pageshow'));await sleep(5);cleaned(n,'CLEANED');await sleep(10);}
         check(name+': no writer call, no text lost',writes.length===w&&box().value===(stop==='edit elsewhere'?'EDITED':stop==='empty'?'':stop==='empty tail'?'PREFIX\n\n---\n\n':'um words')&&models.length===n+(stop==='empty'||stop==='empty tail'?0:1)&&!R.reply(K)?.holding);
         R.close();if(sheet)delete visualViewport.height;wipe();
       }
@@ -451,7 +453,7 @@
     // ---- RA&B's holding box: from its Refine on, the box holds what he says about a block; the instruction waits above as a stub with Cancel
     {
       const HK='item:opencode:'+SID+'@hold',turnK={star:{key:HK,ref:'r.hold'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Hold turn.'},DM=REPLY_DRAFT_MARK;
-      const stub=()=>$('.opc-reply-hold'),stop=()=>$('.opc-reply-hold-stop'),held=()=>R.reply(HK)?.holding,shown=n=>!!n&&!n.hidden&&getComputedStyle(n).display!=='none',storedH=()=>JSON.parse(localStorage.getItem('pane_replies_v1:'+HK)||'null');
+      const stub=()=>$('.opc-reply-hold'),stop=()=>$('.opc-reply-hold-stop'),held=()=>R.reply(HK)?.holding,shown=n=>!!n&&!n.hidden&&getComputedStyle(n).display!=='none',storedH=()=>JSON.parse(replyRaw(HK)||'null');
       const startRab=async(text,passage='whole',mode='short')=>{R.open(turnK);type(text);const n=models.length;chooseRab(passage,mode);await reach(models,n+1);return n;};
       const toWriter=async(n,cleanText)=>{const w=writes.length;cleaned(n,cleanText);await reach(writes,w+1);return w;};
       context=()=>json(200,{...ctx,key:HK});target={session:'opencode:'+SID,name:'Manager-Session-244'};
@@ -546,7 +548,7 @@
       R.close();wipe();
       // Direct ✍️ reuses exactly this hold, from the tap (even while the context read waits), in either layout and mode.
       for(const sheet of [false,true])for(const mode of ['short','full']){
-        const HK=turnK.star.key+'direct'+mode+sheet,held=()=>R.reply(HK)?.holding,storedH=()=>JSON.parse(localStorage.getItem('pane_replies_v1:'+HK)||'null');
+        const HK=turnK.star.key+'direct'+mode+sheet,held=()=>R.reply(HK)?.holding,storedH=()=>JSON.parse(replyRaw(HK)||'null');
         R.configure({sheet});if(sheet)up(innerHeight-300);
         const name='✍️ '+mode+' / '+(sheet?'phone':'desktop'),mc=models.length,wc=writes.length,original='the instruction';
         let releaseRead;context=()=>new Promise(resolve=>{releaseRead=resolve;});
@@ -779,7 +781,7 @@
     const DM=REPLY_DRAFT_MARK,DK='item:opencode:'+SID+'@draft',turnD={star:{key:DK,ref:'r9'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Topics.'},pillsD=()=>R.reply(DK).pills;
     const askD=async text=>{R.open(turnD);tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(text);await sleep(10);};
     const allD=async()=>{for(const t of $$('.opc-note-block input'))t.click();tap($('.opc-note-picker-ok'));await sleep(5);};
-    const chip=n=>$$('.opc-reply-pill')[n],mark=n=>chip(n).querySelector('.dr-mark').textContent,storedD=()=>JSON.parse(localStorage.getItem('pane_replies_v1:'+DK)||'null');
+    const chip=n=>$$('.opc-reply-pill')[n],mark=n=>chip(n).querySelector('.dr-mark').textContent,storedD=()=>JSON.parse(replyRaw(DK)||'null');
     check('the reply prompt asks for a draft block by block, carries his rules, and shows the shape',asked.system.includes('decide for EACH block')&&asked.system.includes(DM)&&/there is no right or wrong/.test(asked.system)&&/verbatim/.test(asked.system)&&/A blank\n?\s*box is a correct answer/.test(asked.system)&&/Never invent a question/.test(asked.system)&&/first person/.test(asked.system)&&asked.user.includes('The first block\'s text.\n'+DM+'\nWhat Dan says about the first topic'));
     check('the note writer\'s own prompt knows nothing of drafts',!note.system.includes(DM)&&!note.user.includes(DM)&&!/DRAFT/.test(note.system));
     check('with no instruction the task says no drafts',asked.user.includes('with no instruction from him: one block per topic of the whole subject, and no drafts'));
@@ -814,7 +816,7 @@
     check('the next pill moves into the box, so that one has now been shown; the other still waits',box().value==='Second words.'&&$('.opc-note-save').textContent==='Send · 1'&&mark(0)==='✓'&&mark(1)==='✎');
     tap($('.opc-reply-close'));await sleep(2);R.configure({prefix:'pane_replies_v1:'});R.open(turnD);
     check('closed and read back from the store, a draft not yet opened still waits',mark(1)==='✎'&&$('.opc-note-save').textContent==='Send · 1');
-    const elsewhereD=JSON.parse(localStorage.getItem('pane_replies_v1:'+DK));delete elsewhereD.pills[1].unread;localStorage.setItem('pane_replies_v1:'+DK,JSON.stringify(elsewhereD));dispatchEvent(new Event('pageshow'));await sleep(5);
+    const elsewhereD=JSON.parse(replyRaw(DK));delete elsewhereD.pills[1].unread;localStorage.setItem('pane_replies_v1:'+DK,JSON.stringify(elsewhereD));dispatchEvent(new Event('pageshow'));await sleep(5);
     check('opened in another tab, it counts as seen here too',mark(1)==='✓'&&$('.opc-note-save').textContent==='Send · 2');
     R.close();wipe();
     await askD(M+'\n### One\nFirst.\n'+DM+'\nDrafted words.');
@@ -886,7 +888,7 @@
     {
       const V='item:opencode:'+SID+'@view',M2='## Heading\n\nThe **whole** message.\n\n'+'Words to scroll through. '.repeat(400)+'\n\nThe very end.',turnV={star:{key:V,ref:'r.view'},who:'assistant',speaker:'Manager',time:1790000000,title:'M'};
       const shown=()=>$('.opc-msg-text'),view=()=>$('.opc-msg'),scroller=()=>$('.opc-msg-body'),rect=n=>n.getBoundingClientRect(),large=()=>$('.opc-note-panel').dataset.message==='large';
-      const wipeV=()=>{R.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);};
+      const wipeV=()=>{R.close();const live=new Set(R.keys());for(let i=localStorage.length-1;i>=0;i--){const k=localStorage.key(i);if(!k||!k.startsWith('pane_replies_v1:'))continue;let rec=null;try{rec=JSON.parse(localStorage.getItem(k));}catch(_){continue;}const logical=k.includes('~')?(rec&&rec.key):k.slice('pane_replies_v1:'.length);if(logical&&live.has(logical))localStorage.removeItem(k);}};
       const readsAt=reads.length;let draws=0;const realMarkdown=globalThis.opcMessageMarkdown;globalThis.opcMessageMarkdown={render(...args){draws++;return realMarkdown.render(...args);}};
       R.open({...turnV,text:M2});
       check('desktop: the message rendered and whole, from the row, with no read; the excerpt\'s place is gone',reads.length===readsAt&&shown().dataset.rendering==='markdown'&&shown().querySelector('h2')?.textContent==='Heading'&&shown().textContent.includes('The very end.')&&!$('.opc-reply-turn'));

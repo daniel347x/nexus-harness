@@ -17,7 +17,7 @@
     const [html,css,draftsCss,toastCss,olderCss,...scripts]=await Promise.all(['m.html','m.css','drafts.css','status-toast.css','older-manager.css','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
-      'tool-reading.js','seen-latest.js','manager-order.js','older-manager.js','status-toast.js','opencode-manager.js','drafts.js','m.js'].map(read));
+      'tool-reading.js','seen-latest.js','manager-order.js','older-manager.js','status-toast.js','opencode-manager.js','edit-records.js','drafts.js','m.js'].map(read));
     const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script'),at=new Date().toISOString();
     const fx=window.omFixture={errors:[],requests:[],unknown:[],claudePosts:[],claudeReceipts:new Map(),claudeAck:true,claudeRefuse:false,hold:false,
       intentPosts:[],sendPosts:[],ops:new Map(),seq:0,ocRows:[],managers:[],confirms:0};

@@ -95,6 +95,7 @@ for (const ending of ['ACK','transport error']) test('U53 I2 desktop release ope
 });
 test('U53 I2 desktop checked release wakes actual staged Reply once while A execute remains outstanding',async()=>{
   const {f,server,draft,select}=setup({defer:true});await select();draft('  A stays released Ω  ');
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/edit-records.js'),'utf8'),f.ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/drafts.js'),'utf8'),f.ctx);
   const get=f.ctx.document.getElementById;f.ctx.document.getElementById=id=>id==='cancel-btn'?null:get(id);f.box.style.setProperty=()=>{};
   vm.runInContext("drafts=opcDrafts.create({prefix:'pane_drafts_v1',page:state.pageEpoch});drafts.load(document.getElementById('transcript').value);shownDraft=drafts.activeId();this.fixtureDrafts=drafts;",f.ctx);
@@ -148,13 +149,13 @@ for (const ending of ['ACK','transport error','journal error']) test('U53 first-
 });
 test('U53 first-message desktop release wakes staged Reply once; old completion keeps main and staged words; reload is manual',async()=>{
   const {f,server,draft,select}=setup({defer:true});await select();const main='  Main words independent of opening Ω  ',opening='  First-message A 😀\nexact opening  ',reply='  Staged Reply B 雪\nexact reply  ';
-  draft(main);vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/drafts.js'),'utf8'),f.ctx);
+  draft(main);vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/edit-records.js'),'utf8'),f.ctx);vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/drafts.js'),'utf8'),f.ctx);
   const get=f.ctx.document.getElementById;f.ctx.document.getElementById=id=>id==='cancel-btn'?null:get(id);f.box.style.setProperty=()=>{};
   vm.runInContext("drafts=opcDrafts.create({prefix:'pane_drafts_v1',page:state.pageEpoch});drafts.load(document.getElementById('transcript').value);shownDraft=drafts.activeId();this.fixtureDrafts=drafts;",f.ctx);
   const store=f.ctx.fixtureDrafts,mainId=store.activeId(),a=vm.runInContext('sendOpeningOpenCode('+JSON.stringify(A)+','+JSON.stringify(opening)+')',f.ctx);await tick();
   const api=f.api.openCodeManagerApi(),target=f.api.state.ocManagerTarget,first=api.entries('send',target)[0],finishA=server.release,staged=store.stage(reply);
   const b=f.api.send(staged.id,true);await tick();assert.match(store.get(staged.id).note,/Reply waiting/);assert.equal(server.calls.filter(c=>c.path==='/api/opencode/send').length,1);
-  const reload=setup({storage:new Map(f.storage)});vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/drafts.js'),'utf8'),reload.f.ctx);
+  const reload=setup({storage:new Map(f.storage)});vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/edit-records.js'),'utf8'),reload.f.ctx);vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/drafts.js'),'utf8'),reload.f.ctx);
   vm.runInContext("this.restored=opcDrafts.create({prefix:'pane_drafts_v1',page:'reload'});restored.load('');",reload.f.ctx);
   assert.equal(reload.f.ctx.restored.get(staged.id).text,reply);assert.equal(reload.f.ctx.restored.live(staged.id),null);assert.equal(reload.server.calls.length,0,'a restored staged Reply has no automatic Send');
   await vm.runInContext('releaseOpenCodeSend()',f.ctx);await tick();const second=api.entries('send',target).find(r=>r.operationId!==first.operationId),finishB=server.release,owner=f.api.state.sending;

@@ -35,16 +35,127 @@
   //   id=opc-pane@createDrafts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The per-device draft store for one page (prefix): one verified key per draft plus an order/active index; load re-adds any draft key the index misses (another tab's), migrates the page's old single draft into the first (yellow) draft and turns a Refine a reload cut off into a stopped mark. Per-draft text revisions witness background Refine and Send; at most one empty draft, only while active; a sent draft's key goes at once and its chip shows ✓ briefly; each draft keeps one alternate version (before its last Refine, or a Refine result that arrived after an edit) for Undo Refine.,
+  //   comment=The per-device draft store for one page (prefix): the shared edit-record owner writes each draft's current, original and parked words in one verified immutable version under that prefix, plus an order/active index that only orders and names. Colour, the facade revision and a persisted mark travel on the version, so an index race cannot drop them. Load re-adds any version the index misses and shows a version written independently beside the displayed draft. The displayed version's own earlier revisions, whichever tab wrote them, stay stored as protected history and are not chips. A displayed foreign version is adopted on edit: this tab's version is written first, then that exact foreign version is removed if its bytes are unchanged, and the new version records that source line's identity so a later Send or Delete still settles it after a reload or a new tab. Load claims this page's own newest version into the live line without a new key or a removal, so the first edit after a reload transitions it and an exact ACK still names that version; a document that shares the owner does not republish on load or sync. A legacy single-key draft is decoded before any new write and is not adopted as a note. A Refine a reload cut off becomes a stopped mark; a colour or stopped-mark repair of a draft another tab wrote stays on this page until the next edit. At most one empty draft, only while active. A Send clears the acknowledged version by its receipt witness, whichever tab wrote or captured it, and that version's own past after the originals hand-off, including an extra chip's record by its own key; only the acknowledged version goes when the words changed or a newer own version differs, and the chip stays. Delete settles a displayed foreign version's own line the same way. An unchanged clear shows ✓ briefly. Each draft keeps one alternate (before its last Refine, or a parked result) for Undo Refine.,
   // ]
-  function create({ prefix, storage = root.localStorage, page = 'page', now = () => Date.now(),
+  function create({ prefix, storage = root.localStorage, page = 'page', now = () => Date.now(), tabId = null,
     random = () => root.crypto.randomUUID(), later = (fn, ms) => root.setTimeout(fn, ms) } = {}) {
     const INDEX = prefix, ITEM = prefix + ':';
     const drafts = new Map(), live = new Map();  // id -> record; id -> {mark, note} for this page only
-    let order = [], active = null, deleted = null;
+    const pending = new Set();  // acknowledged version keys a receipt still needs; retirement must not take them
+    let order = [], active = null, deleted = null, records = null;
     const listeners = new Set();
 
     function read(key) { try { return storage.getItem(key); } catch (_) { return null; } }
+    // Settlement must not treat a throwing read as absence. Unknown is not gone.
+    function readKnown(key) {
+      try { return { ok: true, value: storage.getItem(key) }; }
+      catch (_) { return { ok: false, value: undefined }; }
+    }
+    function positivelyGone(key, value) {
+      const seen = readKnown(key);
+      if (!seen.ok) return false;
+      return seen.value !== value;
+    }
+    // A version key we cannot read is unknown, not gone. The owner's enumeration swallows that throw, so settlement
+    // has to notice it itself before it removes anything.
+    function unreadableVersion() {
+      try {
+        for (let i = 0; i < storage.length; i++) {
+          const key = storage.key(i);
+          if (!key || !key.startsWith(ITEM) || !key.includes('~')) continue;
+          if (!readKnown(key).ok) return true;
+        }
+      } catch (_) { return true; }
+      return false;
+    }
+    // Own versions go through the owner's clear, once. A foreign displayed version is removed only by its exact bytes.
+    // Do not retry an own clear: a one-shot delete failure must stay a failure.
+    function clearVersion(recordId, owner, witness) {
+      const exact = witness && typeof witness.key === 'string' ? { key: witness.key, value: witness.value } : null;
+      if (!exact) return false;
+      if (owner === ownerId() && recordId) return !!edits().clear(recordId, exact, { released: true });
+      return removeExact(exact);
+    }
+    // The acknowledged version and its own earlier revisions, by the record's draft key (an extra chip's
+    // facade id is not that key). A later different write is not in this line.
+    function acknowledgedPast(draftId, parsed) {
+      const key = parsed && typeof parsed.key === 'string' && draftIdOk(parsed.key) ? parsed.key : draftId;
+      return edits().read({ includeResolved: true }).filter(entry =>
+        entry.record && entry.witness && entry.record.targetKind === 'main' && entry.record.key === key &&
+        entry.record.id === parsed.id && entry.record.owner === parsed.owner &&
+        (entry.record.rev <= parsed.rev || entry.record.text === parsed.text));
+    }
+    // Identities only: which record was adopted, not its words. A newer revision of that record is a later write.
+    function lineIdentity(raw) {
+      if (!raw || typeof raw.id !== 'string' || !raw.id || typeof raw.owner !== 'string' || !raw.owner) return null;
+      if (typeof raw.key !== 'string' || !draftIdOk(raw.key) || !Number.isSafeInteger(raw.rev)) return null;
+      return { id: raw.id, owner: raw.owner, key: raw.key, rev: raw.rev };
+    }
+    function sourceLinesFrom(meta) {
+      const raw = meta && meta.sourceLines;
+      if (!Array.isArray(raw)) return [];
+      return raw.map(lineIdentity).filter(Boolean);
+    }
+    function mergeLines(lines) {
+      const merged = new Map();
+      for (const line of lines) {
+        const id = lineIdentity(line);
+        if (!id) continue;
+        const key = id.id + '\0' + id.owner + '\0' + id.key;
+        const prev = merged.get(key);
+        if (!prev || id.rev > prev.rev) merged.set(key, id);
+      }
+      return [...merged.values()];
+    }
+    function parseRecord(witness) {
+      if (!witness || typeof witness.value !== 'string') return null;
+      try {
+        const parsed = JSON.parse(witness.value);
+        return parsed && typeof parsed === 'object' ? parsed : null;
+      } catch (_) { return null; }
+    }
+    // Record the displayed foreign line, and any line that version already remembered, on this facade.
+    function rememberSource(d) {
+      const parsed = parseRecord(d.adoptedFrom && d.adoptedFrom.witness);
+      const adopted = lineIdentity(parsed);
+      if (!adopted) return;
+      d.sourceLines = mergeLines([adopted, ...sourceLinesFrom(parsed.meta), ...(Array.isArray(d.sourceLines) ? d.sourceLines : [])]);
+    }
+    function rememberedLines(d, parsed) {
+      return mergeLines([...(Array.isArray(d && d.sourceLines) ? d.sourceLines : []), ...sourceLinesFrom(parsed && parsed.meta)]);
+    }
+    function sourceVersions(lines) {
+      const wanted = mergeLines(lines || []);
+      if (!wanted.length) return [];
+      return edits().read({ includeResolved: true }).filter(entry => {
+        if (!entry.record || !entry.witness || entry.record.targetKind !== 'main') return false;
+        return wanted.some(line => entry.record.id === line.id && entry.record.owner === line.owner &&
+          entry.record.key === line.key && entry.record.rev <= line.rev);
+      });
+    }
+    function foreignDisplayedLine(d) {
+      const parsed = parseRecord(d.witness || (d.adoptedFrom && d.adoptedFrom.witness));
+      if (!parsed || typeof parsed.id !== 'string' || typeof parsed.owner !== 'string') return [];
+      return acknowledgedPast(d.id, parsed);
+    }
+    // Own line, or the displayed foreign line, plus any source line adoption recorded. Never a later write.
+    function settlementLine(d, id) {
+      const own = d.owner === ownerId() && d.recordId && !d.adoptedFrom;
+      const base = own ? ownLine(id) : foreignDisplayedLine(d);
+      const extra = sourceVersions(rememberedLines(d, parseRecord(d.witness || (d.adoptedFrom && d.adoptedFrom.witness))));
+      const seen = new Set();
+      const line = [];
+      for (const entry of [...base, ...extra]) {
+        if (!entry || !entry.witness || seen.has(entry.witness.key)) continue;
+        seen.add(entry.witness.key);
+        line.push(entry);
+      }
+      return line;
+    }
+    // A draft whose newest version another tab wrote. Display repairs stay here until Dan's next edit.
+    function foreignShown(d) {
+      return !!(d && typeof d.owner === 'string' && d.owner !== ownerId());
+    }
     function write(key, value) {
       storage.setItem(key, value);
       if (storage.getItem(key) !== value) throw new Error('browser storage readback failed');
@@ -53,8 +164,136 @@
       return d && d.schemaVersion === 1 && typeof d.id === 'string' && /^[0-9a-f]{8,32}$/.test(d.id) && typeof d.text === 'string' &&
         Number.isSafeInteger(d.color) && d.color >= 0 && d.color < MAX && Number.isSafeInteger(d.rev);
     }
-    function persist(d) { d.updatedAt = now(); d.writer = page; write(ITEM + d.id, JSON.stringify(d)); }
+    const draftIdOk = id => typeof id === 'string' && /^[0-9a-f]{8,32}$/.test(id);
+    // Same tab across a reload (a pending receipt still names this owner); a new tab is a new owner.
+    // Tests pin tabId. sessionStorage is per tab and survives reload; page is the fallback where it is absent.
+    function ownerId() {
+      if (tabId) return String(tabId);
+      const sk = INDEX + '~tab';
+      try {
+        const ss = root.sessionStorage;
+        if (ss) {
+          let id = ss.getItem(sk);
+          if (!id) { id = String(page); ss.setItem(sk, id); }
+          return id;
+        }
+      } catch (_) { /* a private mode with no session store uses the page id */ }
+      return String(page);
+    }
+    function legacyDraft(key, value, parsed) {
+      if (!parsed || typeof parsed !== 'object' || String(key).includes('~')) return null;
+      if (!valid(parsed) || key !== ITEM + parsed.id) return null;
+      const alt = parsed.alt && typeof parsed.alt.text === 'string' ? parsed.alt : null;
+      return {
+        targetKind: 'main', key: parsed.id, id: parsed.id, text: parsed.text, base: null, keep: true,
+        original: alt && alt.kind !== 'refined' ? alt.text : null,
+        parked: alt && alt.kind === 'refined' ? alt.text : null,
+        meta: { schemaVersion: 1, color: parsed.color, createdAt: parsed.createdAt, mark: parsed.mark || null,
+          note: parsed.note || '', facadeRev: parsed.rev, writer: parsed.writer || page },
+      };
+    }
+    function held(entry) {
+      if (!entry?.witness) return false;
+      if (pending.has(entry.witness.key)) return true;
+      const id = entry.record?.key;
+      const d = drafts.get(id);
+      // The one empty draft is not recoverable words, so retirement would drop it. Keep it while it is in the map;
+      // sweep removes a non-active empty draft itself. During its first publish the witness is not assigned yet.
+      if (!d || !empty(d)) return false;
+      return !d.witness || d.witness.key === entry.witness.key;
+    }
+    function edits() {
+      if (records) return records;
+      const api = root.opcEditRecords;
+      if (!api || typeof api.create !== 'function') throw new Error('edit records are unavailable');
+      records = api.create({ prefix: ITEM, storage: () => storage, now, tabId: ownerId(), random, legacy: legacyDraft, referenced: held });
+      return records;
+    }
+    function altOf(record) {
+      if (typeof record.original === 'string') return { text: record.original, kind: 'original', at: record.at };
+      if (typeof record.parked === 'string') return { text: record.parked, kind: 'refined', at: record.at };
+      return null;
+    }
+    function metaOf(d) {
+      const meta = { schemaVersion: 1, color: d.color, createdAt: d.createdAt, mark: d.mark || null, note: d.note || '',
+        facadeRev: d.rev, writer: d.writer || page };
+      // Identities of a line this edit adopted. Absent on every record that did not adopt, including legacy.
+      if (Array.isArray(d.sourceLines) && d.sourceLines.length) meta.sourceLines = d.sourceLines.map(line => ({ id: line.id, owner: line.owner, key: line.key, rev: line.rev }));
+      return meta;
+    }
+    function applyResult(d, result) {
+      if (!result || result.outcome === 'memoryOnly') {
+        d.memoryOnly = true;
+        throw new Error('browser storage readback failed');
+      }
+      d.recordId = result.record.id;
+      d.owner = result.record.owner;
+      d.witness = result.witness;
+      d.updatedAt = result.record.at;
+      d.memoryOnly = false;
+      if (d.adoptedFrom && result.outcome === 'kept') {
+        const from = d.adoptedFrom;
+        d.adoptedFrom = null;
+        removeExact(from.witness);
+      }
+      return d;
+    }
+    // Point 4: our version is already durable. Remove only the adopted key if its bytes are still exactly those.
+    function removeLegacy(id) {
+      const key = ITEM + id, raw = read(key);
+      if (raw == null) return true;
+      let parsed; try { parsed = JSON.parse(raw); } catch (_) { return false; }
+      if (!parsed || parsed.id !== id || raw !== JSON.stringify(parsed)) return false;
+      try { storage.removeItem(key); } catch (_) { return false; }
+      return storage.getItem(key) === null;
+    }
+    function removeExact(witness) {
+      if (!witness || typeof witness.key !== 'string') return false;
+      try {
+        if (storage.getItem(witness.key) !== witness.value) return false;
+        storage.removeItem(witness.key);
+        return storage.getItem(witness.key) === null;
+      } catch (_) { return false; }
+    }
+    function publish(d) {
+      d.updatedAt = now(); d.writer = page;
+      if (d.adoptedFrom) rememberSource(d);
+      const alt = d.alt && typeof d.alt.text === 'string' ? d.alt : null;
+      const patch = {
+        text: d.text, base: null,
+        original: alt && alt.kind !== 'refined' ? alt.text : null,
+        parked: alt && alt.kind === 'refined' ? alt.text : null,
+        meta: metaOf(d),
+      };
+      const mine = d.recordId && d.owner === ownerId() && !d.adoptedFrom;
+      const result = mine
+        ? edits().transition(d.recordId, patch)
+        : edits().begin({ targetKind: 'main', key: d.id, id: d.adoptedFrom ? undefined : d.id, keep: true, ...patch });
+      return applyResult(d, result);
+    }
+    function persist(d) { return publish(d); }
     function persistIndex() { write(INDEX, JSON.stringify({ schemaVersion: 1, order, active, deleted })); }
+    function protectedWords(record) {
+      return [record?.original, record?.parked].filter(value => typeof value === 'string' && value);
+    }
+    function ownLine(draftId) {
+      return edits().read({ includeResolved: true }).filter(entry => entry.record && entry.record.targetKind === 'main' &&
+        entry.record.key === draftId && entry.record.owner === ownerId() && entry.witness);
+    }
+    function handOff(words, release) {
+      const unique = [...new Set(words)];
+      if (!unique.length) return true;
+      return typeof release === 'function' && release(unique) === true;
+    }
+    function holdingAcknowledged(draftId, text) {
+      return edits().read({ includeResolved: true }).some(entry => {
+        if (!entry.record || entry.record.owner !== ownerId() || entry.record.key !== draftId) return false;
+        if (entry.record.text !== text || !entry.witness) return false;
+        const seen = readKnown(entry.witness.key);
+        if (!seen.ok) return true;
+        return seen.value === entry.witness.value;
+      });
+    }
     function changed(what = 'paint') { for (const fn of listeners) { try { fn(what); } catch (_) { /* a page's painter never breaks the store */ } } }
     // A sent chip still showing its ✓ no longer holds its colour: the next draft may take it at once.
     function freeColor(skip = null) {
@@ -63,29 +302,92 @@
       return -1;
     }
     function newId() { let id; do id = String(random()).replace(/-/g, '').slice(0, 12).toLowerCase(); while (drafts.has(id) || !/^[0-9a-f]{8,32}$/.test(id)); return id; }
-    function make(text = '', color = freeColor()) {
+    function make(text = '', color = freeColor(), alt = null) {
       if (color < 0) throw new Error('All ' + MAX + ' draft colours are in use; send or delete a draft first');
-      const d = { schemaVersion: 1, id: newId(), color, text, rev: 0, createdAt: now(), updatedAt: now(), alt: null, mark: null, note: '' };
-      persist(d); drafts.set(d.id, d); order.push(d.id);
+      const d = { schemaVersion: 1, id: newId(), color, text, rev: 0, createdAt: now(), updatedAt: now(), alt: alt && typeof alt.text === 'string' ? { text: alt.text, kind: alt.kind === 'refined' ? 'refined' : 'original', at: now() } : null, mark: null, note: '' };
+      drafts.set(d.id, d); persist(d); order.push(d.id);
       return d;
     }
     function empty(d) { return !!d && !d.text.trim() && !d.alt && !live.has(d.id) && d.mark !== 'refining'; }
     // Leaving an empty draft makes it vanish: the row never fills with blank chips.
     function sweep(keep) {
       for (const id of [...order]) if (id !== keep && empty(drafts.get(id))) {
-        try { storage.removeItem(ITEM + id); } catch (_) { /* a stale empty key is harmless and swept next time */ }
+        const d = drafts.get(id);
+        if (d?.witness) removeExact(d.witness);
+        else try { removeLegacy(id); } catch (_) { /* a stale empty key is harmless and swept next time */ }
         drafts.delete(id); order = order.filter(x => x !== id);
       }
     }
 
     // Load: every stored draft, in the index's order, orphans after by creation. A sync (another tab wrote) reads only:
     // writing the index back from both tabs, each with its own active draft, would bounce storage events between them.
+    function facadeFrom(record, witness, id = record.key) {
+      const meta = record.meta && typeof record.meta === 'object' ? record.meta : {};
+      const color = Number.isSafeInteger(meta.color) && meta.color >= 0 && meta.color < MAX ? meta.color : 0;
+      const facade = {
+        schemaVersion: 1, id, color, text: record.text,
+        rev: Number.isSafeInteger(meta.facadeRev) ? meta.facadeRev : record.rev,
+        createdAt: Number.isFinite(meta.createdAt) ? meta.createdAt : record.at,
+        updatedAt: record.at, alt: altOf(record), mark: meta.mark || null, note: meta.note || '',
+        writer: meta.writer || page, recordId: record.id, owner: record.owner, witness: witness || null,
+      };
+      const lines = sourceLinesFrom(meta);
+      if (lines.length) facade.sourceLines = lines;
+      return facade;
+    }
     function load(legacyText = '', { write: writing = true } = {}) {
       let index = null; try { index = JSON.parse(read(INDEX) || 'null'); } catch (_) { index = null; }
       drafts.clear();
-      for (let i = 0; i < storage.length; i++) {
-        const key = storage.key(i); if (!key?.startsWith(ITEM)) continue;
-        try { const d = JSON.parse(read(key)); if (valid(d) && key === ITEM + d.id) drafts.set(d.id, { alt: null, mark: null, note: '', ...d }); } catch (_) { /* an unreadable key is left as it is */ }
+      const entries = edits().read({ includeResolved: true }).filter(entry => entry.record.targetKind === 'main' && draftIdOk(entry.record.key));
+      const byId = new Map();
+      for (const entry of entries) {
+        const list = byId.get(entry.record.key) || [];
+        list.push(entry);
+        byId.set(entry.record.key, list);
+      }
+      for (const [id, list] of byId) {
+        const mine = list.filter(entry => entry.record.owner === ownerId());
+        // A line an adoption recorded is that draft's history, not a newer draft, even when its revision
+        // number is higher than the adopter's new record. A later write on that line is not covered.
+        const uncovered = list.filter(entry => !list.some(other => sourceLinesFrom(other.record.meta).some(line =>
+          entry.record.id === line.id && entry.record.owner === line.owner && entry.record.key === line.key &&
+          entry.record.rev <= line.rev)));
+        const pool = mine.length ? mine : (uncovered.length ? uncovered : list);
+        pool.sort((a, b) => b.record.rev - a.record.rev || b.record.at - a.record.at);
+        const chosen = pool[0];
+        const facade = facadeFrom(chosen.record, chosen.outcome === 'memoryOnly' ? null : chosen.witness, id);
+        // Claim, don't re-key. The stored version enters this document's live map with its key unchanged, so the
+        // first edit after a reload transitions it, and a receipt captured before the reload still names it. claim
+        // writes nothing, so a second document that shares this owner (a duplicated tab) does not republish.
+        if (chosen.record.owner === ownerId() && chosen.witness) {
+          try {
+            const adopted = edits().restore(chosen, { claim: true });
+            if (adopted && adopted.outcome !== 'memoryOnly') applyResult(facade, adopted);
+            else { facade.recordId = null; facade.adoptedFrom = { id: chosen.record.id, witness: chosen.witness }; }
+          } catch (_) { facade.recordId = null; }
+        } else if (chosen.witness && chosen.record.owner !== ownerId()) {
+          // The displayed foreign version: an edit writes ours first, then removes these exact bytes.
+          facade.recordId = null;
+          facade.adoptedFrom = { id: chosen.record.id, witness: chosen.witness };
+        }
+        drafts.set(id, facade);
+        for (const other of list) {
+          if (other === chosen) continue;
+          if (other.record.text === chosen.record.text && (other.record.original ?? null) === (chosen.record.original ?? null) &&
+            (other.record.parked ?? null) === (chosen.record.parked ?? null)) continue;
+          // This page's own older revision, and the displayed version's own earlier lineage, are history: stored,
+          // protected, not a chip. A version written independently is still shown beside the draft.
+          if (other.record.owner === ownerId()) continue;
+          if (other.record.id === chosen.record.id && other.record.owner === chosen.record.owner) continue;
+          // A line this draft adopted is the same history, even after a reload gave the adopted version a new id.
+          if (sourceLinesFrom(chosen.record.meta).some(line => other.record.id === line.id && other.record.owner === line.owner &&
+            other.record.key === line.key && other.record.rev <= line.rev)) continue;
+          const nid = newId();
+          const extra = facadeFrom(other.record, other.witness, nid);
+          extra.adoptedFrom = { id: other.record.id, witness: other.witness };
+          extra.recordId = null;
+          drafts.set(nid, extra);
+        }
       }
       const listed = Array.isArray(index?.order) ? index.order.filter(id => drafts.has(id)) : [];
       const orphans = [...drafts.keys()].filter(id => !listed.includes(id)).sort((a, b) => drafts.get(a).createdAt - drafts.get(b).createdAt);
@@ -95,12 +397,27 @@
       if (!writing) return api.active();
       // Two drafts on one colour (two tabs created at once): the later one moves to a free colour.
       const seen = new Set();
-      for (const id of order) { const d = drafts.get(id); if (seen.has(d.color)) { const c = freeColor(id); if (c >= 0) { d.color = c; try { persist(d); } catch (_) {} } } seen.add(d.color); }
+      for (const id of order) {
+        const d = drafts.get(id);
+        if (seen.has(d.color)) {
+          const c = freeColor(id);
+          // A foreign facade keeps the repair in memory. Persisting it would adopt a draft another tab wrote.
+          if (c >= 0) { d.color = c; if (!foreignShown(d)) { try { persist(d); } catch (_) {} } }
+        }
+        seen.add(d.color);
+      }
       for (const d of drafts.values()) if (d.mark === 'refining') {
         d.mark = 'failed'; d.note = 'Its Refine did not finish (a reload or a closed tab cut it off); the text is kept.';
-        try { persist(d); } catch (_) {}
+        if (!foreignShown(d)) { try { persist(d); } catch (_) {} }
       }
       if (!drafts.size) { const d = make(String(legacyText || '')); active = d.id; }
+      else if (writing && legacyText && ![...drafts.values()].some(d => d.text === legacyText)) {
+        const here = drafts.get(active);
+        if (here && !here.text) { here.text = String(legacyText); here.rev++; try { persist(here); } catch (_) { /* the page marker still holds the words */ } }
+      } else if (writing && legacyText) {
+        const match = [...drafts.values()].find(d => d.text === legacyText);
+        if (match && drafts.get(active)?.text !== legacyText) active = match.id;
+      }
       sweep(active);
       persistIndex();
       return api.active();
@@ -129,6 +446,23 @@
         persist(d); changed('text');
         return d;
       },
+      // One verified write of the complete current + original + parked tuple. Refine apply, park and Undo use this
+      // rather than setText then setAlt. A failed write leaves the previous durable tuple and keeps the new one here.
+      transition(id, patch = {}) {
+        const d = drafts.get(id); if (!d) return null;
+        if (Object.hasOwn(patch, 'text') && patch.text !== d.text) {
+          d.text = patch.text; d.rev++;
+          if (d.mark === 'refined' || d.mark === 'failed') { d.mark = null; d.note = ''; }
+          if (live.get(id)?.mark === 'sending') live.delete(id);
+        }
+        if (Object.hasOwn(patch, 'alt')) d.alt = patch.alt && typeof patch.alt.text === 'string' ? { text: patch.alt.text, kind: patch.alt.kind === 'refined' ? 'refined' : 'original', at: now() } : null;
+        persist(d); changed('text');
+        return d;
+      },
+      witnessOf(id) {
+        const d = drafts.get(id);
+        return d?.witness ? { key: d.witness.key, value: d.witness.value } : null;
+      },
       switchTo(id) {
         if (!drafts.has(id) || id === active || live.get(id)?.mark === 'sent') return false;
         active = id; sweep(active); persistIndex(); changed('switch');
@@ -153,8 +487,8 @@
       },
       // A text that goes straight to Send (the reply view's message): a draft of its own that leaves the box as it is. A stopped
       // Send leaves it on its chip with its text, as any draft.
-      stage(text) {
-        const d = make(String(text));
+      stage(text, alt) {
+        const d = make(String(text), freeColor(), alt);
         persistIndex(); changed('paint');
         return d;
       },
@@ -185,11 +519,35 @@
         return d;
       },
       // A deliberate delete keeps the deleted text in one slot (Restore deleted). The active draft gives the box to the
-      // empty draft, never to another draft holding text.
-      remove(id, { keep = true } = {}) {
+      // empty draft, never to another draft holding text. The displayed version's own line, including one another tab
+      // wrote and any source line this draft adopted, goes only after those originals and parked words have reached
+      // the caller's holder. No release, and no older line, keeps today's single-version delete. A holder that does
+      // not stick keeps every version.
+      remove(id, { keep = true, release } = {}) {
         const d = drafts.get(id); if (!d) return null;
-        storage.removeItem(ITEM + id);
-        if (storage.getItem(ITEM + id) !== null) throw new Error('browser storage would not delete the draft');
+        const line = settlementLine(d, id);
+        const older = line.filter(entry => !d.witness || entry.witness.key !== d.witness.key);
+        if (unreadableVersion()) throw new Error('browser storage would not delete the draft');
+        if (older.length) {
+          const words = line.flatMap(entry => protectedWords(entry.record));
+          // A verified holder is required before an older original goes. No holder offered: leave those versions
+          // stored (today's single-version delete still removes the current one). A holder that does not stick
+          // keeps every version.
+          const held = !words.length || handOff(words, release);
+          if (words.length && typeof release === 'function' && !held) throw new Error('browser storage would not delete the draft');
+          if (held && (typeof release === 'function' || !words.length)) {
+            for (const entry of older) {
+              const gone = edits().clear(entry.record.id, entry.witness, { released: true }) || removeExact(entry.witness);
+              if (!gone && !positivelyGone(entry.witness.key, entry.witness.value)) throw new Error('browser storage would not delete the draft');
+            }
+          }
+        }
+        if (d.witness) {
+          const gone = d.owner === ownerId() && d.recordId
+            ? (edits().clear(d.recordId, d.witness, { released: true }) || removeExact(d.witness))
+            : removeExact(d.witness);
+          if (!gone && !positivelyGone(d.witness.key, d.witness.value)) throw new Error('browser storage would not delete the draft');
+        } else if (!removeLegacy(id)) throw new Error('browser storage would not delete the draft');
         drafts.delete(id); live.delete(id); order = order.filter(x => x !== id);
         if (keep && d.text.trim()) deleted = { text: d.text, color: d.color, at: now() };
         if (active === id) { active = null; const blank = api.list().find(empty) || make(''); active = blank.id; }
@@ -208,13 +566,90 @@
         deleted = null; active = d.id; sweep(active); persistIndex(); changed('switch');
         return d;
       },
-      // A Send's exact receipt: the draft it sent goes. Its key is deleted at once (a reload never brings it back); its
-      // chip stays a moment with ✓, and the box, if it showed that draft, moves to the empty draft.
-      sent(id, rev, text) {
+      // A Send's exact receipt. The witness, not this tab's identity, names the version. Unchanged: that version and
+      // its own past go, by the record's key even when the chip's id differs, and so does a source line this draft
+      // adopted, but only after every original and parked word on those lines has reached the caller's holder, once.
+      // A newer own version whose words differ means the draft changed: only the acknowledged version goes, and
+      // the chip stays. Independently written words are not in the line. If the hand-off fails, a read is unknown, or
+      // a version holding the acknowledged words remains, nothing is described as cleared. The chip shows ✓ briefly
+      // when the line does clear; the box, if it showed that draft, moves to the empty draft.
+      sent(id, rev, text, witness) {
         const d = drafts.get(id);
-        if (!d || d.rev !== rev || d.text !== text) return false;
-        storage.removeItem(ITEM + id);
-        if (storage.getItem(ITEM + id) !== null) return false;
+        if (!d) return false;
+        const ack = witness && typeof witness.key === 'string' && typeof witness.value === 'string' ? witness : null;
+        if (ack) {
+          let parsed;
+          try { parsed = JSON.parse(ack.value); } catch (_) { return false; }
+          if (!parsed || parsed.text !== text) return false;
+          const namesDraft = parsed.key === id || parsed.id === d.recordId ||
+            (d.adoptedFrom && parsed.id === d.adoptedFrom.id) || (d.witness && ack.key === d.witness.key);
+          if (!namesDraft) return false;
+          const ackWitness = { key: ack.key, value: ack.value };
+          const changed = () => d.text !== text;
+          const refuseIfStillThere = () => {
+            const seen = readKnown(ack.key);
+            return !seen.ok || seen.value === ack.value;
+          };
+          // The draft no longer stands on the acknowledged words. Remove only that version, after its own hand-off,
+          // and leave the chip. A failed hand-off removes nothing.
+          if (changed()) {
+            if (!handOff(protectedWords(parsed), ack.release)) return false;
+            if (!clearVersion(parsed.id, parsed.owner, ackWitness) && refuseIfStillThere()) return false;
+            return false;
+          }
+          const own = parsed.owner === ownerId();
+          const line = own ? ownLine(id) : acknowledgedPast(id, parsed);
+          // A stored own version newer than the acknowledged one, with different words, is a change: keep those words.
+          if (own && line.some(entry => entry.witness && entry.witness.key !== ack.key && entry.record.text !== text &&
+              ((entry.record.id === parsed.id && entry.record.rev > parsed.rev) || entry.record.at > parsed.at))) {
+            if (!handOff(protectedWords(parsed), ack.release)) return false;
+            if (changed()) return false;
+            if (!clearVersion(parsed.id, parsed.owner, ackWitness) && refuseIfStillThere()) return false;
+            return false;
+          }
+          // The adopted source line rides this same clear. A later different write on that record is not in it.
+          const settlement = line.slice();
+          const seenKeys = new Set(settlement.map(entry => entry.witness && entry.witness.key));
+          for (const entry of sourceVersions(rememberedLines(d, parsed))) {
+            if (!entry.witness || seenKeys.has(entry.witness.key)) continue;
+            seenKeys.add(entry.witness.key);
+            settlement.push(entry);
+          }
+          const words = [...settlement.flatMap(entry => protectedWords(entry.record)), ...protectedWords(parsed)];
+          if (!handOff(words, ack.release)) return false;
+          if (changed() || unreadableVersion()) return false;
+          for (const entry of settlement) {
+            if (changed()) break;
+            const cleared = clearVersion(entry.record.id, entry.record.owner, entry.witness);
+            if (!cleared && !positivelyGone(entry.witness.key, entry.witness.value)) return false;
+          }
+          if (!changed()) {
+            const seen = readKnown(ack.key);
+            if (!seen.ok) return false;
+            if (seen.value === ack.value && !clearVersion(parsed.id, parsed.owner, ackWitness)) return false;
+          }
+          // An edit that landed during the read is kept. So is any version that still holds the acknowledged words.
+          if (changed() || holdingAcknowledged(id, text)) return false;
+          if (!own && acknowledgedPast(id, parsed).some(entry => entry.record.text === text &&
+              !positivelyGone(entry.witness.key, entry.witness.value))) return false;
+          if (sourceVersions(rememberedLines(d, parsed)).some(entry => !positivelyGone(entry.witness.key, entry.witness.value))) return false;
+        } else {
+          if (d.rev !== rev || d.text !== text) return false;
+          const words = d.alt && typeof d.alt.text === 'string' && d.alt.text ? [d.alt.text] : [];
+          if (words.length && witness && typeof witness.release === 'function' && witness.release(words) !== true) return false;
+          if (words.length && witness && typeof witness.release === 'function') { /* handed off */ }
+          else if (words.length && witness && Object.hasOwn(witness, 'release')) return false;
+          if (d.witness && d.owner === ownerId() && d.recordId) {
+            if (!edits().clear(d.recordId, d.witness, { released: true }) && !removeExact(d.witness)) return false;
+          } else if (!d.witness) {
+            const key = ITEM + id, raw = read(key);
+            if (!raw) return false;
+            let parsed; try { parsed = JSON.parse(raw); } catch (_) { return false; }
+            if (!parsed || parsed.text !== text || parsed.rev !== rev) return false;
+            try { storage.removeItem(key); } catch (_) { return false; }
+            if (storage.getItem(key) !== null) return false;
+          } else return false;
+        }
         live.set(id, { mark: 'sent', note: '' });
         if (active === id) { const blank = api.list().find(x => x.id !== id && empty(x)) || make(''); active = blank.id; }
         persistIndex(); changed('sent');

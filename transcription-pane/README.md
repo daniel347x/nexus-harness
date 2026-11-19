@@ -2081,12 +2081,21 @@ the old rule (a target change cancels its read-only Refine). Checks: `tests/back
 `app.js` and `m.js`: the worked case 305 → 305-a → ＋, plain Refine, two Managers finishing out of order, RA&S waiting for a
 Send in flight, the session-start box) and `reply-send-activity`'s `retarget` case.
 
-Storage is per browser profile and origin, as the one draft was (no sync between devices yet): one key per draft
-(`pane_drafts_v1:<id>`, phone `pane_m_v1:drafts:<id>`) plus an order/active index; a draft key the index misses (another
-tab's) is added back on load. The old single draft becomes the first (yellow) draft. Each draft keeps one alternate
-version (its text before its last applied Refine, or a parked result). Checks: `tests/drafts.test.cjs` (the store, and the
-desktop's actual `app.js` refining one draft in the background while another is sent, RA&S from the background, an edit
-during Refine). Activation: a page reload (desktop and `/m`).
+Storage is per browser profile and origin, as the one draft was (no sync between devices yet). Each draft's current
+text, the words from before its last Refine, and a parked result are one verified version under the existing prefix
+(`pane_drafts_v1:<id>~<owner>~<rev>`, phone `pane_m_v1:drafts:<id>~<owner>~<rev>`). The index only orders and names;
+colour travels on the version. A version another tab wrote is its own key, so a late receipt cannot erase it, and load
+adds a key the index misses. This page's own older revision stays stored and is not a second chip. An old single-key
+draft is read before the first new write. A reload claims the stored version without a new key, so the first edit still
+saves and a receipt observed after the reload still clears those words. A Send receipt settles the acknowledged
+version, whichever tab wrote or captured it, only after the words from before Refine, including ones held only by an
+older revision of that same version, and a result still waiting in the menu, have gone to the bounded originals list
+(desktop ↩ originals, phone `pane_m_v1:original`); if that write does not stick, the draft stays. A draft edited after
+Send stays on its chip and is not described as cleared. A version another tab wrote that this page displayed and then
+edited, sent or deleted is taken over or cleared exactly, including that version's own earlier line, after the originals hand-off. The saved version remembers that line, so a later Send or Delete still clears it after a reload. A colour or stopped-mark repair of a draft another tab wrote stays on this page until the next edit. A version written independently, beside or after the displayed one,
+is left alone and shown. Two documents that share a tab's session do not republish each other's drafts.
+Checks:
+`tests/drafts.test.cjs` and `tests/u07-exact.test.cjs`. Activation: a page reload (desktop and `/m`).
 
 ### The banner on an older Manager (desktop and phone)
 
@@ -2693,8 +2702,9 @@ or the entire box if no selection.
 
 **↩ originals** opens full, read-only previews and restores recent originals into the box. Before each Refine
 request and Send submission, the full **untrimmed box** is saved and read back from browser-local storage. **With
-drafts** (*Several drafts* above) only what was submitted (Send) goes into this list; a Refine's original stays with
-its own draft as that draft's Undo Refine (listed here per draft too), no unbounded per-original OpenCode slot is made,
+drafts** (*Several drafts* above) a Refine's original stays with its own draft as that draft's Undo Refine until that
+draft's Send receipt, which then copies it into this list (and a result still waiting in the menu) before the version
+is removed. No unbounded per-original OpenCode slot is made,
 and Restore (and ↩ last sent) puts the text into a draft of its own, never over a draft. This
 also preserves unselected text when refining a selection. Clipboard before/after remains supplemental; denied
 clipboard access is shown, but does not jeopardize recovery, and a clipboard write the browser never settles
@@ -3263,19 +3273,20 @@ label and tip live, so the two cannot differ. It sits in the title, whose text g
 box keeps its focus and the keyboard stays up, a tap anywhere on it closes it, a finger that moved scrolls it; words reaching the box and a change of
 step close it too. The holding box is a step of its own: where its words go, then the stub's control, ⤢ and ✕; direct ✍️ names the writer without a Refine.
 
-**The store** is per device: one verified `localStorage` entry per turn (`pane_replies_v1:<key>`, phone `pane_m_v1:replies:<key>`), so an iOS tab
-reload loses nothing, with no server store. `collect` runs on every load and save: an entry untouched for 36 hours goes, and only the 12 newest
+**The store** is per device: each page writes its own verified immutable version of a turn's words under the prefix
+(`pane_replies_v1:`, phone `pane_m_v1:replies:`), one current version per target (instruction, holding box, each pill), so an iOS tab
+reload loses nothing, with no server store. `collect` runs on every load, save and return to the tab: an entry untouched for 36 hours goes, and only the 12 newest
 stay. A turn with a reply shows its ↩ gold, and a dashed ↩ chip at the end of the draft row brings it back (`shelf`). One reply per turn: ↩ on a turn
 with pills reopens them, otherwise it starts empty. An emptied reply leaves nothing.
 
-**Tabs share the store** with no lock and no prompt. Each page remembers the exact entry it last read or wrote (`seen`); anything else there means
-another tab wrote, and `sync`/`reconcile` take that in, at once on a `storage` event, on returning to a page that slept, and before every write
-and Send, so a stale tab never publishes over newer words. `merge` works target by target against that remembered entry: what changed on one side
+**Tabs share the store** with no lock and no prompt. Each page takes in every other owner's newest version (`sync`/`reconcile`), at once on a `storage` event, on returning to a page that slept, and before every write
+and Send, so a stale tab never publishes over newer words; a version it has already taken in is not re-merged over its own newer words, and a page republishes its own
+version whenever it lags what the page holds (converged tabs write nothing, so they never bounce), but never republishes a copy past its age: what collection has judged
+stays collected. `merge` works target by target against what this page last saw: what changed on one side
 stands; a text changed on both keeps both, theirs, a `---` line, then these, and the status line says so. So a clean copy follows the store (the
 gold ↩, the chip and GC stay true across tabs, an open box included), a pill sent in another tab is not sent again, and words edited here on a
-pill sent elsewhere stay here. A vanished entry is never classified, because why it went cannot be known here (sent, emptied or collected): a clean
-copy nobody is using follows, and words this page holds (open, refining or unsaved) stay, go back into the store and are said. A Send in that same
-tap stops and says so, so a pill sent elsewhere is not sent again by accident; a reply sent in one tab and open in another costs a glance and a
+pill sent elsewhere stay here. A Send in that same
+tap stops and says so when an owner that held its pills has no version left, so a pill sent elsewhere is not sent again by accident; a reply sent in one tab and open in another costs a glance and a
 **Drop**, never a word. While a reply is open no path empties the box without saying so.
 
 **A damaged record** (any entry that fails `isReply`, which checks every field a painter, a merge or a Send reads) stops nothing: `mended` makes it

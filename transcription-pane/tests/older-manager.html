@@ -13,8 +13,8 @@
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
     const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
-    const [html, app, defaults, core, refineSettings, refineView, ocJournal, toast, drafts, order, older, viewer, js, css, olderCss, preview]=await Promise.all([
-      'index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','opencode-manager.js','status-toast.js','drafts.js','manager-order.js','older-manager.js','sessions.html','sessions.js','sessions.css','older-manager.css',
+    const [html, app, defaults, core, refineSettings, refineView, ocJournal, toast, drafts, records, order, older, viewer, js, css, olderCss, preview]=await Promise.all([
+      'index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','opencode-manager.js','status-toast.js','drafts.js','edit-records.js','manager-order.js','older-manager.js','sessions.html','sessions.js','sessions.css','older-manager.css',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
     const uuid=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000',now=Date.now()/1000;
     const cc=(n,name,extra={})=>({schemaVersion:1,backend:'claude',source:'host',role:'Manager',displayRole:'manager',uuid:uuid(n),executionId:'cc-'+uuid(n),generation:1,
@@ -74,7 +74,7 @@
     const frame=document.getElementById('pane');let ready=new Promise(r=>frame.onload=r);
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</head>',()=>'<style>'+olderCss+'</style></head>')
-      .replace('</body>',()=>scripts([mock('editor'),defaults,core,refineSettings,refineView,ocJournal,toast,drafts,order,older,app.replace(/main\(\);\s*$/,'')+
+      .replace('</body>',()=>scripts([mock('editor'),defaults,core,refineSettings,refineView,ocJournal,toast,drafts,order,older,records,app.replace(/main\(\);\s*$/,'')+
         '\nfixture.api={state,setBackend,wire,initializeTargetState,initializeClaudeJournal,pollClaudeManager,renderOlderManager,send,drafts:()=>drafts};wire();initializeClaudeJournal();initializeTargetState();'])+'</body>');
     await ready;const w=frame.contentWindow,d=w.document,parent=w.fixture.api;parent.setBackend('claude');
     const inner=d.getElementById('claude-sessions-frame');ready=new Promise(r=>inner.onload=r);

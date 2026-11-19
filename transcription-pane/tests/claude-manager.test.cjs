@@ -46,6 +46,7 @@ const ack=f=>{f.server.receipts.get(f.api.state.claudeSend.messageUuid).acknowle
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 async function until(fn) { for (let i=0;i<100;i++) { if (fn()) return; await turn(); } throw Error('Named native race event was not reached'); }
 function withDrafts(f) {
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/edit-records.js'),'utf8'),f.ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/drafts.js'),'utf8'),f.ctx);
   const get=f.ctx.document.getElementById;
   f.ctx.document.getElementById=id=>id==='cancel-btn'?null:get(id);

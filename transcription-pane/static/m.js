@@ -184,8 +184,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // A Send's exact receipt clears the draft it sent, by id, even after another draft took the box; only that draft
   // unchanged since the Send (its own revision and text). If the box showed it, the box moves to the empty draft.
-  function clearSent(id, rev, text) {
-    if (!drafts?.get(id) || (id === drafts.activeId() && $('draft').value !== text) || !drafts.sent(id,rev,text)) return false;
+  function clearSent(id, rev, text, witness) {
+    if (!drafts?.get(id) || (id === drafts.activeId() && $('draft').value !== text)) return false;
+    const release = words => handOriginals(words);
+    const ack = witness && witness.key ? { ...witness, release } : { release };
+    if (!drafts.sent(id,rev,text,ack)) return false;
     showActiveDraft(); return true;
   }
   // The active draft into the box (after a switch, ＋, a delete, a sent draft, an Undo Refine or another tab's change).
@@ -239,7 +242,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         await navigator.clipboard.writeText(drafts.get(id)?.text || ''); notice('Draft copied.');
       } else if (kind === 'delete') {
         jobs.get(id)?.controller.abort();
-        drafts.remove(id); showActiveDraft(); notice('Draft deleted. Hold any draft chip → Restore deleted draft brings it back.');
+        drafts.remove(id, { release: words => handOriginals(words) }); showActiveDraft(); notice('Draft deleted. Hold any draft chip → Restore deleted draft brings it back.');
       } else if (kind === 'restore') { drafts.restoreDeleted(); showActiveDraft(); notice('Deleted draft restored.'); }
     } catch (e) { notice('Draft not changed: '+e.message,true); }
   }
@@ -259,9 +262,42 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (follow) scroll.scrollTop=scroll.scrollHeight;
     thumbStrip?.fit();  // keep the keyboard shell at home, including an iPad's growing box
   }
+  function readOriginalList() {
+    const raw = read(KEYS.original);
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.every(e => e && typeof e.text === 'string' && typeof e.at === 'string')) return parsed;
+    } catch (_) { /* a legacy single string */ }
+    return [{ text: raw, action: 'legacy', at: new Date(0).toISOString() }];
+  }
+  function newestOriginal(raw) {
+    if (!raw) return '';
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed[0] && typeof parsed[0].text === 'string') return parsed[0].text;
+    } catch (_) { /* legacy single string */ }
+    return raw;
+  }
+  // The existing pane_m_v1:original family, as a bounded list (10 / 2 MiB, newest first, de-duplicated), after a
+  // legacy single string is read in. A failed write leaves the previous value. Returns false when the hand-off did not stick.
+  function handOriginals(words) {
+    try {
+      let next = readOriginalList();
+      for (const text of words) {
+        if (typeof text !== 'string' || !text) continue;
+        next = [{ text, action: 'Send', at: new Date().toISOString() }, ...next.filter(e => e.text !== text)].slice(0, 10);
+        while (next.length > 1 && JSON.stringify(next).length * 2 > 2 * 1024 * 1024) next.pop();
+      }
+      const encoded = JSON.stringify(next);
+      if (encoded.length * 2 > 2 * 1024 * 1024) return false;
+      write(KEYS.original, encoded);
+      return read(KEYS.original) === encoded;
+    } catch (_) { return false; }
+  }
   function retainOriginal(text) {
     // With drafts the draft's own stored text is the backup until Refine applies; the version before an applied Refine
-    // then stays with the draft (its menu's Undo Refine), and Last original shows the active draft's.
+    // then stays with the draft (its menu's Undo Refine). Send-ACK hands those words to pane_m_v1:original (handOriginals).
     if (drafts) return '';
     $('original').value = text;
     try { write(KEYS.original,text); return ''; }
@@ -346,7 +382,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // origin (with drafts): a Send bound to the Manager its job began on (RA&S, Reply's automatic Send), not to the selection.
   function frozenIntent(id=drafts ? drafts.activeId() : null, origin=false) {
     return {page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,executionId:state.selected,
-      ...(drafts ? {draftId:id,draftRev:draftRev(id)} : {}),...(origin && drafts ? {origin:true} : {})};
+      ...(drafts ? {draftId:id,draftRev:draftRev(id),draftWitness:drafts.witnessOf?.(id) || null} : {}),...(origin && drafts ? {origin:true} : {})};
   }
   // The witness names its draft: that draft unchanged (its own revision and text), wherever the box is now. An origin-bound
   // witness asks nothing about the selection: its page and its own draft only.
@@ -2780,7 +2816,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneApplyOcReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Exact OpenCode evidence clears only its unchanged same-target draft (an origin-bound Send's draft by id, whatever is selected) or exact restored phone draft. A checked release retires this operation's UI progress too: a late poll keeps its stored receipt without clearing words or replacing newer Send status. Normal waiting/pending/delivered-with-clear stays quiet; current failures and sent-but-kept outcomes remain visible.,
+  //   comment=Exact OpenCode evidence clears only its unchanged same-target draft (an origin-bound Send's draft by id, whatever is selected) or exact restored phone draft. A draft whose words changed after Send stays on its chip and is not described as cleared; that rule is drafts.sent's, shared with the Claude receipt. A checked release retires this operation's UI progress too: a late poll keeps its stored receipt without clearing words or replacing newer Send status. Normal waiting/pending/delivered-with-clear stays quiet; current failures and sent-but-kept outcomes remain visible.,
   // ]
   function phoneApplyOcReceipt(record,{quiet=false}={}) {
     if (record.releasedAt) { renderJournals(); return record; } // Shared poll/execute already retained its exact evidence.
@@ -2797,13 +2833,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         // The draft it sent, by id: the same Manager and witness, and that draft unchanged since the Send.
         // An origin-bound Send's draft clears by its own identity, whatever is selected now.
         const same=record.origin || (state.selected === target.sessionId && mid(state.target) === target.sessionId && state.target?.witness === target.witness);
-        if (same && clearSent(record.draftId,record.draftRev,record.intent.original)) text+=' Unchanged draft cleared; original retained in the journal.';
+        if (same && clearSent(record.draftId,record.draftRev,record.intent.original,record.draftWitness)) text+=' Unchanged draft cleared; original retained in the journal.';
         else { text+=' Draft/Manager changed; text retained.'; drafts.clearLive(record.draftId); routine=false; }
       } else if (ocDraftClearable(record,{currentTarget:state.target,selected:state.selected,page:state.page,
           selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,draftValue:$('draft').value,
           selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,storedSelectionMarker:read(KEYS.selectionMarker),boot:state.bootDraft,saved})) {
         try {
-          saveDraft(''); $('draft').value=''; state.draftRevision++; drafts?.setText(drafts.activeId(),''); fitDraft();
+          saveDraft(''); $('draft').value=''; state.draftRevision++; fitDraft();
           text+=' Unchanged draft cleared; original retained in the journal.';
         } catch (e) { text+=' Draft could not be saved as cleared: '+e.message+'; text retained.'; routine=false; }
       } else { text+=' Draft/Manager changed; text retained.'; routine=false; }
@@ -2888,7 +2924,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneApplyReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Matches durable host UUID/generation/original/submitted evidence after reading this UUID's current stored disposition, including another tab's checked release. Only ACK or safe queued steer clears the unchanged same-Manager draft (an origin-bound Send's draft by id, whatever is selected) or exact restored phone draft; released late evidence stays without clearing. Routine acceptance/queued/delivered-with-clear remains quiet.,
+  //   comment=Matches durable host UUID/generation/original/submitted evidence after reading this UUID's current stored disposition, including another tab's checked release. Only ACK or safe queued steer clears the unchanged same-Manager draft (an origin-bound Send's draft by id, whatever is selected) or exact restored phone draft; a draft whose words changed after Send stays visible and is not described as cleared, the same rule as the OpenCode receipt. Released late evidence stays without clearing. Routine acceptance/queued/delivered-with-clear remains quiet.,
   // ]
   function phoneApplyReceipt(op, data) {
     // A deliberate release may have landed while this read was in flight.
@@ -2922,14 +2958,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (drafts && op.witness.draftId) {
         // The draft it sent, by id (its own revision is stored, so a reload changes nothing): same Manager, that draft unchanged.
         // An origin-bound Send's draft clears by its own identity, whatever is selected now.
-        if ((op.witness.origin || state.selected === op.target.executionId) && clearSent(op.witness.draftId,op.witness.draftRev,op.original))
+        if ((op.witness.origin || state.selected === op.target.executionId) && clearSent(op.witness.draftId,op.witness.draftRev,op.original,op.witness.draftWitness))
           op.note+=' Unchanged draft cleared; original retained in the journal.';
         else { op.note+=' Draft/Manager changed; text retained.'; drafts.clearLive(op.witness.draftId); routine=false; }
       } else if (same) {
         // Do not clobber changed persisted text from another phone tab either.
         const saved=JSON.parse(read(KEYS.draft) || 'null');
         if (saved?.executionId === state.selected && saved.text === op.original) {
-          saveDraft(''); $('draft').value=''; state.draftRevision++; drafts?.setText(drafts.activeId(),''); fitDraft();
+          saveDraft(''); $('draft').value=''; state.draftRevision++; fitDraft();
           op.note+=' Unchanged draft cleared; original retained in the journal.';
         } else { op.note+=' Stored draft differs; text retained.'; routine=false; }
       } else { op.note+=' Draft/Manager changed; text retained.'; routine=false; }
@@ -3123,7 +3159,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       const recoveryNote=retainOriginal(original);
       const local={page:state.page,selectionRevision:revision,draftRevision,selected,
         selectionEpoch,selectionMarker:state.selectionMarker,savedDraftToken,backend:'opencode',sessionId:t.sessionId,witness:t.witness,
-        ...(drafts ? {draftId:id,draftRev:rev} : {}),...(origin && drafts ? {origin:true} : {})};
+        ...(drafts ? {draftId:id,draftRev:rev,draftWitness:drafts.witnessOf?.(id) || null} : {}),...(origin && drafts ? {origin:true} : {})};
       record=await ocApi.begin('send',{target:ocTarget(t),original,submitted,delivery:'steer'},local);
       flight.operationId=record.operationId;
       // No await between the persisted intent's readback and the single execute request.
@@ -3379,21 +3415,23 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         // stopped mark names what actually happened, so a stale pin never claims an edit that did not occur.
         let kept='';
         try { if (drafts?.get(id)) { const parkedCause=draftSame(id,rev,original) ? 'the Manager or its frozen context changed' : 'an edit';
-          drafts.setAlt(id,next,'refined');
+          drafts.transition(id,{alt:{text:next,kind:'refined'}});
           drafts.mark(id,'failed','Refine finished after '+parkedCause+': its result is in the menu');
           kept=' The result waits in its menu (hold the draft’s chip): Use Refine result.'; } } catch (_) {}
         stop(stated('Refine completed, but the Manager or text changed'+(stalePin ? ', or its frozen context' : '')+'; your text was kept.'+kept)); remindThinking(thinking); return 'discarded';
       }
       // Its own draft gets the result, wherever the box is: the box itself when it shows that draft.
       if (!drafts || id === drafts.activeId()) {
-        box.value=next; changedDraft();
+        box.value=next; state.draftRevision++;
+        try { saveDraft(next); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
+        fitDraft();
         // After --- is the trailing block too: its parser leaves surrounding blank space outside the replacement.
         if (end === original.length || passage.sinceBreak) {
           box.setSelectionRange(box.value.length,box.value.length);
           box.scrollTop=box.scrollHeight;  // no focus(): Refine must not open the keyboard just to show the end
         } else { box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined'); }
-      } else drafts.setText(id,next);
-      if (drafts) { drafts.setAlt(id,original,'original'); drafts.mark(id,chained ? null : 'refined'); }
+      }
+      if (drafts) { drafts.transition(id,{text:next,alt:{text:original,kind:'original'}}); drafts.mark(id,chained ? null : 'refined'); }
       const cache=cacheLine(result.cache); // the provider's actual cache reads/writes, never an estimate
       recordLastRefine(cache,result);
       say(stated((passage.sinceBreak ? 'Refined the part after the last ---.' : usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : '')+(chained ? ' Sending…' : '')),false,!backupNote);
@@ -5917,7 +5955,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           ownerToken:saved.selectionToken ?? selectionToken(saved.target ?? saved.executionId ?? null),
           draftRevision:state.draftRevision,selectionRevision:state.selectionRevision,selectionEpoch:state.selectionEpoch};
       }
-      legacyOriginal=read(KEYS.original) || ''; $('original').value=legacyOriginal;
+      legacyOriginal=newestOriginal(read(KEYS.original) || ''); $('original').value=legacyOriginal;
     } catch (e) { notice('Phone draft recovery unavailable: '+e.message,true); }
     // The drafts: the old single draft becomes the first (yellow) one; the box shows the active draft as it was left.
     if (!$('drafts')) drafts=null;  // a page without the chip row (an older m.html) keeps one draft
@@ -5984,9 +6022,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       target:()=>{ const t=state.target; if (!t) return null; const id=mid(t); return {session:OC_SID.test(id || '') ? 'opencode:'+id : 'claude:'+id,name:t.title || 'the Manager'}; },
       // The selected Manager as a chain's origin: its Send then goes there whatever is selected later.
       origin:()=>state.target ? {...state.target} : null,
-      send(text, {automatic=false, origin=null} = {}) {
+      send(text, {automatic=false, origin=null, originals=null} = {}) {
         if (!drafts) throw new Error('drafts are unavailable on this page');
-        const d=drafts.stage(text);
+        const alt=originals && originals.length ? {text:originals.join('\n\n'),kind:'original'} : null;
+        const d=drafts.stage(text, alt);
         // Said once as its chip appears: it is its own draft, sent by id, so the box, ＋ and dictation cannot touch it (drafts.stage).
         notice('↩ Reply sending by itself from its '+drafts.nameOf(d.id)+' chip · your box is untouched: keep dictating, ＋ is safe.');
         void paneActivity('send',phoneSend)(true,d.id,automatic,origin); return d.id;
