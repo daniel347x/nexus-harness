@@ -52,9 +52,6 @@
   const HELD_CALL = 'pane_tool_held';
   // Subagent groups Dan folded by hand (session|turn|agent keys, newest last, bounded).
   const GROUPS_CLOSED = 'pane_subagent_groups_closed', GROUPS_CLOSED_MAX = 300;
-  // Refusals that mean "these handles no longer name anything" (a pane-server restart, an evicted or
-  // rebuilt index, a newer generation): the view resyncs in place by position instead of stopping.
-  const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index']);
   // A resync warns only after this long of real failures (or when the conversation is not listed).
   const RESYNC_WARN_MS = 30000;
   // A history read still unanswered after this long says "Catching up" quietly; the rows on screen stay.
