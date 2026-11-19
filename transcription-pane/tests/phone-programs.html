@@ -14,6 +14,7 @@
     const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async u=>(await fetch(new URL(u,base))).text();
     const readShared=async u=>(await fetch(new URL(u,sharedBase))).text();
+    const reader=await read('conversation-reader.js');
     const [html,css,phoneCss,records,previews,toolReading,js,glareCss,glareJs,managerOrder,marksJs,shim]=await Promise.all([
       read('m-programs.html'),read('sessions.css'),read('m-programs.css'),
       readShared('tool-record-text.js'),readShared('tool-preview-core.js'),read('tool-reading.js'),read('sessions.js'),read('glare.css'),read('glare.js'),read('manager-order.js'),
@@ -160,7 +161,7 @@
       .replace(/<script src="[^"]+"><\/script>/g,'')
       .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',glareJs,records,previews,spy,toolReading,managerOrder,marksJs,
         // The page's own history instance, for the one check that runs the open glances' refresh without waiting out its cadence.
-        js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();parent.phonePrograms.history=history;')]
+        reader,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();parent.phonePrograms.history=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     w=frame.contentWindow;d=w.document;

@@ -61,6 +61,7 @@
       throw Error('No live IO: ' + url);
     };
     for (const name of libraries) { const s = d.createElement('script'); s.textContent = await asset(name); d.body.append(s); }
+    const reader = d.createElement('script'); reader.textContent = await asset('conversation-reader.js'); d.body.append(reader);
     const app = d.createElement('script'); app.textContent = await asset('app.js'); d.body.append(app);
     await until(() => probe.intervals.includes(700), 'Automatic main startup');
     if (options.sessionsForm) {
