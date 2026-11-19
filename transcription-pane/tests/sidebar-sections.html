@@ -15,8 +15,9 @@
         window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
         const store=new Map();Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)||null,setItem:(k,v)=>store.set(k,String(v))}});
         const now=Date.now()/1000,U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
-        const program=(n,id,quick=false,busy=false)=>({uuid:U(n),executionId:'cc-'+U(n),sessionRef:'s'+n,source:'host',generation:1,role:'conductor',displayRole:'conductor',title:id,sessionLabel:id,createdAt:now-n,cwd:'/fixture',lifecycle:busy?'live':'ended',state:busy?'ready':'exited',capabilities:{},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:busy},lineage:{program:id,kind:'conductor',conductorN:1,quickProgram:quick,title:id}});
-        const full=Array.from({length:15},(_,i)=>program(i+10,'FULL'+String(i).padStart(2,'0'),false,i===0||i===3||i===5));
+         const program=(n,id,quick=false,busy=false)=>({uuid:U(n),executionId:'cc-'+U(n),sessionRef:'s'+n,source:'host',generation:1,role:'conductor',displayRole:'conductor',title:id,sessionLabel:id,createdAt:now-n,cwd:'/fixture',lifecycle:busy?'live':'ended',state:busy?'ready':'exited',capabilities:{},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:busy},lineage:{program:id,kind:'conductor',conductorN:1,quickProgram:quick,title:id}});
+         const full=Array.from({length:15},(_,i)=>program(i+10,'FULL'+String(i).padStart(2,'0'),false,i===0||i===3||i===5));
+         full[3].liveState={primary_turn_open:false,background_tasks:{work:{task_type:'local_bash'}}};
         const quick=program(40,'QUICK1',true,true),manager={...program(50,'MAN001'),role:'manager',displayRole:'manager',lineage:null,title:'Manager-Session-233'};
         const lead={id:'ses_sectionlead1',program:'QUICK1',kind:'seat',quick:true,conductorN:1,title:'mixed backend lead',createdAt:now-41,busy:false};
         const helper={id:'ses_sectionhelp1',program:'QUICK1',kind:'helper',parentSeat:lead.id,title:'mixed backend helper',createdAt:now-42,busy:false};
@@ -28,7 +29,8 @@
           if(u.pathname==='/api/pins')data={schemaVersion:1,pins:{'program:FULL03':{pinned_at:1},'program:FULL05':{pinned_at:2},'program:QUICK1':{pinned_at:3}}};
           else if(u.pathname==='/api/showcase')data={schemaVersion:1,showcase:{'program:FULL05':{pinned_at:4}}};
           else if(u.pathname==='/api/claude/sessions')data=env({sessions:rows.claude,status:'complete',hasMore:false});
-          else if(u.pathname==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:rows.oc,observedAt:now};
+           else if(u.pathname==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:rows.oc,observedAt:now};
+           else if(u.pathname==='/api/history/programs')data={schemaVersion:1,backend:'history',status:'empty',units:[],claude:[],opencode:[],hasMore:false};
           else if(u.pathname==='/api/program-cards'){status=404;data={};}
           else if(u.pathname==='/api/claude/turns')data=env({turnFacts:null});
           else if(u.pathname==='/api/claude/subagents')data=env({sessions:[],status:'complete',hasMore:false});
@@ -49,10 +51,21 @@
         snapshot=()=>[...d.querySelectorAll('#sessions-list > .session-group')].map(g=>({key:g.dataset.group,anchors:anchors(g.dataset.group)})),
         has=(k,id)=>!!group(k)?.querySelector('.program-head[data-anchor="p:'+id+'"]'),stubs=k=>[...group(k).querySelectorAll('.session-stub')].map(n=>n.dataset.anchor);
       const values=['programs:full','programs:quick','programs:favorite','folder:quick-worker','folder:forklifts','managers','folder:manager-sessions','other'];
-      check(label+': all eight Sections options coexist with the Quick workers role',values.every(v=>select.querySelector('optgroup[label^="Sections"] option[value="section:'+v+'"]'))&&!!select.querySelector('option[value="quick-worker"]'));
+      const runningKey='programs:running',runningValue='section:'+runningKey,
+        runningOption=select.querySelector('optgroup[label^="Sections"] option[value="'+runningValue+'"]');
+      check(label+': Running joins the eight existing section options and the Quick workers role',runningOption?.textContent==='Running'&&values.every(v=>select.querySelector('optgroup[label^="Sections"] option[value="section:'+v+'"]'))&&!!select.querySelector('option[value="quick-worker"]'));
       const all=snapshot(),fullOrder=anchors('programs:full'),fullStubs=stubs('programs:full');
       check(label+': ordinary running home stub leads, running favorite stays between newer and older entries',fullOrder[0]==='stub:p:FULL00'&&fullOrder.indexOf('stub:p:FULL03')>fullOrder.indexOf('p:FULL02')&&fullOrder.indexOf('stub:p:FULL03')<fullOrder.indexOf('p:FULL04'));
       check(label+': running visual pin has one full Pinned tree and home/favorite stubs',has('programs:showcase','FULL05')&&!has('programs:running','FULL05')&&fullStubs.includes('stub:p:FULL05')&&stubs('programs:favorite').includes('stub:programs:favorite:p:FULL05'));
+      const runningBefore=group(runningKey).textContent;
+      choose(runningValue);
+      check(label+': Running draws only the same Running now group',snapshot().length===1&&group(runningKey).textContent===runningBefore&&
+        d.getElementById('sessions-pinned').hidden&&d.getElementById('sessions-native-history').hidden&&d.getElementById('standing-agents').hidden);
+      check(label+': Running keeps busy and waiting programs and freestanding sessions, without quiet or pinned programs',
+        has(runningKey,'FULL00')&&has(runningKey,'FULL03')&&has(runningKey,'QUICK1')&&group(runningKey).textContent.includes('freestanding worker')&&
+        !has(runningKey,'FULL01')&&!has(runningKey,'FULL05')&&!group(runningKey).querySelector('.session-stub'));
+      choose('all');
+      check(label+': leaving Running restores all groups and standing agents',JSON.stringify(snapshot())===JSON.stringify(all)&&!d.getElementById('standing-agents').hidden);
       choose('section:programs:full');
       check(label+': Full projects identical home order and stub anchors from All',JSON.stringify(anchors('programs:full'))===JSON.stringify(fullOrder)&&JSON.stringify(stubs('programs:full'))===JSON.stringify(fullStubs));
       check(label+': Full excludes quick members from Running and Favorite without losing Pinned',!d.querySelector('.program-head[data-anchor="p:QUICK1"]')&&has('programs:showcase','FULL05')&&has('programs:running','FULL00'));
@@ -82,6 +95,16 @@
       choose('conductor');check(label+': role filter still flattens with breadcrumbs',!!d.querySelector('.session-crumb')&&!d.querySelector('.program-head'));
       api.compactHeader(true);check(label+': compact/max retains Show',select.checkVisibility());
       check(label+': All snapshot included grouped full and quick homes',all.some(g=>g.key==='programs:full')&&all.some(g=>g.key==='programs:quick'));
+      choose(runningValue);
+      for(const row of w.rows.claude)row.liveState={primary_turn_open:false,background_tasks:{}};
+      for(const row of w.rows.oc)row.busy=false;
+      api.inventory(true);
+      check(label+': Going quiet leaves an empty Running group without changing the filter',select.value===runningValue&&
+        snapshot().length===1&&group(runningKey).textContent.includes('No running programs or sessions in the current list.')&&!group(runningKey).querySelector('.program,.session-open'));
+      await api.setView('history');
+      check(label+': History resets Running and does not offer it',select.value==='all'&&runningOption.hidden&&runningOption.disabled&&!d.getElementById('standing-agents').hidden);
+      await api.setView('week');
+      check(label+': returning to live makes Running available again',!runningOption.hidden&&!runningOption.disabled);
     }
     check('inert IO and no browser errors · '+JSON.stringify(sectionsFixture.errors),sectionsFixture.calls.every(([,m])=>m==='GET')&&sectionsFixture.errors.length===0);
     document.body.dataset.testPassed='true';

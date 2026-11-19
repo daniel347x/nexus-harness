@@ -613,6 +613,7 @@
     const MANAGER_FOLDER_SECTION=Object.freeze({key:'folder:manager-sessions',label:'manager-sessions folder · not Managers',title:'Sessions in the manager-sessions working folder that are not identified as Managers.'});
     const OTHER_SECTION=Object.freeze({key:'other',label:'Other',title:'Every other session outside a program or the recognised Manager/quick-worker groups; each row keeps its working folder on hover.'});
     // Section filters are a projection of the whole view, never another placement policy.
+    const RUNNING_FILTER='section:programs:running';
     const sectionKey=filter=>filter.startsWith('section:')?filter.slice(8):null;
     const wholeFilter=filter=>filter==='all' || filter==='showcase' || !!sectionKey(filter);
     // Structural home groups: true Managers, quick workers and helpers, the manager-sessions
@@ -3786,16 +3787,17 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with collapsed fresh-view defaults and shared family order, filters, marks, anchors and detail lanes. An open actions menu holds background replacements even during its opening click: a viewport-fitted body portal can cause pointerleave before the click's list hint clears. Explicit actions and History authority stay unchanged.,
+    //   comment=Rebuild shared sidebar trees with collapsed fresh-view defaults and shared family order, filters, marks, anchors and detail lanes. The live Running filter shows only the existing Running now group, with the same placements and folds. An open actions menu holds background replacements even during its opening click: a viewport-fitted body portal can cause pointerleave before the click's list hint clears. Explicit actions and History authority stay unchanged.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
       if(!sidebarOnly && !state.session)activity(); // the offer follows arriving inventories, even with Programs hidden
-      if(state.archive && ['showcase','seal:unfinished','seal:finished'].includes($('sessions-role').value))$('sessions-role').value='all';
+      if(state.archive && ['showcase',RUNNING_FILTER,'seal:unfinished','seal:finished'].includes($('sessions-role').value))$('sessions-role').value='all';
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
       for(const row of state.inventory){const facts=state.claudeTurns.get(row.uuid);if(facts?.data && facts.generation===row.generation)row.turnFacts=facts.data;}
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
       const whole=wholeFilter(filter),section=sectionKey(filter),narrowed=whole && filter!=='all',sealView=Object.hasOwn(SEAL_FILTERS,filter)?filter:null;
+      const runningOnly=filter===RUNNING_FILTER;
       // Open (live, writable) sessions first, then everything newest created first: the
       // creation stamp is the transcript's first record (server-supplied), never the name.
       const created=inventoryCreated;
@@ -3876,16 +3878,16 @@
           if(place==='running' || place==='showcase')groupFor(programGroup(place)).entries.push(entry);
         }
       }
-      // First build the ordinary whole view, then retain the chosen section's identities in
-      // EVERY group. A running/pinned/favorite member keeps its destination AND its home stub;
-      // unrelated entries cannot leak through Running now or Pinned. Placement is not recomputed.
+      // Project the chosen section from the ordinary whole view. Running keeps just its group;
+      // other sections retain their members' destinations and home stubs. No placement is recomputed.
       let visibleEntries=null;
       if(narrowed){
         const selected=groupFor(filter==='showcase'?programGroup('showcase'):
           [MANAGER_SECTION,QUICK_SECTION,FORKLIFT_SECTION,MANAGER_FOLDER_SECTION,OTHER_SECTION].find(g=>g.key===section) || programGroup(section.slice(9)));
         visibleEntries=new Set([...selected.entries,...(selected.programs || [])].map(entry=>entry.key));
         matching=sessionsIn(selected.entries)+(selected.programs || []).reduce((n,p)=>n+p.count,0);
-        for(const group of groups.values()){
+        if(runningOnly){groups.clear();groups.set(selected.key,selected);}
+        else for(const group of groups.values()){
           group.entries=group.entries.filter(entry=>visibleEntries.has(entry.key));
           if(group.programs)group.programs=group.programs.filter(p=>visibleEntries.has(p.key));
         }
@@ -4272,6 +4274,8 @@
           const more=foot(group,list.length,limit,GROUP_PAGE,'');if(more)box.append(more);
         }
         if(running)for(const entry of group.entries)if(!isManager(entry))box.append(drawEntry(entry,group.key));
+        if(runningOnly && !group.programs.length && !group.entries.length)
+          box.append(element('div','No running programs or sessions in the current list.','showcase-empty'));
         if(showcase){for(const entry of group.entries)box.append(drawEntry(entry,group.key));
           if(!group.programs.length && !group.entries.length)box.append(element('div','Nothing pinned yet. Use 📌 beside an entry in Show: every session to pin it.','showcase-empty'));}
         fragment.append(box);
@@ -4280,6 +4284,7 @@
       $('sessions-pinned').replaceChildren(pinned);$('sessions-pinned').hidden=!$('sessions-pinned').children.length;
       paintPinnedFold(pinnedEntries); // before the telemetry fit and the detail reads measure the rows it may hide
       const nativeHistory=$('sessions-native-history');if(nativeHistory)nativeHistory.hidden=narrowed;
+      const standingAgents=$('standing-agents');if(standingAgents)standingAgents.hidden=runningOnly;
       $('sessions-list').replaceChildren(fragment);
       teleFit();restoreList(reading);rememberList();
       if(state.reveal?.opened && !state.reveal.done && Date.now()-state.reveal.at<REVEAL_MS)revealScroll();
@@ -4587,7 +4592,7 @@
     //   id=opc-pane@useSource,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The ONE live/History source switch freezes also-live identities supersedes reads and clears row/detail caches and open menus/cards. History shares session stars, session notes and bookmarks but keeps program stars Undo Pinned-only the seal paused bar the ⏳/🔓 seal filters (History keeps its read-only 🔒 Sealed) and cards live-only/read-only; marks and local cards refresh without live reads. Conversation/Send unchanged.,
+    //   comment=The ONE live/History source switch freezes also-live identities supersedes reads and clears row/detail caches and open menus/cards. History shares session stars, session notes and bookmarks but hides Running, Pinned only and the ⏳/🔓 seal filters (History keeps its read-only 🔒 Sealed). Program stars, Undo and the seal paused bar stay live-only; cards stay read-only. Marks and local cards refresh without live reads. Conversation/Send unchanged.,
     // ]
     function useSource(history) {
       closeActionMenu();closeProgramCards();
@@ -4602,10 +4607,9 @@
       for(const cache of [state.glances,state.claudeTurns,state.ocTurns,state.tele,state.teleReads,state.groupShown])cache.clear();
       if(state.glanceLarge)closeLargeGlance();
       state.archive=history?{units:[],seen:new Set(),liveUnits,next:null,more:false,busy:false,error:null,total:null,status:null,lastSweepAt:null,abort:new AbortController()}:null;
-      const pinnedOnly=$('sessions-role').querySelector('option[value="showcase"]');if(pinnedOnly){pinnedOnly.hidden=!!history;pinnedOnly.disabled=!!history;}
       for(const button of doc.querySelectorAll('.program-cards-open'))button.hidden=!!history;
-      // 📦 History keeps only its read-only 🔒 Sealed of the seal filters.
-      for(const value of ['seal:unfinished','seal:finished']){const option=$('sessions-role').querySelector('option[value="'+value+'"]');if(option){option.hidden=!!history;option.disabled=!!history;}}
+      // 📦 History hides live-only filters and keeps the read-only 🔒 Sealed choice.
+      for(const value of ['showcase',RUNNING_FILTER,'seal:unfinished','seal:finished']){const option=$('sessions-role').querySelector('option[value="'+value+'"]');if(option){option.hidden=!!history;option.disabled=!!history;}}
       state.seals.preview=null;
       paintCardUndo();paintSealPaused();favoritesLabel();
       paintHostLoad(null);
