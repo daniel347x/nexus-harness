@@ -240,8 +240,8 @@ to the workers it starts), `quick --fork-self` with or without `--forklift`, and
 Use a real tool-reading pre-pass on the model that will do the jobs (OpenCode `ses_…` or native Claude `cc-…`):
 
 ```bash
-bash scripts/oc_seat.sh dispatch --agent sol61-xhigh --lead --pre-pass \
-  --model openai/gpt-6.1-sol-fast#xhigh --socket '[ap:READING]' --program '[ap:PROG]' --no-wait
+bash scripts/oc_seat.sh dispatch --agent sol62-xhigh --lead --pre-pass \
+  --model openai/gpt-6.2-sol-fast#xhigh --socket '[ap:READING]' --program '[ap:PROG]' --no-wait
 bash scripts/oc_seat.sh wait RETURNED_BASE_ID --max 540
 bash scripts/oc_seat.sh fork --base RETURNED_BASE_ID --socket '[ap:JOB1]' --no-wait
 bash scripts/oc_seat.sh fork --base RETURNED_BASE_ID --socket '[ap:JOB2]' --variant high --no-wait

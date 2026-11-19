@@ -76,7 +76,7 @@ Normal quick-helper example, from the companion repository (the owner first crea
 
 ```bash
 START_MS=$(date +%s%3N)
-bash scripts/oc_seat.sh quick --agent quick-sol61-fast-high --socket '[ap:SCRATCH]' \
+bash scripts/oc_seat.sh quick --agent quick-sol62-fast-high --socket '[ap:SCRATCH]' \
   --parent-seat ses_ACTUAL_LEAD --no-wait
 # Copy SID from the launcher output; do not substitute another session's receipt.
 bash scripts/oc.sh permission_preflight --probe-session ses_RETURNED --since-ms "$START_MS" --json

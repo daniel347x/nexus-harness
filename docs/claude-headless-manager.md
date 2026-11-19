@@ -446,12 +446,12 @@ healthy programs running, keep your own quota timer only while no selected watch
 and observe every account still in use.
 A GPT switch is `bash scripts/oc.sh chatgpt_accounts use LABEL`: it resolves the label through
 `~/.config/opencode-companion/chatgpt-accounts.json`, activates that saved login once, waits for the
-public available catalog to report `openai/gpt-6.1-sol-fast` in the service default Location, the
+public available catalog to report `openai/gpt-6.2-sol-fast` in the service default Location, the
 probe folder (`/tmp`, or `--directory PATH`) and every running session's Location, then requires one
 low-effort exact-model `OK` turn through the live service and proxy. The named probe session is
 deleted and no title turn runs; a cleanup failure names only that probe for removal and does not
 undo a working login. Idle or newly opened Locations are not certified. Success reports
-`LABEL ready: openai/gpt-6.1-sol-fast answered OK;
+`LABEL ready: openai/gpt-6.2-sol-fast answered OK;
 catalogs ready in N observed Locations (not an atomic fleet switch)`; any quota line it adds is a
 cached historical reading (`oc.sh usage --provider chatgpt` reads fresh). If an activation fails
 verification it activates the previous saved login again and verifies catalogs and that same model

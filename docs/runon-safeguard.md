@@ -10,7 +10,7 @@ the top of that file:
 - `TAP_ENABLED = true`: detect on every write; notify the Manager only when a
   flagged field is glue. Short joins alone are captured but stay silent. Never
   rewrite or refuse.
-- `CLEANUP_ENABLED = true`: on a detection, ask ordinary GPT-6.1 Sol (xhigh, the
+- `CLEANUP_ENABLED = true`: on a detection, ask ordinary GPT-6.2 Sol (xhigh, the
   active ChatGPT-plan login) to return each detected field whole with its missing
   spaces, gate the answer, and send the gated text; set it to `false` to disable
   cleanup. Commit and push, then run `--activate` below.
