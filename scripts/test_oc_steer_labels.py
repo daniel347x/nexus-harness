@@ -239,7 +239,7 @@ def test_the_relay_exact_strings():
     assert relay_message("dan") == f"Dan rules: {TEXT} (relayed by Manager-Session-306 via Inbox-001)"
 
 
-def test_the_inbox_agent_speaks_as_itself_and_never_rules():
+def test_the_inbox_agent_speaks_as_itself():
     v = oc_steer.voice(INBOX_WHO, False, None)
     own = oc_steer.compose(TEXT, False, None, sender=v["sender"], reply=v["reply"])
     assert own == f"Inbox-001 writes: {TEXT} (from Inbox-001, not Dan; reply with oc.sh steer --manager)"
@@ -250,7 +250,56 @@ def test_the_inbox_agent_speaks_as_itself_and_never_rules():
         assert (head["sender"], head["kind"], tail["from"], tail["via"]) == ("Inbox-001", "writes", "Inbox-001", None)
         assert oc_claude_view.queued_message({'type': 'attachment', 'attachment': {
             'type': 'queued_command', 'prompt': message}})['origin'] == "steer"
-    assert "never rules" in oc_steer.rules_refusal(INBOX_WHO, "[ap:PROG01]")
+
+
+INBOX_CURRENT = {**INBOX_WHO, "inbox": {"session": INBOX_WHO["conversation"], "title": "Inbox-001",
+                                        "page": "[ap:INBX01]", "current": True, "stopped": False}}
+
+
+def inbox_ruling(text=TEXT, under="[ap:9YT8P2]"):
+    v = oc_steer.voice(INBOX_CURRENT, True, None, under)
+    return oc_steer.compose(text, True, None, sender=v["sender"], under=v["under"], reply=v["reply"],
+                            reminder=v["reminder"])
+
+
+def test_the_inbox_agent_rules_only_under_dans_standing_permission_and_only_while_current():
+    refuse = oc_steer.rules_refusal
+    assert oc_steer.INBOX_PERMISSION == "[ap:9YT8P2]"
+    assert refuse(INBOX_CURRENT, "[ap:PROG01]", under="[ap:9YT8P2]") is None
+    for under in (None, "[ap:OTHER1]"):                                   # any other --rules from it: refused
+        why = refuse(INBOX_CURRENT, "[ap:PROG01]", under=under)
+        assert why.startswith("Inbox-001 cannot rule here: it rules only under Dan's standing permission, --rules "
+                              '--under "[ap:9YT8P2]"') and "Hold it for the batch" in why
+    for past in ({"current": False, "stopped": False}, {"current": True, "stopped": True}, {}):
+        why = refuse({**INBOX_CURRENT, "inbox": past}, "[ap:PROG01]", under="[ap:9YT8P2]")
+        assert why.startswith("Inbox-001 cannot rule here: only the current inbox agent rules")
+    assert refuse(INBOX_WHO, "[ap:PROG01]", under="[ap:9YT8P2]") is not None   # no registration read: refused
+    v = oc_steer.voice(INBOX_CURRENT, True, None, "[ap:OTHER1]")
+    assert (v["sender"], v["under"]) == ("Inbox-001", None)               # never labelled under another delegation
+    assert "under Dan's standing permission" in oc_steer.voice(INBOX_CURRENT, True, None, "[ap:9YT8P2]")["kind"]
+
+
+@pytest.mark.parametrize("text", [TEXT, "line one\nline two"])
+def test_the_inbox_agents_ruling_round_trips_every_parser(text):
+    import oc_ask
+    import oc_history
+    import usage_db_turns
+    message = inbox_ruling(text)
+    assert message == (f"Inbox-001 rules, under [ap:9YT8P2]: {text}" + ("\n\n" if "\n" in text else " ")
+                       + "(from Inbox-001, not Dan; reply with oc.sh steer --manager)")
+    head, tail = oc_steer.LABEL_HEAD.match(message), oc_steer.LABEL_TAIL.search(message)
+    assert (head["sender"], head["kind"], head["under"], head["dan"]) == ("Inbox-001", "rules", "[ap:9YT8P2]", None)
+    assert (tail["from"], tail["via"], tail["relay"], tail["reply"]) == ("Inbox-001", None, None,
+                                                                         "oc.sh steer --manager")
+    assert not message.startswith("Dan ") and "Manager-Session" not in message   # never Dan's, never the primary's
+    record = {"type": "attachment", "attachment": {"type": "queued_command", "prompt": message}}
+    assert oc_history.queued_message(record) == oc_claude_view.queued_message(record) == {
+        "text": message, "origin": "steer", "source_uuid": None}
+    assert oc_claude_view.STEER_HEAD.match(message)                      # the vocabulary History reads with
+    m = usage_db_turns.LABEL_RX.match(message)
+    assert m["sender"] == "Inbox-001" and m["verb"] == "rules" and usage_db_turns._sender_kind(m["sender"]) == "inbox"
+    assert oc_ask.question_of(message) == message
+    assert oc_steer.STEER_KINDS[head["kind"]] == "relay"                  # the send stamp's kind for a ruling
 
 
 def test_a_primarys_reply_route_names_the_manager_on_duty_while_the_inbox_agent_covers():

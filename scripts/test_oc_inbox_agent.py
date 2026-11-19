@@ -443,8 +443,39 @@ def test_the_command_prints_status_and_exits_with_its_code(tmp_path, capsys):
 def test_the_registered_session_is_known_as_itself(tmp_path):
     started(tmp_path)
     found = inbox.registered(ONE, inbox.load(tmp_path))
-    assert found == {"session": ONE, "title": "Inbox-001", "page": PAGE, "current": True}
+    assert found == {"session": ONE, "title": "Inbox-001", "page": PAGE, "current": True, "stopped": False}
     assert inbox.registered("ses_someone_else", inbox.load(tmp_path)) is None and inbox.registered(None) is None
+    inbox.stop(ONE, now=T0, state_dir=tmp_path)
+    assert inbox.registered(ONE, inbox.load(tmp_path))["stopped"] is True     # a stood-down inbox may not rule
+
+
+def test_the_inbox_rules_a_halt_the_bar_clearly_answers_under_dans_permission_and_logs_it(tmp_path, monkeypatch, capsys):
+    started(tmp_path)
+    n = message(tmp_path, text="HALT [ap:HALT03]: may I reproduce the failure before choosing a fix?")
+    sent = []
+
+    def send(argv):
+        sent.append(argv)
+        return 0, "📨 recorded under 📁 Working notes of [ap:PROGA1] → [ap:RUL001]"
+    ruling = "Under Dan's standing permission to decide halts: yes, reproduce it, as far as it takes."
+    assert inbox.reply(n, ruling, rules=True, now=T0, state_dir=tmp_path, send=send) == 0
+    assert sent[0][:5] == ["[ap:PROGA1]", "--rules", "--under", "[ap:9YT8P2]", "--record"]
+    assert inbox.load(tmp_path)["items"][str(n)]["state"] == "ruled" and inbox.waiting(inbox.load(tmp_path)) == []
+    last = inbox.read_log(tmp_path)[-1]
+    assert (last["event"], last["n"], last["under"], last["record"], last["to"]) == (
+        "ruled", n, "[ap:9YT8P2]", "[ap:RUL001]", "[ap:PROGA1]")
+    assert f"⚖️ {n} ruled by the inbox, under [ap:9YT8P2] → [ap:PROGA1] · Under Dan's" in inbox.render_log([last])
+    m = message(tmp_path, text="HALT [ap:HALT04]: may I widen my own route?")
+    assert inbox.reply(m, "x", rules=True, state_dir=tmp_path, send=lambda argv: (1, "REFUSED: …")) == 1
+    assert inbox.load(tmp_path)["items"][str(m)]["state"] == "new"          # a refused ruling settles nothing
+    monkeypatch.setattr(inbox, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(inbox, "steer", send)
+    assert inbox.main(["rule", str(m), "--text", "Yes: your route is yours to widen."]) == 0
+    assert sent[-1][:4] == ["[ap:PROGA1]", "--rules", "--under", "[ap:9YT8P2]"]
+    assert f"📥{m} ruled by the inbox." in capsys.readouterr().out
+    allocator = message(tmp_path, sender="Seat allocator", program=None, reply=None, kind="allocator")
+    with pytest.raises(ValueError, match="takes no ruling"):
+        inbox.reply(allocator, "x", rules=True, state_dir=tmp_path, send=lambda argv: pytest.fail("never sent"))
 
 
 # ------------------------------------------------------------------------------------ the hourly check-in's findings

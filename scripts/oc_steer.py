@@ -30,8 +30,11 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
         no session id (a terminal)    `Dan rules|writes: … (relayed by Manager-Session-NNN)`
         --allocator (any caller)     `Seat allocator writes: … (from Seat allocator, not Dan)` (no reply route;
                                       --rules refused; send stamp sender `allocator`, sender_kind `allocator`)
-        the inbox agent              `Inbox-NNN writes: …` (oc_inbox_agent; never rules; its batches to the primary
-                                      carry no reply route, since the primary answers them in its own chat)
+        the inbox agent              `Inbox-NNN writes: …` (oc_inbox_agent; its batches to the primary carry no reply
+                                      route, since the primary answers them in its own chat); its one ruling,
+                                      `Inbox-NNN rules, under [ap:9YT8P2]: …` (--rules --under "[ap:9YT8P2]", Dan's
+                                      standing permission to decide halts, to a program only), is its own, never
+                                      Dan's or the primary's; any other --rules from it is refused
         its fan-out (code only)      the primary's own head, `Manager-Session-NNN writes|rules, under [ap:X]:` or
                                       `Dan rules:`, with the inbox in the tail: `(from Manager-Session-NNN via
                                       Inbox-NNN, not Dan; reply with oc.sh steer --manager)` / `(relayed by
@@ -96,12 +99,11 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
       conversation, a --session from a conversation known not to be a Manager (a borrowed stamp). A non-Manager's
       closed or older target is shown the exact command to steer the current Manager instead
     Bare --manager (or --manager current) is the Manager on duty, oc_managers.current_target: the inbox agent while it
-    covers or is starting (oc_inbox_agent: the message arrives tagged 📥N, run_inbox), else the program inbox (an
-    open sub-session tagged #mgr-inbox; several: the most recent, with a warning in the header), else the current
-    primary (a Manager sender: the current primary); none → refused with the fallback, nothing sent. --manager inbox is
-    the inbox agent itself (a Manager's word to it; refused when none is registered or it stood down). --manager primary
-    is the current primary itself, never an inbox, from any sender (the halt watch's and the watch's escalation, the
-    inbox agent's own batches; none reachable → refused, the sender keeps the message), except the Seat allocator's
+    covers or is starting (oc_inbox_agent: the message arrives tagged 📥N, run_inbox), else the current primary
+    directly (a Manager sender: the current primary); none → refused with the fallback, nothing sent. --manager inbox
+    is the inbox agent itself (a Manager's word to it; refused when none is registered or it stood down). --manager
+    primary is the current primary itself, never the inbox agent, from any sender (the watch's escalation, the inbox
+    agent's own batches; none reachable → refused, the sender keeps the message), except the Seat allocator's
     --manager primary, which goes to the inbox agent while it covers (its notices are batched too). A Manager
     sender is the --session stamp (else .oc_config.json, which a sub-session must not use: unknown, pass --session). The message is labelled as the sender's, never Dan's:
     `Manager-Session-X writes: ‹text› (from Manager-Session-X, not Dan; reply with oc.sh steer --manager X)`, or
@@ -186,6 +188,7 @@ OWNER_REMINDER = (   # a steer from the owner of the worker's contract (its Cond
 WRITES = "writes"
 ALLOCATOR_SENDER = "Seat allocator"
 INBOX_CAP = 8000            # characters of one inbox agent batch to the primary (the batch carries every item inline)
+INBOX_PERMISSION = "[ap:9YT8P2]"   # the one delegation the inbox agent rules under: Dan's standing permission (halts)
 SENDER_PATTERN = (r"Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
                   r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+|Seat allocator"
                   r"|Inbox-\d{3,}")
@@ -337,7 +340,8 @@ def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = No
     Manager (or a caller with no session id, or a Manager's fork) relays Dan's ruling with --rules alone; a Manager's
     --asks and --rules --under are its own; any other known sender speaks for itself. A worker target gets no reply
     route to a Manager (a worker reaches no Manager), and an owner's reminder line from its Conductor or lead. Any other
-    session (one known only by its id included) speaks for itself and never relays Dan's ruling.
+    session (one known only by its id included) speaks for itself and never relays Dan's ruling. The inbox agent's one
+    ruling, --rules --under INBOX_PERMISSION, is its own label under that permission.
     --allocator always speaks as Seat allocator, with no delegation or reply route, regardless of caller.
     `relay` (the inbox agent's fan-out, from code only: {number, via, dan, under}) is the primary's own label, the
     words and authority it wrote in its batch reply, with the inbox named in the tail and the Manager on duty as the
@@ -365,6 +369,10 @@ def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = No
         return {"sender": sender, "under": under, "reply": None if to_worker else manager_reply(nnn),
                 "reminder": WORKER_REMINDER,
                 "kind": f"{sender} {'rules, under ' + under if under else WRITES} · its own, not Dan's"}
+    if kind == "inbox" and rules and under == INBOX_PERMISSION:
+        return {"sender": who["label"], "under": under, "reply": who.get("reply"), "reminder": WORKER_REMINDER,
+                "kind": f"{who['label']} rules, under {under} · its own, under Dan's standing permission (never "
+                        "Dan's or the primary's)"}
     owner = kind in ("conductor", "worker", "lead seat")
     return {"sender": who["label"], "under": None, "reply": who.get("reply"),
             "reminder": OWNER_REMINDER if owner else WORKER_REMINDER,
@@ -372,16 +380,23 @@ def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = No
 
 
 def rules_refusal(who: dict | None, program: str | None, *, target_program: str | None = None,
-                  target_parent: str | None = None) -> str | None:
+                  target_parent: str | None = None, under: str | None = None) -> str | None:
     """Why this caller's --rules may not go to this program target (None: it may). A Conductor rules only its own
     program's sessions; a worker or lead seat only its own helper; a helper no one; a session known only by its id
     (its own record unread) no one. Only a Manager relays Dan's ruling (its fork as it, and a caller with no session id
-    is Dan's own terminal): any other session's is refused."""
+    is Dan's own terminal): any other session's is refused. The inbox agent rules only under INBOX_PERMISSION (`under`,
+    Dan's standing permission to decide halts), and only while it is the current, not stood-down, inbox agent."""
     kind = oc_managers.kind_of(who)
     if kind == "inbox":
-        return (f"{who.get('label') or 'the inbox agent'} never rules: a ruling reaches a program only as the "
-                "primary's own words, fanned out by `oc.sh inbox_agent tick`/`collect`; send your own words as a "
-                "message instead (--asks)")
+        mine = (who or {}).get("inbox") or {}
+        if under == INBOX_PERMISSION and mine.get("current") and not mine.get("stopped"):
+            return None
+        why = ("only the current inbox agent rules" if under == INBOX_PERMISSION else
+               f"it rules only under Dan's standing permission, --rules --under \"{INBOX_PERMISSION}\" (a halt the "
+               "halt bar clearly answers)")
+        return (f"{who.get('label') or 'the inbox agent'} cannot rule here: {why}; every other decision reaches a "
+                "program only as the primary's own words, fanned out by `oc.sh inbox_agent tick`/`collect`. Hold it "
+                "for the batch, or send your own words as a message instead (--asks)")
     if (who or {}).get("unread"):
         return (f"{who['label']}'s own session record could not be read, so it is known only by its id and its ruling "
                 "can be labelled neither as Dan's nor as a Manager's: send it as a message instead (--asks), or again "
@@ -826,7 +841,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                                                          sender=v["sender"], under=v["under"], reply=v["reply"],
                                                          reminder=v["reminder"], via=v.get("via"))
     refusal = None if manager or relay or not args.rules else rules_refusal(
-        who, args.program, target_program=record.get("program"), target_parent=record.get("parent"))
+        who, args.program, target_program=record.get("program"), target_parent=record.get("parent"),
+        under=getattr(args, "under", None))
     steers = oc_claude.host_steers(host)
     verdict, reason = claude_gate(record, claude_recovery(host, eid, record, wait=True), steers=steers,
                                   records_escalations=oc_claude.host_records_escalations(host),
@@ -1095,7 +1111,7 @@ async def record_steer(program: str | None, short: str, row: dict | None, sid: s
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve and send on either backend with existing sender ruling record-only recovery and halted-card rules; allocator remains its own voice. The inbox agent's fan-out (args.relay, set by oc_inbox_agent in its own process, never a flag) speaks in the primary's own label and authority via the inbox; the inbox agent itself never rules. A proven Manager's Claude queue watch uses the shared outcome-first notification boundary; workers and internal waits keep raw codes. Manager targets retain run_manager routing.,
+#   comment=Resolve and send on either backend with existing sender ruling record-only recovery and halted-card rules; allocator remains its own voice. The inbox agent's fan-out (args.relay, set by oc_inbox_agent in its own process, never a flag) speaks in the primary's own label and authority via the inbox; the inbox agent's own --rules goes to a program only under Dan's standing permission (--under INBOX_PERMISSION, rules_refusal), labelled as its own. A proven Manager's Claude queue watch uses the shared outcome-first notification boundary; workers and internal waits keep raw codes. Manager targets retain run_manager routing.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on either backend; --allocator never relays Dan or needs a Manager stamp.
@@ -1115,12 +1131,12 @@ async def run(args: argparse.Namespace) -> int:
     who = identify()
     kind = oc_managers.kind_of(who)
     under = getattr(args, "under", None)
-    if under and kind != "manager" and not relay:
+    if under and kind not in ("manager", "inbox") and not relay:
         print(f"❌ --under is a Manager's own ruling under a recorded delegation; this session "
               f"({who.get('label') or who.get('conversation') or 'no session id'}) is not a Manager. Nothing sent.")
         return 1
     if args.rules and kind in ("conductor", "helper", "session", "inbox") and not relay:
-        refusal = rules_refusal(who, args.program)
+        refusal = rules_refusal(who, args.program, under=under)
         if refusal:
             print(f"REFUSED: {refusal}. Nothing sent.")
             return 1
@@ -1446,7 +1462,7 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
                                                          reminder=v["reminder"], via=v.get("via"))
     refusal = None if manager or relay or not args.rules else rules_refusal(
         who, args.program, target_program=md.get("program"),
-        target_parent=md.get("parent_seat") or session.get("parentID"))
+        target_parent=md.get("parent_seat") or session.get("parentID"), under=getattr(args, "under", None))
     status_ok, status = oc_status()
     st = status.get(sid, "idle") if status_ok else "unknown"
     delivery = "queue" if args.queue else "steer"
@@ -1551,10 +1567,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--manager", metavar="NNN|NNN-x|ID", nargs="?", const="current",
                     help="steer a Manager conversation instead: its session number (260, 258-a) or its id (cc-…, "
                          "ses_…); no value (or `current`): the Manager on duty, the inbox agent while it covers, else "
-                         "the program inbox (#mgr-inbox), else the current primary; `inbox`: the inbox agent itself; "
-                         "`primary`: the current primary itself, never an inbox (the halt watch's, the watch's and "
-                         "the inbox agent's own batches; the allocator's notices go to the inbox agent while it "
-                         "covers); Dan's steering rules decide (`oc.sh managers --help`)")
+                         "the current primary; `inbox`: the inbox agent itself; `primary`: the current primary "
+                         "itself, never the inbox agent (the watch's and the inbox agent's own batches; the "
+                         "allocator's notices go to the inbox agent while it covers); Dan's steering rules decide "
+                         "(`oc.sh managers --help`)")
     ap.add_argument("--file", required=True, help="UTF-8 file holding the steer text; '-' = stdin")
     kind = ap.add_mutually_exclusive_group(required=True)
     kind.add_argument("--rules", action="store_true", help="a ruling (authority): from a Manager (or its fork), "
@@ -1568,7 +1584,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="speak as Seat allocator, not Dan, from any caller; no reply route; never with --rules")
     ap.add_argument("--under", metavar="[ap:X]", help="with --rules, from a Manager: its own ruling under the "
                                                       "delegation X names, 'Manager-Session-‹yours› rules, under "
-                                                      "[ap:X]:' (never Dan's)")
+                                                      "[ap:X]:' (never Dan's); from the inbox agent, only "
+                                                      f"{INBOX_PERMISSION}, its own ruling under Dan's standing "
+                                                      "permission")
     ap.add_argument("--sid", help="explicit session id: OpenCode `ses_…` (or a unique prefix) or Claude Code `cc-…` "
                                   "(exact, or cc- plus 8+ hex); overrides the registry lookup")
     ap.add_argument("--session", help="a Manager's stamp NNN for '(relayed by Manager-Session-NNN)' (a sub-session passes NNN-x, e.g. 084-b); else scripts/.oc_config.json → manager_session; else a prompt. To a Manager: who is sending. A session known not to be a Manager is labelled as itself: its --session is ignored (a program) or refused (a Manager)")

@@ -7,7 +7,6 @@ bookkeeping. The judgment (what to carry, what to let go, what to fold into Resi
 
     oc.sh session setup                    # once: the 🧩 SUB-SESSIONS container + the shared group
     oc.sh session sub [--parent 084] [--topic "…"]   # start one: sub-Dock + its 🟢 page
-    oc.sh session sub … --halt-watch        # = --kind halt-watch: topic "halt watch", page tagged #mgr-inbox, its job
     oc.sh session sub … --watch             # = --kind watch: topic "watch", page tagged #mgr-watch, its job
     oc.sh session list [--all]              # every page: 🟢 live · 🔚 closed · (--all) folded
     oc.sh session resume 084-b              # a NEW chat continuing 084-b: confirm it exists and is valid (read-only)
@@ -38,9 +37,7 @@ How it hangs together (all verified by the 083 tests in SCRATCH `8e46493e`):
     owns it); it passes `--session NNN-x` to oc_steer / oc_seal / oc_seat.
   * Sessions steer each other with `oc.sh steer --manager NNN[-x]`; `oc.sh managers` shows the current primary, the
     open and closed sub-sessions with their conversations, and the rules (oc_managers.py).
-  * The program inbox: a sub-session that takes the programs' questions (the halt watch) has #mgr-inbox on its page;
-    a Conductor's bare `oc.sh steer --manager` then reaches it instead of the primary (several: the most recent).
-    `sub --halt-watch` starts one with the tag on; `close` removes it.
+  * The programs' messages never go to a sub-session: the inbox agent takes them (oc_inbox_agent), else the primary.
   * The watch: a sub-session on an hourly timer for liveness and quota has #mgr-watch on its page (several open: the
     most recent runs, oc_managers.current_watch). `sub --watch` starts one with the tag on; `close` removes it.
 
@@ -83,25 +80,17 @@ CONTAINER_MARK = "🧩 SUB-SESSIONS"
 CONTAINER_TOPIC = ("🧩 SUB-SESSIONS — one page per sub-session (its Residue + Board, written only by it): "
                    "🟢 live · 🔚 closed · folded = completed")
 LIVE, CLOSED = "🟢", "🔚"
-INBOX_TAG = "mgr-inbox"   # a page that takes the programs' questions (oc_managers.current_target); close removes it
 WATCH_TAG = "mgr-watch"   # a page that runs the watch (oc_managers.current_watch); close removes it
-KIND_TAGS = (INBOX_TAG, WATCH_TAG)
+KIND_TAGS = (WATCH_TAG,)
 # The special kinds of sub-session (`sub --kind K`, each also its own `--K` flag): data, one row per kind. `topic`
 # leads the page and sub-Dock names; `tags` go on the page at its capture; `page` is the kind's whole job, which the
 # one printed `line` points at (the doctrine lives on that page, never here); `job` names it on the page.
 SUB_KINDS = {
-    "halt-watch": {"topic": "halt watch", "tags": (INBOX_TAG,), "page": "[ap:5VA448]", "job": "the halt watch",
-                   "line": "🛡️ You are the halt watch: read [ap:5VA448] in full and follow it."},
     "watch": {"topic": "watch", "tags": (WATCH_TAG,), "page": "[ap:DRIVZS]", "job": "the watch",
               "line": "🔭 You are the watch: read [ap:DRIVZS] in full and follow it."},
 }
 # What each kind tag does, for the page's own line and the `sub` output (`also_open` names the others).
 TAG_ROLES = {
-    INBOX_TAG: {"line": "- **Inbox:** this page carries `#mgr-inbox`, so a program's bare `oc.sh steer --manager` "
-                        "reaches this sub-session (`close` removes the tag)\n",
-                "print": "inbox    : #mgr-inbox on the page: a program's bare `oc.sh steer --manager` reaches you "
-                         "(`oc.sh managers` shows it as Programs ask)",
-                "first": "takes the programs' questions", "others": "get none"},
     WATCH_TAG: {"line": "- **Watch:** this page carries `#mgr-watch`: the most recent open page carrying it runs the "
                         "watch (`oc.sh managers` shows it as Watch; `close` removes the tag)\n",
                 "print": "watch    : #mgr-watch on the page: `oc.sh managers` shows you as the Watch (the most recent "
@@ -272,7 +261,7 @@ async def cmd_setup(ctx: Ctx, a: argparse.Namespace) -> int:
 
 def kind_topic(kind: dict, topic: str | None) -> str:
     """A special sub-session's topic: the kind's, or the given topic after it (kept as is when it already says so, as
-    a phrase of its own: "halt watch" never says "watch")."""
+    a phrase of its own: a kind whose topic sits inside another kind's topic never counts as said there)."""
     if not topic:
         return kind["topic"]
     said = topic.lower()
@@ -291,7 +280,7 @@ def _newest_first(sid: str) -> tuple[int, str]:
 
 def also_open(pages: list[dict], sid: str, tag: str) -> str:
     """Pure. A new page `sid` carrying a kind tag beside other open pages that already carry it: which one acts (the
-    most recent, the rule of oc_managers.current_target and current_watch) and what the others do; '' when none."""
+    most recent, the rule of oc_managers.current_watch) and what the others do; '' when none."""
     mark = re.compile(rf"(?:^|\s)#{re.escape(tag)}(?=\s|$)")
     found = sorted((p["id"] for p in pages if p["state"] == LIVE and mark.search(p["name"]) and p["id"] != sid),
                    key=_newest_first, reverse=True)
@@ -307,7 +296,7 @@ def also_open(pages: list[dict], sid: str, tag: str) -> str:
 #   id=oc-session@cmd_sub,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create the sub-Dock and tagged Residue/Board page with compatible SUB_KINDS flags, topic and job pointer. A watch publishes starting to the coverage bridge only after page creation, never readiness; its actual first completed check and timer establish coverage.,
+#   comment=Create the sub-Dock and tagged Residue/Board page with the SUB_KINDS flag (--watch, its topic and job pointer). A watch publishes starting to the coverage bridge only after page creation, never readiness; its actual first completed check and timer establish coverage.,
 # ]
 async def cmd_sub(ctx: Ctx, a: argparse.Namespace) -> int:
     kind = SUB_KINDS.get(getattr(a, "kind", None) or "")
@@ -501,10 +490,11 @@ async def cmd_checkpoint(ctx: Ctx, a: argparse.Namespace) -> int:
 #   id=oc-session@cmd_close,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Close the curated sub-session page and remove its kind tags; a watch publishes closure for primary fallback even if tag removal fails. A closed page is never elected and this command stops no task or process.,
+#   comment=Close the curated sub-session page and remove its kind tag (#mgr-watch); a watch publishes closure for primary fallback even if tag removal fails. A closed page is never elected and this command stops no task or process.,
 # ]
 async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
     inbox = ""
+    carried: list[str] = []
     async with Workflowy() as wf:
         p = await ctx.page(wf, a.id)
         if p["state"] != LIVE and not a.force:
@@ -520,11 +510,10 @@ async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
             try:
                 await jcall(wf, "tag", "remove", {"node_handle": p["uuid"], "tags": carried})
                 inbox = f" {marks} removed: " + "; ".join(
-                    {INBOX_TAG: "programs ask the current primary again",
-                     WATCH_TAG: "the watch no longer runs here"}[t] for t in carried) + "."
+                    {WATCH_TAG: "the watch no longer runs here"}[t] for t in carried) + "."
             except SystemExit as e:
-                inbox = (f" ⚠️ {marks} NOT removed ({str(e.code)[:200]}); a closed page is never the inbox or the "
-                         "watch, but take the tag off by hand (tag.remove on the page).")
+                inbox = (f" ⚠️ {marks} NOT removed ({str(e.code)[:200]}); a closed page is never the watch, but take "
+                         "the tag off by hand (tag.remove on the page).")
     print(f"✅ {p['id']} closed (🟢 → 🔚).{inbox} The primary folds it at its next curation: merge the page's Residue "
           f"and Board sections, then `oc_session.py fold {p['id']} --merged`.")
     if WATCH_TAG in carried:
@@ -942,9 +931,6 @@ def main() -> int:
     kinds = s.add_mutually_exclusive_group()   # one kind per sub-session: two flags would overwrite one dest silently
     kinds.add_argument("--kind", choices=tuple(SUB_KINDS), help="a special kind of sub-session: its topic, page tags "
                                                                 "and the line pointing at its job's page")
-    kinds.add_argument("--halt-watch", dest="kind", action="store_const", const="halt-watch",
-                       help=f"= --kind halt-watch: topic 'halt watch', the page tagged #{INBOX_TAG} (the program "
-                            f"inbox), and the line pointing at {SUB_KINDS['halt-watch']['page']}")
     kinds.add_argument("--watch", dest="kind", action="store_const", const="watch",
                        help=f"= --kind watch: topic 'watch', the page tagged #{WATCH_TAG} (the hourly liveness and "
                             f"quota loop), and the line pointing at {SUB_KINDS['watch']['page']}")

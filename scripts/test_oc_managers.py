@@ -381,81 +381,40 @@ def duty_state(pages=INBOX, convs=None):
                                 {"conversation": None, "backend": None, "manager": None, "numbers": []})
 
 
-def test_the_inbox_tag_is_read_off_the_page_name():
+def test_a_page_still_tagged_mgr_inbox_routes_nothing_and_gets_one_note():
     pages = oc_managers.pages_of(INBOX)
-    assert [p["id"] for p in pages if p["inbox"]] == ["260-a"]
+    assert [p["id"] for p in pages if p["retired"]] == ["260-a"]
     assert next(p for p in pages if p["id"] == "260-a")["topic"] == "halt watch"   # the tag stays out of the topic
-    assert not any(p["inbox"] for p in oc_managers.pages_of(PAGES))
-    assert not oc_managers.pages_of([{"name": "🟢 Sub-session 261-a · x #mgr-inboxes", "uuid": "u"}])[0]["inbox"]
+    assert not any(p["retired"] for p in oc_managers.pages_of(PAGES))
+    assert not oc_managers.pages_of([{"name": "🟢 Sub-session 261-a · x #mgr-inboxes", "uuid": "u"}])[0]["retired"]
+    closed = [{"name": "[ap:PG258B] 🔚 Sub-session 258-b · Residue + Board — audit #mgr-inbox", "uuid": "u-258b"}]
+    for tagged in (INBOX, closed + [p for p in PAGES if p["uuid"] != "u-258b"]):   # open or closed: no route
+        s = duty_state(tagged)
+        duty = oc_managers.current_target(s)
+        assert duty["id"] == "260" and duty["conversation"]["id"] == "cc-0260" and duty["warnings"] == []
+        text = oc_managers.render(s)
+        assert "a retired tag that routes nothing: the inbox agent takes the programs' messages (take the tag off its " \
+               "page))" in text
+        assert "📥" not in text and "Programs ask: Manager-Session-260, the current primary" in text
+    assert ("(note: 260-a still carries #mgr-inbox, a retired tag that routes nothing: the inbox agent takes the "
+            "programs' messages (take the tag off its page))") in oc_managers.render(duty_state())
+    assert "routes nothing" not in oc_managers.render(duty_state(PAGES))
+    assert "inbox" not in oc_managers.public(duty_state())["sessions"][1]   # no inbox flag on a page any more
 
 
-def test_the_manager_on_duty_is_the_inbox_then_the_primary_then_nobody():
-    duty = oc_managers.current_target(duty_state())
-    assert duty["id"] == "260-a" and duty["conversation"]["id"] == "cc-0260a" and "#mgr-inbox" in duty["how"]
-    assert oc_managers.current_target(duty_state(), manager=True)["id"] == "260"     # a Manager: the primary
-    plain = oc_managers.current_target(duty_state(PAGES))
-    assert plain["id"] == "260" and plain["warnings"] == []
-    assert plain["how"] == "the current primary, as no inbox is open (no open sub-session carries #mgr-inbox)"
-    closed = [{"name": "[ap:PG260A] 🔚 Sub-session 260-a · Residue + Board — halt watch #mgr-inbox", "uuid": "u-260a"}]
-    assert oc_managers.current_target(duty_state(closed + PAGES[1:]))["id"] == "260"   # a closed page is no inbox
-    gone = {k: v for k, v in CONVS.items() if k != "cc-0260a"}
-    skipped = oc_managers.current_target(duty_state(convs=gone))
-    assert skipped["id"] == "260"
-    assert skipped["how"] == "the current primary, as no inbox can be reached (the inbox 260-a has no conversation)"
-    opening = {k: v for k, v in CONVS.items() if k != "cc-0260"}                 # the newest Dock, no conversation yet
-    assert oc_managers.current_target(duty_state(convs=opening))["id"] == "260-a"     # the inbox still answers
-    nobody = oc_managers.current_target(duty_state(PAGES, convs=opening))
+def test_the_manager_on_duty_is_the_inbox_agent_else_the_primary_directly_else_nobody():
+    for pages in (INBOX, PAGES):     # an open page still tagged #mgr-inbox decides nothing
+        duty = oc_managers.current_target(duty_state(pages))
+        assert duty["id"] == "260" and duty["conversation"]["id"] == "cc-0260" and duty["warnings"] == []
+        assert duty["how"] == "the current primary, as no inbox agent covers"
+    assert oc_managers.current_target(duty_state(), manager=True)["how"] == "the current primary"   # a Manager
+    gone = {k: v for k, v in CONVS.items() if k != "cc-0260a"}       # an old tagged page's conversation: irrelevant
+    assert oc_managers.current_target(duty_state(convs=gone))["id"] == "260"
+    opening = {k: v for k, v in CONVS.items() if k != "cc-0260"}     # the newest Dock, no conversation yet
+    nobody = oc_managers.current_target(duty_state(convs=opening))   # never a sub-session in its place
     assert nobody["id"] is None and "no conversation carries Manager-Session-260" in nobody["why"]
     assert nobody["why"].endswith("decide by your HALT table, or HALT as before; nothing was sent")
     assert oc_managers.current_target(state(current=False))["id"] is None
-
-
-def test_several_inboxes_take_the_most_recent_with_a_warning_naming_the_others():
-    pages = INBOX + [{"name": "[ap:PG260B] 🟢 Sub-session 260-b · Residue + Board #mgr-inbox", "uuid": "u-260b"}]
-    convs = {**CONVS, "cc-0260b": conv("cc-0260b", "260-b", active=1)}
-    duty = oc_managers.current_target(duty_state(pages, convs))
-    assert duty["id"] == "260-b"     # by session number, never by activity (260-a was active more recently)
-    assert duty["warnings"] == ["several inboxes: 2 open sub-sessions carry #mgr-inbox (260-b, 260-a). The most recent, "
-                                "260-b, takes the programs' questions; 260-a gets none until it closes or takes the tag "
-                                "off its page"]
-    text = oc_managers.render(duty_state(pages, convs))
-    assert "Programs ask: Manager-Session-260-b, the program inbox" in text
-    assert "\n  ⚠️  several inboxes: 2 open sub-sessions carry #mgr-inbox (260-b, 260-a)." in text
-    assert oc_managers.public(duty_state(pages, convs))["programs_ask"]["warnings"] == duty["warnings"]
-    assert oc_managers.current_target(duty_state(pages, convs), manager=True)["warnings"] == []   # a Manager: no inbox
-
-
-def test_the_most_recent_is_by_number_then_letter_and_an_earlier_primarys_sub_session_is_an_inbox():
-    def page(sid, ap):
-        return {"name": f"[ap:{ap}] 🟢 Sub-session {sid} · Residue + Board #mgr-inbox", "uuid": "u-" + sid}
-    pages = [page("999-c", "PG999C"), page("1000-a", "PG1000A"), page("260-a", "PG260A")]
-    convs = {**CONVS, "cc-0999c": conv("cc-0999c", "999-c"), "cc-1000a": conv("cc-1000a", "1000-a")}
-    duty = oc_managers.current_target(duty_state(pages, convs))
-    assert duty["id"] == "1000-a" and "(1000-a, 999-c, 260-a)" in duty["warnings"][0]
-    assert "999-c, 260-a get none until each closes or takes the tag off its page" in duty["warnings"][0]
-    # Manager-Session-260 is the newest Dock here, but an inbox of an earlier primary (258-c) is just as valid
-    older = [{"name": "[ap:PG258C] 🟢 Sub-session 258-c · Residue + Board (written only by 258-c) #mgr-inbox",
-              "uuid": "u-258c"}] + [p for p in PAGES if p["uuid"] != "u-258c"]
-    s = duty_state(older)
-    assert oc_managers.current_target(s)["id"] == "258-c" and s["current"] == "260"
-
-
-def test_the_newest_inbox_without_a_conversation_is_skipped_for_the_next():
-    pages = INBOX + [{"name": "[ap:PG260B] 🟢 Sub-session 260-b · Residue + Board #mgr-inbox", "uuid": "u-260b"}]
-    duty = oc_managers.current_target(duty_state(pages))           # 260-b has no conversation
-    assert duty["id"] == "260-a" and "The most recent, 260-a, takes" in duty["warnings"][0]
-    gone = {k: v for k, v in CONVS.items() if k != "cc-0260a"}
-    none = oc_managers.current_target(duty_state(pages, gone))     # neither has one: the primary, and it says why
-    assert none["id"] == "260" and none["warnings"][0].endswith("None has a conversation")
-    assert "the inbox 260-b has no conversation; the inbox 260-a has no conversation" in none["how"]
-
-
-def test_a_closed_page_still_tagged_is_never_the_inbox_and_the_status_says_so():
-    closed = [{"name": "[ap:PG258B] 🔚 Sub-session 258-b · Residue + Board — audit #mgr-inbox", "uuid": "u-258b"}]
-    s = duty_state(closed + [p for p in PAGES if p["uuid"] != "u-258b"])
-    assert oc_managers.current_target(s)["id"] == "260"
-    assert ("(note: 🔚 closed 258-b still carries #mgr-inbox: never the inbox while closed, but reopened it would be "
-            "(take the tag off its page))") in oc_managers.render(s)
 
 
 def test_primary_is_the_current_primary_itself_never_the_inbox():
@@ -474,7 +433,7 @@ def test_primary_is_the_current_primary_itself_never_the_inbox():
                                 "your next wake")                               # a Manager: keep it for the next wake
 
 
-def test_a_watch_or_halt_watch_of_an_earlier_primary_steers_the_current_primary():
+def test_a_sub_session_open_or_closed_of_any_primary_steers_the_current_primary():
     for sender in ("258-c", "258-b", "260-a"):        # open or closed, of an earlier primary or the current one
         assert oc_managers.steer_rule(duty_state(), sender, "260")["allowed"]
     assert oc_managers.steer_rule(duty_state(), "260", "260")["short"] == "yourself"   # the primary itself: refused
@@ -493,9 +452,9 @@ def test_selected_page_is_not_coverage_and_bridge_projection_checks_freshness():
     assert 'Coverage: unknown' in oc_managers.render(s)
 
 
-def test_the_watch_tag_is_read_off_the_page_name_and_never_makes_an_inbox():
+def test_the_watch_tag_is_read_off_the_page_name_and_never_takes_the_programs_messages():
     pages = oc_managers.pages_of(INBOX + WATCHES)
-    assert [p["id"] for p in pages if p["watch"]] == ["260-b"] and [p["id"] for p in pages if p["inbox"]] == ["260-a"]
+    assert [p["id"] for p in pages if p["watch"]] == ["260-b"] and [p["id"] for p in pages if p["retired"]] == ["260-a"]
     assert next(p for p in pages if p["id"] == "260-b")["topic"] == "watch"
     assert not oc_managers.pages_of([{"name": "🟢 Sub-session 261-a · x #mgr-watches", "uuid": "u"}])[0]["watch"]
     convs = {**CONVS, "cc-0260b": conv("cc-0260b", "260-b", active=99)}
@@ -531,7 +490,7 @@ def test_the_status_shows_the_watch_and_tells_an_older_one_to_stand_down():
             {"conversation": None, "backend": None, "manager": None, "numbers": []}, session=session))
     text = render("258-a")
     assert "260-b  of 260 · page [ap:PG260B] · cc-0260b (Claude Code) · idle — watch · 🔭 watch (#mgr-watch)" in text
-    assert "260-a  of 260 · page [ap:PG260A] · cc-0260a (Claude Code) · idle — halt watch · 📥 inbox (#mgr-inbox)\n" in text
+    assert "260-a  of 260 · page [ap:PG260A] · cc-0260a (Claude Code) · idle — halt watch\n" in text
     assert "\nWatch: sub-session 260-b (#mgr-watch) · cc-0260b (Claude Code) · idle\n  ⚠️  several watches: 2" in text
     assert ("You: Manager-Session-258-a, a sub-session, 🟢 open (by --session) · ⚠️ not the running watch (260-b is): "
             "stand down, no re-arm") in text
@@ -554,27 +513,23 @@ def test_the_allocator_line_sits_under_the_watch_and_rides_in_the_json():
     assert "\nAllocator: unknown · none · unreadable (boom)\n" in oc_managers.render(s)
 
 
-def test_one_page_marked_as_both_kinds_is_both_with_a_note():
-    both = [{"name": "[ap:PG260A] 🟢 Sub-session 260-a · Residue + Board — halt watch #mgr-inbox #mgr-watch",
+def test_a_watch_page_also_tagged_mgr_inbox_is_the_watch_and_takes_no_programs_messages():
+    both = [{"name": "[ap:PG260A] 🟢 Sub-session 260-a · Residue + Board — watch #mgr-inbox #mgr-watch",
              "uuid": "u-260a"}] + PAGES[1:]
     s = duty_state(both)
-    assert oc_managers.current_target(s)["id"] == "260-a" and oc_managers.current_watch(s)["id"] == "260-a"
+    assert oc_managers.current_target(s)["id"] == "260" and oc_managers.current_watch(s)["id"] == "260-a"
     text = oc_managers.render(s)
-    assert "· 📥 inbox (#mgr-inbox) · 🔭 watch (#mgr-watch)" in text
-    assert ("(note: 260-a carries both #mgr-inbox and #mgr-watch: the inbox and the watch both, as tagged; the two are "
-            "meant to be separate sub-sessions") in text
-    assert "open the watch with `oc.sh session sub --watch`)" in text
+    assert "idle — watch · 🔭 watch (#mgr-watch)\n" in text
+    assert "(note: 260-a still carries #mgr-inbox, a retired tag that routes nothing" in text
 
 
 def test_the_status_says_whom_programs_ask():
     text = oc_managers.render(duty_state())
-    assert "260-a  of 260 · page [ap:PG260A] · cc-0260a (Claude Code) · idle — halt watch · 📥 inbox (#mgr-inbox)" in text
-    assert ("Programs ask: Manager-Session-260-a, the program inbox, sub-session 260-a (#mgr-inbox) · cc-0260a "
-            "(Claude Code) · idle (bare `oc.sh steer --manager`)") in text
+    assert "260-a  of 260 · page [ap:PG260A] · cc-0260a (Claude Code) · idle — halt watch\n" in text
+    assert ("Programs ask: Manager-Session-260, the current primary, as no inbox agent covers · cc-0260 (Claude Code) "
+            "· busy (bare `oc.sh steer --manager`)") in text
     assert "⚠️" not in text
-    assert ("Programs ask: Manager-Session-260, the current primary, as no inbox is open (no open sub-session carries "
-            "#mgr-inbox) · cc-0260 (Claude Code) · busy") in oc_managers.render(state())
-    assert oc_managers.public(duty_state())["programs_ask"]["id"] == "260-a"
+    assert oc_managers.public(duty_state())["programs_ask"]["id"] == "260"
 
 
 # ------------------------------------------------------------------------------------ the inbox agent (oc_inbox_agent)
@@ -588,24 +543,27 @@ def inbox_state(status="covering", pages=INBOX, caller=None):
                                 inbox=agent)
 
 
-def test_the_inbox_agent_is_the_manager_on_duty_while_it_covers_and_today_s_route_otherwise():
+def test_the_inbox_agent_is_the_manager_on_duty_while_it_covers_and_the_primary_directly_otherwise():
     s = inbox_state()
     duty = oc_managers.current_target(s)
     assert (duty["id"], duty["kind"], duty["conversation"]["id"]) == ("inbox", "inbox", "ses_inbox1")
     assert duty["how"].startswith("the inbox agent Inbox-001 (covering): it settles bookkeeping itself")
-    assert duty["warnings"] == ["the inbox agent Inbox-001 takes the programs' messages; the open #mgr-inbox "
-                                "sub-session 260-a gets none while it covers"]
+    assert duty["warnings"] == []                    # an old page still tagged #mgr-inbox loses nothing: it had no route
     assert duty["inbox"] == {"session": "ses_inbox1", "title": "Inbox-001", "page": "[ap:INBX01]",
                              "status": "covering", "reason": "last wake 2026-11-19 07:00 UTC", "backend": "opencode"}
     assert oc_managers.current_target(s, manager=True)["id"] == "260"              # a Manager: the primary
     assert oc_managers.current_target(s, primary=True)["id"] == "260"              # --manager primary: the primary
     assert oc_managers.current_target(s, primary=True, allocator=True)["id"] == "inbox"   # the allocator's notices
     assert oc_managers.current_target(inbox_state("starting"))["id"] == "inbox"
-    for fallen in ("overdue", "stopped", "unknown"):
-        assert oc_managers.current_target(inbox_state(fallen))["id"] == "260-a"   # exactly as today
+    for fallen in ("overdue", "stopped", "unknown"):          # never a #mgr-inbox sub-session step: the primary itself
+        duty = oc_managers.current_target(inbox_state(fallen))
+        assert (duty["id"], duty["conversation"]["id"], duty["warnings"]) == ("260", "cc-0260", [])
+        assert duty["how"].startswith("the current primary, as ")
         assert oc_managers.current_target(inbox_state(fallen), primary=True, allocator=True)["id"] == "260"
+    assert (oc_managers.current_target(inbox_state("overdue"))["how"]
+            == "the current primary, as the inbox agent does not cover (overdue: last wake 2026-11-19 07:00 UTC)")
     assert oc_managers.current_target(inbox_state("overdue", pages=PAGES))["id"] == "260"
-    assert oc_managers.current_target(duty_state())["id"] == "260-a"               # a directory read without it
+    assert oc_managers.current_target(duty_state())["id"] == "260"                 # a directory read without it
 
 
 def test_the_inbox_handle_reaches_the_registered_inbox_unless_it_stood_down():

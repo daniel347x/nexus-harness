@@ -15,11 +15,13 @@ messages to the Manager, settles bookkeeping itself and batches everything else 
                                                        its hourly check-in's finding, held for the batch once per KEY
                                                        (it is the watch while no #mgr-watch page is open:
                                                        oc.sh timer 50m --watch --inbox, [ap:Z08PJ3])
+    oc.sh inbox_agent rule N (--text "…" | --file F)   its own ruling on a halt the halt bar clearly answers:
+                                                       `Inbox-NNN rules, under [ap:9YT8P2]:` (Dan's standing permission)
     oc.sh inbox_agent tick [--now] [--max S]           (background) at the batch's due time: send it to the primary
                                                        once its turn is closed, read the reply, fan the answers out
     oc.sh inbox_agent collect BATCH [--max S]          (background) the same, for a batch already sent
   Reading (anyone):
-    oc.sh inbox_agent log [--since 24h] [--json] [--publish]   in · held · done · replied · batched · answered · relayed
+    oc.sh inbox_agent log [--since 24h] [--json] [--publish]   in · held · done · replied · ruled · batched · relayed …
     oc.sh inbox_agent queue                            the open items: what the next batch carries
 
 While it covers (or is starting), a program's bare `oc.sh steer --manager` and the allocator's notices reach it
@@ -161,8 +163,9 @@ def _tmp(state_dir, stem: str, text: str) -> Path:
 # ----------------------------------------------------------------------------- who it is, and whether it covers
 
 def registered(conversation: str | None, state: dict | None = None) -> dict | None:
-    """The registered inbox session this conversation is, current or past → {session, title, page, current}; None for
-    any other conversation. oc_managers.caller_identity labels such a caller `Inbox-NNN` (kind inbox)."""
+    """The registered inbox session this conversation is, current or past → {session, title, page, current, stopped};
+    None for any other conversation. oc_managers.caller_identity labels such a caller `Inbox-NNN` (kind inbox); only
+    the current, not stood-down one may rule under Dan's standing permission (oc_steer.rules_refusal)."""
     if not conversation:
         return None
     state = load() if state is None else state
@@ -170,7 +173,7 @@ def registered(conversation: str | None, state: dict | None = None) -> dict | No
     if not record:
         return None
     return {"session": conversation, "title": record.get("title") or "Inbox", "page": record.get("page"),
-            "current": state.get("current") == conversation}
+            "current": state.get("current") == conversation, "stopped": bool(record.get("stopped_at"))}
 
 
 def host_alive(session: str) -> tuple[bool | None, str]:
@@ -615,24 +618,29 @@ def route_of(item: dict) -> tuple[str | None, str | None]:
 #   id=oc-inbox-agent@reply,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The inbox's own bookkeeping answer to item N's sender (where to find a record, a queue confirmation it asked for): one steer labelled Inbox-NNN writes, to the sender's own reply route, recorded; never a ruling or a decision, which go to the primary in a batch.,
+#   comment=The inbox's own answer to item N's sender, one recorded steer to the sender's own reply route: bookkeeping as `Inbox-NNN writes:` (where a record is, a queue confirmation), or with rules=True (`inbox_agent rule N`) its ruling on a halt the halt bar clearly answers, `Inbox-NNN rules, under [ap:9YT8P2]:`, its own under Dan's standing permission and never Dan's or the primary's (logged ruled). Everything else goes to the primary in a batch.,
 # ]
-def reply(n: int, text: str, *, session: str | None = None, now: float | None = None, state_dir=None,
-          send=None) -> int:
+def reply(n: int, text: str, *, rules: bool = False, session: str | None = None, now: float | None = None,
+          state_dir=None, send=None) -> int:
     now = time.time() if now is None else now
     state = load(state_dir)
     item = _item(state, n)
     program, sid = route_of(item)
     if not program:
-        raise ValueError(f"item {n} from {item.get('sender')} takes no reply (no reply route): settle it with done")
-    argv = [program, "--asks", "--record", "--file", str(_tmp(state_dir, "reply", text))] + (["--sid", sid] if sid else [])
+        raise ValueError(f"item {n} from {item.get('sender')} takes no {'ruling' if rules else 'reply'} (no reply "
+                         "route): settle it with done, or hold it for the batch")
+    import oc_steer
+    verb = ["--rules", "--under", oc_steer.INBOX_PERMISSION] if rules else ["--asks"]
+    argv = [program] + verb + ["--record", "--file", str(_tmp(state_dir, "rule" if rules else "reply", text))] \
+        + (["--sid", sid] if sid else [])
     rc, out = (send or steer)(argv)
     with transaction(state_dir) as state:
         item = _item(state, n)
         _wake(state, session or item.get("session") or state.get("current"), now)
         if rc == 0:
-            item.update(state="answered", note=text, settled_at=now)
-    log_event("replied", state_dir=state_dir, now=now, n=n, to=program, sid=sid, text=text, rc=rc)
+            item.update(state="ruled" if rules else "answered", note=text, settled_at=now)
+    log_event("ruled" if rules else "replied", state_dir=state_dir, now=now, n=n, to=program, sid=sid, text=text,
+              rc=rc, **({"under": oc_steer.INBOX_PERMISSION, "record": record_handle(out)} if rules else {}))
     if rc != 0:
         print(out[-2000:])
     return rc
@@ -1029,6 +1037,9 @@ def render_event(e: dict) -> str:
         return f"{t} ✓ {e.get('n')} settled, no reply · {clip(e.get('note'))}"
     if ev == "replied":
         return f"{t} ↩ {e.get('n')} answered by the inbox → {e.get('to')} · {clip(e.get('text'))}"
+    if ev == "ruled":
+        return (f"{t} ⚖️ {e.get('n')} ruled by the inbox, under {e.get('under')} → {e.get('to')} · {clip(e.get('text'))}"
+                + ("" if e.get("rc") == 0 else f" · FAILED (exit {e.get('rc')})"))
     if ev == "batched":
         return f"{t} 📦 {e.get('batch')} → {e.get('to')} · items {', '.join(map(str, e.get('items') or []))}"
     if ev == "answered":
@@ -1170,12 +1181,14 @@ def main(argv=None) -> int:
     dones.add_argument("n", type=int)
     dones.add_argument("--note")
     dones.add_argument("--session")
-    replies = verbs.add_parser("reply", help="the inbox's own bookkeeping answer to item N's sender")
-    replies.add_argument("n", type=int)
-    body = replies.add_mutually_exclusive_group(required=True)
-    body.add_argument("--text")
-    body.add_argument("--file")
-    replies.add_argument("--session")
+    for verb, says in (("reply", "the inbox's own bookkeeping answer to item N's sender"),
+                       ("rule", "its own ruling on item N under Dan's standing permission [ap:9YT8P2] (the halt bar)")):
+        replies = verbs.add_parser(verb, help=says)
+        replies.add_argument("n", type=int)
+        body = replies.add_mutually_exclusive_group(required=True)
+        body.add_argument("--text")
+        body.add_argument("--file")
+        replies.add_argument("--session")
     ticks = verbs.add_parser("tick", help="(background) at the due time: send the batch, collect, fan out")
     ticks.add_argument("--now", action="store_true", help="send what waits now, as urgent")
     ticks.add_argument("--max", type=float, default=TICK_MAX, help="seconds for the primary's turn and its reply")
@@ -1183,7 +1196,7 @@ def main(argv=None) -> int:
     collects = verbs.add_parser("collect", help="(background) the primary's reply to a sent batch, fanned out")
     collects.add_argument("batch")
     collects.add_argument("--max", type=float, default=TICK_MAX)
-    logs = verbs.add_parser("log", help="the history: in, held, settled, answered, batched, relayed")
+    logs = verbs.add_parser("log", help="the history: in, held, settled, answered, ruled, batched, relayed")
     logs.add_argument("--since", default="24h", help="how far back (default 24h; 0 = everything)")
     logs.add_argument("--json", action="store_true")
     logs.add_argument("--publish", action="store_true", help="also copy today's history into Workflowy")
@@ -1241,11 +1254,13 @@ def main(argv=None) -> int:
             done(args.n, args.note, session=args.session)
             print(f"{TOKEN}{args.n} settled: no reply, no batch.")
             return 0
-        if args.verb == "reply":
+        if args.verb in ("reply", "rule"):
             text = args.text if args.text is not None else Path(args.file).read_text(encoding="utf-8")
-            rc = reply(args.n, text, session=args.session)
-            print(f"{TOKEN}{args.n} answered by the inbox." if rc == 0 else f"{TOKEN}{args.n}: the reply was not "
-                  f"sent (exit {rc}); the item stays open.")
+            rules = args.verb == "rule"
+            rc = reply(args.n, text, rules=rules, session=args.session)
+            print(f"{TOKEN}{args.n} {'ruled' if rules else 'answered'} by the inbox." if rc == 0 else
+                  f"{TOKEN}{args.n}: the {'ruling' if rules else 'reply'} was not sent (exit {rc}); the item stays "
+                  "open.")
             return rc
         if args.verb == "tick":
             with transaction() as state:

@@ -357,8 +357,10 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
 - **Messages from Dan, the Manager or your workers:** `Dan rules:` / `Dan writes:` is Dan's own,
   relayed; `Manager-Session-NNN writes:` is the Manager's own words (a question, information or an
   answer, never a new ruling) and `Manager-Session-NNN rules, under [ap:X]:` its ruling under that
-  delegation; `Question from worker on [ap:S] (not Dan)` is a worker asking you: answer it at once,
-  in chat.
+  delegation, also when its tail says `via Inbox-NNN` (the inbox agent relayed the Manager's own
+  words); `Inbox-NNN writes:` is the inbox agent's own bookkeeping, and
+  `Inbox-NNN rules, under [ap:9YT8P2]:` its own ruling on a halt under Dan's standing permission;
+  `Question from worker on [ap:S] (not Dan)` is a worker asking you: answer it at once, in chat.
   A steer reaches a busy Claude session at its next tool step; one long-running command delays it
   until that command ends. Treat each steer exactly as your instructions say: a brief by other means.
 - **Context and handoff.** `mcp__context__context_status` (no arguments) gives your own target; a

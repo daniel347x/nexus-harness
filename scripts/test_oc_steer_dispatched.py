@@ -130,6 +130,43 @@ def test_a_conductor_is_still_steered_as_a_conductor(env):
     assert env.resumed == [(PROG, {'halted_only': True})]
 
 
+INBOX_CALLER = {"conversation": "ses_inbox00000000000000001", "backend": "opencode", "manager": False, "numbers": [],
+                "kind": "inbox", "label": "Inbox-001", "reply": "oc.sh steer --manager", "program": None,
+                "socket": "[ap:INBX01]", "inbox": {"session": "ses_inbox00000000000000001", "title": "Inbox-001",
+                                                   "page": "[ap:INBX01]", "current": True, "stopped": False}}
+
+
+def test_the_inbox_agent_rules_a_program_only_under_dans_standing_permission(env, monkeypatch):
+    c = {"id": "ses_cond0000000000000001", "title": "Conductor -003", "metadata": {"kind": "conductor"},
+         "time": {"created": 1, "updated": 1}}
+    env.sessions = [c]
+    monkeypatch.setattr(oc_steer, "identify", lambda: dict(INBOX_CALLER))
+    code, out = steer(env, sid=c["id"], session=None, under="[ap:9YT8P2]")
+    assert code == 0, out
+    (sid, message, _), = env.sent
+    assert sid == c["id"] and message == (f"Inbox-001 rules, under [ap:9YT8P2]: {TEXT} (from Inbox-001, not Dan; "
+                                          "reply with oc.sh steer --manager)")
+    assert "kind: Inbox-001 rules, under [ap:9YT8P2] · its own, under Dan's standing permission" in out
+    assert env.stamps[-1]["kind"] == "relay"
+    for under in (None, "[ap:OTHER1]"):                    # any other ruling from it: refused, nothing sent
+        code, out = steer(env, sid=c["id"], session=None, under=under)
+        assert code == 1 and "REFUSED: Inbox-001 cannot rule here" in out and len(env.sent) == 1
+    monkeypatch.setattr(oc_steer, "identify", lambda: {**INBOX_CALLER, "inbox": {"current": False, "stopped": True}})
+    code, out = steer(env, sid=c["id"], session=None, under="[ap:9YT8P2]")   # a stood-down predecessor
+    assert code == 1 and "only the current inbox agent rules" in out and len(env.sent) == 1
+    monkeypatch.setattr(oc_steer, "identify", lambda: dict(INBOX_CALLER))
+    code, out = steer(env, sid=c["id"], session=None, rules=False, asks=True)   # its own words, as ever
+    assert code == 0 and env.sent[-1][1] == (f"Inbox-001 writes: {TEXT} (from Inbox-001, not Dan; reply with "
+                                             "oc.sh steer --manager)")
+
+
+def test_the_inbox_agent_never_rules_a_manager(env, monkeypatch):
+    manager_world(env, monkeypatch, INBOX_CALLER, inbox=False)
+    for under in ("[ap:9YT8P2]", None):
+        code, out = steer(env, program=None, manager="primary", session=None, rules=True, under=under)
+        assert code == 1 and "REFUSED" in out and env.sent == [] and env.recorded == []
+
+
 @pytest.mark.parametrize("allocator", [False, True])
 def test_an_opencode_manager_is_steered_under_the_rules(env, monkeypatch, allocator):
     import oc_common
@@ -328,9 +365,10 @@ def test_a_conductor_steer_is_recorded_in_working_notes(env, monkeypatch):
 
 # ------------------------------------------------------------------------------------ a program asking the Manager
 
-def manager_world(env, monkeypatch, who, inbox=True, second=False):
-    """OpenCode Manager conversations for 260 (the current primary) and 260-a (open; the inbox when `inbox`); `second`
-    adds 260-b, open and also tagged #mgr-inbox."""
+def manager_world(env, monkeypatch, who, inbox=True, second=False, agent=None):
+    """OpenCode Manager conversations for 260 (the current primary) and 260-a (open; its page still carries the retired
+    #mgr-inbox when `inbox`, which routes nothing); `second` adds 260-b, open and also tagged. `agent`: the inbox agent's
+    status (None: not read)."""
     mgrs = {n: {"id": f"ses_mgr0000000000000{n.replace('-', '')}", "agent": "manager", "title": f"Manager-Session-{n}",
                 "time": {"created": 1, "updated": 2}} for n in ("260", "260-a") + (("260-b",) if second else ())}
     env.sessions = list(mgrs.values())
@@ -340,7 +378,7 @@ def manager_world(env, monkeypatch, who, inbox=True, second=False):
               "uuid": "u-a"}] + ([{"name": "[ap:PG260B] 🟢 Sub-session 260-b · Residue + Board — halt watch #mgr-inbox",
                                    "uuid": "u-b"}] if second else [])
     state = oc_managers.assemble((260, {"uuid": "dock-260"}), oc_managers.pages_of(pages),
-                                 convs, {"claude": True, "opencode": True}, who)
+                                 convs, {"claude": True, "opencode": True}, who, inbox=agent)
 
     async def fixed(**k):
         return state
@@ -366,7 +404,7 @@ def test_allocator_manager_route_uses_automation_not_caller_stamp(env, monkeypat
     monkeypatch.setattr(oc_steer, "manager_session_and_source",
                         lambda *args: pytest.fail("Seat allocator must not borrow a Manager sender stamp"))
     code, out = ask_manager(env, allocator=True, dry_run=dry_run)
-    target = "260-a" if inbox else "260"
+    target = "260"                                   # an old page tagged #mgr-inbox or not: the primary
     assert code == 0, out
     message = f"Seat allocator writes: {TEXT} (from Seat allocator, not Dan)"
     assert "Seat allocator writes" in out and "is you" not in out
@@ -376,48 +414,48 @@ def test_allocator_manager_route_uses_automation_not_caller_stamp(env, monkeypat
     else:
         assert env.sent == [(managers[target]["id"], message, "steer")]
         assert env.stamps == [{"v": 1, "kind": "steer", "sender": "allocator", "sender_kind": "allocator"}]
-        home = "[ap:SOCK09]" if caller == "worker" else "wn-uuid" if caller == "Conductor" else (
-            "u-a" if inbox else "dock-260")
+        home = "[ap:SOCK09]" if caller == "worker" else "wn-uuid" if caller == "Conductor" else "dock-260"
         assert env.recorded[0][1]["parent"] == home
 
 
-def test_bare_manager_from_a_conductor_reaches_the_inbox_labelled_and_always_recorded(env, monkeypatch):
-    mgrs = manager_world(env, monkeypatch, CONDUCTOR)
+def test_an_open_page_still_tagged_mgr_inbox_receives_nothing_bare_manager_reaches_the_primary(env, monkeypatch):
+    mgrs = manager_world(env, monkeypatch, CONDUCTOR, second=True)    # two open pages still carry the retired tag
     code, out = ask_manager(env)
     assert code == 0, out
-    sid, message, _ = env.sent[0]
-    assert sid == mgrs["260-a"]["id"]
+    (sid, message, _), = env.sent
+    assert sid == mgrs["260"]["id"]
     assert message == (f"Conductor -003 of {PROG} writes: {TEXT} (from Conductor -003 of {PROG}, not Dan; reply with "
                        f'oc.sh steer "{PROG}")')
-    assert "the Manager on duty: the program inbox, sub-session 260-a (#mgr-inbox)" in out
+    assert "conversation: the Manager on duty: the current primary, as no inbox agent covers" in out
+    assert "#mgr-inbox" not in out and "several inboxes" not in out and "program inbox" not in out
     assert f"record: in 📁 Working notes of {PROG} (always, from a non-Manager sender)" in out
     (args, kwargs), = env.recorded
     assert kwargs["parent"] == "wn-uuid"
-    assert kwargs["name"].startswith(f"📨 Steer · for the Manager (Manager-Session-260-a) · from Conductor -003 of {PROG}")
+    assert kwargs["name"].startswith(f"📨 Steer · for the Manager (Manager-Session-260) · from Conductor -003 of {PROG}")
+    code, out = steer(env, program=None, manager="260-a", rules=False, asks=True, session=None)   # by number, as ever
+    assert code == 0 and env.sent[-1][0] == mgrs["260-a"]["id"]
+
+
+@pytest.mark.parametrize("status", ["overdue", "stopped"])
+def test_an_overdue_or_stopped_inbox_agent_falls_back_to_the_primary_directly(env, monkeypatch, status):
+    agent = {"status": status, "session": "ses_inbox1", "title": "Inbox-001", "page": "[ap:INBX01]",
+             "reason": "item 3 from worker waits for its disposition since 07:00 UTC", "last_wake_at": 1.0}
+    mgrs = manager_world(env, monkeypatch, CONDUCTOR, agent=agent)    # 260-a's page still carries #mgr-inbox
+    code, out = ask_manager(env)
+    assert code == 0, out
+    assert [s for s, _, _ in env.sent] == [mgrs["260"]["id"]]          # no #mgr-inbox sub-session step
+    assert (f"conversation: the Manager on duty: the current primary, as the inbox agent does not cover ({status}: "
+            "item 3 from worker waits for its disposition since 07:00 UTC)") in out
 
 
 def test_with_no_inbox_a_conductor_reaches_the_primary_and_a_dry_run_sends_nothing(env, monkeypatch):
     mgrs = manager_world(env, monkeypatch, CONDUCTOR, inbox=False)
     code, out = ask_manager(env, dry_run=True)
     assert code == 0 and "DRY RUN" in out
-    assert ("conversation: the Manager on duty: the current primary, as no inbox is open (no open sub-session carries "
-            "#mgr-inbox)") in out
+    assert "conversation: the Manager on duty: the current primary, as no inbox agent covers" in out
     assert env.sent == [] and env.recorded == []
     code, out = steer(env, program=None, manager="260", rules=False, asks=True, session=None)
     assert code == 0 and env.sent[0][0] == mgrs["260"]["id"]
-
-
-def test_several_inboxes_the_most_recent_takes_it_and_the_steer_shows_the_warning(env, monkeypatch):
-    mgrs = manager_world(env, monkeypatch, CONDUCTOR, second=True)
-    code, out = ask_manager(env, dry_run=True)
-    assert code == 0 and "DRY RUN" in out and env.sent == []
-    assert "the Manager on duty: the program inbox, sub-session 260-b (#mgr-inbox)" in out
-    assert ("  ⚠️  several inboxes: 2 open sub-sessions carry #mgr-inbox (260-b, 260-a). The most recent, 260-b, takes "
-            "the programs' questions; 260-a gets none until it closes or takes the tag off its page") in out
-    code, out = ask_manager(env)
-    assert code == 0 and env.sent[0][0] == mgrs["260-b"]["id"] and "several inboxes" in out
-    code, out = steer(env, program=None, manager="260-a", rules=False, asks=True, session=None)   # by number: no warning
-    assert code == 0 and env.sent[-1][0] == mgrs["260-a"]["id"] and "several inboxes" not in out
 
 
 def test_what_a_program_may_not_send_a_manager(env, monkeypatch):
@@ -433,8 +471,9 @@ def test_what_a_program_may_not_send_a_manager(env, monkeypatch):
 
 
 def special_world(env, monkeypatch, who, primary=True):
-    """260 (the current primary, unless `primary` is False: no conversation carries it), 260-a (the halt watch, the
-    inbox) and 259-b (the watch, of an earlier primary), all OpenCode Manager conversations."""
+    """260 (the current primary, unless `primary` is False: no conversation carries it), 260-a (an old page still
+    tagged #mgr-inbox, which routes nothing) and 259-b (the watch, of an earlier primary), all OpenCode Manager
+    conversations."""
     names = (("260",) if primary else ()) + ("260-a", "259-b")
     mgrs = {n: {"id": f"ses_mgr0000000000000{n.replace('-', '')}", "agent": "manager", "title": f"Manager-Session-{n}",
                 "time": {"created": 1, "updated": 2}} for n in names}
@@ -461,7 +500,7 @@ def manager_caller(n):
             "numbers": [n], "kind": "manager"}
 
 
-@pytest.mark.parametrize("sender", ["260-a", "259-b"])    # the halt watch (itself the inbox); the watch of 259
+@pytest.mark.parametrize("sender", ["260-a", "259-b"])    # a sub-session of 260; the watch of 259
 def test_manager_primary_reaches_the_current_primary_from_either_special_kind(env, monkeypatch, sender):
     mgrs = special_world(env, monkeypatch, manager_caller(sender))
     code, out = steer(env, program=None, manager="primary", session=sender, rules=False, asks=True)
@@ -473,21 +512,25 @@ def test_manager_primary_reaches_the_current_primary_from_either_special_kind(en
     assert "conversation: the current primary (`--manager primary`)" in out and "several" not in out
 
 
-def test_manager_primary_from_a_conductor_skips_the_inbox(env, monkeypatch):
+def test_manager_primary_and_bare_manager_from_a_conductor_both_reach_the_primary(env, monkeypatch):
     mgrs = special_world(env, monkeypatch, CONDUCTOR)
     code, out = ask_manager(env, manager="primary")
     assert code == 0 and env.sent[0][0] == mgrs["260"]["id"] and "the program inbox" not in out
-    code, out = ask_manager(env)                          # bare: still the inbox
-    assert code == 0 and env.sent[-1][0] == mgrs["260-a"]["id"]
+    code, out = ask_manager(env)                          # bare: the primary too, never the tagged page
+    assert code == 0 and env.sent[-1][0] == mgrs["260"]["id"]
 
 
-def test_with_no_live_primary_manager_primary_is_refused_and_never_falls_back_to_the_inbox(env, monkeypatch):
+def test_with_no_live_primary_nothing_falls_back_to_a_sub_session(env, monkeypatch):
     special_world(env, monkeypatch, manager_caller("259-b"), primary=False)
     code, out = steer(env, program=None, manager="primary", session="259-b", rules=False, asks=True)
     assert code == 1 and env.sent == [] and env.recorded == []
     assert "STEER → the current primary   from Manager-Session-259-b" in out
     assert "no conversation carries Manager-Session-260" in out
     assert "keep the message, say it in your own chat, and send it again at your next wake. Nothing sent." in out
+    special_world(env, monkeypatch, CONDUCTOR, primary=False)
+    code, out = ask_manager(env)                          # bare, from a program: refused, never 260-a's tagged page
+    assert code == 1 and env.sent == [] and "no conversation carries Manager-Session-260" in out
+    assert "decide by your HALT table, or HALT as before; nothing was sent" in out
 
 
 HELPER = identity({"role": "helper", "socket": "[ap:HELP09]", "parent": "cc-lead0001-0000"})
@@ -504,7 +547,7 @@ def test_a_worker_or_helper_messages_the_manager_as_itself_recorded_under_its_so
     code, out = ask_manager(env)
     assert code == 0, out
     sid, message, _ = env.sent[0]
-    assert sid == mgrs["260-a"]["id"] and message.startswith(f"{label} writes: {TEXT} (from {label}, not Dan; reply with ")
+    assert sid == mgrs["260"]["id"] and message.startswith(f"{label} writes: {TEXT} (from {label}, not Dan; reply with ")
     assert f"record: in its socket {home} (always, from a non-Manager sender)" in out
     (args, kwargs), = env.recorded
     assert kwargs["parent"] == home and f"from {label}" in kwargs["name"]

@@ -5,9 +5,9 @@
 
 Prints the current primary Manager (the newest Manager-Session-NNN Dock at the Manager Sessions root: its number, Dock,
 conversation, backend, busy or idle); every 🟢 open and 🔚 closed (not yet folded) sub-session page, with its parent
-number, page handle and conversation (📥 = the program inbox, a page tagged #mgr-inbox; 🔭 = the watch, #mgr-watch);
-whom a program's question reaches now (`Programs ask:`, current_target); which sub-session runs the watch (`Watch:`,
-current_watch); which of these the caller is (--session NNN[-x], else its own
+number, page handle and conversation (🔭 = the watch, a page tagged #mgr-watch); whom a program's question reaches now
+(`Programs ask:`, current_target); which sub-session runs the watch (`Watch:`, current_watch); the allocator agent
+(`Allocator:`) and the inbox agent (`Inbox:`); which of these the caller is (--session NNN[-x], else its own
 conversation, CC_CONTEXT_EXECUTION_ID or OPENCODE_SESSION_ID: a Manager, or a Conductor, worker, lead seat, helper or
 other session, caller_identity); and whom the caller may steer. --json prints the same as one object. Read-only.
 
@@ -18,18 +18,17 @@ Steering between Managers (Dan's rules; `oc.sh steer --manager` enforces them wi
   · any Manager session may steer any other Manager session: current or older primary, open or closed sub-session
   · an older primary target gets a status line naming the current Manager; a closed sub-session gets its page status
   · only the current primary's message tells a closed sub-session to reopen first, then proceed
-  · any known non-Manager session (a Conductor, a worker, lead seat or helper, a Manager's fork, a session known only
-    by its id) may steer the current primary or open sub-sessions only and never rules; a conversation known not to
-    be a Manager never acts as one (its --session)
+  · any known non-Manager session (a Conductor, a worker, lead seat or helper, a Manager's fork, the inbox agent, a
+    session known only by its id) may steer the current primary or open sub-sessions only and never rules; a
+    conversation known not to be a Manager never acts as one (its --session)
   · refused: a folded page (it cannot be reopened); yourself; an unknown sender, target or current Manager; a target
     whose conversation cannot be found. A non-Manager's closed or older target is pointed at the current Manager
 The Manager on duty (bare `oc.sh steer --manager`, current_target): the inbox agent while it covers or is starting
-(oc_inbox_agent, `Inbox:` line; it batches for the primary), else the program inbox (an open sub-session of any primary
-whose page carries #mgr-inbox; several: the most recent by session number, with a warning; a closed page never), else
-the current primary, saying no inbox is open; neither reachable → refused, nothing sent. `--manager primary` is the
-current primary itself, never an inbox (how the halt watch, the watch and the inbox agent's batches reach it), except
-for the Seat allocator, whose notices the inbox agent takes while it covers. A registered inbox agent session calls as
-kind `inbox`, label Inbox-NNN (as_inbox).
+(oc_inbox_agent, `Inbox:` line; it batches for the primary), else the current primary directly; neither reachable →
+refused, nothing sent. `--manager primary` is the current primary itself, never the inbox agent (how the watch and the
+inbox agent's batches reach it), except for the Seat allocator, whose notices the inbox agent takes while it covers. A
+registered inbox agent session calls as kind `inbox`, label Inbox-NNN (as_inbox). A page still tagged #mgr-inbox (a
+retired tag) routes nothing; the directory notes it.
 The watch (current_watch): the most recent open sub-session whose page carries #mgr-watch runs it; several → a warning
 (the others stand down); a page carrying both tags is both, with a note. With no such page open, the inbox agent runs it
 (its hourly check-in, oc.sh timer --watch --inbox); a page always wins. Election is never coverage (`Coverage:`).
@@ -55,8 +54,8 @@ from oc_common import (  # noqa: E402
 OC_SH = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh"
 REPO = Path(__file__).resolve().parent.parent
 READ_TIMEOUT_S = 30
-INBOX_TAG = "mgr-inbox"   # on a sub-session's page: it takes the programs' questions (the halt watch)
-_INBOX_RE = re.compile(r"(?:^|\s)#mgr-inbox(?=\s|$)")
+RETIRED_TAG = "mgr-inbox"   # a retired page tag: it routes nothing; a page still carrying it gets a note
+_RETIRED_RE = re.compile(r"(?:^|\s)#mgr-inbox(?=\s|$)")
 WATCH_TAG = "mgr-watch"   # on a sub-session's page: it runs the watch (the hourly liveness and quota loop)
 _WATCH_RE = re.compile(r"(?:^|\s)#mgr-watch(?=\s|$)")
 NON_MANAGER = ("conductor", "worker", "lead seat", "helper", "session", "inbox")   # caller_identity's non-Managers
@@ -76,11 +75,11 @@ def norm(raw) -> str | None:
 # ----------------------------------------------------------------------------- reading
 
 def pages_of(rows) -> list[dict]:
-    """Pure. oc_common.sub_session_pages, each page also carrying `inbox` and `watch`: its name carries #mgr-inbox,
-    #mgr-watch."""
+    """Pure. oc_common.sub_session_pages, each page also carrying `watch` (its name carries #mgr-watch) and `retired`
+    (it still carries the retired #mgr-inbox, which routes nothing)."""
     names = {r.get("uuid"): r.get("name") or "" for r in rows or [] if isinstance(r, dict)}
-    return [{**p, "inbox": bool(_INBOX_RE.search(names.get(p["uuid"], ""))),
-             "watch": bool(_WATCH_RE.search(names.get(p["uuid"], "")))} for p in sub_session_pages(rows)]
+    return [{**p, "watch": bool(_WATCH_RE.search(names.get(p["uuid"], ""))),
+             "retired": bool(_RETIRED_RE.search(names.get(p["uuid"], "")))} for p in sub_session_pages(rows)]
 
 
 async def read_pages() -> tuple[tuple[int, dict] | None, list[dict]]:
@@ -353,18 +352,15 @@ def assemble(newest, pages: list[dict], convs: dict[str, dict], ok: dict[str, bo
     for p in pages:
         sessions.append(attach({"id": p["id"], "kind": "sub", "state": p["state"], "parent": p["parent"],
                                 "page": p["page"], "page_uuid": p["uuid"], "topic": p["topic"],
-                                "inbox": bool(p.get("inbox")), "watch": bool(p.get("watch"))}))
-    for key, tag, role in (("inbox", INBOX_TAG, "the inbox"), ("watch", WATCH_TAG, "the watch")):
-        stale = [p["id"] for p in pages if p["state"] == "closed" and p.get(key)]
-        if stale:
-            notes.append(f"🔚 closed {', '.join(stale)} still carr{'ies' if len(stale) == 1 else 'y'} #{tag}: never "
-                         f"{role} while closed, but reopened it would be (take the tag off its page)")
-    both = [p["id"] for p in pages if p["state"] == "open" and p.get("inbox") and p.get("watch")]
-    if both:
-        notes.append(f"{', '.join(both)} carr{'ies' if len(both) == 1 else 'y'} both #{INBOX_TAG} and #{WATCH_TAG}: "
-                     "the inbox and the watch both, as tagged; the two are meant to be separate sub-sessions (the "
-                     f"watch's timer would ring among the programs' questions): take #{WATCH_TAG} off the page and "
-                     "open the watch with `oc.sh session sub --watch`")
+                                "watch": bool(p.get("watch"))}))
+    stale = [p["id"] for p in pages if p["state"] == "closed" and p.get("watch")]
+    if stale:
+        notes.append(f"🔚 closed {', '.join(stale)} still carr{'ies' if len(stale) == 1 else 'y'} #{WATCH_TAG}: never "
+                     "the watch while closed, but reopened it would be (take the tag off its page)")
+    retired = [p["id"] for p in pages if p.get("retired")]
+    if retired:
+        notes.append(f"{', '.join(retired)} still carr{'ies' if len(retired) == 1 else 'y'} #{RETIRED_TAG}, a retired "
+                     "tag that routes nothing: the inbox agent takes the programs' messages (take the tag off its page)")
     me, how = (norm(session), "--session") if session else (None, None)
     if not me and caller.get("manager") and len(caller.get("numbers") or []) == 1:
         me, how = caller["numbers"][0], f"its own conversation {caller['conversation']}"
@@ -647,14 +643,13 @@ def recency(sid: str) -> tuple[int, str]:
 #   id=oc-managers@current_target,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The Manager on duty, which bare `oc.sh steer --manager` reaches (no lookup by the caller): the inbox agent while it covers or is starting (oc_inbox_agent; id `inbox`, kind `inbox`, with a warning when a #mgr-inbox sub-session is open too, which then gets none) → the program inbox (an open sub-session whose page carries #mgr-inbox, of any primary; several → the most recent by session number, with a warning naming the others; one whose conversation is missing is skipped) → the current primary's conversation, saying plainly that no inbox is open → nobody (id None, with why and the fallback: a Conductor decides by its HALT table or HALTs; a Manager keeps the message for its next wake; nothing sent). A closed page is never the inbox. A Manager sender, and `primary` (`--manager primary`: how the halt watch, the watch and the inbox agent's own batches reach the primary), skip both inboxes; `allocator` (the Seat allocator's notices) reaches the inbox agent while it covers, even for `primary`. `oc.sh managers` prints it as `Programs ask:`, its warnings under it; oc_steer prints them in the steer's header.,
+#   comment=The Manager on duty, which bare `oc.sh steer --manager` reaches (no lookup by the caller): the inbox agent while it covers or is starting (oc_inbox_agent; id `inbox`, kind `inbox`) → else the current primary's conversation directly, saying why the inbox agent does not take it → nobody (id None, with why and the fallback: a Conductor decides by its HALT table or HALTs; a Manager keeps the message for its next wake; nothing sent). A sub-session page never takes the programs' messages (the retired #mgr-inbox tag routes nothing). A Manager sender, and `primary` (`--manager primary`: how the watch and the inbox agent's own batches reach the primary), skip the inbox agent; `allocator` (the Seat allocator's notices) reaches the inbox agent while it covers, even for `primary`. `oc.sh managers` prints it as `Programs ask:`, its warnings under it; oc_steer prints them in the steer's header.,
 # ]
 def current_target(state: dict, *, manager: bool = False, primary: bool = False, allocator: bool = False) -> dict:
     """→ {id, conversation, how, why, warnings} (and, for the inbox agent, kind `inbox` and `inbox`, its entry). id
-    None: no Manager can be reached now (`why` says so and ends with the fallback). `warnings`: several open inboxes
-    (the most recent takes the questions). `manager`: the sender is a Manager, for whom `current` is the current
-    primary. `primary`: the current primary itself, never an inbox. `allocator`: the Seat allocator, whose notices the
-    inbox agent takes while it covers."""
+    None: no Manager can be reached now (`why` says so and ends with the fallback). `manager`: the sender is a
+    Manager, for whom `current` is the current primary. `primary`: the current primary itself, never the inbox agent.
+    `allocator`: the Seat allocator, whose notices the inbox agent takes while it covers."""
     warnings: list[str] = []
 
     def none(why):
@@ -665,44 +660,24 @@ def current_target(state: dict, *, manager: bool = False, primary: bool = False,
     agent = state.get("inbox_agent") or {}
     if (agent.get("status") in ("covering", "starting") and agent.get("session")
             and (allocator or not (manager or primary))):
-        subs = [s["id"] for s in state.get("sessions") or [] if s["kind"] == "sub" and s["state"] == "open"
-                and s.get("inbox")]
-        if subs:
-            warnings.append(f"the inbox agent {agent.get('title') or 'Inbox'} takes the programs' messages; the open "
-                            f"#{INBOX_TAG} sub-session{'s' if len(subs) > 1 else ''} {', '.join(subs)} get"
-                            f"{'' if len(subs) > 1 else 's'} none while it covers")
         return {"id": INBOX_ID, "kind": "inbox", "conversation": inbox_conversation(agent), "why": "",
                 "warnings": warnings, "how": inbox_how(agent), "inbox": _inbox_entry(agent)}
     if state.get("current") is None:
         return none("the current Manager is UNKNOWN: the Manager Sessions Dock could not be read")
-    sessions, missing, chosen = state.get("sessions") or [], [], None
-    if not (manager or primary):
-        inboxes = sorted((s for s in sessions if s["kind"] == "sub" and s["state"] == "open" and s.get("inbox")),
-                         key=lambda s: recency(s["id"]), reverse=True)
-        for s in inboxes:
-            if s["conversation"]:
-                chosen = s
-                break
-            missing.append(f"the inbox {s['id']} has no conversation")
-        if len(inboxes) > 1:
-            others = [s["id"] for s in inboxes if s is not chosen]
-            warnings.append(f"several inboxes: {len(inboxes)} open sub-sessions carry #{INBOX_TAG} "
-                            f"({', '.join(s['id'] for s in inboxes)}). "
-                            + (f"The most recent, {chosen['id']}, takes the programs' questions; "
-                               f"{', '.join(others)} get{'s' if len(others) == 1 else ''} none until "
-                               f"{'it closes or takes' if len(others) == 1 else 'each closes or takes'} the tag off "
-                               "its page" if chosen else "None has a conversation"))
-        if chosen:
-            return {"id": chosen["id"], "conversation": chosen["conversation"], "why": "", "warnings": warnings,
-                    "how": f"the program inbox, sub-session {chosen['id']} (#{INBOX_TAG})"}
-    row = next((s for s in sessions if s["kind"] == "primary"), None)
+    row = next((s for s in state.get("sessions") or [] if s["kind"] == "primary"), None)
     if row and row["conversation"]:
+        if primary:
+            why = " (`--manager primary`)"
+        elif manager:
+            why = ""
+        elif agent.get("status") in (None, "unknown"):
+            why = ", as no inbox agent covers" + (f" ({agent['reason']})" if agent.get("reason") else "")
+        else:
+            why = f", as the inbox agent does not cover ({agent['status']}: {agent.get('reason') or '?'})"
         return {"id": row["id"], "conversation": row["conversation"], "why": "", "warnings": warnings,
-                "how": "the current primary" + (" (`--manager primary`)" if primary else "" if manager else
-                                                f", as no inbox can be reached ({'; '.join(missing)})" if missing
-                                                else f", as no inbox is open (no open sub-session carries #{INBOX_TAG})")}
-    return none("; ".join(missing + [f"no conversation carries Manager-Session-{state['current']}, the newest "
-                                     "Manager-Session Dock (a new Manager Session opening?)"]))
+                "how": "the current primary" + why}
+    return none(f"no conversation carries Manager-Session-{state['current']}, the newest Manager-Session Dock (a new "
+                "Manager Session opening?)")
 
 
 WATCH_INBOX = ("covering", "starting", "overdue")   # inbox agent statuses current_watch elects (never stopped/unknown)
@@ -790,10 +765,9 @@ def render(state: dict) -> str:
     for s in subs:
         mark = "🟢 open  " if s["state"] == "open" else "🔚 closed"
         topic = f" — {s['topic']}" if s["topic"] else ""
-        inbox = f" · 📥 inbox (#{INBOX_TAG})" if s.get("inbox") else ""
         watch = f" · 🔭 watch (#{WATCH_TAG})" if s.get("watch") else ""
         lines.append(f"  {mark} {s['id']}  of {s['parent']} · page {s['page']} · {describe(s['conversation'])}{topic}"
-                     f"{inbox}{watch}")
+                     f"{watch}")
     ask = state.get("programs_ask") or current_target(state)
     if ask.get("kind") == "inbox":
         lines.append(f"Programs ask: {ask['how']} · {describe(ask['conversation'])} (bare `oc.sh steer --manager`; "
