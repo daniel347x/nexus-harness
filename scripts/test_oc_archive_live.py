@@ -125,3 +125,16 @@ def test_external_q3_reads_only_locator_candidates_and_uses_note_role(malformed_
     assert decoded["state"]["active_scopes_127"] == "[ap:DONE]"
     assert rows[-1]["id"] == "history" and not rows[-1]["in_program"]
     assert len(root["_snapshot_records"]) == 4
+
+
+def test_keep_list_written_time_may_carry_prose_after_its_timestamp():
+    rows = [{"id":"root","name":"[ap:ROOT] program","note":"","parent_id":None},
+            {"id":"page","name":"[ap:PAGE] page","note":"","parent_id":"root"}]
+    state = {"keep_writable":{"written":"2026-11-19 10:03Z, C192, at U07's accepted FINAL: live pages, handles only",
+                              "nodes":["[ap:PAGE] ConductorState"]}}
+    decoded = I.decode_cut_state(state,rows)
+    assert decoded["keep_source"] == "live" and not [w for w in decoded["warnings"] if "invalid written" in w]
+    assert I.written_time("2026-11-19 10:03Z, C192") == I.unix_time("2026-11-19T10:03:00+00:00")
+    assert I.written_time("2026-10-28T09:20Z") == I.unix_time("2026-10-28T09:20:00+00:00")
+    with pytest.raises(ValueError):
+        I.written_time("after U07, sometime")

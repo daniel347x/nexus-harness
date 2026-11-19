@@ -271,7 +271,7 @@ def keep_history_records(note):
 #   id=oc-archive-cut@decode_cut_state,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Decodes live state and source-spelled handles; live keep-list wins otherwise only history-prune locators supply the newest written/version list; unparseable history versions warn and rank as unknown; --empty-keep supplies an empty list only when readable state records no list at all.,
+#   comment=Decodes live state and source-spelled handles; live keep-list wins otherwise only history-prune locators supply the newest written/version list; unparseable history versions warn and rank as unknown; a written time may carry prose after its leading timestamp; --empty-keep supplies an empty list only when readable state records no list at all.,
 # ]
 def decode_cut_state(state, rows, state_note=None, finished=False, empty_keep=False):
     """Select locator-only keep history without scopes; unknown versions warn, not raise.
@@ -297,7 +297,7 @@ def decode_cut_state(state, rows, state_note=None, finished=False, empty_keep=Fa
             warnings.append(f"keep_writable_malformed: {origin}: expected written and nodes list")
             return None
         try:
-            written = unix_time(value["written"])
+            written = written_time(value["written"])
             if written is None:
                 raise ValueError("null written")
         except (KeyError, ValueError, TypeError, OverflowError):
@@ -325,7 +325,7 @@ def decode_cut_state(state, rows, state_note=None, finished=False, empty_keep=Fa
                         except (ValueError, TypeError, OverflowError):
                             suffix = None
                             warnings.append(f"keep_writable_malformed: {origin}: unknown version {historical.get('version')!r}")
-                        histories.append((unix_time(candidate["written"]), suffix is not None, suffix or 0, origin, candidate))
+                        histories.append((written_time(candidate["written"]), suffix is not None, suffix or 0, origin, candidate))
         if histories:
             _, _, _, source, keep = max(histories, key=lambda r: r[:4])
         else:
@@ -350,6 +350,22 @@ def unix_time(value):
         return float(value)
     dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).timestamp()
+
+
+WRITTEN_LEAD = re.compile(r"\s*(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?)\s*(Z|UTC|[+-]\d{2}:?\d{2})?(?![\d:])")
+
+
+def written_time(value):
+    """A keep list's written time; Conductors may annotate it ('2026-11-19 10:03Z, C192, at …'):
+    the leading timestamp is the time, the prose after it is commentary."""
+    try:
+        return unix_time(value)
+    except (ValueError, TypeError):
+        lead = WRITTEN_LEAD.match(str(value)) if isinstance(value, str) else None
+        if not lead:
+            raise
+        zone = lead.group(2) or "Z"
+        return unix_time(lead.group(1) + ("Z" if zone == "UTC" else zone))
 
 
 def inventory_row(record, order=0, dock_tags=()):

@@ -161,7 +161,7 @@ class KeepOverrides(unittest.TestCase):
         empty = A.plan_cut(ROOT, self.rows, {}, state(None), empty_keep=True)
         self.assertEqual(empty["keep_source"], "--empty-keep")
         self.assertEqual(ids(empty["working"]), [self.done["uuid"], self.named["uuid"]])
-        malformed = A.plan_cut(ROOT, self.rows, {}, state(["[ap:NAMED1]"], written="2026-11-08 UTC · prose"), empty_keep=True)
+        malformed = A.plan_cut(ROOT, self.rows, {}, state(["[ap:NAMED1]"], written="after U07 · prose, no timestamp"), empty_keep=True)
         self.assertEqual(malformed["working"], [])
         self.assertTrue(any(w.startswith("empty_keep_refused: a recorded list") for w in malformed["warnings"]))
         unreadable = A.plan_cut(ROOT, self.rows, {}, None, empty_keep=True)
