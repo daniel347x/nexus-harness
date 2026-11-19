@@ -262,7 +262,7 @@
       inbox.glance.columns.join('|')==='Step|Who does it|When|What comes out'&&
       inbox.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='1 · A message arrives>ib-reaches|2 · The inbox sorts it>ib-sorts|3 · One batch goes to the primary>ib-batch|4 · The primary answers once>ib-answer|5 · Each answer goes out>ib-relay'&&
       inbox.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&inbox.glance.why.length===4&&
-      has(inbox.glance.why.join(' '),/One wake answers many messages/,/The inbox never decides/,/Urgent things skip the wait/,/nothing changes/)&&
+      has(inbox.glance.why.join(' '),/One wake answers many messages/,/never decides in its own name/,/Urgent things skip the wait/,/straight to the primary/)&&
       inbox.sections.every(s=>s.id.startsWith('ib-'))&&iall.every(e=>e.id.startsWith('ib-'))&&
       new Set([...ids,...aall.map(e=>e.id),...iall.map(e=>e.id)]).size===ids.length+aall.length+iall.length&&
       new Set(content.tabs.flatMap(t=>(t.sections||[]).map(s=>s.id))).size===content.tabs.reduce((n,t)=>n+(t.sections||[]).length,0));
@@ -271,18 +271,20 @@
       inbox.sections.slice(0,9).every(s=>!s.aside)&&inbox.sections.slice(9).every(s=>s.aside)&&iall.length>=20&&
       iall.every(e=>e.id&&e.cat&&e.name&&e.in&&e.lives&&e.back&&(e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1]))&&
       iall.every(e=>/^\*\*(Code|The inbox|The primary|You|The Manager)\*\*/.test(e.back)));
-    check('inbox: what it is (one cheap standing session, not a sub-session, deciding nothing) and what reaches it: a program\'s plain --manager, the allocator\'s notices even as --manager primary, a word through --manager inbox (never to a stopped one), replies batched too; what still goes straight to the primary',
-      has(isec('ib-how').lead.join(' '),/one cheap standing session/,/one batch about every 15 minutes/,/not a sub-session/,/decides nothing/)&&
+    check('inbox: what it is (one cheap standing session, not a sub-session, never deciding in its own name) and what reaches it: a program\'s plain --manager, the allocator\'s notices even as --manager primary, a word through --manager inbox (never to a stopped one), replies batched too; what still goes straight to the primary',
+      has(isec('ib-how').lead.join(' '),/one cheap standing session/,/one batch about every 15 minutes/,/not a sub-session/,/never decides in its own name/)&&
       has(ient('ib-r-program'),/plain `oc\.sh steer --manager` from anyone but a Manager/,/📥7/,/1,500 characters/)&&
       has(ient('ib-r-allocator'),/even though it names `--manager primary`/,/Seat allocator writes: 📥8/)&&has(ient('ib-r-inbox'),/is overdue/,/never a stopped one/)&&
       has(ient('ib-r-replies'),/reply with oc\.sh steer --manager/)&&
-      (()=>{const r=itable('ib-reaches').rows.map(x=>x[0]).join('|');return has(r,/Your own words/,/--manager primary/,/A Manager/,/Doorbells/,/Watch-coverage/);})());
-    check('inbox: one disposition per message within 20 minutes: settle (nothing sent), answer from the record (its own label), hold with the sender\'s recommendation, or at once for a critical program\'s HALT, a message for you, the allocator\'s spike or wall; unsure means hold; what it never does',
-      has(isec('ib-sorts').lead.join(' '),/one \[\[disposition\]\] within 20 minutes/,/goes to the primary/)&&entriesOf(isec('ib-sorts')).map(e=>e.id).join(' ')==='ib-s-done ib-s-reply ib-s-hold ib-s-urgent'&&
+      (()=>{const r=itable('ib-reaches').rows.map(x=>x[0]).join('|');return has(r,/Your own words/,/--manager primary/,/A Manager/,/--fork-self/,/Watch-coverage/);})());
+    check('inbox: one disposition per message within 20 minutes: settle (nothing sent), answer from the record (its own label), answer a clear halt by the old bar, hold with the sender\'s recommendation (the default), or at once for a critical program\'s HALT, a message for you, the allocator\'s spike; unsure means hold; what it never does',
+      has(isec('ib-sorts').lead.join(' '),/one \[\[disposition\]\] within 20 minutes/,/never decides in its own name/,/holds everything in doubt for the primary/,/Holding is the default/)&&
+      entriesOf(isec('ib-sorts')).map(e=>e.id).join(' ')==='ib-s-done ib-s-reply ib-s-halt ib-s-hold ib-s-urgent'&&
       icmd('ib-s-done')==='oc.sh inbox_agent done N --note "…"'&&/Nothing is sent/.test(ient('ib-s-done'))&&/Inbox-NNN writes:/.test(ient('ib-s-reply'))&&
       icmd('ib-s-hold')==='oc.sh inbox_agent hold N --text "…" --recommends "…"'&&icmd('ib-s-urgent')==='oc.sh inbox_agent hold N --urgent --text "…"'&&
-      has(ient('ib-s-urgent'),/class: critical/,/addressed to you/,/runaway spike/,/paused at a wall/)&&/a wrong hold costs one line in a batch; a wrong settle loses a question/.test(ient('ib-s-done'))&&
-      (()=>{const l=(isec('ib-sorts').items.find(i=>i.list)||{list:[]}).list;return l.length>=4&&l[0][0]==='Decide'&&/never `--rules`/.test(l[0][1]);})());
+      has(ient('ib-s-urgent'),/class: critical/,/addressed to you/,/runaway spike/,/Those three and nothing else/)&&!/wall/.test(ient('ib-s-urgent'))&&
+      /a wrong hold costs one line in a batch; a wrong settle loses a question/.test(ient('ib-s-done'))&&
+      (()=>{const l=(isec('ib-sorts').items.find(i=>i.list)||{list:[]}).list;return l.length>=5&&l[0][0]==='Decide in its own name'&&l.some(x=>/finish/.test(x[0]));})());
     check('inbox: the batch: 15 minutes from the first message held, an hour while posture reads Claude hot or at its wall, urgent at once; only once the primary\'s turn has closed; nothing held sends nothing and arms nothing; its head and its 8,000 characters',
       has(isec('ib-batch').lead.join(' '),/15 minutes, or an hour while `oc\.sh posture` reads Claude hot or at its wall/,/once the primary's turn has closed/,/Nothing held: nothing is sent/)&&
       has(ient('ib-b-window'),/An empty inbox arms nothing/,/`EVERY`, `HOT_EVERY`/)&&has(ient('ib-b-urgent'),/⚡ Urgent B0007/,/without waiting for the window or for the primary's turn to close/)&&
@@ -296,10 +298,11 @@
       (()=>{const t=itable('ib-relay'),s=JSON.stringify(t.rows);return t.rows.length===5&&
         has(s,/Manager-Session-306 writes: Yes, start it\. \(from Manager-Session-306 via Inbox-001, not Dan; reply with oc\.sh steer --manager\)/,
           /Manager-Session-306 rules, under \[ap:X\]: Pause unit 4\. \(from Manager-Session-306 via Inbox-001, not Dan;/,/Dan rules: Ship it tonight\. \(relayed by Manager-Session-306 via Inbox-001\)/);})()&&
-      has(ient('ib-l-label'),/via Inbox-NNN/,/never as a command-line flag/)&&has(ient('ib-l-own'),/Inbox-NNN writes:/,/It never rules/));
-    check('inbox: not covering, every message reaches the Manager exactly as before (#mgr-inbox if open, else the primary); its four statuses and what makes each; what it held stays in its queue or moves to its successor',
-      /exactly as it did before the inbox existed/.test(isec('ib-fallback').lead[0])&&/#mgr-inbox/.test(isec('ib-fallback').lead[0])&&
-      (()=>{const t=itable('ib-fallback');return t.rows.map(r=>r[0].replace(/\*/g,'')).join('|')==='covering|starting|overdue|stopped'&&has(t.rows[2][2],/20 minutes/,/10 minutes/,/session gone/,/30 minutes/);})()&&
+      has(ient('ib-l-label'),/via Inbox-NNN/,/never as a command-line flag/)&&has(ient('ib-l-own'),/Inbox-NNN writes:/,/Never the primary's words or yours/));
+    check('inbox: not covering, every message goes straight to the current primary; its four statuses and what makes each; what it held stays in its queue or moves to its successor',
+      /goes straight to the current primary/.test(isec('ib-fallback').lead[0])&&
+      (()=>{const t=itable('ib-fallback');return t.rows.map(r=>r[0].replace(/\*/g,'')).join('|')==='covering|starting|overdue|stopped'&&has(t.rows[2][2],/20 minutes/,/10 minutes/,/session gone/,/30 minutes/)&&
+        t.rows.slice(2).every(r=>r[1]==='The current primary');})()&&
       has(JSON.stringify(isec('ib-fallback')),/inbox_agent queue/,/successor/));
     check('inbox: how you start and check it: the exact start line, status until covering (exit 0 · 3 · 4 · 5), oc.sh managers (its Inbox: line, Programs ask:), its history (oc.sh inbox_agent log, the 📜 Inbox log under its session page, in View), queue; stop and the handoff',
       icmd('ib-c-start')==='oc.sh inbox_agent start --page "[ap:P4IUX5]"'&&
@@ -307,9 +310,16 @@
       has(ient('ib-c-start'),/until it reads covering/,/Grok 4\.7/,/--model kimi/,/--model gpt/,/Never two/)&&has(ient('ib-c-status'),/exit 0 · 3 · 4 · 5/,/Inbox: covering · Inbox-001/)&&
       has(ient('ib-c-managers'),/`Inbox:`/,/`Programs ask:`/)&&has(ient('ib-c-log'),/oc\.sh inbox_agent log/,/📜 Inbox log · YYYY-MM-DD/,/📄 View/,/inbox_agent queue/)&&
       has(ient('ib-c-stop'),/--successor-of/,/ends no process/));
-    check('inbox: where it stands, marked (Today with what ends it, Not yet, Not settled); its Glossary terms; no receipt; checked names the tab and its commit; the kinds tab\'s An agent asks the Manager and the allocator\'s notice say where the inbox takes their messages',
-      (()=>{const m=isec('ib-today').items.filter(i=>i.mark);return m.length>=4&&m.every(i=>['Today','Not yet','Not settled'].includes(i.mark)&&i.note)&&
-        m.filter(i=>i.mark==='Today').every(i=>/\*Ends when\*/.test(i.note))&&/Not started/.test(m[0].note);})()&&
+    check('inbox: Dan\'s ruling of 19 November ([ap:257TAC]): every quick and full program finish rides the batch as [ap:X] finished, Result ready (never settled silently), a stop without a Result or HALT too, a forklift\'s --fork-self call still the Manager\'s; the old halt bar applied best effort under his standing permission, batching by default; the halt watch\'s sub-session and old fallback described nowhere in Help; the watch not folded into the inbox',
+      has(ient('ib-r-finish'),/`\[ap:X\] finished, Result ready`/,/stop without a Result or a HALT/,/Never settled silently/,/--fork-self/,/Being built/)&&
+      /Never a finish/.test(ient('ib-s-done'))&&has(ient('ib-s-halt'),/\[ap:9YT8P2\]/,/\[ap:5VA448\]/,/never in its own name/,/held for the batch/,/Being built/)&&
+      !/mgr-inbox|halt-watch|halt watch sub-session|halt watch's sub-session/i.test(everything)&&!/covering watch/i.test(JSON.stringify(inbox))&&
+      has(JSON.stringify(kinds.sections.find(s=>s.id==='doorbells')),/Programs' doorbells are moving to the inbox/,/--fork-self/,/\{\{ib-reaches\/ib-r-finish\|/));
+    check('inbox: where it stands, marked (Today with what ends it; Not yet: the finishes and the old halt bar, ruled and being built); its Glossary terms; no receipt; checked names the tab, its commit and the ruling; the kinds tab\'s An agent asks the Manager and the allocator\'s notice say where the inbox takes their messages',
+      (()=>{const m=isec('ib-today').items.filter(i=>i.mark);return m.length>=3&&m.every(i=>['Today','Not yet','Not settled'].includes(i.mark)&&i.note)&&
+        m.filter(i=>i.mark==='Today').every(i=>/\*Ends when\*/.test(i.note))&&/Not started/.test(m[0].note)&&
+        m.some(i=>i.mark==='Not yet'&&/\[ap:X\] finished, Result ready/.test(i.note))&&m.some(i=>i.mark==='Not yet'&&/old halt bar/.test(i.note));})()&&
+      /257TAC/.test(content.checked)&&
       ['inbox agent','primary','item','disposition','batch','batch window','tick','answer line','relay','urgent'].every(t=>terms.has(t))&&
       !/receipt/i.test(JSON.stringify(inbox))&&/the inbox tab/.test(content.checked)&&/f896f7da/.test(content.checked)&&
       has(said('steer-manager'),/\[\[inbox agent\]\]/,/\{\{ib-reaches\|/)&&has(aent('al-notice'),/\[\[inbox agent\]\]/,/\{\{ib-reaches\/ib-r-allocator\|/));

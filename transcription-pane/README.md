@@ -48,10 +48,11 @@ Four tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js
   how programs obey, covered and not covered, and where it stands (*Today*, *Not yet*, *Not settled*); then old and new,
   commands and files, and where its pages differ from the code. Its own `glance` sets out the five steps from your words
   to a Conductor's next worker; its row `columns` are *In plain words · Exactly · Who works it out*.
-- **📥 Inbox · batched Manager messages** (`id: 'inbox'`, `sections`): the inbox agent as built, a short guide: how it
-  works (with one message's path, start to end), what reaches it, what it settles and never decides, the batch, how the
-  primary answers (the batch-id grammar and its guard), what each program receives (the relay labels), when it is not
-  covering, starting and checking it, and where it stands; then commands, pages and code. Its own `glance` sets out five
+- **📥 Inbox · batched Manager messages** (`id: 'inbox'`, `sections`): the inbox agent, a short guide: how it works (with
+  one message's path, start to end), what reaches it (program finishes included), what it settles (bookkeeping, and what
+  the old halt bar clearly answers) and leaves to the primary, the batch, how the primary answers (the batch-id grammar and
+  its guard), what each program receives (the relay labels), when it is not covering, starting and checking it, and where
+  it stands (what is ruled and still being built); then commands, pages and code. Its own `glance` sets out five
   steps from a program's message to its answer; its row `columns` are *In plain words · Exactly · Who does it*.
 - **Glossary** (`id: 'glossary'`, `glossary`): grouped terms for every tab, with a box that narrows them. A `[[term]]`
   anywhere in the content is dotted and shows its definition on hover or tap.
