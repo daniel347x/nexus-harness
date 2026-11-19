@@ -82,7 +82,7 @@
         window.BroadcastChannel=class{postMessage(){}close(){}};`;
       const exposed=app.replace(/main\(\);\s*$/,'')+`\nfixture.api={state,wire,send,refine,showRefineView,buildContext,freezeRefineTarget,acceptOpenCodeManager,pollOpenCodeManager,controlOpenCodeManager,openCodeManagerApi,saveDraft,draftChanged,newManagerRuntime,launchNewManager,openNewManager,openNewSub,launchNewSub,adoptOpenCodeLaunch};wire();`;
       frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}"><style>${sessionsCss}</style><style>${pickerCSS}</style>`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
-        .replace('<section id="target-row"',form+'<section id="target-row"').replace('</body>',()=>[mock,defaults,core,refineSettings,view,shared,managerOrder,marksJS,pickerJS,exposed].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        .replace('<section id="target-row"',form+'<section id="target-row"').replace('</body>',()=>[mock,defaults,core,refineSettings,view,shared,managerOrder,marksJS,pickerJS,conversationReader,exposed].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(20);w=frame.contentWindow;d=w.document;api=w.fixture.api;box=d.getElementById('transcript');
     }
     const draft=text=>{box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));api.saveDraft()},posts=()=>inert.calls.filter(c=>c.path==='/api/opencode/send');

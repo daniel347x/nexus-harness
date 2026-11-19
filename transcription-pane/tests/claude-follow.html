@@ -47,7 +47,7 @@
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     const markup=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(marks)}<\/script><script>${safe(seenLatest)}<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(marks)}<\/script><script>${safe(seenLatest)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     const frame=document.getElementById('history');
     let w,d,api;
     // A fresh Programs load starts with its home sections collapsed (3dabcd2); the fixture opens the sections it

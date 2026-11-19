@@ -69,13 +69,13 @@
     if(!app.includes(notify)||!historyJS.includes('function openManagerRow(row) {'))throw Error('fixture instrumentation seam changed');
     const frame=document.getElementById('pane');
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>scripts([mock('editor',false),defaults,refineCore,refineSettings,refineView,ocJournal,drafts,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
+      .replace('</body>',()=>scripts([mock('editor',false),defaults,refineCore,refineSettings,refineView,ocJournal,drafts,conversationReader,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
         '\nfixture.api={state,setBackend,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
     await new Promise(r=>frame.onload=r);await frames();
     const w=frame.contentWindow,d=w.document,editor=w.fixture.api;editor.setBackend('claude');
     const inner=d.getElementById('claude-sessions-frame');
     inner.srcdoc=historyHTML.replace(/<link[^>]+>/g,'').replace('</head>','<style>'+css+'</style></head>').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>scripts([mock('viewer',true),shared,preview,order,historyJS
+      .replace('</body>',()=>scripts([mock('viewer',true),shared,preview,order,conversationReader,historyJS
          .replace('function openManagerRow(row) {','function openManagerRow(row) { top.inert.opens.push(row.id||row.uuid);')
          .replace('function activity(now=Date.now()) {','function activity(now=Date.now()) { fixture.ticks++;')
          .replace('const signature=JSON.stringify(rows.map(r=>[identityOf(r),sessionName(r)]));','fixture.familyIdentities=rows.map(identityOf);const signature=JSON.stringify(rows.map(r=>[identityOf(r),sessionName(r)]));')

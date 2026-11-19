@@ -55,7 +55,7 @@
     phoneFixture.A=A;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
     const chat=()=>api.state.chat,settled=()=>chat()&&!chat().busy&&!chat().paging;

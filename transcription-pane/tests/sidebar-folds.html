@@ -44,7 +44,7 @@
     const frame=document.getElementById('desktop'),ready=new Promise(r=>frame.onload=r);
     frame.srcdoc=desktop.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</head>',()=>'<style>'+css+'</style></head>')
-      .replace('</body>',()=>[mock,core,order,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
+      .replace('</body>',()=>[mock,core,order,conversationReader,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
         'window.api=opcClaudeHistory.create(document);api.state.inventory=rows.claude;api.state.inventoryAt=Date.now();api.state.oc={rows:rows.oc,status:"complete",observedAt:Date.now()};api.inventory();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     await ready;await sleep(30);
     const w=frame.contentWindow,d=frame.contentDocument,api=w.api,rows=w.rows,style=n=>w.getComputedStyle(n);

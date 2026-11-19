@@ -53,7 +53,7 @@
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(refineView)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,refine,send,renderTarget,invalidateTarget,draftChanged,readOriginals,wire,refreshContext}; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(refineView)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,refine,send,renderTarget,invalidateTarget,draftChanged,readOriginals,wire,refreshContext}; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
     await new Promise(resolve=>frame.onload=resolve); await sleep(60);
     const w=frame.contentWindow,d=w.document,f=w.fixture,el=id=>d.getElementById(id),box=el('transcript');
     // Anthropic system/user strings now travel as cacheable text blocks whose concatenation is the same text.

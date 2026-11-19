@@ -49,12 +49,12 @@
     const scripts=parts=>parts.map(s=>'<script>'+safe(s)+'<\/script>').join('');
     const frame=document.getElementById('pane');let ready=new Promise(r=>frame.onload=r);
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>scripts([mock('editor'),defaults,core,refineSettings,refineView,ocJournal,app.replace(/main\(\);\s*$/,'')+
+      .replace('</body>',()=>scripts([mock('editor'),defaults,core,refineSettings,refineView,ocJournal,conversationReader,app.replace(/main\(\);\s*$/,'')+
         '\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
     await ready;const w=frame.contentWindow,d=w.document,parentApi=w.fixture.api;parentApi.setBackend('claude');
     const inner=d.getElementById('claude-sessions-frame');ready=new Promise(r=>inner.onload=r);
     inner.srcdoc=viewer.replace(/<link[^>]+>/g,'').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'').replace('</head>','<style>'+css+'</style></head>')
-      .replace('</body>',()=>scripts([mock('viewer'),preview,order,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
+      .replace('</body>',()=>scripts([mock('viewer'),preview,order,conversationReader,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
         'document.body.classList.add("embedded");window.api=opcClaudeHistory.create(document);'])+'</body>');
     await ready;const hw=inner.contentWindow,hd=hw.document,api=hw.api,state=api.state,el=id=>hd.getElementById(id),bar=()=>el('history-activity'),offer=()=>bar().querySelector('button');
     parentApi.paneToggles('sidebar',false);await sleep(30);

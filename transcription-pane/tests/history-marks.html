@@ -55,7 +55,7 @@
         const frame=document.getElementById(id);frame.style.width=mobile?'390px':'1000px';const ready=new Promise(r=>frame.onload=r);
         frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
           .replace('</head>',()=>'<style>'+css+(mobile?pcss:'')+'</style></head>')
-          .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',order,marksJs,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+          .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',order,marksJs,conversationReader,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
         await ready;await until(()=>frame.contentWindow.api?.state.starsAvailable===true);await frame.contentWindow.api.ocList();
       }
       const live=document.getElementById('live').contentWindow,history=document.getElementById('archive').contentWindow;

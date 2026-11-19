@@ -76,7 +76,7 @@
       const boot=isPhone?m+'\nwindow.page=phoneManager;':app.replace(/main\(\);\s*$/,'')+`\nstate.backend='claude';${backend==='opencode'?'state.ocManagerTarget='+JSON.stringify({...ocTarget,title:ocRow.title})+';':'state.claudeTarget='+JSON.stringify(manager('1'))+';'}wire();window.page={state,drafts:()=>drafts,send,switchDraft,pollReceipts:pollClaudeManager,select:ref=>acceptClaudeTarget(ref,state.targetRevision,()=>true)};`;
       const frame=document.createElement('iframe');frame.id='pane';frame.style.width=isPhone?'390px':'1400px';document.body.append(frame);
       frame.srcdoc=(isPhone?phone:desktop).replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`)
-        .replace('</body>',()=>[mock,...libs,boot].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        .replace('</body>',()=>[mock,...libs,conversationReader,boot].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);const w=frame.contentWindow,d=w.document;
       await until(()=>w.page?.drafts()&&(!isPhone||w.page.state.target),'page startup');
       const store=w.page.drafts(),stage=store.stage;
@@ -92,7 +92,7 @@
         const v=d.getElementById('claude-sessions-frame');v.removeAttribute('data-src');
         const code=viewerJs.replace("if(typeof document!=='undefined' && document.getElementById('sessions-list'))",'if(false)');
         v.srcdoc=viewerHtml.replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`)
-          .replace('</body>',()=>['window.fetch=(...a)=>parent.fetch(...a);Object.defineProperty(window,"localStorage",{value:parent.localStorage});',libs[0],libs[1],libs[2],seen,libs[11],code,'window.viewer=opcClaudeHistory.create();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+          .replace('</body>',()=>['window.fetch=(...a)=>parent.fetch(...a);Object.defineProperty(window,"localStorage",{value:parent.localStorage});',libs[0],libs[1],libs[2],seen,libs[11],conversationReader,code,'window.viewer=opcClaudeHistory.create();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
         await new Promise(r=>v.onload=r);await v.contentWindow.viewer.browse(fx.managers[1],null,null,{readOnly:true});return v.contentWindow.viewer.state.session?.executionId;
       };
       const send=()=>{d.getElementById(isPhone?'m-send':'send-btn').click();};

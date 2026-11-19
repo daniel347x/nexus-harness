@@ -119,7 +119,7 @@
   const safe=t=>t.replace(/<\/script/gi,'<\\/script');
   const app=js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.demo.api=history;');
   const markup=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'').replace('<body>','<body class="embedded">')
-    .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(reading)}<\/script><script>${safe(app)}<\/script></body>`);
+    .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(reading)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app)}<\/script></body>`);
   const frame=document.getElementById('pane');frame.srcdoc=markup;await new Promise(r=>frame.onload=r);
    const w=frame.contentWindow,d=w.document,sleep=ms=>new Promise(r=>setTimeout(r,ms));
    await sleep(150);const api=w.demo.api;

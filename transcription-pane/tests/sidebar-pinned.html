@@ -36,7 +36,7 @@
       const ready=new Promise(r=>frame.onload=r);
       frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
         .replace('</head>',()=>'<style>'+css+(mobile?phoneCss:'')+'</style></head>')
-        .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',core,order,marksJs,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
+        .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',core,order,marksJs,conversationReader,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
           'window.api=opcClaudeHistory.create(document);api.state.inventory=rows.claude;api.state.inventoryAt=Date.now();api.state.oc={rows:rows.oc,status:"complete",observedAt:Date.now()};api.inventory();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(30);
       const w=frame.contentWindow,d=frame.contentDocument,api=w.api,select=d.getElementById('sessions-role'),group=()=>d.querySelector('[data-group="programs:showcase"]'),

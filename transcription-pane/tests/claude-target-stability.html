@@ -30,13 +30,13 @@
       // This is fixture startup scheduling, never a product timeout or a replacement target owner.
       'if(frameElement.id === "editor-b")setTimeout(()=>initializeTargetState(),2200);else initializeTargetState();';
     const ownerHTML=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(owner)}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(owner)}<\/script></body>`);
     for(const id of ['editor-a','editor-b']){const frame=document.getElementById(id),ready=new Promise(r=>frame.onload=r);frame.srcdoc=ownerHTML;await ready;}
     const a=document.getElementById('editor-a').contentWindow,b=document.getElementById('editor-b').contentWindow;
     const apiA=a.fixture.api,apiB=b.fixture.api;a.document.getElementById('transcript').value='dictation in this pane 😀';b.document.getElementById('transcript').value='other pane dictation';
     const component=sessions.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'")+ '\nfixture.api=opcClaudeHistory.create();fixture.api.list();';
     const viewHTML=viewer.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(component)}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(component)}<\/script></body>`);
     const child=a.document.getElementById('claude-sessions-frame');let ready=new Promise(r=>child.onload=r);child.srcdoc=viewHTML;await ready;
     const w=child.contentWindow,api=w.fixture.api;
     await until(()=>apiA.state.targetChannel&&apiB.state.targetChannel&&api.state.channel,'both actual editors and the viewer listening for discovery');

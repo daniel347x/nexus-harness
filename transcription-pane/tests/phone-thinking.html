@@ -49,7 +49,7 @@
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const page=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
       .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,defaults,core,refineSettings,refineView,seenLatest,
-        app+'\nparent.thinkingFixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        conversationReader,app+'\nparent.thinkingFixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     const frame=document.getElementById('phone');let w,d,api;
     const el=id=>d.getElementById('m-'+id),chat=()=>api.state.viewing?.chat||api.state.chat,settled=()=>chat()?.loaded&&!chat().busy&&!chat().paging;
     const row=n=>[...chat().rows.values()].find(r=>r.event.seq===n),block=(n,index=0)=>row(n)?.thinking.get(index)?.node;

@@ -53,7 +53,7 @@
       const frame=document.getElementById('pane');frame.style.width=mobile?'390px':'1000px';const ready=new Promise(r=>frame.onload=r);
       frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
         .replace('</head>',()=>'<style>'+css+(mobile?pcss:'')+'</style></head>')
-        .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',order,marksJs,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',order,marksJs,conversationReader,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(50);const w=frame.contentWindow,d=frame.contentDocument,api=w.api,fx=pathsFixture,prefix=mobile?'phone':'desktop';
       await api.loadStars();await api.setView('history');
       // A page load folds Programs' home sections (README "Open/closed choices", 3dabcd2/4b1ae2a); this fixture browses the

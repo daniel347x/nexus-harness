@@ -55,7 +55,7 @@
       frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
         .replace('</head>',()=>'<style>'+css+(mobile?phoneCss:'')+'</style></head>')
         .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',order,marks,
-          js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
+          conversationReader,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
           'window.api=opcClaudeHistory.create(document);api.state.inventory=rows;api.state.inventoryAt=Date.now();api.state.listWindowDays=7;api.state.oc={rows:[],status:"complete",observedAt:Date.now()};api.inventory();',handles].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(80);const w=frame.contentWindow,d=frame.contentDocument,api=w.api,prefix=mobile?'phone':'desktop';
       await api.loadStars();await api.loadProgramCards();api.inventory(true);

@@ -55,9 +55,9 @@
       window.BroadcastChannel=class{constructor(){inert.channels.push(this);}postMessage(data){for(const other of inert.channels)if(other!==this)queueMicrotask(()=>other.onmessage?.({data}));}close(){}};
     `;
     const editorMarkup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(refineView)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,desktopOpenInView,wire,initializeTargetState};wire();initializeTargetState();')}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(refineView)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,desktopOpenInView,wire,initializeTargetState};wire();initializeTargetState();')}<\/script></body>`);
     const viewerMarkup=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[mock('viewer'),shared,preview,marked,purify,markdown,itemStars,historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+      .replace('</body>',()=>[mock('viewer'),shared,preview,marked,purify,markdown,itemStars,conversationReader,historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     const frame=document.getElementById('pane');
     frame.srcdoc=editorMarkup;await new Promise(r=>frame.onload=r);await sleep(80);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id);

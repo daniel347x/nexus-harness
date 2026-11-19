@@ -96,7 +96,7 @@
     frame.srcdoc = html.replace('<head>', `<head><base href="${base.href}">`)
       .replace(/  <script src="[^"]+"><\/script>/g, '')
       .replace('</body>', () => [mock, defaults, refineCore, refineSettings, paste,
-        app.replace(/main\(\);\s*$/, '') + '\nfixture.api={state}; wire(); send=()=>{fixture.sends++;}; refine=()=>{fixture.refines++;}; refineAndSend=p=>{fixture.ras.push(p);}; controlClaude=op=>{fixture.controls.push(op);};', teams]
+        conversationReader,app.replace(/main\(\);\s*$/, '') + '\nfixture.api={state}; wire(); send=()=>{fixture.sends++;}; refine=()=>{fixture.refines++;}; refineAndSend=p=>{fixture.ras.push(p);}; controlClaude=op=>{fixture.controls.push(op);};', teams]
         .map(x => `<script>${safe(x)}<\/script>`).join('') + '</body>');
     await new Promise(resolve => { frame.onload = resolve; });
     const w = frame.contentWindow, d = w.document, el = id => d.getElementById(id), box = el('transcript'), f = w.fixture;

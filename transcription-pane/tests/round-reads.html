@@ -108,7 +108,7 @@
     const phone=async()=>{
       const frame=document.getElementById('phone'),loaded=new Promise(r=>frame.onload=r);
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+replyCSS+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[pmock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,editRecords,noteEditor,marks,itemStars,seenLatest,app+'\nfixture.phone=phoneManager;']
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[pmock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,editRecords,noteEditor,marks,itemStars,seenLatest,conversationReader,app+'\nfixture.phone=phoneManager;']
           .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
       await loaded;
       const w=frame.contentWindow,d=w.document,api=F.phone,el=id=>d.getElementById('m-'+id),conv=el('conversation'),pill=el('latest');
@@ -154,7 +154,7 @@
     const desktop=async()=>{
       const desk=document.getElementById('desk'),loaded=new Promise(r=>desk.onload=r);
       desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-        .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,defaults,refineSettings,editRecords,noteEditor,marks,itemStars,seenLatest,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.desk=history;')]
+        .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,defaults,refineSettings,editRecords,noteEditor,marks,itemStars,seenLatest,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.desk=history;')]
           .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
       await loaded;await sleep(100);
       const dw=desk.contentWindow,dd=dw.document,dapi=F.desk,de=id=>dd.getElementById(id),v=de('history-viewport'),badge=de('history-latest-badge');
