@@ -7,10 +7,7 @@
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try {
     const base=new URL('../static/',location.href),read=async path=>(await fetch(new URL(path,base))).text();
-    const [html,css,js,marked,purify,renderer,fixture,shared,core]=await Promise.all([
-      'sessions.html','sessions.css','sessions.js','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
-      '../tests/fixtures/message-markdown.md','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
+    const [html, css, conversationReader, js, marked, purify, renderer, fixture, shared, core]=await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'sessions.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', '../tests/fixtures/message-markdown.md', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const mock=`
       window.fixture={requests:[],errors:[],source:${JSON.stringify(fixture)},parses:0};
@@ -34,7 +31,7 @@
     const frame=document.getElementById('viewer');
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<link[^>]+>/,'<style>'+css+'</style>')
       .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>
-        [mock,shared,core,marked,purify,count,renderer,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+        [mock,shared,core,marked,purify,count,renderer,conversationReader,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
           .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);await sleep(60);
     const w=frame.contentWindow,d=w.document,f=w.fixture,api=f.api;

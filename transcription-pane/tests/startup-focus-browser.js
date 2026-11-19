@@ -45,6 +45,7 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
       throw Error('No live IO: ' + url);
     };
     for (const name of libraries) { const s = d.createElement('script'); s.textContent = await asset(name); d.body.append(s); }
+    const reader = d.createElement('script'); reader.textContent = await asset('conversation-reader.js'); d.body.append(reader);
     const script = d.createElement('script'); script.textContent = await asset('app.js'); d.body.append(script);
     const state = w.eval('state'), main = d.getElementById('transcript');
     await until(() => saved ? probe.held.length === 1 : probe.intervals.includes(700), 'actual main startup');

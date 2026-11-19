@@ -17,8 +17,8 @@
   const ocRow={id:SID,sessionId:SID,backend:'opencode',kind:'manager',role:'Manager',manager:true,title:'Manager-Session-300',agent:'manager',
     model:'openai/gpt-6.1',createdAt:'2026-11-04T04:00:00Z',busy:false,directory:'/w/manager-sessions'};
   try{
-    const [viewerHtml,viewerJs,seen]=await Promise.all(['sessions.html','sessions.js','seen-latest.js'].map(read));
-    const [desktop,phone,app,m,...libs]=await Promise.all(['index.html','m.html','app.js','m.js','vendor/marked.umd.js','vendor/purify.min.js',
+    const [viewerHtml, conversationReader, viewerJs, seen]=await Promise.all(['sessions.html', 'conversation-reader.js', 'sessions.js', 'seen-latest.js'].map(read));
+    const [desktop, phone, app, m, ...libs]=await Promise.all(['index.html','m.html','app.js','m.js','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','opencode-manager.js','drafts.js','edit-records.js','note-editor.js','reply.js','manager-order.js','status-toast.js'].map(read));
     async function page(device,backend='claude'){
       document.getElementById('pane')?.remove();const isPhone=device==='phone';
@@ -76,7 +76,7 @@
       const boot=isPhone?m+'\nwindow.page=phoneManager;':app.replace(/main\(\);\s*$/,'')+`\nstate.backend='claude';${backend==='opencode'?'state.ocManagerTarget='+JSON.stringify({...ocTarget,title:ocRow.title})+';':'state.claudeTarget='+JSON.stringify(manager('1'))+';'}wire();window.page={state,drafts:()=>drafts,send,switchDraft,pollReceipts:pollClaudeManager,select:ref=>acceptClaudeTarget(ref,state.targetRevision,()=>true)};`;
       const frame=document.createElement('iframe');frame.id='pane';frame.style.width=isPhone?'390px':'1400px';document.body.append(frame);
       frame.srcdoc=(isPhone?phone:desktop).replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`)
-        .replace('</body>',()=>[mock,...libs,boot].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        .replace('</body>',()=>[mock,...libs,conversationReader,boot].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);const w=frame.contentWindow,d=w.document;
       await until(()=>w.page?.drafts()&&(!isPhone||w.page.state.target),'page startup');
       const store=w.page.drafts(),stage=store.stage;
@@ -92,7 +92,7 @@
         const v=d.getElementById('claude-sessions-frame');v.removeAttribute('data-src');
         const code=viewerJs.replace("if(typeof document!=='undefined' && document.getElementById('sessions-list'))",'if(false)');
         v.srcdoc=viewerHtml.replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`)
-          .replace('</body>',()=>['window.fetch=(...a)=>parent.fetch(...a);Object.defineProperty(window,"localStorage",{value:parent.localStorage});',libs[0],libs[1],libs[2],seen,libs[11],code,'window.viewer=opcClaudeHistory.create();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+          .replace('</body>',()=>['window.fetch=(...a)=>parent.fetch(...a);Object.defineProperty(window,"localStorage",{value:parent.localStorage});',libs[0],libs[1],libs[2],seen,libs[11],conversationReader,code,'window.viewer=opcClaudeHistory.create();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
         await new Promise(r=>v.onload=r);await v.contentWindow.viewer.browse(fx.managers[1],null,null,{readOnly:true});return v.contentWindow.viewer.state.session?.executionId;
       };
       const send=()=>{d.getElementById(isPhone?'m-send':'send-btn').click();};

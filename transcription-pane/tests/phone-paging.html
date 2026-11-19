@@ -11,10 +11,7 @@
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<400;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,marked,purify,markdown,defaults,core,refineSettings,app,reading,refineView,previews,records,seenLatest,highlighter,diffView]=await Promise.all([
-      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','m.js','tool-reading.js','refine-view.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js'].map(read));
+    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuid='33333333-3333-4333-8333-333333333333';
     const A={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
@@ -47,10 +44,17 @@
         else if(url.startsWith('/api/claude/events')){
           if(q.sessionRef!==A.sessionRef||q.scopeRef!==A.scopes[0].scopeRef)throw new Error('wrong conversation');
           // No position: the newest page. fromSeq: from that row. A cursor (forward or delta): on from its position.
-          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,fixture.total-100);
-          const {events,end}=fixture.page(at,q.cursor||q.fromSeq!==undefined?100:fixture.total-at),more=end<fixture.total;
-          data=env({...who,sessionRef:A.sessionRef,scopeRef:A.scopes[0].scopeRef,fileEpoch:'epoch',events,eventUpdates:[],status:'complete',hasMore:more,rowsAhead:more,
-            nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end});
+          // metaTail stays off unless a check turns it on, so the pages above are unchanged. On: a read with no cursor
+          // also carries a metadata continuation (hasMore stays true; rowsAhead says whether rows are ahead). A meta-
+          // cursor page returns no rows. Every cursor is colon-free.
+          const meta=!!(fixture.metaTail&&q.cursor&&q.cursor.startsWith('meta-'));
+          const at=meta?fixture.total:q.cursor?Number(q.cursor.split('-')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,fixture.total-100);
+          const pageOut=fixture.page(at,q.cursor||q.fromSeq!==undefined?100:fixture.total-at);
+          let events=pageOut.events,end=pageOut.end,more=end<fixture.total,hasMore=more,rowsAhead=more,nextCursor=more?'forward-'+end:null;
+          if(meta){events=[];end=Number(q.cursor.split('-')[1]);hasMore=false;rowsAhead=false;nextCursor=null;}
+          else if(fixture.metaTail&&!q.cursor){hasMore=true;rowsAhead=!!more;nextCursor=more?'forward-'+end:'meta-'+end;}
+          data=env({...who,sessionRef:A.sessionRef,scopeRef:A.scopes[0].scopeRef,fileEpoch:'epoch',events,eventUpdates:[],status:'complete',hasMore,rowsAhead,
+            nextCursor,deltaCursor:'delta-'+end});
         }else throw new Error('No real transport permitted: '+url);
         return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
       };
@@ -58,7 +62,7 @@
     phoneFixture.A=A;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
     const chat=()=>api.state.chat,settled=()=>chat()&&!chat().busy&&!chat().paging;
@@ -140,9 +144,9 @@
       reads().slice(before).some(u=>/fromSeq=100\b/.test(u))&&same(resident(),visible(0,199))&&chat().start);
     for(let i=0;i<10&&chat().start;i++)await touchTo(conv.scrollHeight);
     check('scrolling on reaches the newest row: the whole conversation 0–450 on screen, and the view is the live tail again (⤒ First released)',
-      same(resident(),visible(0,450))&&!chat().start&&chat().delta==='delta:451'&&el('first').getAttribute('aria-pressed')==='false');
+      same(resident(),visible(0,450))&&!chat().start&&chat().delta==='delta-451'&&el('first').getAttribute('aria-pressed')==='false');
     phoneFixture.total=453;before=reads().length;await until(()=>resident().at(-1)===452&&settled(),'joined delta');
-    check('the joined view reads on by its delta: new rows arrive at the end',reads().slice(before).some(u=>u.includes('cursor=delta%3A451')));
+    check('the joined view reads on by its delta: new rows arrive at the end',reads().slice(before).some(u=>u.includes('cursor=delta-451')));
 
     // A turn opened from View whose row is loaded (the whole conversation, read down from ⤒ First): scrolled to in place.
     before=reads().length;was=chat();
@@ -163,6 +167,35 @@
     phoneFixture.total=473;await until(()=>resident().at(-1)===472&&settled(),'rows while following');
     check('a tail never scrolled away from keeps its newest 80 prose messages: the rows arriving push the oldest out ['+freshTop+' → '+resident()[0]+']',
       api.state.follow&&chat().keep===null&&resident()[0]>freshTop&&resident().filter(n=>n%10!==4).length===80&&resident().at(-1)===472);
+
+    // CV-148. A host page whose metadata continues (hasMore true) at the newest row, while rowsAhead is false.
+    // Off until here, so the checks above saw the ordinary pages. total is reset so one page down reaches the newest
+    // row; every expectation is computed from it. Stop at that row: one more bottom scroll joins on the old bytes too.
+    phoneFixture.metaTail=true;phoneFixture.limit=100;phoneFixture.total=150;
+    const metaTotal=phoneFixture.total,metaNewest=metaTotal-1,metaFrom=Math.max(0,metaTotal-100);
+    was=chat();before=reads().length;
+    el('managers').children[0].click();
+    await until(()=>chat()!==was&&chat().loaded&&settled()&&!chat().next,'meta-tail cold');
+    record('meta-tail C1: cold open reads the newest page and drains the metadata continuation',
+      same(resident(),visible(metaFrom,metaNewest))&&reads().slice(before).some(u=>u.includes('cursor=meta-'+metaTotal)));
+    el('first').click();
+    await until(()=>chat().start&&chat().loaded&&settled()&&resident()[0]===0,'meta-tail First');
+    for(let i=0;i<6&&resident().at(-1)!==metaNewest;i++)await touchTo(conv.scrollHeight);
+    record('meta-tail C2: the page that brings the newest row makes the First window the live tail ['+
+      JSON.stringify({last:resident().at(-1),start:chat().start,delta:chat().delta,pressed:el('first').getAttribute('aria-pressed')})+']',
+      resident().at(-1)===metaNewest&&!chat().start&&chat().delta==='delta-'+metaTotal&&el('first').getAttribute('aria-pressed')==='false');
+    phoneFixture.total=metaTotal+1;before=reads().length;
+    let metaArrived=false;
+    for(let i=0;i<400;i++){if(resident().at(-1)===metaTotal&&reads().slice(before).some(u=>u.includes('cursor=delta-'))){metaArrived=true;break;}await sleep(5);}
+    record('meta-tail C3: no further scroll, the new row arrives through a cursor=delta- read ['+
+      JSON.stringify({last:resident().at(-1),deltaReads:reads().slice(before).filter(u=>u.includes('cursor=delta-')).length})+']',metaArrived);
+    was=chat();before=reads().length;
+    el('latest').click();el('rounds-latest').click();await sleep(50);
+    for(let i=0;i<80&&!settled();i++)await sleep(5);await sleep(300);
+    const metaLater=reads().slice(before).filter(u=>!u.includes('lean='));
+    record('meta-tail C4: ↓ Latest keeps every loaded row and does not re-read by position ['+
+      JSON.stringify({same:chat()===was,first:resident()[0],last:resident().at(-1),rows:resident().length})+']',
+      chat()===was&&same(resident(),visible(0,phoneFixture.total-1))&&!metaLater.some(u=>!u.includes('cursor=')||u.includes('fromSeq')));
     check('all transports stayed inert and the actual scripts had no uncaught errors ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

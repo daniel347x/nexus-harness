@@ -2,7 +2,8 @@
 // schema-1 page (opencode-conversation-events.json) and an offline U1 route double. No live pane or OpenCode.
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 // The window as shipped (WINDOW_EVENTS 2,000 rows) holds any real conversation whole. These cases drive eviction over
 // its bound at the 200 rows they were written for; a "shipped window" case runs the bytes exactly as shipped.
 const shipped=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
@@ -66,7 +67,7 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,
     replaceChildren(...nodes){for(const n of this.children)n.parentNode=null;this.children=[];this.append(...nodes);}
     replaceWith(node){const p=this.parentNode,i=p.children.indexOf(this);node.remove();p.children[i]=node;node.parentNode=p;this.parentNode=null;}
     remove(){if(this.parentNode){const i=this.parentNode.children.indexOf(this);this.parentNode.children.splice(i,1);this.parentNode=null;}}
-    setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k]??null;}removeAttribute(k){delete this.attributes[k];}
+    setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k]??null;}removeAttribute(k){delete this.attributes[k];}toggleAttribute(name,force){const on=force===undefined?this.getAttribute(name)==null:!!force;on?this.setAttribute(name,''):this.removeAttribute(name);return on;}
     hidePopover(){}matches(){return false;}
     addEventListener(name,listener){if(!this.listeners.has(name))this.listeners.set(name,[]);this.listeners.get(name).push(listener);}
     dispatchEvent(event){for(const listener of this.listeners.get(event.type)||[])listener(event);}
@@ -97,7 +98,7 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,
         else if(url.startsWith('/api/opencode/turns'))data={schemaVersion:1,backend:'opencode',status:'unavailable',id:'x',error:'offline'};
         else throw new Error('unexpected offline request '+url);}
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
-  vm.runInNewContext(shared+'\n'+core+'\n'+reading+'\n'+script.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
+  vm.runInNewContext(__u13Reader+'\n'+shared+'\n'+core+'\n'+reading+'\n'+script.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
   const api=ctx.opcClaudeHistory.create(doc);
   const flush=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
   return {api,ctx,el,requests,messages,timers,parent,origin,box:value=>box=value,advance:(ms=3001)=>time+=ms,now:()=>time,flush,

@@ -648,10 +648,7 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
-    const [html,css,marked,purify,markdown,defaults,core,refineSettings,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars,editRecords,noteEditor,noteCSS,glareCSS,marks]=await Promise.all([
-      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','m.js','tool-reading.js','refine-view.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js','item-stars.js','edit-records.js','note-editor.js','note-editor.css','glare.css','marks.js'].map(read));
+    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, itemStars, editRecords, noteEditor, noteCSS, glareCSS, marks]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'glare.css', 'marks.js'].map(read));
     // ---------------------------------------------------------------- the phone (/m): Managers A (selected) and B
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',ub='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const manager=(uuid,title,created)=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
@@ -706,18 +703,18 @@
         else if(url.startsWith('/api/claude/state'))data=env({...who(m),capabilities:m.capabilities,lifecycle:'live',liveState:{native_session_state:'idle',primary_turn_open:false}});
         else if(url.startsWith('/api/claude/tool-record'))data=env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:'make test',output:'all green',status:'stored',inputFinal:true,inputBytes:9,outputBytes:9});
         else if(url.startsWith('/api/claude/events')){
-          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100);
+          const at=q.cursor?Number(q.cursor.split('-')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100);
           const end=Math.min(E.length,at+100),more=end<E.length;
           const id=pack?pack.who:who(m);
           data=env({...id,sessionRef:id.sessionRef,scopeRef:id.scopeRef,fileEpoch:'epoch',events:E.slice(at,end).map(e=>JSON.parse(JSON.stringify(e))),eventUpdates:[],
-            status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end});
+            status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward-'+end:null,deltaCursor:'delta-'+end});
         }else throw new Error('No real transport permitted: '+url);
         return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
       };
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+glareCSS+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,editRecords,noteEditor,marks,itemStars,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,editRecords,noteEditor,marks,itemStars,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
     const chat=()=>api.shown?.() || (api.state.viewing?api.state.viewing.chat:api.state.chat),settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
@@ -1198,7 +1195,7 @@
     `;
     const desk=document.getElementById('claude-sessions-frame');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,refineSettings,editRecords,noteEditor,itemStars,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,refineSettings,editRecords,noteEditor,itemStars,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),pop=de('stars-pane'),dbigHost=de('item-stars'),rect=n=>n.getBoundingClientRect();

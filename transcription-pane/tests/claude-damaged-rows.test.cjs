@@ -5,7 +5,8 @@
 // and keeps it through a slow or failed read of that same conversation. Desktop (sessions.js) and phone (m.js).
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const {webcrypto}=require('node:crypto');
 const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
@@ -62,7 +63,7 @@ function desktopFixture(srv) {
     insertBefore(x,next){x.remove();x.parentNode=this;this.children.splice(next?this.children.indexOf(next):this.children.length,0,x);}
     replaceChildren(...items){for(const x of this.children)x.parentNode=null;this.children=[];this.append(...items);}
     remove(){if(this.parentNode){const p=this.parentNode;p.children.splice(p.children.indexOf(this),1);this.parentNode=null;}}
-    setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k];}removeAttribute(k){delete this.attributes[k];}addEventListener(n,f){this.listeners[n]=f;}
+    setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k];}removeAttribute(k){delete this.attributes[k];}toggleAttribute(name,force){const on=force===undefined?this.getAttribute(name)==null:!!force;on?this.setAttribute(name,''):this.removeAttribute(name);return on;}addEventListener(n,f){this.listeners[n]=f;}
     hidePopover(){}matches(){return false;}
     get scrollHeight(){return this.id==='history-viewport'?el('history-events').children.length*100:100;}
     getBoundingClientRect(){const top=this.parentNode?.id==='history-events'?this.parentNode.children.indexOf(this)*100-el('history-viewport').scrollTop:0;return {top,bottom:top+100};}
@@ -75,7 +76,7 @@ function desktopFixture(srv) {
     BroadcastChannel:class{postMessage(){}},fetch:async url=>{
       if(url.startsWith('/api/opencode/'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline',sessions:[]}));
       const d=await srv.handle(url);return d.__status?new Response(JSON.stringify(d.body),{status:d.__status}):new Response(JSON.stringify(d));}};
-  vm.runInNewContext(shared+'\n'+core+'\n'+source,context);
+  vm.runInNewContext(__u13Reader+'\n'+shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
   return {api,el};
 }
@@ -215,7 +216,7 @@ function phoneNode(tag,id) {
     insertBefore(x,next){x.parentNode=node;const at=next?node.children.indexOf(next):-1;if(at<0)node.children.push(x);else node.children.splice(at,0,x);node.childElementCount=node.children.length;},
     replaceChildren(...items){node.children=[];node.childElementCount=0;node.append(...items);},
     remove(){const p=node.parentNode;if(p){const at=p.children.indexOf(node);if(at>=0)p.children.splice(at,1);p.childElementCount=p.children.length;node.parentNode=null;}},
-    setAttribute(k,v){node.attributes[k]=String(v);},getAttribute(k){return node.attributes[k] ?? null;},removeAttribute(k){delete node.attributes[k];},
+    setAttribute(k,v){node.attributes[k]=String(v);},getAttribute(k){return node.attributes[k] ?? null;},removeAttribute(k){delete node.attributes[k];},toggleAttribute(name,force){const on=force===undefined?node.getAttribute(name)==null:!!force;on?node.setAttribute(name,''):node.removeAttribute(name);return on;},
     addEventListener(){},removeEventListener(){},dispatchEvent(){},focus(){},blur(){},scrollIntoView(){},closest(){return null;},
     querySelector(selector){return findFirst(node, selector);},querySelectorAll(selector){return findAll(node, selector);},getClientRects(){return [];},getBoundingClientRect(){return {top:0,bottom:0,height:0};}};
   Object.defineProperty(node,'firstChild',{get:()=>node.children[0] || null});
@@ -256,7 +257,7 @@ function phoneFixture() {
       return new Response(JSON.stringify({schemaVersion:1,backend:'claude',status:'unavailable',error:'offline fixture: '+url}),{status:503});}};
   vm.createContext(ctx);
   vm.runInContext('globalThis.window=globalThis;',ctx);
-  vm.runInContext(REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
+  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
   const phone=ctx.__phone;
   const settle=async(n=4)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
   const bindManagerChat=()=>{

@@ -253,6 +253,8 @@ class PhoneRemoteTests(unittest.TestCase):
         class Archive:
             def route(self, path, query):
                 return {'claude': [], 'opencode': [], 'missing': []}
+            def sessions(self, unit=None, keys=None):
+                return {'claude': [], 'opencode': [], 'missing': list(keys or [])}
         self.httpd.history_archive = Archive()
         key = 'item:claude:cc-11111111-2222-4333-8444-555555555555@msg_0123'
         routes = [('/api/item-stars', 'GET', None), ('/api/item-stars?rev=0', 'GET', None),

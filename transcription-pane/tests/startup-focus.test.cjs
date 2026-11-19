@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const {pane, streamResponse, messageEvents} = require('./pane-fixture.cjs');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 function owner(name) {
@@ -25,7 +26,7 @@ function focusFixture() {
     loadSessions() {}, pollWatcher() {}, renderOlderManager() {}, drafts: null,
     olderManagerView: () => ({choice: {kind: 'go'}, info: {sendable: true, id: 'current'}, verdict: {current: '2'}}),
     currentManagerFrame: () => ({open: () => true}), revokeManagerAuthority() {}});
-  vm.runInContext(['windowOverBox', 'main', 'moveToCurrentManager'].map(owner).join('\n'), context);
+  vm.runInContext(__u13Reader+'\n'+['windowOverBox', 'main', 'moveToCurrentManager'].map(owner).join('\n'), context);
   return {document, frame, box, context};
 }
 
@@ -107,7 +108,7 @@ function launchFormFixture() {
     placeNewBox() {}, isClaudeManager: () => false, newManagerStatus() {},
     loadFirstMessages: () => pending.promise.then(() => ({subSession: 'First message'})), claudeRequest: () => pending.promise.then(() => ({})),
     managerOrder: () => ({nextSub: () => ({id: '2-a', parent: '2', name: 'Manager-Session-2-a'}), opening: text => text}), newManagerRuntime() {}});
-  vm.runInContext(['windowOverBox', 'openNewManager', 'openNewSub'].map(owner).join('\n'), context);
+  vm.runInContext(__u13Reader+'\n'+['windowOverBox', 'openNewManager', 'openNewSub'].map(owner).join('\n'), context);
   return {document, nm, context, pending};
 }
 for (const name of ['openNewManager', 'openNewSub']) {

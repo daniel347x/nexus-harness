@@ -314,10 +314,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const {schemaVersion,backend,...fields} = identity(t);
     return new URLSearchParams({...fields,...extra}).toString();
   }
+  function conversationReader() { const api=globalThis.opcConversationReader; if (!api) throw new Error('conversation-reader.js is not loaded'); return api; }
   function envelope(data, t=null, backend='claude') {
-    if (!data || data.schemaVersion !== 1 || data.backend !== backend ||
-        (t && ['targetRef','executionId','generation','uuid'].some(k=>data[k] !== t[k])))
-      throw new Error('Manager response identity/schema mismatch; draft retained');
+    try { conversationReader().normalizePage(data, {backend, ...(t ? {targetRef: t.targetRef, executionId: t.executionId, generation: t.generation} : {})}); }
+    catch (e) { throw Object.assign(new Error('Manager response identity/schema mismatch; draft retained'), {outcome: e.outcome}); }
+    if (t && data.uuid !== t.uuid) throw Object.assign(new Error('Manager response identity/schema mismatch; draft retained'), {outcome: 'changedBinding'});
     return data;
   }
   async function request(url, body, {signal, budget=12000, backend='claude', onTransport}={}) {
@@ -335,9 +336,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       onTransport?.();
       const response = await transport(url,options);
       const data = JSON.parse(await response.text());
-      if (!response.ok) { const e = new Error(data.message || data.error || 'HTTP '+response.status); e.status=response.status; e.code=data.status; throw e; }
+      const classified = conversationReader().classifyTransport(response.status, data && typeof data === 'object' ? data : null);
+      if (!response.ok || classified.outcome === 'changedBinding' || classified.outcome === 'missing') {
+        const e = new Error(data.message || data.error || 'HTTP '+response.status);
+        e.status=classified.httpStatus; e.code=classified.serverStatus; e.httpStatus=classified.httpStatus; e.serverStatus=classified.serverStatus; e.outcome=classified.outcome;
+        throw e;
+      }
       envelope(data,null,backend);
-      if (RESYNC.has(data.status)) { const e = new Error(data.error || data.status); e.code=data.status; throw e; }
       return data;
     } finally { clearTimeout(timer); signal?.removeEventListener('abort',cancel); }
   }
@@ -398,13 +403,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStateThroughGap,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The read-only preflight of a required Send or control: repeats while the host cannot answer (HTTP 502 or an expired read), with no elapsed cutoff, and check throws the moment the text or Manager moves. Polling stays on one fast request; no POST ever comes through here.,
+  //   comment=The read-only preflight of a required Send or control: waits only while conversation-reader classifyGap says the host cannot answer, with no elapsed cutoff, and check throws the moment the text or Manager moves. The wait stays here; no POST ever comes through here.,
   // ]
   async function stateThroughGap(t, check) {
     for (;;) {
       check();
       try { return envelope(await request('/api/claude/state?'+query(t)),t); }
-      catch (e) { if (e.status !== 502 && e.name !== 'AbortError') throw e; }
+      catch (e) { if (!conversationReader().classifyGap(e).wait) throw e; }
       notice('Waiting for the Claude host · nothing sent yet · choosing another Manager cancels this');
       await delay(2000);
     }
@@ -834,7 +839,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       state.nextList=Date.now()+((state.launch?.phase === 'waiting' || state.launch?.runtime === 'opencode') ? 1000 : (claudeError || ocError) ? 2000 : 5000);
     } catch (e) {
       notice('Managers unavailable: '+e.message+' · retrying',true,'list-status');
-      state.nextList=RESYNC.has(e.code) ? 0 : Date.now()+2000;
+      state.nextList=e.outcome === 'changedBinding' ? 0 : Date.now()+2000;
     } finally { state.listBusy=false; }
   }
   // The exact manager state for one ses_ id, or null when the id is not an owned root Manager: the saved-target leg
@@ -1263,7 +1268,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     } catch (e) {
       if (revision !== state.selectionRevision) return;
       state.ocNextState=Date.now()+3000;
-      if (RESYNC.has(e.code)) await resync(e.message);
+      if (e.outcome === 'changedBinding') await resync(e.message);
       else notice('OpenCode Manager state unavailable: '+e.message+' · retrying',true,'state');
     }
   }
@@ -2130,7 +2135,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // The newest message, Following (the rounds pop-up's ↓ Latest). No round's read state changes: rounds passed over
   // stay as Dan marked them (seen-latest.js).
   function phoneLatest() {
-    if (shown()?.start && rebindShown()) { void phoneReadChat(); return; }
+    const chat=shown();
+    // A conversation read to its end has no live tail. Stay on what is loaded; do not rebind or re-read.
+    if (chat?.terminal) { const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck(); return; }
+    if (chat?.start && rebindShown()) { void phoneReadChat(); return; }
     const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck();
   }
   function followCheck() {
@@ -2163,7 +2171,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       } finally { chat.busy=false; }
     } catch (e) {
       if (shown() !== chat) return 0;
-      if (RESYNC.has(e.code)) await resyncChat(chat,e.message);
+      if (e.outcome === 'changedBinding') await resyncChat(chat,e.message);
       else notice((direction < 0 ? 'Earlier' : 'Later')+' messages unavailable: '+e.message+' · scroll again to retry',true,'read-status');
       return 0;
     } finally { chat.paging=false; }
@@ -2174,7 +2182,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const data=await request(chat.reader.events(chat,{fromSeq,...(epoch ? {fileEpoch:epoch} : {})}),undefined,{backend:chat.reader.backend});
     if (shown() !== chat) return null;
     if (!chat.reader.same(chat,data)) throw new Error('Conversation '+(chat.viewer ? '' : 'Manager ')+'identity mismatch');
-    if (epoch && data.fileEpoch !== epoch) { const e=new Error('conversation epoch changed'); e.code='stale-epoch'; throw e; }
+    if (epoch && data.fileEpoch !== epoch) { const e=new Error('conversation epoch changed'); e.code='stale-epoch'; e.outcome='changedBinding'; throw e; }
     if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
     chat.damaged=data.rowsUnreadable===true; paintDamaged(); // the same per-read witness, on a paging read
     return data;
@@ -2220,10 +2228,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (events.length) chat.hi=Math.max(...events.map(e=>e.seq));
     const touched=applyEvents(chat,events);
     keepAnchor(anchor); trackRows(touched,false);
-    if (data.status !== 'indexing' && data.deltaCursor && (!events.length || (data.rowsAhead ?? data.hasMore) === false)) {
-      // The newest row is on screen: from here this is the live tail, read on by its delta, every loaded row kept while
-      // the conversation stays open. The rows that arrive later while he reads above are new to him.
-      Object.assign(chat,{start:false,from:undefined,delta:data.deltaCursor,next:null,seek:false,keep:chat.top});
+    const normalized=conversationReader().normalizePage(data,{backend:chat.reader.backend,sessionRef:chat.sessionRef,scopeRef:chat.scopeRef,epoch:chat.fileEpoch||undefined,page:true,fromSeq:from});
+    if (conversationReader().isTerminalHistory(normalized)) {
+      Object.assign(chat,{start:false,from:undefined,delta:null,next:null,seek:false,terminal:true,keep:chat.top});
+      $('first').setAttribute('aria-pressed','false');
+      followCheck();
+    } else if (data.status !== 'indexing' && normalized.deltaCursor && (!events.length || normalized.coverage.newerKnown === false)) {
+      // The newest-row fact comes from rows ahead (the reader's newerKnown, the server's rowsAhead), never from a
+      // metadata-only continuation, so the page that brings the newest row joins the live tail.
+      Object.assign(chat,{start:false,from:undefined,delta:normalized.deltaCursor,next:null,seek:false,keep:chat.top});
       $('first').setAttribute('aria-pressed','false');
       followCheck();
     }
@@ -2286,7 +2299,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         rows.unshift(...above.events); end=above.from;
         if (has(above.events)) return rows;
       }
-    } catch (e) { if (RESYNC.has(e.code)) throw e; }
+    } catch (e) { if (e.outcome === 'changedBinding') throw e; }
     return [];
   }
   // Writes only when the row actually moved: on iOS even a same-place write is computed from the page's late copy of the
@@ -2636,7 +2649,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if(chat.reader.backend==='opencode')chat.runningCalls=Array.isArray(data.runningCalls)?data.runningCalls:null;
       chat.fileEpoch=data.fileEpoch; chat.sessionRef=data.sessionRef; chat.scopeRef=data.scopeRef;
       if (chat.reader.backend !== 'opencode') chat.targetRef=typeof data.targetRef === 'string' && data.targetRef ? data.targetRef : null; // Read Aloud's context path
-      chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null;
+      const pageFacts=conversationReader().normalizePage(data,{backend:chat.reader.backend,sessionRef:data.sessionRef,scopeRef:data.scopeRef,epoch:data.fileEpoch,page:true});
+      if (conversationReader().isTerminalHistory(pageFacts)) { chat.terminal=true; chat.start=false; chat.delta=null; chat.next=null; }
+      else { chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null; }
       chat.tailChain=fromTail && !!chat.next;
       const scroll=$('conversation'), top=scroll.scrollTop, anchor=!state.follow && !chat.start ? readingAnchor(true) : null;
       const events=earlier.length ? [...earlier,...data.events] : data.events, positions=events.map(e=>e.seq).filter(Number.isSafeInteger);
@@ -2670,7 +2685,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     } catch (e) {
       if (shown() !== chat) return;
       chat.readError=e.message;refreshToolRunning();
-      if (RESYNC.has(e.code)) await resyncChat(chat,e.message);
+      if (e.outcome === 'changedBinding') await resyncChat(chat,e.message);
       // Slow or unanswered (a 5xx, a timed-out request, the network): the messages on screen stay, quietly. A refusal
       // or a page that failed its checks (another execution, missing rows) says why, as before.
       else if ($('messages')?.childElementCount && ((Number.isInteger(e.status) && e.status >= 500) || ['AbortError','TypeError'].includes(e.name)))
@@ -3205,7 +3220,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (record?.releasedAt || state.sending !== flight) return;
       if (!posted) drafts?.mark(id,'failed',note);
       notice(draftWho(id)+note+' · draft kept',true);
-      if (!posted && RESYNC.has(e.code)) await resync(e.message);
+      if (!posted && e.outcome === 'changedBinding') await resync(e.message);
     } finally { if (state.sending === flight) state.sending=false; renderState(); renderJournals(); }
   }
 
@@ -3711,7 +3726,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       tune.next=0;
     } catch (e) {
       if (state.tune === tune) { tune.status='Not submitted: '+e.message+' · nothing changed.'; tune.error=true; }
-      if (RESYNC.has(e.code)) state.nextList=0;
+      if (e.outcome === 'changedBinding') state.nextList=0;
     } finally {
       tune.busy=false; tune.next=0;
       if (state.tune === tune) { renderTune(); void readTune(); }
@@ -3954,7 +3969,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       state.ocControlNext.set(out.operationId,Date.now()+CONTROL_POLL_MS);
     } catch (e) {
       notice('Interrupt not submitted: '+e.message,true);
-      if (RESYNC.has(e.code)) state.nextList=0;
+      if (e.outcome === 'changedBinding') state.nextList=0;
     } finally {
       state.interruptSending=false; renderInterrupt();
       void Promise.all([observeState(),phoneReadChat()]);
@@ -4990,7 +5005,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         rememberContext(t.executionId,data.contextReadout);
       } catch (e) {
         state.contexts.set(t.executionId,{last:state.contexts.get(t.executionId)?.last || null,newest:{state:'unavailable',reason:e.message}});
-        if (RESYNC.has(e.code)) state.nextList=0; // reissued handles arrive with the next Manager list
+        if (e.outcome === 'changedBinding') state.nextList=0; // reissued handles arrive with the next Manager list
       } finally { state.contextBusy.delete(t.executionId); state.contextNext.set(t.executionId,Date.now()+CONTEXT_MS); }
     }));
     await Promise.all(ocContextRows().map(async t=>{

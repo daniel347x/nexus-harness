@@ -6,6 +6,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const {webcrypto}=require('node:crypto');
 const {pane}=require('./pane-fixture.cjs');
 const APP=fs.readFileSync(path.join(__dirname,'../static/app.js'),'utf8');
@@ -162,7 +163,7 @@ test('the unjournaled required POSTs carry no browser timer; journaled Send and 
 function phoneNode(id){
   const node={id:id||'',children:[],dataset:{},attributes:{},style:{setProperty(){},removeProperty(){}},hidden:false,textContent:'',innerHTML:'',value:'',
     classList:{add(){},remove(){},toggle(){},contains(){return false;}},append(){},prepend(){},insertBefore(){},replaceChildren(){},remove(){},
-    setAttribute(){},getAttribute(){return null;},removeAttribute(){},addEventListener(){},removeEventListener(){},dispatchEvent(){},focus(){},blur(){},
+    setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},addEventListener(){},removeEventListener(){},dispatchEvent(){},focus(){},blur(){},
     scrollIntoView(){},closest(){return null;},querySelector(){return null;},querySelectorAll(){return [];},getClientRects(){return [];},
     getBoundingClientRect(){return {top:0,bottom:0,height:0};}};
   return node;
@@ -185,7 +186,7 @@ function phone(){
   vm.createContext(ctx);
   vm.runInContext('globalThis.window=globalThis;',ctx);
   vm.runInContext(SHARED,ctx);
-  vm.runInContext(REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
+  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
   const api=ctx.__phone;
   api.state.target={...row};api.state.selected=row.executionId;
   return {api,el,server,timers,ctx,row};

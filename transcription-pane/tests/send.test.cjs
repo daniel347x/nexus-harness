@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 const start = app.indexOf('async function send(');
 const end = app.indexOf('\n}', start) + 2;
@@ -46,7 +47,7 @@ function pane({ error, busy = false, confirm = () => true, mode = 'follow', sour
     const from = app.indexOf('function '+name+'(');
     assert.ok(from >= 0); return app.slice(from,app.indexOf('\n}',from)+2);
   }).join('\n');
-  vm.createContext(ctx); vm.runInContext(helpers+'\n'+app.slice(start, end), ctx);
+  vm.createContext(ctx); vm.runInContext(__u13Reader+'\n'+helpers+'\n'+app.slice(start, end), ctx);
   return { ctx, box, button, writes, confirmations, statuses, storage, clears: () => draftClears };
 }
 

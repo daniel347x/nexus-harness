@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const { messageEvents, streamResponse, contentText } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
 
@@ -12,7 +13,7 @@ function phoneFixture({hold=false}={}) {
   const requests = [], bodies = [], urls = [];
   const el = id => {
     if (!elements.has(id)) elements.set(id, { value:'', dataset:{}, style:{}, textContent:'', hidden:false,
-      selectionStart:0, selectionEnd:0, classList:{add(){},remove(){}}, setAttribute(name,value){this[name]=String(value);},
+      selectionStart:0, selectionEnd:0, classList:{add(){},remove(){}}, setAttribute(name,value){this[name]=String(value);},toggleAttribute(name,force){const on=force===undefined?this[name]==null:!!force;if(on)this[name]='';else delete this[name];return on;},
       setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;}, querySelector(){return null;},
       replaceChildren(){}, append(){}, addEventListener(){}, removeEventListener(){} });
     return elements.get(id);
@@ -58,7 +59,7 @@ function phoneFixture({hold=false}={}) {
       return new Promise(resolve=>{ releaseProvider=()=>resolve(provider()); });
     }};
   vm.createContext(ctx);
-  vm.runInContext(read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'').replace('rules:{backendOf','test:{readAloudSpec},rules:{backendOf')+'\nthis.phone=phoneManager;',ctx);
+  vm.runInContext(__u13Reader+'\n'+read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'').replace('rules:{backendOf','test:{readAloudSpec},rules:{backendOf')+'\nthis.phone=phoneManager;',ctx);
   ctx.phone.state.target=target;ctx.phone.state.selected=target.executionId;
   const words = () => ({draft:el('m-draft').value, original:el('m-original').value, stored:store.get('pane_m_v1:original')});
   return {ctx,el,store,requests,bodies,urls,pin,target,words,

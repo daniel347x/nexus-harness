@@ -52,9 +52,6 @@
   const HELD_CALL = 'pane_tool_held';
   // Subagent groups Dan folded by hand (session|turn|agent keys, newest last, bounded).
   const GROUPS_CLOSED = 'pane_subagent_groups_closed', GROUPS_CLOSED_MAX = 300;
-  // Refusals that mean "these handles no longer name anything" (a pane-server restart, an evicted or
-  // rebuilt index, a newer generation): the view resyncs in place by position instead of stopping.
-  const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index']);
   // A resync warns only after this long of real failures (or when the conversation is not listed).
   const RESYNC_WARN_MS = 30000;
   // A history read still unanswered after this long says "Catching up" quietly; the rows on screen stay.
@@ -209,7 +206,7 @@
         } else { text=await response.text(); if(bytes(text)>responseLimit)throw new Error('history response limit; not cropped'); }
         if(ctrl.signal.aborted)throw new Error('history request cancelled or timed out');
         const data=JSON.parse(text);
-        if(!response.ok) { const e=new Error(data.error || ('HTTP '+response.status)); e.code=response.status; e.status=data.status; throw e; }
+        if(!response.ok) { const classified=conversationReader().classifyTransport(response.status, data && typeof data==='object' ? data : null); const e=new Error(data.error || ('HTTP '+response.status)); e.code=classified.httpStatus; e.status=classified.serverStatus; e.httpStatus=classified.httpStatus; e.serverStatus=classified.serverStatus; e.outcome=classified.outcome; throw e; }
         return data;
       } finally {clearTimeout(timer);options.signal?.removeEventListener('abort',abort);}
     }
@@ -248,7 +245,19 @@
       return 'context '+tokenCount(tokens)+(window?' / '+tokenCount(window)+' ('+Math.round(100*tokens/window)+'%)':' · window unknown')+at+basis;
     }
     // Inventory, subagent and Claude history pages expect Claude; only an OpenCode conversation page expects OpenCode.
-    function envelope(data,backend='claude') { if(!data || data.schemaVersion!==1 || data.backend!==backend)throw new Error('wrong history schema/backend'); }
+    function conversationReader() { const api=globalThis.opcConversationReader; if(!api)throw new Error('conversation-reader.js is not loaded'); return api; }
+    // Schema and backend only. Page identity, end and gap class live in conversation-reader.js.
+    function envelope(data,backend='claude') { try { conversationReader().normalizePage(data,{backend}); } catch(e) { throw Object.assign(new Error('wrong history schema/backend'),{outcome:e.outcome==='changedBinding'?'unavailable':e.outcome}); } }
+    // Page reads keep the reader's class. A page that claims another backend is a refusal, not a resync.
+    // An identity or epoch mismatch keeps changedBinding, in the notice Dan already had.
+    function readPage(data, expected) {
+      try { return conversationReader().normalizePage(data, expected); }
+      catch (e) {
+        if (expected && expected.backend && data && data.backend !== expected.backend) throw Object.assign(new Error('wrong history schema/backend'), {outcome:'unavailable'});
+        if (e && e.outcome === 'changedBinding' && e.message === 'response identity does not match the open conversation') throw Object.assign(new Error('history identity/FileEpoch changed; reload/reselect'), {outcome:'changedBinding', code:409, status:'stale-epoch'});
+        throw e;
+      }
+    }
     // The registry role: the only role that carries authority (Send, controls, targeting).
     function role(row) { return row.parentUuid && row.role==='subagent' ? 'subagent' : row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
     const ROLE_BADGE=Object.freeze({manager:'Manager',conductor:'Conductor','lead-seat':'Lead seat','quick-worker':'Quick worker',helper:'Helper',worker:'Worker',base:'Base',subagent:'Subagent',history:'History',unknown:'Unknown host role'});
@@ -5050,8 +5059,19 @@
     //   id=opc-pane@resyncHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Resync void handles from fresh host summaries (native history only for the selected stored conversation), match the same identity and verify fromSeq rows from its oldest resident position. Child activity re-delivers, mismatches reload, real failures warn; OpenCode still re-reads that same ses_ and a 📦 History conversation (a 409 stale-epoch: it was archived again) its same key by position with no Claude inventory.,
+    //   comment=Resync void handles by resolveBinding for the open identity first (exact, no list); the sidebar list remains only the fallback when that read is missing or unavailable. Then match the same identity and verify fromSeq rows from the oldest resident position. Child activity re-delivers, mismatches reload, real failures warn; OpenCode still re-reads that same ses_ and a 📦 History conversation its same key by position.,
     // ]
+    async function renewByBinding(was, scopeLabel) {
+      const key=conversationKey(was), api=globalThis.opcConversationReader;
+      if(!key || !api)return null;
+      const projection=archived(was)?'history':isOpenCode(was)?'opencode':was.source==='host'?'host':'native';
+      let answer;
+      try { answer=await api.resolveBinding({projection,sessionKey:key},{scope:scopeLabel || 'main'}); }
+      catch(_) { return null; }
+      if(answer.outcome!=='ok' || !answer.binding?.sessionRef)return null;
+      const scopeRef=answer.binding.scopeRef, scope=(was.scopes || []).find(s=>s.scopeRef===scopeRef) || {label:scopeLabel || 'main',scopeRef};
+      return {...was,sessionRef:answer.binding.sessionRef,scopes:scope.scopeRef?[scope,...(was.scopes || []).filter(s=>s.scopeRef!==scope.scopeRef)]:was.scopes};
+    }
     async function resync() {
       const job=state.resync;
       if(!job || state.resyncBusy || state.reconnecting || Date.now()<job.nextAt)return;
@@ -5064,11 +5084,14 @@
           if(archived(was))row=was; // 📦 History: its handles are its key's; re-read by position, never a list
           else if(isOpenCode(was))row=openCodeSession(was); // never the Claude list, a Manager or a subagents read
           else {
+            row=await renewByBinding(was,scopeLabel);
+            if(!row) {
             const withHistory=!!was && (role(was)==='subagent'?state.childParent?.source:was.source)!=='host';
             const before=state.inventoryAt;await list(withHistory);
             if(state.resync!==job)return;
             if(state.inventoryAt===before)return retryResync(job,'the session list could not be read',false,true);
             row=await sameSession(was);
+            }
           }
           if(state.resync!==job)return;
           if(!row)return retryResync(job,sessionName(was)+' is no longer listed',true);
@@ -6439,9 +6462,8 @@
       try {
         // OpenCode and 📦 History conversations have one linear scope and are never a target: no leaf, branches or child activity.
         const oc=isOpenCode(state.session),hist=archived(state.session),flat=oc || hist;
-        const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return 0;envelope(data,hist?'history':oc?'opencode':'claude');
-        if(data.sessionRef!==state.session.sessionRef || data.scopeRef!==state.scope.scopeRef || !ref(data.fileEpoch) || (oc && data.source!=='opencode') || (hist && data.source!=='history') ||
-          (state.epoch && data.fileEpoch!==state.epoch) || !Array.isArray(data.events) || data.events.length>100 || (data.hasMore&&!ref(data.nextCursor)))throw Object.assign(new Error('history identity/FileEpoch changed; reload/reselect'),{code:409,status:'stale-epoch'});
+        const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return 0;
+        const normalized=readPage(data,{backend:hist?'history':oc?'opencode':'claude',source:hist?'history':oc?'opencode':undefined,sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,epoch:state.epoch||undefined,page:true,fromSeq:cursor&&typeof cursor==='object'?cursor.fromSeq:undefined});
         if(resyncing) {
           // The restarted server rebuilds its index from the start: wait (each read drains more of
           // it) until it stands, so no row on screen is compared with a half-built copy.
@@ -6494,8 +6516,8 @@
           state.indexingContinuation=null;
         } else if(mode!=='older') {
           // Earlier pages leave the forward cursors as they were: they still continue the newest row.
-          state.next=checkpoint.next;state.rowsAhead=typeof data.rowsAhead==='boolean'?data.rowsAhead:null;
-          state.delta=data.deltaCursor;state.indexingContinuation=data.indexingContinuation ?? null;
+          state.next=normalized.coverage.atEnd?null:normalized.forwardCursor;state.rowsAhead=typeof data.rowsAhead==='boolean'?data.rowsAhead:null;
+          state.delta=normalized.deltaCursor;state.indexingContinuation=normalized.metadataContinuation;
         }
         state.failures=0;state.nextPoll=state.indexingContinuation?0:readStartedAt+pollDelay();
         if(state.catchingUp){state.catchingUp=null;edge();ribbon();} // caught up: the note clears by itself
@@ -6509,7 +6531,7 @@
         state.readError=e;
         // Void handles (a pane-server restart, an evicted index, a newer generation) start a resync
         // in place; the rows on screen stay and nothing is marked stale unless that really fails.
-        const restart=!resyncing && e.code===409 && RESYNC.has(e.status);
+        const restart=!resyncing && e.outcome==='changedBinding';
         if(resyncing || restart) {
           if(restart)startResync(e.message);
           if(!e.resyncWait)message('history-status','Reconnecting: the server no longer knows this view’s handles ('+e.message+'; a pane-server restart, or its index was rebuilt) · the rows on screen stay and are checked again; nothing is lost',false);

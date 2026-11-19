@@ -6,8 +6,7 @@
   const results=[],check=(name,ok)=>{results.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,js,css,readAloudCss,refineDefaults,refineCore,refineSettings,readAloud]=await Promise.all(
-      ['sessions.html','sessions.js','sessions.css','read-aloud.css','refine-defaults.js','refine-core.js','refine-settings.js','read-aloud.js'].map(read));
+    const [html, conversationReader, js, css, readAloudCss, refineDefaults, refineCore, refineSettings, readAloud]=await Promise.all(['sessions.html', 'conversation-reader.js', 'sessions.js', 'sessions.css', 'read-aloud.css', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'read-aloud.js'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
     const reading=await read('tool-reading.js'); // sessions.html loads it too: tool rows' and glances' call times
@@ -87,7 +86,7 @@
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     const markup=html.replace(/<link[^>]+>/g,'<style>'+css+'\n'+readAloudCss+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-       .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(marksShim)}<\/script><script>window.fetch=legacyMarks(window.fetch);<\/script><script>${safe(marks)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(reading)}<\/script><script>${safe(quotaHalt)}<\/script><script>${safe(managerOrder)}<\/script><script>${safe(refineDefaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(readAloud)}<\/script><script>const actualPreview=opcToolPreview;window.opcToolPreview={...actualPreview,preview:(...args)=>{fixture.previewCalls++;return actualPreview.preview(...args);}};<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+       .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(marksShim)}<\/script><script>window.fetch=legacyMarks(window.fetch);<\/script><script>${safe(marks)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(reading)}<\/script><script>${safe(quotaHalt)}<\/script><script>${safe(managerOrder)}<\/script><script>${safe(refineDefaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(readAloud)}<\/script><script>const actualPreview=opcToolPreview;window.opcToolPreview={...actualPreview,preview:(...args)=>{fixture.previewCalls++;return actualPreview.preview(...args);}};<\/script><script>${safe(conversationReader)}<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     const frame=document.getElementById('history');frame.srcdoc=markup;await new Promise(r=>frame.onload=r);await sleep(100);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id),api=w.fixture.api;
     // The unwindowed Manager-family lane (role=Manager summaries and the OpenCode program inventory) is not a

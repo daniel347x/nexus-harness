@@ -8,7 +8,8 @@
 // sidebar/caption surface this change needs).
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const source=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
@@ -35,7 +36,7 @@ function fixture(transport,{sidebarOnly=false}={}) {
     insertBefore(x,next){x.remove();x.parentNode=this;this.children.splice(next?this.children.indexOf(next):this.children.length,0,x);}
     replaceChildren(...items){for(const x of this.children)x.parentNode=null;this.children=[];this.append(...items);}
     remove(){if(this.parentNode){const p=this.parentNode;p.children.splice(p.children.indexOf(this),1);this.parentNode=null;}}
-    setAttribute(k,v){this.attributes[k]=v;}
+    setAttribute(k,v){this.attributes[k]=v;}toggleAttribute(name,force){const on=force===undefined?this.getAttribute(name)==null:!!force;on?this.setAttribute(name,''):this.removeAttribute(name);return on;}
     hidePopover(){}matches(){return false;}
     removeAttribute(k){delete this.attributes[k];}
     getAttribute(k){return Object.hasOwn(this.attributes,k)?this.attributes[k]:null;}
@@ -79,7 +80,7 @@ function fixture(transport,{sidebarOnly=false}={}) {
       }
       throw new Error('No live network: '+url);
     }};
-  vm.runInNewContext(shared+'\n'+core+'\n'+source,context);
+  vm.runInNewContext(__u13Reader+'\n'+shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
   const flush=async(times=4)=>{for(let i=0;i<times;i++)await new Promise(r=>setImmediate(r));};
   return {api,doc,el,requests,flush,caption:()=>el(CAPTION)};

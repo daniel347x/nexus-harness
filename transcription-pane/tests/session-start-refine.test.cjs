@@ -5,6 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const {pane} = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static/' + name), 'utf8');
 const ORDER = read('manager-order.js'), RECORDS = read('edit-records.js'), DRAFTS = read('drafts.js'), DEFAULTS = read('refine-defaults.js'), CORE = read('refine-core.js'), SETTINGS = read('refine-settings.js');
@@ -140,7 +141,7 @@ test('desktop ＋: paragraphs go after the first message and their box empties o
 function phone() {
   const elements = new Map(), node = () => ({children:[],dataset:{},style:{setProperty(){},removeProperty(){}},hidden:false,textContent:'',value:'',disabled:false,selectionStart:0,selectionEnd:0,
     classList:{add(){},remove(){},toggle(){},contains(){return false;}},append(...n){this.children.push(...n);},replaceChildren(...n){this.children=n;},remove(){},
-    setAttribute(){},getAttribute(){return null;},removeAttribute(){},addEventListener(){},removeEventListener(){},focus(){},blur(){},
+    setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},addEventListener(){},removeEventListener(){},focus(){},blur(){},
     setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;},scrollIntoView(){},closest(){return null;},querySelector(){return null;},querySelectorAll(){return [];},
     getClientRects(){return [];},getBoundingClientRect(){return {top:0,bottom:0,height:0};}});
   const el = id => { if (!elements.has(id)) elements.set(id, node()); return elements.get(id); };
@@ -161,7 +162,7 @@ function phone() {
   ctx.opcRefineCore = {...ctx.opcRefineCore, callWithRetry: async options => { calls.push(options); if (ctx.failNext) throw new Error('fixture provider down'); return {text:'Check the overnight test run.',cache:null}; }};
   const source = read('m.js').replace(/\nphoneManager\.start\(\);\s*$/, '\n')
     .replace('rules:{backendOf', 'test:{refineAdded:phoneRefineAdded,refineAddedAndSend:phoneRefineAddedAndSend,swapAdded,launchNewBox:phoneLaunchNewBox},rules:{backendOf');
-  vm.runInContext(source + '\nglobalThis.api=phoneManager;', ctx);
+  vm.runInContext(__u13Reader + '\n' + source + '\nglobalThis.api=phoneManager;', ctx);
   const api = ctx.api; api.drafts().load();
   el('m-new-runtime').value = 'claude'; el('m-new-model').value = 'claude-opus-5-5'; el('m-new-effort').value = 'xhigh';
   return {ctx, api, el, calls, launches};
@@ -214,7 +215,7 @@ const CLAUDE = {source:'host', role:'Manager', scope:'main', uuid:OLD, execution
 function phonePinned({eventsMode = () => 'match', hold = false, holdSecond = false, noContext = false, opencode = false} = {}) {
   const elements = new Map(), node = () => ({children:[],dataset:{},style:{setProperty(){},removeProperty(){}},hidden:false,textContent:'',value:'',disabled:false,selectionStart:0,selectionEnd:0,
     classList:{add(){},remove(){},toggle(){},contains(){return false;}},append(...n){this.children.push(...n);},replaceChildren(...n){this.children=n;},remove(){},
-    setAttribute(){},getAttribute(){return null;},removeAttribute(){},addEventListener(){},removeEventListener(){},focus(){},blur(){},
+    setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},addEventListener(){},removeEventListener(){},focus(){},blur(){},
     setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;},scrollIntoView(){},closest(){return null;},querySelector(){return null;},querySelectorAll(){return [];},
     getClientRects(){return [];},getBoundingClientRect(){return {top:0,bottom:0,height:0};}});
   const el = id => { if (!elements.has(id)) elements.set(id, node()); return elements.get(id); };
@@ -257,7 +258,7 @@ function phonePinned({eventsMode = () => 'match', hold = false, holdSecond = fal
     return new Promise(resolve => { release = () => resolve({text:'Check the overnight test run.',cache:null}); }); }};
   const source = read('m.js').replace(/\nphoneManager\.start\(\);\s*$/, '\n')
     .replace('rules:{backendOf', 'test:{refineAdded:phoneRefineAdded,refineAddedAndSend:phoneRefineAddedAndSend,swapAdded,launchNewBox:phoneLaunchNewBox},rules:{backendOf');
-  vm.runInContext(source + '\nglobalThis.api=phoneManager;', ctx);
+  vm.runInContext(__u13Reader + '\n' + source + '\nglobalThis.api=phoneManager;', ctx);
   const api = ctx.api; api.drafts().load();
   el('m-new-runtime').value = 'claude'; el('m-new-model').value = 'claude-opus-5-5'; el('m-new-effort').value = 'xhigh';
   if (opencode) {

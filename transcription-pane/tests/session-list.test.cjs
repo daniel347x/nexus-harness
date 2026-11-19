@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 const start = app.indexOf('async function loadSessions() {');
@@ -32,7 +33,7 @@ function pane(responses) {
     renderSelect: () => {},
   };
   vm.createContext(context);
-  vm.runInContext(source, context);
+  vm.runInContext(__u13Reader+'\n'+source, context);
   return { context, banner };
 }
 

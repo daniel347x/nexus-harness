@@ -17,7 +17,7 @@
   const SHOT=new URLSearchParams(location.search).get('shot'),shot=name=>{if(SHOT===name)throw Object.assign(new Error('stopped for the '+name+' screenshot'),{shot:true});};
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html, app, defaults, refineCore, refineSettings, refineView, historyHTML, historyJS, historyCSS, itemStars]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','sessions.html','sessions.js','sessions.css','item-stars.js'].map(read));
+    const [html, conversationReader, app, defaults, refineCore, refineSettings, refineView, historyHTML, historyJS, historyCSS, itemStars]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'sessions.html', 'sessions.js', 'sessions.css', 'item-stars.js'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32);
@@ -62,9 +62,9 @@
       Object.defineProperty(vf,'src',{configurable:true,get:()=>src||'',set:go});
       const get=vf.getAttribute.bind(vf),set=vf.setAttribute.bind(vf);vf.getAttribute=n=>n==='src'?src:get(n);vf.setAttribute=(n,v)=>n==='src'?go(v):set(n,v);})();`;
     const editorMarkup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(viewDouble('editor'))}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(refineView)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,desktopOpenInView,wire,initializeTargetState};wire();initializeTargetState();')}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(viewDouble('editor'))}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(refineView)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,desktopOpenInView,wire,initializeTargetState};wire();initializeTargetState();')}<\/script></body>`);
     const viewerMarkup=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(viewDouble('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(itemStars)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(viewDouble('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(itemStars)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     const frame=document.getElementById('pane');
     let w,d,inner,hw,hd;
     const el=id=>d.getElementById(id),he=id=>hd.getElementById(id),aside=()=>hd.querySelector('main > aside'),hmain=()=>hd.querySelector('main');

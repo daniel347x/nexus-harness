@@ -6,7 +6,8 @@
 // The fix keeps one contiguous run of rows (server positions, end-only trimming) and never ends silently.
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 // The window as shipped (WINDOW_EVENTS 2,000 rows) holds any real conversation whole; the island and the end-only trim
 // are driven over its bound at the 200 rows these cases were written for.
 const shipped=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
@@ -65,7 +66,7 @@ function fixture(srv) {
     insertBefore(x,next){x.remove();x.parentNode=this;this.children.splice(next?this.children.indexOf(next):this.children.length,0,x);}
     replaceChildren(...items){for(const x of this.children)x.parentNode=null;this.children=[];this.append(...items);}
     remove(){if(this.parentNode){const p=this.parentNode;p.children.splice(p.children.indexOf(this),1);this.parentNode=null;}}
-    setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k];}removeAttribute(k){delete this.attributes[k];}addEventListener(n,f){this.listeners[n]=f;}
+    setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k];}removeAttribute(k){delete this.attributes[k];}toggleAttribute(name,force){const on=force===undefined?this.getAttribute(name)==null:!!force;on?this.setAttribute(name,''):this.removeAttribute(name);return on;}addEventListener(n,f){this.listeners[n]=f;}
     hidePopover(){}matches(){return false;}
     get scrollHeight(){return this.id==='history-viewport'?el('history-events').children.length*100:100;}
     getBoundingClientRect(){const top=this.parentNode?.id==='history-events'?this.parentNode.children.indexOf(this)*100-el('history-viewport').scrollTop:0;return {top,bottom:top+100};}
@@ -77,7 +78,7 @@ function fixture(srv) {
     BroadcastChannel:class{postMessage(){}},fetch:async url=>{
       if(url.startsWith('/api/opencode/'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline',sessions:[]}));
       const d=await srv.handle(url);return d.__status?new Response(JSON.stringify(d.body),{status:d.__status}):new Response(JSON.stringify(d));}};
-  vm.runInNewContext(shared+'\n'+core+'\n'+source,context);
+  vm.runInNewContext(__u13Reader+'\n'+shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
   const tick=async(n=1)=>{for(let i=0;i<n;i++){clock+=700;await api.poll();await new Promise(r=>setImmediate(r));}};
   return {api,el,doc,tick,now:()=>clock};

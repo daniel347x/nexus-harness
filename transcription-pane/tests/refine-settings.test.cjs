@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 
 const staticDir = path.join(__dirname, '..', 'static');
 const sources = ['refine-defaults.js', 'refine-core.js', 'refine-settings.js']
@@ -251,7 +252,7 @@ test('U32 G3: desktop main, phone main, note/Reply and Read Aloud send the same 
   const phoneStore = new Map(Object.entries(saved));
   const phoneEl = new Map();
   const phoneCtx = { TextEncoder, TextDecoder, AbortController, DOMException, URLSearchParams, crypto: require('node:crypto').webcrypto,
-    document: { getElementById: (id) => { if (!phoneEl.has(id)) phoneEl.set(id, { value: '', dataset: {}, style: {}, textContent: '', selectionStart: 0, selectionEnd: 0, classList: { add() {}, remove() {} }, setAttribute(name, value) { this[name] = String(value); }, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; } }); return phoneEl.get(id); } },
+    document: { getElementById: (id) => { if (!phoneEl.has(id)) phoneEl.set(id, { value: '', dataset: {}, style: {}, textContent: '', selectionStart: 0, selectionEnd: 0, classList: { add() {}, remove() {} }, setAttribute(name, value) { this[name] = String(value); }, toggleAttribute(name, force) { const on = force === undefined ? this[name] == null : !!force; if (on) this[name] = ''; else delete this[name]; return on; }, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; } }); return phoneEl.get(id); } },
     window: { matchMedia: () => ({ matches: true }) },
     localStorage: { getItem: (k) => phoneStore.get(k) ?? null, setItem: (k, v) => phoneStore.set(k, v) },
     setTimeout: () => 1, clearTimeout() {}, setInterval() { throw new Error('phone provider has no deadline'); },
@@ -263,7 +264,7 @@ test('U32 G3: desktop main, phone main, note/Reply and Read Aloud send the same 
       throw new Error('unexpected phone fetch ' + url);
     } };
   vm.createContext(phoneCtx);
-  vm.runInContext(readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + readSource('refine-settings.js')
+  vm.runInContext(__u13Reader+'\n'+readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + readSource('refine-settings.js')
     + '\n' + readSource('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', phoneCtx);
   const phoneSettings = vm.runInContext('opcRefineResolver.resolveRefineSettings(resolverStorageLike(), "m")', Object.assign(phoneCtx, {
     resolverStorageLike: () => ({ getItem: (k) => phoneCtx.localStorage.getItem(k) }) }));

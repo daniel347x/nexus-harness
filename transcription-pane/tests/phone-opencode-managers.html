@@ -15,7 +15,7 @@
       read('tool-preview-core.js',shared),read('tool-record-text.js',shared),read('seen-latest.js'),read('vendor/highlight.min.js'),
       read('diff-view.js'),read('diff-view.css'),read('status-toast.css'),read('status-toast.js'),read('quota-halt.js'),
       read('account-switch.js'),read('account-switch.css'),read('teams-break.css'),read('glare.css'),read('opencode-manager.js'),read('teams-break.js'),read('handle-links.js'),read('manager-order.js')]);
-    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const reader=await read('conversation-reader.js'),safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const [recordsJS,draftsJS,draftsCSS]=await Promise.all(['edit-records.js','drafts.js','drafts.css'].map(name=>read(name)));
     const [pickerJS,marksJS,pickerCSS]=await Promise.all(['model-picker.js','marks.js','model-picker.css'].map(name=>read(name)));
     const SID_A='ses_'+'a'.repeat(12)+'A'.repeat(14), SID_B='ses_'+'b'.repeat(12)+'B'.repeat(14),
@@ -249,7 +249,7 @@
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+pickerCSS+'</style><style>'+accountsCSS+'</style><style>'+teamsCss+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+glareCss+'</style>'+(withDrafts?'<style>'+draftsCSS+'</style>':'')+'</head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'')
-        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,marksJS,pickerJS,accountsJS,teamsJs,handleLinks,...(withDrafts?[recordsJS,draftsJS]:[]),app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,marksJS,pickerJS,accountsJS,teamsJs,handleLinks,...(withDrafts?[recordsJS,draftsJS]:[]),reader,app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);
       w=frame.contentWindow;d=w.document;api=phoneOcFixture.api;
       await until(()=>api&&!api.state.listBusy&&!api.state.pollBusy,'phone start');

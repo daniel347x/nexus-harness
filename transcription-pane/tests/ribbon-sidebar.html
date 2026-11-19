@@ -7,7 +7,7 @@
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
     const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
-    const [desktop,phone,css,phoneCss,glareCss,js,order]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css','glare.css','sessions.js','manager-order.js'].map(read));
+    const [desktop, phone, css, phoneCss, glareCss, conversationReader, js, order]=await Promise.all(['sessions.html', 'm-programs.html', 'sessions.css', 'm-programs.css', 'glare.css', 'conversation-reader.js', 'sessions.js', 'manager-order.js'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const core=await (await fetch(new URL('tool-preview-core.js',sharedBase))).text();
      const errors=[],calls=[],copies=[];window.ribbonFixture={errors,calls,copies};
@@ -51,7 +51,7 @@
       const frame=document.getElementById(id),ready=new Promise(r=>frame.onload=r);
       frame.srcdoc=markup.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
         .replace('</head>',()=>'<style>'+css+'\n'+extra+'</style></head>')
-        .replace('</body>',()=>[mock,core,order,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
+        .replace('</body>',()=>[mock,core,order,conversationReader,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
           'window.api=opcClaudeHistory.create(document);api.state.inventory=rows.claude;api.state.inventoryAt=Date.now();api.state.oc={rows:rows.oc,status:"complete",observedAt:Date.now()};api.inventory();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(30);return {w:frame.contentWindow,d:frame.contentDocument,api:frame.contentWindow.api,rows:frame.contentWindow.rows};
     }

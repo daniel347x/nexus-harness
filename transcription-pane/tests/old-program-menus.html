@@ -10,8 +10,7 @@
     for(let i=0;i<400&&window.mouseApplied!==token;i++)await sleep(10);if(window.mouseApplied!==token)throw Error('mouse driver: '+action);};
   try{
     const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
-    const [desktop,phone,css,phoneCss,js,order,marks,shim,handles]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css',
-      'sessions.js','manager-order.js','marks.js','../tests/marks-legacy-shim.js','handle-links.js'].map(read));
+    const [desktop, phone, css, phoneCss, conversationReader, js, order, marks, shim, handles]=await Promise.all(['sessions.html', 'm-programs.html', 'sessions.css', 'm-programs.css', 'conversation-reader.js', 'sessions.js', 'manager-order.js', 'marks.js', '../tests/marks-legacy-shim.js', 'handle-links.js'].map(read));
     // The nominated roots/cards were read diagnostically on 2026-11-05: both have local cards, Result done and nonempty
     // Owed, neither resumed or sealed. 7V8GA1 is full after promotion; UYY1V2 remains quick. No program instructions or
     // conversation bodies are copied. These are the actual displayed titles, with synthetic identities/row clocks.
@@ -56,7 +55,7 @@
       frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
         .replace('</head>',()=>'<style>'+css+(mobile?phoneCss:'')+'</style></head>')
         .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',order,marks,
-          js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
+          conversationReader,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
           'window.api=opcClaudeHistory.create(document);api.state.inventory=rows;api.state.inventoryAt=Date.now();api.state.listWindowDays=7;api.state.oc={rows:[],status:"complete",observedAt:Date.now()};api.inventory();',handles].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(80);const w=frame.contentWindow,d=frame.contentDocument,api=w.api,prefix=mobile?'phone':'desktop';
       await api.loadStars();await api.loadProgramCards();api.inventory(true);

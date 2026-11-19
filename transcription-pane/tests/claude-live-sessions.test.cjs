@@ -1,6 +1,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 // The window as shipped (WINDOW_EVENTS 2,000 rows) holds any real conversation whole; bounded eviction is driven over its
 // bound at the 200 rows these cases were written for.
 const shipped=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
@@ -33,7 +34,7 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
     insertBefore(x,next){x.remove();x.parentNode=this;this.children.splice(next?this.children.indexOf(next):this.children.length,0,x);}
     replaceChildren(...items){for(const x of this.children)x.parentNode=null;this.children=[];this.append(...items);}
     remove(){if(this.parentNode){const p=this.parentNode;p.children.splice(p.children.indexOf(this),1);this.parentNode=null;}}
-    setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k];}removeAttribute(k){delete this.attributes[k];}
+    setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k];}removeAttribute(k){delete this.attributes[k];}toggleAttribute(name,force){const on=force===undefined?this.getAttribute(name)==null:!!force;on?this.setAttribute(name,''):this.removeAttribute(name);return on;}
     hidePopover(){}matches(){return false;}
     addEventListener(){}removeEventListener(){}focus(){}scrollIntoView(){}
     get scrollHeight(){return this.id==='history-viewport' ? el('history-events').children.length*100 : 100;}
@@ -65,7 +66,7 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
     if(data===undefined){if(url.startsWith('/api/claude/sessions'))data=env({sessions:[host],status:'complete',hasMore:false});else if(url.startsWith('/api/claude/turns'))data=env({uuid:new URLSearchParams(url.split('?')[1]).get('uuid'),turnFacts:null});else if(url.startsWith('/api/claude/events'))data=page([tool(1)]);else if(url==='/api/claude/inspect'){mail=env({epoch:'mail',revision:mail.revision+1,selection:JSON.parse(opts.body)});data=mail;}else if(url==='/api/tool-selection')data=mail;else throw new Error('No live network: '+url);}
     return data instanceof Response?data:new Response(JSON.stringify(data));
   }};
-  vm.runInNewContext(shared+'\n'+core+'\n'+shimSource+'\nglobalThis.fetch=legacyMarks(globalThis.fetch);\n'+marksSource+'\n'+source,context);
+  vm.runInNewContext(__u13Reader+'\n'+shared+'\n'+core+'\n'+shimSource+'\nglobalThis.fetch=legacyMarks(globalThis.fetch);\n'+marksSource+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
   // Legacy inner-tree cases start in an already-browsing pane, not at its cold-load boundary.
   // Treat their directly supplied fixture keys as initialized; Programs return cases opt into

@@ -10,7 +10,7 @@
   const contentText=content=>typeof content==='string'?content:content.map(part=>part.text).join('');
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html, app, defaults, refineCore, refineSettings, inspector, accountsJS, gptAccountsJS]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','tool-inspector.js','account-switch.js','chatgpt-accounts.js'].map(read));
+    const [html, conversationReader, app, defaults, refineCore, refineSettings, inspector, accountsJS, gptAccountsJS]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'tool-inspector.js', 'account-switch.js', 'chatgpt-accounts.js'].map(read));
     const reading=await read('tool-reading.js');
     const shared=await(await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-record-text.js',base))).text();
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),ref=c=>c.repeat(32),env=x=>({schemaVersion:1,backend:'claude',...x});
@@ -113,7 +113,7 @@
     async function mount(){
       const ready=new Promise(r=>frame.onload=r);
       frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-        .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(accountsJS)}<\/script><script>${safe(gptAccountsJS)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,wire,refine,send,sendClaude,pollClaudeManager,controlClaude,initializeClaudeJournal,renderClaudeManager,renderTarget,acceptClaudeTarget,initializeTargetState,invalidateTarget,draftChanged,saveDraft,readOriginals,setBackend};wire();initializeClaudeJournal();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
+        .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(accountsJS)}<\/script><script>${safe(gptAccountsJS)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,wire,refine,send,sendClaude,pollClaudeManager,controlClaude,initializeClaudeJournal,renderClaudeManager,renderTarget,acceptClaudeTarget,initializeTargetState,invalidateTarget,draftChanged,saveDraft,readOriginals,setBackend};wire();initializeClaudeJournal();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
       await ready;await sleep(30);w=frame.contentWindow;d=w.document;api=w.fixture.api;el=id=>d.getElementById(id);box=el('transcript');
       if(!api)throw new Error('Manager functions are not present yet: '+w.fixture.errors.join('; '));
     }

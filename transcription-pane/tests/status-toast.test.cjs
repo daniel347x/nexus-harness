@@ -1,7 +1,8 @@
 // Focused, deterministic DOM/timer tests for the real status controller; no browser, server or transport.
 // Since 2026-11-18 (Dan: "there's never been a pop-up that's been useful") no note pops up, on either page.
 const {test}=require('node:test'),assert=require('node:assert/strict');
-const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const source=fs.readFileSync(path.join(__dirname,'../static/status-toast.js'),'utf8');
 function fixture(phone=true) {
   const observers=[],ids=new Map(),timers=new Map(),frames=[]; let now=0,serial=0;
@@ -123,7 +124,7 @@ test('the costly-thinking reminder is logged with its line on either page, and p
     const f=fixture(page==='phone'),entries=f.entries;
     const element=(tag,text,cls)=>{const n=f.doc.createElement(tag);n.textContent=text;n.className=cls;return n;};
     const ctx={opcRefineCore:{thinkingReminder:level=>reminders[level] || ''},$:()=>f.status,document:f.doc,element};
-    vm.runInNewContext(fn,ctx);
+    vm.runInNewContext(__u13Reader+'\n'+fn,ctx);
     const remind=level=>{ctx.remindThinking(level);f.capture();};
     f.status.dataset.toast='quiet';f.set('Refined. Full original is in Last original. Sending…');remind('max');
     assert.equal(f.status.dataset.toast,'quiet');assert.match(f.status.textContent,/Sending….*Reminder: you are currently set to max$/);
@@ -153,7 +154,7 @@ test('fitDraft: phone ignores scrollHeight, tablet preserves autosizing, maximiz
   const fn=m.slice(m.indexOf('  function fitDraft() {'),m.indexOf('  function retainOriginal('));
   const box={style:{height:'900px'},scrollHeight:2000},scroll={scrollTop:12,scrollHeight:3000};let fits=0;
   const ctx={state:{follow:true,maximized:null},compactDraft:{matches:true},$:id=>id==='draft'?box:scroll,thumbStrip:{fit(){fits++;}}};
-  vm.runInNewContext(fn+'\nfitDraft();',ctx);assert.equal(box.style.height,'');assert.equal(scroll.scrollTop,3000);assert.equal(fits,1);
+  vm.runInNewContext(__u13Reader+'\n'+fn+'\nfitDraft();',ctx);assert.equal(box.style.height,'');assert.equal(scroll.scrollTop,3000);assert.equal(fits,1);
   ctx.compactDraft.matches=false;ctx.state.follow=false;scroll.scrollTop=123;ctx.fitDraft();assert.equal(box.style.height,'2002px');assert.equal(scroll.scrollTop,123);
   ctx.state.maximized='draft';ctx.fitDraft();assert.equal(box.style.height,'');assert.equal(fits,2);
   assert.match(m,/matchMedia\('\(max-width: 499px\), \(max-height: 499px\)'\)/);

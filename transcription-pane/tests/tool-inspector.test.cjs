@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const source = fs.readFileSync(path.join(__dirname, '../static/tool-inspector.js'), 'utf8');
 const readingSource = fs.readFileSync(path.join(__dirname, '../static/tool-reading.js'), 'utf8');
 const shared = fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'), 'utf8');
@@ -556,7 +557,7 @@ test('global Send and Refine shortcuts are blocked only while inspector/divider 
   const start = app.indexOf("  document.addEventListener('keydown', (e) => {");
   const end = app.indexOf('\n  });', start) + 6;
   let handler, sends = 0, refines = 0;
-  vm.runInNewContext(app.slice(start, end), { document: { addEventListener: (_, f) => { handler = f; } },
+  vm.runInNewContext(__u13Reader+'\n'+app.slice(start, end), { document: { addEventListener: (_, f) => { handler = f; } },
     send: () => sends++, refine: () => refines++ });
   const keys = [{ key: 'Enter', ctrlKey: true }, { key: 'Enter', ctrlKey: true, altKey: true, shiftKey: true },
     { key: 'F11', shiftKey: true }, { key: 'F4' }, { key: 'r', altKey: true }];

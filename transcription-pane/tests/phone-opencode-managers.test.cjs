@@ -6,6 +6,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const {createHash, webcrypto}=require('node:crypto');
 
 const SHARED=fs.readFileSync(path.join(__dirname,'../static/opencode-manager.js'),'utf8');
@@ -270,7 +271,7 @@ function phoneRules(server,{storage=new Storage(),dom=false,ownership=false,draf
   const ctx={console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,crypto:webcrypto,
     localStorage:storage,fetch,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){}};
   const element=()=>({value:'',textContent:'',children:[],style:{setProperty(){}},dataset:{},classList:{toggle(){},add(){},remove(){}},
-    append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this.children=nodes;},setAttribute(){},
+    append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this.children=nodes;},setAttribute(){},toggleAttribute(){},
     addEventListener(name,fn){this['on'+name]=fn;},querySelector(){return null;},querySelectorAll(){return [];},setSelectionRange(){},
     scrollHeight:100,clientHeight:100,getBoundingClientRect(){return {top:0,bottom:100,height:100};}});
   const el=id=>{if(!elements.has(id))elements.set(id,element());return elements.get(id);};
@@ -287,7 +288,7 @@ function phoneRules(server,{storage=new Storage(),dom=false,ownership=false,draf
   // Boot/exposure only: return references to the existing private owners without changing any handler body.
   let source=PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n');
   if(ownership){assert.equal(source.split('  return {start:phoneStart,').length,2);source=source.replace('  return {start:phoneStart,','  return {fixture:{opening:phoneSendOpeningOpenCode,send:phoneSend,renderJournals},start:phoneStart,');}
-  vm.runInContext(REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+source+'\nglobalThis.__phone=phoneManager;',ctx);
+  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+source+'\nglobalThis.__phone=phoneManager;',ctx);
   return {ctx,api:ctx.__phone,storage,requests,heldDialogs,el:id=>el('m-'+id)};
 }
 

@@ -2717,13 +2717,13 @@ async function claudeRequest(url, body, budgetMs = 12000, onTransport) {
 //   id=opc-pane@claudeStateThroughGap,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The read-only preflight of a required Send or control: repeats while the host cannot answer (HTTP 502 or an expired read), with no elapsed cutoff, and check throws the moment the draft or target moves. Polling stays on one fast claudeRequest; no POST ever comes through here.,
+//   comment=The read-only preflight of a required Send or control: waits only while conversation-reader classifyGap says the host cannot answer, with no elapsed cutoff, and check throws the moment the draft or target moves. The wait stays here; no POST ever comes through here.,
 // ]
 async function claudeStateThroughGap(t, check) {
   for (;;) {
     check();
     try { return claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(t)),t); }
-    catch (e) { if (e.status !== 502 && e.name !== 'AbortError') throw e; }
+    catch (e) { if (!globalThis.opcConversationReader.classifyGap(Object.assign(e, {httpStatus: e.httpStatus ?? e.status})).wait) throw e; }
     status('Waiting for the Claude host · nothing sent yet · changing the target cancels this','info');
     await new Promise(resolve => setTimeout(resolve, 2000));
   }

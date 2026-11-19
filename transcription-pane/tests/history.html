@@ -9,10 +9,8 @@
   try {
     const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async(name,from=base)=>(await fetch(new URL(name,from))).text();
-    const [sessionsHtml,sessionsCss,sessionsJs,reading,quotaHalt,handleLinks,mHtml,mCss,mJs,progHtml,progCss,marked,purify,markdown,defaults,core,refineSettings,refineView,seenLatest,highlighter,diffView,diffCss,marksJs,shim]=
-      await Promise.all(['sessions.html','sessions.css','sessions.js','tool-reading.js','quota-halt.js','handle-links.js','m.html','m.css','m.js','m-programs.html','m-programs.css',
-        'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','seen-latest.js','vendor/highlight.min.js','diff-view.js','diff-view.css',
-        'marks.js','../tests/marks-legacy-shim.js'].map(n=>read(n)));
+    const [sessionsHtml, sessionsCss, conversationReader, sessionsJs, reading, quotaHalt, handleLinks, mHtml, mCss, mJs, progHtml, progCss, marked, purify, markdown, defaults, core, refineSettings, refineView, seenLatest, highlighter, diffView, diffCss, marksJs, shim]=
+      await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'sessions.js', 'tool-reading.js', 'quota-halt.js', 'handle-links.js', 'm.html', 'm.css', 'm.js', 'm-programs.html', 'm-programs.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'diff-view.css', 'marks.js', '../tests/marks-legacy-shim.js'].map(n=>read(n)));
     const [records,previews]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(n=>read(n,sharedBase)));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
@@ -54,6 +52,10 @@
       const convs={[fx.keys.seat]:[ev('aaaaaaaaaaaa',0,'user','ARCHIVED_PROMPT'),ev('aaaaaaaaaaaa',1,'assistant','',[call('aaaaaaaaaaaa',1,0,CHILDKEY)]),ev('aaaaaaaaaaaa',2,'assistant','ARCHIVED_ANSWER **bold**')],
         [CHILDKEY]:[ev('bbbbbbbbbbbb',0,'user','HELPER_PROMPT'),ev('bbbbbbbbbbbb',1,'assistant','ARCHIVED_HELPER_ANSWER')],
         ['claude:cc-'+U(1)]:[ev('cccccccccccc',0,'user','CONDUCTOR_PROMPT'),ev('cccccccccccc',1,'assistant','CONDUCTOR_ANSWER')]};
+      // One archived conversation longer than a page, served by position like the real archive. Not listed: Read › would add a row the existing checks walk.
+      const LONG_KEY='claude:cc-00000099-0000-4000-8000-000000000000',LONG_N=250,longTurns=[];
+      for(let seq=0;seq<LONG_N;seq++){const kind=seq%2?'assistant':'user';longTurns.push(ev('longlonglong1',seq,kind,(kind==='user'?'LONG_U_':'LONG_A_')+seq));}
+      fx.long={key:LONG_KEY,n:LONG_N,first:'LONG_U_0',newest:'LONG_A_'+(LONG_N-1),...refs(LONG_KEY)};
       const live={source:'host',uuid:U(50),executionId:'cc-'+U(50),generation:1,sessionRef:'live-50',scopes:[{label:'main',scopeRef:'main-50'}],role:'Manager',displayRole:'manager',
         title:'Manager-Session-196 · LIVE_MANAGER',cwd:'/r',state:'ready',lifecycle:'live',createdAt:now,targetRef:'target-50',capabilities:{nativeInput:true,controls:true,reconnect:true},liveState:{}};
       const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
@@ -70,7 +72,18 @@
         if(u.pathname==='/api/history/sessions'){const all={[fx.keys.seat]:SEATROW,[CHILDKEY]:CHILD,['claude:cc-'+U(1)]:COND},keys=q.keys.split(','),hit=keys.map(k=>all[k]).filter(Boolean);
           return json(hv({status:'complete',claude:hit.filter(r=>!r.id),opencode:hit.filter(r=>r.id),missing:keys.filter(k=>!all[k])}));}
         if(u.pathname==='/api/history/glance')return json(hv({status:'complete',key:q.key,messages:[{role:'assistant',time:now-300,chars:15,text:'ARCHIVED_GLANCE'}],call:null,lastAt:now-300,model:'claude-opus-5-5',partial:false}));
-        if(u.pathname==='/api/history/events'){const events=convs[q.key];if(!events)return json(hv({status:'missing',error:'no archived session has this key'}),404);
+        if(u.pathname==='/api/history/events'){
+          if(q.key===LONG_KEY){
+            const total=longTurns.length;let start;
+            if(q.cursor!=null){const m=/^pos-(\d+)$/.exec(q.cursor);start=m?+m[1]:-1;}
+            else if(q.fromSeq!=null)start=+q.fromSeq;
+            else start=Math.max(0,total-100);
+            if(!Number.isInteger(start)||start<0||start>total)return json(hv({status:'missing',error:'bad history position'}),404);
+            const end=Math.min(total,start+100),events=longTurns.slice(start,end),more=end<total;
+            return json(hv({source:'history',...refs(LONG_KEY),fileEpoch:'h_e1',events,hasMore:more,nextCursor:more?'pos-'+end:null,deltaCursor:null,rowsAhead:0,leafRef:null,targetRef:null,indexLimit:null,branches:[],
+              traces:[],summaryUpdates:[],subagentActivity:[],diagnostics:[],eventUpdates:[],status:'complete',change:'snapshot',busy:false,runningCalls:[],observedAt:null,sessionInfo:null}));
+          }
+          const events=convs[q.key];if(!events)return json(hv({status:'missing',error:'no archived session has this key'}),404);
           return json(hv({source:'history',...refs(q.key),fileEpoch:'h_e1',events,hasMore:false,nextCursor:null,deltaCursor:null,rowsAhead:0,leafRef:null,targetRef:null,indexLimit:null,branches:[],
             traces:[],summaryUpdates:[],subagentActivity:[],diagnostics:[],eventUpdates:[],status:'complete',change:'snapshot',busy:false,runningCalls:[],observedAt:null,sessionInfo:null}));}
         if(u.pathname==='/api/claude/sessions')return json(env({sessions:[live,LIVE_COND,LIVE_FREE],hasMore:false,status:'complete',listWindowDays:7}));
@@ -89,7 +102,7 @@
       };`;
     // ---------------------------------------------------------------- desktop: the actual sidebar and conversation viewer
     const desk=document.getElementById('desktop');
-    desk.srcdoc=inline(sessionsHtml,[sessionsCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,reading,quotaHalt,marksJs,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.desk=history;'),handleLinks]);
+    desk.srcdoc=inline(sessionsHtml,[sessionsCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,reading,quotaHalt,marksJs,conversationReader,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.desk=history;'),handleLinks]);
     await new Promise(r=>desk.onload=r);
     const dw=desk.contentWindow,dd=dw.document,$=id=>dd.getElementById(id),api=fx.desk,reqs=(from=0,list=fx.requests)=>list.slice(from).map(([u])=>u);
     // A page load starts Programs collapsed (README "Open/closed choices", 3dabcd2/4b1ae2a): home sections closed,
@@ -209,13 +222,13 @@
     await api.setView('week');
     // ---------------------------------------------------------------- phone: Programs' Read › opens it read-only in Chat
     const phone=document.getElementById('phone');
-    phone.srcdoc=inline(mHtml,[mCss,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,mJs+'\nwindow.top.historyFixture.phone=phoneManager;',handleLinks]);
+    phone.srcdoc=inline(mHtml,[mCss,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,conversationReader,mJs+'\nwindow.top.historyFixture.phone=phoneManager;',handleLinks]);
     await new Promise(r=>phone.onload=r);
     const pw=phone.contentWindow,pdoc=pw.document,m=id=>pdoc.getElementById('m-'+id),papi=fx.phone;
     Object.defineProperty(m('glimpse-frame'),'src',{configurable:true,set(){this.setAttribute('src','about:blank');}});
     await until(()=>m('managers').children.length>=1,'phone Manager chips');
     const programs=m('programs-frame');
-    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,quotaHalt,marksJs,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.programs=history;'),handleLinks]);
+    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,quotaHalt,marksJs,conversationReader,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.programs=history;'),handleLinks]);
     m('view-programs').click();
     let pd;await until(()=>(pd=programs.contentDocument)&&pd.querySelector('#sessions-list .session-group > h3'),'phone Programs list sections');
     // Same fresh-load fold on the phone page; the fixture browses the phone Programs list.
@@ -242,6 +255,58 @@
     check('phone: an archived tool bar is its preview and never opens onto a body to read',tool.classList.contains('m-tool-archived')&&!tool.open&&!reqs(at).some(u=>u.includes('tool-record')));
     const reads=reqs(at).filter(u=>u.startsWith('/api/history/events')).length;await sleep(2500);
     check('phone: a loaded archived conversation is not re-read by the poll',reqs(at).filter(u=>u.startsWith('/api/history/events')).length===reads);
+    // T1–T3. Each opens the long conversation fresh (close, then openSession — the function Read › calls). Non-fatal, and a throw cannot skip the next or the last check.
+    const longUrl=u=>{try{const x=new URL(u,'http://pane.fixture/');return x.pathname==='/api/history/events'&&x.searchParams.get('key')===fx.long.key?x:null;}catch(_){return null;}};
+    const longReqs=from=>fx.requests.slice(from).map(([u])=>longUrl(u)).filter(Boolean);
+    const hasText=t=>new RegExp(t+'(?!\\d)').test(m('messages').textContent);
+    const chatNow=()=>papi.state.viewing?.chat;
+    const atBottom=()=>{const n=m('conversation');return n.scrollHeight-n.clientHeight-n.scrollTop<2;};
+    const openLong=async()=>{
+      if(papi.state.viewing)await papi.leaveViewer();
+      const L=fx.long;
+      papi.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key:L.key,sessionRef:L.sessionRef,scopeRef:L.scopeRef,title:'long archived conversation'}});
+      await until(()=>papi.state.viewing?.key===L.key&&hasText(L.newest)&&chatNow()&&!chatNow().busy,'long open');
+    };
+    const soft=async(name,fn)=>{try{await fn();}catch(e){check(name+' · '+(e&&e.message||e),false,false);}};
+    // A mock read settles in a few turns. 1s of virtual time is enough to see it, and a miss stays inside the suite's 16s budget.
+    const soon=async fn=>{for(let i=0;i<200;i++){try{if(fn())return true;}catch(_){}await sleep(5);}return false;};
+    await soft('T1',async()=>{
+      await openLong();
+      await papi.first();
+      await until(()=>longReqs(0).some(x=>x.searchParams.get('fromSeq')==='0')&&chatNow()?.start&&!chatNow().busy&&hasText(fx.long.first),'T1 first window');
+      const atLatest=fx.requests.length;
+      papi.latest();
+      await soon(()=>hasText(fx.long.newest)&&chatNow()&&!chatNow().busy);
+      check('T1: ↓ Latest from a History First window shows the newest, leaves the window, and reads the newest page',
+        hasText(fx.long.newest)&&atBottom()&&chatNow()?.start===false&&longReqs(atLatest).some(x=>!x.searchParams.has('fromSeq')&&!x.searchParams.has('cursor')),false);
+    });
+    await soft('T2',async()=>{
+      await openLong();
+      const v=papi.state.viewing,seq=10;
+      await papi.showTurn({seq,session:{kind:'viewer',descriptor:{backend:'history',sessionRef:v.sessionRef,scopeRef:v.scopeRef,key:v.key}}});
+      await until(()=>hasText('LONG_U_'+seq)&&chatNow()?.start&&!chatNow().busy,'T2 early turn');
+      papi.latest();
+      await soon(()=>hasText(fx.long.newest)&&chatNow()&&!chatNow().busy);
+      check('T2: ↓ Latest from a History turn jump shows the newest and leaves the window',hasText(fx.long.newest)&&chatNow()?.start===false,false);
+    });
+    await soft('T3',async()=>{
+      await openLong();
+      await papi.first();
+      await until(()=>chatNow()?.start&&!chatNow().busy&&hasText(fx.long.first),'T3 first window');
+      const conv=m('conversation');
+      for(let i=0;i<8&&!chatNow().terminal;i++){
+        conv.dispatchEvent(new pw.Event('touchstart'));conv.scrollTop=conv.scrollHeight;conv.dispatchEvent(new pw.Event('scroll'));
+        await sleep(20);await until(()=>chatNow()&&!chatNow().busy&&!chatNow().paging,'T3 page down');await sleep(20);
+      }
+      await until(()=>chatNow()?.terminal&&!chatNow().busy,'T3 terminal');
+      const atLatest=fx.requests.length;
+      papi.latest();
+      await sleep(2500);
+      const after=chatNow(),seqs=new Set([...(after?.rows.values()||[])].map(r=>r.event.seq));
+      const kept=!!after&&Array.from({length:fx.long.n},(_,i)=>i).every(i=>seqs.has(i))&&hasText(fx.long.first)&&hasText(fx.long.newest);
+      check('T3: ↓ Latest at a History end keeps every loaded row and sends no events read',
+        kept&&after.terminal===true&&!fx.requests.slice(atLatest).some(([u])=>u.includes('/api/history/events')),false);
+    });
     check('no script error in any frame',fx.errors.length===0);
   } catch(e) {checks.push({name:e.message+(window.historyFixture?.errors?.length?' · errors: '+window.historyFixture.errors.join(' | '):''),passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,

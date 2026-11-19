@@ -6,8 +6,7 @@
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,inspector,reading,historyHTML,historyJS,historyCSS,stars]=await Promise.all(
-      ['index.html','tool-inspector.js','tool-reading.js','sessions.html','sessions.js','sessions.css','item-stars.js'].map(read));
+    const [html, inspector, reading, historyHTML, conversationReader, historyJS, historyCSS, stars]=await Promise.all(['index.html', 'tool-inspector.js', 'tool-reading.js', 'sessions.html', 'conversation-reader.js', 'sessions.js', 'sessions.css', 'item-stars.js'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32);
@@ -110,7 +109,7 @@
     d.body.classList.add('claude-mode');el('claude-viewer').hidden=false;
     const inner=el('claude-sessions-frame');
     inner.srcdoc=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(reading)}<\/script><script>${safe(stars)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(reading)}<\/script><script>${safe(stars)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     await new Promise(r=>inner.onload=r);await sleep(150);
     const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id),api=hw.fixture.api;
     // Open the Manager's conversation as the sidebar does (browse its listed row; the row sits inside its program there).

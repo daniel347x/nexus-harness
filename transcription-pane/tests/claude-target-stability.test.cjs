@@ -1,5 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict');
-const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
+const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const {pane,messageEvents,streamResponse}=require('./pane-fixture.cjs');
 const ref=c=>c.repeat(32),uuid='11111111-1111-4111-8111-111111111111';
 const target=()=>({schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),
@@ -175,7 +176,7 @@ async function parityDesktop(events){
 async function parityPhone(events){
   const elements=new Map(),store=new Map([['refine_anthropic_api_key','offline-not-a-key']]);
   const el=id=>{ if(!elements.has(id)) elements.set(id,{value:'',dataset:{},style:{},textContent:'',hidden:false,
-    selectionStart:0,selectionEnd:0,classList:{add(){},remove(){}},setAttribute(name,value){this[name]=String(value);},
+    selectionStart:0,selectionEnd:0,classList:{add(){},remove(){}},setAttribute(name,value){this[name]=String(value);},toggleAttribute(name,force){const on=force===undefined?this[name]==null:!!force;if(on)this[name]='';else delete this[name];return on;},
     setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;},querySelector(){return null;},
     replaceChildren(){},append(){},addEventListener(){},removeEventListener(){}}); return elements.get(id); };
   const t={source:'host',role:'Manager',scope:'main',uuid,executionId:'cc-'+uuid,generation:1,targetRef:ref('T'),backend:'claude'};
@@ -199,7 +200,7 @@ async function parityPhone(events){
     }};
   vm.createContext(ctx);
   const read=name=>fs.readFileSync(path.join(__dirname,'../static',name),'utf8');
-  vm.runInContext(read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
+  vm.runInContext(__u13Reader+'\n'+read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
   ctx.phone.state.target=t;ctx.phone.state.selected=t.executionId;
   el('m-draft').value='raw words';
   const outcome=await ctx.phone.refine();

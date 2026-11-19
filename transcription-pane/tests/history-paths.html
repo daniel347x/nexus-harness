@@ -7,7 +7,7 @@
   const test=async(name,fn)=>{try{await fn();checks.push({name,passed:true});}catch(e){checks.push({name,passed:false,error:String(e.stack||e)});}};
   const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
-    const [desktop,phone,css,pcss,js,order,marksJs,shim]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css','sessions.js','manager-order.js','marks.js','../tests/marks-legacy-shim.js'].map(read));
+    const [desktop, phone, css, pcss, conversationReader, js, order, marksJs, shim]=await Promise.all(['sessions.html', 'm-programs.html', 'sessions.css', 'm-programs.css', 'conversation-reader.js', 'sessions.js', 'manager-order.js', 'marks.js', '../tests/marks-legacy-shim.js'].map(read));
     const mock=`
       const fx=parent.pathsFixture;window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
       addEventListener('error',e=>fx.errors.push(e.message));addEventListener('unhandledrejection',e=>fx.errors.push(String(e.reason)));
@@ -53,7 +53,7 @@
       const frame=document.getElementById('pane');frame.style.width=mobile?'390px':'1000px';const ready=new Promise(r=>frame.onload=r);
       frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
         .replace('</head>',()=>'<style>'+css+(mobile?pcss:'')+'</style></head>')
-        .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',order,marksJs,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',order,marksJs,conversationReader,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(50);const w=frame.contentWindow,d=frame.contentDocument,api=w.api,fx=pathsFixture,prefix=mobile?'phone':'desktop';
       await api.loadStars();await api.setView('history');
       // A page load folds Programs' home sections (README "Open/closed choices", 3dabcd2/4b1ae2a); this fixture browses the

@@ -7,8 +7,7 @@
   const safe=s=>s.replace(/<\/script/gi,'<\\/script'),base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
   const fixture=window.compactFixture={errors:[],requests:[]},key='pane_sidebar_compact_header';
   try {
-    const [desktop,phone,css,phoneCss,js,order,core,marksJs,shim]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css','sessions.js','manager-order.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','marks.js','../tests/marks-legacy-shim.js'].map(read));
+    const [desktop, phone, css, phoneCss, conversationReader, js, order, core, marksJs, shim]=await Promise.all(['sessions.html', 'm-programs.html', 'sessions.css', 'm-programs.css', 'conversation-reader.js', 'sessions.js', 'manager-order.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', 'marks.js', '../tests/marks-legacy-shim.js'].map(read));
     const mock=`
       const fixture=parent.compactFixture;addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason)));
       window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
@@ -39,7 +38,7 @@
         .replace(absent?/<button id="sessions-compact-header"[^]*?<\/button>/:/NEVER_MATCH/, '')
         .replace('</head>',()=>'<style>'+css+(mobile?phoneCss:'')+'</style></head>')
         .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',denied?`Object.defineProperty(window,'localStorage',{get(){throw Error('storage denied');}});`:'',core,order,marksJs,
-          js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+          conversationReader,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(80);
       const w=frame.contentWindow,d=frame.contentDocument,api=w.api;await api.ocList();await api.loadShowcase();await api.loadStars();await sleep(30);
       return {w,d,api,el:id=>d.getElementById(id),visible:node=>!!node?.checkVisibility()};

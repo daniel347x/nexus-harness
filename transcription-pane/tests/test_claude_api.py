@@ -551,6 +551,54 @@ const history=helper('claude-sessions.test.cjs',"test('real page"),inspector=hel
         self.assertEqual(status, 409)
         self.assertEqual(stale["status"], "stale-epoch")
 
+    def test_u13_binding_on_this_servers_reader(self):
+        """Exact binding on this file's Handler. Inventory-filtered exactness, invalid
+        source, stale History epoch, and archived role/program are already
+        test_conversation_binding.py::Binding.test_exact_binding_while_a_sidebar_list_would_fail,
+        test_invalid_source_never_cross_addresses,
+        test_stale_history_epoch_is_changed_binding_not_another_conversation, and
+        test_host_binding_is_exact_and_keeps_recorded_role_and_program. Not duplicated."""
+        uuid = '11111111-1111-1111-1111-111111111111'
+        key = 'claude:cc-' + uuid
+        execution = 'cc-' + uuid
+        record = {
+            'execution_id': execution, 'native_uuid': uuid, 'role': 'conductor', 'generation': 4,
+            'cwd': '/tmp/fixture', 'label': 'Fixture', 'program': 'not a program',
+            'labels': {'program_core': '6MU3WV'},
+        }
+        calls = []
+
+        class Exact:
+            def _inventory_call(self, method, **params):
+                calls.append((method, params))
+                if method != 'list' or params.get('execution_ids') != [execution] or params.get('summary') is not True:
+                    raise AssertionError('binding walked a list')
+                return [record]
+            def _ref(self, kind, identity):
+                return 'ref-' + kind + '-' + '-'.join(str(part) for part in identity)
+            def live_address(self, uuid, agent=None):
+                return None
+
+        self.httpd.claude_reader = Exact()
+        status, _, data = self.request('/api/conversation/binding?' + urlencode({'projection': 'host', 'sessionKey': key}))
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data['outcome'], 'ok')
+        self.assertEqual(data['descriptor']['sessionKey'], key)
+        self.assertEqual(data['descriptor']['roleFacts']['role'], 'conductor')
+        self.assertIs(data['descriptor']['roleFacts']['isManager'], False)
+        self.assertEqual(data['descriptor']['program'], '6MU3WV')
+        first = data['binding']['sessionRef']
+        record['generation'] = 9
+        status, _, renewed = self.request('/api/conversation/binding?' + urlencode({'projection': 'host', 'sessionKey': key}))
+        self.assertEqual(status, 200, renewed)
+        self.assertEqual(renewed['descriptor']['sessionKey'], key)
+        self.assertNotEqual(renewed['binding']['sessionRef'], first)
+        self.assertEqual(renewed['binding']['executionId'], execution)
+        status, _, crossed = self.request('/api/conversation/binding?' + urlencode({'projection': 'opencode', 'sessionKey': key}))
+        self.assertEqual(status, 400, crossed)
+        self.assertNotIn('sessionRef', crossed.get('binding') or {})
+        self.assertTrue(calls)
+
 
 if __name__ == "__main__":
     unittest.main()
