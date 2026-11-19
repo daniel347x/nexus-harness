@@ -24,6 +24,7 @@ class Lab:
         self.processes = {42: {'pid': 42, 'start': 'one'}}
         self.records = {}
         self.unreadable = False
+        self.inbox = None   # the inbox agent as the host's read_inbox reports it (None: unreadable, never elected)
         self.host.state = lambda eid: self.records[eid]
         async def reconnect(**params):
             if getattr(self, 'on_reconnect', None):
@@ -70,7 +71,24 @@ class Lab:
                             'conversation': convs[self.primary], 'state': 'current'})
         rows += [{**r, 'conversation': convs.get(r.get('cid'))} for r in self.pages]
         return {'current': self.records[self.primary]['number'] if self.primary else '300', 'sessions': rows,
-                'conversations': convs}
+                'conversations': convs, 'inbox_agent': self.inbox}
+
+    def agent(self, session='ses_inbox', status='covering', alive=True, successor_of=None):
+        """The registered inbox agent, an OpenCode quick seat (never a Manager conversation)."""
+        self.inbox = {'status': status, 'session': session, 'title': 'Inbox-001', 'page': '[ap:INBX01]',
+                      'reason': 'last wake 08:00 UTC', 'last_wake_at': 1.0, 'alive': alive,
+                      'host': 'alive (OpenCode)' if alive else 'OpenCode unreadable', 'successor_of': successor_of}
+        self.processes.setdefault(43, {'pid': 43, 'start': 'inbox'})
+
+    async def inbox_update(self, action, conversation='ses_inbox', **kw):
+        return await self.owner.update(action=action, session='inbox', conversation=conversation, generation=None,
+                                       **kw)
+
+    async def inbox_arm(self, conversation='ses_inbox', seconds=3000, checked=None):
+        return await self.inbox_update('arm', conversation, timer_id='timer-' + conversation,
+                                       timer={'pid': 43, 'witness': self.processes.get(43)},
+                                       last_check_at=self.now if checked is None else checked,
+                                       next_wake_at=self.now + seconds)
 
     def page(self, number='300-a', cid='cc-watch'):
         self.pages.append({'id': number, 'kind': 'sub', 'state': 'open', 'watch': True,
@@ -487,4 +505,118 @@ def test_real_native_send_rechecks_coordination_after_command_lock(tmp_path):
         assert await task is None and checks
         assert store.receipts('watch-target') == []
         assert session.record['pending_recovery'] == 'r'  # false admission never touches recovery machinery
+    run(scenario())
+
+
+# ------------------------------------------------------------------------------------ the inbox agent as the watch
+
+def test_inbox_covers_with_completed_check_and_witnessed_timer_and_only_the_primary_is_told(tmp_path):
+    lab = Lab(tmp_path)
+    async def scenario():
+        lab.agent()
+        await lab.owner.advance()
+        status = lab.owner.status()
+        assert status['selected'] == 'inbox' and status['health'] == 'unknown' and not status['covering']
+        assert lab.calls == []                         # an elected inbox with no check-in yet wakes nobody
+        assert (await lab.inbox_arm())['registered']
+        await lab.owner.advance()
+        assert lab.owner.status()['covering'] and lab.owner.status()['owner'] == 'watch'
+        assert [c[0] for c in lab.calls] == ['cc-primary'] and 'inbox agent covers the check-in' in lab.calls[0][2]
+        await lab.owner.advance()
+        assert len(lab.calls) == 1                     # quiet healthy coverage: no primary turn
+        lab.processes.pop(43)                          # its timer is gone: unproved, never covering
+        await lab.owner.advance()
+        assert not lab.owner.status()['covering'] and len(lab.calls) == 2
+        assert 'check programs' in lab.calls[-1][2] and 'tell it to resume' in lab.calls[-1][2]
+        assert all(c[0] == 'cc-primary' for c in lab.calls)   # never the inbox, never anyone else
+    run(scenario())
+
+
+def test_a_page_still_wins_over_the_inbox_and_a_re_elected_inbox_needs_a_fresh_check(tmp_path):
+    lab = Lab(tmp_path)
+    async def scenario():
+        lab.agent()
+        await lab.inbox_arm()
+        await lab.owner.advance()
+        assert lab.owner.status()['selected'] == 'inbox' and lab.owner.status()['covering']
+        lab.page()                                     # Dan opens a #mgr-watch page: it is elected at once
+        await lab.update('starting')
+        await lab.owner.advance()
+        assert lab.owner.status()['selected'] == '300-a' and not lab.owner.status()['covering']
+        assert lab.owner.registration('inbox')['phase'] == 'superseded'
+        refused = await lab.inbox_arm()
+        assert not refused['registered'] and 'stand down' in refused['reason']
+        assert not (await lab.inbox_update('wake', timer_id='timer-ses_inbox'))['registered']
+        assert 'check programs' in lab.calls[-1][2]    # the primary restores its loop until the page covers
+        lab.pages[0]['state'] = 'closed'
+        await lab.update('close')
+        lab.now += 60
+        await lab.owner.advance()
+        assert lab.owner.status()['selected'] == 'inbox' and lab.owner.status()['health'] == 'stopped'
+        with pytest.raises(ValueError):                # the check before it stood down proves nothing now
+            await lab.inbox_arm(checked=lab.now - 120)
+        assert (await lab.inbox_arm())['registered']
+        await lab.owner.advance()
+        assert lab.owner.status()['covering'] and all(c[0] == 'cc-primary' for c in lab.calls)
+    run(scenario())
+
+
+@pytest.mark.parametrize('case', ['unregistered', 'stopped', 'unknown', 'overdue', 'unreadable', 'dead',
+                                  'other_session', 'no_timer', 'stale_check'])
+def test_an_unproved_inbox_never_covers(tmp_path, case):
+    lab = Lab(tmp_path)
+    async def scenario():
+        lab.agent()
+        if case == 'unregistered':
+            lab.inbox = None
+        elif case in ('stopped', 'unknown', 'overdue'):
+            lab.agent(status=case)
+        elif case == 'unreadable':
+            lab.agent(alive=None)
+        elif case == 'dead':                           # read_inbox turns a gone session into overdue
+            lab.agent(status='overdue', alive=False)
+        elif case == 'no_timer':
+            lab.processes.pop(43)
+        try:
+            answer = await lab.inbox_arm('ses_other' if case == 'other_session' else 'ses_inbox',
+                                         checked=lab.now - GRACE - 1 if case == 'stale_check' else None)
+        except ValueError:
+            answer = {'registered': False}
+        await lab.owner.advance()
+        status = lab.owner.status()
+        assert not status['covering'] and status['owner'] == 'primary'
+        if case in ('unregistered', 'stopped', 'unknown'):
+            assert not answer['registered'] and status['selected'] is None
+        elif case == 'overdue':                        # elected, armed, but its batches are stuck: not covering
+            assert status['selected'] == 'inbox' and status['health'] == 'overdue'
+        else:
+            assert not answer['registered']
+        assert lab.calls == []                         # it never covered, so the primary is never woken
+    run(scenario())
+
+
+def test_a_covered_handoff_sends_the_primary_nothing_and_the_predecessor_cannot_stop_its_successor(tmp_path):
+    lab = Lab(tmp_path)
+    async def scenario():
+        lab.agent('ses_a')
+        await lab.inbox_arm('ses_a')
+        await lab.owner.advance()
+        assert lab.owner.status()['covering'] and len(lab.calls) == 1
+        lab.agent('ses_b', status='starting', successor_of='ses_a')   # inbox_agent start --successor-of ses_a
+        await lab.owner.advance()
+        assert lab.owner.status()['covering'] and len(lab.calls) == 1   # the predecessor's armed check carries over
+        lab.agent('ses_c', status='starting', successor_of='ses_b')     # not the one it succeeded: unproved
+        await lab.owner.advance()
+        assert not lab.owner.status()['covering']
+        lab.agent('ses_b', status='starting', successor_of='ses_a')
+        assert (await lab.inbox_arm('ses_b'))['registered']
+        await lab.owner.advance()
+        assert lab.owner.status()['covering'] and lab.owner.registration('inbox')['conversation'] == 'ses_b'
+        assert not (await lab.inbox_update('stop', 'ses_a'))['registered']    # never another session's timer
+        assert not (await lab.inbox_update('wake', 'ses_a', timer_id='timer-ses_a'))['registered']
+        assert lab.owner.status()['covering']
+        assert (await lab.inbox_update('stop', 'ses_b'))['registered']       # its own stand-down
+        await lab.owner.advance()
+        assert not lab.owner.status()['covering'] and 'check programs' in lab.calls[-1][2]
+        assert all(c[0] == 'cc-primary' for c in lab.calls)
     run(scenario())

@@ -32,13 +32,22 @@ _UNITS = {"h": 3600, "m": 60, "s": 1}
 _DURATION = re.compile(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
 
 
+INBOX = 'inbox'   # the inbox agent's watch id (oc_managers.INBOX_ID): --inbox in place of --session/--page
+OLD_HOST = ('registration not confirmed: the running Claude host predates the inbox agent\'s coverage (its warm '
+            'restart puts it live); the primary keeps its own check-in. Re-arm nothing.')
+
+
 def coverage_call(action, **params):
-    """Bounded CLI-to-host hook using the caller's actual conversation and native generation."""
+    """Bounded CLI-to-host hook using the caller's actual conversation and native generation. The inbox agent's hooks
+    go only to a host advertising them (health watch_coordination.inbox); an older host is never called, so it never
+    half-registers: the answer is an unregistered OLD_HOST."""
     import oc_backend
     from oc_doorbell import nearest_runtime
     runtime = nearest_runtime(os.environ)
     conversation = os.environ.get('CC_CONTEXT_EXECUTION_ID' if runtime == 'claude' else 'OPENCODE_SESSION_ID')
     host = oc_backend.connect(os.environ.get('CC_CONTEXT_HOST_SOCKET') or None, require_seats=False, wait=False)
+    if params.get('session') == INBOX and not (host.health.get('watch_coordination') or {}).get('inbox'):
+        return {'registered': False, 'reason': OLD_HOST}
     generation = None
     if conversation and conversation.startswith('cc-'):
         record = host.call('state', execution_id=conversation, wait=False)
@@ -68,7 +77,7 @@ def coverage_instruction():
 #   id=oc-timer@coordinated_timer,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Opt-in watch arm/wake/progress/stand-down and primary acknowledgment modes: the timer process registers its exact witness, completed check and actual deadline before sleeping; primary check-in prints current coverage advice on completion. No cross-session task control.,
+#   comment=Opt-in watch arm/wake/progress/stand-down and primary acknowledgment modes, for a sub-session page (--session/--page) or the inbox agent (--inbox): the timer process registers its exact witness, completed check and actual deadline before sleeping; an unregistered answer (not elected, stale, or a host predating inbox coverage) sleeps nothing and says stand down; primary check-in prints current coverage advice on completion. No cross-session task control.,
 # ]
 def coordinated_timer(args, seconds):
     """Registration occurs inside the real background timer, never when its page merely opens."""
@@ -79,7 +88,7 @@ def coordinated_timer(args, seconds):
     action = 'progress' if args.watch_progress else 'stop' if args.watch_stop else 'arm'
     if args.watch or args.watch_progress or args.watch_stop:
         from claude_headless.host import witness
-        params = {'session': args.session, 'page': args.page}
+        params = {'session': INBOX} if args.inbox else {'session': args.session, 'page': args.page}
         if action == 'arm':
             timer_id, deadline = str(uuid.uuid4()), time.time() + seconds
             params.update(timer_id=timer_id, timer={'pid': os.getpid(), 'witness': witness(os.getpid())},
@@ -95,7 +104,8 @@ def coordinated_timer(args, seconds):
         print(f'Watch wake registered: deadline {deadline}; timer {timer_id}.', flush=True)
         time.sleep(max(0, deadline - time.time()))
         try:
-            wake = coverage_call('wake', session=args.session, page=args.page, timer_id=timer_id)
+            wake = coverage_call('wake', **{k: v for k, v in params.items() if k in ('session', 'page')},
+                                 timer_id=timer_id)
             if not wake.get('registered'):
                 print('Watch: ' + wake.get('reason', 'wake registration unproved'), flush=True)
         except Exception:
@@ -126,7 +136,7 @@ def parse_duration(text: str) -> int:
 #   id=oc-timer@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plain one-shot timers retain sleep/print behavior exactly; explicit --watch registers actual coverage and --check-in prints ownership advice. Progress, stand-down and primary action acknowledgment are explicit no-sleep modes.,
+#   comment=Plain one-shot timers retain sleep/print behavior exactly; explicit --watch registers actual coverage (a sub-session's --session/--page, or the inbox agent's --inbox) and --check-in prints ownership advice. Progress, stand-down and primary action acknowledgment are explicit no-sleep modes; an unavailable bridge prints its reason and exits 2.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh timer", description=__doc__.split("\n\n")[0])
@@ -140,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     modes.add_argument('--coverage-ack', type=int, metavar='REV', help='primary: acknowledge action on current coverage')
     ap.add_argument('--session', help='watch stamp NNN-x')
     ap.add_argument('--page', help='watch page AP-ID or full UUID')
+    ap.add_argument('--inbox', action='store_true', help='the inbox agent\'s own check-in, in place of --session/--page')
     ap.add_argument('--completed-at', type=float, help='Unix time of the completed check (default: this invocation)')
     args = ap.parse_args(argv)
     no_sleep = args.watch_progress or args.watch_stop or args.coverage_ack is not None
@@ -147,8 +158,11 @@ def main(argv: list[str] | None = None) -> int:
         ap.error('progress, stop and acknowledgment take no duration')
     if not no_sleep and not args.duration:
         ap.error('a timer needs a duration')
-    if (args.watch or args.watch_progress or args.watch_stop) and not (args.session and args.page):
-        ap.error('watch modes need --session NNN-x and --page HANDLE')
+    watching = args.watch or args.watch_progress or args.watch_stop
+    if args.inbox and (args.session or args.page or not watching):
+        ap.error('--inbox goes with --watch, --watch-progress or --watch-stop, and takes no --session or --page')
+    if watching and not args.inbox and not (args.session and args.page):
+        ap.error('watch modes need --session NNN-x and --page HANDLE (the inbox agent: --inbox)')
     try:
         seconds = parse_duration(args.duration) if args.duration else None
     except ValueError as e:
@@ -158,8 +172,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             result = coordinated_timer(args, seconds)
         except Exception as error:
-            print(f'Watch coordination unavailable ({type(error).__name__}); coverage is not confirmed. '
-                  'The primary keeps its loop; inspect oc.sh managers and re-arm this watch.', file=sys.stderr)
+            why = ' '.join(str(error).split())[:300]
+            print(f'Watch coordination unavailable ({type(error).__name__}{": " + why if why else ""}); coverage is '
+                  'not confirmed. The primary keeps its loop; inspect oc.sh managers and re-arm this watch.',
+                  file=sys.stderr)
             return 2
         if result is not None:
             return result

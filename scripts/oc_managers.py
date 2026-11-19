@@ -31,7 +31,8 @@ current primary itself, never an inbox (how the halt watch, the watch and the in
 for the Seat allocator, whose notices the inbox agent takes while it covers. A registered inbox agent session calls as
 kind `inbox`, label Inbox-NNN (as_inbox).
 The watch (current_watch): the most recent open sub-session whose page carries #mgr-watch runs it; several → a warning
-(the others stand down); a page carrying both tags is both, with a note.
+(the others stand down); a page carrying both tags is both, with a note. With no such page open, the inbox agent runs it
+(its hourly check-in, oc.sh timer --watch --inbox); a page always wins. Election is never coverage (`Coverage:`).
 """
 from __future__ import annotations
 
@@ -468,22 +469,29 @@ def _inbox_entry(agent: dict) -> dict:
 
 
 def read_coverage():
-    """One bounded read, no model call and no mutation. Old/unreachable hosts prove no coverage."""
+    """One bounded read, no model call and no mutation. Old/unreachable hosts prove no coverage. `inbox_watch`: the
+    host can prove the inbox agent's coverage (health watch_coordination.inbox)."""
     try:
         import oc_backend
         host = oc_backend.connect(os.environ.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False, wait=False)
-        return host.call("watch_status", wait=False)
+        status = host.call("watch_status", wait=False)
+        if isinstance(status, dict):
+            status = {**status, "inbox_watch": bool((host.health.get("watch_coordination") or {}).get("inbox"))}
+        return status
     except Exception:
         return None
 
 
 def watch_health(state, coverage, now=None):
-    """Project health beside page election; never let a stale bridge or a different page claim coverage."""
+    """Project health beside election; never let a stale bridge or a different page (or the inbox) claim coverage."""
     now = time.time() if now is None else now
     selected = current_watch(state)
     health = {"health": "unknown", "covering": False, "owner": "primary", "reason": "coverage unproved"}
     if state.get("current") is not None and selected["id"] is None:
         health.update(health="stopped", reason="no watch covers; the primary keeps its own check-in")
+    if selected["id"] == INBOX_ID and isinstance(coverage, dict) and not coverage.get("inbox_watch"):
+        health["reason"] = ("the running Claude host predates the inbox agent's coverage (its warm restart puts it "
+                            "live); the primary keeps its own check-in")
     if not isinstance(coverage, dict):
         return health
     if (state.get("current") is None or coverage.get("selected") != selected["id"]
@@ -697,17 +705,25 @@ def current_target(state: dict, *, manager: bool = False, primary: bool = False,
                                      "Manager-Session Dock (a new Manager Session opening?)"]))
 
 
+WATCH_INBOX = ("covering", "starting", "overdue")   # inbox agent statuses current_watch elects (never stopped/unknown)
+
+
 # @beacon[
 #   id=oc-managers@current_watch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Elect the newest open #mgr-watch page without a health shortcut or older-watch failback. Health is projected separately; other pages stand down and an elected page never proves an armed timer.,
+#   comment=Elect the newest open #mgr-watch page without a health shortcut or older-watch failback; with no page open, the registered inbox agent (covering, starting or overdue; id `inbox`, kind `inbox`). Health is projected separately; other pages stand down and an elected page or inbox never proves an armed timer.,
 # ]
 def current_watch(state: dict) -> dict:
-    """Page election only → {id, conversation, others, warnings}; health is separate."""
+    """Election only → {id, conversation, others, warnings} (the inbox agent also kind `inbox` and `inbox`, its entry);
+    health is separate. A page always wins; the inbox agent runs the watch only while no #mgr-watch page is open."""
     watches = sorted((s for s in state.get("sessions") or [] if s["kind"] == "sub" and s["state"] == "open"
                       and s.get("watch")), key=lambda s: recency(s["id"]), reverse=True)
     if not watches:
+        agent = state.get("inbox_agent") or {}
+        if agent.get("status") in WATCH_INBOX and agent.get("session"):
+            return {"id": INBOX_ID, "kind": "inbox", "conversation": inbox_conversation(agent), "others": [],
+                    "warnings": [], "inbox": _inbox_entry(agent)}
         return {"id": None, "conversation": None, "others": [], "warnings": []}
     run, others = watches[0], [s["id"] for s in watches[1:]]
     warnings = [f"several watches: {len(watches)} open sub-sessions carry #{WATCH_TAG} "
@@ -787,9 +803,13 @@ def render(state: dict) -> str:
                      "(bare `oc.sh steer --manager`)" if ask["id"] else f"Programs ask: nobody: {ask['why']}")
     lines.extend(f"  ⚠️  {w}" for w in ask.get("warnings") or [])
     watch = state.get("watch") or current_watch(state)
-    lines.append(f"Watch: sub-session {watch['id']} (#{WATCH_TAG}) · {describe(watch['conversation'])}"
-                 if watch["id"] else
-                 f"Watch: none open (no open sub-session carries #{WATCH_TAG}; `oc.sh session sub --watch` starts one)")
+    if watch.get("kind") == "inbox":
+        lines.append(f"Watch: the inbox agent {watch['inbox'].get('title') or 'Inbox'}, as no sub-session carries "
+                     f"#{WATCH_TAG} · {describe(watch['conversation'])}")
+    else:
+        lines.append(f"Watch: sub-session {watch['id']} (#{WATCH_TAG}) · {describe(watch['conversation'])}"
+                     if watch["id"] else
+                     f"Watch: none open (no open sub-session carries #{WATCH_TAG}; `oc.sh session sub --watch` starts one)")
     lines.extend(f"  ⚠️  {w}" for w in watch.get("warnings") or [])
     health = watch.get("health", "unknown")
     lines.append(f"  Coverage: {health} · " + ("watch covers; stop only your own check-in/quota timers"

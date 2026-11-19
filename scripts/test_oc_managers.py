@@ -642,3 +642,36 @@ def test_a_registered_inbox_session_calls_as_inbox_n_and_may_reach_the_primary()
     assert oc_managers.steer_rule(duty_state(), None, "260", who=who)["allowed"]
     other = oc_managers.identity_of(opencode_caller("ses_other"), {"id": "ses_other", "metadata": {"kind": "seat"}})
     assert oc_managers.as_inbox(other) is other
+
+
+# ------------------------------------------------------------------------------------ the inbox agent as the watch
+
+def test_the_inbox_agent_runs_the_watch_only_while_no_page_is_open():
+    s = inbox_state()
+    watch = oc_managers.current_watch(s)
+    assert (watch["id"], watch["kind"], watch["conversation"]["id"]) == ("inbox", "inbox", "ses_inbox1")
+    assert watch["inbox"]["title"] == "Inbox-001" and watch["others"] == [] and watch["warnings"] == []
+    assert oc_managers.current_watch(inbox_state("overdue"))["id"] == "inbox"       # elected; health says overdue
+    for fallen in ("stopped", "unknown"):
+        assert oc_managers.current_watch(inbox_state(fallen))["id"] is None
+    paged = inbox_state(pages=INBOX + WATCHES)                                          # a page always wins
+    assert oc_managers.current_watch(paged)["id"] == "260-b" and "kind" not in oc_managers.current_watch(paged)
+    assert oc_managers.current_watch(duty_state())["id"] is None                      # no inbox read: as before
+    assert oc_managers.current_target(s, primary=True)["id"] == "260"                 # notices: the primary only
+
+
+def test_the_inbox_watch_shows_on_the_watch_line_and_its_coverage_is_the_hosts():
+    s = inbox_state()
+    assert s["watch"]["id"] == "inbox" and not s["watch"]["covering"]
+    text = oc_managers.render(s)
+    assert ("\nWatch: the inbox agent Inbox-001, as no sub-session carries #mgr-watch · ses_inbox1 (OpenCode) · "
+            "covering\n") in text
+    coverage = {"selected": "inbox", "observed_at": 1000, "health": "covering", "covering": True, "revision": 3,
+                "inbox_watch": True}
+    assert oc_managers.watch_health(s, coverage, 1001)["covering"]
+    assert not oc_managers.watch_health(s, {**coverage, "selected": "260-b"}, 1001)["covering"]
+    old = oc_managers.watch_health(s, {"selected": None, "observed_at": 1000, "health": "stopped",
+                                       "covering": False}, 1001)                 # a host from before this change
+    assert not old["covering"] and "predates the inbox agent's coverage" in old["reason"]
+    assert oc_managers.public(s)["watch"]["kind"] == "inbox"
+    assert "kind" not in oc_managers.public(duty_state(PAGES + WATCHES))["watch"]     # a page's JSON as before

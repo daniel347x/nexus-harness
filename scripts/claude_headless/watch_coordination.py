@@ -27,11 +27,36 @@ def unknown(reason="coverage state unreadable"):
             "observed_at": None, "revision": 0, "last_check_at": None, "next_wake_at": None}
 
 
+INBOX = 'inbox'   # oc_managers.INBOX_ID: the inbox agent's election id and its one registration slot (watch:inbox)
+
+
+def read_inbox():
+    """The inbox agent for election, read off its state file (oc_inbox_agent.status, no host call), with the tri-state
+    liveness of an OpenCode inbox session (`alive`: True, False or None when unreadable) and the session it succeeded.
+    A cc- inbox's liveness comes from this host's own records in health(), never a call back into it. Unreadable →
+    None: never elected."""
+    try:
+        import oc_inbox_agent
+        state = oc_inbox_agent.load()
+        report = oc_inbox_agent.status(state=state, check_host=False)
+        sid = report.get('session')
+        report['successor_of'] = ((state.get('sessions') or {}).get(sid) or {}).get('successor_of') if sid else None
+        report['alive'] = None
+        if sid and str(sid).startswith('ses_') and report.get('status') in ('covering', 'starting'):
+            alive, why = oc_inbox_agent.host_alive(sid)
+            report.update(alive=alive, host=why)
+            if alive is False:
+                report.update(status='overdue', reason=f'{why}: the Manager restarts the inbox agent')
+        return report
+    except Exception:
+        return None
+
+
 # @beacon[
 #   id=opc@WatchCoordination,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=One durable watch-coverage owner on existing supervision: newest-page election stays separate from witnessed timer and conversation health, with exact primary-only transition notices and explicit action acknowledgments. Never schedules checks or signals tasks.,
+#   comment=One durable watch-coverage owner on existing supervision: newest-page election (else the registered inbox agent, its own slot watch:inbox) stays separate from witnessed timer and conversation health, with exact primary-only transition notices and explicit action acknowledgments. The inbox counts toward notices only while it covers, so its start and a covered handoff send the primary nothing. Never schedules checks or signals tasks.,
 # ]
 class WatchCoordination:
     def __init__(self, host, clock=time.time, reader=None, process_witness=None, opencode=None):
@@ -67,11 +92,12 @@ class WatchCoordination:
             raise RuntimeError('a stand-in host needs an injected watch directory')
         records = {sid: self.store.fresh(r, text) for sid, r, text in self.store.cached_sessions()}
         records.update({sid: json.loads(json.dumps(s.record)) for sid, s in self.host.sessions.items()})
-        (newest, pages), (convs, ok, notes) = await asyncio.wait_for(asyncio.gather(
-            managers.read_pages(), asyncio.to_thread(managers.read_conversations, list(records.values()))), 35)
+        (newest, pages), (convs, ok, notes), inbox = await asyncio.wait_for(asyncio.gather(
+            managers.read_pages(), asyncio.to_thread(managers.read_conversations, list(records.values())),
+            asyncio.to_thread(read_inbox)), 35)
         if newest is None:
             raise RuntimeError('current primary and page election unreadable')
-        return managers.assemble(newest, pages, convs, ok, {}, notes=notes)
+        return managers.assemble(newest, pages, convs, ok, {}, notes=notes, inbox=inbox)
 
     def registration(self, selected):
         return self.store.get('watch_coverage', '', 'watch:' + selected) if selected else None
@@ -81,8 +107,12 @@ class WatchCoordination:
         if not selected:
             return 'stopped', 'no watch covers; the primary keeps its own check-in'
         r = registration
+        agent = ((self.directory or {}).get('inbox_agent') or {}) if selected == INBOX else None
+        if agent is not None and agent.get('status') == 'overdue':
+            return 'overdue', f"the inbox agent is overdue: {agent.get('reason')}"
         if r is None:
-            return 'unknown', 'selected page has no registered completed check and timer'
+            return 'unknown', ('the inbox agent has no registered completed check and armed timer' if agent is not None
+                               else 'selected page has no registered completed check and timer')
         if r.get('phase') in ('stopped', 'superseded', 'closed', 'lost'):
             return 'stopped', r.get('reason') or r['phase']
         if r.get('phase') == 'starting':
@@ -91,9 +121,26 @@ class WatchCoordination:
             return 'unknown', 'completed check or wake deadline unreadable'
         row = next((s for s in (self.directory or {}).get('sessions', []) if s['id'] == selected), None)
         bound = ((row or {}).get('conversation') or {}).get('id')
-        if bound and bound != r['conversation']:
+        if agent is not None:
+            # The inbox's own proof: its registration belongs to the current inbox session (or, through a covered
+            # handoff, the one it succeeded, until the successor arms its own) and that session is proved alive.
+            current = agent.get('session')
+            if not current or r.get('conversation') not in (current, agent.get('successor_of')):
+                return 'unknown', 'the registered check-in belongs to no current inbox agent session'
+            if str(current).startswith('cc-'):
+                try:
+                    record = self.host.state(current)
+                except Exception:
+                    return 'unknown', 'inbox agent session unreadable'
+                if (record.get('owner') != 'host' or record.get('state') != 'ready' or record.get('infrastructure_error')
+                        or record.get('quota_halt')
+                        or (r['conversation'] == current and record.get('generation') != r.get('generation'))):
+                    return 'unknown', 'the inbox agent session is not currently observable'
+            elif agent.get('alive') is not True:
+                return 'unknown', f"inbox agent session liveness unproved ({agent.get('host') or 'not read'})"
+        elif bound and bound != r['conversation']:
             return 'unknown', 'selected page now names a different watch conversation'
-        if r['conversation'].startswith('cc-'):
+        elif r['conversation'].startswith('cc-'):
             try:
                 record = self.host.state(r['conversation'])
             except Exception:
@@ -152,6 +199,14 @@ class WatchCoordination:
                                    'primary': conversation, 'acknowledged_at': now}
             self.save('watch_coverage', 'state', value)
             return {'acknowledged': True, 'coverage': self.status()}
+        if session == INBOX:
+            r = self.inbox_hook(directory, action, conversation, generation, timer_id, timer, last_check_at,
+                                next_wake_at, now)
+            if 'phase' not in r:   # refused: nothing registered
+                return {**r, 'coverage': await self.observe(directory)}
+            self.save('watch_coverage', 'watch:' + INBOX, r)
+            self.next_observation = 0
+            return {'registered': True, 'coverage': await self.observe(directory)}
         session = managers.norm(session)
         row = next((s for s in directory['sessions'] if s['id'] == session and s['kind'] == 'sub'), None)
         if not row or page not in (row.get('page'), row.get('page_uuid')):
@@ -181,13 +236,7 @@ class WatchCoordination:
             if bound and bound != conversation:
                 raise ValueError('watch page belongs to a different conversation')
             if action == 'arm':
-                if (not finite(last_check_at) or not 0 <= now - last_check_at <= GRACE
-                        or (old.get('phase') in ('superseded', 'stopped', 'closed', 'lost')
-                            and last_check_at < old.get('updated_at', 0))
-                        or not finite(next_wake_at) or not 0 < next_wake_at - now <= 7200
-                        or not timer_id or not isinstance(timer, dict) or not timer.get('witness')
-                        or self.witness(timer.get('pid')) != timer['witness']):
-                    raise ValueError('arm needs a completed check, actual timer process and future wake (at most 2 hours)')
+                self.check_arm(old, now, last_check_at, next_wake_at, timer_id, timer)
                 r = {'session': session, 'page': row['page_uuid'], 'phase': 'armed', 'conversation': conversation,
                      'generation': generation, 'last_check_at': last_check_at, 'next_wake_at': next_wake_at,
                      'timer_id': timer_id, 'timer': timer, 'updated_at': now}
@@ -202,6 +251,58 @@ class WatchCoordination:
         self.save('watch_coverage', 'watch:' + session, r)
         self.next_observation = 0  # explicit lifecycle publication is reconciled on the next supervision tick
         return {'registered': True, 'coverage': await self.observe(directory)}
+
+    def check_arm(self, old, now, last_check_at, next_wake_at, timer_id, timer):
+        """The one arm proof, a page's and the inbox's alike: a completed check within 10 minutes (and after any
+        stand-down of this slot), a future wake within 2 hours, and the actual timer process by its start witness."""
+        if (not finite(last_check_at) or not 0 <= now - last_check_at <= GRACE
+                or (old.get('phase') in ('superseded', 'stopped', 'closed', 'lost')
+                    and last_check_at < old.get('updated_at', 0))
+                or not finite(next_wake_at) or not 0 < next_wake_at - now <= 7200
+                or not timer_id or not isinstance(timer, dict) or not timer.get('witness')
+                or self.witness(timer.get('pid')) != timer['witness']):
+            raise ValueError('arm needs a completed check, actual timer process and future wake (at most 2 hours)')
+
+    def inbox_hook(self, directory, action, conversation, generation, timer_id, timer, last_check_at, next_wake_at,
+                   now):
+        """The inbox agent's timer hooks on its one slot, watch:inbox (oc.sh timer --watch --inbox). Arm: only while
+        it is the elected watch (no #mgr-watch page open), from the current registered inbox session proved alive,
+        with check_arm's proof. Wake, progress and stop: only from the conversation holding the registration (so a
+        handed-over predecessor never stops its successor's). → the registration to save, or {registered: False,
+        reason} with nothing registered; an identity it cannot prove raises."""
+        import oc_managers as managers
+        agent = directory.get('inbox_agent') or {}
+        elected = managers.current_watch(directory)['id'] == INBOX
+        old = self.registration(INBOX) or {}
+        if action in ('wake', 'progress', 'stop'):
+            if (not conversation or old.get('conversation') != conversation
+                    or (action != 'stop' and (old.get('phase') not in ('armed', 'checking')
+                                              or (action == 'wake' and old.get('timer_id') != timer_id)))):
+                return {'registered': False, 'reason': 'stale wake or no current check-in registration of yours: '
+                                                       'stand down, re-arm nothing'}
+            if action == 'stop':
+                return {**old, 'phase': 'stopped', 'reason': 'the inbox agent stood its check-in down',
+                        'updated_at': now}
+            if not elected:
+                return {'registered': False, 'reason': 'a #mgr-watch page runs the watch: stand down, re-arm nothing'}
+            return {**old, 'phase': 'checking', 'progress_at': now, 'updated_at': now}
+        if action != 'arm':
+            raise ValueError('unknown inbox watch action')
+        if not elected:
+            return {'registered': False, 'reason': 'not the elected watch (a #mgr-watch page runs it, or no inbox agent '
+                                                   'covers): stand down, re-arm nothing'}
+        if not conversation or conversation != agent.get('session'):
+            raise ValueError('inbox watch registration needs the current inbox agent session')
+        if conversation.startswith('cc-'):
+            record = self.host.state(conversation)
+            if record.get('owner') != 'host' or record.get('generation') != generation:
+                raise ValueError('inbox watch generation is not the live registered inbox agent')
+        elif agent.get('alive') is not True:
+            raise ValueError(f"inbox agent session liveness unproved ({agent.get('host') or 'not read'})")
+        self.check_arm(old, now, last_check_at, next_wake_at, timer_id, timer)
+        return {'session': INBOX, 'kind': 'inbox', 'page': agent.get('page'), 'phase': 'armed',
+                'conversation': conversation, 'generation': generation, 'last_check_at': last_check_at,
+                'next_wake_at': next_wake_at, 'timer_id': timer_id, 'timer': timer, 'updated_at': now}
 
     def proved_loss(self, record):
         """The existing supervisor proves loss; do not change its Manager-continuation exclusion."""
@@ -249,8 +350,12 @@ class WatchCoordination:
         target = managers.current_target(directory, primary=True)
         primary = (target.get('conversation') or {}).get('id')
         generation = self.host.state(primary).get('generation') if primary and primary.startswith('cc-') else None
-        signature = [chosen, health == 'covering', (r or {}).get('conversation'), (r or {}).get('generation'),
-                     primary, generation]
+        # The inbox agent counts only while it covers, and as a role, not a session: its start, a check-in it has not
+        # armed yet and a covered handoff to its successor change nothing the primary must act on.
+        inbox = chosen == INBOX
+        counted = None if inbox and health != 'covering' else chosen
+        signature = [counted, health == 'covering', None if inbox else (r or {}).get('conversation'),
+                     None if inbox else (r or {}).get('generation'), primary, generation]
         changed = signature != previous.get('signature')
         revision = self.store.next_watch_revision() if changed else previous.get('revision', 0)
         obligation = previous.get('obligation') if not changed else None
@@ -262,7 +367,7 @@ class WatchCoordination:
                  'owner': 'watch' if health == 'covering' else 'primary', 'revision': revision, 'signature': signature,
                  'last_check_at': (r or {}).get('last_check_at') or previous.get('last_check_at'),
                  'next_wake_at': (r or {}).get('next_wake_at'), 'observed_at': now, 'obligation': obligation,
-                 'had_watch': bool(chosen or previous.get('had_watch'))}
+                 'had_watch': bool(counted or previous.get('had_watch'))}
         self.error = None
         self.save('watch_coverage', 'state', value)
         return self.status()
@@ -330,12 +435,17 @@ class WatchCoordination:
             self.notice_error = type(error).__name__ + ': coverage notice pending'
 
     def message(self, value):
-        instruction = ('The selected watch covers. Re-read current coverage, then stop ONLY your own check-in and '
+        agent = (self.directory or {}).get('inbox_agent') or {}
+        covers = ('The inbox agent covers the check-in, as no #mgr-watch page is open: what it finds reaches you in '
+                  'its batch. ' if value.get('selected') == INBOX else 'The selected watch covers. ')
+        resume = (' The inbox agent can run this check-in instead: tell it to resume (oc.sh steer --manager inbox).'
+                  if value.get('selected') in (None, INBOX) and agent.get('status') in ('covering', 'starting') else '')
+        instruction = (covers + 'Re-read current coverage, then stop ONLY your own check-in and '
                        'self-started quota timers (Claude TaskStop, OpenCode your own background shell). Let a sweep '
                        'already in progress finish; do not arm a duplicate recurring loop.' if value['covering'] else
                        'No selected watch has confirmed current coverage. Re-read current coverage, check programs '
                        'and the quota of every subscription (oc.sh usage) NOW, and restore your own check-in and quota cadence while needed. '
-                       'Use the retained last check below, not a fresh 45-minute delay. Never revive quota50.py.')
+                       'Use the retained last check below, not a fresh 45-minute delay. Never revive quota50.py.' + resume)
         return (f"WATCH COVERAGE NOTICE — factual coordination, not Dan and not a continuation of an old turn.\n"
                 f"Revision {value['revision']}; selected {value.get('selected')}; health {value['health']}. "
                 f"Reason: {value['reason']}.\nLast completed check: {value.get('last_check_at')}; "

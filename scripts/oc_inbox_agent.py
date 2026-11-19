@@ -11,6 +11,10 @@ messages to the Manager, settles bookkeeping itself and batches everything else 
     oc.sh inbox_agent hold N --text "…" [--recommends "…"] [--urgent] [--every 30m]
     oc.sh inbox_agent done N [--note "…"]              item N settled with no reply and no batch
     oc.sh inbox_agent reply N (--text "…" | --file F)  its own bookkeeping answer to item N's sender
+    oc.sh inbox_agent finding KEY --text "…" [--program "[ap:P]"] [--recommends "…"] [--urgent] [--again | --known]
+                                                       its hourly check-in's finding, held for the batch once per KEY
+                                                       (it is the watch while no #mgr-watch page is open:
+                                                       oc.sh timer 50m --watch --inbox, [ap:Z08PJ3])
     oc.sh inbox_agent tick [--now] [--max S]           (background) at the batch's due time: send it to the primary
                                                        once its turn is closed, read the reply, fan the answers out
     oc.sh inbox_agent collect BATCH [--max S]          (background) the same, for a batch already sent
@@ -543,6 +547,44 @@ def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = 
 
 
 # @beacon[
+#   id=oc-inbox-agent@finding,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=The hourly check-in's one way into the batch: a finding (a death, a stall, a HALT nobody asked about, a quota line) becomes a new item through admit and arrived, sender `Inbox-NNN check-in`, and is disposed through hold (--urgent only under the urgent rules). Its KEY is remembered in the shared state, so a finding already reported (or recorded --known at the baseline) is not held again by this inbox or its successor; --again holds a reminder.,
+# ]
+def finding(key: str, text: str, *, program: str | None = None, recommends: str | None = None, urgent: bool = False,
+            again: bool = False, known: bool = False, session: str | None = None, now: float | None = None,
+            state_dir=None, band_reader=None) -> dict:
+    now = time.time() if now is None else now
+    key, text = " ".join(str(key or "").split()), " ".join(str(text or "").split())
+    if not key or not text:
+        raise ValueError("a finding needs its KEY and --text")
+    state = load(state_dir)
+    owner = _session_of(state, session)
+    if not owner:
+        raise ValueError("no inbox agent is registered")
+    seen = (state.get("findings") or {}).get(key)
+    if seen and not again:
+        return {"key": key, "held": False, "seen": seen}
+    if known:
+        with transaction(state_dir) as st:
+            st.setdefault("findings", {})[key] = {"at": now, "state": "known", "session": owner}
+        log_event("known", state_dir=state_dir, now=now, key=key, text=text)
+        return {"key": key, "held": False, "known": True}
+    title = ((state.get("sessions") or {}).get(owner) or {}).get("title") or "Inbox"
+    summary = f"Reminder (first reported {hhmm(seen['at'])} UTC): {text}" if seen else text
+    n = admit(session=owner, sender=f"{title} check-in", sender_kind="checkin", program=program, reply=None, sid=None,
+              verb="writes", under=None, text=summary, now=now, state_dir=state_dir)
+    arrived(n, now=now, state_dir=state_dir)
+    result = hold(n, summary, recommends=recommends, urgent=urgent, session=owner, now=now, state_dir=state_dir,
+                  band_reader=band_reader)
+    with transaction(state_dir) as st:
+        st.setdefault("findings", {})[key] = {"at": (seen or {}).get("at", now), "state": "reported", "n": n,
+                                               "session": owner, "reminded_at": now if seen else None}
+    return {**result, "key": key, "held": True, "reminder": bool(seen)}
+
+
+# @beacon[
 #   id=oc-inbox-agent@done,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
@@ -999,6 +1041,8 @@ def render_event(e: dict) -> str:
         return f"{t} ✓ {e.get('n')} noted by the primary ({e.get('batch')})"
     if ev in ("asked-again", "unanswered", "unsent"):
         return f"{t} ⚠️ {e.get('batch')} {ev}"
+    if ev == "known":
+        return f"{t} 🔭 known at the check-in's baseline, never batched · {e.get('key')} · {clip(e.get('text'))}"
     return f"{t} · {ev} · {clip(json.dumps({k: v for k, v in e.items() if k not in ('at', 'event')}))}"
 
 
@@ -1064,6 +1108,9 @@ def prune(state: dict, now: float) -> None:
     batches = state.get("batches") or {}
     for key in [k for k, b in batches.items() if b.get("state") != "sent" and (b.get("created_at") or 0) < old]:
         batches.pop(key)
+    findings = state.get("findings") or {}
+    for key in [k for k, f in findings.items() if max(f.get("at") or 0, f.get("reminded_at") or 0) < old]:
+        findings.pop(key)
 
 
 # ----------------------------------------------------------------------------- the command
@@ -1110,6 +1157,15 @@ def main(argv=None) -> int:
     holds.add_argument("--urgent", action="store_true", help="straight to the primary, now")
     holds.add_argument("--every", help="this window's cadence instead of posture's (e.g. 30m)")
     holds.add_argument("--session")
+    finds = verbs.add_parser("finding", help="a check-in finding into the next batch, once per KEY")
+    finds.add_argument("key", help="the problem's identity, e.g. '[ap:P] -003 stuck since 13:50'")
+    finds.add_argument("--text", required=True, help="one or two lines for the primary: what, since when, what you checked")
+    finds.add_argument("--program", help="the program it concerns, [ap:P]")
+    finds.add_argument("--recommends", help="the act you think is needed (the primary acts)")
+    finds.add_argument("--urgent", action="store_true", help="straight to the primary (the urgent rules only)")
+    finds.add_argument("--again", action="store_true", help="hold a KEY already reported once more, as a reminder")
+    finds.add_argument("--known", action="store_true", help="record KEY as known (the baseline): never batched")
+    finds.add_argument("--session")
     dones = verbs.add_parser("done", help="item N settled: no reply, no batch")
     dones.add_argument("n", type=int)
     dones.add_argument("--note")
@@ -1167,6 +1223,19 @@ def main(argv=None) -> int:
             result = hold(args.n, args.text, recommends=args.recommends, urgent=args.urgent,
                           every=duration(args.every) if args.every else None, session=args.session)
             _print_hold(result)
+            return 0
+        if args.verb == "finding":
+            result = finding(args.key, args.text, program=args.program, recommends=args.recommends,
+                             urgent=args.urgent, again=args.again, known=args.known, session=args.session)
+            if result.get("held"):
+                _print_hold(result)
+            elif result.get("known"):
+                print(f"Known: {result['key']} (the baseline): never batched.")
+            else:
+                seen = result["seen"]
+                print(f"Already {'known' if seen.get('state') == 'known' else 'reported'} since {hhmm(seen['at'])} "
+                      f"UTC{' (' + TOKEN + str(seen['n']) + ')' if seen.get('n') else ''}: not held again "
+                      "(--again holds a reminder).")
             return 0
         if args.verb == "done":
             done(args.n, args.note, session=args.session)

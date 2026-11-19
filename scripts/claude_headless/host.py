@@ -4011,7 +4011,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-#   comment=One local verb per capability, with watch coverage registration/status beside native controls, accounts and observations. Health advertises the supervision-owned bridge; after SIGTERM only read-only verbs enter while admitted writers drain.,
+#   comment=One local verb per capability, with watch coverage registration/status (a sub-session page or the inbox agent) beside native controls, accounts and observations. Health advertises the supervision-owned bridge and its inbox capability; after SIGTERM only read-only verbs enter while admitted writers drain.,
     # ]
     async def dispatch(self, packet):
         method, params = packet.get('method'), packet.get('params', {})
@@ -4041,7 +4041,9 @@ class Host:
                             'use_account', 'account_status', 'admit_account', 'release_account_admission'],
                     'account_admission': 1, 'default_account_switch': 1, 'fork_login': 1,
                     'workflowy_readiness': 1, 'workflowy_invocation': 1,
-                    'watch_coordination': {'version': 1, 'cadence_seconds': 60, 'grace_seconds': 600,
+                    # inbox: watch_update proves the inbox agent's check-in (session 'inbox'); oc.sh timer --watch
+                    # --inbox reports "registration not confirmed" to a host without it, never calling it.
+                    'watch_coordination': {'version': 1, 'cadence_seconds': 60, 'grace_seconds': 600, 'inbox': 1,
                                            'coverage': self.supervisor.watch.status()},
                     'forget': self.forget_health(),
                     # What this start found: cc- ID lists, each generation in one of them, read by the warm restart.

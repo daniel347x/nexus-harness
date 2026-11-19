@@ -445,3 +445,34 @@ def test_the_registered_session_is_known_as_itself(tmp_path):
     found = inbox.registered(ONE, inbox.load(tmp_path))
     assert found == {"session": ONE, "title": "Inbox-001", "page": PAGE, "current": True}
     assert inbox.registered("ses_someone_else", inbox.load(tmp_path)) is None and inbox.registered(None) is None
+
+
+# ------------------------------------------------------------------------------------ the hourly check-in's findings
+
+def test_a_check_in_finding_is_held_once_per_key_and_its_successor_inherits_what_was_reported(capsys):
+    import oc_inbox_agent as ia
+    ia.start("[ap:INBX01]", launcher=lambda *a: "ses_a", check_host=False, now=1000)
+    band = lambda: ("cold", "Claude cold")  # noqa: E731
+    key = "[ap:PROG01] -003 stuck since 09:50"
+    first = ia.finding(key, "Conductor -003 ended with no Result", program="[ap:PROG01]", now=1100, band_reader=band)
+    assert first["held"] and not first["urgent"] and first["due"] == 1100 + ia.EVERY
+    item = ia.load()["items"][str(first["n"])]
+    assert (item["state"], item["sender"], item["sender_kind"], item["program"]) == (
+        "held", "Inbox-001 check-in", "checkin", "[ap:PROG01]")
+    assert not ia.finding(key, "the same, an hour later", now=1200, band_reader=band)["held"]
+    assert ia.finding("[ap:PROG02] on hold", "Dan's hold", known=True, now=1200)["known"]
+    assert not ia.finding("[ap:PROG02] on hold", "still on hold", now=1300, band_reader=band)["held"]
+    ia.start("[ap:INBX02]", successor_of="ses_a", launcher=lambda *a: "ses_b", check_host=False, now=1400)
+    assert not ia.finding(key, "the successor sees it too", now=1500, band_reader=band)["held"]
+    reminder = ia.finding(key, "still stuck after two wakes", again=True, now=1600, band_reader=band)
+    assert reminder["held"] and reminder["reminder"]
+    assert ia.load()["items"][str(reminder["n"])]["summary"].startswith("Reminder (first reported 00:18 UTC)")
+    events = [e["event"] for e in ia.read_log()]
+    assert events.count("in") == 2 and events.count("held") == 2 and events.count("known") == 1
+    text = ia.compose_batch("B0001", ia.waiting(ia.load()), title="Inbox-002", now=1700)
+    assert "B0001.1 · Inbox-001 check-in · [ap:PROG01] · 📥1" in text
+    assert ia.main(["finding", "[ap:PROG02] on hold", "--text", "x"]) == 0
+    assert "Already known since 00:20 UTC: not held again" in capsys.readouterr().out
+    state = ia.load()
+    ia.prune(state, 1700 + ia.KEEP_DAYS * 86400 + 1)
+    assert state["findings"] == {}
