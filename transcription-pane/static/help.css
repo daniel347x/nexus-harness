@@ -87,6 +87,15 @@
 .opc-help-overlay [data-cat="al-layer"] { --c: #b79bff; }
 .opc-help-overlay [data-cat="al-format"] { --c: #e6c65c; }
 .opc-help-overlay [data-cat="al-command"] { --c: #5cc8bb; }
+/* The inbox tab's categories: what reaches it, what the inbox settles itself, the batch and its guard (scripts), the
+   primary's answer, what a program receives, starting and checking it, its history. */
+.opc-help-overlay [data-cat="ib-in"] { --c: #6fb1ff; }
+.opc-help-overlay [data-cat="ib-sort"] { --c: #f5a55c; }
+.opc-help-overlay [data-cat="ib-batch"] { --c: #4fd0e0; }
+.opc-help-overlay [data-cat="ib-answer"] { --c: #5fd39a; }
+.opc-help-overlay [data-cat="ib-relay"] { --c: #f58fb5; }
+.opc-help-overlay [data-cat="ib-you"] { --c: #e6c65c; }
+.opc-help-overlay [data-cat="ib-record"] { --c: #b79bff; }
 .opc-help-toc { flex: 0 0 244px; overflow-y: auto; padding: 10px 8px 12px; border-right: 1px solid var(--h-line); background: var(--h-sunk); }
 .opc-help-toc-sec { display: flex; flex-direction: column; gap: 1px; width: 100%; padding: 7px 10px; border-radius: 8px; }
 .opc-help-toc-sec b { font-size: 15px; font-weight: 700; }

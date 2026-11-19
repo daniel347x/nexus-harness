@@ -37,7 +37,7 @@ At its top, always, the organizing table (*At a glance*): the selected tab's own
 `window.opcHelpContent.glance` when it has none. It folds into the bar; each tab remembers its own open or folded
 choice in this browser across closes and page reloads (`pane_help_glance_v1`), on desktop and `/m`.
 Untouched tabs start unfolded; separate browsers keep separate choices.
-Three tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js`:
+Four tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js`:
 - **Jobs · Questions · Messages** (`id: 'kinds'`, `sections`): a table of contents beside one section (Jobs, Questions or
   looks, Messages, The boom, stage by stage, then Doorbells and Edge cases). Its rows answer *the prompt goes in · the long
   answer lives · what comes back* and open to reasons, the command, labelled details and fine print; a colour names each
@@ -48,7 +48,12 @@ Three tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.j
   how programs obey, covered and not covered, and where it stands (*Today*, *Not yet*, *Not settled*); then old and new,
   commands and files, and where its pages differ from the code. Its own `glance` sets out the five steps from your words
   to a Conductor's next worker; its row `columns` are *In plain words · Exactly · Who works it out*.
-- **Glossary** (`id: 'glossary'`, `glossary`): grouped terms for both tabs, with a box that narrows them. A `[[term]]`
+- **📥 Inbox · batched Manager messages** (`id: 'inbox'`, `sections`): the inbox agent as built, a short guide: how it
+  works (with one message's path, start to end), what reaches it, what it settles and never decides, the batch, how the
+  primary answers (the batch-id grammar and its guard), what each program receives (the relay labels), when it is not
+  covering, starting and checking it, and where it stands; then commands, pages and code. Its own `glance` sets out five
+  steps from a program's message to its answer; its row `columns` are *In plain words · Exactly · Who does it*.
+- **Glossary** (`id: 'glossary'`, `glossary`): grouped terms for every tab, with a box that narrows them. A `[[term]]`
   anywhere in the content is dotted and shows its definition on hover or tap.
 
 Add a tab as another data object in `tabs`: `id`, `title`, and either `sections` with three `columns` or grouped `glossary`
@@ -64,7 +69,8 @@ A short or narrow window scrolls the whole Help as one; the phone gets one colum
 When a work, question or message mode changes, update the content and its `checked` line with the other documentation.
 The allocator tab describes the allocator agent and `oc.sh posture` as built (rewritten by [ap:E74ZGR] when the agent
 went live; the old solver's build, [ap:MDQ6N8], is closed). A change to the allocator's code or its pages keeps that tab,
-its Glossary terms and `checked` current too. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
+its Glossary terms and `checked` current too. The inbox tab describes the inbox agent (`oc_inbox_agent.py`, its routing in
+`oc_steer.py` and `oc_managers.py`, its job page [ap:Z08PJ3]) the same way. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
 Activation for Help content: a page reload, no server restart. The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
@@ -5600,13 +5606,14 @@ it, the kept choice, its busy count, sideways and iPad-sized frames). `help-moda
 `/m` top row with `help.js`, `help-content.js` and `help.css`: the button last in each row with the existing order kept, the five
 phone views, ☀ and ? on one line at 390 and 375 px; the content's shape (the table's three kinds and their sections, the Jobs
 order, every entry's three cells and its two table-named fields, every `[[term]]` in the Glossary, no bare internal name in a
-closed row); the wide modal with the selected tab's organizing table on top, all three tabs, the contents beside one section, a colour to each
+closed row); the wide modal with the selected tab's organizing table on top, all four tabs, the contents beside one section, a colour to each
 category, rows under their column header, an opened entry (the reasons, the command, the labelled details, the fine print
 folded), a term's definition, the table's rows and the contents leading to sections and entries, Doorbells and Edge cases, the
 Glossary and its filter, the fold, the kept place, Escape, Close and the backdrop; the allocator tab's sections, three columns,
 own organizing table, links down to sections and entries, cross-tab section navigation, raw worked examples, its worked
-example recomputed from its readings, and the formulas, thresholds and no-solver verdict it states; and at
-phone width one scrolling column (the table as cards, the contents as chips, rows and fields stacked, glare) with the three
+example recomputed from its readings, and the formulas, thresholds and no-solver verdict it states; the inbox tab's
+sections, own organizing table and navigation, and the reply grammar, relay labels, cadence and start line it states; and at
+phone width one scrolling column (the table as cards, the contents as chips, rows and fields stacked, glare) with the four
 tabs scrolling sideways. `phone-glare.html` loads the actual `/m` and `/m-programs.html` markup and styles with `glare.js`
 where they load it, in `<head>`: off at the first paint by default, the ☀ at the end of the views row with the views
 keeping their thumb width and sliding on 390 and 375 px phones, the normal colours and sizes untouched, one tap on (kept as `pane_m_v1:glare`,

@@ -7,7 +7,8 @@
 // row's existing order and the phone views' fit are checked as phone-glare.html and pane-toggles.html check them.
 // The modal: the organizing table on top, the tabs under it, the table of contents beside one section, the entries'
 // rows and what opens in them, the allocator tab (its own organizing table, contents and sections, links that walk down
-// to a section or an entry, a worked example shown as written and recomputed), the Glossary and its terms' definitions, on
+// to a section or an entry, a worked example shown as written and recomputed), the inbox tab (its own organizing table,
+// contents and sections, the reply grammar and relay labels as built), the Glossary and its terms' definitions, on
 // the desktop (wide) and at phone width. Each tab's
 // At a glance choice survives close/reopen and actual document reloads, independently even when tabs share a table.
 (async()=>{
@@ -56,8 +57,8 @@
       JSON.stringify(content.glance.columns)===JSON.stringify(['Kind','Modes','The long answer lives','What comes back to the caller'])&&
       content.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='A job>jobs|A question or a look>questions|A message>messages'&&
       content.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&content.glance.whyTitle&&content.glance.why.length===3&&/tool mode/.test(content.glance.why[2]));
-    check('content: three tabs, the kinds, the allocator, then the Glossary; the kinds\' sections match the table\'s rows, then the boom stage by stage, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
-      content.tabs.map(t=>t.id).join()==='kinds,allocator,glossary'&&kinds.sections.length>=4&&gloss.id==='glossary'&&
+    check('content: four tabs, the kinds, the allocator, the inbox, then the Glossary; the kinds\' sections match the table\'s rows, then the boom stage by stage, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
+      content.tabs.map(t=>t.id).join()==='kinds,allocator,inbox,glossary'&&kinds.sections.length>=4&&gloss.id==='glossary'&&
       kinds.sections.slice(0,3).map(s=>s.id+':'+s.title).join('|')==='jobs:Jobs|questions:Questions or looks|messages:Messages'&&
       kinds.sections[3].id==='boom-stages'&&!kinds.sections[3].aside&&
       kinds.sections.slice(4).every(s=>s.aside)&&kinds.columns.join('|')==='The prompt goes in|The long answer lives|What comes back');
@@ -251,6 +252,67 @@
       /model@level/.test(terms.get('seat').text)&&!/seat allocator.s words for a program/i.test(terms.get('policy').text)&&
       !/receipt/i.test(JSON.stringify(alloc))&&/the allocator tab rewritten/.test(content.checked)&&/995bc532/.test(content.checked)&&!/1J8RYL|bda7b229/.test(content.checked)&&
       /corrected against its factual check \[ap:T9JZIE\]/.test(content.checked)&&/887f3eae/.test(content.checked));
+    // ---- The inbox tab: the inbox agent as built (oc_inbox_agent.py, oc_steer.py, oc_managers.py on main at f896f7da;
+    // its job page [ap:Z08PJ3]); the pins hold its grammar, labels, cadence and start line to the code's own words
+    const inbox=content.tabs.find(t=>t.id==='inbox')||{sections:[],glance:{rows:[],columns:[],why:[]},columns:[]};
+    const isec=id=>inbox.sections.find(s=>s.id===id)||{items:[],lead:[]},iall=inbox.sections.flatMap(entriesOf),ient=id=>JSON.stringify(iall.find(e=>e.id===id)||{});
+    const icmd=id=>(iall.find(e=>e.id===id)||{}).cmd,itable=id=>(isec(id).items.find(i=>i.table)||{table:{rows:[]}}).table;
+    check('inbox: a tab of its own after the allocator, before the Glossary, named 📥 Inbox · batched Manager messages (never halt), its rows answering in plain words · exactly · who does it; its own organizing table: five steps from a program\'s message to its answer, each opening its section, and four reasons; its ids are its own',
+      inbox.title==='📥 Inbox · batched Manager messages'&&!/halt/i.test(inbox.title)&&inbox.columns.join('|')==='In plain words|Exactly|Who does it'&&inbox.jump===true&&
+      inbox.glance.columns.join('|')==='Step|Who does it|When|What comes out'&&
+      inbox.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='1 · A message arrives>ib-reaches|2 · The inbox sorts it>ib-sorts|3 · One batch goes to the primary>ib-batch|4 · The primary answers once>ib-answer|5 · Each answer goes out>ib-relay'&&
+      inbox.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&inbox.glance.why.length===4&&
+      has(inbox.glance.why.join(' '),/One wake answers many messages/,/The inbox never decides/,/Urgent things skip the wait/,/nothing changes/)&&
+      inbox.sections.every(s=>s.id.startsWith('ib-'))&&iall.every(e=>e.id.startsWith('ib-'))&&
+      new Set([...ids,...aall.map(e=>e.id),...iall.map(e=>e.id)]).size===ids.length+aall.length+iall.length&&
+      new Set(content.tabs.flatMap(t=>(t.sections||[]).map(s=>s.id))).size===content.tabs.reduce((n,t)=>n+(t.sections||[]).length,0));
+    check('inbox: its sections follow a message (how it works, what reaches it, what it settles, the batch, how the primary answers, what each program receives, when it is not covering, starting and checking it, where it stands), then one aside; every entry has a category, a name and the three cells, its third saying who does it, and its fields in pairs ('+iall.length+' entries)',
+      inbox.sections.map(s=>s.id).join(' ')==='ib-how ib-reaches ib-sorts ib-batch ib-answer ib-relay ib-fallback ib-start ib-today ib-commands'&&
+      inbox.sections.slice(0,9).every(s=>!s.aside)&&inbox.sections.slice(9).every(s=>s.aside)&&iall.length>=20&&
+      iall.every(e=>e.id&&e.cat&&e.name&&e.in&&e.lives&&e.back&&(e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1]))&&
+      iall.every(e=>/^\*\*(Code|The inbox|The primary|You|The Manager)\*\*/.test(e.back)));
+    check('inbox: what it is (one cheap standing session, not a sub-session, deciding nothing) and what reaches it: a program\'s plain --manager, the allocator\'s notices even as --manager primary, a word through --manager inbox (never to a stopped one), replies batched too; what still goes straight to the primary',
+      has(isec('ib-how').lead.join(' '),/one cheap standing session/,/one batch about every 15 minutes/,/not a sub-session/,/decides nothing/)&&
+      has(ient('ib-r-program'),/plain `oc\.sh steer --manager` from anyone but a Manager/,/📥7/,/1,500 characters/)&&
+      has(ient('ib-r-allocator'),/even though it names `--manager primary`/,/Seat allocator writes: 📥8/)&&has(ient('ib-r-inbox'),/is overdue/,/never a stopped one/)&&
+      has(ient('ib-r-replies'),/reply with oc\.sh steer --manager/)&&
+      (()=>{const r=itable('ib-reaches').rows.map(x=>x[0]).join('|');return has(r,/Your own words/,/--manager primary/,/A Manager/,/Doorbells/,/Watch-coverage/);})());
+    check('inbox: one disposition per message within 20 minutes: settle (nothing sent), answer from the record (its own label), hold with the sender\'s recommendation, or at once for a critical program\'s HALT, a message for you, the allocator\'s spike or wall; unsure means hold; what it never does',
+      has(isec('ib-sorts').lead.join(' '),/one \[\[disposition\]\] within 20 minutes/,/goes to the primary/)&&entriesOf(isec('ib-sorts')).map(e=>e.id).join(' ')==='ib-s-done ib-s-reply ib-s-hold ib-s-urgent'&&
+      icmd('ib-s-done')==='oc.sh inbox_agent done N --note "…"'&&/Nothing is sent/.test(ient('ib-s-done'))&&/Inbox-NNN writes:/.test(ient('ib-s-reply'))&&
+      icmd('ib-s-hold')==='oc.sh inbox_agent hold N --text "…" --recommends "…"'&&icmd('ib-s-urgent')==='oc.sh inbox_agent hold N --urgent --text "…"'&&
+      has(ient('ib-s-urgent'),/class: critical/,/addressed to you/,/runaway spike/,/paused at a wall/)&&/a wrong hold costs one line in a batch; a wrong settle loses a question/.test(ient('ib-s-done'))&&
+      (()=>{const l=(isec('ib-sorts').items.find(i=>i.list)||{list:[]}).list;return l.length>=4&&l[0][0]==='Decide'&&/never `--rules`/.test(l[0][1]);})());
+    check('inbox: the batch: 15 minutes from the first message held, an hour while posture reads Claude hot or at its wall, urgent at once; only once the primary\'s turn has closed; nothing held sends nothing and arms nothing; its head and its 8,000 characters',
+      has(isec('ib-batch').lead.join(' '),/15 minutes, or an hour while `oc\.sh posture` reads Claude hot or at its wall/,/once the primary's turn has closed/,/Nothing held: nothing is sent/)&&
+      has(ient('ib-b-window'),/An empty inbox arms nothing/,/`EVERY`, `HOT_EVERY`/)&&has(ient('ib-b-urgent'),/⚡ Urgent B0007/,/without waiting for the window or for the primary's turn to close/)&&
+      has(ient('ib-b-message'),/📦 Batch B0007 · N items · Inbox-NNN · HH:MM UTC/,/8,000 characters/,/50 minutes/,/INBOX_CAP/));
+    check('inbox: the primary answers in its own chat with no tool call, in the landed grammar (B0007.N → [ap:PROG]: …, (rules, under [ap:X]), (Dan rules), (noted), (hold)); only this batch\'s lines go out; no line: asked once, never guessed; an item without a line rides the next batch',
+      /with no tool call/.test(isec('ib-answer').lead[0])&&
+      [['ib-a-writes','B0007.N → [ap:PROG]: your words'],['ib-a-rules','B0007.N → [ap:PROG] (rules, under [ap:X]): your words'],['ib-a-dan','B0007.N → [ap:PROG] (Dan rules): your words'],
+        ['ib-a-noted','B0007.N (noted)'],['ib-a-hold','B0007 (hold)']].every(([id,cmd])=>icmd(id)===cmd)&&
+      has(ient('ib-a-guard'),/start with this batch's id/,/asks the primary once/,/never guesses/,/rides the next batch/,/never sent again/));
+    check('inbox: what each program receives: the primary\'s own head byte for byte, the inbox named only in the tail, (from … via Inbox-NNN, not Dan; reply with oc.sh steer --manager) or (relayed by … via Inbox-NNN); the relay reachable from code only; the inbox\'s own words never a ruling',
+      (()=>{const t=itable('ib-relay'),s=JSON.stringify(t.rows);return t.rows.length===5&&
+        has(s,/Manager-Session-306 writes: Yes, start it\. \(from Manager-Session-306 via Inbox-001, not Dan; reply with oc\.sh steer --manager\)/,
+          /Manager-Session-306 rules, under \[ap:X\]: Pause unit 4\. \(from Manager-Session-306 via Inbox-001, not Dan;/,/Dan rules: Ship it tonight\. \(relayed by Manager-Session-306 via Inbox-001\)/);})()&&
+      has(ient('ib-l-label'),/via Inbox-NNN/,/never as a command-line flag/)&&has(ient('ib-l-own'),/Inbox-NNN writes:/,/It never rules/));
+    check('inbox: not covering, every message reaches the Manager exactly as before (#mgr-inbox if open, else the primary); its four statuses and what makes each; what it held stays in its queue or moves to its successor',
+      /exactly as it did before the inbox existed/.test(isec('ib-fallback').lead[0])&&/#mgr-inbox/.test(isec('ib-fallback').lead[0])&&
+      (()=>{const t=itable('ib-fallback');return t.rows.map(r=>r[0].replace(/\*/g,'')).join('|')==='covering|starting|overdue|stopped'&&has(t.rows[2][2],/20 minutes/,/10 minutes/,/session gone/,/30 minutes/);})()&&
+      has(JSON.stringify(isec('ib-fallback')),/inbox_agent queue/,/successor/));
+    check('inbox: how you start and check it: the exact start line, status until covering (exit 0 · 3 · 4 · 5), oc.sh managers (its Inbox: line, Programs ask:), its history (oc.sh inbox_agent log, the 📜 Inbox log under its session page, in View), queue; stop and the handoff',
+      icmd('ib-c-start')==='oc.sh inbox_agent start --page "[ap:P4IUX5]"'&&
+      (iall.find(e=>e.id==='ib-c-start')||{run:[]}).run[0]==='bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh inbox_agent start --page "[ap:P4IUX5]"'&&
+      has(ient('ib-c-start'),/until it reads covering/,/Grok 4\.7/,/--model kimi/,/--model gpt/,/Never two/)&&has(ient('ib-c-status'),/exit 0 · 3 · 4 · 5/,/Inbox: covering · Inbox-001/)&&
+      has(ient('ib-c-managers'),/`Inbox:`/,/`Programs ask:`/)&&has(ient('ib-c-log'),/oc\.sh inbox_agent log/,/📜 Inbox log · YYYY-MM-DD/,/📄 View/,/inbox_agent queue/)&&
+      has(ient('ib-c-stop'),/--successor-of/,/ends no process/));
+    check('inbox: where it stands, marked (Today with what ends it, Not yet, Not settled); its Glossary terms; no receipt; checked names the tab and its commit; the kinds tab\'s An agent asks the Manager and the allocator\'s notice say where the inbox takes their messages',
+      (()=>{const m=isec('ib-today').items.filter(i=>i.mark);return m.length>=4&&m.every(i=>['Today','Not yet','Not settled'].includes(i.mark)&&i.note)&&
+        m.filter(i=>i.mark==='Today').every(i=>/\*Ends when\*/.test(i.note))&&/Not started/.test(m[0].note);})()&&
+      ['inbox agent','primary','item','disposition','batch','batch window','tick','answer line','relay','urgent'].every(t=>terms.has(t))&&
+      !/receipt/i.test(JSON.stringify(inbox))&&/the inbox tab/.test(content.checked)&&/f896f7da/.test(content.checked)&&
+      has(said('steer-manager'),/\[\[inbox agent\]\]/,/\{\{ib-reaches\|/)&&has(aent('al-notice'),/\[\[inbox agent\]\]/,/\{\{ib-reaches\/ib-r-allocator\|/));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
@@ -284,8 +346,10 @@
     check('desktop: beneath it, "'+content.glance.whyTitle+'" and its three reasons; the third keeps the boom a question, tool calls inside it',
       rect(why()).top>=rect(table()).bottom-1&&q('h3',why()).textContent===content.glance.whyTitle&&qa('li',why()).length===3&&
       /A job:/.test(qa('li',why())[0].textContent)&&/A question:/.test(qa('li',why())[1].textContent)&&/A boom:.*inside the question/.test(qa('li',why())[2].textContent));
-    check('desktop: three tabs under it ('+tabs().map(t=>t.textContent).join(' | ')+'), the first selected',tabs().length===3&&tabs()[0].getAttribute('aria-selected')==='true'&&
-      tabs()[1].textContent==='The allocator'&&tabs()[2].textContent==='Glossary'&&tabs().slice(1).every(t=>t.getAttribute('aria-selected')==='false'));
+    check('desktop: four tabs under it ('+tabs().map(t=>t.textContent).join(' | ')+'), the first selected, on one line',tabs().length===4&&tabs()[0].getAttribute('aria-selected')==='true'&&
+      tabs()[1].textContent==='The allocator'&&tabs()[2].textContent==='📥 Inbox · batched Manager messages'&&tabs()[3].textContent==='Glossary'&&
+      tabs().slice(1).every(t=>t.getAttribute('aria-selected')==='false')&&new Set(tabs().map(t=>Math.round(rect(t).top))).size===1&&
+      rect(tabs()[3]).right<=rect(q('.opc-help-tabs')).right);
     const pane=()=>q('.opc-help-kinds-pane'),toc=()=>q('.opc-help-toc'),main=()=>q('.opc-help-main'),secs=()=>qa('.opc-help-toc-sec',pane());
     const pageOf=id=>q('.opc-help-page[data-section="'+id+'"]'),current=()=>secs().filter(s=>s.getAttribute('aria-current')==='true').map(s=>s.dataset.section).join();
     check('desktop: below, a table of contents on the left and one section on the right, most of the width ('+Math.round(rect(main()).width/box().width*100)+'%)',
@@ -430,11 +494,46 @@
       (dw.managerHelp.show('al-covered'),shown(ap())&&acurrent()==='al-covered'&&shown(aglance())&&!shown(glance())&&tabs()[1].getAttribute('aria-selected')==='true')&&
       (dw.managerHelp.show('edges'),shown(pane())&&current()==='edges'&&shown(glance())&&!shown(aglance())&&tabs()[0].getAttribute('aria-selected')==='true'));
 
-    // ---- the Glossary
+    // ---- the inbox tab: its own organizing table, contents and sections; the other tabs left as they were
     tabs()[2].click();await sleep(10);
+    const ip=()=>q('.opc-help-kinds-pane[data-tab="inbox"]'),iglance=()=>q('.opc-help-glance[data-tab="inbox"]'),isecs=()=>qa('.opc-help-toc-sec',ip());
+    const icurrent=()=>isecs().filter(s=>s.getAttribute('aria-current')==='true').map(s=>s.dataset.section).join(),imain=()=>q('.opc-help-main',ip());
+    check('desktop: the inbox tab shows its own organizing table in place of the others (five steps, a row each, the bar naming it, four reasons), its own contents ('+isecs().length+' sections, the aside under a rule), How it works on show first, no row of the table marked',
+      tabs()[2].getAttribute('aria-selected')==='true'&&shown(ip())&&!shown(ap())&&!shown(pane())&&shown(iglance())&&!shown(aglance())&&!shown(glance())&&
+      rect(iglance()).bottom<=rect(q('.opc-help-tabs')).top+1&&
+      qa('tbody tr',iglance()).map(r=>r.querySelector('th button').textContent).join('|')==='1 · A message arrives|2 · The inbox sorts it|3 · One batch goes to the primary|4 · The primary answers once|5 · Each answer goes out'&&
+      qa('thead th',iglance()).map(t=>t.textContent).join('|')===inbox.glance.columns.join('|')&&/from a program/.test(q('.opc-help-glance-toggle').textContent)&&
+      qa('li',q('.opc-help-why',iglance())).length===4&&isecs().length===inbox.sections.length&&qa('.opc-help-toc-rule',ip()).length===1&&icurrent()==='ib-how'&&
+      qa('.opc-help-page',ip()).filter(shown).length===1&&shown(pageOf('ib-how'))&&!qa('tbody tr',iglance()).some(r=>r.classList.contains('opc-help-here'))&&
+      qa('.opc-help-card',pageOf('ib-how')).length===3&&!!q('.opc-help-run',pageOf('ib-how')));
+    q('th button',qa('tbody tr',iglance())[3]).click();await sleep(10);
+    check('desktop: a row of its table (the primary answers once) opens How the primary answers, marks only its row and lists its entries in the contents; its rows line up under the tab\'s own three columns, each form of the grammar as code',
+      icurrent()==='ib-answer'&&shown(pageOf('ib-answer'))&&!shown(pageOf('ib-how'))&&qa('tbody tr',iglance()).map(r=>r.classList.contains('opc-help-here')).join()==='false,false,false,true,false'&&
+      qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item',ip()).length===entriesOf(isec('ib-answer')).length&&
+      qa('.opc-help-cols span',pageOf('ib-answer')).slice(1).map(c=>c.textContent).join('|')===inbox.columns.join('|')&&imain().scrollTop===0&&
+      q('summary .opc-help-cmd code',entry('ib-a-writes')).textContent==='B0007.N → [ap:PROG]: your words'&&
+      q('summary .opc-help-cmd code',entry('ib-a-hold')).textContent==='B0007 (hold)');
+    const iguard=entry('ib-a-guard');q('summary',iguard).click();await sleep(10);
+    check('desktop: an inbox entry opens to its labelled details and its fine print, folded; a colour to each of its categories',
+      iguard.open&&qa('.opc-help-fields dt',iguard).map(d=>d.textContent).join('|')==='No answer line at all|An item with no line|Never twice'&&!q('.opc-help-fine',iguard).open&&
+      new Set(['ib-r-program','ib-s-done','ib-a-guard','ib-a-writes','ib-l-label','ib-c-start','ib-c-log'].map(colour)).size===7);
+    isecs()[0].click();await sleep(10);
+    const ilinks=qa('.opc-help-go',pageOf('ib-how'));
+    check('desktop: How it works links down ('+ilinks.length+' links); a link opens its section in place and marks its row; nothing in the inbox tab is left as a raw asterisk or a raw link; the page never widens',
+      ilinks.length>=2&&(()=>{const a=ilinks.find(l=>l.dataset.go==='ib-sorts'&&!l.dataset.entry);if(!a)return false;a.click();
+        return icurrent()==='ib-sorts'&&qa('tbody tr',iglance())[1].classList.contains('opc-help-here');})()&&
+      (()=>{const text=[ip(),iglance()].map(n=>{const c=n.cloneNode(true);c.querySelectorAll('code, pre').forEach(x=>x.remove());return c.textContent;}).join('\n');
+        return !/\*/.test(text)&&!/\{\{|\}\}/.test(text);})()&&
+      imain().scrollWidth<=imain().clientWidth+1&&dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1);
+    check('desktop: show() with an inbox entry switches to its tab and opens it; show() with a kinds section switches back, its place kept',
+      (dw.managerHelp.show('ib-start','ib-c-start'),shown(ip())&&icurrent()==='ib-start'&&entry('ib-c-start').open&&shown(iglance())&&tabs()[2].getAttribute('aria-selected')==='true')&&
+      (dw.managerHelp.show('edges'),shown(pane())&&current()==='edges'&&shown(glance())&&!shown(iglance())&&tabs()[0].getAttribute('aria-selected')==='true'));
+
+    // ---- the Glossary
+    tabs()[3].click();await sleep(10);
     const gp=()=>q('.opc-help-glossary'),gterms=()=>qa('.opc-help-gloss-term',gp()).filter(shown);
     const count=gloss.glossary.reduce((n,g)=>n+g.terms.length,0);
-    check('desktop: the Glossary tab: '+count+' terms in '+gloss.glossary.length+' groups, in columns, the table still above it',tabs()[2].getAttribute('aria-selected')==='true'&&shown(gp())&&
+    check('desktop: the Glossary tab: '+count+' terms in '+gloss.glossary.length+' groups, in columns, the table still above it',tabs()[3].getAttribute('aria-selected')==='true'&&shown(gp())&&
       !shown(pane())&&shown(glance())&&gterms().length===count&&count>=40&&qa('.opc-help-gloss-group h3',gp()).length===gloss.glossary.length&&
       new Set(gterms().map(t=>Math.round(rect(t).left))).size>=2&&gterms().some(t=>q('dt',t).textContent==='Job'));
     const find=q('.opc-help-find',gp()),type=async v=>{find.value=v;find.dispatchEvent(new dw.Event('input',{bubbles:true}));await sleep(10);};
@@ -482,7 +581,8 @@
     check('phone: the organizing table comes first, each kind a card, each cell under its column\'s name',rect(pq('.opc-help-glance')).top<rect(pq('.opc-help-tabs')).top&&
       pw.getComputedStyle(prow).display==='block'&&rect(prow.cells[1]).top>=rect(prow.cells[0]).bottom-1&&rect(prow.cells[3]).top>=rect(prow.cells[2]).bottom-1&&
       pw.getComputedStyle(prow.cells[2],'::before').content==='"The long answer lives"'&&[...prow.cells].every(inside)&&pq('.opc-help-glance').querySelectorAll('.opc-help-why li').length===3);
-    check('phone: then the three tabs, the contents as one row of chips, and the section under them',pqa('[role="tab"]').length===3&&
+    check('phone: then the four tabs, scrolling sideways in their own row rather than widening the screen, the contents as one row of chips, and the section under them',pqa('[role="tab"]').length===4&&
+      pq('.opc-help-tabs').scrollWidth>pq('.opc-help-tabs').clientWidth&&new Set(pqa('[role="tab"]').map(t=>Math.round(rect(t).top))).size===1&&pbody.scrollWidth<=pbody.clientWidth+1&&
       rect(pq('.opc-help-toc')).top>=rect(pq('.opc-help-tabs')).bottom-1&&new Set([...pq('.opc-help-toc').querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&
       !pqa('.opc-help-toc-items').some(shown)&&rect(pq('.opc-help-page:not([hidden])')).top>=rect(pq('.opc-help-toc')).bottom-1);
     pov.querySelectorAll('.opc-help-toc-sec')[1].click();await sleep(10);
@@ -528,6 +628,20 @@
       [...pex.querySelectorAll('.opc-help-table td, .opc-help-note, .opc-help-text, .opc-help-cases dd, .opc-help-card')].every(n=>inside(n)&&n.scrollWidth<=n.clientWidth+1)&&
       pbody.scrollWidth<=pbody.clientWidth+1);
     pqa('[role="tab"]')[2].click();await sleep(10);
+    const pin=pq('.opc-help-kinds-pane[data-tab="inbox"]'),pig=pq('.opc-help-glance[data-tab="inbox"]'),pirow=pig.querySelector('tbody tr'),pihow=pin.querySelector('.opc-help-page[data-section="ib-how"]');
+    check('phone: the inbox tab: its own table as cards (a cell under its column\'s name), its contents one row of chips, How it works under them, its example wrapping inside the screen, nothing wider than the screen',
+      shown(pin)&&shown(pig)&&!shown(pal)&&!shown(pag)&&pw.getComputedStyle(pirow).display==='block'&&pw.getComputedStyle(pirow.cells[3],'::before').content==='"What comes out"'&&[...pirow.cells].every(inside)&&
+      new Set([...pin.querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&shown(pihow)&&
+      [...pihow.querySelectorAll('.opc-help-text, .opc-help-card, .opc-help-table td, .opc-help-note, .opc-help-more, .opc-help-run')].every(n=>inside(n)&&n.scrollWidth<=n.clientWidth+1)&&
+      pbody.scrollWidth<=pbody.clientWidth+1);
+    [...pin.querySelectorAll('.opc-help-toc-sec')].find(s=>s.dataset.section==='ib-answer').click();await sleep(10);
+    const pians=pin.querySelector('.opc-help-page[data-section="ib-answer"]'),pia=pians.querySelector('#opc-help-e-ib-a-writes'),piacells=[...pia.querySelectorAll('summary .opc-help-cell')];
+    check('phone: How the primary answers: its group headings a second row of chips kept in view, each form a row whose cells stack under its name, each with its label; nothing wider than the screen',
+      shown(pians)&&!shown(pihow)&&pw.getComputedStyle(pians.querySelector('.opc-help-jump')).position==='sticky'&&
+      rect(piacells[0]).top>=rect(pia.querySelector('.opc-help-name')).bottom-1&&rect(piacells[2]).top>=rect(piacells[1]).bottom-1&&
+      piacells.map(c=>pw.getComputedStyle(c,'::before').content).join('|')==='"In plain words"|"Exactly"|"Who does it"'&&
+      [...pians.querySelectorAll('details.opc-help-entry')].every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);
+    pqa('[role="tab"]')[3].click();await sleep(10);
     check('phone: the Glossary is one column, inside the screen',shown(pq('.opc-help-glossary'))&&new Set(pqa('.opc-help-gloss-term').map(t=>Math.round(rect(t).left))).size===1&&
       pqa('.opc-help-gloss-term').every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);
     const soft=()=>pw.getComputedStyle(pq('.opc-help-gloss-term dd')).color,dim=soft();
