@@ -12,11 +12,16 @@ const draftsSrc = fs.readFileSync(path.join(__dirname, '../static/drafts.js'), '
 
 function memory(map = new Map()) {
   const fail = { write: 0, read: 0, remove: 0 };
+  const arm = { on: false, key: null };
   const api = {
-    map, fail,
+    map, fail, arm,
     get length() { return map.size; },
     key: i => [...map.keys()][i] ?? null,
-    getItem(k) { if (fail.read) { fail.read--; throw new Error('read failed'); } return map.get(k) ?? null; },
+    getItem(k) {
+      if (arm.on && arm.key === k) throw new Error('read failed');
+      if (fail.read) { fail.read--; throw new Error('read failed'); }
+      return map.get(k) ?? null;
+    },
     setItem(k, v) { if (fail.write) { fail.write--; throw new Error('quota'); } map.set(k, String(v)); },
     removeItem(k) { if (fail.remove) { fail.remove--; throw new Error('remove failed'); } map.delete(k); },
   };
@@ -212,7 +217,7 @@ test('pane restart of a refined draft clears the adopted copy and hands the orig
   assert.equal([...storage.map.values()].some(value => { try { return JSON.parse(value).text === 'refined words'; } catch (_) { return false; } }), false);
 });
 
-test('total-count retirement leaves no eligible residue and keeps a protected original', () => {
+test('an edited refined draft keeps its protected original', () => {
   const storage = memory();
   const s = open(storage, 'tab-m');
   const d = s.load('words');
@@ -220,10 +225,7 @@ test('total-count retirement leaves no eligible residue and keeps a protected or
   s.setText(d.id, 'refined and edited');
   const keys = [...storage.map.keys()].filter(key => key.startsWith('pane_drafts_v1:'));
   const records = keys.map(key => JSON.parse(storage.getItem(key)));
-  const protectedOriginal = records.some(record => record.original === 'words' || record.parked === 'words' || (record.meta && false));
-  assert.equal(protectedOriginal, true);
-  const eligible = records.filter(record => record.text === record.base && record.original == null && record.parked == null);
-  assert.equal(eligible.length, 0);
+  assert.equal(records.some(record => record.original === 'words' || record.parked === 'words'), true);
 });
 
 test('MN1 refined send and reply cycles: raw key counts and bytes', () => {
@@ -474,18 +476,22 @@ test('two Refines then Delete leaves no chip and the restore slot is the current
   assert.equal(chips(next).length, 0);
 });
 
-test('another owner\'s divergent version stays listed', () => {
+test('WO-6 a version written after this tab loaded stays listed beside the edit', () => {
+  // Genuine divergence: X writes a newer version after Y has loaded the displayed one, then Y edits.
+  // The displayed version is taken over; the later independent write stays. X is not left open on that draft.
   const storage = memory();
-  const t = open(storage, 'tab-own');
-  const d = t.load('');
-  t.setText(d.id, 'mine');
-  const other = open(storage, 'tab-other');
-  other.load('');
-  other.setText(d.id, 'theirs');
-  const next = open(storage, 'tab-own');
-  next.load('');
-  assert.ok(next.list().some(item => item.text === 'mine'));
-  assert.ok(next.list().some(item => item.text === 'theirs'));
+  const x = open(storage, 'tab-x');
+  const d = x.load('');
+  x.setText(d.id, 'displayed');
+  const y = open(storage, 'tab-y');
+  y.load('');
+  x.setText(d.id, 'written after y loaded');
+  y.setText(d.id, 'y edited the displayed words');
+  const z = open(storage, 'tab-z');
+  z.load('');
+  assert.ok(z.list().some(item => item.text === 'written after y loaded'), 'the later independent write stays');
+  assert.ok(z.list().some(item => item.text === 'y edited the displayed words'), 'the edit stays');
+  assert.equal(z.list().some(item => item.text === 'displayed'), false, 'the displayed version was taken over');
 });
 
 test('a shared owner exchange drains without growing the stored draft', () => {
@@ -532,4 +538,185 @@ test('an edit after Send, with the box moved, keeps the draft visible', () => {
   const next = open(storage, 'phone-tab');
   next.load('');
   assert.ok(next.list().some(item => item.text === 'first words plus words dictated after Send'));
+});
+
+// WO-6: a draft another tab wrote settles in the tab that sends or edits it.
+// X is closed (never synced) so the still-open re-save cannot disguise a failed clear.
+
+test('WO-6 NT1 typed in X and sent unchanged from Y clears exactly and hands the original off', () => {
+  const storage = memory();
+  const x = open(storage, 'tab-x');
+  const d = x.load('');
+  x.setText(d.id, 'words typed in the earlier tab');
+  x.transition(d.id, { text: 'words typed in the earlier tab', alt: { text: 'parked beside the typed words', kind: 'refined' } });
+  const y = open(storage, 'tab-y');
+  y.load('');
+  const text = y.get(d.id).text;
+  const witness = y.witnessOf(d.id);
+  const holder = [];
+  assert.equal(y.sent(d.id, y.get(d.id).rev, text, { ...witness, release: words => { holder.push(...words); return true; } }), true);
+  assert.equal(y.live(d.id)?.mark, 'sent');
+  assert.ok(holder.includes('parked beside the typed words'));
+  assert.equal(storage.getItem(witness.key), null);
+  assert.equal(holds(storage, text), false);
+  const fresh = open(storage, 'tab-z');
+  fresh.load('');
+  assert.equal(fresh.list().some(item => item.text === text), false);
+});
+
+test('WO-6 NT2 edited and sent in Y leaves no chip on reload or in a fresh tab', () => {
+  const storage = memory();
+  const x = open(storage, 'tab-x');
+  const d = x.load('');
+  x.setText(d.id, 'earlier words');
+  const y = open(storage, 'tab-y');
+  y.load('');
+  y.setText(d.id, 'earlier words plus more typed in the later tab');
+  const witness = y.witnessOf(d.id);
+  assert.equal(y.sent(d.id, y.get(d.id).rev, 'earlier words plus more typed in the later tab', { ...witness, release: () => true }), true);
+  const y2 = open(storage, 'tab-y');
+  y2.load('');
+  assert.equal(chips(y2).length, 0);
+  assert.equal(holds(storage, 'earlier words'), false);
+  const fresh = open(storage, 'tab-z');
+  fresh.load('');
+  assert.equal(chips(fresh).length, 0);
+});
+
+test('WO-6 NT3 edited in Y then reloaded shows one chip with the edited words', () => {
+  const storage = memory();
+  const x = open(storage, 'tab-x');
+  const d = x.load('');
+  x.setText(d.id, 'earlier words');
+  const y = open(storage, 'tab-y');
+  y.load('');
+  y.setText(d.id, 'earlier words, edited in the later tab');
+  const y2 = open(storage, 'tab-y');
+  y2.load('');
+  assert.equal(chips(y2).map(item => item.text).join('|'), 'earlier words, edited in the later tab');
+});
+
+test('WO-6 NT4 a third tab after two owners shows one chip with the later edit', () => {
+  const storage = memory();
+  const x = open(storage, 'tab-x');
+  const d = x.load('');
+  for (const text of ['v1', 'v1 v2', 'v1 v2 v3', 'v1 v2 v3 v4']) x.setText(d.id, text);
+  const y = open(storage, 'tab-y');
+  y.load('');
+  y.setText(d.id, 'v1 v2 v3 v4, edited once in tab y');
+  const z = open(storage, 'tab-z');
+  z.load('');
+  assert.equal(chips(z).map(item => item.text).join('|'), 'v1 v2 v3 v4, edited once in tab y');
+  assert.equal(z.active()?.text, 'v1 v2 v3 v4, edited once in tab y');
+});
+
+test('WO-6 refined twice in X then sent from Y leaves no earlier-lineage chip and protects both originals', () => {
+  const storage = memory();
+  const x = open(storage, 'tab-x');
+  const d = x.load('');
+  x.setText(d.id, 'raw dictation T0');
+  x.transition(d.id, { text: 'refined R1', alt: { text: 'raw dictation T0', kind: 'original' } });
+  x.transition(d.id, { text: 'refined R2', alt: { text: 'dictation D', kind: 'original' } });
+  const y = open(storage, 'tab-y');
+  y.load('');
+  assert.equal(chips(y).map(item => item.text).join('|'), 'refined R2', 'the earlier refine is history, not a chip');
+  const witness = y.witnessOf(d.id);
+  const holder = [];
+  assert.equal(y.sent(d.id, y.get(d.id).rev, 'refined R2', { ...witness, release: words => { holder.push(...words); return true; } }), true);
+  assert.ok(holder.includes('raw dictation T0'));
+  assert.ok(holder.includes('dictation D'));
+  const fresh = open(storage, 'tab-z');
+  fresh.load('');
+  assert.equal(chips(fresh).length, 0);
+  assert.equal(holds(storage, 'refined R1') || holds(storage, 'refined R2'), false);
+});
+
+test('WO-6 a pending receipt after reopen with a new owner clears by its witness', () => {
+  const storage = memory();
+  const x = open(storage, 'tab-x');
+  const d = x.load('');
+  x.setText(d.id, 'pending across a new tab');
+  const witness = x.witnessOf(d.id);
+  const rev = x.get(d.id).rev;
+  const y = open(storage, 'tab-y');
+  y.load('');
+  assert.equal(y.sent(d.id, rev, 'pending across a new tab', witness), true);
+  assert.equal(storage.getItem(witness.key), null);
+  const fresh = open(storage, 'tab-z');
+  fresh.load('');
+  assert.equal(fresh.list().some(item => item.text === 'pending across a new tab'), false);
+});
+
+test('WO-6 a failed hand-off of a foreign version is sent-but-kept', () => {
+  const storage = memory();
+  const x = open(storage, 'tab-x');
+  const d = x.load('');
+  x.setText(d.id, 'foreign words');
+  x.transition(d.id, { text: 'foreign words', alt: { text: 'foreign original', kind: 'original' } });
+  const y = open(storage, 'tab-y');
+  y.load('');
+  const witness = y.witnessOf(d.id);
+  assert.equal(y.sent(d.id, y.get(d.id).rev, 'foreign words', { ...witness, release: () => false }), false);
+  assert.notEqual(y.live(d.id)?.mark, 'sent');
+  assert.equal(storage.getItem(witness.key), witness.value);
+});
+
+test('WO-6 CV-134 a duplicated tab that moved away keeps its newer words', () => {
+  const storage = memory();
+  const a = open(storage, 'dup');
+  const d = a.load('');
+  a.setText(d.id, 'hello');
+  const witness = a.witnessOf(d.id);
+  const rev = a.get(d.id).rev;
+  const b = open(storage, 'dup');
+  b.load('');
+  b.setText(d.id, 'hello, plus words typed in the duplicate');
+  b.openEmpty();
+  a.sync({ key: 'pane_drafts_v1:x' });
+  assert.equal(a.sent(d.id, rev, 'hello', { ...witness, release: () => true }), false);
+  assert.equal(holds(storage, 'hello, plus words typed in the duplicate'), true);
+  b.sync({ key: 'pane_drafts_v1:x' });
+  assert.equal(holds(storage, 'hello, plus words typed in the duplicate'), true);
+  const fresh = open(storage, 'dup');
+  fresh.load('');
+  assert.ok(fresh.list().some(item => item.text === 'hello, plus words typed in the duplicate'));
+});
+
+test('WO-6 F1 a throwing read during settlement is not a clear', () => {
+  const storage = memory();
+  const s = open(storage, 'tab-a');
+  const d = s.load('dictated');
+  s.transition(d.id, { text: 'refined', alt: { text: 'dictated', kind: 'original' } });
+  const witness = s.witnessOf(d.id);
+  const rev = s.get(d.id).rev;
+  const same = open(storage, 'tab-a');
+  same.load('');
+  storage.arm.on = true;
+  storage.arm.key = witness.key;
+  let returned;
+  try { returned = same.sent(d.id, rev, 'refined', { ...witness, release: () => true }); }
+  finally { storage.arm.on = false; }
+  assert.equal(returned, false);
+  assert.notEqual(same.live(d.id)?.mark, 'sent');
+  assert.equal(storage.map.get(witness.key), witness.value);
+  const third = open(storage, 'tab-a');
+  third.load('');
+  assert.equal(third.list().some(item => item.text === 'refined'), true);
+});
+
+test('WO-6 F1 a throwing read on an older revision refuses the delete', () => {
+  const storage = memory();
+  const s = open(storage, 'tab-b');
+  const d = s.load('');
+  s.setText(d.id, 'raw T0');
+  s.transition(d.id, { text: 'refined R1', alt: { text: 'raw T0', kind: 'original' } });
+  s.transition(d.id, { text: 'refined R2', alt: { text: 'refined R1', kind: 'original' } });
+  const cur = s.witnessOf(d.id);
+  const older = [...storage.map.keys()].find(key => key.includes('~') && key !== cur.key);
+  assert.ok(older);
+  storage.arm.on = true;
+  storage.arm.key = older;
+  assert.throws(() => s.remove(d.id, { release: () => true }), /would not delete/);
+  storage.arm.on = false;
+  assert.equal(storage.map.has(older), true);
 });

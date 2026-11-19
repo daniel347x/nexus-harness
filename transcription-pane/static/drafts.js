@@ -35,7 +35,7 @@
   //   id=opc-pane@createDrafts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The per-device draft store for one page (prefix): the shared edit-record owner writes each draft's current, original and parked words in one verified immutable version under that prefix, plus an order/active index that only orders and names. Colour, the facade revision and a persisted mark travel on the version, so an index race cannot drop them. Load re-adds any version the index misses (another tab's) and shows a divergent other-owner version beside this tab's. This page's own older revisions stay stored as protected history and are not chips. Load claims this page's own newest version into the live line without a new key or a removal, so the first edit after a reload transitions it and an exact ACK still names that version; a document that shares the owner does not republish on load or sync. A legacy single-key draft is decoded before any new write and is not adopted as a note. A Refine a reload cut off becomes a stopped mark. At most one empty draft, only while active. A Send settles this page's whole own line of that draft only after the originals hand-off, and only the acknowledged version when the draft's words changed; a changed draft stays on its chip. An unchanged clear shows ✓ briefly. Each draft keeps one alternate (before its last Refine, or a parked result) for Undo Refine.,
+  //   comment=The per-device draft store for one page (prefix): the shared edit-record owner writes each draft's current, original and parked words in one verified immutable version under that prefix, plus an order/active index that only orders and names. Colour, the facade revision and a persisted mark travel on the version, so an index race cannot drop them. Load re-adds any version the index misses and shows a version written independently beside the displayed draft. The displayed version's own earlier revisions, whichever tab wrote them, stay stored as protected history and are not chips. A displayed foreign version is adopted on edit: this tab's version is written first, then that exact foreign version is removed if its bytes are unchanged. Load claims this page's own newest version into the live line without a new key or a removal, so the first edit after a reload transitions it and an exact ACK still names that version; a document that shares the owner does not republish on load or sync. A legacy single-key draft is decoded before any new write and is not adopted as a note. A Refine a reload cut off becomes a stopped mark. At most one empty draft, only while active. A Send clears the acknowledged version by its receipt witness, whichever tab wrote or captured it, and that version's own past after the originals hand-off; only the acknowledged version goes when the words changed or a newer own version differs, and the chip stays. An unchanged clear shows ✓ briefly. Each draft keeps one alternate (before its last Refine, or a parked result) for Undo Refine.,
   // ]
   function create({ prefix, storage = root.localStorage, page = 'page', now = () => Date.now(), tabId = null,
     random = () => root.crypto.randomUUID(), later = (fn, ms) => root.setTimeout(fn, ms) } = {}) {
@@ -46,6 +46,43 @@
     const listeners = new Set();
 
     function read(key) { try { return storage.getItem(key); } catch (_) { return null; } }
+    // Settlement must not treat a throwing read as absence. Unknown is not gone.
+    function readKnown(key) {
+      try { return { ok: true, value: storage.getItem(key) }; }
+      catch (_) { return { ok: false, value: undefined }; }
+    }
+    function positivelyGone(key, value) {
+      const seen = readKnown(key);
+      if (!seen.ok) return false;
+      return seen.value !== value;
+    }
+    // A version key we cannot read is unknown, not gone. The owner's enumeration swallows that throw, so settlement
+    // has to notice it itself before it removes anything.
+    function unreadableVersion() {
+      try {
+        for (let i = 0; i < storage.length; i++) {
+          const key = storage.key(i);
+          if (!key || !key.startsWith(ITEM) || !key.includes('~')) continue;
+          if (!readKnown(key).ok) return true;
+        }
+      } catch (_) { return true; }
+      return false;
+    }
+    // Own versions go through the owner's clear, once. A foreign displayed version is removed only by its exact bytes.
+    // Do not retry an own clear: a one-shot delete failure must stay a failure.
+    function clearVersion(recordId, owner, witness) {
+      const exact = witness && typeof witness.key === 'string' ? { key: witness.key, value: witness.value } : null;
+      if (!exact) return false;
+      if (owner === ownerId() && recordId) return !!edits().clear(recordId, exact, { released: true });
+      return removeExact(exact);
+    }
+    // The acknowledged version and its own earlier revisions. A later different write is not in this line.
+    function acknowledgedPast(draftId, parsed) {
+      return edits().read({ includeResolved: true }).filter(entry =>
+        entry.record && entry.witness && entry.record.targetKind === 'main' && entry.record.key === draftId &&
+        entry.record.id === parsed.id && entry.record.owner === parsed.owner &&
+        (entry.record.rev <= parsed.rev || entry.record.text === parsed.text));
+    }
     function write(key, value) {
       storage.setItem(key, value);
       if (storage.getItem(key) !== value) throw new Error('browser storage readback failed');
@@ -172,8 +209,13 @@
       return typeof release === 'function' && release(unique) === true;
     }
     function holdingAcknowledged(draftId, text) {
-      return edits().read({ includeResolved: true }).some(entry => entry.record && entry.record.owner === ownerId() &&
-        entry.record.key === draftId && entry.record.text === text && entry.witness && read(entry.witness.key) === entry.witness.value);
+      return edits().read({ includeResolved: true }).some(entry => {
+        if (!entry.record || entry.record.owner !== ownerId() || entry.record.key !== draftId) return false;
+        if (entry.record.text !== text || !entry.witness) return false;
+        const seen = readKnown(entry.witness.key);
+        if (!seen.ok) return true;
+        return seen.value === entry.witness.value;
+      });
     }
     function changed(what = 'paint') { for (const fn of listeners) { try { fn(what); } catch (_) { /* a page's painter never breaks the store */ } } }
     // A sent chip still showing its ✓ no longer holds its colour: the next draft may take it at once.
@@ -238,15 +280,20 @@
             if (adopted && adopted.outcome !== 'memoryOnly') applyResult(facade, adopted);
             else { facade.recordId = null; facade.adoptedFrom = { id: chosen.record.id, witness: chosen.witness }; }
           } catch (_) { facade.recordId = null; }
+        } else if (chosen.witness && chosen.record.owner !== ownerId()) {
+          // The displayed foreign version: an edit writes ours first, then removes these exact bytes.
+          facade.recordId = null;
+          facade.adoptedFrom = { id: chosen.record.id, witness: chosen.witness };
         }
         drafts.set(id, facade);
         for (const other of list) {
           if (other === chosen) continue;
           if (other.record.text === chosen.record.text && (other.record.original ?? null) === (chosen.record.original ?? null) &&
             (other.record.parked ?? null) === (chosen.record.parked ?? null)) continue;
-          // This page's own older revision is history: stored, protected, not a chip. Another owner's divergent
-          // version is still shown beside the draft.
+          // This page's own older revision, and the displayed version's own earlier lineage, are history: stored,
+          // protected, not a chip. A version written independently is still shown beside the draft.
           if (other.record.owner === ownerId()) continue;
+          if (other.record.id === chosen.record.id && other.record.owner === chosen.record.owner) continue;
           const nid = newId();
           const extra = facadeFrom(other.record, other.witness, nid);
           extra.adoptedFrom = { id: other.record.id, witness: other.witness };
@@ -383,6 +430,7 @@
         const d = drafts.get(id); if (!d) return null;
         const line = d.owner === ownerId() ? ownLine(id) : [];
         const older = line.filter(entry => !d.witness || entry.witness.key !== d.witness.key);
+        if (unreadableVersion()) throw new Error('browser storage would not delete the draft');
         if (older.length) {
           const words = line.flatMap(entry => protectedWords(entry.record));
           // A verified holder is required before an older original goes. No holder offered: leave those versions
@@ -393,7 +441,7 @@
           if (held && (typeof release === 'function' || !words.length)) {
             for (const entry of older) {
               const gone = edits().clear(entry.record.id, entry.witness, { released: true }) || removeExact(entry.witness);
-              if (!gone && read(entry.witness.key) !== null) throw new Error('browser storage would not delete the draft');
+              if (!gone && !positivelyGone(entry.witness.key, entry.witness.value)) throw new Error('browser storage would not delete the draft');
             }
           }
         }
@@ -421,12 +469,12 @@
         deleted = null; active = d.id; sweep(active); persistIndex(); changed('switch');
         return d;
       },
-      // A Send's exact receipt. Unchanged: this page's whole own line of that draft goes, but only after every original
-      // and parked word on the line has reached the caller's holder, once. If that hand-off fails, or a version holding
-      // the acknowledged words remains, nothing is described as cleared. Changed after Send: only the acknowledged
-      // version may go, and the chip stays with the newer words (sent-but-kept, not cleared). Another owner's version
-      // is never in the line. The chip shows ✓ briefly when the line does clear; the box, if it showed that draft,
-      // moves to the empty draft.
+      // A Send's exact receipt. The witness, not this tab's identity, names the version. Unchanged: that version and
+      // its own past go, but only after every original and parked word on that line has reached the caller's holder,
+      // once. A newer own version whose words differ means the draft changed: only the acknowledged version goes, and
+      // the chip stays. Independently written words are not in the line. If the hand-off fails, a read is unknown, or
+      // a version holding the acknowledged words remains, nothing is described as cleared. The chip shows ✓ briefly
+      // when the line does clear; the box, if it showed that draft, moves to the empty draft.
       sent(id, rev, text, witness) {
         const d = drafts.get(id);
         if (!d) return false;
@@ -434,37 +482,50 @@
         if (ack) {
           let parsed;
           try { parsed = JSON.parse(ack.value); } catch (_) { return false; }
-          if (!parsed || parsed.text !== text || parsed.owner !== ownerId()) return false;
-          if (parsed.key !== id && parsed.id !== d.recordId) return false;
+          if (!parsed || parsed.text !== text) return false;
+          const namesDraft = parsed.key === id || parsed.id === d.recordId ||
+            (d.adoptedFrom && parsed.id === d.adoptedFrom.id) || (d.witness && ack.key === d.witness.key);
+          if (!namesDraft) return false;
+          const ackWitness = { key: ack.key, value: ack.value };
           const changed = () => d.text !== text;
+          const refuseIfStillThere = () => {
+            const seen = readKnown(ack.key);
+            return !seen.ok || seen.value === ack.value;
+          };
           // The draft no longer stands on the acknowledged words. Remove only that version, after its own hand-off,
           // and leave the chip. A failed hand-off removes nothing.
           if (changed()) {
             if (!handOff(protectedWords(parsed), ack.release)) return false;
-            const cleared = edits().clear(parsed.id, { key: ack.key, value: ack.value }, { released: true });
-            if (!cleared && read(ack.key) === ack.value) return false;
+            if (!clearVersion(parsed.id, parsed.owner, ackWitness) && refuseIfStillThere()) return false;
             return false;
           }
-          const line = ownLine(id);
-          if (changed()) {
+          const own = parsed.owner === ownerId();
+          const line = own ? ownLine(id) : acknowledgedPast(id, parsed);
+          // A stored own version newer than the acknowledged one, with different words, is a change: keep those words.
+          if (own && line.some(entry => entry.witness && entry.witness.key !== ack.key && entry.record.text !== text &&
+              ((entry.record.id === parsed.id && entry.record.rev > parsed.rev) || entry.record.at > parsed.at))) {
             if (!handOff(protectedWords(parsed), ack.release)) return false;
-            const cleared = edits().clear(parsed.id, { key: ack.key, value: ack.value }, { released: true });
-            if (!cleared && read(ack.key) === ack.value) return false;
+            if (changed()) return false;
+            if (!clearVersion(parsed.id, parsed.owner, ackWitness) && refuseIfStillThere()) return false;
             return false;
           }
           const words = [...line.flatMap(entry => protectedWords(entry.record)), ...protectedWords(parsed)];
           if (!handOff(words, ack.release)) return false;
-          if (changed()) return false;
+          if (changed() || unreadableVersion()) return false;
           for (const entry of line) {
             if (changed()) break;
-            const cleared = edits().clear(entry.record.id, entry.witness, { released: true });
-            if (!cleared && read(entry.witness.key) !== null) return false;
+            const cleared = clearVersion(entry.record.id, entry.record.owner, entry.witness);
+            if (!cleared && !positivelyGone(entry.witness.key, entry.witness.value)) return false;
           }
-          if (!changed() && read(ack.key) === ack.value) {
-            if (!edits().clear(parsed.id, { key: ack.key, value: ack.value }, { released: true })) return false;
+          if (!changed()) {
+            const seen = readKnown(ack.key);
+            if (!seen.ok) return false;
+            if (seen.value === ack.value && !clearVersion(parsed.id, parsed.owner, ackWitness)) return false;
           }
-          // An edit that landed during the read is kept. So is any own version that still holds the acknowledged words.
+          // An edit that landed during the read is kept. So is any version that still holds the acknowledged words.
           if (changed() || holdingAcknowledged(id, text)) return false;
+          if (!own && acknowledgedPast(id, parsed).some(entry => entry.record.text === text &&
+              !positivelyGone(entry.witness.key, entry.witness.value))) return false;
         } else {
           if (d.rev !== rev || d.text !== text) return false;
           const words = d.alt && typeof d.alt.text === 'string' && d.alt.text ? [d.alt.text] : [];

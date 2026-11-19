@@ -2060,11 +2060,13 @@ text, the words from before its last Refine, and a parked result are one verifie
 colour travels on the version. A version another tab wrote is its own key, so a late receipt cannot erase it, and load
 adds a key the index misses. This page's own older revision stays stored and is not a second chip. An old single-key
 draft is read before the first new write. A reload claims the stored version without a new key, so the first edit still
-saves and a receipt observed after the reload still clears those words. A Send receipt settles this page's own line of
-that draft only after the words from before Refine, including ones held only by an older revision, and a result still
-waiting in the menu, have gone to the bounded originals list (desktop ↩ originals, phone `pane_m_v1:original`); if that
-write does not stick, the draft stays. A draft edited after Send stays on its chip and is not described as cleared.
-Another tab's version is left alone. Two documents that share a tab's session do not republish each other's drafts.
+saves and a receipt observed after the reload still clears those words. A Send receipt settles the acknowledged
+version, whichever tab wrote or captured it, only after the words from before Refine, including ones held only by an
+older revision of that same version, and a result still waiting in the menu, have gone to the bounded originals list
+(desktop ↩ originals, phone `pane_m_v1:original`); if that write does not stick, the draft stays. A draft edited after
+Send stays on its chip and is not described as cleared. A version another tab wrote that this page displayed and then
+edited or sent is taken over or cleared exactly. A version written independently, beside or after the displayed one,
+is left alone and shown. Two documents that share a tab's session do not republish each other's drafts.
 Checks:
 `tests/drafts.test.cjs` and `tests/u07-exact.test.cjs`. Activation: a page reload (desktop and `/m`).
 
