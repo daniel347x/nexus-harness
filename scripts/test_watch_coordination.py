@@ -609,9 +609,12 @@ def test_a_covered_handoff_sends_the_primary_nothing_and_the_predecessor_cannot_
         await lab.owner.advance()
         assert not lab.owner.status()['covering']
         lab.agent('ses_b', status='starting', successor_of='ses_a')
+        await lab.owner.advance()
+        told = len(lab.calls)
         assert (await lab.inbox_arm('ses_b'))['registered']
         await lab.owner.advance()
         assert lab.owner.status()['covering'] and lab.owner.registration('inbox')['conversation'] == 'ses_b'
+        assert len(lab.calls) == told                  # the successor's own arm changes nothing for the primary
         assert not (await lab.inbox_update('stop', 'ses_a'))['registered']    # never another session's timer
         assert not (await lab.inbox_update('wake', 'ses_a', timer_id='timer-ses_a'))['registered']
         assert lab.owner.status()['covering']
