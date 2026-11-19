@@ -107,7 +107,7 @@
     const item=key=>[...host.querySelectorAll('.opc-stars-item')].find(n=>n.dataset.key===key),isOpen=key=>item(key)?.dataset.open==='true';
     const open=async key=>{if(!isOpen(key))item(key).querySelector('.opc-stars-head').click();await until(()=>item(key)?.querySelector('.opc-stars-reader'),'review reader');};
     const folded=key=>!!item(key)&&!isOpen(key)&&item(key).querySelector('.opc-stars-head').getAttribute('aria-expanded')==='false'&&!item(key).querySelector('.opc-stars-reading, .opc-stars-actions');
-     const note=key=>item(key)?.querySelector(':scope > .opc-stars-note .opc-stars-note-text');
+     const note=key=>item(key)?.querySelector('.opc-stars-note .opc-stars-note-text');
      const menu=key=>item(key).querySelector('.opc-stars-menu'),choose=(key,selector)=>{item(key).querySelector('.opc-stars-more').click();menu(key).querySelector(selector).click();};
     const type=text=>{const box=editor().querySelector('textarea');box.value=text;box.dispatchEvent(new editorWin.Event('input',{bubbles:true}));};
     const edit=key=>item(key).querySelector('.opc-stars-note-edit').click(),save=async()=>{editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'review saved');};
@@ -429,7 +429,7 @@
     const place=async key=>{scroller.scrollTop+=Math.round(position(key)-80);await sleep(25);};
     const sample=key=>({y:position(key),scroll:scroller.scrollTop,height:scroller.scrollHeight});
     const stays=(name,before,after)=>record(prefix+' scroll: '+name+' '+JSON.stringify({before,after}),Math.abs(after.y-before.y)<=1);
-    const tap=(key,note=false)=>{const node=note?item(key).querySelector('.opc-stars-note-text strong'):head(key);
+    const tap=key=>{const node=head(key);
       node.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
       node.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch'}));node.click();};
     try{
@@ -442,22 +442,22 @@
         for(const n of [0,3,6,9,12,29,31]){head(keys[n]).click();await until(()=>item(keys[n])?.querySelector('.opc-stars-reader'),'scroll peer');}
         const peer=item(keys[3]).querySelector('.opc-stars-reader');peer.scrollTop=110;const peerTop=peer.scrollTop;
         record(prefix+' scroll: tall, genuinely scrolling fixture '+mode,scroller.scrollHeight>scroller.clientHeight*6&&peerTop>0);
-        for(const [n,note] of [[14,false],[17,true],[34,false],[37,true]]){
-          const key=keys[n],label=mode+' / '+(n<28?'starred':'📝 noted')+' / '+(note?'note':'head');
+        for(const n of [14,17,34,37]){
+          const key=keys[n],label=mode+' / '+(n<28?'starred':'📝 noted')+' / row '+n;
           await place(key);const before=sample(key);let release;
           S.heldBodies=new Map([[key,new Promise(r=>release=r)]]);
-          tap(key,note);const forced=sample(key);await sleep(25);
+          tap(key);await sleep(25);
           stays(label+' opening, forced repaint (including the next frame)',before,sample(key));
           record(prefix+' scroll: '+label+' first repaint is the loading state',open(key)&&/Reading the saved copy/.test(item(key).textContent));
           S.heldBodies.delete(key);release();await until(()=>item(key)?.querySelector('.opc-stars-reader'),'scroll body');await sleep(25);
           stays(label+' opening, body-load repaint',before,sample(key));
           // Put it in view again on a red run, so closing is tested independently of opening's failure.
-          await place(key);const closing=sample(key);tap(key,note);await sleep(25);
+          await place(key);const closing=sample(key);tap(key);await sleep(25);
           stays(label+' closing a loaded entry',closing,sample(key));
           record(prefix+' scroll: '+label+' closes only its entry',!open(key)&&open(keys[3])&&item(keys[3]).querySelector('.opc-stars-reader')===peer&&peer.scrollTop===peerTop);
-          await place(key);const cached=sample(key);tap(key,note);await sleep(25);
+          await place(key);const cached=sample(key);tap(key);await sleep(25);
           stays(label+' reopening a cached reader',cached,sample(key));
-          tap(key,note);await sleep(5);
+          tap(key);await sleep(5);
         }
         // A close while the body is still loading: its later repaint cannot reopen or move the closed row.
         const pending=keys[21];await place(pending);let release;S.heldBodies=new Map([[pending,new Promise(r=>release=r)]]);
@@ -474,11 +474,9 @@
         // At the very end, collapsing removes the height that made this scroll position possible. Keeping the head
         // there needs blank tail room, not a clamp down to the new end of the list. Repeated toggles must not creep.
         const last=keys.at(-1);head(last).click();await until(()=>item(last)?.querySelector('.opc-stars-reader'),'last reader');
-        for(const note of [false,true]){
-          if(!open(last))tap(last,note);await place(last);const before=sample(last);
-          for(let n=0;n<3;n++){tap(last,note);await sleep(10);stays(mode+' last entry closes from '+(note?'note':'head')+' without end clamping #'+n,before,sample(last));
-            tap(last,note);await sleep(10);stays(mode+' last entry reopens without creep #'+n,before,sample(last));}
-        }
+        await place(last);const before=sample(last);
+        for(let n=0;n<3;n++){tap(last);await sleep(10);stays(mode+' last entry closes from its head without end clamping #'+n,before,sample(last));
+          tap(last);await sleep(10);stays(mode+' last entry reopens without creep #'+n,before,sample(last));}
          // Read a real long entry to its bottom (head far above the viewport), then use its final ▴. The existing
          // head-toggle anchor must remain unchanged, but this deliberate collapse comes back to the head and next entry.
          for(const n of [17,37,43]){
@@ -575,8 +573,8 @@
         await press(keys.plain,{move:30,click:false});await sleep(400);
         record('phone: a held finger that moves (a scroll) opens nothing',!isOpen(keys.plain)&&item(keys.plain).dataset.open!=='true'&&!item(keys.plain).dataset.held);
         const noteHeld=await press(keys.noted,{on:item(keys.noted).querySelector('.opc-stars-note-text')});
-        record('phone: a hold on the note is the note\'s (its text selects; no menu), and its tap still opens the entry',!noteHeld&&!isOpen(keys.noted)&&item(keys.noted).dataset.open==='true');
-        await press(keys.noted,{hold:false});
+        record('phone: a hold on the note is the note\'s (its text selects; no menu) and never opens the saved copy',
+          !noteHeld&&!isOpen(keys.noted)&&item(keys.noted).dataset.open!=='true');
         await press(keys.call,{click:false});const early=isOpen(keys.call);await sleep(350);
         record('phone: a hold whose lift brings no click (iOS may send none) opens the menu a moment after the lift',!early&&isOpen(keys.call)&&item(keys.call).dataset.open!=='true');
         menu(keys.call).hidePopover();
@@ -857,7 +855,7 @@
     // A background index change repaints the list under the window (another entry's note arrives): the text is untouched.
     PS.stars[bKey].note='background edit';PS.rev++;await w.opcItemStars.refresh();await sleep(30);
     // An entry's note as it reads: rendered as Markdown under the head, outside its button (innerText: line breaks kept).
-    const starsNote=li=>li?.querySelector(':scope > .opc-stars-note > .opc-stars-note-text')?.innerText.replace(/\n+$/,'') ?? null;
+    const starsNote=li=>li?.querySelector('.opc-stars-note > .opc-stars-note-text')?.innerText.replace(/\n+$/,'') ?? null;
     check('phone: the list repainting under the window leaves its text alone',starsNote(item(bKey))==='background edit'&&
       w.opcNoteEditor.text()==='ask about flaky tests\nand the retry count'&&d.activeElement===editor()?.querySelector('textarea'));
     delete PS.stars[bKey].note;PS.rev++;await w.opcItemStars.refresh();await sleep(10);
@@ -867,11 +865,10 @@
       PS.posts.at(-1).text==='ask about flaky tests\nand the retry count'&&typeof PS.posts.at(-1).operationId==='string'&&!('note' in PS.posts.at(-1))&&starsNote(item(userKey))==='ask about flaky tests\nand the retry count'&&
       shownNote.querySelector('.opc-stars-note-text').dataset.rendering==='markdown'&&!item(userKey).querySelector('.opc-stars-head .opc-stars-note')&&
       shownNote.getBoundingClientRect().height>25);
-    // A note's Markdown in the list: a heading and a list; its link opens in a new tab and never toggles the entry; a plain
-    // tap on the note opens or closes the entry as its head does.
+    // A note's Markdown in the list: a heading and a list. Its link opens in a new tab and the note is independent of the entry.
     PS.stars[bKey].note='# Flaky tests\n- ask about [retries](https://example.com/r)\n- and timeouts';PS.rev++;await w.opcItemStars.refresh();await sleep(30);
     const opened=[],realOpen=w.open;w.open=(...args)=>{opened.push(args);return null;};
-    const bNote=()=>item(bKey)?.querySelector(':scope > .opc-stars-note .opc-stars-note-text'),wasOpen=item(bKey)?.dataset.open==='true';
+    const bNote=()=>item(bKey)?.querySelector('.opc-stars-note .opc-stars-note-text'),wasOpen=item(bKey)?.dataset.open==='true';
     check('phone: the ★ list renders the note: a heading at the note\'s own size, a list, a link marked for a new tab',!!bNote()?.querySelector('h1')&&
       parseFloat(w.getComputedStyle(bNote().querySelector('h1')).fontSize)<=parseFloat(w.getComputedStyle(bNote()).fontSize)*1.2&&
       bNote().querySelectorAll('ul > li').length===2&&bNote().querySelector('a')?.getAttribute('target')==='_blank');
@@ -879,8 +876,7 @@
     check('phone: a link in a ★ list note opens in a new tab and leaves the entry as it was '+JSON.stringify(opened),opened.length===1&&opened[0][0]==='https://example.com/r'&&
       (item(bKey)?.dataset.open==='true')===wasOpen);
     bNote().querySelector('li:last-child').click();await sleep(20);
-    check('phone: a plain tap on the note opens or closes the entry, as its head does',(item(bKey)?.dataset.open==='true')!==wasOpen);
-    bNote().querySelector('li:last-child').click();await sleep(20);
+    check('phone: a plain tap on the note does not toggle the saved copy',(item(bKey)?.dataset.open==='true')===wasOpen);
     w.open=realOpen;delete PS.stars[bKey].note;PS.rev++;await w.opcItemStars.refresh();await sleep(20);
      await openItem(userKey);phoneFixture.clip='';item(userKey).querySelector('.opc-stars-more').click();item(userKey).querySelector('.opc-stars-copy').click();await until(()=>phoneFixture.clip,'clipboard');
      check('phone: ⋯ → Copy indents a multi-line note under its bullet ['+phoneFixture.clip.replace(/\n/g,'⏎')+']',phoneFixture.clip.includes('\n- Note: ask about flaky tests\n  and the retry count\n- Key:'));
@@ -940,8 +936,11 @@
     el('more').click();await sleep(10);el('stars-open').click();await sleep(30);
     check('phone ways in: ⋯ → ★ Starred with ★ off lights it, keeping 📝 ['+lit()+']',lit()==='starred,noted'&&scope('conversation').getAttribute('aria-checked')==='true');
     kind('noted').click();await sleep(20);notedFilter.value='build';notedFilter.dispatchEvent(new w.Event('input'));await sleep(20);
+    api.showView('chat');await sleep(20);
     el('notes').click();await sleep(30);
-    check('phone ways in: the 📝 badge with 📝 off lights it and drops the filter, so everything it counts is listed ['+lit()+' · filter "'+notedFilter.value+'"]',lit()==='starred,noted'&&notedFilter.value===''&&keys().includes(userKey));
+    check('phone ways in: the 📝 badge goes to Rounds and does not change the Starred filters',
+      !el('rounds').hidden&&sheet.hidden&&lit()==='starred'&&notedFilter.value==='build');
+    el('rounds-close').click();el('view-starred').click();await sleep(30);kind('noted').click();
     w.opcItemStars.closeList();w.opcItemStars.openList({host:sheet,overlay:bigHost,corner:el('starred-max'),here:()=>({session:api.conversationKey(),program:null}),show:(k,e)=>api.showItem(k,e)});await sleep(20);
     kind('starred').click();await sleep(20);w.opcItemStars.closeList();
     api.showView('chat');await sleep(20);el('view-starred').click();await sleep(30);
@@ -1236,7 +1235,9 @@
     de('ribbon-stars').click();await sleep(30);
     check('desktop ways in: the ribbon\'s ★ with ★ off lights it, keeping 📝 ['+dlit()+']',dlit()==='starred,noted'&&dscope('conversation').getAttribute('aria-checked')==='true');
     dkind('noted').click();await sleep(20);de('history-notes-badge').click();await sleep(30);
-    check('desktop ways in: the 📝 badge with 📝 off lights it ['+dlit()+']',dlit()==='starred,noted');
+    check('desktop ways in: the 📝 badge goes to Rounds and does not change the Starred filters',
+      !de('history-rounds').hidden&&dlit()==='starred');
+    de('history-rounds-close').click();dkind('noted').click();
     delete DS.stars[d2Key].note;delete DS.stars[d2Key].noted;DS.rev++;await dw.opcItemStars.refresh();await sleep(20);
     dscope('all').click();await sleep(20);
     const ditem=key=>pop.querySelector('.opc-stars-item[data-key="'+key+'"]');

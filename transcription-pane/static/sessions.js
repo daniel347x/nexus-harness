@@ -79,7 +79,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner with optional C13 reader clock and limits injection; default IO and scheduling delegate to current browser methods and the existing bootstrap is preserved. Programs returns use foldTree; History guards live writes and placement; desktop rounds re-host with one feeder/painter. The viewer wires the shared message double tap to its local reading scroll.,
+  //   comment=Shared viewer/sidebar owner with optional C13 reader clock and limits injection; default IO and scheduling delegate to current browser methods and the existing bootstrap is preserved. Programs returns use foldTree; History guards live writes and placement; desktop Rounds uses one feeder and painter. Message tap jumps use the viewer's existing reading scroll.,
   // ]
   function createClaudeHistory(doc = document, {reader,clock:timers,limits={}} = doc.currentScript?.conversationDependencies || {}) {
     // C13 dependencies only: default IO/scheduling keep the original late browser lookup.
@@ -2462,7 +2462,7 @@
     //   id=opc-pane@desktopOpenStars,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A way into ★ Starred on the desktop: the ribbon's ★ (This conversation), the 📝 badge (This conversation, 📝 lit) or the global ⋯ (All) shows the pane (revealPane, so its toggle and the saved layout follow) and points the list at that scope (item-stars.js aimList); a pane already there at that scope keeps its place. On the phone's Programs page the global ⋯ asks /m around it for its ★ view (opcStarredList), so the jump lands in Chat.,
+    //   comment=Opens ★ Starred on the desktop at This conversation from the ribbon or All from the global menu. On the phone's Programs page the global menu asks /m for its Starred view. The notes pill goes to Rounds instead.,
     // ]
     function openStars(scope,kind='starred') {
       if(sidebarOnly){try{view.parent?.opcStarredList?.('all');}catch(_){/* not this origin's page */}return false;}
@@ -5207,11 +5207,11 @@
     //   id=opc-pane@desktopJumpToProse,
     //   slice_labels=opc-pane,opc-conversation,
     //   kind=ast,
-    //   comment=A double tap or click aligns the resident message prose to the visible top. It uses the ordinary Following check and replaces the width anchor without reading a page or toggling the message.,
+    //   comment=Aligns the resident message prose on a double tap or the assistant card on a third tap to the visible top. Uses the ordinary Following check and replaces the width anchor without reading a page or toggling the message.,
     // ]
-    function jumpToProse(prose) {
+    function jumpToProse(target) {
       const v=$('history-viewport'),from=v.scrollTop;
-      v.scrollTop=Math.round(from+prose.getBoundingClientRect().top-v.getBoundingClientRect().top-v.clientTop);
+      v.scrollTop=Math.round(from+target.getBoundingClientRect().top-v.getBoundingClientRect().top-v.clientTop);
       if(v.scrollTop!==from){followReadingScroll();rememberReading({landed:true});}
     }
     // The Following policy of an ordinary reading scroll, shared with the message-start landing.
@@ -5391,11 +5391,13 @@
     //   id=opc-pane@historyRoundsPanel,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=Opens the one desktop rounds list in its current host: every message and round with stars notes menus read dots filter whole reader and Mark all read with Undo, painted by seen-latest.js. Opens at the earliest unread else readingPlace else newest and aims until touched. The pop-up alone closes on Escape outside press or reset and focuses its row; the docked pane closes only at the header toggle and never steals focus. A new host or conversation starts the list afresh; same-conversation resets retain its nodes and scroll.,
+    //   comment=Opens the one desktop Rounds list in either host, aiming at the earliest unread else reading place else newest. The notes pill instead turns on the star filter and aims at the first listed note. Both aim until touched. Only the pop-up focuses the placed row or closes on Escape or an outside press; the docked pane never steals focus.,
     // ]
-    function roundsPanel(open,back=false,reopen=false) {
+    function roundsPanel(open,back=false,reopen=false,firstNote=false) {
       const panel=$('history-rounds');if(!panel?.setAttribute || !open && state.roundsDocked || open===!!state.roundsShown && !reopen)return;
-      state.roundsPlace=open?readingPlace():null;  // where you are in the conversation: the list opens there
+      if(firstNote)state.roundsStarred=true;
+      state.roundsAim=false;
+      state.roundsPlace=open?(firstNote?'note':readingPlace()):null;
       panel.hidden=!open;state.roundsShown=open?new Set():null;
       state.roundsOpening=open && !!state.roundsDocked && !state.roundItems?.length;
       const list=$('history-rounds-list');if(open)list.replaceChildren();
@@ -5404,9 +5406,7 @@
       if(open)void historyOutline();  // also before the first paint: Mark all read waits for it
       latestBadge();  // paints the open panel; the rounds not on the page join the list as their outline arrives
       if(open) {
-        // The list's own scroll, never the conversation's: at the earliest unread round while any is unread, else at your
-        // place (the row nearest at or above it, else the first below), that row focused; no place known, the newest and
-        // ↓ Latest focused. Until you touch the list, an earlier unread round its outline brings is placed again (aimRounds).
+        // Place only the list; the pop-up focuses the placed row or Latest if no target was found.
         const placed=globalThis.opcSeenLatest?.placeOpening?.(list,state.roundsPlace);roundsHead();state.roundsAim=true;
         if(!state.roundsDocked)(placed?.querySelector('.round-jump') || $('history-rounds-latest')).focus?.({preventScroll:true});
       }
@@ -5414,11 +5414,11 @@
       return true;
     }
     // The outline's rounds read in above the open panel: while you have not touched the list since it was placed (a press,
-    // the wheel, a key, a touch: state.roundsAim), the earliest unread round they bring is placed as the opening would
-    // have (seen-latest.js placeOpening), its row focused if the panel holds the focus; nothing unread leaves it alone.
+    // the wheel, a key, a touch: state.roundsAim), place the first unread round or first note as on opening.
     function aimRounds() {
       const list=$('history-rounds-list');
-      if(!state.roundsShown || !state.roundsAim || !state.rounds?.first || !list?.querySelector?.('[data-state="first"]'))return;
+      if(!state.roundsShown || !state.roundsAim || (state.roundsPlace!=='note' &&
+        (!state.rounds?.first || !list?.querySelector?.('[data-state="first"]'))))return;
       const placed=globalThis.opcSeenLatest?.placeOpening?.(list,state.roundsPlace);roundsHead();
       if(placed && $('history-rounds').contains(doc.activeElement))placed.querySelector('.round-jump')?.focus?.({preventScroll:true});
     }
@@ -5525,6 +5525,7 @@
       text($('history-rounds-empty'),only?'No starred round here.':archived(state.session)?'No finished round in this conversation.':'No finished round here yet.');
       const filter=$('history-rounds-starred');if(filter?.setAttribute){filter.hidden=!store;filter.setAttribute('aria-pressed',String(only));}
       text($('history-rounds-latest'),stale?'⟳ Reconnect':'↓ Latest');
+      if(state.roundsPlace==='note')aimRounds();
     }
     // A round clicked in the list: the pop-up closes (the pane stays) and showTurn shows the round's row (its final reply; without one its last
     // row; the round under way: its first reply row), or, for one of your message rows (message: {seq, uuid}), that
@@ -6924,6 +6925,12 @@
         'Expand the list area: hide header extras and keep the Show row; list sections, filters and folds stay unchanged';
       if(save)try{doc.defaultView?.localStorage?.setItem(COMPACT_HEADER,String(compact));}catch(_){/* display preference only */}
     }
+    // @beacon[
+    //   id=opc-pane@wireHistory,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Connects the existing desktop Programs and Conversation controls to the viewer. The two floating pills share Rounds and differ only in the chosen filter and initial placement; assistant message taps share the reading scroll.,
+    // ]
     function wire() {
       programsShown();
       doc.addEventListener?.('visibilitychange',()=>programsShown());
@@ -7036,8 +7043,7 @@
         if(state.rounds?.total)firstUnseen();
         else{state.roundsPlace=readingPlace();globalThis.opcSeenLatest?.placeOpening?.($('history-rounds-list'),state.roundsPlace);roundsHead();}
       };
-      // The yellow notes badge beside it: the ★ Starred pane at This conversation with 📝 lit, where every entry it counts is listed, its note whole.
-      if($('history-notes-badge'))$('history-notes-badge').onclick=()=>{roundsPanel(false);openStars('conversation','noted');};
+      if($('history-notes-badge'))$('history-notes-badge').onclick=()=>roundsPanel(true,false,true,true);
       if($('history-rounds')){
         $('history-rounds-close').onclick=()=>roundsPanel(false,true);
         $('history-rounds-latest').onclick=()=>{roundsPanel(false);if(state.session && (state.blocked || state.resyncWarn))void reconnect();else setFollow(true);};
@@ -7047,6 +7053,7 @@
         // every unseen round, which the filter never hides), or all, placed again as it opened: at the earliest unread
         // round while any is unread, else at your place (seen-latest.js placeOpening).
         if($('history-rounds-starred'))$('history-rounds-starred').onclick=()=>{state.roundsStarred=!state.roundsStarred;
+          if(state.roundsPlace==='note')state.roundsPlace=readingPlace();
           if(state.roundsShown){state.roundsShown=new Set();$('history-rounds-list').replaceChildren();paintRoundsPanel();
             globalThis.opcSeenLatest?.placeOpening?.($('history-rounds-list'),state.roundsPlace);roundsHead();state.roundsAim=true;}};
         // Your own hand in the list (a press, the wheel, a key, a touch) ends the opening's aim: an outline arriving later
@@ -7084,7 +7091,8 @@
       const viewport=$('history-viewport'),intent=()=>{state.scrollIntent=Date.now();};
       viewport.addEventListener?.('wheel',intent,{passive:true});viewport.addEventListener?.('touchmove',intent,{passive:true});
       viewport.addEventListener?.('pointerdown',intent);viewport.addEventListener?.('keydown',e=>{if(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(e.key))intent();});
-      globalThis.opcSeenLatest?.wireMessageDoubleTap?.(viewport,'.history-event','.event-prose',jumpToProse);
+      globalThis.opcSeenLatest?.wireMessageDoubleTap?.(viewport,'.history-event','.event-prose',jumpToProse,
+        row=>row.matches('.turn-final,.turn-mid,.turn-tools') ? row : null);
       // The view changes height when the expander opens or the window resizes: keep following.
       // So does the content itself: any growth (a new row, a streaming row, a subagent group
       // gaining entries, a disclosure opening) re-pins while following, whatever path caused it.

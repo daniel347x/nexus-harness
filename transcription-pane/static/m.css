@@ -763,7 +763,7 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds-starred { flex: none; padding: 7px 12px; font-size: 15px; }
 #m-rounds-empty { margin: 2px; font-size: 14px; color: var(--dim); }
 #m-rounds-panel .round-note-actions button { min-height: 36px; padding: 4px 8px; font-size: 14px; }
-#m-rounds-list .round-note-fold > summary { line-height: 24px; }
+#m-rounds-list .round-note-fold, #m-starred .opc-stars-note-fold { font-size: 14px; line-height: 1.4; }
 .m-rounds-foot { flex: none; display: flex; gap: 8px; }
 .m-rounds-foot button { flex: 1 1 0; min-width: 0; height: 46px; font-size: 15.5px; font-weight: 650; border-radius: 12px; }
 .m-rounds-foot button[hidden] { display: none; }

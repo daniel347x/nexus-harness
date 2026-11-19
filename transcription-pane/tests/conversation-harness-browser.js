@@ -232,7 +232,7 @@
   //   id=opc-pane-tests@checkMessageDoubleTap,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Trusted inputs on both real conversation presenters exercise prose landing, disclosure and reading behavior, and the unclaimed native hold path at phone size.,
+  //   comment=Trusted inputs on both real presenters exercise immediate prose landing, third-tap assistant header landing, ordinary disclosures and the native hold path.,
   // ]
   async function checkMessageDoubleTap(){
     const measurements=[];
@@ -245,7 +245,10 @@
       reply.text='## The real reply starts here\n\n'+('Paragraph with more words to read.\n\n').repeat(40);
       reply.textBytes=H.bytes(reply.text);
       reply.thinking[0].text=('Selectable thinking text with more words.\n').repeat(38);
-      const reader=H.makeReader({fixtures:[fixture],origin:location.origin});
+      const note=('Plain note text with several selectable words.\n\n').repeat(60), key=reply.star.key;
+      const library={entries:{[key]:{starred:true,kind:'message',role:'assistant',session:fixture.sessionKey,
+        time:reply.time,note,excerpt:'The real reply starts here'}},bodies:{}};
+      const reader=H.makeReader({fixtures:[fixture],origin:location.origin,library});
       const actor=await mountConversationShell({device,id:'gesture-'+device,reader});
       try{
         await actor.dispatch({type:'open',source:fixture.source});
@@ -259,7 +262,8 @@
         const place=(n,offset)=>{box.scrollTop+=n.getBoundingClientRect().top-top()-offset;};
         const tap=async(n,count,holdMs=0)=>{
           let x=n.getBoundingClientRect().left+20,y=n.getBoundingClientRect().top+9;
-          if(!n.contains(d.elementFromPoint(x,y)))throw Error(device+' tap must hit '+n.className);
+          const hit=d.elementFromPoint(x,y);
+          if(!n.contains(hit))throw Error(device+' tap must hit '+n.tagName+'.'+n.className+' at '+x+','+y+'; hit '+hit?.tagName+'.'+hit?.className);
           for(let win=w;win!==window;win=win.parent){
             const f=win.frameElement,r=f.getBoundingClientRect();x+=r.left+f.clientLeft;y+=r.top+f.clientTop;
           }
@@ -279,6 +283,18 @@
         check(device+': double tap from open thinking aligns the actual reply with the visible top',Math.abs(jumpOffset(row(12)))<=1 && thinking.open,measurements.at(-1));
         check(device+': no selection flash or zoom, and Following pauses like a reading scroll',
           selections.length===0 && w.getSelection().isCollapsed && w.visualViewport.scale===scale && !api.state.follow);
+        for(const [where,target] of [['thinking',pre],['reply',body(row(12)).querySelector('p')]]){
+          place(target,75);await sleep(400);
+          await tap(target,3);
+          const cardOffset=row(12).node.getBoundingClientRect().top-top();
+          const header=(phone?row(12).head:row(12).label).getBoundingClientRect();
+          measurements.push({device,where,cardOffset,headerHeight:header.height});
+          check(device+': a third tap from '+where+' lands the same assistant card with its header visible',
+            Math.abs(cardOffset)<=1 && header.height>0 && header.top>=top()-1 && thinking.open,measurements.at(-1));
+        }
+        check(device+': the third tap also leaves selection and zoom alone',
+          selections.length===0 && w.getSelection().isCollapsed && w.visualViewport.scale===scale);
+        place(pre,70);await sleep(400);await tap(pre,2);
         const feed=reader.datasets.get(fixture.source).events;
         feed.push({...feed[10],seq:13,uuid:'new-fixture-user',recordRef:'new-fixture-record',star:null});
         await actor.dispatch({type:'read'});
@@ -328,6 +344,38 @@
         check(device+': a short last message clamps to the natural bottom without adding space',
           jumpOffset(row(13))>30 && Math.abs(box.scrollTop-end)<2 && box.scrollHeight===height,
           {offset:jumpOffset(row(13)),top:box.scrollTop,end});
+        d.getElementById(phone?'m-notes':'history-notes-badge').click();
+        const roundsList=d.getElementById(phone?'m-rounds-list':'history-rounds-list');
+        const roundFold=()=>roundsList.querySelector('.round-note-fold:has(.round-note:not([hidden]))');
+        const checkNote=async(list,fold,label)=>{
+          await until(()=>fold()?.open,label+' expanded note');
+          const target=fold().querySelectorAll('.opc-note-md p')[12];
+          list.dispatchEvent(new w.WheelEvent('wheel',{bubbles:true}));  // End the opening aim before the simulated reader scroll.
+          list.scrollTop+=Math.round(target.getBoundingClientRect().top-list.getBoundingClientRect().top-54);
+          await sleep(400);
+          if(phone){
+            const native=[];
+            const observe=e=>native.push(e);
+            list.addEventListener('selectstart',observe);list.addEventListener('touchend',observe);
+            await tap(target,2,780);
+            check(label+': a tap then a hold leaves the note open and the native text selection path uncancelled',
+              fold().open && native.some(e=>e.isTrusted && e.type==='selectstart') && native.every(e=>!e.defaultPrevented));
+            list.removeEventListener('selectstart',observe);list.removeEventListener('touchend',observe);
+            w.getSelection().removeAllRanges();
+            await sleep(400);
+          }
+          await tap(target,2);
+          const preview=fold().querySelector('.opc-note-preview'), p=preview.getBoundingClientRect(), l=list.getBoundingClientRect();
+          check(label+': a trusted double tap deep in the note collapses it and returns to its preview',
+            !fold().open && p.height>0 && p.top>=l.top-1 && p.bottom<=l.bottom+1 && w.getSelection().isCollapsed);
+          await sleep(400);await tap(preview,1);
+          check(label+': one tap on the preview expands it again',fold().open);
+        };
+        await checkNote(roundsList,roundFold,device+' Rounds');
+        d.getElementById(phone?'m-rounds-close':'history-rounds-close').click();
+        await actor.dispatch({type:'stars'});
+        const starred=d.getElementById(phone?'m-starred':'stars-pane');
+        await checkNote(starred.querySelector('.opc-stars-items'),()=>starred.querySelector('.opc-stars-note-fold'),device+' Starred');
         check(device+': gesture does not write marks or stars',reader.mutations.length===0 &&
           reader.requests.every(r=>r.method==='GET'));
       }finally{actor.dispose();}

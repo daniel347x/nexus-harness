@@ -191,8 +191,11 @@
     await open(B);check('K3 another conversation gets only its own complete list ['+JSON.stringify({rows:list.children.length,first:api.state.rounds.first,aim:api.state.roundsAim,top:list.scrollTop,at:list.firstElementChild?.at,trace:placementTrace.slice(-5)})+']',list.children.length===120&&list.textContent.includes('B01')&&!list.textContent.includes('R01')&&nearTop(list.firstElementChild));
     await open();check('back to A restores A, never B',list.children.length===120&&list.textContent.includes('R01')&&!list.textContent.includes('B01'));
     he('history-rounds-latest').click();await frames();check('↓ Latest keeps the pane and follows conversation',shown(panel)&&api.state.follow);
-    he('history-notes-badge').click();await frames();check('📝 badge opens Starred, never hides rounds pane',shown(panel)&&hd.documentElement.classList.contains('stars-on'));
-    button('stars').click();await frames();
+    he('history-notes-badge').click();await frames();
+    check('📝 badge aims the existing docked Rounds pane at its first listed note with ★ on',
+      shown(panel)&&panel.parentElement===he('rounds-pane')&&!hd.documentElement.classList.contains('stars-on')&&
+      he('history-rounds-starred').getAttribute('aria-pressed')==='true'&&shown(li(55).querySelector('.round-note-fold')));
+    he('history-rounds-starred').click();await frames();
     // Divider through the suite's existing trusted-input driver. No special production input path.
     let serial=0;const mouse=async(action,x,y)=>{const token=++serial;window.mouseRequest={action,x,y,token};await until(()=>window.mouseApplied===token,'mouse');};
     const a=frame.getBoundingClientRect(),b=inner.getBoundingClientRect(),r=he('rounds-divider').getBoundingClientRect(),x=a.left+b.left+r.left+4,y=a.top+b.top+r.top+60;

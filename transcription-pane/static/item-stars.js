@@ -1114,7 +1114,7 @@
   //   id=opc-pane@opcItemStars.listItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One shared starred or retained-note row: saved conversation identity and time with sibling Show and top menu (phone head hold), whole note and cached reader. Both menus share removeStarAndNote (one confirmation and one queued store request); separate note/star actions keep their prompts and retention. Unstars stay in list.gone until pane leave or view-only clear. Head/plain-note toggles preserve the reading anchor; successful Note folds this entry and bottom collapse places its head. Saved readers choices and scroll survive repaint; top popovers belong to their row.,
+  //   comment=One starred or retained-note row: saved identity and time with sibling Show and top menu (phone head hold), a shared note disclosure and a cached reader. The note keeps its own fold state independently of the saved copy; links and text selection stay native. The head still opens the saved copy and preserves its reading anchor. Both menus share one confirmed combined removal and retain separate note/star actions.,
   // ]
   function listItem(key, entry, el, doc, noted = false) {
     const li = el('li', undefined, 'opc-stars-item'), off = (noted || list.gone.has(key)) && !isStarred(key), open = list.open.has(key), pending = noteStatus(key);
@@ -1126,7 +1126,7 @@
     const line = el('span', undefined, 'opc-stars-line'); line.append(entryWhat(entry, el), entryWhen(entry, el));
     head.append(line, el('span', entry.excerpt || '(no text)', 'opc-stars-excerpt'), el('span', place(entry) + (off ? ' · unstarred' : ''), 'opc-stars-where'));
     const toggle = () => {
-      list.anchor = key;  // the entry's top stays put, opening or closing from its head or its note
+      list.anchor = key;  // the entry's top stays put, opening or closing from its head
       if (list.open.has(key)) list.open.delete(key); else { list.open.add(key); loadBody(key); }
       paintList(true);
     };
@@ -1169,17 +1169,20 @@
     const topMenu = entryMenu(topMore, top, doc); topMenu.classList.add('opc-stars-entry-menu');
     // Opened at the top row's right end: its ⋯, or Show where the ⋯ is hidden (the phone's press-and-hold).
     li.openMenu = () => topMenu.showFrom(topMore.getClientRects().length ? topMore : topShow);
-    // The note, whole and rendered as Markdown, on every entry, opened or not (a starred one's, or an unstarred one's kept
-    // note), just under the head, outside its button, so its links open and its text can be selected; a plain tap on it
-    // opens or closes the entry as the head does.
+    // A note folds independently of the saved copy. The entry head still opens the copy.
     if (note) {
-      const shown = el('div', undefined, 'opc-stars-note'), text = renderNote(el('div', undefined, 'opc-stars-note-text'), note);
-      shown.append(text);
+      const folds = list.noteFolds, shown = el('div', undefined, 'opc-stars-note');
+      shown.append(renderNote(el('div', undefined, 'opc-stars-note-text'), note));
       shown.addEventListener('click', event => {
         if (openNoteLink(event)) { event.preventDefault(); return; }
-        if (!selecting(shown)) toggle();
+        if (!folds && !selecting(shown)) toggle();
       });
-      li.append(shown);
+      if (folds) {
+        const fold = li.noteFold = globalThis.opcSeenLatest.noteDisclosure(folds, shown, () => key, 'opc-stars-note-fold');
+        fold.open = folds.overrides.get(key) ?? folds.open;
+        fold.paintNoteFold(note);
+        li.append(fold);
+      } else li.append(shown);
     }
     // Collapsed: its head, Show, ⋯ and note; opened: its saved copy's reader, then its own bottom buttons as well.
     if (!open) { li.append(topMenu); return li; }
@@ -1284,7 +1287,7 @@
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one mounted ★ list for desktop and phone: remembered independent ★/📝 switches (both off empty) scope and Manager-session/date sort; stars then retained notes. The head's 🧹 clears currently grey rows through list.gone view tombstones only with no store write or question; pane leave forgets them. Every top menu (phone head hold) and bottom menu offers the one-confirmation combined removal through the existing setter/queue. Saved readers head anchors scroll and whole notes keep their lifecycle; repaints defer under a press selection or while hidden. The conversation scope follows and names the viewed conversation; corner stays at the head's right.,
+  //   comment=Mounts the shared ★ list with remembered filters, scope and sort, transient grey rows, saved-copy readers and independent note folds. The pinned note controls share the Rounds disclosure owner. Repaints defer during a press or selection or while hidden; the conversation scope follows and names the viewed conversation.,
   // ]
   function openList({host, overlay = null, corner = null, scope = null, here = null, show = null} = {}) {
     if (!host) return false;
@@ -1332,6 +1335,16 @@
     const items = el('ol', undefined, 'opc-stars-items'), empty = el('p', '', 'opc-stars-empty'), count = el('span', '', 'opc-stars-count');
     top.append(el('strong', '★ Starred', 'opc-stars-title'), count, clear, ...(corner ? [corner] : []), scopes, kinds, sort, filter);
     panel.append(top, items, empty);
+    if (globalThis.opcSeenLatest?.roundNoteFolds) {
+      const actions = el('div', undefined, 'round-note-actions');
+      actions.setAttribute('role', 'group'); actions.setAttribute('aria-label', 'Starred notes');
+      for (const [mode, title] of [['collapse', 'Collapse all'], ['expand', 'Expand all']]) {
+        const b = el('button', title); b.type = 'button'; b.dataset.noteFold = mode;
+        b.setAttribute('aria-label', title + ' notes'); actions.append(b);
+      }
+      panel.insertBefore(actions, items);
+      list.noteFolds = globalThis.opcSeenLatest.roundNoteFolds(items);
+    }
     Object.assign(list, {count, scopes, kindBox: kinds, filterBox: filter, items, empty});
     host.replaceChildren(panel);
     // A press inside holds repaints until it ends, wherever the finger lifts (the document hears every lift).
@@ -1353,7 +1366,7 @@
   //   id=opc-pane@opcItemStars.aimList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A way in (the ribbon's ★, the 📝 badge, the global ⋯, the phone's ⋯, with the pane already shown by the page) points the mounted list at what it promises: its scope, with kind ('starred' or 'noted') lit if the switches had it off (the other stays as it was), and any filter dropped so nothing it promised is hidden. Nothing to change changes nothing: the list keeps its place.,
+  //   comment=A Starred entry point points the mounted list at its scope and lights the requested kind without turning off the other. It clears any text filter. If nothing changes the list keeps its place.,
   // ]
   function aimList({scope = null, kind = null} = {}) {
     if (!list) return false;
@@ -1378,8 +1391,9 @@
   function closeList() {
     if (!list) return;
     closeExpanded({repaint: false});
-    const {host, corner, release, selection, unhold} = list; list = null;
+    const {host, corner, release, selection, unhold, noteFolds} = list; list = null;
     unhold?.();
+    noteFolds?.unwire();
     for (const type of ['pointerup', 'pointercancel']) host.ownerDocument.removeEventListener(type, release, true);
     host.ownerDocument.removeEventListener('selectionchange', selection);
     host.replaceChildren(...(corner ? [corner] : [])); host.onpointerdown = null;

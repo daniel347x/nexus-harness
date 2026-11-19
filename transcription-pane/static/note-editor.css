@@ -20,13 +20,22 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-versions-status { margin: 0 0 6px; font-size: 12.5px; color: var(--text-dim, #8b93a1); }
 .opc-item-note[data-versions-only]::before { content: none; }
 
-/* The Rounds note buttons sit outside the scrolling list on both hosts. Only a visible note gets a stub. */
+/* Rounds and Starred share note controls outside their lists, and a disclosure for each note. */
 .round-note-actions { flex: none; display: flex; flex-wrap: wrap; gap: 4px 8px; }
 .round-note-actions[hidden] { display: none; }
 .round-note-actions button { flex: 1; white-space: nowrap; color: #ffe3a3; }
 .round-note-fold:not(:has(> .round-note:not([hidden]))) { display: none; }
-.round-note-fold > summary { padding: 0 5px; border-radius: 4px; background: rgba(255, 215, 94, .09); color: #ffe3a3;
-  cursor: pointer; font-size: 12px; line-height: 18px; user-select: none; }
+.opc-note-fold { min-width: 0; touch-action: manipulation; }
+.opc-note-fold > summary { padding: 2px 5px; border-radius: 4px; background: rgba(255, 215, 94, .09); color: #ffe3a3;
+  cursor: pointer; user-select: none; }
+.opc-note-fold > summary:has(> .opc-note-preview:not(:empty)) { display: block; }
+.opc-note-fold > summary::-webkit-details-marker { display: none; }
+.opc-note-fold[open] .opc-note-fold-label::before { content: '▾ '; }
+.opc-note-fold:not([open]) > summary:has(> .opc-note-preview:not(:empty)) > .opc-note-fold-label { display: none; }
+.opc-note-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; }
+.opc-note-fold[open] .opc-note-preview, .opc-note-preview:empty { display: none; }
+.round-note-fold { font-size: var(--fs-small); line-height: 1.35; }
+.opc-stars-note-fold { margin-top: 4px; }
 .round-note-fold > .round-note { padding: 4px 5px 0; }
 .round-note-fold > .round-note::before { content: none; }
 .opc-note-where, .opc-note-restored { flex: none; margin: 0; font-size: 12.5px; color: var(--text-dim, #8b93a1); overflow-wrap: anywhere; }

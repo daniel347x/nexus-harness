@@ -87,6 +87,49 @@
   const show=(list,row)=>{const r=row.getBoundingClientRect(),l=list.getBoundingClientRect();list.scrollTop+=Math.round(r.top-l.top-(l.height-r.height)/2);return row;};
   const noteFold=row=>row?.querySelector(':scope > .round-note-fold');
   const rowNote=row=>noteFold(row)?.querySelector('.round-note');
+  const nearFirstNote=(list,row)=>{
+    const note=noteFold(row)?.querySelector('summary');if(!note)return false;
+    const r=note.getBoundingClientRect(),l=list.getBoundingClientRect();
+    return r.top>=l.top-1&&r.top<l.top+Math.min(160,l.height);
+  };
+  const clamped=(w,fold,text)=>{
+    const p=fold.querySelector('.opc-note-preview'),css=w.getComputedStyle(p);
+    return !fold.open&&p.textContent.startsWith(text)&&p.getBoundingClientRect().height>0&&
+      Math.abs(p.getBoundingClientRect().height-3*parseFloat(css.lineHeight))<=1&&p.scrollHeight>p.clientHeight;
+  };
+  const noteTaps=async(w,target,kind,{hold=0}={})=>{
+    const d=w.document,b=target.getBoundingClientRect(),x=b.left+12,y=b.top+8;
+    if(!target.contains(d.elementFromPoint(x,y)))throw Error('The note tap must hit the note text');
+    const events=[];
+    for(let i=1;i<=2;i++){
+      const init={bubbles:true,cancelable:true,clientX:x,clientY:y,detail:i};
+      const point=new w.Touch({target,identifier:i,clientX:x,clientY:y});
+      const send=(down)=>{const e=kind==='touch'?
+        new w.TouchEvent(down?'touchstart':'touchend',{...init,touches:down?[point]:[],changedTouches:[point]}):
+        new w.MouseEvent(down?'mousedown':'mouseup',init);target.dispatchEvent(e);events.push(e);};
+      send(true);if(i===2&&hold)await sleep(hold);send(false);
+    }
+    return events;
+  };
+  const reviewStarredFolds=async(w,host,entry,prefix)=>{
+    const list=host.querySelector('.opc-stars-items'), fold=()=>entry().querySelector('.opc-stars-note-fold');
+    const collapse=host.querySelector('[data-note-fold="collapse"]'),expand=host.querySelector('[data-note-fold="expand"]');
+    const key=entry().dataset.key,old=w.opcItemStars.noteOf(key);
+    await w.opcItemStars.note(key,'A long starred note. '.repeat(75));
+    await until(()=>entry()?.querySelector('.opc-stars-note-text')?.textContent.startsWith('A long starred note'),prefix+' starred note');
+    collapse.click();
+    check(prefix+' Starred: bulk collapse previews three lines without opening the saved copy',
+      !list.contains(collapse)&&clamped(w,fold(),'A long starred note')&&entry().dataset.open!=='true');
+    fold().querySelector('summary').click();
+    check(prefix+' Starred: the preview only expands the note',fold().open&&entry().dataset.open!=='true');
+    const body=()=>entry().querySelector('.opc-stars-note-text');
+    list.scrollTop+=body().getBoundingClientRect().top-list.getBoundingClientRect().top-12;
+    await noteTaps(w,body(),prefix==='phone'?'touch':'mouse');
+    check(prefix+' Starred: double tap on expanded note text closes only its note',!fold().open&&entry().dataset.open!=='true');
+    expand.click();
+    check(prefix+' Starred: bulk expand restores the whole note',fold().open&&body().textContent.includes('A long starred note'));
+    await w.opcItemStars.note(key,old);
+  };
   const reviewNoteFolds=async({w,S,R,list,panel,filter,row,other,without,prefix})=>{
     const d=w.document,api=w.opcItemStars,{tap}=presser(w,d);
     const click=node=>{const b=node.getBoundingClientRect();return tap({x:b.left+b.width/2,y:b.top+b.height/2},prefix==='phone'?'touch':'mouse');};
@@ -102,13 +145,31 @@
     const before=list.scrollHeight;
     click(collapse);
     const stub=noteFold(row()).querySelector('summary'),jump=row().querySelector('.round-jump').getBoundingClientRect();
-    check(prefix+' folds: pinned Collapse all keeps this turn in view and each note takes only one line',
-      !noteFold(row()).open&&!noteFold(other()).open&&stub.getBoundingClientRect().height<=24&&
+    check(prefix+' folds: pinned Collapse all keeps this turn in view and clamps the note to three lines',
+      !noteFold(row()).open&&!noteFold(other()).open&&clamped(w,noteFold(row()),'A long note')&&
       list.scrollHeight<before-400&&jump.bottom>top&&jump.top<list.getBoundingClientRect().bottom&&!panel.hidden&&
       nodes.every((node,i)=>list.children[i]===node));
     show(list,row());click(stub);
     check(prefix+' folds: the note stub opens only its own note without a write or a jump',
       noteFold(row()).open&&!noteFold(other()).open&&S.posts.length===postCount&&!panel.hidden);
+    const text=()=>rowNote(row()).querySelector('.opc-item-note-text');
+    const inNote=()=>{list.scrollTop+=text().getBoundingClientRect().top-top-12;};
+    const kind=prefix==='phone'?'touch':'mouse';
+    inNote();
+    if(kind==='touch'){
+      const hold=await noteTaps(w,text(),kind,{hold:400});
+      check('phone folds: a tap followed by a hold does not collapse or cancel native events',
+        noteFold(row()).open&&hold.every(e=>!e.defaultPrevented));
+      await sleep(380);
+    }
+    const selection=w.getSelection(),range=d.createRange();range.selectNodeContents(text().firstChild);selection.addRange(range);
+    await noteTaps(w,text(),kind);
+    check(prefix+' folds: existing selection is not collapsed with the note',noteFold(row()).open&&!selection.isCollapsed);
+    selection.removeAllRanges();
+    inNote();await noteTaps(w,text(),kind);
+    check(prefix+' folds: a double tap in expanded text collapses only that note',
+      !noteFold(row()).open&&!noteFold(other()).open&&nearFirstNote(list,row())&&S.posts.length===postCount);
+    stub.click();
     filter.click();await sleep(25);
     check(prefix+' folds: filter still removes non-favorites and rebuilt notes keep their own state',
       filter.getAttribute('aria-pressed')==='true'&&!without()&&noteFold(row()).open&&!noteFold(other()).open);
@@ -418,7 +479,7 @@
     const typeNote=(text)=>{const box=editor().querySelector('textarea');box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));};
     // ---- E · the yellow notes badge left of the Rounds pill: the conversation's noted entries above, on and below the
     // screen (P02's reply above the loaded rows, P37's message and P39's reply in them), recounted as the store changes and
-    // as the conversation scrolls; a tap opens ★ Starred at This conversation. With nothing unread the pill reads "Rounds".
+    // as the conversation scrolls; a tap opens starred Rounds at the first listed note. With nothing unread the pill reads "Rounds".
     const placeOf=(n,box)=>{const r=n.getBoundingClientRect(),c=box.getBoundingClientRect();return r.bottom<=c.top+1?'above':r.top>=c.bottom-1?'below':'here';};
     const noteLabel=places=>'📝 '+[['above','↑'],['here','●'],['below','↓']].map(([k,g])=>places.filter(p=>p===k).length&&g+places.filter(p=>p===k).length).filter(Boolean).join(' ');
     await piece('phone E',async()=>{
@@ -428,7 +489,7 @@
     const pr=pill.getBoundingClientRect(),nr=notes.getBoundingClientRect();
     check('phone E: on P27 the yellow badge counts the notes, P02\'s above, P37\'s and P39\'s below, left of the grey "Rounds" pill on its line ['+notes.textContent+' | '+pill.textContent+']',
       !notes.hidden&&notes.textContent==='📝 ↑1 ↓2'&&pill.textContent==='Rounds'&&w.getComputedStyle(notes).borderTopColor==='rgb(255, 215, 94)'&&
-      nr.right<=pr.left&&Math.abs(nr.bottom-pr.bottom)<=2&&/^1 noted entry above, 2 noted entries below: open ★ Starred/.test(notes.getAttribute('aria-label'))&&
+      nr.right<=pr.left&&Math.abs(nr.bottom-pr.bottom)<=2&&/^1 noted entry above, 2 noted entries below: open starred Rounds/.test(notes.getAttribute('aria-label'))&&
       parseFloat(w.getComputedStyle(pill).fontSize)>=15);
     show(conv,rowOf('P39 answer'));conv.dispatchEvent(new w.Event('scroll'));await sleep(60);
     const want=noteLabel(['above',placeOf(rowOf('Dan asks about P37'),conv),placeOf(rowOf('P39 answer'),conv)]);
@@ -440,11 +501,17 @@
     check('phone E: a note saved on P39\'s message counts at once (the store\'s notice), and leaves with it ['+more+' → '+notes.textContent+']',
       savedBadge?.key===key&&savedBadge.text==='a note for the badge'&&typeof savedBadge.operationId==='string'&&!('note' in savedBadge)&&clearedBadge?.text===''&&
       noteLabel(['above',placeOf(rowOf('Dan asks about P37'),conv),placeOf(rowOf('P39 answer'),conv),placeOf(rowOf('Dan asks about P39'),conv)])===more&&notes.textContent===want);
-    notes.click();await until(()=>!el('starred').hidden&&el('starred').querySelector('.opc-stars-count'),'the ★ view');await sleep(30);
-    check('phone E: a tap on the badge goes to the ★ view at This conversation, its starred entries listed (the fixture\'s store sends no retainedNoted) ['+el('starred').querySelector('.opc-stars-count').textContent+']',
-      el('starred').querySelector('[data-scope="conversation"]').getAttribute('aria-checked')==='true'&&el('starred').querySelector('.opc-stars-count').textContent==='3 starred'&&sheet.hidden&&
-      el('view-starred').getAttribute('aria-pressed')==='true');
-    el('view-chat').click();await sleep(30);
+    const starFilter=el('rounds-starred');
+    list.style.maxHeight='250px';  // Give the first note room to scroll to the top, even with just three starred rows.
+    for(let i=0;i<2;i++){
+      notes.click();await until(()=>!sheet.hidden&&li('P02'),'starred Rounds');await sleep(50);
+      const starOn=starFilter.getAttribute('aria-pressed'),first=nearFirstNote(list,li('P02'));
+      record('phone E: notes opens Rounds with ★ on at the first note, pass '+(i+1),
+        el('view-starred').getAttribute('aria-pressed')!=='true'&&starOn==='true'&&!li('P27')&&first);
+      if(i===1)starFilter.click();
+      el('rounds-close').click();await sleep(30);
+    }
+    list.style.maxHeight='';
     });
     // ---- B · notes in the rounds list: the conversation's note line under a row's item, its ✎ and 📝 to the Edit Note window
     await piece('phone folds',async()=>{
@@ -514,16 +581,17 @@
     const words=at(w,n39,'Picks up');tap(words,'touch');await sleep(40);
     check('phone H: a tap on the note\'s plain words is unchanged: no View, no jump',phoneFixture.opened.length===0&&!sheet.hidden&&flashes()===0);
     // ★ Starred (no whole-target region): the same note on its entry is live, and a handle tap never opens the entry.
-    el('rounds-close').click();el('notes').click();
+    el('rounds-close').click();el('view-starred').click();
     const entry=()=>el('starred').querySelector('.opc-stars-item[data-key="'+PR[39].reply.star.key+'"]');
     await until(()=>!el('starred').hidden&&entry()?.querySelector('.opc-stars-note-text'),'the ★ entry with handles');await sleep(120);
-    const sn=entry().querySelector('.opc-stars-note-text');
+    const sn=show(el('starred').querySelector('.opc-stars-items'),entry().querySelector('.opc-stars-note-text'));
     tap(at(w,sn,'[ap:NOTE01]'),'touch');await sleep(60);
     check('phone H: in ★ Starred the entry\'s note handles are tinted and a tap opens View, never opening the entry '+JSON.stringify(phoneFixture.opened),
       tinted(w,sn)===3&&JSON.stringify(phoneFixture.opened)==='["[ap:NOTE01]"]'&&entry().dataset.open!=='true');
     tap(at(w,entry().querySelector('.opc-stars-note-text'),'Picks up'),'touch');await sleep(60);
-    check('phone H: in ★ Starred a tap on the note\'s plain words still opens the entry',entry()?.dataset.open==='true'&&phoneFixture.opened.length===1);
-    entry().querySelector('.opc-stars-head').click();el('view-chat').click();await sleep(30);phoneFixture.opened.length=0;
+    check('phone H: tapping plain note text does not open the saved copy',entry()?.dataset.open!=='true'&&phoneFixture.opened.length===1);
+    await reviewStarredFolds(w,el('starred'),entry,'phone');
+    el('view-chat').click();await sleep(30);phoneFixture.opened.length=0;
     });
     // ---- C · press-and-hold: that whole message full screen, in the ★ list's reader, back to the list as it was
     await piece('phone C',async()=>{
@@ -666,22 +734,23 @@
     if(!dpanel.hidden)de('history-rounds-close').click();deskFixture.opened.length=0;await sleep(40);dp.tap(at(dw,show(de('history-viewport'),drow('Dan asks about [ap:HV018A]')),'[ap:HV018A]'),'mouse');await sleep(40);
     check('desktop A control: the same handle clicked in the conversation still opens View '+JSON.stringify(deskFixture.opened),JSON.stringify(deskFixture.opened)==='["[ap:HV018A]"]');
     deskFixture.opened.length=0;
-    // ---- E · the yellow notes badge left of the Rounds pill, as on the phone; a click opens ★ Starred at This conversation.
+    // ---- E · the yellow notes badge left of the Rounds pill, as on the phone.
     await piece('desktop E',async()=>{
     const v=de('history-viewport'),notes=de('history-notes-badge');show(v,drow('D27 answer'));v.dispatchEvent(new dw.Event('scroll'));await sleep(60);
     const pr=badge.getBoundingClientRect(),nr=notes.getBoundingClientRect();
     check('desktop E: on D27 the yellow badge counts the notes, D02\'s above, D37\'s and D39\'s below, left of the grey "Rounds" pill on its line ['+notes.textContent+' | '+badge.textContent+']',
       !notes.hidden&&notes.textContent==='📝 ↑1 ↓2'&&badge.textContent==='Rounds'&&dw.getComputedStyle(notes).borderTopColor==='rgb(255, 215, 94)'&&
-      nr.right<=pr.left&&Math.abs(nr.bottom-pr.bottom)<=2&&/^1 noted entry above, 2 noted entries below: open ★ Starred/.test(notes.getAttribute('aria-label'))&&
+      nr.right<=pr.left&&Math.abs(nr.bottom-pr.bottom)<=2&&/^1 noted entry above, 2 noted entries below: open starred Rounds/.test(notes.getAttribute('aria-label'))&&
       parseFloat(dw.getComputedStyle(badge).fontSize)>=15);
     show(v,drow('D39 answer'));v.dispatchEvent(new dw.Event('scroll'));await sleep(60);
     const want=noteLabel(['above',placeOf(drow('Dan asks about D37'),v),placeOf(drow('D39 answer'),v)]);
     check('desktop E: D39\'s reply on screen: counted ● there, the rest by where their rows are ['+notes.textContent+' | want '+want+']',
       notes.textContent===want&&placeOf(drow('D39 answer'),v)==='here');
-    notes.click();await until(()=>dd.documentElement.classList.contains('stars-on')&&de('stars-pane').querySelector('.opc-stars-count'),'the ★ pane');await sleep(30);
-    check('desktop E: a click on the badge shows the ★ Starred pane at This conversation, its starred entries listed (the fixture\'s store sends no retainedNoted) ['+de('stars-pane').querySelector('.opc-stars-count').textContent+']',
-      de('stars-pane').querySelector('[data-scope="conversation"]').getAttribute('aria-checked')==='true'&&de('stars-pane').querySelector('.opc-stars-count').textContent==='3 starred');
-    de('pane-stars').click();await sleep(30);
+    notes.click();await until(()=>!dpanel.hidden&&dli('D02'),'starred Rounds');await sleep(50);
+    check('desktop E: notes opens the Rounds pop-up starred at the first note, not the Starred pane',
+      !dd.documentElement.classList.contains('stars-on')&&de('history-rounds-starred').getAttribute('aria-pressed')==='true'&&
+      !dli('D27')&&nearFirstNote(dlist,dli('D02')));
+    de('history-rounds-starred').click();de('history-rounds-close').click();await sleep(30);
     });
     // ---- B · notes in the panel; C · press-and-hold or right-click: the whole message in a large panel
     const dnoteText=line=>line?.querySelector('.opc-item-note-text')?.innerText.replace(/\n+$/,'') ?? null;
@@ -723,16 +792,17 @@
     check('desktop H: a right-click on it opens its handle menu, never the whole message',menu?.dataset.handle==='[ap:NOTE01]'&&!dbig()&&de('item-stars').hidden&&!dpanel.hidden);
     dw.opcHandleLinks.closeMenu();await sleep(20);
     // ★ Starred pane: the same note on its entry is live, and a handle click never opens the entry.
-    de('history-rounds-close').click();de('history-notes-badge').click();
+    de('history-rounds-close').click();de('pane-stars').click();
     const entry=()=>de('stars-pane').querySelector('.opc-stars-item[data-key="'+DR[39].reply.star.key+'"]');
     await until(()=>dd.documentElement.classList.contains('stars-on')&&entry()?.querySelector('.opc-stars-note-text'),'the desktop ★ entry with handles');await sleep(120);
-    const sn=entry().querySelector('.opc-stars-note-text');
+    const sn=show(de('stars-pane').querySelector('.opc-stars-items'),entry().querySelector('.opc-stars-note-text'));
     dp.tap(at(dw,sn,'[ap:NOTE01]'),'mouse');await sleep(60);
     check('desktop H: in ★ Starred the entry\'s note handles are tinted and a click opens View, never opening the entry '+JSON.stringify(deskFixture.opened),
       tinted(dw,sn)===2&&JSON.stringify(deskFixture.opened)==='["[ap:NOTE01]"]'&&entry().dataset.open!=='true');
     dp.tap(at(dw,entry().querySelector('.opc-stars-note-text'),'Picks up'),'mouse');await sleep(60);
-    check('desktop H: in ★ Starred a click on the note\'s plain words still opens the entry',entry()?.dataset.open==='true'&&deskFixture.opened.length===1);
-    entry().querySelector('.opc-stars-head').click();de('pane-stars').click();await sleep(30);deskFixture.opened.length=0;
+    check('desktop H: clicking plain note text does not open the saved copy',entry()?.dataset.open!=='true'&&deskFixture.opened.length===1);
+    await reviewStarredFolds(dw,de('stars-pane'),entry,'desktop');
+    de('pane-stars').click();await sleep(30);deskFixture.opened.length=0;
     });
     await piece('desktop C',async()=>{
     dd.querySelector('.opc-note-editor .opc-note-cancel')?.click();

@@ -411,7 +411,7 @@
   }
   // The yellow notes badge beside the pill (both pages; seen-latest.js noted counts it): the conversation's entries that
   // carry a note, above the screen (↑N), on it (●N) and below it (↓N), after a 📝; hidden while it has none. aria-label and
-  // title say the counts and that a tap opens ★ Starred for this conversation (the page's click).
+  // title say the counts and that a tap opens the starred Rounds list at its first note.
   function paintNotes(button, counts) {
     const s = counts || {above: 0, here: 0, below: 0, total: 0};
     if (button.hidden !== !s.total) button.hidden = !s.total;
@@ -420,8 +420,8 @@
     if (button.textContent !== label) button.textContent = label;
     const say = n => n + (n === 1 ? ' noted entry' : ' noted entries');
     const said = [s.above && say(s.above) + ' above', s.here && say(s.here) + ' on screen', s.below && say(s.below) + ' below'].filter(Boolean).join(', ');
-    button.setAttribute('aria-label', said + ': open ★ Starred for this conversation');
-    const title = said[0].toUpperCase() + said.slice(1) + '. Tap for ★ Starred in this conversation, every note whole';
+    button.setAttribute('aria-label', said + ': open starred Rounds at the first note');
+    const title = said[0].toUpperCase() + said.slice(1) + '. Tap for starred Rounds at the first note';
     if (button.title !== title) button.title = title;
   }
   // A short attention pulse (about 5 s), restarted each time new material arrives.
@@ -565,13 +565,20 @@
   //   id=opc-pane@roundNoteFolds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=Owns note disclosure for one Rounds list: the bulk default and per-item overrides live only in this page. The pinned buttons update mounted notes without repainting rows or changing filters and keep the first visible turn in view as heights change.,
+  //   comment=Owns note disclosure for one Rounds or Starred list: a bulk default and per-item overrides live only on this page. Pinned buttons fold or unfold mounted notes without repainting entries and keep the first visible row in view. The list delegates double taps on open notes to the same per-note toggle while leaving controls and native selection alone.,
   // ]
   function roundNoteFolds(list) {
     if (list.roundNoteFolds) return list.roundNoteFolds;
     const actions = list.parentElement?.querySelector?.('.round-note-actions');
     if (!actions) return null;
     const folds = list.roundNoteFolds = {actions, open: true, overrides: new Map(), onLayout: null};
+    folds.unwire = wireNearbyTaps(list, target => target.closest?.('.opc-note-fold[open]'), fold => {
+      fold.toggleNote();
+      // A long note can close several screens above the tap. Bring its preview back into view.
+      const top = list.getBoundingClientRect().top, y = fold.getBoundingClientRect().top;
+      if (y < top) list.scrollTop -= Math.ceil(top - y);
+      folds.onLayout?.();
+    });
     for (const button of actions.querySelectorAll('[data-note-fold]')) button.addEventListener('click', () => {
       const top = list.getBoundingClientRect().top;
       const anchor = [...list.children].find(row => row.getBoundingClientRect().bottom > top);
@@ -590,11 +597,37 @@
     });
     return folds;
   }
+  // One disclosure for both lists. Plain text lets the browser clamp real lines without copying interactive Markdown.
+  function noteDisclosure(folds, node, keyOf, className) {
+    const doc = node.ownerDocument, fold = doc.createElement('details'), summary = doc.createElement('summary');
+    const label = doc.createElement('span'), preview = doc.createElement('span');
+    fold.className = 'opc-note-fold ' + className;
+    label.className = 'opc-note-fold-label'; label.textContent = 'Note';
+    preview.className = 'opc-note-preview';
+    preview.setAttribute('data-opc-no-handles', '');
+    fold.paintNoteFold = text => {
+      if (preview.textContent !== text) preview.textContent = text;
+      summary.title = fold.open ? 'Collapse note' : 'Expand note';
+    };
+    fold.toggleNote = () => {
+      const key = keyOf(), open = !fold.open;
+      if (open === folds.open) folds.overrides.delete(key); else folds.overrides.set(key, open);
+      fold.open = open;
+    };
+    fold.addEventListener('toggle', () => { summary.title = fold.open ? 'Collapse note' : 'Expand note'; });
+    summary.addEventListener('click', event => {
+      event.preventDefault();
+      fold.toggleNote();
+      folds.onLayout?.();
+    });
+    summary.append(label, preview); fold.append(summary, node);
+    return fold;
+  }
   // @beacon[
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared desktop and phone Rounds list: one keyed row per assistant text message and each user message once, with stars, notes, menus, read dots and whole-message reads. Note disclosures use the page's bulk default and keyed overrides across repaints and filters. Filtering retains unread entries; in-place paints keep list position and last-opened markers. Controls are siblings of the jump; only note handles open View. No request or conversation scroll of its own.,
+  //   comment=The shared desktop and phone Rounds list: one keyed row per assistant text message and each user message once, with stars, notes, menus, read dots and whole-message reads. Shared note disclosures preview the note text and keep keyed choices across repaints and filters. Filtering retains unread entries; in-place paints keep list position and last-opened markers. Controls are siblings of the jump; only note handles open View. No request or conversation scroll of its own.,
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null}) {
     const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.key, li]));
@@ -707,20 +740,14 @@
           li.noteLine.setAttribute('data-opc-handles', '');
           li.append(li.noteAdd);
           if (folds) {
-            const fold = li.noteFold = doc.createElement('details'), stub = doc.createElement('summary');
-            fold.className = 'round-note-fold';
-            stub.textContent = 'Note';
-            stub.addEventListener('click', event => {
-              event.preventDefault();
-              const key = li.noteItem.key, open = !fold.open;
-              if (open === folds.open) folds.overrides.delete(key); else folds.overrides.set(key, open);
-              fold.open = open;
-              folds.onLayout?.();
-            });
-            fold.append(stub, li.noteLine); li.append(fold);
+            li.noteFold = noteDisclosure(folds, li.noteLine, () => li.noteItem.key, 'round-note-fold');
+            li.append(li.noteFold);
           } else li.append(li.noteLine);
         } else { store.paintNote?.(li.noteAdd); store.paintNote?.(li.noteLine); }
-        if (li.noteFold) li.noteFold.open = folds.overrides.get(item.key) ?? folds.open;
+        if (li.noteFold) {
+          li.noteFold.open = folds.overrides.get(item.key) ?? folds.open;
+          li.noteFold.paintNoteFold(store.noteOf?.(item.key) || '');
+        }
       } else if (li.noteLine) {
         li.noteAdd.remove(); (li.noteFold || li.noteLine).remove();
         li.noteAdd = li.noteLine = li.noteFold = null;
@@ -809,59 +836,77 @@
   //   id=opc-pane@placeRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=Where the rounds list is placed (its own scroll, never the conversation's), phone sheet and desktop panel alike: at Dan's place in the conversation (at: {seq, epoch} of the row he is reading), the listed row nearest at or above it by position (paintRounds' li.at; a row of another epoch counts as above), else the first listed row below it; at 'first' (the head's "N unread" tapped, and every opening and ★ tap while a round is unread: placeOpening), the earliest unread round from its first row. That row goes near the list's top with a sliver of the row above it showing, so the rows after it (the next tap) are in view; no place known, the newest. Answers the row placed.,
+  //   comment=Places the phone or desktop Rounds list without moving the conversation: the nearest listed row to a sequence and epoch, the earliest unread round from its first row for 'first', or the first listed note for 'note'. The target sits near the list top; the newest is the fallback for ordinary placement, and a notes opening with no listed note starts at the top. Answers the row placed.,
   // ]
   function placeRounds(list, at) {
     const rows = [...list.children];
-    let row = null;
-    if (at === 'first') {
+    let row = null, target = null;
+    if (at === 'note') {
+      const note = list.querySelector('.round-note:not([hidden]):not([data-versions-only])');
+      target = note?.closest('.round-note-fold')?.querySelector('summary') || note;
+      row = note?.closest('li');
+    } else if (at === 'first') {
       const first = list.querySelector('[data-state="first"]');
       row = first && (rows.find(li => li.dataset.round === first.dataset.round) || first);
     } else if (at && Number.isSafeInteger(at.seq)) {
       const below = rows.findIndex(li => li.at?.epoch === at.epoch && li.at.seq > at.seq);
       row = below < 0 ? rows.at(-1) : rows[Math.max(0, below - 1)];
     }
-    if (!row) { list.scrollTop = list.scrollHeight; return null; }
+    if (!row) { list.scrollTop = at === 'note' ? 0 : list.scrollHeight; return null; }
     const peek = Math.min(PEEK, list.clientHeight / 8);
-    const to = Math.max(0, Math.round(list.scrollTop + row.getBoundingClientRect().top - list.getBoundingClientRect().top - peek));
+    const to = Math.max(0, Math.round(list.scrollTop + (target || row).getBoundingClientRect().top - list.getBoundingClientRect().top - peek));
     if (Math.abs(list.scrollTop - to) >= 1) list.scrollTop = to;
     return row;
   }
   // The list's place as the pill opens it and at each ★ tap (both pages, both list modes): the earliest unread round
   // while the list holds one (paintRounds' data-state="first"; the ★ view never hides an unread round), else Dan's place.
   function placeOpening(list, at) {
-    return placeRounds(list, list.querySelector('[data-state="first"]') ? 'first' : at);
+    return placeRounds(list, at !== 'note' && list.querySelector('[data-state="first"]') ? 'first' : at);
   }
   // @beacon[
   //   id=opc-pane@wireMessageDoubleTap,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Recognizes two nearby short releases on the same visible message card and hands its prose to the local reading scroller. Controls, moving presses, holds and active text selections stay native. Only a matched second touch release or mouse press is cancelled to avoid native word selection.,
+  //   comment=Two nearby short taps on a visible message immediately land its prose. An optional assistant-card target lets a third tap in the same screen position continue to the card top even after the prose jump. Controls, scrolls, holds and active selections stay native. The same press recognizer serves note disclosure.,
   // ]
-  function wireMessageDoubleTap(scroller, card, body, land) {
-    const doc = scroller.ownerDocument, gap = 350, hold = 275, slop = 10;
-    const controls = 'summary,button,a,input,textarea,select,label,[role="button"],[role="link"],[contenteditable]';
-    let press = null, first = null, lastTouch = -Infinity;
-    const clear = () => { press = first = null; };
-    const selected = () => doc.getSelection()?.isCollapsed === false;
-    const distance = (x, y, p) => Math.hypot(x - p.x, y - p.y);
+  function wireMessageDoubleTap(scroller, card, body, land, topOf = null) {
     const proseAt = target => {
-      if (target.closest?.(controls)) return null;
       const row = target.closest?.(card);
       const prose = row && scroller.contains(row) ? row.querySelector(':scope > ' + body) : null;
       return prose?.getBoundingClientRect().height ? prose : null;
     };
+    wireNearbyTaps(scroller, proseAt, prose => {
+      const top = topOf?.(prose.parentElement);
+      land(prose);  // Never wait for the third tap.
+      return top ? () => land(top) : null;
+    });
+  }
+  function wireNearbyTaps(scroller, pick, doubleTap) {
+    const doc = scroller.ownerDocument, gap = 350, hold = 275, slop = 10;
+    const controls = 'summary,button,a,input,textarea,select,label,[role="button"],[role="link"],[contenteditable]';
+    const listeners = new AbortController(), signal = listeners.signal;
+    const on = (node, event, fn, passive = false) => node.addEventListener(event, fn, {passive, signal});
+    let press = null, first = null, lastTouch = -Infinity;
+    const clear = () => { press = first = null; };
+    const selected = () => doc.getSelection()?.isCollapsed === false;
+    const blocked = target => !scroller.contains(target) || target.closest?.(controls);
+    const distance = (x, y, p) => Math.hypot(x - p.x, y - p.y);
     const down = (event, point, kind) => {
       const previous = first;
       clear();
-      const prose = !selected() && proseAt(event.target);
-      if (!prose) return;
+      if (selected() || blocked(event.target)) return;
+      const target = pick(event.target);
       const {clientX: x, clientY: y} = point, top = scroller.scrollTop;
-      const second = previous?.prose === prose && previous.kind === kind &&
+      const nearby = previous?.kind === kind &&
         event.timeStamp - previous.at <= gap && distance(x, y, previous) <= 24 && Math.abs(top - previous.top) <= slop;
-      press = {prose, x, y, kind, id: point.identifier, at: event.timeStamp, second, top};
+      // The second tap can move content under a stationary finger. Keep the original card, not the new hit target.
+      const third = nearby && previous.next && scroller.contains(previous.target) &&
+        (previous.target === target || previous.jumped) ? previous.next : null;
+      if (!target && !third) return;
+      const second = nearby && !previous.next && previous.target === target;
+      press = {target, x, y, kind, id: point.identifier, at: event.timeStamp, second, third, top};
       // Mouse word selection starts at the second down, not at dblclick. Leave the first down and ordinary drag alone.
-      if (kind === 'mouse' && second && event.detail === 2) event.preventDefault();
+      if (kind === 'mouse' && (third || second && event.detail === 2)) event.preventDefault();
     };
     const move = point => {
       if (press && distance(point.clientX, point.clientY, press) > slop) clear();
@@ -871,37 +916,40 @@
       clear();
       if (!p || p.kind !== kind || p.id !== point.identifier || selected() ||
           event.timeStamp - p.at > hold || distance(point.clientX, point.clientY, p) > slop ||
-          Math.abs(scroller.scrollTop - p.top) > slop || proseAt(event.target) !== p.prose) return;
-      if (!p.second) { first = {...p, at: event.timeStamp}; return; }
+          Math.abs(scroller.scrollTop - p.top) > slop || blocked(event.target) || pick(event.target) !== p.target) return;
+      if (!p.second && !p.third) { first = {...p, at: event.timeStamp}; return; }
       if (kind === 'touch' && !event.cancelable) return;
       event.preventDefault();
-      land(p.prose);
+      if (p.third) { p.third(); return; }
+      const next = doubleTap(p.target);
+      if (next) first = {...p, next, at: event.timeStamp, top: scroller.scrollTop, jumped: Math.abs(scroller.scrollTop - p.top) > slop};
     };
     const noteTouch = event => { lastTouch = event.timeStamp; };
-    scroller.addEventListener('touchstart', event => {
+    on(scroller, 'touchstart', event => {
       noteTouch(event);
       if (event.touches?.length === 1) down(event, event.touches[0], 'touch'); else clear();
-    }, {passive: true});
-    scroller.addEventListener('touchmove', event => {
+    }, true);
+    on(scroller, 'touchmove', event => {
       if (press?.kind === 'touch' && event.touches?.length === 1) move(event.touches[0]); else clear();
-    }, {passive: true});
-    scroller.addEventListener('touchend', event => {
+    }, true);
+    on(scroller, 'touchend', event => {
       noteTouch(event);
       if (event.touches?.length === 0 && event.changedTouches?.length === 1) up(event, event.changedTouches[0], 'touch'); else clear();
-    }, {passive: false});
-    scroller.addEventListener('touchcancel', clear, {passive: true});
+    });
+    on(scroller, 'touchcancel', clear, true);
     const realMouse = event => !(event.sourceCapabilities?.firesTouchEvents ?? (event.timeStamp - lastTouch < gap));
-    scroller.addEventListener('mousedown', event => {
+    on(scroller, 'mousedown', event => {
       if (!realMouse(event)) return;
       if (event.button || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) clear();
       else down(event, event, 'mouse');
     });
-    scroller.addEventListener('mousemove', event => { if (press?.kind === 'mouse') move(event); }, {passive: true});
-    doc.addEventListener('mouseup', event => {
+    on(scroller, 'mousemove', event => { if (press?.kind === 'mouse') move(event); }, true);
+    on(doc, 'mouseup', event => {
       if (press?.kind === 'mouse' && realMouse(event)) up(event, event, 'mouse');
     });
-    scroller.addEventListener('contextmenu', clear);
+    on(scroller, 'contextmenu', clear);
+    return () => listeners.abort();
   }
   globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, unread, paintBadge, paintNotes, pulseBadge, paintRounds, placeRounds, placeOpening, summary, listSummary, markAllRead, undoToast, firstLine,
-    readReplies, roundOf, nextUnread, unreadBelow, wireMessageDoubleTap, PULSE_MS, UNDO_MS});
+    readReplies, roundOf, nextUnread, unreadBelow, wireMessageDoubleTap, roundNoteFolds, noteDisclosure, PULSE_MS, UNDO_MS});
 })();
