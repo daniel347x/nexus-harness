@@ -234,6 +234,21 @@ class Shapes(Pane):
         self.assertEqual(([r['archived']['key'] for r in many['claude']], many['opencode'], many['missing']),
                          (['claude:cc-' + LEAD], [], keys[2:]), 'a warm fork has no row and is not missing')
 
+    def test_conversation_binding_reads_one_archived_key_with_its_recorded_program(self):
+        self.build().close()
+        key = 'claude:cc-' + LEAD
+        connection = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=15)
+        connection.request('GET', '/api/conversation/binding?' + urlencode({'projection': 'history', 'sessionKey': key}))
+        response = connection.getresponse()
+        data = json.loads(response.read())
+        connection.close()
+        self.assertEqual(response.status, 200, data)
+        self.assertEqual((data['schemaVersion'], data['backend'], data['outcome']), (1, 'conversation', 'ok'))
+        self.assertEqual(data['descriptor']['sessionKey'], key)
+        self.assertEqual(data['descriptor']['program'], CORE)
+        self.assertIs(data['descriptor']['roleFacts']['isManager'], False)
+        self.assertTrue(data['binding']['sessionRef'])
+
 
 class Lifecycle(Pane):
     def test_absent_archive_is_an_ordinary_empty_answer_and_a_later_archive_is_seen(self):

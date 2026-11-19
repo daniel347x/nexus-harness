@@ -1512,10 +1512,16 @@ most once, non-empty, ≤ 4096 characters; an unknown or malformed one is 400 `b
 - **`glance?key=`**: `/api/claude/glance`'s shape, `{key, messages, call, lastAt, model, partial: false}`: the newest
   five turns with text (the live glance rule, 1,200 characters each), the last tool of the newest assistant turn that
   made calls (`ok → stored`, `error → error`, `unknown → pending-or-missing`). An unknown key is 404 `missing`.
+- **`GET /api/conversation/binding?projection=history&sessionKey=`** (also `host`, `native` or `opencode`; optional
+  `scope`, `leaf`, `fileEpoch`): one exact read-only identity → `{descriptor, binding}`. History uses
+  `HistoryArchive.sessions(keys=)`, not a sidebar list. A missing key is 404 `missing`; a `fileEpoch` other than the
+  body's is 409 `changedBinding`. The descriptor keeps the archived row's recorded role (unknown is not Manager) and
+  a known program core only. Same origin guard and GET-only rule as the routes below.
 - **`events?key=[&fileEpoch=][&fromSeq=|&cursor=]`**: a schema-1 page shaped like `/api/opencode/events`
   (`source: "history"`, `deltaCursor: null`, `busy: false`, `sessionInfo`), one row per turn, dense `seq`, at most 100
   rows and 8 MiB (a turn too large is 413 `response-limit`, never cropped). No position = the newest page
-  (`hasMore: false`); `fromSeq` reads forward from that row; `cursor` (needs `fileEpoch`, excludes `fromSeq`)
+  (`hasMore: false`); that is the end of the conversation. `deltaCursor` stays null and is not a live tail, so
+  reaching that end is not a reason to rebind or reopen it. `fromSeq` reads forward from that row; `cursor` (needs `fileEpoch`, excludes `fromSeq`)
   continues forward from where the previous page ended. A `fileEpoch` other than the body's is 409 `stale-epoch`.
   Rows are read-only: `thinking: []`, no Inspect; each call carries `previewData` built from the archived
   120-character preview (a cut preview shows its whole members and the cut string ending in `…`) and `childKey`, the

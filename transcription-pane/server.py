@@ -149,7 +149,7 @@ from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 from glimpse_client import GlimpseClient, GlimpseError  # noqa: E402  (oc_view owns daemon URL/token lookup)
-from claude_live import ClaudeFacade, HistoryRequestGone  # noqa: E402
+from claude_live import ClaudeFacade, HistoryRequestGone, host_row_fields  # noqa: E402
 from claude_glance import ClaudeGlance  # noqa: E402
 import claude_accounts  # noqa: E402  (the one durable account-switch operation)
 import chatgpt_accounts  # noqa: E402  (public native inventory and optional quota bindings)
@@ -3234,26 +3234,7 @@ class Handler(BaseHTTPRequestHandler):
             answer['live'] = {'backend': 'claude', 'executionId': 'cc-' + uuid, 'uuid': uuid, 'agentId': agent or None,
                               'verified': False}
         try:
-            found = getattr(self.server, 'history_archive', _history_archive).route(
-                '/api/history/sessions', urlencode({'keys': session}))
-            rows = [r for r in (found.get('claude') or []) + (found.get('opencode') or [])
-                    if isinstance(r, dict) and (r.get('archived') or {}).get('key') == session]
-            if rows:
-                row = rows[0]
-                lineage = row.get('lineage') if isinstance(row.get('lineage'), dict) else {}
-                program = row.get('program') if isinstance(row.get('program'), str) else lineage.get('program')
-                if not (isinstance(program, str) and len(program) == 6 and program.isalnum() and program == program.upper()):
-                    program = None
-                def recorded(name):
-                    value = row.get(name)
-                    return value if isinstance(value, str) and value else None
-                answer['history'] = {'key': session, 'sessionRef': row.get('sessionRef'),
-                                     'scopeRef': ((row.get('scopes') or [{}])[0]).get('scopeRef'),
-                                     'title': row.get('title'), 'program': program,
-                                     'role': recorded('role'), 'displayRole': recorded('displayRole'),
-                                     'roleSource': recorded('roleSource'), 'kind': recorded('kind'),
-                                     'ocRole': recorded('ocRole'),
-                                     'archivedBackend': 'opencode' if session.startswith('opencode:') else 'claude'}
+            answer['history'] = self._history_copy(session)
         except ReaderError:
             pass
         return answer
@@ -3790,6 +3771,165 @@ class Handler(BaseHTTPRequestHandler):
             raise ReaderError(400, "schema", f"telemetry needs exactly one program=CORE or 1–{TELEMETRY_MAX_SIDS} distinct exact sid= ids")
         except ReaderError as e:
             return self._json(e.code, {"schemaVersion": 1, "backend": "telemetry", "status": e.status, "error": str(e)})
+
+    def _history_copy(self, session):
+        """The archived row's recorded role and known program, from HistoryArchive.sessions(keys=). None when the key is absent."""
+        found = getattr(self.server, 'history_archive', _history_archive).sessions(keys=[session])
+        rows = [r for r in (found.get('claude') or []) + (found.get('opencode') or [])
+                if isinstance(r, dict) and (r.get('archived') or {}).get('key') == session]
+        if not rows:
+            return None
+        row = rows[0]
+        lineage = row.get('lineage') if isinstance(row.get('lineage'), dict) else {}
+        program = row.get('program') if isinstance(row.get('program'), str) else lineage.get('program')
+        if not (isinstance(program, str) and len(program) == 6 and program.isalnum() and program == program.upper()):
+            program = None
+
+        def recorded(name):
+            value = row.get(name)
+            return value if isinstance(value, str) and value else None
+
+        return {'key': session, 'sessionRef': row.get('sessionRef'),
+                'scopeRef': ((row.get('scopes') or [{}])[0]).get('scopeRef'),
+                'fileEpoch': recorded('fileEpoch'), 'title': row.get('title'), 'program': program,
+                'role': recorded('role'), 'displayRole': recorded('displayRole'),
+                'roleSource': recorded('roleSource'), 'kind': recorded('kind'),
+                'ocRole': recorded('ocRole'),
+                'archivedBackend': 'opencode' if session.startswith('opencode:') else 'claude'}
+
+    @staticmethod
+    def _known_program(value):
+        if not isinstance(value, str):
+            return None
+        text = value.strip()
+        if re.fullmatch(r'[A-Z0-9]{6}', text):
+            return text
+        prefixed = re.fullmatch(r'program:([A-Z0-9]{6})', text)
+        if prefixed:
+            return prefixed.group(1)
+        bracket = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', text)
+        return bracket.group(1) if bracket else None
+
+    @staticmethod
+    def _binding_identity(session):
+        if not item_keys.SESSION.fullmatch(session):
+            return None
+        if session.startswith('opencode:'):
+            return {'kind': 'opencode', 'id': session.split(':', 1)[1]}
+        uuid, _, agent = session[len('claude:cc-'):].partition('/agent-')
+        return {'kind': 'claude', 'uuid': uuid, 'execution': 'cc-' + uuid, 'agent': agent or None}
+
+    def _binding_reply(self, code, outcome, descriptor=None, binding=None, error=None, status=None):
+        return self._json(code, {'schemaVersion': 1, 'backend': 'conversation', 'outcome': outcome,
+                                  'descriptor': descriptor, 'binding': binding, 'error': error,
+                                  'status': status or outcome})
+
+    # @beacon[
+    #   id=opc-pane@Handler._conversation_binding,
+    #   slice_labels=opc-conversation,opc-pane,
+    #   kind=ast,
+    #   comment=GET /api/conversation/binding: one exact read-only identity to binding, behind the /m origin guard. Host by execution id, native by live_address, OpenCode by ses_ id, History by HistoryArchive.sessions(keys=). No sidebar list, no process wake, no Send validation. Unknown role is not Manager; program only as a known program:CORE.,
+    # ]
+    def _conversation_binding(self, query):
+        try:
+            self._claude_origin()
+            if self.command != 'GET':
+                raise ReaderError(405, 'method', 'read-only binding route')
+            try:
+                parsed = parse_qs(query, strict_parsing=True, keep_blank_values=False, max_num_fields=8)
+            except ValueError:
+                raise ReaderError(400, 'schema', 'binding query is malformed') from None
+            if set(parsed) - {'projection', 'sessionKey', 'scope', 'leaf', 'fileEpoch'} or \
+                    any(len(v) != 1 or not v[0] or len(v[0]) > 512 for v in parsed.values()) or \
+                    'projection' not in parsed or 'sessionKey' not in parsed:
+                raise ReaderError(400, 'schema', 'binding takes projection, sessionKey, and optional scope, leaf, fileEpoch')
+            projection, session = parsed['projection'][0], parsed['sessionKey'][0]
+            scope = parsed.get('scope', [None])[0]
+            leaf = parsed.get('leaf', [None])[0]
+            file_epoch = parsed.get('fileEpoch', [None])[0]
+            if projection not in ('host', 'native', 'opencode', 'history'):
+                raise ReaderError(400, 'schema', 'projection must be host, native, opencode or history')
+            identity = self._binding_identity(session)
+            if identity is None or (projection == 'opencode') != (identity['kind'] == 'opencode') or \
+                    (projection in ('host', 'native') and identity['kind'] != 'claude'):
+                raise ReaderError(400, 'schema', 'projection does not match that session key')
+            if projection == 'history':
+                return self._binding_history(session, scope, leaf, file_epoch)
+            if projection == 'opencode':
+                return self._binding_opencode(session, identity['id'], scope, leaf)
+            if projection == 'native':
+                return self._binding_native(session, identity, scope, leaf)
+            return self._binding_host(session, identity, scope, leaf)
+        except ReaderError as error:
+            outcome = 'missing' if error.code == 404 or error.status == 'missing' else \
+                'changedBinding' if error.code == 409 or error.status in ('stale', 'stale-epoch', 'changed-index') else 'unavailable'
+            return self._binding_reply(error.code, outcome, error=str(error), status=error.status)
+
+    def _binding_descriptor(self, projection, session, scope, leaf, role, provenance, program, title, is_main):
+        role = role if isinstance(role, str) and role else 'unknown'
+        return {'viewId': projection + ':' + session + ':' + (scope or '') + ':' + (leaf or ''),
+                'sessionKey': session,
+                'roleFacts': {'role': role, 'provenance': provenance, 'isManager': role.lower() == 'manager', 'isMain': bool(is_main)},
+                'program': self._known_program(program), 'title': title if isinstance(title, str) else None,
+                'label': title if isinstance(title, str) else None}
+
+    def _binding_history(self, session, scope, leaf, file_epoch):
+        copy = self._history_copy(session)
+        if copy is None:
+            return self._binding_reply(404, 'missing', error='no archived conversation for that key', status='missing')
+        if file_epoch and copy.get('fileEpoch') and file_epoch != copy['fileEpoch']:
+            return self._binding_reply(409, 'changedBinding', error='epoch does not match this archived conversation', status='stale-epoch')
+        descriptor = self._binding_descriptor('history', session, scope, leaf, copy.get('role'), copy.get('roleSource'),
+                                              copy.get('program'), copy.get('title'), scope in (None, 'main'))
+        binding = {'projection': 'history', 'sessionKey': session, 'sessionRef': copy.get('sessionRef'),
+                   'scopeRef': copy.get('scopeRef'), 'fileEpoch': copy.get('fileEpoch'), 'leaf': leaf}
+        return self._binding_reply(200, 'ok', descriptor, binding)
+
+    def _binding_opencode(self, session, sid, scope, leaf):
+        try:
+            meta, _bytes = getattr(self.server, 'opencode_conversation', _opencode_conversation)._metadata(sid)
+        except ReaderError as error:
+            if error.code == 404 or error.status == 'missing':
+                return self._binding_reply(404, 'missing', error=str(error), status='missing')
+            return self._binding_reply(error.code, 'unavailable', error=str(error), status=error.status)
+        title = meta.get('title') if isinstance(meta.get('title'), str) else sid
+        descriptor = self._binding_descriptor('opencode', session, scope or 'main', leaf, 'unknown', 'opencode',
+                                              meta.get('program'), title, scope in (None, 'main'))
+        binding = {'projection': 'opencode', 'sessionKey': session, 'sessionRef': sid, 'scopeRef': scope or 'main',
+                   'fileEpoch': None, 'leaf': leaf}
+        return self._binding_reply(200, 'ok', descriptor, binding)
+
+    def _binding_native(self, session, identity, scope, leaf):
+        address = getattr(self.server, 'claude_reader', _claude_reader).live_address(identity['uuid'], identity['agent'])
+        if not address:
+            return self._binding_reply(404, 'missing', error='no native transcript for that identity', status='missing')
+        descriptor = self._binding_descriptor('native', session, scope, leaf, 'unknown', 'native', None, identity['uuid'],
+                                              identity['agent'] is None and scope in (None, 'main'))
+        binding = {'projection': 'native', 'sessionKey': session, 'sessionRef': address[0], 'scopeRef': address[1],
+                   'fileEpoch': None, 'leaf': leaf}
+        return self._binding_reply(200, 'ok', descriptor, binding)
+
+    def _binding_host(self, session, identity, scope, leaf):
+        claude = getattr(self.server, 'claude_reader', _claude_reader)
+        try:
+            records = claude._inventory_call('list', execution_ids=[identity['execution']], summary=True)
+        except ReaderError as error:
+            return self._binding_reply(error.code if error.code in (502, 503) else 503, 'unavailable', error=str(error), status=error.status)
+        record = next((r for r in records if isinstance(r, dict) and r.get('execution_id') == identity['execution']), None)
+        if record is None or (record.get('archived') or {}).get('by') == 'forget':
+            return self._binding_reply(404, 'missing', error='no live host conversation for that identity', status='missing')
+        fields = host_row_fields(record)
+        generation = fields.get('generation')
+        if not isinstance(generation, int):
+            return self._binding_reply(503, 'unavailable', error='host record has no generation', status='unavailable')
+        semantic = scope or ('agent:' + identity['agent'] if identity['agent'] else 'main')
+        descriptor = self._binding_descriptor('host', session, semantic, leaf, fields.get('role'), fields.get('roleSource') or 'host',
+                                              (fields.get('lineage') or {}).get('program'), fields.get('title'), semantic == 'main')
+        binding = {'projection': 'host', 'sessionKey': session,
+                   'sessionRef': claude._ref('session', (identity['execution'], generation)),
+                   'scopeRef': claude._ref('scope', (identity['execution'], generation, semantic)),
+                   'executionId': identity['execution'], 'generation': generation, 'fileEpoch': None, 'leaf': leaf}
+        return self._binding_reply(200, 'ok', descriptor, binding)
 
     # @beacon[
     #   id=opc-pane@Handler._history_route,
@@ -4440,6 +4580,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._tool_route(parsed.path, parsed.query)
         if parsed.path.startswith("/api/opencode/"):
             return self._opencode_route(parsed.path, parsed.query)
+        if parsed.path == "/api/conversation/binding":
+            return self._conversation_binding(parsed.query)
         if parsed.path.startswith("/api/history/"):
             return self._history_route(parsed.path, parsed.query)
         if parsed.path.startswith("/api/chatgpt/"):
