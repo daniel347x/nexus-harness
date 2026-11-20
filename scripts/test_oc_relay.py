@@ -1363,6 +1363,11 @@ def test_c4_smoke_sequence_checks_repairs_even_empty_and_finishes_at_the_cap(gua
     assert final["reopened"] == {} and final["done"] == ["P1", "P2"]
     assert final["acceptance_baselines"]["value"]["tests/b.txt"]["commit"] == head
     assert final["outcome"]["reason"] == "series_done" and len(runtime.started) == 4
+    report = R.yaml_form(runtime.notes[final["report"]], "series_report")[0]["series_report"]
+    assert [stop["leg"] for stop in report["check_due"]] == [1, 2, 3]
+    assert [order["check"] for order in report["reopen_orders"]] == ["[ap:CHECK1]", "[ap:CHECK2]"]
+    assert [p["id"] for p in report["pieces"] if p["done"]] == ["P1", "P2"]
+    assert report["acceptance_recordings"][-1] == {"series": final["series"], **final["acceptance_recordings"][-1]}
 
 
 def test_r2_acceptance_compares_a_recorded_baseline_not_the_current_heads_own_commit(relay_git):
@@ -1705,6 +1710,8 @@ def test_c4_orders_after_a_no_landing_stop_keep_their_authority(resume_store, or
     assert resume_store.read()["outcome"]["reason"] == "cancelled"
     runtime.on_wait = None
     if order == "reopen":
+        assert_resume_refused(resume_store, runtime, r"--acceptance-changed needs --ruling: tests/a\.txt",
+                              "--acceptance-changed", "tests/a.txt")
         flags = ("--reopen", "P1", "--check", "[ap:CHECK]")
         assert_resume_refused(resume_store, runtime, r"--reopen needs --ruling", *flags)
         assert R.resume(resume_args(*flags, "--ruling", "[ap:DECISION]"), runtime=runtime) == 0
@@ -1738,6 +1745,21 @@ def test_c4_two_reopen_orders_keep_distinct_checks_and_seats(resume_store):
     state = resume_store.read()
     assert "P2" not in state["reopened"] and state["outcome"]["detail"] == "C14a · check_due · P1 · planned"
     assert state["legs"][2]["header"]["pieces"] == ["P1"] and state["legs"][2]["agent"] == "cheap-one"
+    report = R.yaml_form(runtime.notes[state["report"]], "series_report")[0]["series_report"]
+    assert report["ordered_hand_ups"] == [
+        {"series": "[ap:SERIES]", "piece": "P2", "reason": "Harder seam", "ruling": "[ap:DECISION]"}]
+
+
+def test_c4_reopening_a_frontier_piece_after_done_does_not_close_on_the_old_word(resume_store):
+    runtime = FakeRuntime([piece(risk="high", route="frontier")],
+                          [addendum(landing="done", flag="question", flag_detail="Check the seam"), addendum()])
+    assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == 3
+    assert R.resume(resume_args("--ruling", "[ap:DECISION]", "--reopen", "P1", "--check", "[ap:CHECK]"),
+                    runtime=runtime) == 0
+    assert R.owner(resume_store, runtime=runtime) == 0
+    state = resume_store.read()
+    assert [s["agent"] for s in runtime.started] == ["frontier", "frontier"]
+    assert state["done"] == ["P1"] and state["reopened"] == {}
 
 
 def test_c4_recut_runs_an_independent_piece_before_a_separate_repair_with_its_note(resume_store):
@@ -2579,6 +2601,14 @@ def test_r3_prescreen_trace_base_tests_integrity_acceptance_and_per_run_evidence
         {"id": "P1.3", "kind": "review", "text": "Review the source seam"}]
     state = screen_state(root, base, head, value)
     state["acceptance_baselines"] = baseline
+    path = "scripts/test_old.py"
+    old = baseline["value"][path]["sha256"]
+    new = R.git_facts(root, base, acceptance_files=[path]).value["acceptance"][path]
+    adoption = {"kind": "rerecorded", "head": head, "ruling": "[ap:DECISION]", "after_landing": [1, 1],
+                "paths": [{"path": path, "old_sha256": old, "new_sha256": new}]}
+    state["acceptance_recordings"] = [adoption]
+    causes = "C14a · check_due · P1 · planned\nC17 · cap_reached · Pieces remain at the leg cap"
+    state["closing"] = {"reason": "cap_reached", "detail": causes, "code": 3}
     runtime = ScreenRuntime()
     result = R.build_prescreen(state, runtime)
     sections = result["sections"]
@@ -2589,6 +2619,9 @@ def test_r3_prescreen_trace_base_tests_integrity_acceptance_and_per_run_evidence
     integrity = sections["test_integrity"]
     assert "Early return added" in integrity["changes"][0]["findings"]
     assert integrity["acceptance"][0]["equal"] is False
+    assert integrity["acceptance_recordings"] == [{"series": state["series"], **adoption}]
+    note = runtime.notes[result["handle"]]
+    assert causes in note and "Treat every piece held by C14a here as high risk" in note
     second = R.build_prescreen(state, runtime)
     assert result["paths"] != second["paths"]
     assert all(R.Path(path).exists() for path in result["paths"].values())
@@ -2965,6 +2998,13 @@ def test_r3_deferred_audit_resume_runs_its_pair_and_appends_one_exact_supersessi
     monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
     args = R.parser().parse_args(["resume", "--series", "[ap:SERIES]", "--audit-deferred",
                                   "--finder-agent", "new-finder", "--adjudicator-agent", "new-ruler"])
+    native_read = runtime.read
+
+    def read(handle):
+        assert handle != "[ap:SPROMP]", "A deferred pair does not refresh or validate the working plan"
+        return native_read(handle)
+
+    runtime.read = read
     assert R.resume(args, runtime=runtime) == 0
     assert R.owner(store, runtime=runtime) == 0
     final = store.read()

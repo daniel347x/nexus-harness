@@ -29,7 +29,9 @@ bash scripts/oc.sh relay status [--series "[ap:SERIES]"] [--json]
 bash scripts/oc.sh relay resume --series "[ap:SERIES]" \
   [--agent LIST] [--step-up-agent LIST|none] \
   [--finder-agent AGENT] [--adjudicator-agent AGENT] \
-  [--ruling "[ap:DECISION]"] [--audit-deferred]
+  [--ruling "[ap:DECISION]"] [--audit-deferred] \
+  [--reopen P1 --check "[ap:CHECK]" [--step-up-reason "why"]] \
+  [--step-up P2 --step-up-reason "why"] [--acceptance-changed PATH]
 bash scripts/oc.sh relay cancel --series "[ap:SERIES]"
 bash scripts/oc.sh relay seats --series "[ap:SERIES]" \
   [--agent LIST] [--step-up-agent LIST|none] [--implementer-agent AGENT] \
@@ -46,9 +48,34 @@ auditors fall back to the step-down list.
 
 Arm `wait` in the background. Exit 2 means re-arm the same command. `seats`
 changes the next start, not a running seat. `cancel` lets a running leg land and
-processes its landing before stopping further starts. `resume` refreshes the
-standing prompt hash and continues from state without redoing landed work.
-After `audit_partial`, resume the same auditor in place, then run `relay resume`.
+processes its landing before stopping further starts. `status` shows the last
+row reached and any command the pending evaluation is running.
+
+`resume` admits a call in this order:
+
+1. The owner is stopped. After the legs are over, no orders are accepted.
+   Resume only an unfinished close, or use `--audit-deferred` for a deferred
+   pair. After `audit_partial`, resume the same auditor in place first.
+2. Give `--ruling` after a stop on a landing, or with `--reopen` or
+   `--acceptance-changed`. One decision covers all the stop's cause lines.
+3. The refreshed plan keeps every done and re-opened piece ID.
+4. Without `--acceptance-changed`, the acceptance list stays fixed and its
+   committed bytes match the last landing (the baseline if that landing is
+   absent, lacks git facts or failed a BACK again). With it, only the named
+   paths may differ from the baseline, in the list or the bytes. Listed files
+   must be committed at the head and unmodified; repeat the flag per path.
+5. After an acceptance change, or a change to a done item's `run` or `expect`,
+   every done piece's `test` items must pass at the clean head unless that
+   piece is re-opened on the call.
+6. `--reopen` names a done piece; repeat the group with its own `--check`
+   (a piece check or the ruling itself) and optional `--step-up-reason`.
+   `--step-up` with `--step-up-reason` names an undone piece not re-opened.
+
+An admitted working resume installs the refreshed plan and prompt hash. It
+advances a fully evaluated landing, or advances without credit after a BACK
+that failed again or could not be sent. A ruled `destructive` stop runs the
+table again with C2 ruled. A stop with no landing normally needs no ruling;
+the owner retries its start or evaluates a landing it finds.
 
 With no usable step-up seat, independent pieces run first, excluding every
 direct or transitive dependent of the handed-up piece. Then `step_up_wait`
@@ -78,11 +105,25 @@ and report, but leaves the audit to the chain's focused recheck.
 | 3 | Escalation; the reason is printed first |
 
 Escalation reasons are `crashed`, `stalled`, `blocked`, `low_confidence`,
-`stale_binding`, `spill_limit`, `cap_reached`, `step_up_wait`, `start_refused`,
+`stale_binding`, `check_due`, `spill_limit`, `cap_reached`, `step_up_wait`, `start_refused`,
 `cancelled`, and `check_failed: …` with `addendum`, `prompt_changed`,
 `destructive`, `binding`, `acceptance`, `git`, `diff_outside`, `not_run`,
 `claim`, `unnamed_red`, `audit_slots` or `audit_partial`.
 The guidance assigns the Conductor's action for each.
+
+The landing table finishes before taking a held stop. Its detail has one line
+per cause, `‹row› · ‹reason› · ‹detail›`, in table order; the first held cause
+gives the reason. A BACK and C2 `destructive` stop early. A `destructive` or
+terminal BACK stop still names any causes already held. C17 `cap_reached`
+overrides the held causes when pieces remain, sends their details to the audit,
+and starts no further leg. Completing the done set at the cap is `series_done`.
+
+Only a full evaluation with no BACK credits a landing's `pieces_done`, hand-ups,
+spill count and head. The next diff begins at that credited head. Only a
+`--reopen` removes a piece from the done set. The next run starts only when its
+transitive prerequisites are done or earlier in its run. A repair runs alone;
+its note names the check in `Re-opened:`. After an uncredited landing, the next
+note says `Not credited:` before the carried addenda.
 
 State is `~/.local/state/opencode-companion/relay/CORE.json`, beside `CORE.lock`.
 The lock also journals the state; short locked updates let observers change
@@ -100,11 +141,16 @@ The full authoring forms are on the operating pages above.
 
 - **Piece block:** top-level `pieces` and `series`; each piece has `id`, `risk`,
   `route`, `after`, `touches`, `tests`, `size` and typed `done_when` items.
+  Optional `check` is `null` (the default) or `after` for a piece with a
+  dependant. A run ends after a planned check. With undone dependants, C14a
+  holds a planned or repaired piece, or a doubted high-risk piece, as `check_due`.
+  The detail is `P‹k› · planned` or `P‹k› · doubt: ‹the signals›`. A repair can
+  land with no diff and still be held for its second check.
   `series` supplies `allowed_paths`, `acceptance_files`, `tests: {paths, run}`
   and `push`. `expect` accepts `exit`, `stdout_contains` and `stdout_equals`.
   Every `acceptance_files` path must be committed at the base and unmodified
   when `start` runs; with no P0 piece the C4 baseline is the base commit's bytes.
-  A P0 leg still establishes its own baseline when it lands.
+  P0 is the exception: it establishes its own baseline when credited.
 - **Leg header:** top-level `session_role` matches `series_leg.role`.
   `series_leg` carries `program`, `unit`, `series`, `leg`, `role`, `pieces`,
   `standing_prompt: {ap, sha256}`, `clause`, `step_up` and `ruling`.
@@ -115,16 +161,18 @@ The full authoring forms are on the operating pages above.
   `piece_open`, `next_step`, `new_facts`, `dead_ends`, `stale`, `confidence`,
   `doubts`, `done_when_unsure`, `departures`, `step_up`, `flag` and `flag_detail`.
   The whole fence is at most 1,500 characters. Id-bearing prose starts with
-  its id token. `Departures` lines remain the leg's own text.
+  its id token. `pieces_done` must be a prefix of the header's `pieces`.
+  `Departures` lines remain the leg's own text.
 - **Facts:** one immutable `facts` fence per evaluation, written after the
   ordered checks finish. It records `leg`, `evaluation`, `ledger`, `git`,
   `receipts`, `sessions`, `totals`, `tests`, `last_errors`, `claims`, `attempts`,
   `refreshed_at` and `checks`. BACK gets another evaluation, not another leg.
   Missing-by-construction input is `n/a`; a failed read is `unknown` and FLAGs.
 - **Pre-screen:** its note opens with the fixed block below, then the done-when
-  trace, base tests, test integrity and acceptance baselines, what ran after
-  edits, departures, and process and effort evidence. Review items are left
-  to the auditor. Commands have no relay-added timeout.
+  trace, base tests, test integrity and acceptance baseline recordings, what
+  ran after edits, departures, and process and effort evidence. The cap's held
+  causes go to the audit in the pre-screen. Review items are left to the
+  auditor. Commands have no relay-added timeout.
 
 ```yaml
 paths:
@@ -151,8 +199,10 @@ entries or item headings; an unreadable count is `unknown`, not a new gate.
 `pieces`, `totals`, `judgment`, `prescreen`, `clean`, `audit`, `exit`,
 `series_result` and `then`. `audit` has `verdict`, `confidence`,
 `work_order_items` and `socket`; verdict is `GO`, `AMEND`, `deferred`,
-`running` or `none`. The report also lists pending hand-ups and unstarted
-step-up attempts. Combined rows retain their source series. A `next → done`
+`running` or `none`. The report lists `check_due` stops (including a hold under
+another reason), re-opens with their checks, ordered and pending hand-ups,
+unstarted step-up attempts, and acceptance recordings with old and new digests
+and the ruling. Combined rows retain their source series. A `next → done`
 conversion records `series_result: missing` when no series result was left.
 Clean means no STOP, no FLAG, no low confidence and every pre-screen test and
 check item green; `n/a` is not a FLAG, and `unknown` is not clean.

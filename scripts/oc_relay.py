@@ -2193,6 +2193,24 @@ def report_records(state: dict) -> list[dict]:
 
 
 def report_payload(state: dict, outcome: dict) -> dict:
+    source_records = report_records(state)
+    done_sets = {record["series"]: set(record["done"]) for record in source_records}
+    check_stops = []
+    for record in source_records:
+        for leg in record["legs"]:
+            for evaluation in leg.get("evaluations", []):
+                result = evaluation.get("result") or {}
+                if result.get("action") != "stop" or evaluation.get("abandoned"):
+                    continue
+                for cause in result.get("causes", []):
+                    if cause["id"] == "C14a":
+                        check_stops.append({"series": record["series"], "leg": leg["leg"],
+                                            "evaluation": evaluation["number"], "exit_reason": result["reason"],
+                                            "pieces": cause["data"]})
+
+    def evidence_rows(field):
+        return [{"series": record["series"], **entry} for record in source_records for entry in record.get(field, [])]
+
     if state.get("lumped_records"):
         # Project both records through the existing report writer, not a second
         # report schema. The source series is kept on every combined row.
@@ -2221,7 +2239,7 @@ def report_payload(state: dict, outcome: dict) -> dict:
                                 if sessions is not None else None,
                      "agent": leg["agent"], "role": leg["header"]["role"], "start": leg["start"], "end": leg["end"],
                      "calls": totals.get("calls"), "tokens": totals.get("tokens"), "landing": leg.get("landing", value.get("landing")),
-                     "pieces_done": value.get("pieces_done"), "confidence": value.get("confidence"),
+                     "pieces_done": value.get("pieces_done"), "credited": leg.get("credited"), "confidence": value.get("confidence"),
                      "flag": value.get("flag"), "head": facts.get("head"), "tests": tally,
                       "checks": leg["checks"], "attempts": leg.get("attempts", []), "switches": leg.get("switches", [])})
         if leg.get("source_series"):
@@ -2231,7 +2249,9 @@ def report_payload(state: dict, outcome: dict) -> dict:
         relevant = [leg.get("addendum") or {} for leg in state["legs"]
                     if piece["id"] in (leg.get("addendum") or {}).get("pieces_done", []) and
                     (not piece.get("source_series") or leg.get("source_series") == piece["source_series"])]
-        pieces.append({"id": piece["id"], "risk": piece["risk"], "spills": state["spills"].get(piece["id"], 0),
+        pieces.append({"id": piece["id"], "risk": piece["risk"],
+                       "done": piece["id"] in done_sets[piece.get("source_series", state["series"])],
+                       "spills": state["spills"].get(piece["id"], 0),
                        "confidence": relevant[-1]["confidence"] if relevant else None,
                        "done_when_unsure": [item for value in relevant for item in value["done_when_unsure"]],
                        "departures": sum(len(value["departures"]) for value in relevant),
@@ -2249,6 +2269,7 @@ def report_payload(state: dict, outcome: dict) -> dict:
     return {"series_report": {
         "series": {"program": state["program"], "unit": state["unit"], "n": state["n"],
                    "standing_prompt": state["standing_prompt"], "base": state["base"], "head": state["head"],
+                   "credited_head": state["credited_head"],
                    "lumped_with": state["options"].get("lump_with")},
         "cast": {**state["cast"], "step_down": state["cast"]["step_down"][0],
                  "step_up": state["cast"]["step_up"] or "none",
@@ -2260,17 +2281,21 @@ def report_payload(state: dict, outcome: dict) -> dict:
         "audit": {"verdict": state["audit"]["verdict"], "confidence": state["audit"].get("confidence"),
                   "work_order_items": state["audit"].get("work_order_items", 0), "socket": state["audit"].get("socket")},
         "exit": {"reason": outcome["reason"], "detail": outcome["detail"]}, "series_result": state.get("series_result"),
-         "pending_hand_up": state["pending"], "unstarted_step_ups": state.get("unstarted_step_ups", []),
-         "then": state["options"].get("then") or ""}}
+        "check_due": check_stops, "reopen_orders": evidence_rows("reopen_orders"),
+        "ordered_hand_ups": evidence_rows("ordered_hand_ups"),
+        "acceptance_recordings": evidence_rows("acceptance_recordings"),
+        "pending_hand_up": state["pending"], "unstarted_step_ups": state.get("unstarted_step_ups", []),
+        "then": state["options"].get("then") or ""}}
 
 
 # @beacon[
 #   id=oc-relay@write_report,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes the series report with measured legs pre-screen clean and title-only audit facts while recovering an acknowledged capture.,
+#   comment=Publishes measured legs, landing holds, orders and acceptance recordings with the pre-screen and audit verdict.,
 # ]
 def write_report(store: SeriesStore, runtime: Runtime, outcome: dict) -> str:
+    """Publish the gate and audit record, recovering an identical prior capture."""
     state = store.read()
     payload = report_payload(state, outcome)
     title = f"📊 Series report · S{state['n']} · {outcome['reason']}"
@@ -3541,10 +3566,10 @@ def prescreen_leg_sections(record: dict, runtime: Runtime) -> dict:
 #   id=oc-relay@build_prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Builds immutable per-run open and blind evidence from pinned git and retained R2 facts then publishes all six pre-screen sections.,
+#   comment=Builds pinned open and blind evidence, with acceptance history and the cap's held causes visible before the audit.,
 # ]
 def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, records=None) -> dict:
-    """Evidence only: all typed items run at the head, absent and failed inputs explicit."""
+    """Publish evidence at the head, including the decisions behind guarded test bytes."""
     records = records or [state]
     patterns = list(dict.fromkeys(p for record in records for p in record["plan"]["series"]["tests"]["paths"]))
     acceptance = list(dict.fromkeys(p for record in records for p in record["plan"]["series"]["acceptance_files"]))
@@ -3573,11 +3598,7 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
                            else Evidence("unknown", detail=trees.detail))
                     row.update(evidence_record(run))
                     if run.status == "available":
-                        expect, value = item["expect"], run.value
-                        row["result"] = "green" if (
-                            ("exit" not in expect or value["exit"] == expect["exit"]) and
-                            ("stdout_contains" not in expect or expect["stdout_contains"] in value["stdout"]) and
-                            ("stdout_equals" not in expect or expect["stdout_equals"] == value["stdout"])) else "red"
+                        row["result"] = "green" if claim_matches(item, run.value) else "red"
                 trace.append(row)
         runner = record["plan"]["series"]["tests"]["run"]
         for piece in record["plan"]["pieces"]:
@@ -3618,7 +3639,10 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
                     "evaluations": [{"series": record["series"], "leg": leg["leg"], "evaluation": evaluation["number"],
                                      "git": evaluation.get("git", {"status": "unknown", "detail": "Retained git facts are unavailable"})}
                                     for record in records for leg in record["legs"] for evaluation in leg.get("evaluations", [])],
-                    "acceptance": comparisons, "detail": facts.detail}}
+                    "acceptance": comparisons,
+                    "acceptance_recordings": [{"series": record["series"], **entry}
+                                              for record in records for entry in record.get("acceptance_recordings", [])],
+                    "detail": facts.detail}}
     for key in ("what_ran", "departures", "process"):
         rows = [r for part in section_rows for r in part[key]["items"]]
         sections[key] = {"status": "unknown" if any(part[key]["status"] == "unknown" for part in section_rows) else
@@ -3626,6 +3650,11 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
     base_value = facts.value["base"] if facts.status == "available" else base or records[0]["base"]
     head_value = facts.value["head"] if facts.status == "available" else head or state["head"]
     note = "```yaml\n" + yaml.safe_dump({"paths": paths}, sort_keys=False, allow_unicode=True) + "```\n"
+    closing = state.get("closing") or {}
+    if closing.get("reason") == "cap_reached":
+        note += "\n## Landing gate at the cap\n\n" + closing["detail"] + "\n"
+        if "C14a · check_due · " in closing["detail"]:
+            note += "\nTreat every piece held by C14a here as high risk for the audit.\n"
     for title, key in (("The done-when trace", "done_when_trace"), ("The base tests on the head's source", "base_tests"),
                        ("Test integrity", "test_integrity"), ("What ran", "what_ran"), ("Departures", "departures"), ("Process", "process")):
         note += f"\n## {title}\n\n```yaml\n" + yaml.safe_dump({key: sections[key]}, sort_keys=False, allow_unicode=True) + "```\n"
