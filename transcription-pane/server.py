@@ -43,8 +43,10 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                    shared by live and History; no star, Cards, live-list or trimming effect
   GET  /api/item-stars[?rev=R]    every active ☆ item favorite (message or tool call) from the Manager Library's
                                   item-favorites/index.json; ?key=K one saved copy; same origin policy as /m
-  POST /api/item-stars            {schemaVersion 1, key, ref, starred true[, label]} reads the item again and saves it
-                                  whole (body read back first); {…, key, starred false} unstars (kept, restorable);
+  POST /api/item-stars            {schemaVersion 1, key, ref, starred true[, label]} reads the item again by its
+                                  permanent key (the ref is a hint; an expired ref is relocated live, then History)
+                                  and saves it whole, or labelled partial/preview (body read back first);
+                                  {…, key, starred false} unstars (kept, restorable);
                                   {…, key, note} sets the note (multi-line; also an unstarred, retained entry's).
                                   The index replies carry retainedNotes too, and retainedNoted (the retained entries
                                   that carry a note, whole, for the ★ list's 📝 group). No cap, expiry or confirmation
@@ -3093,28 +3095,49 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError):
             return True
 
+    def _command_read(self, reader, method, *args, **kwargs):
+        """Run one item read as a command, not an observation (CV-150).
+
+        Binds start_check to stay, so a departed viewer does not skip a star, a note-context
+        read or a Show locate. Does not take reader.lock: History's lock is non-reentrant and
+        is taken inside the read. Ordinary viewer routes still use _observation.
+        """
+        operation = getattr(reader, '_operation', None)
+        previous = getattr(operation, 'start_check', None) if operation is not None else None
+        if operation is not None:
+            operation.start_check = lambda: True
+        try:
+            return method(*args, **kwargs)
+        finally:
+            if operation is not None:
+                operation.start_check = previous
+
+    # @beacon[
+    #   id=opc-pane@Handler._item_read_page,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Command read for star capture, note-context and Show-locate. A departed viewer is not skipped (CV-150); ordinary viewer page routes still use the observation skip. No snapshots or writes.,
+    # ]
     def _item_read_page(self, backend, address, start=None, *, cursor=None, file_epoch=None):
-        """The same addressed events readers for star capture and read-only key location; no snapshots or writes."""
+        """Addressed events for a star, a note context or a Show locate: a command, not an observation."""
         params = {'cursor': cursor, 'fileEpoch': file_epoch} if cursor else {'fromSeq': start}
         if backend == 'claude':
             claude = getattr(self.server, 'claude_reader', _claude_reader)
-            return self._claude_history_read(claude, claude.events, sessionRef=address[0], scopeRef=address[1], **params)
+            return self._command_read(claude, claude.events, sessionRef=address[0], scopeRef=address[1], **params)
         if backend == 'opencode':
             reader = getattr(self.server, 'opencode_conversation', _opencode_conversation)
-            with self._observation(reader):
-                return reader.events(id=address[0], **params)
+            return self._command_read(reader, reader.events, id=address[0], **params)
         archive = getattr(self.server, 'history_archive', _history_archive)
-        with self._observation(archive):
-            return archive.route('/api/history/events', urlencode({'key': address[0], **params}))
+        return self._command_read(archive, archive.route, '/api/history/events', urlencode({'key': address[0], **params}))
 
     # @beacon[
     #   id=opc-pane@Handler._item_capture,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Reads one newly starred item through the reader its ref names (capture_item does the matching). A call starred from a 📦 History row holds only a preview there, so its whole record comes from the conversation's live copy (_item_live_reader, live_snapshot); no live copy, an unreadable one or one that no longer holds the call saves the row's labelled preview as before, never a failed star.,
+    #   comment=Reads one newly starred item through item_reader (capture_item adapts the Library body). The ref is a hint: an expired handle is relocated through the live reader, then History, before any failure. A call starred from a History row still takes the live snapshot while one exists, else the labelled preview.,
     # ]
     def _item_capture(self, key, ref, label):
-        """Read one starred item again through the reader its ref names (capture_item does the matching)."""
+        """Read one starred item by its key. The ref only says where to look first."""
         claude = getattr(self.server, 'claude_reader', _claude_reader)
         opencode = getattr(self.server, 'opencode_conversation', _opencode_conversation)
 
@@ -3135,8 +3158,17 @@ class Handler(BaseHTTPRequestHandler):
                     raise CaptureError(413, 'body-limit', str(error)) from error
                 raise
 
+        backend, address, _seq = item_keys.read_ref(ref)
+        session = item_keys.parse(key)[0]
+        candidates = []
+        live = self._item_live_reader(key)
+        if live and (live[0], tuple(live[1])) != (backend, tuple(address)):
+            candidates.append(live)
+        history = ('history', [session])
+        if (history[0], tuple(history[1])) != (backend, tuple(address)):
+            candidates.append(history)
         try:
-            return capture_item(key, ref, self._item_read_page, read_snapshot, label=label)
+            return capture_item(key, ref, self._item_read_page, read_snapshot, label=label, candidates=candidates)
         except ValueError as error:
             raise CaptureError(400, 'schema', str(error)) from error
         except HistoryRequestGone:
@@ -3149,7 +3181,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_note_context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/item-stars/note-context?key=K[&ref=R][&subject=whole][&historyMode=whole|budgeted][&budgetBytes=5–400 KiB]: the Edit Note window's and the reply view's context, read-only. An item:… key (a starred or retained item, or with ref a turn never starred: read fresh through _item_capture as a star would, nothing stored, so a reply needs no star and leaves none): the item from the star's saved copy, its own conversation through the star readers (_item_read_page), the live copy first (_item_live_reader), else its 📦 History copy, note_context.build cutting every part server-side (Refine's history choice at 80% of the budget before it, 20% up to 10 KiB after, a long item head and tail, or with subject=whole, the reply view's, a message whole however long); an unknown item key is 404. A session:… key (a session's note): that session's whole conversation through the same readers (_session_live_reader, then History), note_context.session, with the main Refine's own history choice and the whole budget; no store is read, so a session with no note yet works too. A conversation that cannot be read still answers 200 with unavailable saying why. Never the current Manager's conversation.,
+    #   comment=GET /api/item-stars/note-context: the Edit Note window's and the reply view's context, read-only. A starred key uses its saved first copy. An unstarred ref is read fresh through _item_capture (item_reader relocates an expired ref; nothing stored). The span around the item is item_reader's, via note_context.find. Live first, else History. subject=whole keeps a message whole. A session note reads that session. A conversation that cannot be read answers 200 with unavailable. Never the current Manager's conversation.,
     # ]
     def _item_note_context(self, store, query):
         """The noted item and its own conversation around it, or a noted session's whole conversation, cut for a note's
@@ -3246,6 +3278,8 @@ class Handler(BaseHTTPRequestHandler):
                 return answer  # The host retains this row for 14 days, after deleting its transcript and run folder.
             try:
                 answer.update(locate_item(key, reader['backend'], reader['address'], self._item_read_page), available=True)
+            except HistoryRequestGone:
+                answer.update(available=False, status='stale', error='the request ended before the item was located')
             except ReaderError as error:
                 answer.update(status=error.status, error=str(error))
             return answer

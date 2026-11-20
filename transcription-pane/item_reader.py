@@ -273,11 +273,15 @@ def _finish_call(key, backend, address, row, page, read_snapshot, message):
                 availability, completeness = 'full', 'full'
                 if not isinstance(snapshot.get('output'), str) or snapshot.get('inputFinal') is False:
                     availability, completeness = 'partial', _partial('still-running')
+    names = ('input', 'output', 'diff', 'inputBytes', 'outputBytes', 'status', 'inputAvailability',
+             'outputAvailability', 'inputFinal', 'time', 'resultTime', 'provenance')
+    snapshot_fields = {name: snapshot[name] for name in names if isinstance(snapshot, dict) and name in snapshot}
     text = snapshot.get('input') if isinstance(snapshot, dict) and isinstance(snapshot.get('input'), str) else ''
     if not text and isinstance(row.get('text'), str):
         text = row['text']
     return {'itemKey': key, 'kind': 'call', 'rows': [row], 'text': text, 'call': call, 'page': page,
-            'snapshot': snapshot, 'message': message, 'completeness': completeness, 'availability': availability,
+            'snapshot': snapshot, 'snapshotFields': snapshot_fields, 'message': message,
+            'completeness': completeness, 'availability': availability,
             'source': {'backend': backend, 'address': list(address), 'seq': row['seq'],
                        'fileEpoch': page.get('fileEpoch') if isinstance(page, dict) else None}}
 
@@ -375,10 +379,17 @@ def read_row(ref, read_page):
 
 
 def span(key, backend, address, read_page, hint=None):
-    """``(first, last)`` seq of the key in this reader, or None. The hint is not a window."""
+    """``(first, last)`` seq of the key in this one reader, or None. The hint is not a window.
+
+    A reader failure propagates (the caller says why). Only a completed read that does not
+    hold the key is a miss. Relocation across readers belongs to ``read_item``, not here.
+    """
+    _session, _message, call_id = item_keys.parse(key)
     try:
-        item = read_item(key, read_page, candidates=[(backend, address)])
+        item = _read_one(key, call_id, backend, address, read_page, None)
     except ItemReadError:
+        return None
+    if item is None:
         return None
     seqs = [row['seq'] for row in item.get('rows') or [] if type(row.get('seq')) is int]
     return (min(seqs), max(seqs)) if seqs else None

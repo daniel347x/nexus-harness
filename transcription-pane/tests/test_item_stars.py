@@ -415,8 +415,10 @@ class Capture(unittest.TestCase):
         self.assertEqual((body['input'], body['output'], fields['tool'], fields['availability']),
                          ('{"command":"make"}', 'ok', 'shell', 'full'))
         self.assertEqual(snapshots, [tool_row['calls'][0]['callRef']])
-        with self.assertRaises(CaptureError):  # not where the ref reads: never a neighbouring row instead
-            capture_item(key, item_keys.make_ref('opencode', [SID], len(rows)), read_page, read_snapshot)
+        # A ref past the end is a hint. The key is still in this reader, so the star is that call, not a failure and not a neighbour.
+        moved, moved_body = capture_item(key, item_keys.make_ref('opencode', [SID], len(rows)), read_page, read_snapshot)
+        self.assertEqual(moved_body['input'], '{"command":"make"}')
+        self.assertEqual(moved['seq'], tool_row['seq'])
         with self.assertRaises(CaptureError):
             capture_item('item:' + OC + '@msg_gone', item_keys.make_ref('opencode', [SID], 0), read_page, read_snapshot)
 
