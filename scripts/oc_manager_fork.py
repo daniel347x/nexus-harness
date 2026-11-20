@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 
 from oc_client import (OpenCodeError, oc_get, oc_inbox, oc_messages, oc_recent_messages, oc_request,
                        oc_sessions, oc_status, model_ref_str)
+import oc_fork_packet
 
 
 def state_dir():
@@ -186,10 +187,11 @@ def context_reading(session):
 #   id=oc-manager-fork@start,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=OpenCode Manager self-fork after existing authority calling-shell and context proofs; inside the start lock retain cap and per-call claims, then gate the inherited Kimi Code model across fork and first send with no predecessor exclusion. Preserve native model/location launch stamps result AP and uncertain-input receipts; no Claude-host dependency.,
+#   comment=OpenCode Manager self-fork after existing authority calling-shell and context proofs; inside the start lock retain cap and per-call claims, then gate the inherited Kimi Code model across fork and first send with no predecessor exclusion. Preserve native model/location launch stamps result AP and uncertain-input receipts; no Claude-host dependency. The fixed-reads gather begins after the Manager check and its packet is appended last, after the foreground sentence, before the first send.,
 # ]
 def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, seat=None, allow_high_context=False,
           row=None):
+    """Start the Manager's native fork and append its fixed reads after the shared opening doctrine."""
     import oc_running
     if seat is None:
         import oc_seat as seat
@@ -201,6 +203,7 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
     if not oc_running.is_manager_session(session):
         raise SystemExit(f"❌ --fork-self works only from an OpenCode Manager: {me} is not a Manager conversation. "
                          "A fork never forks; start a fresh quick worker instead. Nothing started.")
+    pending = oc_fork_packet.begin("forklift" if forklift else "fork")
     entry, call, background, before = call_proof(session, title, forklift=forklift, seat=oc_seat)
     used, tokens, window = context_reading(session)
     oc_seat.check_fork_room(used, allow_high_context=allow_high_context,
@@ -254,12 +257,15 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
                 set_model(sid, model)
             bell = ("none" if doorbell == "none" else "foreground" if not background else
                     (doorbell or "launch") if forklift else "done")
+            pkt = pending.result()
             prompt = oc_seat.manager_fork_prompt(sid=sid, manager=me, session=number, model=model_ref_str(model),
                         effort=model.get("variant") or "default", cwd=session["location"]["directory"], title=title,
                         tool_use_id=call, forklift=forklift, bell=bell, runtime="opencode", receipt=receipt)
             if not background:
                 prompt += (" OpenCode copied the completed history of this current turn before the creating foreground "
                            "step (the still-running shell itself is omitted); the creating call is identified above.")
+            prompt += "\n\n" + pkt.text
+            pkt.save(sid)
             try:
                 mid = send(sid, prompt, stamp=oc_seat.send_stamp_for("launch", leg=1))
             except BaseException:
@@ -269,6 +275,7 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
             # Pending input remains live through the inbox even before OpenCode marks the fork active.
             code, reply = oc_request("PATCH", f"/api/session/{sid}", {"metadata": {**metadata, "fork_launch_pending": False,
                                                                                   "fork_prompt": mid,
+                                                                                  "fork_packet": pkt.label,
                                                                                   **({"result": receipt} if receipt else {})}})
             if code >= 400:
                 print(f"⚠️ fork {sid} is started; clearing its launch-pending stamp failed ({code}). Inspect this id.", flush=True)

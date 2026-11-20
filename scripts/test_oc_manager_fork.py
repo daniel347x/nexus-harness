@@ -16,6 +16,7 @@ public helpers (`manager_fork_prompt`, `fork_doorbell`, `wait_any`, `forklift_wa
 """
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -383,6 +384,15 @@ def native(tmp_path, monkeypatch):
     state = {"session": session, "sessions": [], "active": {}, "inbox": {}, "events": [], "patch_code": 200,
              "proof": (ENTRY, CALL, True, NEXT), "context": (0.20, 200_000, 1_000_000),
              "forks": [], "sends": [], "models": [], "fork_error": None, "send_error": None}
+    state.update(packet_kinds=[], packet_saves=[], packet_label="fixture · ok 1",
+                 packet_text="===== FIXED READS · fake =====\nLeave the Agent and SendMessage tools unused"
+                             "\n===== END OF FIXED READS =====")
+    packet = SimpleNamespace(text=state["packet_text"], label=state["packet_label"], save=state["packet_saves"].append)
+
+    def begin(kind):
+        state["packet_kinds"].append(kind)
+        return SimpleNamespace(result=lambda: packet)
+    monkeypatch.setattr(forks.oc_fork_packet, "begin", begin)
     api = Api(state)
     monkeypatch.setenv("OC_MANAGER_FORK_DIR", str(tmp_path / "manager-forks"))
     monkeypatch.setattr(oc_seat, "_SESSION_OVERRIDE", "227")
@@ -465,11 +475,38 @@ def test_start_forks_before_the_exact_next_message_with_native_metadata(native, 
     assert "/mnt/e/repo is not your project" in native["sends"][0]["prompt"]
     assert native["api"].requests == [
         ("PATCH", f"/api/session/{NEW}",
-         {"metadata": {**meta, "fork_launch_pending": False, "fork_prompt": FIRST}})]
+         {"metadata": {**meta, "fork_launch_pending": False, "fork_prompt": FIRST,
+                       "fork_packet": native["packet_label"]}})]
     out = capsys.readouterr().out
     assert f"🍴 QUICK FORK WORKER {NEW} · fork of {ME} (Manager-Session-227) · " \
            f"openrouter/deepseek-v4.1-flash-1017#high · OpenCode · {TITLE}" in out
     assert f"   first message {FIRST} · context 200,000/1,000,000 · boundary before {NEXT}" in out
+
+
+def test_the_native_packet_starts_before_proof_and_is_appended_verbatim_after_foreground(native, monkeypatch):
+    check, proof = oc_running.is_manager_session, forks.call_proof
+    native["proof"] = (ENTRY, CALL, False, ENTRY)
+
+    def watch(name, fn):
+        def call(*args, **kwargs):
+            native["events"].append(name)
+            return fn(*args, **kwargs)
+        return call
+
+    def begin(kind):
+        assert kind == "forklift"
+        packet = SimpleNamespace(text=native["packet_text"], label=native["packet_label"],
+                                 save=watch("save", native["packet_saves"].append))
+        return SimpleNamespace(result=watch("join", lambda: packet))
+
+    monkeypatch.setattr(oc_running, "is_manager_session", watch("Manager check", check))
+    monkeypatch.setattr(forks.oc_fork_packet, "begin", watch("begin", begin))
+    monkeypatch.setattr(forks, "call_proof", watch("proof", proof))
+    start(native, forklift=True)
+    assert native["events"] == ["Manager check", "begin", "proof", "fork", "join", "save", "send", "patch"]
+    assert native["packet_saves"] == [NEW]
+    assert native["sends"][0]["prompt"].endswith(
+        "the creating call is identified above.\n\n" + native["packet_text"])
 
 
 @pytest.mark.parametrize("forklift", [False, True])
@@ -588,6 +625,7 @@ def test_a_title_only_worker_fork_or_sub_session_holds_no_root_role(native, sess
     with pytest.raises(SystemExit, match="works only from an OpenCode Manager.*A fork never forks.*Nothing started"):
         start(native)
     assert native["forks"] == [] and native["events"] == []
+    assert native["packet_kinds"] == [] and native["packet_saves"] == []
     assert claims_file(native, tmp_path) is None
 
 
@@ -787,6 +825,7 @@ def test_the_native_note_names_the_actual_opencode_tools_and_not_the_claude_ones
     assert "context_status` measures you" in text            # the native occupancy tool is real, not the Claude one
     if forklift:
         assert "(the `shell` tool, `timeout: 300000`; --row is the job's codebook row" in text
+        assert "write its job file and launch it in one `shell` call" in text
         assert "Bash `timeout`" not in text
         assert "one `workflowy_node` (`verb: edit`) search/replace" in text
     assert text.endswith("never a native subagent for program work.")
