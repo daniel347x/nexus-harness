@@ -24,7 +24,7 @@
   //   id=opc-pane@mountChatGptAccounts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop and phone GPT quota follows changed native active IDs; deliberate comparisons remain until the next change and are marked orange as NOT active while the active login stays green. A stale reading is a boxed 18px orange warning above its numbers and its foot says stale. Account-bound quota never gates Switch; immutable receipts recover by reads only and historical receipts never set active badges.,
+  //   comment=Desktop and phone show each saved GPT label with its own public email when present. Quota follows changed native active IDs and retains deliberate orange comparisons and stale notices. Account-bound quota never gates Switch; immutable receipts recover by reads only and historical receipts never set active badges.,
   // ]
   function mount(root) {
     if (!root) return null;
@@ -45,10 +45,13 @@
     }
     function paint() {
       const selected = active(), accounts = rows(), busy = state.submitting || !!state.intent || pending(state.operation);
+      const caption = row => window.OCAccounts?.caption?.(row.label, row.email) ?? row.label;
+      const row = accounts.find(account => account.id === state.shown);
+      const viewed = row ? caption(row) : name(state.shown);
       if (part('current')) part('current').textContent = selected ? name(selected) : 'Active unknown';
       if (part('current')) part('current').title = selected || state.status?.active?.detail || 'Reading native OpenAI accounts';
       const buttons = accounts.map(row => {
-        const b = node('button', row.label + (row.id === selected ? ' · active' : ''), 'mini');
+        const b = node('button', caption(row) + (row.id === selected ? ' · active' : ''), 'mini');
         b.type = 'button'; b.setAttribute('data-gpt-account', row.id);
         b.setAttribute('aria-pressed', String(row.id === state.shown));
         b.setAttribute('data-active', String(row.id === selected));
@@ -58,12 +61,12 @@
       });
       part('accounts')?.replaceChildren(...buttons);
       root.setAttribute('data-viewing-inactive', String(!!selected && !!state.shown && selected !== state.shown));
-      if (part('viewing')) part('viewing').textContent = state.shown ? 'Viewing ' + name(state.shown) + ' quota' +
+      if (part('viewing')) part('viewing').textContent = state.shown ? 'Viewing ' + viewed + ' quota' +
         (selected === state.shown ? ' · active account' : selected ? '\nNOT the active account · ' + name(selected) + ' stays active' : ' · active account unknown') :
         state.status ? 'No saved OpenAI login' : 'Reading saved OpenAI logins…';
       const button = part('switch');
       if (button) {
-        button.textContent = busy ? 'Checking native selection…' : selected === state.shown && selected ? name(selected) + ' is active' : 'Switch to ' + name(state.shown);
+        button.textContent = busy ? 'Checking native selection…' : selected === state.shown && selected ? viewed + ' is active' : 'Switch to ' + viewed;
         button.disabled = busy || !state.status?.available || !accounts.some(r => r.id === state.shown) || selected === state.shown;
         button.title = 'Select this saved OpenAI login for new requests. No restart; in-flight requests keep their captured login.';
       }
@@ -79,6 +82,7 @@
       root.setAttribute('data-busy', String(busy));
       if (part('enrollment')) part('enrollment').hidden = accounts.length > 1;
       paintQuota();
+      window.OCAccounts?.fitAccountSheets?.();
     }
     function resetText(value, now) {
       const at = epoch(value);

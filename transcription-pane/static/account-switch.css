@@ -28,6 +28,11 @@
 .account-quota-foot > span { flex: 1; min-width: 0; }
 .account-actions { display: flex; gap: 10px; margin: 10px 0 6px; flex-wrap: wrap; }
 [data-account-switch] { background: #284664; border-color: #719ac4; color: #f0f6ff; font-weight: 650; }
+/* Let addresses stay readable at phone widths instead of clipping or widening the pane. */
+[data-oc-accounts] :is(button[data-account], [data-account-default], [data-account-switch], .claude-renewal-controls button) {
+  min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+}
+[data-account-viewing], .claude-renewal-panel { min-width: 0; overflow-wrap: anywhere; }
 .account-hint { font-size: 12px; line-height: 1.4; color: #b2bed1; }
 .account-switch .account-status { max-width: 42em; white-space: normal; overflow-wrap: anywhere; }
 .m-account .account-actions button { min-height: 42px; font-size: 15px; flex: 1; }

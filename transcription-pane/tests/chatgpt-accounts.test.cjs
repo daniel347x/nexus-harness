@@ -6,6 +6,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '../static/chatgpt-accounts.js'), 'utf8');
+const sharedPresentation = fs.readFileSync(path.join(__dirname, '../static/account-switch.js'), 'utf8');
 const STORE = 'pane_chatgpt_account_switch_v1';
 const A = 'openai:fixture+A', B = 'openai:fixture/B?two';
 const LABEL_A = 'Family GPT · 雪', LABEL_B = 'Studio <not markup> & research';
@@ -62,7 +63,7 @@ function boot({body=status(),storage=new Map(),route,quotaRoute}={}) {
       const answer=data?.httpStatus?data:{httpStatus:200,data};
       return {ok:answer.httpStatus>=200&&answer.httpStatus<300,status:answer.httpStatus,json:async()=>copy(answer.data)};
     }};
-  vm.createContext(context);vm.runInContext(source,context);
+  vm.createContext(context);vm.runInContext(sharedPresentation,context);vm.runInContext(source,context);
   const owner=context.window.OCChatGPTAccounts;
   return {ui,owner,api:owner.get(ui.root),requests,events,storage,timers,
     advance:seconds=>clock+=seconds*1000,fire:async(maxMs=5000)=>{const entry=[...timers].find(([,t])=>t.ms<=maxMs);if(entry){timers.delete(entry[0]);await entry[1].fn();}await tick();}};
@@ -205,13 +206,37 @@ test('late old quota for the same ID cannot overwrite a newer explicit provider 
 });
 
 test('explicit Switch posts once with the immutable ID and expected active, while both views remain usable',async()=>{
-  let op=null;const p=boot({route:r=>{if(r.method==='POST'){op=receipt();assert.deepEqual(JSON.parse(p.storage.get(STORE)),{id:'gpt-operation-1',credentialId:B,expectedActiveCredentialId:A});}return status({operation:op});}});
-  await tick();p.api.viewAccount(B);await tick();await Promise.all([p.api.switchAccount(),p.api.switchAccount()]);await tick();
+  const family='family@example.test', studio='studio@example.test';
+  let op=null;const p=boot({route:r=>{if(r.method==='POST'){op=receipt();assert.deepEqual(JSON.parse(p.storage.get(STORE)),{id:'gpt-operation-1',credentialId:B,expectedActiveCredentialId:A});}
+    const answer=status({operation:op});answer.accounts[0].email=family;answer.accounts[1].email=studio;return answer;}});
+  await tick();
+  assert.equal(p.ui.button(A).textContent,`${LABEL_A} · ${family} · active`);
+  assert.equal(p.ui.button(B).textContent,`${LABEL_B} · ${studio}`);
+  assert.match(p.ui.viewing.textContent,/family@example\.test/);
+  p.api.viewAccount(B);await tick();
+  assert.equal(p.ui.switch.textContent,`Switch to ${LABEL_B} · ${studio}`);
+  assert.match(p.ui.viewing.textContent,/studio@example\.test/);
+  assert.doesNotMatch(p.ui.viewing.textContent,/family@example\.test/);
+  assert.equal(p.requests.filter(r=>r.url==='/api/chatgpt/accounts').length,1);
+  await Promise.all([p.api.switchAccount(),p.api.switchAccount()]);await tick();
   assert.equal(posts(p).length,1);assert.deepEqual(posts(p)[0].body,{schemaVersion:1,backend:'chatgpt',credentialId:B,operationId:'gpt-operation-1',expectedActiveCredentialId:A});
   assert.equal(p.ui.root.getAttribute('data-busy'),'true');assert.equal(p.ui.button(A).disabled,false);assert.equal(p.ui.button(B).disabled,false);
   p.api.viewAccount(A);await tick();assert.equal(JSON.parse(p.storage.get(STORE)).credentialId,B);assert.equal(p.ui.button(A).getAttribute('data-active'),'true');
   assert.ok(p.requests.some(r=>r.url==='/api/chatgpt/account-switch?operationId=gpt-operation-1'));
   assert.equal(p.events[0].type,'oc-chatgpt-account-switch');assert.equal(p.events[0].detail.provider,'openai');
+});
+
+test('a native GPT label already containing its email is not duplicated or lent to a generic label',async()=>{
+  const body=status();
+  body.accounts[0].label=body.accounts[0].email='family@example.test';
+  const p=boot({body});
+  await tick();
+  assert.equal(p.ui.button(A).textContent,'family@example.test · active');
+  p.api.viewAccount(B);
+  await tick();
+  assert.equal(p.ui.button(B).textContent,LABEL_B);
+  assert.equal(p.ui.switch.textContent,`Switch to ${LABEL_B}`);
+  assert.equal(p.ui.switch.disabled,false);
 });
 
 test('an unknown native active login remains unknown and an explicit switch carries expectedActiveCredentialId null',async()=>{

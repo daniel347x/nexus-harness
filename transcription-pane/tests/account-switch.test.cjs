@@ -309,9 +309,11 @@ test('one labelled private surface handles monthly and annual pastes without tre
   const control = page.api.get(page.ui.root);
   await start();
   assert.equal(authorize.href, AUTH_LINK);
-  assert.match(authorize.textContent, /for third/);
+  assert.equal(authorize.textContent, 'Open authorization for third · third@example.test ↗');
+  assert.equal(top.children[0].textContent, 'Renew Claude sign-in · third · third@example.test');
   control.select('work');
-  assert.match(top.outerHTML, /third/);
+  assert.equal(top.children[0].textContent, 'Renew Claude sign-in · third · third@example.test');
+  assert.equal(authorize.textContent, 'Open authorization for third · third@example.test ↗');
   close();
   assert.equal(panel.hidden, true);
   assert.equal(warning().getAttribute('data-flashing'), 'true');
@@ -349,6 +351,9 @@ test('one labelled private surface handles monthly and annual pastes without tre
   control.select('third');
   outcome = 'stored';
   await page.ui.renewalControls.children[1].listeners.click();
+  assert.equal(top.children[0].textContent, 'Set up annual Claude token · third · third@example.test');
+  assert.equal(authorize.textContent, 'Open authorization for third · third@example.test ↗');
+  assert.equal(authorize.href, AUTH_LINK);
   paste();
   await tick();
   assert.match(message.textContent, /stored locally.*did not verify the account or model access/);
@@ -356,7 +361,8 @@ test('one labelled private surface handles monthly and annual pastes without tre
   assert.equal(warning().getAttribute('data-flashing'), 'true');
   assert.equal(received, 4);
   const posts = page.requests.filter(row => row.method === 'POST');
-  assert.ok(posts.every(row => row.url === '/api/claude/account-renewal' && row.body.account === 'third'));
+  assert.ok(posts.every(row => row.url === '/api/claude/account-renewal' && row.body.account === 'third' &&
+    Object.keys(row.body).sort().join('|') === 'account|action|backend|flowId|mode|schemaVersion'));
   assert.equal(posts.filter(row => row.body.action === 'paste' && row.body.mode === 'annual').length, 1);
   assert.ok(page.requests.every(row => !row.url.includes('renew=1')));
 });
@@ -422,7 +428,7 @@ test('only explicit Switch posts the label and ID; active ring stays through wai
   page.ui.work.listeners.click();
   await tick();
   assert.equal(page.requests.filter(r=>r.method==='POST').length,0);
-  assert.match(page.ui.viewing.textContent,/Viewing Work quota\nNOT the default for new work · Personal is default for new work/);
+  assert.match(page.ui.viewing.textContent,/Viewing Work · work@example\.test quota\nNOT the default for new work · Personal is default for new work/);
   page.ui.switchButton.listeners.click();
   await tick();
   const post = page.requests.find((request) => request.method === 'POST');
@@ -766,18 +772,37 @@ test('a third enrolled label gets its own view button, quota and explicit Switch
   await tick();
   const third = page.ui.buttons.find(button => button.getAttribute('data-account') === 'third');
   assert.ok(third, 'the server-reported third label is offered');
-  assert.equal(third.textContent, 'Third', 'an unknown label is capitalized for display');
+  assert.equal(third.textContent, 'Third · third@example.test', 'the named label and its own email are visible');
+  assert.equal(page.ui.personal.textContent, 'Personal · personal@example.test · default for new work');
+  assert.equal(page.ui.work.textContent, 'Work · work@example.test');
   assert.equal(third.getAttribute('aria-pressed'), 'false');
   third.listeners.click();
   await tick();
-  assert.match(page.ui.viewing.textContent, /Viewing Third quota\nNOT the default for new work · Personal is default for new work/);
+  assert.match(page.ui.viewing.textContent, /Viewing Third · third@example\.test quota\nNOT the default for new work · Personal is default for new work/);
   assert.match(page.ui.quotas.outerHTML, /21% used/, 'the third account reads its own quota');
   assert.equal(page.ui.switchButton.disabled, false, 'Switch is offered for the viewed non-active account');
-  assert.equal(page.ui.switchButton.textContent, 'Move everything now (restart) · Third');
+  assert.equal(page.ui.switchButton.textContent, 'Move everything now (restart) · Third · third@example.test');
+  assert.equal(page.ui.buttonRow.children.find(button => button.getAttribute('data-account-default') !== null).textContent,
+    'Use Third · third@example.test for new work');
+  assert.equal(page.requests.filter(request => request.url.startsWith('/api/claude/accounts')).length, 1);
   page.ui.switchButton.listeners.click();
   await tick();
   const post = page.requests.find(request => request.method === 'POST');
   assert.deepEqual(post.body, { schemaVersion: 1, backend: 'claude', account: 'third', operationId: 'op-1' });
+});
+
+test('a missing Claude row email leaves its label usable without borrowing the default email', async () => {
+  const body = accounts({ third: true });
+  delete body.accounts[2].identity.email;
+  const page = boot({ body });
+  await tick();
+  const third = page.ui.buttons.find(button => button.getAttribute('data-account') === 'third');
+  assert.equal(third.textContent, 'Third');
+  third.listeners.click();
+  await tick();
+  assert.match(page.ui.viewing.textContent, /^Viewing Third quota/);
+  assert.equal(page.ui.switchButton.textContent, 'Move everything now (restart) · Third');
+  assert.equal(page.ui.switchButton.disabled, false);
 });
 
 test('the selected third label drives the default view, never a fixed personal default', async () => {
@@ -824,7 +849,7 @@ test('new enrollments appear on refresh and static labels absent from status sta
   assert.equal(page.ui.work.hidden, false);
   assert.equal(page.ui.buttons.filter(button => button.getAttribute('data-account') === 'third').length, 1);
   page.ui.work.listeners.click();
-  assert.equal(page.ui.switchButton.textContent, 'Move everything now (restart) · Work');
+  assert.equal(page.ui.switchButton.textContent, 'Move everything now (restart) · Work · work@example.test');
   assert.equal(page.ui.switchButton.disabled, false);
 });
 

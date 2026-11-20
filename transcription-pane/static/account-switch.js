@@ -21,6 +21,21 @@
   const say = (label) => NAMES[label] || (label ? label.charAt(0).toUpperCase() + label.slice(1) : '');
   const done = (phase) => TERMINAL.indexOf(phase) !== -1;
 
+  function accountCaption(label, email) {
+    const address = typeof email === 'string' ? email.trim() : '';
+    return address && address !== label ? label + ' · ' + address : label;
+  }
+
+  function fitAccountSheets() {
+    for (const sheet of document.querySelectorAll('header .account-details[open] > .account-sheet')) {
+      const rect = sheet.getBoundingClientRect();
+      if (!rect.width) continue;
+      const prior = parseFloat(sheet.style.translate) || 0;
+      const shift = Math.max(8 - rect.left + prior, Math.min(0, document.documentElement.clientWidth - 8 - rect.right + prior));
+      sheet.style.translate = shift ? shift + 'px' : '';
+    }
+  }
+
   // The enrolled labels are whatever the server reports (its CLI status rows), never a fixed
   // pair: the account list wins, with its declared labels as the shape fallback.
   function labelsOf(status) {
@@ -49,7 +64,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,
   //   kind=ast,
-  //   comment=One ordered account status reader feeds the visible login warning apart from quota and selection. Claude quota follows changed defaults and keeps separate comparison and stale notices. Only explicit quota Refresh carries renew=1. Use never waits on restart receipts; restart and Cancel keep same-ID read-only recovery.,
+  //   comment=One ordered account status reader feeds the login warning and supplies each displayed label's own email to viewing and renewal. Quota follows changed defaults and keeps separate comparison and stale notices. Only explicit quota Refresh carries renew=1. Use never waits on restart receipts; restart and Cancel keep same-ID read-only recovery.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -79,6 +94,7 @@
       quotas: new Map(), quotaBusy: new Set(), quotaErrors: new Map(), quotaTimers: new Map(),
       quotaRenewing: new Set(), quotaRenewPending: new Set() };
     const renewal = window.OCClaudeRenewal?.mount(root, { readJson, newId, freshnessMs: IDLE_MS,
+      caption: label => accountCaption(label, view.status?.accounts?.find(row => row?.label === label)?.identity?.email),
       refresh: () => refreshStatus(true) });
 
     function remember(id) {
@@ -118,6 +134,7 @@
       ensureAccountButtons(view.labels);
       const selected = (status.selected && status.selected.label) || null;
       const identity = (status.selected && status.selected.identity) || {};
+      const viewed = accountCaption(say(view.shown), byLabel[view.shown]?.identity?.email);
       const op = view.operation;
       const busy = view.submitting || Boolean(view.pendingId) || Boolean(op && !done(op.phase));
       const available = status.available === true;
@@ -136,7 +153,7 @@
         const row = byLabel[label];
         const active = selected === label;
         button.disabled = false; // Viewing is always read-only, even while a switch waits or status is unknown.
-        button.textContent = say(label) + (active ? ' · default for new work' : '');
+        button.textContent = accountCaption(say(label), row?.identity?.email) + (active ? ' · default for new work' : '');
         button.setAttribute('aria-pressed', view.shown === label ? 'true' : 'false');
         button.setAttribute('data-active', active ? 'true' : 'false');
         if (button.classList) button.classList.toggle('is-active', active);
@@ -144,9 +161,9 @@
           (!row || row.enrolled === false ? ' · not signed in/enrolled' : '');
       });
       root.setAttribute('data-viewing-inactive', String(!!selected && !!view.shown && selected !== view.shown));
-      if (viewingEl) viewingEl.textContent = view.shown ? 'Viewing ' + say(view.shown) + ' quota' +
+      if (viewingEl) viewingEl.textContent = view.shown ? 'Viewing ' + viewed + ' quota' +
         (selected === view.shown ? ' · default for new work' : selected ? '\nNOT the default for new work · ' + say(selected) + ' is default for new work' : ' · default unknown') : 'Reading accounts…';
-      useButton.textContent = view.using ? 'Selecting…' : 'Use ' + say(view.shown) + ' for new work';
+      useButton.textContent = view.using ? 'Selecting…' : 'Use ' + viewed + ' for new work';
       useButton.disabled = view.using || !available || !view.shown || selected === view.shown || byLabel[view.shown]?.enrolled === false;
       useButton.title = 'Only new native generations use this default. Running processes keep their actual login; no restart or wait.';
       runningEl.textContent = (status.running_accounts || []).filter(row => row.count > 0)
@@ -155,7 +172,7 @@
       if (view.defaultError) runningEl.textContent += ' · ' + view.defaultError;
       if (switchButton) {
         const row = byLabel[view.shown];
-        switchButton.textContent = 'Move everything now (restart) · ' + say(view.shown);
+        switchButton.textContent = 'Move everything now (restart) · ' + viewed;
         switchButton.disabled = busy || !available || !view.shown || !row || row.enrolled === false;
         switchButton.title = 'Restart the Claude host when running Claude work is quiet, then resume the Manager on ' + say(view.shown);
       }
@@ -199,6 +216,7 @@
       root.setAttribute('data-busy', busy ? 'true' : 'false');
       renewal?.show(view.shown, byLabel[view.shown]?.annual_enrollment);
       paintQuota();
+      fitAccountSheets();
     }
 
     function quotaAge(data) {
@@ -545,7 +563,11 @@
     rows.push(node);
   }
 
-  window.OCAccounts = { mount, get: root => instances.get(root), labelsOf };
+  window.OCAccounts = { mount, get: root => instances.get(root), labelsOf, caption: accountCaption, fitAccountSheets };
+  document.addEventListener('toggle', event => {
+    if (event.target.matches?.('.account-details')) fitAccountSheets();
+  }, true);
+  window.addEventListener?.('resize', fitAccountSheets);
 
   function autoMount() {
     Array.prototype.forEach.call(document.querySelectorAll('[data-oc-accounts]'), mount);
