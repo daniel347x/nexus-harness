@@ -1,5 +1,6 @@
 """Offline contract tests for the series relay, not the proxy relay marker."""
 import copy
+import hashlib
 import json
 
 import pytest
@@ -518,6 +519,14 @@ class FakeRuntime:
         self.appends = []
         self.series = "[ap:SERIES]"
 
+    def refresh_prompt(self, *, arming=False):
+        self.prompt = "S1: [binding] Keep the API\n" + fenced(self.plan)
+        self.notes["[ap:SPROMP]"] = self.prompt
+        if arming:
+            first = header(**R.next_seat(self.plan["pieces"], set()))
+            first["standing_prompt"]["sha256"] = R.prompt_sha256(self.prompt)
+            self.notes["[ap:FIRSTL]"] = R.leg_note(first, [])
+
     def read(self, handle):
         return self.names.get(handle, "Fixture node"), self.notes[handle]
 
@@ -1034,18 +1043,31 @@ def test_r2_git_facts_reads_clean_state_and_acceptance_bytes(relay_git):
     assert dirty.value["acceptance"] == first.value["acceptance"]  # committed bytes only
 
 
-def test_r2_no_p0_acceptance_baseline_is_recorded_at_start(process_fixture, monkeypatch):
+def test_c1_no_p0_acceptance_baseline_is_the_committed_blob_and_c4_guards_it(relay_git):
+    root, git, commit = relay_git
+    name = "test_acceptance.py"
+    content = "def test_a():\n    assert True\n"
+    commit(".gitattributes", "*.py text eol=crlf\n")
+    base = commit(name, content)
+    (root / name).unlink()
+    git("checkout", "--", name)
+    assert b"\r\n" in (root / name).read_bytes()
     runtime = FakeRuntime()
-    runtime.plan["series"]["acceptance_files"] = ["test_acceptance.py"]
-    runtime.prompt = "S1: [binding] Keep the API\n" + fenced(runtime.plan)
-    runtime.notes["[ap:SPROMP]"] = runtime.prompt
-    first = header(**R.next_seat(runtime.plan["pieces"], set()))
-    first["standing_prompt"]["sha256"] = R.prompt_sha256(runtime.prompt)
-    runtime.notes["[ap:FIRSTL]"] = R.leg_note(first, [])
-    monkeypatch.setattr(R, "git_facts", lambda *a, **kw: R.known({
-        "head": "base", "acceptance": {"test_acceptance.py": "digest"}}))
-    state = R.validate_start(start_args(), runtime)
-    assert state["acceptance_baselines"]["value"] == {"test_acceptance.py": {"sha256": "digest", "commit": "base"}}
+    runtime.plan["series"]["acceptance_files"] = [name]
+    runtime.refresh_prompt(arming=True)
+    state = R.validate_start(start_args("--worktree", str(root)), runtime)
+    assert state["acceptance_baselines"]["value"] == {
+        name: {"sha256": hashlib.sha256(content.encode()).hexdigest(), "commit": base}}
+
+    ctx = landing()
+    ctx.acceptance = R.Evidence(**state["acceptance_baselines"])
+    ctx.git = R.git_facts(root, base, acceptance_files=[name])
+    assert R.row_c4(ctx).status == "pass"
+    commit(name, "def test_a():\n    assert False\n")
+    ctx.git = R.git_facts(root, base, acceptance_files=[name])
+    check = R.row_c4(ctx)
+    assert (check.status, check.reason) == ("back", "check_failed: acceptance")
+    assert name in check.detail
 
 
 def test_r2_p0_acceptance_baseline_is_recorded_on_its_landing(process_fixture, monkeypatch):
@@ -1555,20 +1577,27 @@ def test_r2_real_runtime_stall_adapter_remains_reachable_on_both_backends(tmp_pa
     assert result.status == "available" and result.value["stalled"] is True
 
 
-@pytest.mark.parametrize("unborn", [False, True])
-def test_r2_arming_baseline_includes_an_existing_untracked_acceptance_file(relay_git, unborn):
+@pytest.mark.parametrize("case,expected", [
+    ("missing", "Acceptance file not committed at the base: test_acceptance.py"),
+    ("modified", "Acceptance file has uncommitted changes: test_acceptance.py"),
+    ("untracked", "Acceptance file has uncommitted changes: test_acceptance.py"),
+    ("unreadable", "Acceptance files need a readable git worktree at the base"),
+])
+def test_c1_arming_refuses_uncommitted_or_unreadable_acceptance(relay_git, case, expected):
     root, git, commit = relay_git
-    base = None if unborn else commit("source.py", "value = 1\n")
-    path = root / "test_acceptance.py"
-    path.write_text("def test_a():\n    assert work() == 1\n")
-    snapshot = R.git_facts(root, None, acceptance_files=["test_acceptance.py"], baseline_worktree=True)
-    baseline = R.acceptance_baselines(plan(), snapshot)
-    assert baseline["value"]["test_acceptance.py"]["commit"] == base
-    commit("test_acceptance.py", "def test_a():\n    assert work() == 2\n")
-    ctx = landing()
-    ctx.acceptance = R.Evidence(**baseline)
-    ctx.git = R.git_facts(root, base, acceptance_files=["test_acceptance.py"])
-    assert R.row_c4(ctx).reason == "check_failed: acceptance"
+    name = "test_acceptance.py"
+    commit("source.py", "value = 1\n")
+    if case == "modified":
+        commit(name, "def test_a():\n    assert True\n")
+    if case in ("modified", "untracked"):
+        (root / name).write_text("def test_a():\n    assert False\n")
+    runtime = FakeRuntime()
+    runtime.plan["series"]["acceptance_files"] = [name]
+    runtime.refresh_prompt(arming=True)
+    worktree = root / "no-worktree" if case == "unreadable" else root
+    with pytest.raises(R.FormError) as exc:
+        R.validate_start(start_args("--worktree", str(worktree)), runtime)
+    assert str(exc.value) == expected
 
 
 def test_r3_stepup_header_native_row_and_return_to_the_next_seat(process_fixture, monkeypatch):

@@ -847,7 +847,8 @@ def claude_stall(record: dict, transcript: list[dict], *, now: float, minutes: f
 
 
 def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_files=(), test_paths=(),
-              baseline_worktree=False, head=None, prescreen=False, base_tests=(), changed_tests=()) -> Evidence:
+              baseline_worktree=False, check_acceptance=False, head=None, prescreen=False,
+              base_tests=(), changed_tests=()) -> Evidence:
     """The sole git reader, extended with pinned pre-screen paths and source diff."""
     def git(*args, check=True, binary=False):
         result = subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=not binary)
@@ -898,9 +899,12 @@ def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_fil
             if any(fnmatch.fnmatchcase(path, pattern) for pattern in test_paths):
                 integrity.append(test_integrity_delta(path, snapshot(previous_head, path), snapshot(head, path)))
         facts = {"base": previous_head, "head": head, "tree": tree, "pushed": pushed,
-                      "files": files, "diff_stat": stat, "empty": not files,
-                       "clean": not git("status", "--porcelain").stdout.strip(),
-                       "acceptance": acceptance, "baseline_acceptance": baseline, "integrity": integrity}
+                     "files": files, "diff_stat": stat, "empty": not files,
+                        "clean": not git("status", "--porcelain").stdout.strip(),
+                        "acceptance": acceptance, "baseline_acceptance": baseline, "integrity": integrity}
+        if check_acceptance:
+            facts["acceptance_dirty"] = [path for path in acceptance_files
+                if git("--literal-pathspecs", "status", "--porcelain", "--", path).stdout]
         if prescreen:
             if not previous_head:
                 raise OSError("The pre-screen's base commit is unavailable")
@@ -1011,6 +1015,18 @@ def acceptance_baselines(plan: dict, git: Evidence) -> dict:
     source = baseline if baseline is not None else git.value.get("acceptance", {})
     return {"status": "available", "value": {path: {"sha256": digest, "commit": git.value["head"]}
             for path, digest in source.items() if digest is not None}, "detail": ""}
+
+
+def require_committed_acceptance(paths, git: Evidence, *, at="base") -> None:
+    if not paths:
+        return
+    require(git.status == "available" and git.value.get("head"),
+            f"Acceptance files need a readable git worktree at the {at}")
+    for path in paths:
+        require(path not in git.value.get("acceptance_dirty", ()),
+                f"Acceptance file has uncommitted changes: {path}")
+        require(git.value.get("acceptance", {}).get(path) is not None,
+                f"Acceptance file not committed at the {at}: {path}")
 
 
 def result_title(name: str) -> bool:
@@ -1857,8 +1873,12 @@ def validate_start(args, runtime: Runtime) -> dict:
         require(prior.get("audit", {}).get("verdict") == "deferred", "--lump-with requires a deferred series audit")
     validate_cast(cast, runtime)
     worktree = str(Path(args.worktree or os.getcwd()).expanduser().resolve())
-    base = git_facts(worktree, None, acceptance_files=parsed["series"]["acceptance_files"],
-                     baseline_worktree=not any(p["id"] == "P0" for p in parsed["pieces"]))
+    p0 = any(p["id"] == "P0" for p in parsed["pieces"])
+    paths = parsed["series"]["acceptance_files"]
+    base = git_facts(worktree, None, acceptance_files=paths, baseline_worktree=False,
+                     check_acceptance=bool(paths) and not p0)
+    if not p0:
+        require_committed_acceptance(paths, base)
     options = vars(args).copy()
     options["worktree"] = worktree
     options["scratch"] = str(Path(args.scratch).expanduser()) if args.scratch else f"/tmp/opencode/{series_core(args.program)}"
@@ -1868,8 +1888,7 @@ def validate_start(args, runtime: Runtime) -> dict:
             "base": base.value["head"] if base.status == "available" else None,
             "head": base.value["head"] if base.status == "available" else None,
             "initial_git": {"status": base.status, "detail": base.detail},
-            "acceptance_baselines": (None if any(p["id"] == "P0" for p in parsed["pieces"])
-                                     else acceptance_baselines(parsed, base)),
+            "acceptance_baselines": None if p0 else acceptance_baselines(parsed, base),
             "audit": {"verdict": "none"}, "prescreen": None,
             "lumped_records": [prior] if args.lump_with else [],
             "done": [], "spills": {}, "pending": {}, "addenda": [], "flags": [],

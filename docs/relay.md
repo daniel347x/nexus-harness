@@ -101,6 +101,9 @@ The full authoring forms are on the operating pages above.
   `route`, `after`, `touches`, `tests`, `size` and typed `done_when` items.
   `series` supplies `allowed_paths`, `acceptance_files`, `tests: {paths, run}`
   and `push`. `expect` accepts `exit`, `stdout_contains` and `stdout_equals`.
+  Every `acceptance_files` path must be committed at the base and unmodified
+  when `start` runs; with no P0 piece the C4 baseline is the base commit's bytes.
+  A P0 leg still establishes its own baseline when it lands.
 - **Leg header:** top-level `session_role` matches `series_leg.role`.
   `series_leg` carries `program`, `unit`, `series`, `leg`, `role`, `pieces`,
   `standing_prompt: {ap, sha256}`, `clause`, `step_up` and `ruling`.
