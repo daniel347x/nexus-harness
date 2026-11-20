@@ -209,7 +209,7 @@
   //   id=opc-pane@opcMarks.openKind,
   //   slice_labels=opc-pane,opc-marks,opc-rounds,
   //   kind=ast,
-  //   comment=The one ordered marks core for both client forms. One coalesced refresh per kind adopts only a reply that is still the newest and still belongs to the watched generation; a late reply cannot repaint over a newer one. A failed read keeps the last good document and sets unavailable, quietly; only a 404 makes the kind gone. recoverRead asks for an uncached read so a same-size restore is visible. Writes stay usable unless the kind is gone. Operations keep their captured owner, chunks and previous values through watch changes.,
+  //   comment=The one ordered marks core for both client forms. One coalesced refresh per kind adopts only a reply that is still the newest and still belongs to the watched generation; a late reply cannot repaint over a newer one. A failed read keeps the last good document and sets unavailable, quietly; only a 404 makes the kind gone. A keyed reply that carries no list leaves status, entries and the order fence alone, so a list read already in flight is still adopted. recoverRead asks for an uncached read so a same-size restore is visible. Writes stay usable unless the kind is gone. Operations keep their captured owner, chunks and previous values through watch changes.,
   // ]
   function openKind(name, spec) {
     const sharded = spec.shape === 'sharded';
@@ -509,6 +509,10 @@
         return {ok: true, status: 200, data, error: ''};
       } catch (e) { return failed(e); }
     }
+    // A keyed reply with no list (kept versions: no entries object, no reads) answers the caller and touches nothing
+    // else: not the order fence, not status, not the entries. A list read already in flight is then adopted as if this
+    // lookup had not happened. A reply that does carry the list, including an unchanged poll, is adopted under the same
+    // fence as a refresh. The answer stays {ok, status, data, error}; it never throws, and a keyed 404 does not make the kind gone.
     async function lookup(fields = {}) {
       const keyed = Object.keys(fields).length > 0;
       if (lane.gone && !keyed) return {ok: false, status: 404, data: null, error: 'unavailable'};
@@ -519,8 +523,11 @@
       try {
         const query = new URLSearchParams(fields).toString();
         const data = await call(route + (query ? '?' + query : ''));
-        const current = seq >= lane.adoptedSeq && seen === lane.writes && gen === lane.generation && scope === lane.scope();
-        if (current) { lane.adoptedSeq = seq; acceptRead(data); }
+        const listed = sharded ? (object(data?.reads) || !!data?.unchanged) : (object(data?.entries) || !!data?.unchanged);
+        if (listed) {
+          const current = seq >= lane.adoptedSeq && seen === lane.writes && gen === lane.generation && scope === lane.scope();
+          if (current) { lane.adoptedSeq = seq; acceptRead(data); }
+        }
         return {ok: true, status: 200, data, error: ''};
       } catch (e) {
         if (e.status === 404 && !keyed) markGone();
