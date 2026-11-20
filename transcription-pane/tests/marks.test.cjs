@@ -3,7 +3,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
-const {makeReader}=require('./conversation-harness.cjs');
+const {makeReader,makeClock}=require('./conversation-harness.cjs');
 const marksSource=fs.readFileSync(path.join(__dirname,'../static/marks.js'),'utf8');
 const seenSource=fs.readFileSync(path.join(__dirname,'../static/seen-latest.js'),'utf8');
 const SESSION='claude:cc-11111111-2222-4333-8444-555555555555',OTHER='opencode:ses_abcdefgh';
@@ -658,4 +658,250 @@ test('U2: view-roots keeps the server\'s order and its list fields; send and loo
   const old=legacyServer('view-roots',{status:404}),{marks:m2}=load(old),gone=m2.kind('view-roots');await settle();
   assert.equal(gone.gone(),true);assert.equal((await gone.lookup()).status,404);
   assert.equal((await gone.send(visit)).ok,false);
+});
+
+// U17: one ordered core. A held reply is snapshotted when the request starts, so releasing the newest first
+// is the reorder the old client loses. `uncached=1` is the only read that bypasses a same-stamp unchanged answer.
+function orderedServer(kind,{sharded=false,session=SESSION}={}) {
+  const requests=[],waiters=[];
+  let revision=1,entries={},reads={},since=100,failGets=0,hold=true,rejectUncached=false,alwaysFull=false;
+  const full=()=>sharded
+    ?{schemaVersion:1,kind,session,since,revision:String(revision),reads:JSON.parse(JSON.stringify(reads))}
+    :{schemaVersion:1,kind,revision:String(revision),entries:JSON.parse(JSON.stringify(entries))};
+  function snapshot(url,method,body) {
+    const u=new URL(url,'http://pane.test');
+    if(method==='GET' && failGets>0){failGets--;return {status:502,body:{schemaVersion:1,status:'read-failure',error:'store cannot be read'}};}
+    if(method==='GET' && rejectUncached && u.searchParams.get('uncached')==='1') return {status:400,body:{schemaVersion:1,status:'schema',error:'unknown field'}};
+    if(method==='GET') {
+      const rev=u.searchParams.get('rev'),uncached=u.searchParams.get('uncached')==='1';
+      if(!alwaysFull && !uncached && rev===String(revision)) return {status:200,body:{schemaVersion:1,kind,revision:String(revision),unchanged:true,...(sharded?{session}:{})}};
+      return {status:200,body:full()};
+    }
+    if(sharded){
+      const shard={...reads};
+      for(const [k,v] of Object.entries(body.set||{})){if(v===null)delete shard[k];else shard[k]={read:v,at:200};}
+      reads=shard;revision++;
+      return {status:200,body:full()};
+    }
+    for(const [k,v] of Object.entries(body.set||{})){if(v===null)delete entries[k];else entries[k]={...(entries[k]||{}),...v,saved:300};}
+    revision++;
+    return {status:200,body:full()};
+  }
+  async function fetch(url,init={}) {
+    const method=init.method||'GET',body=init.body?JSON.parse(init.body):null,shot=snapshot(url,method,body);
+    const u=new URL(url,'http://pane.test');
+    const row={method,url:u.pathname+u.search,body,shot};
+    requests.push(row);
+    if(hold) await new Promise(resolve=>{waiters.push(resolve);});
+    return {ok:shot.status<400,status:shot.status,text:async()=>JSON.stringify(shot.body)};
+  }
+  async function drainNewest() {
+    while(waiters.length){const release=waiters.pop();release();await settle();}
+  }
+  return {fetch,requests,waiters,drainNewest,releaseAll(){hold=false;while(waiters.length)waiters.shift()();},
+    set hold(v){hold=v;},set failGets(n){failGets=n;},set rejectUncached(v){rejectUncached=v;},set alwaysFull(v){alwaysFull=v;},
+    put(key,value){if(sharded)reads[key]=value;else entries[key]=value;},
+    bump(){revision++;},keepStamp(){/* a same-size restore leaves revision alone */},
+    restore(key,value){if(sharded)reads[key]=value;else entries[key]=value;}};
+}
+
+test('U17 out-of-order refresh replies keep the newer snapshot on both client forms',async()=>{
+  for(const sharded of [false,true]){
+    const fake=orderedServer(sharded?'round-reads':'view-saved',{sharded});
+    fake.alwaysFull=true;
+    const {marks}=load(fake),api=marks.kind(sharded?'round-reads':'view-saved');
+    if(sharded){fake.put(key('msg_a'),{read:true,at:200});api.watch(key('msg_a'));}
+    else fake.put(VIEW,{note:'v1',saved:1});
+    await fake.drainNewest();
+    fake.hold=true;
+    fake.restore(sharded?key('msg_a'):VIEW,sharded?{read:true,at:200}:{note:'v2',saved:1});
+    const first=api.refresh();
+    await tick();
+    fake.restore(sharded?key('msg_a'):VIEW,sharded?{read:false,at:200}:{note:'v3',saved:1});
+    const second=api.refresh();
+    await tick();
+    await fake.drainNewest();
+    await Promise.all([first,second]);
+    if(sharded)assert.equal(api.explicit(key('msg_a')).read,false,'a late full reply did not repaint over the newer one');
+    else assert.equal(api.get(VIEW).note,'v3','a late full reply did not repaint over the newer one');
+  }
+});
+
+test('U17 coalescing: a burst of read-now calls while a read is in flight starts one follow-up',async()=>{
+  for(const sharded of [false,true]){
+    const fake=orderedServer(sharded?'round-reads':'stars',{sharded}),{marks}=load(fake);
+    const api=marks.kind(sharded?'round-reads':'stars');
+    if(sharded)api.watch(key('msg_a'));
+    await tick();
+    const before=fake.requests.length;
+    assert.equal(before,1,'one read is already in flight');
+    const again=[];
+    for(let i=0;i<5;i++)again.push(api.refresh());
+    await tick();
+    assert.equal(fake.requests.length,before,'five read-now calls coalesce; none is answered by the GET that started before them');
+    await fake.drainNewest();
+    await Promise.all(again);
+    assert.equal(fake.requests.filter(r=>r.method==='GET').length,2,'exactly one follow-up GET started after the calls');
+  }
+});
+
+test('U17 an unavailable first read and a warm read keep last-good, distinct from a confirmed empty, and writes still post',async()=>{
+  const fake=orderedServer('stars'),{marks,ctx}=load(fake);
+  const notes=[];ctx.document.body.append=node=>{notes.push(node);};
+  fake.failGets=1;fake.hold=false;
+  const stars=marks.kind('stars');await settle();
+  assert.equal(stars.status(),'unavailable');assert.equal(stars.available,false);
+  assert.equal(stars.gone(),false);assert.equal(notes.length,0,'a failed read is not a toast');
+  assert.equal(await stars.set(PROGRAM,{}),true,'a failed first read does not refuse the press');
+  assert.equal(stars.has(PROGRAM),true);assert.equal(stars.status(),'ok');
+  fake.failGets=1;
+  await stars.refresh();
+  assert.equal(stars.status(),'unavailable');assert.equal(stars.available,true);
+  assert.equal(stars.has(PROGRAM),true,'last-good stays painted');
+  assert.equal(notes.length,0,'a failed poll is quiet');
+  const empty=orderedServer('bookmarks');empty.hold=false;empty.failGets=0;
+  const blank=load(empty).marks.kind('bookmarks');await settle();
+  assert.equal(blank.status(),'ok');assert.equal(blank.available,true);assert.deepEqual(blank.entries(),{});
+  assert.notEqual(stars.status(),blank.status(),'unavailable is not a server-confirmed empty');
+});
+
+test('U17 recoverRead sees a same-stamp restore and a 400 from an old server does not make the kind gone',async()=>{
+  const fake=orderedServer('view-saved');fake.hold=false;
+  fake.put(VIEW,{note:'old',saved:1});
+  const {marks}=load(fake),saved=marks.kind('view-saved');await settle();
+  assert.equal(saved.get(VIEW).note,'old');
+  fake.restore(VIEW,{note:'restored',saved:1});
+  await saved.refresh();
+  assert.equal(saved.get(VIEW).note,'old','a rev poll stays unchanged when the stamp does not move');
+  assert.match(fake.requests.at(-1).url,/rev=/);
+  await saved.recoverRead();
+  assert.match(fake.requests.at(-1).url,/uncached=1/);
+  assert.doesNotMatch(fake.requests.at(-1).url,/rev=/);
+  assert.equal(saved.get(VIEW).note,'restored');
+  const old=orderedServer('stars');old.hold=false;old.put(PROGRAM,{pinned_at:1});
+  const stars=load(old).marks.kind('stars');await settle();
+  old.rejectUncached=true;
+  await stars.recoverRead();
+  assert.equal(stars.gone(),false);assert.equal(stars.has(PROGRAM),true,'a 400 leaves last-good');
+  assert.equal(stars.status(),'unavailable');
+});
+
+test('U17 a pending overlay survives watch A to B and still completes on its captured session',async()=>{
+  const fake=orderedServer('round-reads',{sharded:true});fake.hold=false;
+  const {marks}=load(fake),reads=marks.kind('round-reads');
+  reads.watch(key('msg_a'));await settle();
+  fake.hold=true;
+  const done=reads.set(key('msg_a'),false);
+  assert.equal(reads.explicit(key('msg_a')).read,false,'optimistic on A');
+  reads.watch(key('msg_b',OTHER));
+  assert.equal(reads.explicit(key('msg_a')),null,'B does not paint A');
+  assert.equal(reads.session(),OTHER);
+  await fake.drainNewest();
+  assert.equal(await done,true,'leaving A does not cancel the accepted press');
+  assert.equal(fake.requests.filter(r=>r.method==='POST').at(-1).body.session,SESSION);
+  reads.watch(key('msg_a'));await fake.drainNewest();await settle();
+  assert.equal(reads.explicit(key('msg_a')).read,false,'A still has the mark when we come back');
+});
+
+test('U17 partial receipt and Undo go through the shared core on both forms',async()=>{
+  const fake=server(),{marks}=load(fake),reads=marks.kind('round-reads');
+  reads.watch(key('msg_a'));await settle();
+  const receipt=await reads.setMany(Object.fromEntries([key('msg_a'),key('msg_b')].map(k=>[k,true])));
+  assert.equal(receipt.ok,true);assert.equal(receipt.kind,'round-reads');
+  assert.deepEqual(receipt.committedChunks,receipt.completedChunks);
+  const undone=await reads.undo(receipt);
+  assert.equal(undone.ok,true);assert.equal(reads.explicit(key('msg_a')),null);
+  const docs=orderedServer('stars');docs.hold=false;docs.put(PROGRAM,{pinned_at:1});
+  const stars=load(docs).marks.kind('stars');await settle();
+  assert.equal(await stars.set(SKEY,{}),true);
+  const docReceipt=stars.receipt();
+  assert.equal(docReceipt.kind,'stars');assert.equal(docReceipt.state,'confirmed');
+  assert.equal(docReceipt.previousValues[SKEY],null);
+  const docUndone=await stars.undo(docReceipt);
+  assert.equal(docUndone.ok,true);
+  assert.equal(stars.has(SKEY),false,'document Undo restores the captured absence');
+});
+
+test('U17 a lost chunk ACK is reconciled once and an uncertain chunk stays honest',async()=>{
+  const {reader,reads}=capturedFixture();reads.watch(key('u10_0'));await settle();
+  reader.plan({lane:'ack',path:'/api/marks/round-reads',fail:'lost after commit'});
+  const receipt=await reads.setMany(setters(2001));
+  assert.equal(receipt.chunks[0].reconciled,true);assert.equal(receipt.ok,true);
+  assert.equal(postRequests(reader).length,2,'the second chunk continues; the lost ACK is not resent');
+  const uncertain=capturedFixture();
+  uncertain.reads.watch(key('u10_0'));await settle();
+  uncertain.reader.plan({lane:'ack',path:'/api/marks/round-reads',fail:'lost after commit'});
+  uncertain.reader.plan({path:'/api/marks/round-reads',lane:'auxiliary',fail:'reconciliation unavailable'});
+  const held=await uncertain.reads.setMany(setters(1));
+  assert.equal(held.ok,false);assert.equal(held.disposition,'uncertain');
+  assert.equal(held.chunks[0].state,'uncertain');
+});
+
+test('U17 pane restart and a new generation keep committed keys',async()=>{
+  const fake=orderedServer('round-reads',{sharded:true});fake.hold=false;
+  const first=load(fake),reads=first.marks.kind('round-reads');
+  reads.watch(key('msg_a'));await settle();
+  assert.equal(await reads.set(key('msg_a'),true),true);
+  reads.watch(key('msg_b',OTHER));await settle();
+  reads.watch(key('msg_a'));await settle();
+  assert.equal(reads.explicit(key('msg_a')).read,true,'a new generation does not drop the committed key');
+  const restarted=load(fake).marks.kind('round-reads');
+  restarted.watch(key('msg_a'));await settle();
+  assert.equal(restarted.explicit(key('msg_a')).read,true,'a reloaded pane sees the same keys');
+});
+
+test('U17 two tabs keep their own order fence over one store',async()=>{
+  const fake=orderedServer('stars');fake.alwaysFull=true;fake.hold=false;fake.put(PROGRAM,{pinned_at:1,mark:'keep'});
+  const desktop=load(fake).marks.kind('stars'),phone=load(fake).marks.kind('stars');
+  await settle();
+  assert.equal(desktop.get(PROGRAM).mark,'keep');assert.equal(phone.get(PROGRAM).mark,'keep');
+  fake.hold=true;
+  const late=phone.refresh();
+  await tick();
+  fake.restore(PROGRAM,{pinned_at:1,mark:null});
+  const fresh=phone.refresh();
+  await tick();
+  await fake.drainNewest();
+  await Promise.all([late,fresh]);
+  assert.equal(phone.get(PROGRAM).mark,null,'the phone does not repaint the older full reply');
+  assert.equal(desktop.get(PROGRAM).mark,'keep','the desktop keeps the snapshot it already adopted');
+});
+
+test('U17 an unrelated background operation survives watch and dispose',async()=>{
+  const fake=orderedServer('round-reads',{sharded:true});fake.hold=false;
+  const {marks}=load(fake),reads=marks.kind('round-reads');
+  reads.watch(key('msg_a'));await settle();
+  fake.hold=true;
+  const done=reads.setMany({[key('msg_a')]:true});
+  const stop=reads.subscribe(()=>{});
+  stop();
+  reads.watch(key('msg_b',OTHER));
+  await fake.drainNewest();
+  const receipt=await done;
+  assert.equal(receipt.ok,true);assert.equal(receipt.session,SESSION);
+  assert.equal(fake.requests.filter(r=>r.method==='POST').at(-1).body.session,SESSION,'dispose and watch did not drop the accepted operation');
+});
+
+test('U17 MN5 deterministic schedule: two writers reply, then the older refresh is released last',async()=>{
+  const clock=makeClock({now:1_700_000_000_000});
+  const schedule=[];
+  const fake=orderedServer('view-saved');
+  const {marks}=load(fake),saved=marks.kind('view-saved');
+  await fake.drainNewest();
+  fake.put(VIEW,{note:'base',saved:1});
+  const writerA=saved.set(VIEW,{entries:trailOf(),cursor:0,note:'A'});
+  const writerB=saved.set(VIEW,{entries:trailOf(),cursor:0,note:'B'});
+  const refresh=saved.refresh();
+  clock.setTimeout(()=>schedule.push('release-newest'),10);
+  clock.setTimeout(()=>schedule.push('release-older'),30);
+  await clock.advance(10);
+  assert.deepEqual(schedule,['release-newest']);
+  const newest=fake.waiters.pop();newest();await settle();
+  await clock.advance(20);
+  assert.deepEqual(schedule,['release-newest','release-older']);
+  await fake.drainNewest();
+  assert.deepEqual(await Promise.all([writerA,writerB]),[true,true]);
+  await refresh;
+  assert.equal(saved.get(VIEW).note,'B','server order of the two writers sticks; the older refresh does not repaint A');
+  assert.deepEqual(fake.requests.filter(r=>r.method==='POST').slice(-2).map(r=>r.body.set[VIEW].note),['A','B']);
 });
