@@ -745,6 +745,70 @@ test('U17 coalescing: a burst of read-now calls while a read is in flight starts
   }
 });
 
+// A GET that never answers must not freeze a later read-now. The flag is checked after settle(); the test does not
+// await the held promise, so the old lane fails this assertion instead of hanging the runner.
+test('U17 a held GET cannot freeze a later refresh or recoverRead',async()=>{
+  for(const sharded of [false,true]){
+    const name=sharded?'round-reads':'view-saved';
+    const fake=orderedServer(name,{sharded});
+    fake.hold=false;fake.alwaysFull=true;
+    if(!sharded)fake.put(VIEW,{note:'v1',saved:1});
+    const {marks}=load(fake),api=marks.kind(name);
+    if(sharded){fake.put(key('msg_a'),{read:true,at:200});api.watch(key('msg_a'));}
+    await settle();
+    const seen=()=>sharded?api.explicit(key('msg_a')).read:api.get(VIEW).note;
+    assert.equal(seen(),sharded?true:'v1');
+
+    fake.hold=true;
+    const stuck=api.refresh();
+    await tick();
+    if(sharded)fake.restore(key('msg_a'),{read:false,at:200});
+    else fake.restore(VIEW,{note:'v2',saved:1});
+    let refreshSettled=false;
+    const refreshP=api.refresh().then(()=>{refreshSettled=true;});
+    await tick();
+    if(fake.waiters.length>1)fake.waiters.pop()();
+    await settle();
+    assert.equal(refreshSettled,true,'a refresh asked while an earlier GET is held settles from a GET that started after the call');
+    assert.equal(seen(),sharded?false:'v2','the later refresh adopted the newer state');
+    while(fake.waiters.length)fake.waiters.pop()();
+    await settle();
+    assert.equal(seen(),sharded?false:'v2','the held GET does not repaint over the newer read');
+    await stuck;
+
+    fake.hold=true;
+    const stuckRecover=api.refresh();
+    await tick();
+    if(sharded)fake.restore(key('msg_a'),{read:true,at:200});
+    else fake.restore(VIEW,{note:'v3',saved:1});
+    let recoverSettled=false;
+    const recoverP=api.recoverRead().then(()=>{recoverSettled=true;});
+    await tick();
+    const follow=fake.requests.filter(r=>r.method==='GET').at(-1);
+    if(fake.waiters.length>1)fake.waiters.pop()();
+    await settle();
+    assert.equal(recoverSettled,true,'a recoverRead asked while an earlier GET is held settles from a GET that started after the call');
+    assert.match(follow.url,/uncached=1/,'recoverRead sends uncached=1');
+    assert.doesNotMatch(follow.url,/rev=/,'an uncached recoverRead does not send rev');
+    assert.equal(seen(),sharded?true:'v3','recoverRead adopted the newer state');
+    while(fake.waiters.length)fake.waiters.pop()();
+    await settle();
+    assert.equal(seen(),sharded?true:'v3','the held GET does not repaint over recoverRead');
+    await stuckRecover;
+
+    fake.hold=true;
+    const stuckBurst=api.refresh();
+    await tick();
+    const before=fake.requests.length;
+    const burst=[];
+    for(let i=0;i<5;i++)burst.push(api.refresh());
+    await tick();
+    assert.equal(fake.requests.length,before+1,'a synchronous burst adds one follow-up GET');
+    fake.releaseAll();
+    await Promise.all([stuckBurst,...burst,refreshP,recoverP]);
+  }
+});
+
 test('U17 an unavailable first read and a warm read keep last-good, distinct from a confirmed empty, and writes still post',async()=>{
   const fake=orderedServer('stars'),{marks,ctx}=load(fake);
   const notes=[];ctx.document.body.append=node=>{notes.push(node);};
