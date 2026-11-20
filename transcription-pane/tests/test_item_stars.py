@@ -853,6 +853,55 @@ class Routes(unittest.TestCase):
         code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **star, 'starred': True})
         self.assertEqual((code, reply['entry']['availability']), (200, 'preview'), reply)
 
+    def test_an_interleaved_step_across_the_page_saves_both_parts(self):
+        """Scenario A: 98 user rows, then [text, tool, text]. The tool is seq 99; the second text opens the next page."""
+        users = [oc_message({'id': 'msg_u%04d' % n, 'type': 'user', 'text': 'user turn %d' % n,
+                             'time': {'created': 1000 + n}}) for n in range(98)]
+        step = oc_message({'id': 'msg_step', 'type': 'assistant', 'finish': 'tool-calls',
+                           'time': {'created': 5000, 'completed': 6000},
+                           'content': [{'type': 'text', 'text': 'First part.'},
+                                       {'type': 'tool', 'id': 'prt_tool1', 'name': 'shell',
+                                        'state': {'status': 'completed', 'input': {'command': 'make'}, 'output': 'ok'}},
+                                       {'type': 'text', 'text': 'Second part.'}]})
+        later = [oc_message({'id': 'msg_a%04d' % n, 'type': 'user', 'text': 'later %d' % n,
+                             'time': {'created': 9000 + n}}) for n in range(40)]
+        self.rows[:] = build_rows(SID, users + [step] + later)
+        key = 'item:' + OC + '@msg_step'
+        self.assertEqual([row['seq'] for row in self.rows if (row.get('star') or {}).get('key') == key], [98, 100])
+        self.assertEqual(self.rows[99]['calls'][0]['star']['key'], key + '/prt_tool1')
+        self.assertNotIn('star', self.rows[99])
+
+        def reply_whole(tap):
+            code, data = self.request('/api/item-stars/note-context?' + urlencode({
+                'key': key, 'ref': item_keys.make_ref('opencode', [SID], tap), 'subject': 'whole',
+                'historyMode': 'budgeted', 'budgetBytes': '51200'}))
+            self.assertEqual(code, 200, data)
+            self.assertIn('First part.', data['item'])
+            self.assertIn('Second part.', data['item'])
+            self.assertNotIn('Second part.', data.get('after') or '')
+            self.assertEqual(data['completeness'], 'full')
+            self.assertEqual(data['availability'], 'full')
+            self.assertEqual(self.store.all(), {})
+
+        reply_whole(100)
+        reply_whole(98)
+
+        def captured(tap):
+            code, reply = self.request('/api/item-stars', 'POST', {
+                'schemaVersion': 1, 'key': key, 'ref': item_keys.make_ref('opencode', [SID], tap), 'starred': True})
+            self.assertEqual(code, 200, reply)
+            body = self.store.body(key)
+            self.assertEqual(body['text'], 'First part.\n\nSecond part.')
+            self.assertEqual(body['parts'], 2)
+            self.assertEqual(self.store.all()[key]['completeness'], 'full')
+            self.assertEqual(self.store.all()[key]['availability'], 'full')
+
+        captured(100)
+        fresh = ItemStars(self.root / 'library' / 'item-favorites-b', self.root / 'state' / 'item-favorites-b.lock')
+        self.httpd.item_stars = fresh
+        self.store = fresh
+        captured(98)
+
 
 if __name__ == '__main__':
     unittest.main()
