@@ -13,7 +13,7 @@
     const mock = `
       window.fixture = {errors:[], requests:[], copies:[], deferProvider:false, pending:null};
       addEventListener('error', e => fixture.errors.push(e.message));
-      const store = new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-fixture-not-a-key']]);
+      const store = new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-fixture-not-a-key'],['refine_think_level','xhigh']]);
       Object.defineProperty(window, 'localStorage', {value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
       Object.defineProperty(navigator, 'clipboard', {value:{writeText:async text=>fixture.copies.push(text)}});
       Object.defineProperty(navigator, 'sendBeacon', {value:()=>true});
@@ -43,6 +43,18 @@
     await new Promise(resolve => { frame.onload = resolve; });
     const w = frame.contentWindow, d = w.document, el = id => d.getElementById(id), box = el('transcript');
     check('actual app initializes with inert storage and transport', w.fixture.errors.length === 0 && !!w.fixture.api);
+    const controls = ['refine-btn', 'refine-send-btn', 'ras-refine', 'ras-break'];
+    const warning = color => controls.every(id => el(id).dataset.refineWarning === color);
+    const rect = () => JSON.stringify(el('refine-btn').getBoundingClientRect().toJSON());
+    const beforeWarning = rect(), orange = w.getComputedStyle(el('refine-btn')).boxShadow;
+    const selectThinking = level => { el('think-select').value = level; el('think-select').dispatchEvent(new w.Event('change')); };
+    check('xhigh is orange on the first paint, not on More or Send', warning('orange') && !el('more-btn').dataset.refineWarning && !el('send-btn').dataset.refineWarning && orange.includes('2px') && orange.includes('inset'));
+    selectThinking('max');
+    const red = w.getComputedStyle(el('refine-btn')).boxShadow;
+    check('max immediately paints a thicker ring without moving the button', warning('red') && red.includes('4px') && red !== orange && rect() === beforeWarning);
+    selectThinking('high');
+    check('high removes every pre-click marker without moving the button', warning(undefined) && rect() === beforeWarning);
+    selectThinking('medium');
     // Anthropic now carries the user message as cacheable text blocks; their concatenation is the same text.
     const contentText = content => typeof content === 'string' ? content : content.map(part => part.text).join('');
     const block = (user, tag) => contentText(user).match(new RegExp(`<${tag}>\\n([\\s\\S]*?)\\n</${tag}>`))?.[1] ?? null;

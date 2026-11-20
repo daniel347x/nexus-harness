@@ -5772,6 +5772,7 @@
           // 🔊 reads this thinking aloud; its press never opens or closes the disclosure.
           const speak=element('span','🔊','thinking-speak');speak.title='Read this thinking aloud (rewritten for listening)';
           speak.setAttribute('role','button');speak.setAttribute('tabindex','0');speak.setAttribute('aria-label','Read thinking aloud');summary.append(speak);
+          globalThis.opcReadAloud?.warnRewrite(speak, readAloudThinking);
           // An empty disclosure has nothing to open: keep it a quiet one-line marker.
           summary.onclick=e=>{if(details.classList.contains('thinking-empty'))e?.preventDefault?.();};
           details.open=b.streaming===true;details.append(summary,body);block={node:details,summary,note,body,speak,blockIndex:b.blockIndex};
@@ -5934,6 +5935,12 @@
       opcReadAloud.open({...readAloudSpec(event,part,text),...(part==='text'?{next:readAloudNext(event)}:{})});
     }
     // The player's spec for one message (or thinking block); time stays the raw native event fact, not its caption.
+    function readAloudSettings() { try { return parentEditor?.opcRefineSettings?.() || null; } catch (_) { return null; } }
+    function readAloudThinking() {
+      // Don't resolve all prompt parts for each row just to read its warning level.
+      try { return parentEditor?.getThink?.() ?? readAloudSettings()?.thinking ?? opcReadAloud.ownThinking(); }
+      catch (_) { return opcReadAloud.ownThinking(); }
+    }
     function readAloudSpec(event,part,text) {
       const session=state.session,oc=isOpenCode(session),thinking=part!=='text';
       const badge=!oc && session?ROLE_BADGE[realRole(session)]:null;
@@ -5945,7 +5952,7 @@
         speaker:event.kind==='user'?'the user':thinking?'the assistant ('+label+'), thinking to itself before it answered':'the assistant ('+label+')',
         title:[session?sessionName(session):'',event.kind==='user'?'You':thinking?label+' · thinking':label,fullTime(event.time)].filter(Boolean).join(' · '),
         contextQuery,contextNote:contextQuery?'':'no conversation context (this view is not a main conversation path)',
-        settings:()=>{try{return parentEditor?.opcRefineSettings?.() || null;}catch(_){return null;}}};
+        settings:readAloudSettings};
     }
     // @beacon[
     //   id=opc-pane@readAloudNext,
@@ -6009,7 +6016,7 @@
     //   id=opc-pane@desktopMakeRow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One conversation block's shell: its label row (role, model, ↩ reply on hover where the page around this frame has reply.js, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; after it the entry's ⋯, item-stars.js itemMenu (the ★ list's own menu for the item, shown with the ☆ and on hover as it, its ↩ Reply this label's openRowReply), as each tool bar's line ends in its own ⋯ after its ☆ (↩ Reply the line's replyToCall); just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd); that ↩ has a twin there too, an assistant message's ↩ at the end of the reply just left of the ● or alone where that round has no circle, opening the same view (openRowReply) and gold while a reply waits (paintReply)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it, and gives each tool bar a line of its own: the bar, ↩ (a reply to that call, who call with its tool's name and the bar's preview; shown on hover while the call has a stamped star, gold while a reply waits: paintCallReply), its 📝 and its ☆. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
+    //   comment=One conversation block's shell: its label row (role, model, ↩ reply on hover where the page around this frame has reply.js, 🔊 with its rewrite thinking warning, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; after it the entry's ⋯, item-stars.js itemMenu (the ★ list's own menu for the item, shown with the ☆ and on hover as it, its ↩ Reply this label's openRowReply), as each tool bar's line ends in its own ⋯ after its ☆ (↩ Reply the line's replyToCall); just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd); that ↩ has a twin there too, an assistant message's ↩ at the end of the reply just left of the ● or alone where that round has no circle, opening the same view (openRowReply) and gold while a reply waits (paintReply)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it, and gives each tool bar a line of its own: the bar, ↩ (a reply to that call, who call with its tool's name and the bar's preview; shown on hover while the call has a stamped star, gold while a reply waits: paintCallReply), its 📝 and its ☆. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
     // ]
     // The reply view lives in the page around this frame, beside the text box it covers; none there, no ↩.
     function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
@@ -6033,6 +6040,7 @@
       pressable(row.copy,()=>{if(row.copySource!==null)copyText(row.copy,row.copySource);});
       row.speak=element('span','🔊','event-speak');row.speak.title='Read this message aloud: rewritten for listening, then spoken (a second click replays the saved reading)';
       row.speak.setAttribute('aria-label','Read message aloud');pressable(row.speak,()=>readAloud(row.speakEvent,'text',row.copySource));
+      globalThis.opcReadAloud?.warnRewrite(row.speak, readAloudThinking);
       // ↩ reply to this turn (reply.js, in the editor page around this frame): on hover, gold while it has a reply waiting; no star needed.
       row.reply=replyView()?element('span','↩','event-reply'):null;
       if(row.reply){row.reply.title='Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn';row.reply.setAttribute('aria-label','Reply to this message');

@@ -34,7 +34,8 @@ test('standalone defaults/core import publishes one frozen global with no page, 
   assert.deepEqual(f.addedGlobals, ['opcRefineCore']);
   assert.equal(Object.isFrozen(f.core), true);
   assert.deepEqual(Object.keys(f.core).sort(), ['buildRequest', 'noteContext', 'callOnce', 'callWithRetry', 'estimateAnthropicCost', 'passage',
-    'incompleteResponse', 'readAnthropicStream', 'refineOutputPolicy', 'replyContext', 'responseText', 'THINK_LEVELS', 'thinkClampFor', 'thinkingReminder', 'cacheSummary'].sort());
+    'incompleteResponse', 'readAnthropicStream', 'refineOutputPolicy', 'replyContext', 'responseText', 'THINK_LEVELS', 'thinkClampFor', 'thinkingReminder',
+    'thinkingWarning', 'thinkingChanged', 'watchThinkingWarning', 'cacheSummary'].sort());
   assert.deepEqual(f.effects, []);
 });
 
@@ -355,6 +356,18 @@ test('the costly-thinking reminder: xhigh and max name themselves, high and belo
   assert.equal(f.core.thinkingReminder('max'), 'Reminder: you are currently set to max');
   assert.equal(f.core.thinkingReminder('xhigh'), 'Reminder: you are currently set to extra high');
   for (const lvl of ['low', 'medium', 'high', '', undefined, 'toString']) assert.equal(f.core.thinkingReminder(lvl), '');
+});
+
+test('the pre-click warning is orange at xhigh, red at max, and absent at high and below', () => {
+  const { core, effects } = standalone();
+  const a = { dataset: {} }, b = { dataset: {} };
+  assert.equal(core.thinkingWarning('xhigh', a, null, b), 'orange');
+  assert.deepEqual([a.dataset.refineWarning, b.dataset.refineWarning], ['orange', 'orange']);
+  assert.equal(core.thinkingWarning('max', a, b), 'red');
+  assert.deepEqual([a.dataset.refineWarning, b.dataset.refineWarning], ['red', 'red']);
+  for (const level of ['low', 'medium', 'high', '', undefined, 'toString']) assert.equal(core.thinkingWarning(level, a, b), '');
+  assert.deepEqual([a.dataset, b.dataset], [{}, {}]);
+  assert.deepEqual(effects, []);
 });
 
 // ---- the Edit Note window's Refine: the noted item, its own conversation and NOTE MODE, in reading order

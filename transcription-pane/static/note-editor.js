@@ -604,6 +604,21 @@
     return document.activeElement === box || !open.selection ? { start: box.selectionStart, end: box.selectionEnd } : open.selection;
   }
   function remember(open) { if (document.activeElement === open.box) open.selection = { start: open.box.selectionStart, end: open.box.selectionEnd }; }
+  function paintThinkingWarning(open) {
+    const core = opcRefineCore, level = refineSettings().thinking, run = open.run;
+    core.thinkingWarning(run && !run.chained && run.mode === 'whole' ? '' : level, open.refine);
+    core.thinkingWarning(run && !run.chained && run.mode === 'break' ? '' : level, open.after);
+    core.thinkingWarning(run?.chained ? '' : level, open.ras);
+    core.thinkingWarning(level, ...open.rasChoices);
+    if (!open.write) return;
+    const writer = writerSettings();
+    core.thinkingWarning(open.writing?.mode === 'short' ? '' : writer.thinking, open.write);
+    core.thinkingWarning(open.writing?.mode === 'full' ? '' : writer.thinking, open.writeFull);
+    core.thinkingWarning(writer.thinking, ...open.writeThen);
+    open.writerChip.textContent = writerLabel(writer) + ' ⚙';
+    for (const key of ['model', 'thinking']) open.writerPanel.querySelector('.opc-note-writer-' + key).value = writer[key];
+  }
+  globalThis.opcRefineCore?.watchThinkingWarning(() => { if (current) paintThinkingWarning(current); });
   // A Refine's own button reads Cancel Refine and the other waits; RA&S's Refine in this window (its fallback, below)
   // makes RA&S read Cancel and both Refine buttons wait; saving, everything waits.
   // Claude writing the note (or its blocks on the picker) holds everything else; the mode's button tapped reads Stop Claude,
@@ -630,6 +645,7 @@
       open.writerChip.disabled = writing;
       if (writing) open.writerPanel.hidden = true;
     }
+    paintThinkingWarning(open);
   }
 
   // What a Refine starts from, read from the window at the tap: this browser's settings and the passage (opcRefineCore.passage:
@@ -1179,7 +1195,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root (context.view) its View renders, for ✍️ only (its Refine reads nothing). Prefix discovery restores words that differ from the fetched note with that draft's own base, never a freshly fetched note substituted for them; an open that shows the fetched note, with no such draft, no supplied base and no carried unsettled operation, posts that fetched note as its base. A lingering equal-text copy, whose stored words are the fetched note, is stood on that note without consuming its source. Automatic opening copies without consuming, and a supplied edit id resumes that record. The edit's identity is the record id, and a supplied or still-unsettled operation id is carried so a lost reply resends the same operation. Save passes that base and one operation id; afterSave runs only for that acknowledgement. An older acknowledgement does not close a reopened editor, even when the words still match, and does not settle its later words. Quiet versions sit beside the count; Recovery shows discovered versions, originals and parked words on demand. Escape and close keep an unresolved source; Cancel, Save and Delete end that edit's take-over set, including the lingering equal-text copy, and an untyped Save and Delete reach that finish before the window clears the resolved record. A failed local write stays memory-only and does not refuse Save. Phone: the full visible screen; desktop: the panel. Background RA&S keeps its per-note run; a running note says so rather than opening twice.,
+  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root (context.view) its View renders, for ✍️ only (its Refine reads nothing). Refine and writer actions paint their separate pre-click thinking warnings before opening. Prefix discovery restores words that differ from the fetched note with that draft's own base, never a freshly fetched note substituted for them; an open that shows the fetched note, with no such draft, no supplied base and no carried unsettled operation, posts that fetched note as its base. A lingering equal-text copy, whose stored words are the fetched note, is stood on that note without consuming its source. Automatic opening copies without consuming, and a supplied edit id resumes that record. The edit's identity is the record id, and a supplied or still-unsettled operation id is carried so a lost reply resends the same operation. Save passes that base and one operation id; afterSave runs only for that acknowledgement. An older acknowledgement does not close a reopened editor, even when the words still match, and does not settle its later words. Quiet versions sit beside the count; Recovery shows discovered versions, originals and parked words on demand. Escape and close keep an unresolved source; Cancel, Save and Delete end that edit's take-over set, including the lingering equal-text copy, and an untyped Save and Delete reach that finish before the window clears the resolved record. A failed local write stays memory-only and does not refuse Save. Phone: the full visible screen; desktop: the panel. Background RA&S keeps its per-note run; a running note says so rather than opening twice.,
   // ]
   let editSerial = 0;
   function open(args = {}) {
@@ -1264,7 +1280,7 @@
         pick.value = chosen[key];
         pick.addEventListener('change', () => {
           try { store()?.setItem(WRITER_KEYS[key], pick.value); } catch (_) { /* this window only */ }
-          writerChip.textContent = writerLabel(writerSettings()) + ' ⚙';
+          opcRefineCore.thinkingChanged();
         });
         wrap.append(pick); return wrap;
       };
@@ -1332,11 +1348,11 @@
       carriedOperationId, carriedText: carriedOperationId ? showing : null,
       name, args: { title, subtitle, text: saved, key, context, message, save: saver, versions: loadVersionsForOpen, editId, base, operationId: carriedOperationId },
       layer, work, box, entry, status, count: counter, shown,
-      refine: refineButton, after: afterButton, undo: undoButton, ras: rasButton, saveButton, deleteButton,
+      refine: refineButton, after: afterButton, undo: undoButton, ras: rasButton, rasChoices: [rasRefine, rasBreak], saveButton, deleteButton,
       run: null, saving: false,
       undoState: edit.record.parked != null ? { redo: false, what: 'parked' } : edit.record.original !== null ? { redo: false, what: 'recovery' } : null,
       selection: null,
-      write: writeButton, writeFull, writerChip, writerPanel, writing: null, picker: null, opener: activeControl() };
+      write: writeButton, writeFull, writeThen, writerChip, writerPanel, writing: null, picker: null, opener: activeControl() };
     state.menu = show => { rasMenu.hidden = !show; rasButton.setAttribute('aria-expanded', String(!!show)); };
     // The window's buttons never take focus from the box (the text box's guard): the iOS keyboard and the selection stay.
     for (const b of [refineButton, afterButton, undoButton, cancel, deleteButton, rasButton, rasRefine, rasBreak, saveButton, versionsButton]) b.addEventListener('pointerdown', event => event.preventDefault());

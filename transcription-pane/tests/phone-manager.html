@@ -9,7 +9,7 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, manifest, reading, refineView, previews, records, desktop, seenLatest, highlighter, diffView, diffCss, statusToastCss, statusToast, readAloudCss, readAloud]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'm.webmanifest', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'index.html', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'diff-view.css', 'status-toast.css', 'status-toast.js', 'read-aloud.css', 'read-aloud.js'].map(read));
-    const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS,managerOrderJS,glareCSS]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js','manager-order.js','glare.css'].map(read));
+    const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS,managerOrderJS,glareCSS,noteCss]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js','manager-order.js','glare.css','note-editor.css'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
     const row=(uuid,title,createdAt,lifecycle='live')=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
@@ -224,8 +224,9 @@
           if(ra.hold.includes(payload.chunk))await new Promise((resolve,reject)=>{ra.releases.set(payload.chunk,{resolve,reject});options.signal?.addEventListener('abort',()=>reject(new DOMException('Aborted','AbortError')),{once:true});});
           return new Response(new Blob(['RA '+payload.chunk]),{headers:{'Content-Type':'audio/mpeg','X-Read-Aloud-Seconds':String(ra.seconds[payload.chunk]||3)}});
         }else if(u.pathname==='/api/read-aloud/settings'){
+          if(options.method==='POST')fixture.ra.thinking=body.rewriteThinking || null;
           data={schemaVersion:1,backend:'read-aloud',configured:true,key:{set:true,masked:'••••'},voiceId:'fixturevoice',voiceName:'Fixture voice',
-            modelId:'eleven_multilingual_v2',defaultModelId:'eleven_multilingual_v2',voices:[],models:[],rewrite:{provider:null,model:null,thinking:null}};
+            modelId:'eleven_multilingual_v2',defaultModelId:'eleven_multilingual_v2',voices:[],models:[],rewrite:{provider:null,model:null,thinking:fixture.ra.thinking ?? null}};
         }else if(u.pathname==='/api/read-aloud/context'){
           data={schemaVersion:1,backend:'read-aloud',source:'claude',status:'stored',text:'',historyBoundaries:[],turns:0,users:[],bytes:0,historyMode:q.historyMode,excluded:0};
         }else throw new Error('No real transport permitted: '+url);
@@ -238,7 +239,7 @@
     let w,d,api,box;
     const frame=document.getElementById('phone');
     const mount=async()=>{
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+readAloudCss+'</style><style>'+glareCSS+'</style></head>')
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+readAloudCss+'</style><style>'+glareCSS+'</style><style>'+noteCss+'</style></head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,readAloud,refineView,coreProbe,seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
@@ -1181,7 +1182,11 @@
     check('whole-box Refine leaves only the caret at the end, no selection or Refine ring',box.selectionStart===box.value.length&&box.selectionEnd===box.value.length&&!box.classList.contains('m-refined'));
     // A Refine completed at xhigh or max says so in red beneath its line (max costs real money on Dan's key); high and below say nothing.
     check('a Refine at medium thinking adds no reminder',el('status').textContent.startsWith('Refined.')&&!el('status').querySelector('.m-think-warn'));
-    const thinkAt=async level=>{el('thinking').value=level;el('thinking').dispatchEvent(new w.Event('change'));edit('  alpha bravo charlie one two three buildContext  \n');
+    const warnIds=['refine','refine-break','refine-send','ras-refine','ras-break',...['new','sub'].flatMap(prefix=>['refine','after','ras','ras-refine','ras-break'].map(suffix=>prefix+'-'+suffix))];
+    const checkThinking=(where,color)=>check(where+' repaints the composer and both session-start boxes, not More or Send',warnIds.every(id=>el(id)?.dataset.refineWarning===color)&&
+      ['more','send','new-more','sub-more'].every(id=>!el(id).dataset.refineWarning)&&(!color||w.getComputedStyle(el('refine')).boxShadow.includes(color==='red'?'4px':'2px')));
+    const thinkAt=async level=>{el('thinking').value=level;el('thinking').dispatchEvent(new w.Event('change'));
+      checkThinking(level,({max:'red',xhigh:'orange'})[level]);edit('  alpha bravo charlie one two three buildContext  \n');
       await click('refine',()=>!api.state.refineAbort&&box.value.startsWith('Use [ap:ABC123]'));return el('status').querySelector('.m-think-warn');};
     const maxWarn=await thinkAt('max'),warnStyle=w.getComputedStyle(maxWarn||d.body);
     check('a Refine completed at max: beneath the usual Refined line, a small red “Reminder: you are currently set to max” ['+[maxWarn?.textContent,warnStyle.color,warnStyle.fontSize]+']',
@@ -1193,6 +1198,10 @@
     check('at xhigh it reads “… extra high”, the earlier one gone with its line',xhighWarn?.textContent==='Reminder: you are currently set to extra high'&&
       el('status').querySelectorAll('.m-think-warn').length===1&&phoneFixture.providers.at(-1).reasoning?.effort==='xhigh');
     check('at high, nothing',!(await thinkAt('high'))&&el('status').textContent.startsWith('Refined.'));
+    phoneFixture.store.set('refine_think_level','xhigh');
+    w.dispatchEvent(new w.StorageEvent('storage',{key:'refine_think_level',newValue:'xhigh'}));
+    checkThinking('another pane’s stored setting','orange');
+    el('thinking').value='high';el('thinking').dispatchEvent(new w.Event('change'));
     phoneFixture.cacheProbe={read:31744,write:1434};
     edit('  alpha bravo charlie one two three buildContext  \n');
     await click('refine',()=>!api.state.refineAbort&&box.value.startsWith('Use [ap:ABC123]'));
@@ -1888,6 +1897,19 @@
     const overlay=d.querySelector('.ra-overlay'),panel=overlay.querySelector('.ra-panel'),textBox=overlay.querySelector('.ra-text');
     const blocks=()=>[...overlay.querySelectorAll('.ra-chunk')],stateText=()=>overlay.querySelector('.ra-state').textContent,audio=()=>ra.audios[0],idx=()=>w.opcReadAloud.current.player.index;
     await raUntil(()=>blocks().length===5&&/^Playing part 1 of 5/.test(stateText()));
+    overlay.querySelector('.ra-gear').click();
+    const rewriteThinking=overlay.querySelector('.ra-set-thinking');
+    await raUntil(()=>!rewriteThinking.disabled&&rewriteThinking.options.length>1);
+    rewriteThinking.value='max';rewriteThinking.dispatchEvent(new w.Event('change'));
+    await raUntil(()=>speak.dataset.refineWarning==='red');
+    check('Read Aloud override repaints the speaker and Regenerate, not Play or the ordinary Refine button',
+      overlay.querySelector('.ra-regenerate').dataset.refineWarning==='red'&&!overlay.querySelector('.ra-play').dataset.refineWarning&&!el('refine').dataset.refineWarning);
+    el('thinking').value='xhigh';el('thinking').dispatchEvent(new w.Event('change'));
+    check('changing global Refine does not overrule Read Aloud’s independent max',speak.dataset.refineWarning==='red'&&el('refine').dataset.refineWarning==='orange');
+    rewriteThinking.value='';rewriteThinking.dispatchEvent(new w.Event('change'));
+    await raUntil(()=>speak.dataset.refineWarning==='orange');
+    check('Same as Refine inherits the live xhigh level',overlay.querySelector('.ra-regenerate').dataset.refineWarning==='orange');
+    el('thinking').value='medium';el('thinking').dispatchEvent(new w.Event('change'));overlay.querySelector('.ra-gear').click();
     const visible=d.documentElement.clientWidth;
     check('Read Aloud on the phone: the sheet fills the visible narrow viewport with no sideways overflow',
       Math.abs(panel.getBoundingClientRect().width-visible)<=1&&panel.getBoundingClientRect().right<=visible+1&&

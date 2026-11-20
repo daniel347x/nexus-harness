@@ -2736,6 +2736,11 @@ xhigh or max adds a small red line beneath its completion status, *Reminder: you
 high*), on the desktop and the phone alike (`opcRefineCore.thinkingReminder`); the next status replaces it, and high or
 lower adds nothing.
 
+Before you click, Refine controls glow orange at **xhigh** and with a heavier red ring at **max**. High and below
+look as before. This also covers After ---, the Send/Save/Blocks chains and session-start boxes. The note and
+block writer buttons use the writer's own level, Read Aloud uses its rewrite setting (Same as Refine by default),
+and Refine & Blocks shows the higher level of its two calls. The warning never stops or delays a click.
+
 **Anthropic direct now requests `stream: true` internally**, including older Claude models. SSE is buffered in
 memory, **never streamed into the box or result clipboard**. Only a completed message with closed content blocks,
 final `stop_reason=end_turn`, cumulative usage, terminal `message_stop`, and clean stream end can replace input.

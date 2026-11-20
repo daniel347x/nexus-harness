@@ -3169,6 +3169,7 @@ window.opcHelpContent = {
     glossary: [
       {title: 'Editing in the Manager App', terms: [
         {term: 'After ---', text: 'Type `---` or three dots (`...`, or `…` if your iPhone converts them) on a line by themselves. Refine cleans only the text after the last such line outside code fences. A selection takes priority; without either, Refine cleans the whole box. The same rule applies when you choose After ---, then Send or Save.'},
+        {term: 'Refine thinking warning', text: 'Orange glow means xhigh; a thick red glow means max. High and below look the same as before. The warning is on the button before you click. The note writer and Read Aloud use their own thinking settings; Refine & Blocks shows the higher of its two levels. Nothing is blocked.'},
       ]},
       {title: 'Where answers live', terms: [
         {term: 'Anchor Point', also: ['AP', 'Anchor Points', 'handle'], text: 'A Workflowy node with a handle you can cite, `[ap:XXXXXX]`. Results are written into Anchor Points, so a result is found again by its handle. Often written AP.'},

@@ -134,6 +134,10 @@
     check('Refine with no key says plainly that it is not set up and where the key goes; nothing changes, no call',calls.length===0&&box().value==='um so this is the note'&&
       /Refine isn’t set up on this device yet: enter your Refine key in Chat → Refine setup/.test(status())&&$('.opc-note-status').dataset.error==='true');
     localStorage.setItem('refine_provider','anthropic');localStorage.setItem('refine_anthropic_api_key','sk-test');localStorage.setItem('refine_think_level','max');
+    dispatchEvent(new StorageEvent('storage',{key:'refine_think_level',newValue:'max'}));
+    check('the note’s Refine and Save chains glow red as soon as the global setting changes',
+      ['.opc-note-refine','.opc-note-after','.opc-note-ras','.opc-note-ras-refine','.opc-note-ras-break'].every(s=>$(s).dataset.refineWarning==='red')&&
+      !$('.opc-note-save').dataset.refineWarning&&!$('.opc-note-cancel').dataset.refineWarning);
     // The buttons never take the box's focus (the text box's guard: the iOS keyboard and the selection stay).
     check('Refine, After --- and Save presses keep the box\'s focus (their pointerdown is held)',press($('.opc-note-refine'))&&press($('.opc-note-after'))&&press($('.opc-note-save')));
     // ---- the whole note
@@ -548,6 +552,13 @@
         wide[0].width>=Math.min(1500,innerWidth-40)&&wide[0].height>=innerHeight*.9&&wide[1].right<=wide[2].left&&wide[1].width>wide[2].width&&wide[1].height>=wide[0].height*.9);
       check('the view scrolls, and scrolling it moves nothing else',(scroller().scrollTop=200,scroller().scrollHeight>scroller().clientHeight&&scroller().scrollTop===200&&document.activeElement===box()&&box().selectionStart===box().value.length));
       check('every window control is still there, the box focused',['.opc-note-write','.opc-note-refine','.opc-note-after','.opc-note-cancel','.opc-note-ras','.opc-note-save'].every(s=>!!$(s))&&document.activeElement===box());
+      const writerButtons=['.opc-note-write','.opc-note-write-full','.opc-note-ras-write-short','.opc-note-ras-write-full'];
+      check('the writer starts without a warning at its ordinary level',writerButtons.every(s=>!$(s).dataset.refineWarning));
+      const writerLevel=$('.opc-note-writer-thinking'), priorWriterLevel=writerLevel.value;
+      writerLevel.value='xhigh';writerLevel.dispatchEvent(new Event('change'));
+      check('the writer’s own xhigh immediately paints Short, Full and both writer saves, not ordinary Refine',
+        writerButtons.every(s=>$(s).dataset.refineWarning==='orange')&&!$('.opc-note-refine').dataset.refineWarning);
+      writerLevel.value=priorWriterLevel;writerLevel.dispatchEvent(new Event('change'));
       check('handles in it stay plain text: no tap there opens View under the window',view().matches('[data-opc-no-handles]'));
       box().blur();shown().click();
       check('desktop: a plain click in the message hands the focus back to the box',document.activeElement===box());

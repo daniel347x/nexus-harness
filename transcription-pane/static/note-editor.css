@@ -3,6 +3,14 @@
    screen, on the same --m-viewport-top / --m-viewport-height m.js keeps above the keyboard for the ★ sheet and the
    maximized text box, so the box and its buttons stay above the keyboard while it is up. The reply view wears the same
    layer and panel; a window on a message shows it (.opc-msg, below). */
+/* All Refine surfaces load this sheet, including the desktop conversation frame.
+   The inset stays visible in clipped menus; the glow takes no layout space and leaves focus outlines alone. */
+[data-refine-warning="orange"] {
+  box-shadow: inset 0 0 0 2px #ff982e, inset 0 0 7px #ff982e80, 0 0 8px #ff861ad9 !important;
+}
+[data-refine-warning="red"] {
+  box-shadow: inset 0 0 0 4px #ff4d56, inset 0 0 11px #ff334caa, 0 0 12px 2px #ff253ed9 !important;
+}
 body.opc-note-open { overflow: hidden; }
 .opc-note-editor { position: fixed; inset: 0; z-index: 92; display: flex; align-items: flex-start; justify-content: center; padding: 5vh 24px 24px;
   background: rgba(0,0,0,.55); color: var(--text, #e4e8ef); font: 15px/1.45 system-ui, -apple-system, sans-serif; }

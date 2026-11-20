@@ -135,6 +135,17 @@
 
     // ＋ with Programs hidden: the real box, the same section.
     await press(plus);await until(()=>opened(newForm)&&he('claude-new-name').value,'the box');
+    const thinking=d.getElementById('think-select');
+    const expectWarning=(color)=>['manager','sub'].every(which=>{
+      const btn=part=>he('claude-new-'+which+'-'+part);
+      return ['refine','after','ras','ras-refine','ras-break'].every(part=>btn(part).dataset.refineWarning===color)&&!btn('more').dataset.refineWarning;
+    });
+    thinking.value='xhigh';thinking.dispatchEvent(new w.Event('change'));
+    record('the desktop thinking control immediately paints both framed session-start boxes, not their More buttons',expectWarning('orange'));
+    thinking.value='max';thinking.dispatchEvent(new w.Event('change'));
+    record('both framed boxes follow max live',expectWarning('red'));
+    thinking.value='medium';thinking.dispatchEvent(new w.Event('change'));
+    record('both framed boxes clear at medium',expectWarning(undefined));
     const inBox=id=>box.contains(he(id));
     record('＋ with Programs hidden opens the real form under the row, Programs still hidden',!seen(hd.querySelector('main > aside'))&&hd.documentElement.classList.contains('hide-sidebar')&&
       he('claude-new-name').value==='Manager-Session-248'&&['claude-new-model','claude-new-effort','manager-new-runtime','claude-new-opening','claude-new-launch','claude-new-cancel','claude-first-messages'].every(inBox));

@@ -50,6 +50,7 @@
     setItem: (key, value) => { store()?.setItem(key, value); },
     removeItem: (key) => { try { store()?.removeItem(key); } catch (_) {} },
   };
+  function ownThinking() { return opcRefineResolver.thinkingFor(resolverStorage).thinking; }
   function part(p) { return opcRefineResolver.readPart(resolverStorage, p).text; }
   function parts() { return Object.fromEntries(READ_ALOUD_PARTS.map(p => [p.id, part(p)])); }
   function substitute(text, map) { let out = text; for (const k in map) out = out.split(k).join(map[k]); return out; }
@@ -92,6 +93,59 @@
     try { const got = await api('GET', '/api/read-aloud/settings'); return got && got.rewrite && (got.rewrite.provider || got.rewrite.thinking) ? got.rewrite : null; }
     catch (_) { return null; }
   }
+  const chosenThinking = (thinking, choice) => opcRefineCore.THINK_LEVELS.includes(choice?.thinking) ? choice.thinking : thinking;
+  // Display only: share one early settings read across all the listening buttons in
+  // this page. Actual rewrites still read the server choice when they start.
+  const rewriteButtons = new WeakMap();
+  let warningReady = false, warningRead = null, warningChoice = null, warningRevision = 0, warningChannel;
+  function paintRewriteWarning(button) {
+    const read = rewriteButtons.get(button);
+    opcRefineCore.thinkingWarning(warningReady && read ? chosenThinking(null, warningChoice) ?? read() : '', button);
+  }
+  function paintRewriteWarnings() {
+    const doc = current?.doc || globalThis.document;
+    for (const button of doc?.querySelectorAll?.('[data-ra-rewrite]') || []) paintRewriteWarning(button);
+  }
+  function observeRewriteWarning(choice) {
+    warningRevision++;
+    warningReady = true; warningChoice = choice;
+    paintRewriteWarnings();
+  }
+  function refreshRewriteWarnings() {
+    if (warningRead) return;
+    const revision = warningRevision;
+    warningRead = rewriteChoice().then(choice => {
+      if (revision === warningRevision) observeRewriteWarning(choice);
+    }).finally(() => { warningRead = null; });
+  }
+  function rewriteUpdates() {
+    if (warningChannel !== undefined) return warningChannel;
+    try { warningChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('opc-read-aloud-rewrite') : null; }
+    catch (_) { warningChannel = null; }
+    if (warningChannel) warningChannel.onmessage = event => observeRewriteWarning({ thinking: event.data });
+    return warningChannel;
+  }
+  let watchingWarnings = false;
+  // @beacon[
+  //   id=opc-pane@warnReadAloudRewrite,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Registers a listening control that can start a rewrite. One early settings read per pane gives the server override or the host's Same as Refine level; a confirmed save and changes to the inherited level repaint registered controls without holding any click. The actual rewrite still reads its own settings.,
+  // ]
+  function warnRewrite(button, read = ownThinking) {
+    if (!button?.dataset) return;
+    if (read) { rewriteButtons.set(button, read); button.dataset.raRewrite = ''; }
+    else { rewriteButtons.delete(button); delete button.dataset.raRewrite; }
+    paintRewriteWarning(button);
+    if (!read || watchingWarnings) return;
+    watchingWarnings = true;
+    rewriteUpdates();
+    opcRefineCore.watchThinkingWarning(paintRewriteWarnings);
+    globalThis.document?.addEventListener?.('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refreshRewriteWarnings();
+    });
+    if (!warningReady) refreshRewriteWarnings();
+  }
   function withChoice(s, choice) {
     if (!choice) return s;
     let out = s;
@@ -101,7 +155,8 @@
         out = { ...out, provider: p, model, apiKey: (setting('refine_' + p + '_api_key', '') || '').trim(), outputTokens: null, readAloudModel: true };
     }
     // The level is Refine's own scale; refine-core maps it per provider exactly as it does for Refine.
-    if (opcRefineCore.THINK_LEVELS.includes(choice.thinking)) out = { ...out, thinking: choice.thinking, readAloudThinking: true };
+    const thinking = chosenThinking(null, choice);
+    if (thinking !== null) out = { ...out, thinking, readAloudThinking: true };
     return out;
   }
 
@@ -834,7 +889,7 @@
   //   id=opc-pane@readAloudSettingsPanel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice; default-on origin-local spoken lead-ins, spoken at the current playback speed; the switch is separate from the local rate and default-off Auto-play. Speech off releases only optional cue speech, not the visual countdown or mark opt-in. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
+  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice. A confirmed rewrite thinking save repaints the pre-click warning, including other panes. Default-on origin-local spoken lead-ins use the current playback speed; the switch is separate from local rate and default-off Auto-play. Speech off releases only optional cue speech, not the visual countdown or mark opt-in. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     const win = doc.defaultView || globalThis;
@@ -916,8 +971,21 @@
       catch (e) { say(e.message || String(e), 'error'); return null; }
       finally { busy = false; paint(); }
     }
-    const save = (payload, what) => call('POST', '/api/read-aloud/settings', payload, got => { view = got; say(what + ' saved', 'ok'); });
-    function load() { return call('GET', '/api/read-aloud/settings', null, got => { view = got; if (!got.configured && got.error) say(got.error); }); }
+    const save = (payload, what) => call('POST', '/api/read-aloud/settings', payload, got => {
+      view = got; say(what + ' saved', 'ok');
+      if (Object.hasOwn(payload, 'rewriteThinking')) {
+        observeRewriteWarning(got.rewrite);
+        rewriteUpdates()?.postMessage(got.rewrite?.thinking ?? null);
+      }
+    });
+    function load() {
+      const revision = warningRevision;
+      return call('GET', '/api/read-aloud/settings', null, got => {
+        view = got;
+        if (revision === warningRevision) observeRewriteWarning(got.rewrite);
+        if (!got.configured && got.error) say(got.error);
+      });
+    }
     rewriteSel.onchange = () => {
       const [p, m] = rewriteSel.value.split('|');
       if (!p) return void save({ rewriteProvider: '' }, 'Rewrite model (Same as Refine)');
@@ -968,7 +1036,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The synchronous unlocked sheet: normalized playlists and append-only saved-heading Contents; A4 fixed plans/oversized-native admission keep cache keys separate from captured native context/outer rounds. One bounded future reading and same-element cues extend show/grow/start; speech-only changes preserve visual countdown/mark intent, user transport supersedes navigation, and internal sections never mark. U58 full words/Copy/generation/failure and selection remain intact.,
+  //   comment=The synchronous unlocked sheet: normalized playlists and append-only saved-heading Contents; A4 fixed plans/oversized-native admission keep cache keys separate from captured native context/outer rounds. One bounded future reading and same-element cues extend show/grow/start; speech-only changes preserve visual countdown/mark intent, user transport supersedes navigation, and internal sections never mark. Controls that can start a rewrite show the rewrite thinking warning; ordinary playback does not. U58 full words/Copy/generation/failure and selection remain intact.,
   // ]
   // The optional playlist is the only new public adapter. Legacy next is normalized once; internal section state
   // is display/playback-only and never impersonates its captured native outer round. prepared is private handover state.
@@ -1053,6 +1121,8 @@
 
     const view = { spec, doc, audio, overlay, item: null, config: null, player: null, generation: 0, startedAt: Date.now(), readyAt: null,
       rate: 1.35, dragging: false, job: null, detach: null, closed: false, playlist: outer, plan: null, section: null, contents: [] };
+    const rewriteThinking = () => settingsFor(view.spec).thinking;
+    for (const button of [regen, bare, retry]) warnRewrite(button, rewriteThinking);
     let lead = null, leadController = null, waitingLead = null, sectionStates = [], sectionNodes = [];
     let textTouched = false;
     const selection = () => !!(win.getSelection && String(win.getSelection()));
@@ -1080,6 +1150,8 @@
     };
     view.paint = () => {
       const p = view.player, planned = !!view.plan?.sections.length;
+      for (const button of [play, restart]) warnRewrite(button, !p && planned ? rewriteThinking : null);
+      warnRewrite(contentsStart, planned ? rewriteThinking : null);
       play.disabled = !p && !planned; restart.disabled = !p && !planned; back.disabled = !p; forward.disabled = !p; seek.disabled = !p;
       play.textContent = p && p.playing ? '⏸' : '▶'; play.setAttribute('aria-label', p && p.playing ? 'Pause' : 'Play');
       if (!p) { time.textContent = '0:00 / 0:00'; return; }
@@ -1201,7 +1273,7 @@
     //   id=opc-pane@readAloudAdmit,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Consumes A4's returned fixed plan once for generic documents or uncached/regenerated oversized native sources; publishes Contents before titled without rewriting every section. Keys/offsets/text remain A4's; label-only updates are fenced to this live plan. Ordered internal sections retain captured native context and distinct outer-round commands; only the first section's lead-in says the outer reading's unread-below count (navigation facts, else its own round's); indivisible exceptions never readmit.,
+    //   comment=Consumes A4's returned fixed plan once for generic documents or uncached/regenerated oversized native sources; publishes Contents before titled without rewriting every section. Keys/offsets/text remain A4's; label-only updates are fenced to this live plan. The section buttons show the rewrite thinking warning. Ordered internal sections retain captured native context and distinct outer-round commands; only the first section's lead-in says the outer reading's unread-below count (navigation facts, else its own round's); indivisible exceptions never readmit.,
     // ]
     async function admit(target, generation) {
       setState('Preparing document Contents…');
@@ -1214,6 +1286,7 @@
         const node = element(doc, 'button', null, 'ra-section-row', { type: 'button', 'data-section': String(section.index) });
         const title = element(doc, 'strong'), detail = element(doc, 'span'); node.append(title, detail);
         node.onclick = () => { if (!selection()) { closeContents(); selectSection(section.index); } };
+        warnRewrite(node, rewriteThinking);
         sectionEntries.append(node); sectionNodes.push({ node, title, detail });
       }
       view.playlist = { kind: 'sections',
@@ -1344,6 +1417,8 @@
       const internal = view.plan ? playlistState(view.playlist) : null;
       sectionRow.hidden = !internal || internal.count < 2;
       sectionPrevious.disabled = nextBusy || !internal?.previous; sectionNext.disabled = nextBusy || !internal?.next;
+      for (const button of [previous, skipNext, sectionPrevious, sectionNext]) warnRewrite(button, !button.disabled && !button.hidden ? rewriteThinking : null);
+      warnRewrite(readNext, !readNext.hidden && !readNext.disabled && now?.next ? rewriteThinking : null);
       prepareAhead(playlistState(preparationOwner()));
       const on = autoOn(), says = 'Auto-play next: ' + (on ? 'On' : 'Off');
       if (autoToggle.textContent !== says) { autoToggle.textContent = says; autoToggle.setAttribute('aria-pressed', String(on)); }
@@ -1571,7 +1646,7 @@
 
   function close() { const view = current; current = null; if (view) view.dispose(); }
 
-  globalThis.opcReadAloud = Object.freeze({ open, close, request, parts, rewrite, prepare, ownSettings, itemKey, sha256, createPlayer,
-    settingsPanel, mountSettings, refineModels, withChoice, splitPasses, continueHeadings, PASSES,
+  globalThis.opcReadAloud = Object.freeze({ open, close, request, parts, rewrite, prepare, ownSettings, ownThinking, itemKey, sha256, createPlayer,
+    settingsPanel, mountSettings, refineModels, withChoice, warnRewrite, splitPasses, continueHeadings, PASSES,
     get current() { return current; }, get jobs() { return jobs; } });
 })();

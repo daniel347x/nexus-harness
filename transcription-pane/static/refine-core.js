@@ -37,6 +37,33 @@
   // setting is not left on by mistake; high and below say nothing.
   const COSTLY_THINKING = Object.freeze({ xhigh: 'extra high', max: 'max' });
   function thinkingReminder(level) { return Object.hasOwn(COSTLY_THINKING, level) ? 'Reminder: you are currently set to ' + COSTLY_THINKING[level] : ''; }
+  // @beacon[
+  //   id=opc-pane@thinkingWarning,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Pre-click Refine warning shared by the composer, session-start boxes, notes, replies and Read Aloud. Projects the caller's resolved level to orange at xhigh, heavier red at max, and no marker otherwise. Only draws; never gates a call and does not change the completion reminder.,
+  // ]
+  function thinkingWarning(level, ...buttons) {
+    const color = level === 'xhigh' ? 'orange' : level === 'max' ? 'red' : '';
+    for (const button of buttons) {
+      if (!button?.dataset) continue;
+      if (color) button.dataset.refineWarning = color;
+      else delete button.dataset.refineWarning;
+    }
+    return color;
+  }
+  // Storage events cover other tabs and frames, not the writer's own window. A local
+  // signal also covers per-page settings if browser storage cannot be written.
+  const THINKING_CHANGE = 'opc-refine-thinking-change';
+  function thinkingChanged(win = globalThis) { win?.dispatchEvent?.(new Event(THINKING_CHANGE)); }
+  function watchThinkingWarning(paint) {
+    globalThis.addEventListener?.(THINKING_CHANGE, paint);
+    globalThis.addEventListener?.('pageshow', paint);
+    globalThis.addEventListener?.('storage', e => {
+      const settings = globalThis.opcRefineResolver;
+      if (e.key === null || e.key === settings?.KEYS?.think || e.key === settings?.WRITER_KEYS?.thinking) paint();
+    });
+  }
   function thinkClampFor(model, level) {
     const m = String(model || '').toLowerCase();
     if (/qwen/.test(m)) return level === 'high' ? 'xhigh' : level;
@@ -506,6 +533,6 @@
   }
 
   globalThis.opcRefineCore = Object.freeze({ buildRequest, noteContext, replyContext, passage, callOnce, callWithRetry,
-    refineOutputPolicy, thinkClampFor, THINK_LEVELS, thinkingReminder, responseText, incompleteResponse,
+    refineOutputPolicy, thinkClampFor, THINK_LEVELS, thinkingReminder, thinkingWarning, thinkingChanged, watchThinkingWarning, responseText, incompleteResponse,
     readAnthropicStream, estimateAnthropicCost, cacheSummary });
 })();

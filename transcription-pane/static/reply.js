@@ -981,6 +981,22 @@
     view.holdStop.hidden = !refining && !writing; view.holdStop.textContent = refining ? 'Cancel' : 'Stop Claude';
     view.holdStop.title = refining ? TIPS.holding.cancel : held.writeOnly ? TIPS.holding.writerStop : TIPS.holding.stop;
   }
+  function paintThinkingWarning() {
+    if (!view) return;
+    const r = view.reply, target = shownTarget(r), job = jobs.get(targetId(r, target)), writing = writers.has(r.key);
+    const sends = target !== r.instruction && target !== r.holding;
+    const E = engine(), core = opcRefineCore, level = E.refineSettings().thinking;
+    const writer = sends || writing ? '' : E.writerSettings().thinking;
+    // RA&B first refines, then calls the writer if it applied. Warn for the costlier stage.
+    const blocks = core.THINK_LEVELS.indexOf(writer) > core.THINK_LEVELS.indexOf(level) ? writer : level;
+    core.thinkingWarning(job?.mode === 'whole' ? '' : level, view.refine);
+    core.thinkingWarning(job?.mode === 'break' ? '' : level, view.after);
+    core.thinkingWarning((sends ? view.chain : jobs.has('i:' + r.key)) ? '' : sends ? level : blocks, view.chainButton);
+    core.thinkingWarning(level, ...view.rasChoices);
+    core.thinkingWarning(blocks, ...view.rabChoices, ...view.rabSends);
+    core.thinkingWarning(writer, view.go, view.full);
+  }
+  globalThis.opcRefineCore?.watchThinkingWarning(paintThinkingWarning);
   function paint() {
     if (!view) return;
     const r = view.reply, target = shownTarget(r), holding = target === r.holding, pill = target === r.instruction || holding ? null : target, job = jobs.get(targetId(r, target)), writing = writers.has(r.key), sheet = !!view.picker;
@@ -1032,6 +1048,7 @@
     view.more.disabled = !pill || writing || sheet;
     // The holding box has no buttons under it: its only control is the stub's Cancel (or Stop Claude), and every shortcut waits.
     view.actions.hidden = holding;
+    paintThinkingWarning();
     paintHold(r, writing, sheet);
     if (view.help && view.help.dataset.step !== stepOf(r)) closeHelp();
   }

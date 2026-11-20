@@ -1312,6 +1312,10 @@ function getProvider() { return refineResolved().provider; }
 function getModels(p) { return opcRefineResolver.catalogueFor(settingsStorage, p).catalogue; }
 function getModel(p) { return opcRefineResolver.modelFor(settingsStorage, p).model; }
 function getThink() { return opcRefineResolver.thinkingFor(settingsStorage).thinking; }
+function paintComposerWarning(level = getThink()) {
+  opcRefineCore.thinkingWarning(level, $('refine-btn'), $('ras-refine'), $('ras-break'));
+  opcRefineCore.thinkingWarning(state.refineAbort ? '' : level, $('refine-send-btn'));
+}
 // The higher levels think longer before the first word: give them a longer initial Refine deadline (+30s still adds).
 function refineDeadlineMs(level = getThink()) { return { xhigh: 240000, max: 360000 }[level] || 120000; }
 function refineOutputPolicy(p, model) {
@@ -1440,6 +1444,7 @@ function showRefineRunning(ctrl) {
     + '<button id="plus30-btn" class="btn btn-quiet">+30s</button>';
   $('cancel-btn').onclick = () => { ctrl.reason_ = 'user'; ctrl.abort(); };
   $('plus30-btn').onclick = () => { if (ctrl.end) ctrl.end += 30000; state.refineTimeoutEnd += 30000; };
+  paintComposerWarning();
   const tick = setInterval(() => {
     const el = $('countdown'), end = ctrl.end ?? state.refineTimeoutEnd;
     if (!el || !end || (ctrl.end && state.refineAbort !== ctrl)) return clearInterval(tick);
@@ -1459,6 +1464,7 @@ function restoreRefineButton(label) {
   $('refine-slot').innerHTML = '<button id="refine-btn" class="btn btn-refine">' + (label || '✨ Refine') + '</button>';
   const b = $('refine-btn');
   b.onclick = refine;
+  paintComposerWarning();
   if (label) { b.disabled = true; setTimeout(() => { b.innerHTML = '✨ Refine'; renderTarget(); }, 2000); }
 }
 
@@ -2297,6 +2303,15 @@ function setAddedMenu(which, open = null) {
 }
 // Its buttons follow its own run, as the main box's do: the pressed Refine or After --- reads Cancel, RA&S reads Cancel
 // while its chain refines, and otherwise RA&S shares the form's launch hold (renderNewManager) exactly as Send's.
+function paintAddedWarning(which, level = getThink()) {
+  const run = addedRuns.get(which);
+  if (!addedNode(which, 'added')) return;
+  const warn = (part, cancelling) => opcRefineCore.thinkingWarning(cancelling ? '' : level, addedNode(which, part));
+  warn('refine', run && !run.chained && run.mode === 'refine');
+  warn('after', run && !run.chained && run.mode === 'break');
+  warn('ras', run?.chained);
+  opcRefineCore.thinkingWarning(level, addedNode(which, 'ras-refine'), addedNode(which, 'ras-break'));
+}
 function paintAdded(which) {
   if (!addedNode(which, 'added')) return;
   const run = addedRuns.get(which), alt = addedAlt.get(which), held = !!nm(ADDED[which].send)?.disabled;
@@ -2310,6 +2325,7 @@ function paintAdded(which) {
   const undo = addedNode(which, 'undo');
   if (undo) { undo.hidden = !alt; undo.textContent = alt?.kind === 'refined' ? '✨ Use Refine result' : '↶ Undo Refine'; undo.disabled = !!run; }
   if (run) setAddedMenu(which);
+  paintAddedWarning(which);
 }
 // The billed call's cost onto the editor's grand total and its words for the status line (note-editor.js spent, shared with
 // the note windows and Reply); without that module, the total alone.
@@ -3530,7 +3546,19 @@ const EXPORT_SNIPPET = "(()=>{const o=Object.fromEntries(Object.keys(localStorag
 function wireSettings() {
   $('provider-select').onchange = (e) => { ls.set(K.provider, e.target.value); renderModelSelect(); };
   $('model-select').onchange = (e) => { ls.set(K.model[getProvider()], e.target.value); renderOutputSettings(); };
-  $('think-select').onchange = (e) => ls.set(K.think, e.target.value);
+  const paintThinking = () => {
+    const level = getThink();
+    $('think-select').value = level;
+    paintComposerWarning(level);
+    for (const which of Object.keys(ADDED)) paintAddedWarning(which, level);
+  };
+  opcRefineCore.watchThinkingWarning(paintThinking);
+  const thinkingChanged = () => {
+    opcRefineCore.thinkingChanged();
+    try { opcRefineCore.thinkingChanged($('claude-sessions-frame')?.contentWindow || null); }
+    catch (_) { /* no same-origin frame */ }
+  };
+  $('think-select').onchange = (e) => { ls.set(K.think, e.target.value); thinkingChanged(); };
   $('model-add').onclick = () => {
     const p = getProvider(); const m = (prompt('Model id for ' + PROVIDERS[p].label + ':') || '').trim();
     if (!m) return; const list = getModels(p); if (!list.includes(m)) list.unshift(m);
@@ -3590,8 +3618,10 @@ function wireSettings() {
     $('import-text').value = '';
     if ($('history-mode')) $('history-mode').value = refineHistoryMode();
     renderModelSelect(); renderPart();
+    thinkingChanged();
   };
   renderModelSelect();
+  paintThinking();
 }
 
 // ---------------------------------------------------------------- wiring

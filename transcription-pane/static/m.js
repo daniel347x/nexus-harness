@@ -145,7 +145,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function saveSetting(key, value) {
     state.config.set(key,value);
-    try { write(key,value); return true; }
+    try {
+      write(key,value);
+      // A successful thinking write is shared with other panes; only a failed write
+      // needs the page-local overlay (which the actual Refine also reads).
+      if (key === opcRefineResolver.KEYS.think) state.config.delete(key);
+      return true;
+    }
     catch (e) { notice('Setting is only on this page: '+e.message,true,'setup-status'); return false; }
   }
   // The one resolver's storage adapter for this page (refine-settings.js): reads honour the
@@ -213,11 +219,19 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // The Refine buttons show the active draft's own Refine: Cancel only where that draft's Refine runs.
   const REFINE_LABELS={refine:'Refine','refine-break':'After ---','refine-send':'RA&S'};
+  function paintComposerWarning(level=opcRefineResolver.thinkingFor(resolverStorage).thinking) {
+    for (const id of Object.keys(REFINE_LABELS)) {
+      const button=$(id);
+      const cancel=id === 'refine-send' ? state.refineAbort : button?.dataset.busy === 'true';
+      opcRefineCore.thinkingWarning(cancel ? '' : level,button);
+    }
+    opcRefineCore.thinkingWarning(level,$('ras-refine'),$('ras-break'));
+  }
   function syncRefine() {
     const job=jobs.get(drafts ? drafts.activeId() : null);
     state.refineAbort=job?.controller || null;
     for (const [id,text] of Object.entries(REFINE_LABELS)) { const b=$(id); b.textContent=job?.button === id ? 'Cancel' : text; b.dataset.busy=String(job?.button === id); }
-    markBreakButton(); paintDraftBox(); renderOlder();
+    paintComposerWarning(); markBreakButton(); paintDraftBox(); renderOlder();
   }
   // @beacon[
   //   id=opc-pane@phoneSwitchDraft,
@@ -1778,7 +1792,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneMakeRow,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One phone message row: its head (role, time, 📝 add a note, ☆ star, ● read, ↩ reply: phoneReply, 🔊 read aloud, ⧉ copy), the message's note line under it and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything; the 📝 just before it (item-stars.js noteButton) shows only while the message is starred with no note yet and opens the Edit Note window in one tap; the ● after it shows only on a Manager conversation's finished reply (paintRead: ● red unread, ○ dim read, one tap toggling its round), sized like the ☆ so the head never grows, its twin made here for the reply's bottom right (placeReadEnd); the ↩ after it has its own twin there too, an assistant message's ↩ at the end of the reply, just left of the ● or alone where that round has no circle (row.replyEnd, the head's own phoneReply, gold while a reply waits: paintReply); the note line (item-stars.js noteLine) shows only while that star has a note, starred or retained, its ✎ opening the Edit Note window (applyEvents repaints all three with the row),
+  //   comment=One phone message row: its head (role, time, 📝 add a note, ☆ star, ● read, ↩ reply: phoneReply, 🔊 read aloud with its rewrite thinking warning, ⧉ copy), the message's note line under it and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything; the 📝 just before it (item-stars.js noteButton) shows only while the message is starred with no note yet and opens the Edit Note window in one tap; the ● after it shows only on a Manager conversation's finished reply (paintRead: ● red unread, ○ dim read, one tap toggling its round), sized like the ☆ so the head never grows, its twin made here for the reply's bottom right (placeReadEnd); the ↩ after it has its own twin there too, an assistant message's ↩ at the end of the reply, just left of the ● or alone where that round has no circle (row.replyEnd, the head's own phoneReply, gold while a reply waits: paintReply); the note line (item-stars.js noteLine) shows only while that star has a note, starred or retained, its ✎ opening the Edit Note window (applyEvents repaints all three with the row),
   // ]
   function makeRow(chat, key) {
     const row={key,node:element('article',undefined,'m-row'),head:element('div',undefined,'m-head'),role:element('span',undefined,'m-role'),
@@ -1786,6 +1800,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     row.speak=element('button','🔊','m-speak'); row.speak.type='button';
     row.speak.title='Read this message aloud (rewritten for listening; a second tap replays it)'; row.speak.setAttribute('aria-label','Read this message aloud');
     row.speak.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); phoneReadAloud(chat,row.event); });
+    globalThis.opcReadAloud?.warnRewrite(row.speak, readAloudThinking);
     // ☆ this message: the stamped star (none while it streams), one tap; 📝 just before it while the message is starred
     // with no note yet (one tap to the Edit Note window), so the ☆ never moves.
     const noteHint=()=>({kind:'message',role:row.event?.kind === 'user' ? 'user' : 'assistant',text:prose(row.event || {}) && !row.event.partial ? row.event.text : ''});
@@ -3227,6 +3242,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // Thin delegates to the one resolver (refine-settings.js): the names and return shapes
   // stay, so U11's passage (refineContext/phoneRefine and its own reads) needs no edit.
   function phoneResolved() { return opcRefineResolver.resolveRefineSettings(resolverStorage, 'm'); }
+  function readAloudThinking() { return opcRefineResolver.thinkingFor(resolverStorage).thinking; }
   function shapedParts(resolved) {
     const p=resolved.parts;
     return {system:p.system, context:p.context, transcription:p.transcription, finalfence:p.finalfence};
@@ -3239,9 +3255,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const resolved = opcRefineResolver.resolveRefineSettings(resolverStorage, 'm').parts;
     return {system:resolved.system, context:resolved.context, transcription:resolved.transcription, finalfence:resolved.finalfence};
   }
+  function paintThinking() {
+    const level=opcRefineResolver.thinkingFor(resolverStorage).thinking;
+    $('thinking').value=level;
+    paintComposerWarning(level);
+    for (const which of Object.keys(ADDED)) paintAddedWarning(which,level);
+  }
   function showSetup() {
     const p=provider(); $('provider').value=p; $('model').value=model(p); $('key').value=setting('refine_'+p+'_api_key','');
-    $('thinking').value=opcRefineResolver.thinkingFor(resolverStorage).thinking;
+    paintThinking();
     $('no-context').checked=noContext();
   }
   function importSettings() {
@@ -3250,6 +3272,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (!data || Array.isArray(data) || typeof data !== 'object') throw new Error('Paste a settings JSON object');
       const result=opcRefineResolver.importCompatible(resolverStorage,data);  // one codec; the deprecated dictionary is quietly ignored
       showSetup(); $('import').value='';
+      opcRefineCore.thinkingChanged();
       notice('Imported '+result.imported+' Refine settings.'
         +(result.ignored.length ? ' The deprecated protected-terms list is no longer used; it was ignored.' : '')
         +(result.stored ? '' : ' Browser storage failed; some settings are only on this page.'),!result.stored,'setup-status');
@@ -4677,6 +4700,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // Its buttons follow its own run, as the text box's do: the pressed Refine or After --- reads Cancel, RA&S reads Cancel while
   // its chain refines, and otherwise RA&S shares the form's Start/Send hold (renderNewManager).
+  function paintAddedWarning(which,level=opcRefineResolver.thinkingFor(resolverStorage).thinking) {
+    const run=addedRuns.get(which);
+    if (!$(which+'-added')) return;
+    const warn=(part,cancelling)=>opcRefineCore.thinkingWarning(cancelling ? '' : level,$(which+'-'+part));
+    warn('refine',run && !run.chained && run.mode === 'refine');
+    warn('after',run && !run.chained && run.mode === 'break');
+    warn('ras',run?.chained);
+    opcRefineCore.thinkingWarning(level,$(which+'-ras-refine'),$(which+'-ras-break'));
+  }
   function paintAdded(which) {
     if (!$(which+'-added')) return;
     const run=addedRuns.get(which), alt=addedAlt.get(which), held=!!$(ADDED[which].send)?.disabled;
@@ -4690,6 +4722,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const undo=$(which+'-undo');
     if (undo) { undo.hidden=!alt; text(undo,alt?.kind === 'refined' ? 'Use Refine result' : 'Undo Refine'); undo.disabled=!!run; }
     if (run) setAddedMenu(which);
+    paintAddedWarning(which);
   }
   // @beacon[
   //   id=opc-pane@phoneRefineAdded,
@@ -5981,7 +6014,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat with the one composer under every view. Restores drafts and pending controls; wires Refine and Send, item stars and notes, Reply, the conversation reader, the Rounds and notes pills, message gestures, the Manager and model controls, navigation, keyboard and thumb strip. Strip diagnostics start before the input handlers. Only the actual Programs frame may open a read-only session; Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat with the one composer under every view. Restores drafts and pending controls; wires Refine and Send (including live thinking warnings), item stars and notes, Reply, the conversation reader, the Rounds and notes pills, message gestures, the Manager and model controls, navigation, keyboard and thumb strip. Strip diagnostics start before the input handlers. Only the actual Programs frame may open a read-only session; Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -6127,7 +6160,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
     $('key').addEventListener('change',()=>saveSetting('refine_'+provider()+'_api_key',$('key').value.trim()));
     $('model').addEventListener('change',()=>saveSetting('refine_'+provider()+'_model',$('model').value.trim()));
-    $('thinking').addEventListener('change',()=>saveSetting('refine_think_level',$('thinking').value));
+    opcRefineCore.watchThinkingWarning(paintThinking);
+    $('thinking').addEventListener('change',()=>{saveSetting(opcRefineResolver.KEYS.think,$('thinking').value);opcRefineCore.thinkingChanged();});
     $('no-context').addEventListener('change',()=>{saveSetting(KEYS.noContext,$('no-context').checked ? 'true' : 'false');for (const job of jobs.values()) job.controller.abort();});
     $('import').addEventListener('change',importSettings);
     // Scrolling near either end of what is loaded reads the next batch that way (phonePage), on Dan's own scrolling only;
