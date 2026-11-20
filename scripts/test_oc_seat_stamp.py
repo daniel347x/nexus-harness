@@ -33,7 +33,17 @@ def runtime(monkeypatch):
     monkeypatch.setattr(oc_seat, "program_title_source", lambda s: (seen["name"], seen["note"], seen["ancestors"]))
     monkeypatch.setattr(oc_seat, "socket_name", lambda s: seen["name"])
     monkeypatch.setattr(oc_seat, "manual_role", lambda note: None)
-    monkeypatch.setattr(oc_seat, "Workflowy", lambda *a, **k: pytest.fail("a test reached Workflowy"))
+    class SocketNotes:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def read_note(self, socket):
+            return seen["name"], seen["note"]
+
+    monkeypatch.setattr(oc_seat, "Workflowy", SocketNotes)
     monkeypatch.setattr(oc_seat, "agent_model", lambda a: "openai/gpt-6.1-sol")
     monkeypatch.setattr(oc_seat, "agent_variant", lambda a: "xhigh")
     monkeypatch.setattr(oc_seat, "cast_agent", lambda a: None)

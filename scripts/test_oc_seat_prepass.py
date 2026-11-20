@@ -117,6 +117,9 @@ def native(monkeypatch):
     monkeypatch.setattr(S, "busy_seats_on_socket", lambda socket: (True, []))
     monkeypatch.setattr(S, "SocketRunNumber", lambda socket: None)
     monkeypatch.setattr(S, "socket_title", lambda socket, *a, **kw: socket)
+    def unreadable_socket():
+        raise OSError("Fixture socket unavailable")
+    monkeypatch.setattr(S, "Workflowy", unreadable_socket)
     monkeypatch.setattr(S, "conductor_of", lambda program: ("ses_current", 5))
     monkeypatch.setattr(S, "manager_session", lambda: "200")
     monkeypatch.setattr(S, "read_map", lambda: pytest.fail("ses must not read sb map"))

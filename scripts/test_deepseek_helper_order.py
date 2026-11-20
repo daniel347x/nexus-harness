@@ -43,7 +43,10 @@ def test_manager_fork_openings_try_subscription_pools_before_cash(runtime, forkl
     assert "exception for company-facing programs" in text and "Sample Swarm" in text
 
 
-def test_quick_program_fork_opening_uses_the_same_order():
+def test_quick_program_fork_opening_uses_the_same_order(monkeypatch):
+    def unavailable():
+        raise OSError("Socket unavailable")
+    monkeypatch.setattr(oc_seat, "Workflowy", unavailable)
     text = oc_seat.fork_prompt(sid="ses_child", socket="[ap:SOCKET]", program="[ap:PROG]", map_handles=[])
     assert_order(text.split("the helper default is", 1)[1])
     assert "Each step is for an outage or provider refusal only" in text

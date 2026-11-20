@@ -249,6 +249,25 @@ class LaunchOrder(unittest.TestCase):
 
 
 class Fork(unittest.TestCase):
+    def setUp(self):
+        self.body = "\n  Do the one assignment.  \n\n"
+        body = self.body
+
+        class SocketNotes:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                pass
+
+            async def read_note(self, handle):
+                assert handle == "[ap:JOB001]"
+                return "[name: not editable] Job", body
+
+        patcher = patch.object(oc_seat, "Workflowy", SocketNotes)
+        self.addCleanup(patcher.stop)
+        patcher.start()
+
     def test_boundary_is_the_first_message_after_the_latest_user_message(self):
         msgs = [{"type": "user", "id": "u1"}, {"type": "assistant", "id": "a1"}, {"type": "idle", "id": "i1"},
                 {"type": "user", "id": "u2"}, {"type": "assistant", "id": "a2"}, {"type": "assistant", "id": "a3"}]
@@ -265,6 +284,8 @@ class Fork(unittest.TestCase):
         with_map = oc_seat.fork_prompt(sid="ses_f", socket="[ap:JOB001]", program="[ap:ROOT01]", map_handles=["[ap:K8FSEV]"])
         self.assertTrue(with_map.startswith("You are no longer the Manager. You are a QUICK WORKER (session ses_f)"))
         self.assertIn("Your job is the note of [ap:JOB001]", with_map)
+        self.assertIn(f"--- your socket's note, as of your start ---\n{self.body}\n--- end of your socket's note ---\n"
+                      "Read it again only if you have reason to think it has changed.", with_map)
         self.assertIn("render the current Project Map [ap:K8FSEV] in full", with_map)
         self.assertIn("this piece's own `## Result` in the assigned output", with_map)
         self.assertNotIn("↪ Leg", with_map)
@@ -301,8 +322,11 @@ class ManagerFork(unittest.TestCase):
             oc_seat.fork_before(self.MSGS[:4], None, True)
 
     def test_restamp_without_a_program_still_carries_the_map(self):
-        p = oc_seat.fork_prompt(sid="ses_f", socket="[ap:JOB001]", program=None, map_handles=["[ap:K8FSEV]"])
+        with patch.object(oc_seat, "Workflowy", side_effect=OSError("Socket unavailable")):
+            p = oc_seat.fork_prompt(sid="ses_f", socket="[ap:JOB001]", program=None, map_handles=["[ap:K8FSEV]"])
         self.assertIn("You are no longer the Manager. You are a QUICK WORKER (session ses_f), forked", p)
+        self.assertIn("Your job is the note of [ap:JOB001]: read it in full now. It is your assignment", p)
+        self.assertNotIn("as of your start", p)
         self.assertNotIn("for program", p)
         self.assertIn("render the current Project Map [ap:K8FSEV] in full", p)
 
@@ -709,6 +733,7 @@ class RuntimeAdmission(unittest.TestCase):
              patch.object(oc_seat, "oc_messages", return_value=[{"id": "msg_boundary"}]), \
               patch.object(oc_seat, "guard_socket"), patch.object(oc_seat, "title_prefix", return_value="test"), \
               patch.object(oc_seat, "socket_name", return_value="Implementer · fixture task", create=True), \
+             patch.object(oc_seat, "Workflowy", side_effect=OSError("Socket unavailable")), \
              patch.object(oc_seat, "manager_session", return_value="169"), \
              patch.object(oc_seat, "fork_session", return_value="ses_fork") as fork, \
              patch.object(oc_seat, "set_model") as switch, patch.object(oc_seat, "send"):

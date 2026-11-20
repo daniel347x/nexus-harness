@@ -360,7 +360,9 @@ def test_opencode_pre_pass_pins_fast_and_announces_before_send(host, opencode, m
     assert created["metadata"]["pre_pass"] is True and created["metadata"]["fresh"] is True
     assert created["metadata"]["seat_role"] == "lead"
     assert created["model"] == {"providerID": "openai", "id": "gpt-6.1-sol-fast", "variant": "xhigh"}
-    assert opencode["sent"] == [(sid, oc_seat.dispatch_prompt(sid=sid, socket="[ap:BASE]", program="[ap:PROG]", lead=True))]
+    assert opencode["sent"] == [(sid, oc_seat.dispatch_prompt(
+        sid=sid, socket="[ap:BASE]", program="[ap:PROG]", lead=True, pre_pass=True))]
+    assert opencode["sent"][0][1].count(oc_seat.PLAN_THEN_READ) == 1
     with pytest.raises(SystemExit, match="give --lead too"):
         oc_seat.start_dispatch(agent="sol61-xhigh", socket="[ap:W]", program="[ap:PROG]", pre_pass=True)
     with pytest.raises(SystemExit, match="conflicts"):

@@ -17,10 +17,22 @@ from oc_backend import SeatError
 from test_oc_claude import FakeHost, S, ThreadHost, done_receipt, eid_of, live
 
 USAGE = {"input_tokens": 2, "cache_read_input_tokens": 69_700, "cache_creation_input_tokens": 100}
+SOCKET_BODY = "\n  Read this assignment verbatim.\n\n## Result stays below.\n"
 
 
 @pytest.fixture(autouse=True)
 def offline_titles(monkeypatch):
+    class SocketNotes:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def read_note(self, socket):
+            return f"[name: not editable] {socket}", SOCKET_BODY
+
+    monkeypatch.setattr(oc_seat, "Workflowy", SocketNotes)
     monkeypatch.setattr(oc_seat, "SocketRunNumber", lambda socket: None)
     monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Prompt fork · fixture task", raising=False)
     monkeypatch.setattr(oc_seat, "program_title_source", lambda socket: (
@@ -88,6 +100,9 @@ def test_a_cc_base_is_forked_natively_with_the_base_choices_and_its_own_first_me
                                                        socket="[ap:FORK1]", program="[ap:ROOT]")
     assert host.sent[-1].startswith(f"You are a FORK (session {eid}) of {base} in program [ap:ROOT].")
     assert "The base's socket [ap:BASE] is not yours to write." in host.sent[-1]
+    assert host.sent[-1].count(oc_seat.PLAN_THEN_READ) == 1
+    assert (f"\n--- your socket's note, as of your start ---\n{SOCKET_BODY}\n--- end of your socket's note ---\n"
+            "Read it again only if you have reason to think it has changed.") in host.sent[-1]
     assert f"🍴 FORK {eid} · fork of {base}" in out and "acknowledged by Claude" in out
     assert host.records[base]["generation"] == 1                                  # nothing was sent to the base
 
@@ -146,8 +161,10 @@ def test_dispatch_pre_pass_labels_a_claude_lead_seat(host, monkeypatch):
     sid, out = run(oc_seat.start_dispatch, agent="opus55", socket="[ap:BASE]", program="[ap:PROG]", lead=True,
                    pre_pass=True)
     assert host.launched["labels"]["pre_pass"] is True and "PRE-PASS" in out
+    assert host.sent[-1].count(oc_seat.PLAN_THEN_READ) == 1
     run(oc_seat.start_dispatch, agent="opus55", socket="[ap:W]", program="[ap:PROG]", lead=True)
     assert "pre_pass" not in host.launched["labels"]
+    assert oc_seat.PLAN_THEN_READ not in host.sent[-1]
     with pytest.raises(SystemExit, match="give --lead too"):
         oc_seat.start_dispatch(agent="opus55", socket="[ap:X]", program="[ap:PROG]", pre_pass=True)
     code, out = cli(monkeypatch, "dispatch", "--agent", "opus55", "--socket", "[ap:B2]", "--program", "[ap:PROG]",

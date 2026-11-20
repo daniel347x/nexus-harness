@@ -1539,14 +1539,25 @@ def cmd_fork(a) -> int:
 
 def fork_claude_prompt(*, sid: str, base: str, base_socket: str | None, socket: str, program: str | None) -> str:
     """The one message a reading-conversation fork receives on either backend: its identity, that the
-    conversation above is the base's and is already read, that the base's socket is not its to write, and that its job
-    is its own socket's note."""
+    conversation above is the base's and is already read, its own socket's note, and PLAN, THEN READ."""
+    async def read_socket():
+        async with Workflowy() as wf:
+            _, note = await wf.read_note(socket)
+            return note
+
+    try:
+        body = asyncio.run(read_socket())
+        snapshot = (f"\n\n--- your socket's note, as of your start ---\n{body}\n--- end of your socket's note ---\n"
+                    "Read it again only if you have reason to think it has changed.\n\n")
+    except (Exception, SystemExit):
+        snapshot = " "
+
     prog = f" in program {program}" if program else ""
     theirs = f" The base's socket {base_socket} is not yours to write." if base_socket else ""
     return (f"You are a FORK (session {sid}) of {base}{prog}. Everything above this message is {base}'s conversation: "
             "its reading and its work, carried into this session. Treat it as already read, and do not continue the "
-            f"base's own task.{theirs} Your job is the note of {socket}: read it in full now and follow it exactly. "
-            "It is your assignment and your authority, and it says where your report goes.")
+            f"base's own task.{theirs} Your job is the note of {socket}: read it in full now and follow it exactly."
+            f"{snapshot}It is your assignment and your authority, and it says where your report goes.\n\n{PLAN_THEN_READ}")
 
 
 # @beacon[
@@ -1720,10 +1731,22 @@ def wait_quick_mcp(max_s: int = 90) -> None:
 
 
 def fork_prompt(*, sid: str, socket: str, program: str | None, map_handles: list[str]) -> str:
-    """The QUICK PROGRAM fork worker's message: Manager context is background, the socket is authority;
+    """The QUICK PROGRAM fork worker's message: Manager context is background, the enclosed socket note is authority;
     cross-check every Project Map; helpers try all four DeepSeek pools before OpenRouter, outage-only;
     the company-facing exception is unchanged;
     clean pieces report in their own sockets, interrupted pieces resume in place."""
+    async def read_socket():
+        async with Workflowy() as wf:
+            _, note = await wf.read_note(socket)
+            return note
+
+    try:
+        body = asyncio.run(read_socket())
+        snapshot = (f"\n\n--- your socket's note, as of your start ---\n{body}\n--- end of your socket's note ---\n"
+                    "Read it again only if you have reason to think it has changed.\n\n")
+    except (Exception, SystemExit):
+        snapshot = " "
+
     prog = f" for program {program}" if program else ""
     cross = "".join(f"Before you act, render the current Project Map {map_handle} in full; cross-check its required and "
                    "task-relevant material against what this conversation already covers; reuse what is adequately covered, "
@@ -1733,7 +1756,7 @@ def fork_prompt(*, sid: str, socket: str, program: str | None, map_handles: list
             "what the Manager read. It gives you no Manager duties and no other job: create no session Dock, edit no "
             "Residue or Board, write no .oc_config.json, launch, steer, seal or restart nothing, and resume none of the "
             "earlier tasks in that conversation. "
-            f"Your job is the note of {socket}: read it in full now. It is your assignment and your authority; where it "
+             f"Your job is the note of {socket}: read it in full now.{snapshot}It is your assignment and your authority; where it "
             "differs from anything earlier, it wins. Read the previous Result and current instructions it names; do not "
             "redo committed work. "
             + cross +
@@ -3288,16 +3311,17 @@ Conductor. An OpenCode one is created with no directory, so it gets the server's
 ~/AGENTS.md, the worker instructions, exactly as a seat base, its forks and a Conductor's subagent workers did."""
 
 
-def dispatch_prompt(*, sid: str, socket: str, program: str, lead: bool) -> str:
+def dispatch_prompt(*, sid: str, socket: str, program: str, lead: bool, pre_pass: bool = False) -> str:
     """The one message a fresh seat receives: who it is and its session id (a Claude seat's instructions use it), then
     the same one line every worker gets: read the Primary Worker Clause, then the socket. A lead seat is told that no
-    seat base precedes it (a forked one is told the opposite)."""
+    seat base precedes it (a forked one is told the opposite). Pre-passes also get PLAN, THEN READ."""
     if lead:
         who = (f"You are a LEAD SEAT (session {sid}) in program {program}, started fresh: there is no seat base, so "
                "nothing comes before this message; your role and your instructions are in your socket.")
     else:
         who = f"You are a worker (session {sid}) in program {program}, a session of your own."
-    return f"{who}\n\nRead {PRIMARY_WORKER_CLAUSE}, then read {socket} and follow it exactly."
+    message = f"{who}\n\nRead {PRIMARY_WORKER_CLAUSE}, then read {socket} and follow it exactly."
+    return f"{message}\n\n{PLAN_THEN_READ}" if pre_pass else message
 
 
 def cast_agent(agent: str) -> None:
@@ -3344,7 +3368,7 @@ def compose_cast_prompt(agent: str) -> dict:
 #   id=oc-seat@start_dispatch,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Dispatch a fresh worker or lead/pre-pass through its existing backend owner; OpenCode gates the pinned Kimi Code model once across create/send. Preserve home CWD pre-pass identity title numbering row/launch metadata and the ordinary worker prompt.,
+#   comment=Dispatch a fresh worker or lead through its existing backend owner with PLAN THEN READ for a pre-pass. OpenCode gates the pinned Kimi Code model once across create and send.,
 # ]
 def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                    model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -3355,7 +3379,7 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
     top-level session started by a script. Raises SystemExit, or oc_backend.SeatError (exit codes 4–8) on Claude.
     The unchanged socket handle is followed by its own role/remediation marker, then automatic or --title detail
     and a best-effort stored per-socket run number; numbering never waits or refuses. A lead pre-pass reads the
-    socket's background assignment once; independent jobs later fork its completed conversation. Launch stamp:
+     socket's background assignment once and gets PLAN, THEN READ; independent jobs later fork its conversation. Launch stamp:
     oc_seat.dispatch; row --row, else PREPASS.base for a pre-pass, else the socket's role through ROLE_ROWS.
     Kimi Code admission precedes creation and stays held through the first send."""
     cast_agent(agent)
@@ -3404,7 +3428,7 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
         sid = s["id"]
         print(f"🚀 {'LEAD SEAT' if lead else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(explicit, agent)}) · "
               f"fresh, no seat base · socket {socket}" + (" · PRE-PASS" if pre_pass else ""), flush=True)
-        send(sid, dispatch_prompt(sid=sid, socket=socket, program=program, lead=lead),
+        send(sid, dispatch_prompt(sid=sid, socket=socket, program=program, lead=lead, pre_pass=pre_pass),
              stamp=send_stamp_for("launch", leg=1, socket=socket))
     return sid
 
@@ -3413,7 +3437,7 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
 #   id=oc-seat@start_dispatch_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A fresh Claude Code Max seat with the edit/web-enabled worker policy: cast model/level, cross-backend socket guard, composed prompt and immutable kind/fresh/seat_role (and pre_pass) labels plus the launch stamp, with existing socket/role/detail title plus best-effort per-socket run number, cwd HOME; oc_claude.start guards quota/cap, launches and acknowledges → cc-….,
+#   comment=Starts a fresh Claude Code Max seat with the cast prompt and launch stamp, adding PLAN THEN READ to a pre-pass's first message. The native owner admits and acknowledges the launch.,
 # ]
 def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                           model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -3424,7 +3448,7 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
     a lead seat alike; the first message says which. Title keeps socket then own role/remediation marker before
     automatic or --title detail and a best-effort stored per-socket run number; unavailable role/number evidence
     never refuses a launch, and numbering never waits. pre_pass labels a lead seat a pre-pass: author jobs fork it, and
-    resume refuses it without --extend. The launch stamp joins its labels exactly as start_dispatch's."""
+    resume refuses it without --extend. Its first message includes PLAN, THEN READ. The launch stamp matches start_dispatch."""
     choice = oc_backend.claude_launch_choice(agent=agent, model=model, variant=variant)
     run_number = SocketRunNumber(socket)
     guard_socket(socket, force, claude=True)
@@ -3451,7 +3475,7 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
 
     with claude_hints():
         res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=composed["text"],
-                              prompt=dispatch_prompt(sid=eid, socket=socket, program=program, lead=lead),
+                              prompt=dispatch_prompt(sid=eid, socket=socket, program=program, lead=lead, pre_pass=pre_pass),
                               role="worker", cwd=CAST_CWD, socket=socket, program=program, agent=agent,
                               owning_conductor=cond[0] if cond else None, context_target=target, labels=labels,
                               execution_id=eid, on_id=announce, stamp=send_stamp_for("launch", leg=1, socket=socket))

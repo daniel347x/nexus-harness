@@ -344,6 +344,9 @@ def test_quick_fork_final_non_kimi_override_never_checks_the_kimi_plan(starters,
     monkeypatch.setattr(S, "resolve_sid", lambda sid: sid)
     monkeypatch.setattr(S, "session_of", lambda _: session("ses_source"))
     monkeypatch.setattr(S, "oc_messages", lambda _: [{"id": "msg_boundary"}])
+    def unreadable_socket():
+        raise OSError("Fixture socket unavailable")
+    monkeypatch.setattr(S, "Workflowy", unreadable_socket)
     S.start_quick_fork(source="ses_source", before="msg_boundary", socket="[ap:JOB001]",
                        model="openai/gpt-6.1-sol#high")
     assert effects == ["fork", "switch", "send"] and not calls
