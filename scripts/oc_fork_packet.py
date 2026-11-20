@@ -19,7 +19,7 @@ import mark_files
 from oc_common import WorkflowyHTTP, note_json, run_bounded
 from workflowy_invocation import ObservationBudget, ObservationBudgetExpired, observer_recovery_budget
 
-FORK_PACKET_WAIT_S = 30.0
+FORK_PACKET_WAIT_S = 120.0
 PACKET_CAP = 200_000
 CUT_ORDER = (12, 10, 4, 8)
 PACKET_DIR = Path.home() / ".local/state/opencode-companion/fork-packets"

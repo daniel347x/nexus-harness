@@ -99,7 +99,7 @@ def test_read_table():
     ]
     assert [r.kinds for r in f.READS] == [{"forklift", "fork"}] + [{"forklift"}] * 11
     assert [r.fallback for r in f.READS] == [None] * 4 + [("usage",)] + [None] * 7
-    assert (f.FORK_PACKET_WAIT_S, f.PACKET_CAP, f.CUT_ORDER) == (30.0, 200_000, (12, 10, 4, 8))
+    assert (f.FORK_PACKET_WAIT_S, f.PACKET_CAP, f.CUT_ORDER) == (120.0, 200_000, (12, 10, 4, 8))
 
 
 def test_fork_reads_only_rules_and_keeps_file_bytes(fake):
