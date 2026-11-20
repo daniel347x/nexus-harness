@@ -774,6 +774,23 @@ def start_args(*flags):
                                  "--agent", "cheap-one,cheap-two", "--round", "--foreground", *flags])
 
 
+def resume_args(*flags):
+    return R.parser().parse_args(["resume", "--series", "[ap:SERIES]", *flags])
+
+
+@pytest.fixture
+def resume_store(process_fixture, monkeypatch):
+    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
+    return R.SeriesStore("[ap:SERIES]")
+
+
+def assert_resume_refused(store, runtime, match, *flags):
+    before = store.path.read_bytes(), store.lock_path.read_bytes()
+    with pytest.raises(R.FormError, match=match):
+        R.resume(resume_args(*flags), runtime=runtime)
+    assert (store.path.read_bytes(), store.lock_path.read_bytes()) == before
+
+
 def test_c4_start_refuses_a_first_header_that_runs_past_a_planned_check(process_fixture):
     runtime = FakeRuntime([piece(check="after"), piece("P2", after=["P1"])])
     state = R.validate_start(start_args(), runtime)
@@ -877,15 +894,15 @@ def test_state_lock_refuses_second_start_and_journal_recovers_a_torn_state(proce
     assert {p.name for p in store.path.parent.iterdir()} == {"SERIES.json", "SERIES.lock"}
 
 
-def test_resume_never_restarts_a_landed_leg_and_finds_an_unpublished_session(process_fixture, monkeypatch):
+def test_resume_refuses_a_finished_close_and_finds_an_unpublished_session(process_fixture, monkeypatch):
     runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
     R.start(start_args(), runtime=runtime)
     store = R.SeriesStore("[ap:SERIES]")
     monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
     args = R.parser().parse_args(["resume", "--series", "[ap:SERIES]", "--ruling", "[ap:RULING]",
                                  "--finder-agent", "finder", "--adjudicator-agent", "ruler"])
-    assert R.resume(args, runtime=runtime) == 0
-    assert R.owner(store, runtime=runtime) == 0
+    with pytest.raises(R.FormError, match="The series close is finished"):
+        R.resume(args, runtime=runtime)
     assert len(runtime.started) == 1
     # Crash window after session creation but before its id was committed.
     for path in (store.path, store.lock_path):
@@ -1150,6 +1167,202 @@ def relay_git(tmp_path):
         git("commit", "-m", "Fixture checkpoint")
         return git("rev-parse", "HEAD")
     return tmp_path, git, commit
+
+
+def guarded_worktree(relay_git, monkeypatch, runtime):
+    root, git, commit = relay_git
+    paths = ["tests/a.txt", "tests/b.txt"]
+    for path in paths:
+        commit(path, "green\n")
+    monkeypatch.setattr(R, "state_root", lambda: root / ".git" / "relay-state")
+    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
+    monkeypatch.setattr(R, "build_prescreen", fake_prescreen)
+    runtime.plan["series"].update(acceptance_files=paths, allowed_paths=["tests/*.txt"], push="none")
+    for p, path in zip(runtime.plan["pieces"], paths):
+        p["done_when"][0]["run"] = f"grep -qx green {path}"
+    runtime.refresh_prompt(arming=True)
+    native = R.Runtime()
+    runtime.run_claim = native.run_claim
+    # Keep the same real command boundary when checking this test against the pin.
+    if hasattr(native, "claim_batch"):
+        runtime.claim_batch = native.claim_batch
+    store = R.SeriesStore("[ap:SERIES]")
+    return root, git, commit, store
+
+
+def stop_guarded_series(relay_git, monkeypatch, *, planned):
+    value = addendum() if planned else addendum(flag="question", flag_detail="Needs a ruling")
+    runtime = FakeRuntime([piece(check="after" if planned else None), piece("P2", after=["P1"])],
+                          [value, addendum(pieces_done=["P2"])])
+    root, git, commit, store = guarded_worktree(relay_git, monkeypatch, runtime)
+    runtime.on_wait = lambda: commit("scripts/x.py", "value = 1\n")
+    assert R.start(start_args("--worktree", str(root)), runtime=runtime) == 3
+    assert store.read()["outcome"]["reason"] == ("check_due" if planned else "blocked")
+    return root, git, commit, store, runtime
+
+
+@pytest.fixture
+def guarded_hold(relay_git, monkeypatch):
+    return stop_guarded_series(relay_git, monkeypatch, planned=True)
+
+
+@pytest.fixture
+def guarded_blocked(relay_git, monkeypatch):
+    return stop_guarded_series(relay_git, monkeypatch, planned=False)
+
+
+def test_c4_resume_refuses_forgotten_acceptance_flag_after_a_landing(guarded_blocked):
+    _, _, commit, store, runtime = guarded_blocked
+    commit("tests/a.txt", "green\ncorrected\n")
+    assert_resume_refused(store, runtime, r"Acceptance bytes changed.*tests/a\.txt", "--ruling", "[ap:DECISION]")
+
+
+def test_c4_resume_adopts_only_named_baselines_and_guards_added_paths(guarded_hold):
+    root, git, commit, store, runtime = guarded_hold
+    ruled = ("--ruling", "[ap:DECISION]")
+    before = store.read()
+    old_digest = before["acceptance_baselines"]["value"]["tests/a.txt"]["sha256"]
+    commit("tests/a.txt", "green\ncorrected\n")
+    head = commit("tests/c.txt", "new acceptance\n")
+    assert_resume_refused(store, runtime, r"Acceptance bytes changed.*tests/a\.txt", *ruled)
+    assert_resume_refused(store, runtime, r"--ruling.*check_due", "--acceptance-changed", "tests/a.txt")
+    runtime.plan["series"]["acceptance_files"] = ["tests/a.txt", "tests/c.txt"]
+    runtime.refresh_prompt()
+    assert_resume_refused(store, runtime, r"Acceptance list changed.*tests/b\.txt.*tests/c\.txt", *ruled)
+    named = ("--acceptance-changed", "tests/a.txt", "--acceptance-changed", "tests/c.txt")
+    assert_resume_refused(store, runtime, r"Acceptance list changed.*tests/b\.txt", *ruled, *named)
+    assert R.resume(resume_args(*ruled, *named, "--acceptance-changed", "tests/b.txt"), runtime=runtime) == 0
+    state = store.read()
+    assert state["legs"][0]["phase"] == "processed" and state["legs"][0]["resumed_after"] == "check_due"
+    assert state["legs"][0]["evaluations"] == before["legs"][0]["evaluations"]
+    baseline = state["acceptance_baselines"]
+    assert {p: value["commit"] for p, value in baseline["value"].items()} == {"tests/a.txt": head, "tests/c.txt": head}
+    record = state["acceptance_recordings"][-1]
+    assert record["ruling"] == "[ap:DECISION]"
+    changes = {row["path"]: (row["old_sha256"], row["new_sha256"]) for row in record["paths"]}
+    assert changes["tests/a.txt"] == (old_digest, baseline["value"]["tests/a.txt"]["sha256"])
+    assert changes["tests/b.txt"][1] is None and changes["tests/c.txt"][0] is None
+    ctx = landing()
+    ctx.acceptance = R.Evidence(**baseline)
+    ctx.git = R.git_facts(root, head, acceptance_files=list(baseline["value"]))
+    assert R.row_c4(ctx).status == "pass"
+    commit("tests/c.txt", "the leg changed it\n")
+    ctx.git = R.git_facts(root, head, acceptance_files=list(baseline["value"]))
+    assert R.row_c4(ctx).detail == "Acceptance bytes changed: tests/c.txt"
+    assert R.row_c4(ctx).status == "back"
+
+
+def test_c4_resume_flag_does_not_adopt_a_different_unnamed_change(guarded_hold):
+    _, _, commit, store, runtime = guarded_hold
+    commit("tests/a.txt", "green\napproved\n")
+    commit("tests/b.txt", "unnamed change\n")
+    assert_resume_refused(store, runtime, r"Acceptance bytes changed.*tests/b\.txt",
+                          "--ruling", "[ap:DECISION]", "--acceptance-changed", "tests/a.txt")
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("missing", r"Acceptance file not committed at the head: tests/c\.txt"),
+    ("untracked", r"Acceptance file has uncommitted changes: tests/c\.txt"),
+    ("modified", r"Acceptance file has uncommitted changes: tests/a\.txt"),
+    ("unreadable", "Acceptance files need a readable git worktree at the head"),
+])
+def test_c4_resume_reuses_c1_refusals_at_the_current_head(guarded_hold, case, expected):
+    root, git, commit, store, runtime = guarded_hold
+    path = "tests/c.txt" if case in ("missing", "untracked") else "tests/a.txt"
+    if path == "tests/c.txt":
+        runtime.plan["series"]["acceptance_files"].append(path)
+        runtime.refresh_prompt()
+    if case in ("untracked", "modified"):
+        (root / path).write_text("not committed\n")
+    if case == "unreadable":
+        store.update(lambda state: state["options"].update(worktree=str(root / "no-worktree")))
+    assert_resume_refused(store, runtime, expected, "--ruling", "[ap:DECISION]", "--acceptance-changed", path)
+
+
+def test_c4_resume_kind_two_compares_with_baseline_not_the_rejected_landing_head(relay_git, monkeypatch):
+    runtime = BackRuntime(corrected=False)
+    runtime.landings = [addendum()]
+    root, _, commit, store = guarded_worktree(relay_git, monkeypatch, runtime)
+    runtime.on_wait = lambda: commit("tests/a.txt", "corrupted by the leg\n")
+    assert R.start(start_args("--worktree", str(root)), runtime=runtime) == 3
+    assert store.read()["outcome"]["reason"] == "check_failed: acceptance"
+    assert store.read()["legs"][0]["git"]["head"] == R.git_facts(root, None).value["head"]
+    assert_resume_refused(store, runtime, r"Acceptance bytes changed.*tests/a\.txt", "--ruling", "[ap:DECISION]")
+
+
+@pytest.mark.parametrize("field,use_flag", [("run", False), ("expect", False), ("run", True), ("id", False)])
+def test_c4_admission_five_triggers_only_for_changed_run_expect_or_acceptance_flag(
+        guarded_blocked, monkeypatch, field, use_flag):
+    _, _, _, store, runtime = guarded_blocked
+    item = runtime.plan["pieces"][0]["done_when"][0]
+    item[field] = {"run": "false", "expect": {"exit": 7}, "id": "P1.renamed"}[field]
+    runtime.refresh_prompt()
+    calls, native = [], R.run_command
+
+    def run(command, worktree):
+        calls.append(command)
+        return native(command, worktree)
+
+    monkeypatch.setattr(R, "run_command", run)
+    flags = ("--ruling", "[ap:DECISION]") + (("--acceptance-changed", "tests/a.txt") if use_flag else ())
+    if field == "id":
+        assert R.resume(resume_args(*flags), runtime=runtime) == 0
+        assert not calls
+    else:
+        assert_resume_refused(store, runtime, r"P1 · P1\.1 · red", *flags)
+        assert calls == [item["run"]]
+
+
+@pytest.mark.parametrize("failure", ["red", "cannot run"])
+def test_c4_corrected_acceptance_must_pass_for_each_done_piece_unless_it_is_reopened(guarded_hold, failure):
+    root, git, commit, store, runtime = guarded_hold
+    if failure == "red":
+        commit("tests/a.txt", "red\n")
+    else:
+        (root / "unrelated-output").write_text("The worktree is not clean\n")
+    flags = ("--ruling", "[ap:DECISION]", "--acceptance-changed", "tests/a.txt")
+    explanation = r".*unrelated-output" if failure == "cannot run" else ""
+    assert_resume_refused(store, runtime, rf"P1 · P1\.1 · {failure}{explanation}", *flags)
+    assert R.resume(resume_args(*flags, "--reopen", "P1", "--check", "[ap:DECISION]"), runtime=runtime) == 0
+    assert store.read()["done"] == [] and list(store.read()["reopened"]) == ["P1"]
+
+
+def test_c4_retry_after_an_adopted_correction_and_refused_start_does_not_need_readoption(guarded_hold):
+    _, _, commit, store, runtime = guarded_hold
+    commit("tests/a.txt", "green\ncorrected\n")
+    assert R.resume(resume_args("--ruling", "[ap:DECISION]", "--acceptance-changed", "tests/a.txt"), runtime=runtime) == 0
+    runtime.refusal = SystemExit(6)
+    assert R.owner(store, runtime=runtime) == 3
+    assert store.read()["outcome"]["reason"] == "start_refused"
+    assert R.resume(resume_args(), runtime=runtime) == 0
+    assert len(store.read()["acceptance_recordings"]) == 2
+
+
+def test_c4_smoke_sequence_checks_repairs_even_empty_and_finishes_at_the_cap(guarded_hold):
+    _, _, commit, store, runtime = guarded_hold
+    runtime.landings = [addendum(), addendum(), addendum(new_facts=["No defect reproduced."]),
+                        addendum(pieces_done=["P2"])]
+
+    def finish_work():
+        if len(runtime.started) in (2, 4):
+            commit("scripts/x.py", f"value = {len(runtime.started)}\n")
+
+    runtime.on_wait = finish_work
+    for decision, check in (("[ap:REPAIR]", "[ap:CHECK1]"), ("[ap:OVERRULE]", "[ap:CHECK2]")):
+        assert R.resume(resume_args("--ruling", decision, "--reopen", "P1", "--check", check), runtime=runtime) == 0
+        assert R.owner(store, runtime=runtime) == 3
+        state = store.read()
+        assert state["outcome"]["detail"] == "C14a · check_due · P1 · planned"
+        assert state["done"] == ["P1"] and "P1" in state["reopened"]
+    assert store.read()["legs"][2]["git"]["empty"] is True
+    head = commit("tests/b.txt", "green\nnow with a corrected test\n")
+    assert R.resume(resume_args("--ruling", "[ap:FINAL]", "--acceptance-changed", "tests/b.txt"), runtime=runtime) == 0
+    assert R.owner(store, runtime=runtime) == 0
+    final = store.read()
+    assert [leg["header"]["pieces"] for leg in final["legs"]] == [["P1"], ["P1"], ["P1"], ["P2"]]
+    assert final["reopened"] == {} and final["done"] == ["P1", "P2"]
+    assert final["acceptance_baselines"]["value"]["tests/b.txt"]["commit"] == head
+    assert final["outcome"]["reason"] == "series_done" and len(runtime.started) == 4
 
 
 def test_r2_acceptance_compares_a_recorded_baseline_not_the_current_heads_own_commit(relay_git):
@@ -1430,6 +1643,231 @@ def test_c4_status_reports_the_active_command_and_last_reached_row(process_fixtu
     assert len(observed) == 1 and observed[0]["last_check"]["id"] == "C7"
     assert observed[0]["running_command"] == runtime.plan["pieces"][0]["done_when"][0]["run"]
     assert not R.SeriesStore("[ap:SERIES]").read()["legs"][0].get("evaluation_pending")
+
+
+def test_c4_resume_owner_guard_precedes_every_prompt_and_cast_read(resume_store):
+    runtime = FakeRuntime()
+    state = R.validate_start(start_args(), runtime)
+    state.update(ownerPid=R.os.getpid(), ownerStart=R.process_start(R.os.getpid()))
+    with resume_store.locked() as lock:
+        resume_store._save(lock, state)
+    runtime.read = lambda *_: pytest.fail("The running-owner refusal must precede the prompt read")
+    runtime.validate_agent = lambda *_: pytest.fail("The running-owner refusal must precede the cast read")
+    assert_resume_refused(resume_store, runtime, "The series owner is already running",
+                          "--audit-deferred", "--agent", "unknown-agent")
+
+
+def test_c4_resume_admission_order_and_unchanged_refused_state(resume_store):
+    runtime = FakeRuntime([piece(), piece("P2", after=["P1"])],
+                          [addendum(flag="question", flag_detail="Needs a ruling")])
+    assert R.start(start_args(), runtime=runtime) == 3
+    ruled = ("--ruling", "[ap:DECISION]")
+    original = copy.deepcopy(runtime.plan)
+    runtime.plan = plan(piece("P2"))
+    runtime.plan["series"]["acceptance_files"] = ["extra.txt"]
+    runtime.refresh_prompt()
+    assert_resume_refused(resume_store, runtime, r"--ruling.*blocked")
+    assert_resume_refused(resume_store, runtime, "dropped done or re-opened pieces: P1", *ruled)
+
+    runtime.plan = copy.deepcopy(original)
+    runtime.plan["series"]["acceptance_files"] = ["extra.txt"]
+    runtime.plan["pieces"][0]["done_when"][0]["run"] = "revised run"
+    runtime.refresh_prompt()
+    seen = []
+    runtime.run_claim = lambda item, *_: seen.append(item["id"]) or R.known(
+        {"run": item["run"], "exit": 1, "stdout": "", "stderr": ""})
+    assert_resume_refused(resume_store, runtime, r"Acceptance list changed.*extra\.txt",
+                          *ruled, "--reopen", "P2")
+    assert not seen
+    runtime.plan["series"]["acceptance_files"].clear()
+    runtime.refresh_prompt()
+    assert_resume_refused(resume_store, runtime, r"P1 · P1\.1 · red", *ruled, "--reopen", "P2")
+    assert seen == ["P1.1"]
+    runtime.plan = original
+    runtime.refresh_prompt()
+    assert_resume_refused(resume_store, runtime, r"--reopen P1 needs --check", *ruled, "--reopen", "P1")
+    assert_resume_refused(resume_store, runtime, r"--reopen P2.*not in the done set",
+                          *ruled, "--reopen", "P2", "--check", "[ap:CHECK]")
+    assert_resume_refused(resume_store, runtime, r"--step-up P1 needs an undone piece",
+                          *ruled, "--step-up", "P1", "--step-up-reason", "Repair")
+    assert_resume_refused(resume_store, runtime, r"--step-up P2 needs --step-up-reason",
+                          *ruled, "--step-up", "P2")
+    assert_resume_refused(resume_store, runtime, r"--step-up-reason must follow",
+                          *ruled, "--step-up-reason", "No order")
+    assert_resume_refused(resume_store, runtime, r"--check must follow", *ruled, "--check", "[ap:CHECK]")
+
+
+@pytest.mark.parametrize("order", ["reopen", "step-up"])
+def test_c4_orders_after_a_no_landing_stop_keep_their_authority(resume_store, order):
+    runtime = FakeRuntime([piece(), piece("P2", after=["P1"])], [addendum(), addendum(pieces_done=["P2"])])
+    runtime.on_wait = lambda: R.cancel(R.parser().parse_args(["cancel", "--series", "[ap:SERIES]"]))
+    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 3
+    assert resume_store.read()["outcome"]["reason"] == "cancelled"
+    runtime.on_wait = None
+    if order == "reopen":
+        flags = ("--reopen", "P1", "--check", "[ap:CHECK]")
+        assert_resume_refused(resume_store, runtime, r"--reopen needs --ruling", *flags)
+        assert R.resume(resume_args(*flags, "--ruling", "[ap:DECISION]"), runtime=runtime) == 0
+        assert resume_store.read()["reopened"]["P1"]["ruling"] == "[ap:DECISION]"
+        assert resume_store.read()["done"] == []
+    else:
+        assert R.resume(resume_args("--step-up", "P2", "--step-up-reason", "Use the stronger seat"), runtime=runtime) == 0
+        assert R.owner(resume_store, runtime=runtime) == 0
+        next_leg = resume_store.read()["legs"][1]
+        assert next_leg["header"]["pieces"] == ["P2"] and next_leg["agent"] == "strong"
+        assert next_leg["header"]["step_up"]["reason"] == "Use the stronger seat"
+
+
+def test_c4_two_reopen_orders_keep_distinct_checks_and_seats(resume_store):
+    pieces = [piece(), piece("P2"), piece("P3", after=["P1", "P2"])]
+    runtime = FakeRuntime(pieces, [addendum(pieces_done=["P1", "P2"], flag="question", flag_detail="Check both"),
+                                   addendum(pieces_done=["P2"]), addendum()])
+    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 3
+    assert R.resume(resume_args("--ruling", "[ap:DECISION]", "--reopen", "P1", "--check", "[ap:CHECKA]",
+        "--reopen", "P2", "--check", "[ap:CHECKB]", "--step-up-reason", "Harder seam"), runtime=runtime) == 0
+    state = resume_store.read()
+    assert state["done"] == [] and {pid: row["check"] for pid, row in state["reopened"].items()} == {
+        "P1": "[ap:CHECKA]", "P2": "[ap:CHECKB]"}
+    assert R.owner(resume_store, runtime=runtime) == 3
+    state = resume_store.read()
+    assert state["outcome"]["detail"] == "C14a · check_due · P2 · planned"
+    assert state["legs"][1]["header"]["step_up"] == {"piece": "P2", "reason": "Harder seam"}
+    assert "Re-opened: P2 by [ap:DECISION] after [ap:CHECKB]." in runtime.notes[state["legs"][1]["socket"]]
+    assert R.resume(resume_args("--ruling", "[ap:ACCEPT]"), runtime=runtime) == 0
+    assert R.owner(resume_store, runtime=runtime) == 3
+    state = resume_store.read()
+    assert "P2" not in state["reopened"] and state["outcome"]["detail"] == "C14a · check_due · P1 · planned"
+    assert state["legs"][2]["header"]["pieces"] == ["P1"] and state["legs"][2]["agent"] == "cheap-one"
+
+
+def test_c4_recut_runs_an_independent_piece_before_a_separate_repair_with_its_note(resume_store):
+    pieces = [piece(), piece("P2"), piece("P3", after=["P1"])]
+    runtime = FakeRuntime(pieces, [addendum(flag="question", flag_detail="Review P1"),
+                                   addendum(pieces_done=["P2"]), addendum()])
+    assert R.start(start_args(), runtime=runtime) == 3
+    runtime.plan["pieces"][:2] = [pieces[1], pieces[0]]
+    runtime.refresh_prompt()
+    assert R.resume(resume_args("--ruling", "[ap:DECISION]", "--reopen", "P1", "--check", "[ap:CHECK]"),
+                    runtime=runtime) == 0
+    assert R.owner(resume_store, runtime=runtime) == 3
+    state = resume_store.read()
+    assert [leg["header"]["pieces"] for leg in state["legs"][1:]] == [["P2"], ["P1"]]
+    note = runtime.notes[state["legs"][2]["socket"]]
+    assert R.parse_leg_header(note)["series_leg"] == state["legs"][2]["header"]
+    assert "series_leg:" in R.yaml_fences(note)[0].body
+    assert note.index("worker clause LEG IN A SERIES") < note.index("Re-opened:") < note.index("### Leg 1 addendum")
+    expected = ("Re-opened: P1 by [ap:DECISION] after [ap:CHECK]. The addenda below record it as done; it is not. "
+                "Read that record's ## Check (or ruling) first; repair what it found, nothing else, then land next, "
+                "with no change if you find nothing to repair, saying why in new_facts; the relay holds the series "
+                "for a second check.")
+    assert expected in note.splitlines() and state["addenda"][0]["text"] in note
+
+
+def test_c4_recut_preserves_reopened_ids_and_reprepares_an_unstarted_run(resume_store):
+    runtime = FakeRuntime([piece(), piece("P2", after=["P1"])], [addendum()])
+    native = runtime.start_leg
+
+    def refuse_second(agent, socket, program, role):
+        if runtime.started:
+            raise SystemExit("The next seat refused")
+        return native(agent, socket, program, role)
+
+    runtime.start_leg = refuse_second
+    assert R.start(start_args(), runtime=runtime) == 3
+    assert resume_store.read()["outcome"]["reason"] == "start_refused"
+    assert R.resume(resume_args("--ruling", "[ap:DECISION]", "--reopen", "P1", "--check", "[ap:CHECK]"),
+                    runtime=runtime) == 0
+    state = resume_store.read()
+    assert len(state["legs"]) == 1 and state["unstarted_legs"][0]["header"]["pieces"] == ["P2"]
+    runtime.plan = plan(piece("P2"))
+    runtime.refresh_prompt()
+    assert_resume_refused(resume_store, runtime, "dropped done or re-opened pieces: P1")
+
+
+@pytest.mark.parametrize("flag,value", [
+    ("--reopen", "P1"), ("--step-up", "P2"), ("--acceptance-changed", "tests/a.txt"),
+])
+def test_c4_close_refuses_orders_before_reading_anything(resume_store, flag, value):
+    runtime = FakeRuntime([piece()], [addendum()])
+    assert R.start(start_args(), runtime=runtime) == 0
+    runtime.read = lambda *_: pytest.fail("The close refusal must precede the prompt read")
+    assert_resume_refused(resume_store, runtime, f"The legs are over.*{flag}", flag, value)
+
+
+@pytest.mark.parametrize("cap,guard", [(1, False), (2, True)])
+def test_c4_kind_two_advances_uncredited_at_the_credited_head_or_closes_at_the_cap(resume_store, monkeypatch, cap, guard):
+    runtime = BackRuntime(corrected=False, guard=guard)
+    runtime.landings = [addendum(step_up="P2"), addendum(pieces_done=["P1", "P2", "P3"])]
+    current, evaluations = "base", []
+    native = runtime.run_claim
+
+    def mark_landing():
+        nonlocal current
+        current = "bad-head" if len(runtime.started) == 1 else "good-head"
+
+    def git_facts(worktree, previous, **kw):
+        if "test_paths" in kw:
+            evaluations.append((previous, current))
+        return R.known({"base": previous, "head": current, "tree": current, "pushed": True,
+                        "empty": False, "files": ["scripts/x.py"]})
+
+    runtime.on_wait = mark_landing
+    runtime.run_claim = lambda item, *args: (R.known({"run": item["run"], "exit": 1, "stdout": "", "stderr": ""})
+                                            if len(runtime.started) == 1 else native(item, *args))
+    monkeypatch.setattr(R, "git_facts", git_facts)
+    assert R.start(start_args("--step-up-agent", "strong", "--legs", str(cap)), runtime=runtime) == 3
+    assert R.resume(resume_args("--ruling", "[ap:DECISION]"), runtime=runtime) == 0
+    assert R.owner(resume_store, runtime=runtime) == (3 if cap == 1 else 0)
+    state = resume_store.read()
+    assert state["legs"][0]["resumed_after"] == "check_failed: claim"
+    assert len(state["legs"]) == cap
+    if cap == 1:
+        assert state["done"] == [] and state["outcome"]["reason"] == "cap_reached"
+        assert "leg 1's landing was not credited" in state["outcome"]["detail"]
+    else:
+        leg = state["legs"][1]
+        assert leg["header"]["pieces"] == ["P1", "P2", "P3"] and leg["agent"] == "cheap-one"
+        assert evaluations[-1] == ("base", "good-head")
+        note = runtime.notes[leg["socket"]]
+        assert "series_leg:" in R.yaml_fences(note)[0].body
+        line = ("Not credited: leg 1's landing was not credited; its addendum's pieces_done do not stand; "
+                "start at your header's first piece.")
+        assert line in note.splitlines()
+        assert note.index("worker clause LEG IN A SERIES") < note.index(line) < note.index("### Leg 1 addendum")
+        assert state["legs"][0]["raw_addendum"] in note
+
+
+def test_c4_ruled_destructive_reenters_the_table_with_new_prompt_and_keeps_its_ruling_through_back(resume_store):
+    runtime = BackRuntime(corrected=False)
+    runtime.landings = [addendum(pieces_done=["P1", "P2", "P3"])]
+    native_ledger = runtime.ledger
+    runtime.on_wait = lambda: runtime.notes.update({"[ap:SPROMP]": runtime.prompt + "\nA revised prompt"})
+
+    def ledger(*args, **kwargs):
+        facts = native_ledger(*args, **kwargs)
+        facts.value["tools"].append(tool("edit", ident="outside-edit", edited_paths=["/outside/example.py"]))
+        return facts
+
+    calls = []
+
+    def claim(item, *_):
+        calls.append(item["id"])
+        return R.known({"run": item["run"], "exit": int(len(calls) == 1), "stdout": "", "stderr": ""})
+
+    runtime.ledger, runtime.run_claim = ledger, claim
+    assert R.start(start_args(), runtime=runtime) == 3
+    assert_resume_refused(resume_store, runtime, r"--ruling.*check_failed: destructive")
+    assert not calls
+    assert R.resume(resume_args("--ruling", "[ap:DECISION]"), runtime=runtime) == 0
+    assert R.owner(resume_store, runtime=runtime) == 0
+    state = resume_store.read()
+    assert len(runtime.started) == len(runtime.back_sends) == 1
+    assert len(state["legs"][0]["evaluations"]) == 3
+    for item in state["legs"][0]["evaluations"][1:]:
+        checks = {check["id"]: check for check in item["result"]["checks"]}
+        assert checks["C1"]["status"] == checks["C2"]["status"] == "pass"
+        assert "[ap:DECISION]" in checks["C2"]["detail"]
+    assert state["done"] == ["P1", "P2", "P3"]
 
 
 def test_r2_back_owner_death_recovers_the_exported_scope_without_sending_again(process_fixture, monkeypatch):
@@ -1746,7 +2184,7 @@ def test_r2_facts_are_gathered_after_landing_and_written_once_even_on_a_later_st
     assert next(c for c in blocks[0]["checks"] if c["id"] == "C1")["status"] == "stop"
 
 
-def test_r2_fact_append_recovery_never_duplicates_a_completed_evaluation(process_fixture, monkeypatch):
+def test_c4_resume_abandons_an_unwritten_evaluation_and_records_a_fresh_one(process_fixture, monkeypatch):
     runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
     append = runtime.append
     def crash_after_append(handle, text):
@@ -1761,8 +2199,12 @@ def test_r2_fact_append_recovery_never_duplicates_a_completed_evaluation(process
     store.update(lambda state: state.update(ownerPid=None, ownerStart=None))
     monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
     R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime)
+    pending = store.read()["legs"][0]
+    assert not pending.get("evaluation_pending")
+    assert pending["evaluations"][0]["abandoned"] and not pending["evaluations"][0].get("written")
     assert R.owner(store, runtime=runtime) == 0
-    assert len(fact_blocks(runtime.notes["[ap:FIRSTL]"])) == 1 and len(runtime.started) == 1
+    assert [f["evaluation"] for f in fact_blocks(runtime.notes["[ap:FIRSTL]"])] == [1, 2]
+    assert len(runtime.started) == 1
 
 
 def test_r2_unknown_ledger_flags_and_internal_error_still_leave_a_fact_block(process_fixture, monkeypatch):

@@ -467,7 +467,7 @@ class Landing:
     facts: dict = field(default_factory=dict)
     reached: list = field(default_factory=list)
     prompt_digest: str | None = None
-    destructive_ruling: str | None = None
+    destructive_ruling: dict | None = None
     reopened: set[str] = field(default_factory=set)
 
 
@@ -660,15 +660,19 @@ def row_f(ctx: Landing) -> Check:
 
 
 def row_c2(ctx: Landing) -> Check:
-    if ctx.destructive_ruling:
-        return Check("C2", "pass", detail=f"Destructive command ruled by {ctx.destructive_ruling}")
+    ruling = ctx.destructive_ruling
+    ruled_detail = f"Destructive command ruled by {ruling['ruling']}" if ruling else ""
     if missing := unavailable("C2", ctx.ledger):
-        return missing
+        return Check("C2", "pass", detail=ruled_detail) if ruling else missing
     data = ctx.ledger.value
     scanned = destructive_scan(data["tools"], {s["id"] for s in data["sessions"]},
                                data["worktree"], data["scratch"], data.get("process_owners"))
+    if ruling:
+        scanned["findings"] = [found for found in scanned["findings"] if found not in ruling["findings"]]
     if scanned["findings"]:
         return Check("C2", "stop", "check_failed: destructive", "; ".join(scanned["findings"]), scanned)
+    if ruling:
+        return Check("C2", "pass", detail=ruled_detail, data=scanned)
     return Check("C2", "unknown", detail="; ".join(scanned["unknown"])) if scanned["unknown"] else Check("C2", "pass")
 
 
@@ -1071,6 +1075,12 @@ def require_committed_acceptance(paths, git: Evidence, *, at="base") -> None:
                 f"Acceptance file has uncommitted changes: {path}")
         require(git.value.get("acceptance", {}).get(path) is not None,
                 f"Acceptance file not committed at the {at}: {path}")
+
+
+def record_acceptance(kind, before, after, paths, head, *, ruling=None, after_landing=None):
+    return {"kind": kind, "head": head, "ruling": ruling, "after_landing": after_landing,
+            "paths": [{"path": path, "old_sha256": before.get(path, {}).get("sha256"),
+                       "new_sha256": after.get(path, {}).get("sha256")} for path in paths]}
 
 
 def result_title(name: str) -> bool:
@@ -2035,6 +2045,10 @@ def validate_start(args, runtime: Runtime) -> dict:
                      check_acceptance=bool(paths) and not p0)
     if not p0:
         require_committed_acceptance(paths, base)
+    head = base.value["head"] if base.status == "available" else None
+    baseline = None if p0 else acceptance_baselines(parsed, base)
+    recordings = ([record_acceptance("arming", {}, baseline["value"], paths, head)]
+                  if paths and baseline is not None else [])
     options = vars(args).copy()
     options["worktree"] = worktree
     options["scratch"] = str(Path(args.scratch).expanduser()) if args.scratch else f"/tmp/opencode/{series_core(args.program)}"
@@ -2042,14 +2056,13 @@ def validate_start(args, runtime: Runtime) -> dict:
             "program": args.program, "unit": h["unit"], "n": h["series"], "standing_prompt": h["standing_prompt"],
             "clause": h["clause"], "first_header": h, "plan": parsed, "options": options,
             "cast": cast, "audit_sockets": audit_sockets,
-            "base": base.value["head"] if base.status == "available" else None,
-            "head": base.value["head"] if base.status == "available" else None,
-            "credited_head": base.value["head"] if base.status == "available" else None,
+            "base": head, "head": head, "credited_head": head,
             "initial_git": {"status": base.status, "detail": base.detail},
-            "acceptance_baselines": None if p0 else acceptance_baselines(parsed, base),
+            "acceptance_baselines": baseline, "acceptance_recordings": recordings,
             "audit": {"verdict": "none"}, "prescreen": None,
             "lumped_records": [prior] if args.lump_with else [],
             "done": [], "reopened": {}, "spills": {}, "pending": {}, "addenda": [], "flags": [],
+            "reopen_orders": [], "ordered_hand_ups": [],
             "cancel_requested": False, "ruling": None, "outcome": None, "report": None, "created": utc_now(),
             "ownerPid": None, "ownerStart": None,
             "legs": [{"leg": 1, "socket": socket, "header": h, "session": None, "phase": "prepared",
@@ -2627,6 +2640,8 @@ def send_back(store: SeriesStore, runtime: Runtime, leg: dict, result: dict) -> 
     check = result["checks"][-1]["id"]
     counts = leg.setdefault("back_counts", {})
     if counts.get(check, 0):
+        leg["landing_stop"] = "back"
+        save_leg(store, leg)
         return back_stop(store, runtime, result, f"{check} failed again: {result['detail']}")
     counts[check] = 1
     message = back_message(check, result["detail"])
@@ -2662,6 +2677,7 @@ def observe_back(store: SeriesStore, runtime: Runtime, leg: dict, options: dict)
         return result, finish(store, runtime, "stalled", str(result["stalled"]))
     if result["guard_refused"]:
         leg["phase"], request["phase"] = "landed", "refused"
+        leg["landing_stop"] = "back"
         save_leg(store, leg)
         return result, back_stop(store, runtime, leg["evaluation"], result["text"])
     return result, None
@@ -2749,33 +2765,11 @@ def defer_step_up(store: SeriesStore, leg: dict) -> None:
     store.update(deferred)
 
 
-# @beacon[
-#   id=oc-relay@prepare_next,
-#   slice_labels=opc-relay-series,
-#   kind=ast,
-#   comment=Closes on the done set or cap, otherwise prepares a prerequisite-ready run from credited landings and orders.,
-# ]
-def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
-    """Close without another start at completion or the cap, else prepare the next run."""
-    state = store.read()
-    if state["cancel_requested"]:
-        return finish(store, runtime, "cancelled", "The running leg's landing was processed; no further start")
+def select_next_run(state: dict) -> dict | None:
     previous = state["legs"][-1] if state["legs"] else None
     credited = previous and previous.get("credited")
     value = previous.get("addendum") if credited else None
     pieces, done = state["plan"]["pieces"], set(state["done"])
-    if not ({p["id"] for p in pieces} - done):
-        if value and value["landing"] == "next":
-            previous["landing"] = "next → done"
-            series_result = None if previous.get("has_series_result") else "missing"
-            save_leg(store, previous, series_result=series_result)
-        return close_series(store, runtime)
-    not_credited = previous["leg"] if previous and previous.get("credited") is False else None
-    if len(state["legs"]) >= state["options"]["legs"]:
-        detail = "C17 · cap_reached · Pieces remain at the leg cap"
-        if not_credited is not None:
-            detail += f"; leg {not_credited}'s landing was not credited"
-        return close_series(store, runtime, reason="cap_reached", detail=detail, code=3)
     available = bool(state["cast"]["step_up"]) and not state.get("step_up_unavailable")
     request = (previous.get("evaluation") or {}).get("step_up") if credited else None
     reopened = state["reopened"]
@@ -2787,16 +2781,44 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
         selected = next_seat(pieces, done, previous=previous["header"] if credited else None,
                              addendum=value, pending=state["pending"],
                              step_up_available=available, reopened=reopened)
-    if selected["role"] == "step-up implementer" and not available:
+    if selected and selected["role"] == "step-up implementer" and not available:
         # A stronger-seat continuation may not go down; only independent pieces
         # are diverted, and the original piece remains in pending.
         selected = next_seat(pieces, done, pending=state["pending"], step_up_available=False, reopened=reopened)
+    return selected
+
+
+# @beacon[
+#   id=oc-relay@prepare_next,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Closes on the done set or cap, otherwise prepares the selected run with its ruling and repair evidence.,
+# ]
+def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
+    """Close or prepare the next run, preserving credit and repair evidence in its note."""
+    state = store.read()
+    if state["cancel_requested"]:
+        return finish(store, runtime, "cancelled", "The running leg's landing was processed; no further start")
+    previous = state["legs"][-1] if state["legs"] else None
+    selected = select_next_run(state)
+    if selected is None:
+        if previous and previous.get("credited") and previous["addendum"]["landing"] == "next":
+            previous["landing"] = "next → done"
+            series_result = None if previous.get("has_series_result") else "missing"
+            save_leg(store, previous, series_result=series_result)
+        return close_series(store, runtime)
+    not_credited = previous["leg"] if previous and previous.get("credited") is False else None
+    if len(state["legs"]) >= state["options"]["legs"]:
+        detail = "C17 · cap_reached · Pieces remain at the leg cap"
+        if not_credited is not None:
+            detail += f"; leg {not_credited}'s landing was not credited"
+        return close_series(store, runtime, reason="cap_reached", detail=detail, code=3)
     if not selected["pieces"]:
         return finish(store, runtime, "step_up_wait", "Independent pieces are done; the handed-up work needs a step-up seat")
     h = {**state["first_header"], **selected, "standing_prompt": state["standing_prompt"],
          "leg": len(state["legs"]) + 1, "ruling": state["ruling"]}
     title = f"⏳ {state['unit']} · S{state['n']} Leg {h['leg']} · {h['role']}"
-    note = leg_note(h, state["addenda"], reopened=reopened.get(h["pieces"][0]), not_credited=not_credited)
+    note = leg_note(h, state["addenda"], reopened=state["reopened"].get(h["pieces"][0]), not_credited=not_credited)
     # A crash between creation and state publication is recovered by header identity.
     socket = next((item["socket"] for item in state.get("unstarted_step_ups", [])
                    if item["header"] == h), None)
@@ -3029,7 +3051,11 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 if facts.status == "available" and facts.value.get("head"):
                     fields["credited_head"] = facts.value["head"]
                 if state["acceptance_baselines"] is None and "P0" in claimed:
-                    fields["acceptance_baselines"] = acceptance_baselines(state["plan"], facts)
+                    baseline = acceptance_baselines(state["plan"], facts)
+                    fields["acceptance_baselines"] = baseline
+                    fields["acceptance_recordings"] = [*state["acceptance_recordings"], record_acceptance(
+                        "P0", {}, baseline["value"] or {}, state["plan"]["series"]["acceptance_files"],
+                        fields.get("credited_head"), after_landing=[leg["leg"], pending_eval["number"]])]
                 pending_eval["credited"] = True
             fields["flags"] = [flag for flag in state["flags"] if flag.get("leg") != leg["leg"]] + [
                 {**flag, "leg": leg["leg"]} for flag in leg.get("observation_flags", []) + result["flags"]]
@@ -3151,63 +3177,270 @@ def cancel(args) -> int:
     return 0
 
 
+class ResumeOrder(argparse.Action):
+    """Keep each order's modifiers next to it, without validating ahead of admission."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, [*(getattr(namespace, self.dest) or []), (option_string, values)])
+
+
+def checked_orders(flags, done, reopened, planned):
+    orders = []
+    current = None
+    for flag, value in flags:
+        if flag in ("--reopen", "--step-up"):
+            current = {"flag": flag, "piece": value}
+            orders.append(current)
+        elif flag == "--check":
+            require(current and current["flag"] == "--reopen", "--check must follow its --reopen")
+            current["check"] = value
+        else:
+            require(current, "--step-up-reason must follow a --reopen or --step-up")
+            current["reason"] = value
+    reopening = set()
+    for order in orders:
+        flag, pid = order["flag"], order["piece"]
+        if flag == "--reopen":
+            require(pid in done, f"--reopen {pid} names a piece not in the done set")
+            require(pid not in reopening, f"--reopen {pid} was given twice")
+            require(order.get("check", "").strip(), f"--reopen {pid} needs --check")
+            reopening.add(pid)
+        else:
+            require(pid in planned, f"--step-up {pid} names an unknown piece")
+            require(pid not in done and pid not in reopened, f"--step-up {pid} needs an undone piece that is not re-opened")
+            require(order.get("reason", "").strip(), f"--step-up {pid} needs --step-up-reason")
+    return orders
+
+
+def acceptance_for_resume(state, plan, args):
+    """Read the head and compare its list and bytes before allowing any adoption."""
+    named = list(dict.fromkeys(args.acceptance_changed))
+    paths = list(dict.fromkeys(plan["series"]["acceptance_files"]))
+    original = set(state["plan"]["series"]["acceptance_files"])
+    baseline = state["acceptance_baselines"]
+    before = (baseline or {}).get("value") or {}
+    last = next((leg for leg in reversed(state["legs"]) if leg.get("evaluation")), None)
+    landing_key = [last["leg"], last["evaluations"][-1]["number"]] if last else None
+    last_bytes = (last.get("git") or {}).get("acceptance") if last else None
+    # An adopted recording is already authorized at this stop. If the next
+    # start refuses before another landing, do not demand it be adopted again.
+    adopted_here = any(record["kind"] == "rerecorded" and record["after_landing"] == landing_key
+                       for record in state["acceptance_recordings"])
+    before_bytes = {path: value["sha256"] for path, value in before.items()}
+    reference = before_bytes if (named or adopted_here or last_bytes is None
+                                 or last.get("landing_stop") == "back") else last_bytes
+    unlisted = sorted((set(paths) ^ original) - set(named))
+    issues = []
+    if unlisted:
+        issues.append("Acceptance list changed without --acceptance-changed: "
+                      + ", ".join(f"{path} ({'dropped' if path in original else 'added'})" for path in unlisted))
+    git = git_facts(state["options"]["worktree"], None, acceptance_files=paths,
+                    baseline_worktree=False, check_acceptance=bool(named))
+    if named or (paths and baseline is not None and not issues):
+        require(git.status == "available" and git.value.get("head"),
+                "Acceptance files need a readable git worktree at the head")
+    if git.status == "available" and git.value.get("head") and (named or baseline is not None):
+        current = git.value.get("acceptance", {})
+        changed = [path for path in paths if path in original and path not in named
+                   and current.get(path) != reference.get(path)]
+        if changed:
+            issues.append("Acceptance bytes changed without --acceptance-changed: " + ", ".join(changed))
+    require(not issues, "\n".join(issues))
+    if not named:
+        return git, None, None
+    require_committed_acceptance(paths, git, at="head")
+    after = dict(before)
+    head = git.value["head"]
+    for path in named:
+        if path in paths:
+            after[path] = {"sha256": git.value["acceptance"][path], "commit": head}
+        else:
+            after.pop(path, None)
+    recording = record_acceptance("rerecorded", before, after, named, head, ruling=args.ruling, after_landing=landing_key)
+    return git, evidence_record(known(after)), recording
+
+
+def done_conditions_changed(old_plan, new_plan, done):
+    def conditions(plan):
+        return {piece["id"]: {item["id"]: (item.get("run"), item.get("expect")) for item in piece["done_when"]}
+                for piece in plan["pieces"] if piece["id"] in done}
+
+    def unmatched(left, right):
+        return sorted(json.dumps(left[key], sort_keys=True) for key in left.keys() - right.keys()
+                      if left[key] != (None, None))
+
+    old, new = conditions(old_plan), conditions(new_plan)
+    for pid in done:
+        before, after = old[pid], new[pid]
+        if any(before[key] != after[key] for key in before.keys() & after.keys()):
+            return True
+        # A pure id rename should not fire admission 5; adding or dropping a
+        # command or expectation should. Match renamed bodies by their form.
+        if unmatched(before, after) != unmatched(after, before):
+            return True
+    return False
+
+
+def require_done_tests(runtime, state, plan, git, reopening):
+    failed = []
+    with runtime.claim_batch(git, state["options"]["worktree"]) as run:
+        for pid, item in claim_items(plan["pieces"], set(), set(state["done"])):
+            receipt = run(item, git)
+            if pid in reopening:
+                continue
+            if receipt.status != "available":
+                failed.append(f"{pid} · {item['id']} · cannot run: {receipt.detail}")
+            elif not claim_matches(item, receipt.value):
+                failed.append(f"{pid} · {item['id']} · red: {item['run']} (exit {receipt.value['exit']})")
+    require(not failed, "Done-piece tests at the head did not pass:\n" + "\n".join(failed))
+
+
+# @beacon[
+#   id=oc-relay@resume_admission,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Admits a resume in gate order before changing state: owner and close, ruling, plan ids, acceptance bytes, done tests and orders.,
+# ]
+def resume_admission(state, args, runtime: Runtime) -> dict | None:
+    """Check every owed admission item; return the inputs to apply only on success."""
+    require(not owner_alive(state), "The series owner is already running")
+    flags = args.orders or []
+    if state.get("closing") or args.audit_deferred:
+        orders = sorted({flag for flag, _ in flags} | ({"--acceptance-changed"} if args.acceptance_changed else set()))
+        if orders and state.get("closing"):
+            raise FormError("The legs are over; cannot take orders: " + ", ".join(orders))
+        verdict = state["audit"]["verdict"]
+        if args.audit_deferred:
+            require(verdict == "deferred", "--audit-deferred requires a deferred series audit")
+        else:
+            require(verdict != "deferred", "The series close is finished (audit deferred); use --audit-deferred")
+            require(not state["audit_progress"].get("complete"), "The series close is finished (audit complete)")
+            require(not (state["options"]["round"] and state.get("prescreen_run")),
+                    "The series close is finished (--round owes no relay audit)")
+        return None
+
+    outcome = state.get("outcome") or {}
+    require(not outcome.get("landing_stop") or args.ruling,
+            f"--ruling is required after a stop on a landing: {outcome.get('reason')}")
+    require(not args.acceptance_changed or args.ruling,
+            "--acceptance-changed needs --ruling: " + ", ".join(args.acceptance_changed))
+    reopening = {pid for flag, pid in flags if flag == "--reopen"}
+    require(not reopening or args.ruling, "--reopen needs --ruling (the DECISION the Re-opened: line names)")
+    _, prompt = runtime.read(state["standing_prompt"]["ap"])
+    plan = parse_piece_block(prompt)
+    standing_lines(prompt)
+    planned = {p["id"] for p in plan["pieces"]}
+    missing = (set(state["done"]) | set(state["reopened"])) - planned
+    require(not missing, "Refreshed plan dropped done or re-opened pieces: " + ", ".join(sorted(missing)))
+    git, baseline, recording = acceptance_for_resume(state, plan, args)
+    if args.acceptance_changed or done_conditions_changed(state["plan"], plan, state["done"]):
+        require_done_tests(runtime, state, plan, git, reopening)
+    orders = checked_orders(flags, set(state["done"]), state["reopened"], planned)
+    return {"plan": plan, "digest": prompt_sha256(prompt), "git": git,
+            "baseline": baseline, "recording": recording, "orders": orders, "planned": planned}
+
+
+def resume_legs(state: dict, args, admitted: dict) -> None:
+    """Apply the ruling and re-enter at the dispatch or evaluation the stop left owed."""
+    outcome = state.get("outcome") or {}
+    kind = outcome.get("landing_stop")
+    last = state["legs"][-1] if state["legs"] else None
+    if last is not None:
+        pending_eval = last.get("evaluation_pending")
+        if pending_eval and (not pending_eval.get("written") or outcome):
+            history = last.setdefault("evaluations", [])
+            if not any(entry["number"] == pending_eval["number"] for entry in history):
+                history.append({**pending_eval, "abandoned": True})
+            last.pop("evaluation_pending")
+        if kind in ("held", "back"):
+            last.update(phase="processed", resumed_after=outcome["reason"])
+            if kind == "held":
+                for cause in last["evaluation"]["causes"]:
+                    if cause["id"] == "C14a":
+                        for item in cause["data"]:
+                            state["reopened"].pop(item["piece"], None)
+        elif kind == "destructive":
+            check = next(c for c in last["evaluation"]["checks"] if c["id"] == "C2")
+            ruled = (last.get("destructive_ruling") or {}).get("findings", [])
+            last.update(phase="landed", resumed_after=outcome["reason"],
+                        destructive_ruling={"ruling": args.ruling, "findings": [*ruled, *check["data"]["findings"]]})
+        elif outcome.get("reason") == "start_refused":
+            last["agent_index"] = 0
+
+    state["standing_prompt"] = {**state["standing_prompt"], "sha256": admitted["digest"]}
+    state["plan"] = admitted["plan"]
+    state["pending"] = {pid: reason for pid, reason in state["pending"].items() if pid in admitted["planned"]}
+    state["spills"] = {pid: n for pid, n in state["spills"].items() if pid in admitted["planned"]}
+    if admitted["git"].status == "available" and admitted["git"].value.get("head"):
+        state["head"] = admitted["git"].value["head"]
+    if admitted["recording"] is not None:
+        state["acceptance_baselines"] = admitted["baseline"]
+        state["acceptance_recordings"].append(admitted["recording"])
+    for order in admitted["orders"]:
+        pid = order["piece"]
+        if order["flag"] == "--reopen":
+            state["done"].remove(pid)
+            record = {"piece": pid, "ruling": args.ruling, "check": order["check"]}
+            state["reopened"][pid] = record
+            state["reopen_orders"].append(record)
+        if order.get("reason", "").strip():
+            state["pending"][pid] = order["reason"]
+            state["ordered_hand_ups"].append({"piece": pid, "reason": order["reason"], "ruling": args.ruling})
+
+    if last and not last["session"] and (last["phase"] == "prepared" or outcome.get("reason") == "start_refused"):
+        # An unstarted header is not allowed to dispatch an obsolete run. An
+        # uncertain start (phase 'starting' without refusal) still recovers in owner.
+        selected = select_next_run({**state, "legs": state["legs"][:-1]})
+        header = last["header"]
+        if (not selected or any(header[key] != value for key, value in selected.items())
+                or header["standing_prompt"] != state["standing_prompt"] or header["ruling"] != state["ruling"]):
+            state.setdefault("unstarted_legs", []).append(state["legs"].pop())
+
+
 # @beacon[
 #   id=oc-relay@resume,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Rearms with a refreshed prompt and cast continuing landed work partial audits or a deferred audit without restarting a completed finder.,
+#   comment=Rearms once the ordered admission passes, advancing a ruled landing or continuing its owed evaluation or audit.,
 # ]
 def resume(args, *, runtime: Runtime | None = None) -> int:
-    """Continue the existing leg or closing phase, including an armed deferred pair."""
+    """Admit a read-only proposal, then install it under the existing series lock."""
     runtime = runtime or Runtime()
     store = SeriesStore(args.series)
-    proposed = store.read()
-    if args.audit_deferred:
-        require(proposed["audit"]["verdict"] == "deferred", "--audit-deferred requires a deferred series audit")
-    _, prompt = runtime.read(proposed["standing_prompt"]["ap"])
-    refreshed_plan = parse_piece_block(prompt)
-    standing_lines(prompt)
-    digest = prompt_sha256(prompt)
-    apply_seats(proposed, args)
-    validate_cast(proposed["cast"], runtime)
-    with store.locked() as lock:
-        state = store._load(lock)
-        require(not owner_alive(state), "The series owner is already running")
-        apply_seats(state, args)
+    while True:
+        state = store.read()
+        admitted = resume_admission(state, args, runtime)
+        cast_changed = any(getattr(args, flag, None) is not None
+                           for flag in ("agent", "step_up_agent", "finder_agent", "adjudicator_agent"))
+        if admitted is not None or cast_changed:
+            apply_seats(state, args)
+            validate_cast(state["cast"], runtime)
         old_outcome = state.get("outcome") or {}
-        state["standing_prompt"] = {**state["standing_prompt"], "sha256": digest}
-        state["plan"] = refreshed_plan
-        planned = {p["id"] for p in refreshed_plan["pieces"]}
-        state["pending"] = {pid: reason for pid, reason in state["pending"].items() if pid in planned}
-        state["spills"] = {pid: n for pid, n in state["spills"].items() if pid in planned}
-        last = state["legs"][-1]
-        if old_outcome and (last.get("evaluation_pending") or {}).get("written"):
-            last.pop("evaluation_pending", None)
-        if old_outcome.get("reason") == "start_refused":
-            last["agent_index"] = 0
-        progress = state.get("audit_progress") or {}
-        if old_outcome.get("reason") == "check_failed: audit_partial" and progress.get("partial"):
-            progress[progress["partial"]]["phase"] = "running"
-        # Re-arming after a ruled-on escalation advances an already evaluated
-        # landing. A running/unevaluated leg still goes through wait and the table.
-        if last["phase"] == "landed" and last.get("addendum") and old_outcome.get("reason") in {
-                "stale_binding", "spill_limit", "blocked", "low_confidence",
-                "check_failed: binding", "check_failed: prompt_changed"}:
-            last["phase"] = "processed"
-            last["resumed_after"] = old_outcome["reason"]
         state["ruling"] = args.ruling or state.get("ruling")
         state.pop("step_up_unavailable", None)
-        state["options"]["audit_deferred"] = args.audit_deferred
-        if args.audit_deferred:
-            state["deferred_audit"] = {"report": state["report"]}
-            state["audit"] = {"verdict": "none"}
-            state["audit_progress"] = {}
+        if admitted is not None:
+            resume_legs(state, args, admitted)
+        else:
+            progress = state["audit_progress"]
+            if old_outcome.get("reason") == "check_failed: audit_partial" and progress.get("partial"):
+                progress[progress["partial"]]["phase"] = "running"
+            if args.audit_deferred:
+                state["options"]["audit_deferred"] = True
+                state["deferred_audit"] = {"report": state["report"]}
+                state["audit"] = {"verdict": "none"}
+                state["audit_progress"] = {}
         state.update(outcome=None, report=None, cancel_requested=False)
         state.pop("report_error", None)
-        # A landed socket is re-read, never started again. Processed legs stay processed.
-        store._save(lock, state)
-        state["ownerPid"], state["ownerStart"] = spawn_owner(store)
-        store._save(lock, state)
+        with store.locked() as lock:
+            current = store._load(lock)
+            require(not owner_alive(current), "The series owner is already running")
+            if current["revision"] != state["revision"]:
+                continue
+            # Reads and done-when commands do not hold the state lock.
+            store._save(lock, state)
+            state["ownerPid"], state["ownerStart"] = spawn_owner(store)
+            store._save(lock, state)
+            break
     print(f"Relay resumed: {store.series}\n{rearm_line(store.series)}")
     return 0
 
@@ -3452,6 +3685,15 @@ def parser() -> argparse.ArgumentParser:
     again = commands.add_parser("resume")
     again.add_argument("--series", required=True)
     again.add_argument("--ruling")
+    again.add_argument("--reopen", dest="orders", action=ResumeOrder, metavar="PIECE",
+                       help="Re-open a done piece; follow with --check and optional --step-up-reason")
+    again.add_argument("--check", dest="orders", action=ResumeOrder, metavar="HANDLE",
+                       help="The check or ruling the preceding --reopen answers")
+    again.add_argument("--step-up", dest="orders", action=ResumeOrder, metavar="PIECE",
+                       help="Hand up an undone piece; follow with --step-up-reason")
+    again.add_argument("--step-up-reason", dest="orders", action=ResumeOrder, metavar="TEXT")
+    again.add_argument("--acceptance-changed", action="append", default=[], metavar="PATH",
+                       help="Re-record this path's committed bytes under --ruling; repeat for each named path")
     again.add_argument("--audit-deferred", action="store_true")
     changing = commands.add_parser("seats")
     changing.add_argument("--series", required=True)
