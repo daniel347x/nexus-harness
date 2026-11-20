@@ -688,7 +688,7 @@ const opcViewHistory = (() => {
     // desktop. Keyed view:‹root key›, so a Recent-roots card's ★ is lit by a join at read time, never a second copy of
     // its state. A ★ copies the card's note once; after that the two notes are independent.
     const SHOW_KEY = 'pane_view_roots_show_v1:' + (device || 'page');
-    const savedKey = key => 'view:' + key, savedOn = () => !!saved?.available;
+    const savedKey = key => 'view:' + key, savedOn = () => !!saved && !saved.gone?.() && (saved.available || saved.status?.() === 'unavailable');
     const views = {show: (() => { try { return storage()?.getItem(SHOW_KEY) === 'saved' ? 'saved' : 'all'; } catch (_) { return 'all'; } })(),
       openingShow: null, busy: new Set(), undo: null, undoTimer: null};
     // A direct Saved door selects this opening only; Recent roots keeps the switch's remembered choice.

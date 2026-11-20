@@ -48,7 +48,7 @@
       return next;
     }},
   });
-  let timer = null, noteNode = null, noteTimer = null;
+  let timer = null, noteNode = null, noteTimer = null, quietNode = null;
   const REJECTED = [400, 403, 404, 405, 413];
 
   async function call(url, init) {
@@ -58,6 +58,20 @@
     try { data = text ? JSON.parse(text) : {}; } catch (_) { data = {error: 'unreadable reply'}; }
     if (!response.ok) { const e = new Error(data.error || 'HTTP ' + response.status); e.status = response.status; e.code = data.status; e.data = data; throw e; }
     return data;
+  }
+  function paintQuiet() {
+    if (typeof document === 'undefined' || !document.body) return;
+    const quiet = [...kinds.values()].some(api => api.status?.() === 'unavailable' && !api.gone?.());
+    if (!quietNode && !quiet) return;
+    if (!quietNode) {
+      quietNode = document.createElement('div');
+      quietNode.className = 'opc-marks-quiet';
+      quietNode.setAttribute('role', 'status');
+      if (quietNode.style) quietNode.style.cssText = 'position:fixed;bottom:8px;left:8px;z-index:30;max-width:28em;font:12px/1.3 system-ui,sans-serif;color:#6b5a2e;background:#fff8e6;border:1px solid #e6d7a8;border-radius:6px;padding:4px 8px;pointer-events:none';
+      document.body.append(quietNode);
+    }
+    quietNode.hidden = !quiet;
+    quietNode.textContent = quiet ? 'Marks unavailable — showing the last list' : '';
   }
   function showNote(text) {
     if (typeof document === 'undefined' || !document.body) return;
@@ -221,12 +235,13 @@
     function emit() { for (const fn of [...listeners]) { try { fn(); } catch (e) { console.error('marks listener', e); } } }
     function markGone() {
       lane.gone = true; lane.available = false; lane.readStatus = 'unavailable';
-      entries.clear(); pending.clear(); emit();
+      entries.clear(); pending.clear(); emit(); paintQuiet();
     }
     function noteUnavailable() {
       if (lane.readStatus === 'unavailable') return;
       lane.readStatus = 'unavailable';
       emit();
+      paintQuiet();
     }
     function applyDocument(key, value) {
       const next = value === null ? null : spec.project ? spec.project(copy(value), entries.get(key)) : copy(value);
@@ -255,10 +270,10 @@
     }
     function acceptRead(data) {
       const first = !lane.available;
-      if (data.unchanged) { lane.available = true; lane.readStatus = 'ok'; if (first) emit(); return true; }
+      if (data.unchanged) { lane.available = true; lane.readStatus = 'ok'; paintQuiet(); if (first) emit(); return true; }
       const adopted = sharded ? adoptShard(data) : adoptDocument(data);
       if (!adopted) { noteUnavailable(); return false; }
-      lane.available = true; lane.readStatus = 'ok'; emit(); return true;
+      lane.available = true; lane.readStatus = 'ok'; paintQuiet(); emit(); return true;
     }
     lane.query = job => {
       const params = new URLSearchParams();
@@ -397,6 +412,7 @@
       }
       const api = {available: false, watch, since: () => lane.since, explicit, isRead: (key, time) => readRule(entries, lane.since, key, time),
         set, setMany, undo, reconcile, refresh, recoverRead, peek, status: () => lane.readStatus, session: () => lane.session, name,
+        gone: () => lane.gone,
         subscribe(fn) { if (typeof fn !== 'function') return () => {}; listeners.add(fn); return () => { listeners.delete(fn); }; }};
       Object.defineProperty(api, 'available', {get: () => lane.available, set: value => { lane.available = value; }});
       kinds.set(name, api);

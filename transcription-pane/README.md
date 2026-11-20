@@ -1328,7 +1328,7 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   `{schemaVersion:1,kind,session,since,revision,reads:{"<reply item key>":{read,at}}}` (`{…,revision,unchanged:true}`
   while R matches); `GET ?session=<session key>[&rev=R]` answers the same for a conversation not on screen (the Programs
   rows' unread counts, `marks.js` `peek`; exactly one of `of` and `session`); `POST {schemaVersion:1,session,set:{"<item key>":true|false|null}}` (1–2000 keys of that session,
-  `null` removes the entry: Undo; body ≤ 512 KiB) answers the same reply. One Library file per conversation,
+  `null` removes the entry: Undo; body ≤ 512 KiB) answers the same reply. `?uncached=1` on any kind re-reads past a matching stamp, so a same-size restore is visible; a normal poll still sends only `rev`. One Library file per conversation,
   `app-marks/round-reads/<sha256 of session key>.json`, plus `since.json`, the baseline written once on first
   installation (a round whose reply is older counts as read); locks in WSL `lock_dir/round-reads/`. Baseline loss
   recovers existing last-good or readable preserved evidence, never a recreation-time baseline; genuinely unknown
@@ -4061,7 +4061,7 @@ The **inner history**, browser-style:
 - **One list for the phone and the desktop**, on the pane server (`view_roots.py`, the file `app-marks/view-roots.json` in
   the Manager Library, with its lock in WSL `lock_dir`), read and changed by View through the marks layer's `view-roots`
   kind (`opcMarks.kind('view-roots')` over `/api/marks/view-roots`, on marks.js's shared ten-second cadence, so a root
-  opened on the other device shows up in an open list; `GET|POST /api/view/roots`, the same store, stays for `oc.sh human`
+  opened on the other device shows up in an open list; a failed read keeps that list; `GET|POST /api/view/roots`, the same store, stays for `oc.sh human`
   and a page without `marks.js`; the marks kind pairs its list and revision under that store's existing locks.
   `?key=<root key>` also answers that root's whole inner history without a visit, for a
   saved view's ★), most recently used first (shown, or dug into):
@@ -4630,7 +4630,9 @@ your own messages still appear once in order. `static/seen-latest.js` keeps roun
 closing receipt; a partial message stays under way. The same rule applies to both backends, live and 📦 History.
 Receipts and stored `turnEnd` markers retain run wake and settlement facts, never hide earlier text messages.
 **Read and unread are yours alone** (the marks layer's first kind, `static/marks.js` over `/api/marks/round-reads`,
-kept in the Manager Library's `app-marks/round-reads/`): a finished round arrives **unread** and becomes read only when
+kept in the Manager Library's `app-marks/round-reads/`): one ordered client serves every mark, on both devices. A failed
+read keeps the last list and says so quietly; a late reply cannot paint over a newer one; only a 404 hides the controls.
+A finished round arrives **unread** and becomes read only when
 you tap its dot (in the sheet, the ● after its reply's ☆ in the conversation, or that ●'s twin at the reply's bottom
 right), **Mark all read**, or Undo; another tap makes it unread again. Both conversation circles follow the shared
 round read key, not the message's tool/final styling, beside the existing reply buttons. The phone shows that message's

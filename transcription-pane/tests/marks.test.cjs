@@ -751,14 +751,14 @@ test('U17 an unavailable first read and a warm read keep last-good, distinct fro
   fake.failGets=1;fake.hold=false;
   const stars=marks.kind('stars');await settle();
   assert.equal(stars.status(),'unavailable');assert.equal(stars.available,false);
-  assert.equal(stars.gone(),false);assert.equal(notes.length,0,'a failed read is not a toast');
+  assert.equal(stars.gone(),false);assert.equal(notes.filter(node=>node.dataset?.error).length,0,'a failed read is not a toast');
   assert.equal(await stars.set(PROGRAM,{}),true,'a failed first read does not refuse the press');
   assert.equal(stars.has(PROGRAM),true);assert.equal(stars.status(),'ok');
   fake.failGets=1;
   await stars.refresh();
   assert.equal(stars.status(),'unavailable');assert.equal(stars.available,true);
   assert.equal(stars.has(PROGRAM),true,'last-good stays painted');
-  assert.equal(notes.length,0,'a failed poll is quiet');
+  assert.equal(notes.filter(node=>node.dataset?.error).length,0,'a failed poll is quiet');
   const empty=orderedServer('bookmarks');empty.hold=false;empty.failGets=0;
   const blank=load(empty).marks.kind('bookmarks');await settle();
   assert.equal(blank.status(),'ok');assert.equal(blank.available,true);assert.deepEqual(blank.entries(),{});

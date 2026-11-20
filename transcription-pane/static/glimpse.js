@@ -107,7 +107,9 @@ const glimpseView = (() => {
     };
     return {read: () => kind.lookup().then(answer), write: (body, options) => kind.send(body, options).then(answer),
       describe: keys => kind.send({schemaVersion: 1, op: 'describe', keys}).then(answer), get: key => kind.lookup({key}).then(answer),
-      subscribe: fn => kind.subscribe(() => fn(kind.available ? {ok: true, status: 200, data: current(), error: ''} : {ok: false, status: 404, data: null, error: ''}))};
+      subscribe: fn => kind.subscribe(() => fn(kind.gone() ? {ok: false, status: 404, data: null, error: ''}
+        : (kind.available || kind.status?.() === 'unavailable') ? {ok: true, status: 200, data: current(), error: kind.status?.() === 'unavailable' ? 'unavailable' : ''}
+        : {ok: false, status: 0, data: null, error: ''}))};
   }
   const rootsKind = globalThis.opcMarks?.kind?.('view-roots') || null;
   const rootsStore = rootsKind ? markRoots(rootsKind) : legacyRoots;
