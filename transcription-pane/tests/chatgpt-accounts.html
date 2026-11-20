@@ -12,6 +12,8 @@
     const [desktop, phone, controller, claudeController, conversationReader, phoneApp, defaults, core, settings]=await Promise.all(['index.html', 'm.html', 'chatgpt-accounts.js', 'account-switch.js', 'conversation-reader.js', 'm.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js'].map(read));
     const A='fixture-openai:family+one',B='fixture-openai:studio/two?x';
     const labels={[A]:'Family GPT · 雪',[B]:'Studio <literal label> & research · a longer saved native account'};
+    const emails={[A]:'family@example.test',[B]:'studio-with-a-long-address<literal-email>@example.test'};
+    const claudeEmails={personal:'personal@example.test',work:'claude-work-with-a-long-address@example.test',third:'third@example.test'};
     const frame=document.getElementById('pane');let w,d,root,api;
     const mock=`
       const f=parent.gptFixture;
@@ -52,8 +54,8 @@
           chatgpt:{ok:true,plan:'FOREIGN DEFAULT PLAN',windows:[{label:'FOREIGN DEFAULT WINDOW',percent:99,resets_at:now+86400}],reset_credits:[]}}};
       const status=()=>({schemaVersion:1,backend:'chatgpt-accounts',available:true,mapping:{configured:true},error:null,
         active:{known:true,credential_id:f.active,credential_label:labels[f.active],detail:'Inert native public readback'},operation:f.operation,
-        accounts:[{id:A,label:labels[A],method:'chatgpt-token-sharing',active:f.active===A,quota:{state:'mapped',label:'fixture-family',authPresent:true}},
-          {id:B,label:labels[B],method:'chatgpt-token-sharing',active:f.active===B,quota:{state:'unmapped',label:null,authPresent:false}}]});
+        accounts:[{id:A,label:labels[A],email:emails[A],method:'chatgpt-token-sharing',active:f.active===A,quota:{state:'mapped',label:'fixture-family',authPresent:true}},
+          {id:B,label:labels[B],email:emails[B],method:'chatgpt-token-sharing',active:f.active===B,quota:{state:'unmapped',label:null,authPresent:false}}]});
       const usage=id=>{const base={schemaVersion:1,backend:'chatgpt-usage',credentialId:id,quotaState:id===A||f.mappedB?'mapped':'unmapped',now,observedAt:now-70,
         ageSeconds:f.gptStale&&(id===A||f.mappedB)?900:70,refreshing:false,retryAt:null,error:null,chatgpt:id===A||f.mappedB?{ok:true,account:{label:id===A?'fixture-family':'fixture-studio',opencode_credential_id:id,
           binding:'Operator mapping only; not independent identity verification.'},plan:'Fixture Pro',windows:[{label:'weekly',percent:id===A?39:1,resets_at:now+7200}],
@@ -75,8 +77,9 @@
             if(f.losePost){f.losePost=false;throw new Error('Inert lost POST response');}
           } else if(u.searchParams.get('operationId')!==f.operation?.id)throw new Error('Fixture requires the exact retained operation ID');
           data=status();
-        } else if(u.pathname==='/api/claude/accounts')data={schemaVersion:1,backend:'claude-accounts',available:true,labels:['personal','work'],
-          selected:{label:f.claudeSelected,identity:{}},accounts:['personal','work'].map(label=>({label,enrolled:true,identity:{}})),operation:null,running_accounts:[],running_accounts_available:true};
+        } else if(u.pathname==='/api/claude/accounts')data={schemaVersion:1,backend:'claude-accounts',available:true,labels:Object.keys(claudeEmails),
+          selected:{label:f.claudeSelected,identity:{email:claudeEmails[f.claudeSelected]}},
+          accounts:Object.entries(claudeEmails).map(([label,email])=>({label,enrolled:true,identity:{email}})),operation:null,running_accounts:[],running_accounts_available:true};
         else if(u.pathname==='/api/claude/sessions')data={schemaVersion:1,backend:'claude',sessions:[],hasMore:false,status:'complete'};
         else if(u.pathname==='/api/usage'&&u.searchParams.has('account')){
           const label=u.searchParams.get('account');
@@ -95,14 +98,21 @@
       check(prefix+'real markup names its GPT group and production controller/script ordering',root.matches('[data-chatgpt-accounts]')&&root.getAttribute('aria-label')==='GPT account'&&
         (kind==='desktop'?desktop:phone).includes('chatgpt-accounts.js')&&w.OCChatGPTAccounts.mount(root)===api);
       if(kind==='desktop'){part('details').querySelector('summary').click();await sleep(20);await until(()=>!api.snapshot().statusBusy&&!api.snapshot().quotaBusy);}
-      check(prefix+'arbitrary saved labels remain literal text with real active green ring and distinct viewed state',
-        button(A).textContent===labels[A]+' · active'&&button(B).textContent===labels[B]&&!button(B).querySelector('literal')&&
+      check(prefix+'saved labels and their emails remain literal text with the correct active ring',
+        button(A).textContent===labels[A]+' · '+emails[A]+' · active'&&button(B).textContent===labels[B]+' · '+emails[B]&&
+        !button(B).querySelector('literal, literal-email')&&part('viewing').textContent.includes(emails[A])&&
         button(A).dataset.active==='true'&&button(A).getAttribute('aria-pressed')==='true'&&button(B).dataset.active==='false'&&
         w.getComputedStyle(button(A)).outlineStyle==='solid'&&w.getComputedStyle(button(A)).outlineColor==='rgb(95, 208, 111)');
       check(prefix+'account quota and banked resets are owned by this login, with operator binding disclosed',part('quotas').textContent.includes('39% used')&&
         part('plan').textContent==='Fixture Pro'&&part('quotas').textContent.includes('not independent identity verification')&&
         part('banked').textContent.includes('1 available')&&part('banked').querySelector('[data-urgent="true"]')&&w.getComputedStyle(root.querySelector('.account-quota')).display==='grid');
+      const gptStatusReads=()=>f.requests.filter(r=>r.url==='/api/chatgpt/accounts').length;
+      const beforeCompare=gptStatusReads();
       f.mappedB=true;f.gptStale=true;button(B).click();await until(()=>!api.snapshot().quotaBusy&&part('quotas').textContent.includes('STALE'));
+      check(prefix+'inactive GPT viewing and Switch name only the viewed row email, with no new status read',
+        part('viewing').textContent.includes(emails[B])&&!part('viewing').textContent.includes(emails[A])&&
+        part('switch').textContent==='Switch to '+labels[B]+' · '+emails[B]&&gptStatusReads()===beforeCompare&&
+        !part('viewing').querySelector('literal-email')&&!part('switch').querySelector('literal-email'));
       const gptStale=part('quotas').querySelector('.account-quota-stale');
       check(prefix+'GPT stale reading keeps its number under a boxed orange 18px warning and a stale foot',
         root.dataset.viewingInactive==='true'&&part('viewing').textContent.includes('NOT the active account')&&
@@ -130,7 +140,17 @@
       const claudeRoot=d.querySelector('[data-oc-accounts]'),claude=w.OCAccounts.get(claudeRoot);
       const cpart=name=>claudeRoot.querySelector('[data-account-'+name+']'),cbutton=label=>claudeRoot.querySelector('[data-account="'+label+'"]');
       if(kind==='desktop')cpart('details').open=true;
+      check(prefix+'all three Claude buttons show their own addresses without clipping',
+        Object.entries(claudeEmails).every(([label,email])=>cbutton(label).textContent.includes(email)&&
+          cbutton(label).scrollWidth<=cbutton(label).clientWidth+1)&&d.documentElement.scrollWidth<=w.innerWidth+1);
+      const claudeStatusReads=()=>f.requests.filter(r=>r.url==='/api/claude/accounts').length;
+      const beforeClaudeCompare=claudeStatusReads();
       cbutton('work').click();await until(()=>!claude.state.quotaBusy.size);
+      check(prefix+'inactive Claude viewing, default action and restart action name only Work email',
+        cpart('viewing').textContent.includes(claudeEmails.work)&&!cpart('viewing').textContent.includes(claudeEmails.personal)&&
+        cpart('default').textContent==='Use Work · '+claudeEmails.work+' for new work'&&
+        cpart('switch').textContent==='Move everything now (restart) · Work · '+claudeEmails.work&&
+        claudeStatusReads()===beforeClaudeCompare);
       check(prefix+'Claude shares the same orange comparison treatment without mislabelling running logins',claudeRoot.dataset.viewingInactive==='true'&&
         cpart('viewing').textContent.includes('NOT the default for new work')&&w.getComputedStyle(cbutton('personal')).outlineColor===(kind==='desktop'?'rgb(76, 217, 100)':'rgb(95, 208, 111)')&&
         w.getComputedStyle(cbutton('work')).outlineColor==='rgb(255, 180, 84)'&&w.getComputedStyle(cpart('viewing')).color==='rgb(255, 180, 84)'&&

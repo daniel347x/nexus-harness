@@ -16,6 +16,8 @@
   const startAt = Date.parse('2027-05-30T12:30:00Z') / 1000;
   const initialEarly = '2027-06-01T12:30:00Z', initialFinal = '2027-06-04T12:30:00Z';
   const healthyEarly = '2027-07-01T15:30:00Z', healthyFinal = '2027-07-04T15:30:00Z';
+  const emails = { personal: 'personal@example.test', work: 'work@example.test',
+    third: 'selected-third-with-a-long-address@example.test' };
   const selectors = ['[data-claude-login-header]', '.claude-renewal-panel', '[data-login-label="third"]'];
   for (const [kind, width] of [['desktop', 1280], ['phone', 390], ['phone', 375]]) {
     const check = (name, value) => {
@@ -40,7 +42,8 @@
           available, selected: available ? { label: selected } : null, labels: ['personal', 'work', 'third'],
           accounts: ['personal', 'work', 'third'].map(label => {
             const signedOut = label === 'third' && !changed && width === 375;
-            return { label, enrolled: !signedOut, login: login(label !== 'third' || changed, signedOut),
+            return { label, enrolled: !signedOut, identity: { email: emails[label] },
+              login: login(label !== 'third' || changed, signedOut),
               annual_enrollment: label === 'third' && minted ? { phase: 'stored', minted_at: initialEarly, deadline: '2028-05-31T12:30:00Z' } :
                 { phase: 'not_enrolled' } };
           }) };
@@ -50,7 +53,8 @@
         const body = options.body ? JSON.parse(options.body) : null;
         // The fixture records only binding, count and exactness, not even the synthetic paste.
         requests.push({ url, verb, action: body?.action, label: body?.account, mode: body?.mode,
-          exact: body?.code === secret, hasCode: body && 'code' in body });
+          exact: body?.code === secret, hasCode: body && 'code' in body,
+          emailSent: body && Object.values(body).some(value => Object.values(emails).includes(value)) });
         let reply;
         if (path.pathname === '/api/claude/accounts' && verb === 'GET') {
           reply = status();
@@ -118,6 +122,8 @@
       draft.value = 'Ordinary draft left in place.';
       const close = () => panel.querySelector('.claude-renewal-top button').click();
       const authorize = () => panel.querySelector('.claude-renewal-authorize');
+      const title = () => panel.querySelector('.claude-renewal-top strong').textContent;
+      const namedLink = 'Open authorization for third · ' + emails.third + ' ↗';
       const input = panel.querySelector('input');
       async function start() {
         warning().querySelector('button').click();
@@ -129,10 +135,11 @@
         input.dispatchEvent(event);
       }
       await start();
-      check('one tap opens the named private surface and the labelled authorization link',
-        !panel.hidden && /for third/.test(authorize().textContent) && authorize().href === authLink &&
+      check('one tap opens the private form and link with the named email and unchanged URL',
+        !panel.hidden && title() === 'Renew Claude sign-in · third · ' + emails.third &&
+        authorize().textContent === namedLink && authorize().href === authLink &&
         authorize().target === '_blank' && reachable(authorize()) && reachable(input) && !send.disabled &&
-        draft.value === 'Ordinary draft left in place.');
+        draft.value === 'Ordinary draft left in place.' && d.documentElement.scrollWidth <= w.innerWidth + 1);
       close();
       check('Close abandons the waiting flow without dismissing its warning',
         panel.hidden && !authorize().hasAttribute('href') && flashing() &&
@@ -141,8 +148,9 @@
       controller.select('work');
       selected = 'work';
       await controller.refresh(false);
-      check('comparison and a new default do not relabel the action or clear the warning',
-        /for third/.test(authorize().textContent) && controller.state.shown === 'work' && flashing());
+      check('comparison and a new default cannot lend their email to the waiting action or clear its warning',
+        authorize().textContent === namedLink && title().endsWith(emails.third) &&
+        controller.state.shown === 'work' && flashing());
       paste();
       paste();
       await until(() => text().includes('not verified'));
@@ -180,6 +188,9 @@
         const annual = root.querySelector('.claude-renewal-controls button:nth-child(2)');
         annual.click();
         await until(() => !authorize().hidden);
+        check('annual capture shows the same named email and unchanged authorization URL',
+          title() === 'Set up annual Claude token · third · ' + emails.third &&
+          authorize().textContent === namedLink && authorize().href === authLink);
         outcome = 'stored';
         paste();
         await until(() => text().includes('stored locally'));
@@ -198,7 +209,7 @@
       close();
       check('later verified health for that login clears the header without touching the draft or Send',
         header.hidden && !warning() && !send.disabled && draft.value === 'Ordinary draft left in place.' && !errors.length &&
-        requests.filter(r => r.verb === 'POST').every(r => r.url === endpoint) &&
+        requests.filter(r => r.verb === 'POST').every(r => r.url === endpoint && r.label === 'third' && !r.emailSent) &&
         !requests.some(r => r.url.includes('renew=1')));
     } catch (error) {
       if (!error.message.startsWith('Assertion:')) {

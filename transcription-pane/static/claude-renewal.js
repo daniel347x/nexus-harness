@@ -50,9 +50,9 @@
   //   id=opc-pane@mountLoginRenewal,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paint named sign-in warnings from ordered status reads outside Usage and Context. Latch until the named monthly deadline moves out of the window. One nonmodal surface hands a private paste to either native flow and distinguishes annual capture from verified monthly health.,
+  //   comment=Paint named sign-in warnings outside Usage and Context until ordered health moves the corresponding deadline. One nonmodal surface shows the target label and its own status email while handing a private paste to either native flow. Annual capture is distinct from verified monthly health.,
   // ]
-  function mountLoginRenewal(root, { readJson, refresh, newId, freshnessMs }) {
+  function mountLoginRenewal(root, { readJson, refresh, newId, freshnessMs, caption = label => label }) {
     const header = document.querySelector('[data-claude-login-header]');
     if (!header) return null;
     const controls = root.querySelector('[data-account-renewal-controls]');
@@ -95,8 +95,8 @@
       shown = labelOK(label) ? label : null;
       if (controls) {
         controls.hidden = !shown;
-        renew.textContent = shown ? 'Renew sign-in · ' + shown : '';
-        annualStart.textContent = shown ? 'Set up annual token · ' + shown : '';
+        renew.textContent = shown ? 'Renew sign-in · ' + caption(shown) : '';
+        annualStart.textContent = shown ? 'Set up annual token · ' + caption(shown) : '';
         annualStatus.textContent = annual?.phase === 'stored' || annual?.phase === 'expired'
           ? 'Annual token ' + (annual.phase === 'expired' ? 'past its estimated deadline' : 'stored locally') +
             ' · Minted ' + utc(stamp(annual.minted_at)) + ' · Estimated end ' + utc(stamp(annual.deadline)) +
@@ -234,7 +234,8 @@
       if (active?.label === label && active.mode === mode && ['starting', 'awaiting_code', 'completing'].includes(active.phase)) return;
       close();
       const attempt = active = { id: newId(), label, mode, phase: 'starting' };
-      title.textContent = (mode === 'monthly' ? 'Renew Claude sign-in · ' : 'Set up annual Claude token · ') + label;
+      const named = caption(label); // Keep the display bound to this attempt, not to a later viewing choice.
+      title.textContent = (mode === 'monthly' ? 'Renew Claude sign-in · ' : 'Set up annual Claude token · ') + named;
       message.textContent = 'Opening the private authorization link…';
       paintPanel();
       panel.scrollIntoView?.({ block: 'nearest' });
@@ -248,7 +249,7 @@
         return;
       }
       attempt.phase = 'awaiting_code';
-      authorize.textContent = 'Open authorization for ' + label + ' ↗';
+      authorize.textContent = 'Open authorization for ' + named + ' ↗';
       authorize.href = reply.authorization_url;
       authorize.hidden = form.hidden = false;
       message.textContent = 'Use the intended browser account, then paste the code here.';

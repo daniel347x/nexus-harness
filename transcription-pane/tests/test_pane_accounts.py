@@ -230,6 +230,23 @@ class StatusReadingTests(SwitchFixture):
         self.assertNotIn('/home/', text)
         self.assertEqual(reading['accounts'][2]['identity']['email'], 'third@example.test')
 
+    def test_public_email_stays_on_its_own_label_when_auth_is_blank_or_identity_is_partial(self):
+        self.machine.labels = ['personal', 'work', 'third', 'unknown']
+        payload = self.machine.status()
+        personal, work, third, unknown = payload['accounts']
+        work['identity'] = {'plan': 'max', 'token': 'PRIVATE_ONLY'}
+        third['auth'].update(email=None, loggedIn=False)
+        unknown.pop('email')
+        unknown['auth']['email'] = ''
+        reading = claude_accounts.public_status(payload)
+        rows = {row['label']: row for row in reading['accounts']}
+        self.assertEqual(reading['selected']['identity']['email'], personal['email'])
+        self.assertEqual(rows['work']['identity']['email'], work['email'])
+        self.assertEqual(rows['third']['identity']['email'], third['email'])
+        self.assertFalse(rows['third']['enrolled'])
+        self.assertNotIn('email', rows['unknown']['identity'])
+        self.assertNotIn('PRIVATE_ONLY', json.dumps(reading))
+
     def test_status_labels_come_from_the_cli_rows_not_a_fixed_pair(self):
         self.machine.labels = ['personal', 'work', 'third']
         self.machine.selected, self.machine.epoch = 'third', 6

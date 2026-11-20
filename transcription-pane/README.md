@@ -2204,8 +2204,9 @@ page reload. Checks: `tests/running-strip.test.cjs`, and the `Running strip:` ca
 **Renew a Claude sign-in.** The desktop title bar and phone header flash from 48 hours before the
 named login's earliest cutoff, even with Usage closed or Chat showing. The warning shows the early
 cutoff and final date in UTC and links the [renewal steps](https://workflowy.com/#/a1b2c3d4e5f6).
-Tap **Renew ‹label›**, open its authorization link in the intended Claude account, then paste the
-code into the private field. Closing the form, an unknown reading or a successful reply on its own
+Tap **Renew ‹label›**. The form and **Open authorization for** link show that label's email when
+available, so you can open the link in the intended Claude account before pasting the code into
+the private field. Closing the form, an unknown reading or a successful reply on its own
 does not clear the warning: a fresh, verified date for that login must move outside the warning
 window. With reduced motion the warning stays bright without flashing. Send, drafts, the new-work
 default and running sessions are unaffected.
@@ -2236,7 +2237,8 @@ public identity). The app offers every label that status reports and one durable
 - **Phone → Context → Claude Max:** tap any enrolled label (**Personal**, **Work**, a third label …) to
   view that account's own weekly and Fable-weekly percentages
   used (a missing weekly window shows as unknown) and the countdown/time to each
-  reset. The **green ring** stays on the default for new work. Viewing another account gives its
+  reset. The button, viewed heading and switch actions show that label's own email when available.
+  The **green ring** stays on the default for new work. Viewing another account gives its
   button an **orange outline** and a large orange **NOT the default for new work** heading above its quota.
   A changed default (from the app, CLI or Manager) moves the quota view to it on the next status read;
   ordinary polls preserve a deliberate comparison. Viewing never switches, even while another switch waits.
@@ -4296,7 +4298,9 @@ of ★ Starred), with its own divider (`--view-width`, `pane_view_width_v1`), sh
 
 **Desktop header → Quota & switching · GPT**, and **phone → Context → ChatGPT**, show the saved
 OpenAI connections using their actual native labels, not assumed Personal/Work identities. Tap a
-name to **view only**: quota windows, model availability, reset times, age/provenance and banked
+name to **view only**. When the status includes an email for that row, its button, viewed heading
+and Switch show it beside the label. A native label that is already the email is shown once;
+a generic label with no email stays usable. Quota windows, model availability, reset times, age/provenance and banked
 resets belong to that viewed login. The green ring and **GPT · active** come from OpenCode's current
 public integration list. Viewing another account gives its button an **orange outline** and a large
 orange **NOT the active account** heading above its quota. When the active login changes (from the app,

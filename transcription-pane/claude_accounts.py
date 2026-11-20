@@ -140,10 +140,10 @@ def _epoch_of(value):
 #   id=opc-pane@public_status,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Project the selector and running counts apart from per-label monthly health and annual local capture metadata. Whitelist public fields and require a matching signed-in Max proof for monthly health.,
+#   comment=Project the selector and running counts apart from each label's email and login facts. Keep the email already present on the named row even if auth omits it; monthly verification and annual capture remain distinct.,
 # ]
 def public_status(payload):
-    """Project selector, running accounts, monthly health and annual metadata without private fields."""
+    """Project per-label email and login facts beside the selector, without private fields."""
     if not isinstance(payload, dict):
         return None
     selected = payload.get('selected') or payload.get('active') or payload.get('current') or {}
@@ -165,10 +165,12 @@ def public_status(payload):
         auth = fields.get('auth') if isinstance(fields.get('auth'), dict) else {}
         details = {key: value for key, value in fields.items() if key != 'identity'}
         details.update({key: value for key, value in auth.items()
-                        if key in ('email', 'subscriptionType', 'loggedIn')})
-        identity = _public_identity(fields.get('identity'))
-        if not identity:
-            identity = _public_identity(details)
+                        if key in ('subscriptionType', 'loggedIn')})
+        address = _public_identity({'email': auth.get('email')}) or _public_identity({'email': fields.get('email')})
+        details.update(address)
+        identity = _public_identity(fields.get('identity')) or _public_identity(details)
+        if address:
+            identity.setdefault('email', address['email'])
         enrolled = fields.get('enrolled')
         if enrolled is None and isinstance(auth.get('loggedIn'), bool):
             enrolled = auth['loggedIn']
