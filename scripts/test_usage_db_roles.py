@@ -156,6 +156,31 @@ def test_relay_header_role_reaches_the_ledger_for_all_three_seats():
     assert actual == [r[2] for r in roles]
 
 
+@pytest.mark.parametrize("identifier,ledger_role,row", [
+    ("SERIES_AUTHOR", "series author", "SPEC_AUTHOR.write"),
+    ("TEST_AUTHOR", "test author", "IMPL.acceptance_tests"),
+    ("READINESS_READER", "readiness reader", "AUDIT_SPEC.readiness"),
+    ("PIECE_CHECKER", "piece checker", "AUDIT_IMPL.piece_check"),
+])
+def test_relay_front_end_role_reaches_the_ledger(identifier, ledger_role, row):
+    import oc_seat
+    import oc_stamp
+    import oc_telemetry
+    slot = identifier.replace("_", " ")
+    assert oc_seat.title_role("Relay work", f"session_role: {identifier}\n") == slot
+    assert oc_telemetry.role_of_title(f"{slot} · U2, spec audit and implementation") == slot
+    title = f"[ap:PROG]-001 ▸ ⚡ quick worker · [ap:SOCKET] · {slot} · Unit"
+    assert role({"title": title, "metadata": {"quick": True}})[0] == ledger_role
+    assert oc_stamp.role_row(slot) == row
+
+
+def test_series_author_uses_the_dispatch_role_before_its_header_or_manual():
+    import oc_seat
+    note = "session_role: SERIES_AUTHOR\ndispatch:\n  role: SERIES_AUTHOR\n  role_manual: '[ap:COQHBV]'\n"
+    assert oc_seat.title_role("Prompt · Unit", note) == "SERIES AUTHOR"
+    assert oc_seat.title_role("Prompt · Unit", note.replace("  role: SERIES_AUTHOR", "  role: SPEC_AUTHOR")) == "SPEC AUTHOR"
+
+
 @pytest.mark.parametrize("legacy,row,version,expected", [
     ("quick worker", "IMPL", 1, "implementer"),
     ("fork / forklift", "IMPL.repair", 1, "implementer"),

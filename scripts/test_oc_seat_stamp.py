@@ -104,6 +104,11 @@ EXPECTED = [
 ]
 
 
+@pytest.mark.parametrize("row", ["IMPL.acceptance_tests", "AUDIT_SPEC.readiness", "AUDIT_IMPL.piece_check"])
+def test_relay_front_end_rows_are_valid_explicit_seat_rows(row):
+    assert oc_seat.checked_row(row) == row
+
+
 @pytest.mark.parametrize("path,launcher,row,row_by", EXPECTED)
 def test_every_start_path_stamps_its_launch(runtime, capsys, path, launcher, row, row_by):
     backend, written = start_path(runtime, path)

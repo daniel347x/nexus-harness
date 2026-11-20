@@ -225,6 +225,8 @@ def test_audit_family_from_containers(containers, family):
     ("SPEC AUDITOR", None, "AUDIT_SPEC.single"),
     ("STRICTNESS", None, "AUDIT_SPEC.strictness"),
     ("CONSOLIDATION AUDITOR", None, "AUDIT_CONSOL.single"),
+    ("READINESS_READER", "AUDIT_IMPL", "AUDIT_SPEC.readiness"),
+    ("PIECE_CHECKER", "AUDIT_SPEC", "AUDIT_IMPL.piece_check"),
     ("GENERAL AUDITOR", "AUDIT_IMPL", "AUDIT_IMPL.single"),     # any other auditor: its family's .single
     ("GENERAL AUDITOR", "AUDIT_REMED", "AUDIT_REMED"),
     ("GENERAL AUDITOR", None, None),
@@ -361,8 +363,14 @@ def test_readers_never_raise():
 # Relay series additions: existing test bodies above remain unchanged.
 def test_relay_stamp_entries_are_additive_and_keep_the_family_order():
     import hashlib
-    additions = {"IMPL.step_up": "takes a piece a cheaper implementer handed up"}
-    roles = {"step down implementer": "IMPL.primary", "step up implementer": "IMPL.step_up"}
+    additions = {
+        "IMPL.step_up": "takes a piece a cheaper implementer handed up",
+        "IMPL.acceptance_tests": "writes a relay series' acceptance tests before its legs",
+        "AUDIT_SPEC.readiness": "reads a relay series' plan as its implementer would, before arming",
+        "AUDIT_IMPL.piece_check": "checks one finished relay piece before its dependants start",
+    }
+    roles = {"step down implementer": "IMPL.primary", "step up implementer": "IMPL.step_up",
+             "series author": "SPEC_AUTHOR.write", "test author": "IMPL.acceptance_tests"}
     assert all(S.ROWS.get(k) == v for k, v in additions.items())
     assert all(S.ROLE_ROWS.get(k) == v for k, v in roles.items())
     assert "oc_relay" in S.LAUNCHERS
@@ -381,7 +389,7 @@ def test_relay_stamp_entries_are_additive_and_keep_the_family_order():
     for name, (value, expected) in old.items():
         assert hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest() == expected, name
     codes = list(S.ROWS)
-    assert codes[codes.index("IMPL.revise") + 1:codes.index("RESEARCH")] == ["IMPL.step_up"]
+    assert codes[codes.index("IMPL.revise") + 1:codes.index("RESEARCH")] == ["IMPL.step_up", "IMPL.acceptance_tests"]
     assert S.T3_ROW_NAMES == AMENDMENT_3
     assert S.t3_helper_row("IMPL.step_up") == "HELPER.Implementer"
     assert S.role_row("STEP_DOWN_IMPLEMENTER") == "IMPL.primary"
