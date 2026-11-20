@@ -792,9 +792,27 @@ def _claude_extra_usage(data: dict) -> dict:
     return extra
 
 
+def _claude_five_hour(percent: Any, resets_at: Any) -> dict | None:
+    """Project only the reported quota and reset; an empty window is not a reading."""
+    if type(percent) not in (int, float) or not 0 <= percent <= 100:
+        percent = None
+    reset = _epoch(resets_at) if type(resets_at) in (str, int, float) else None
+    if reset is None or not math.isfinite(reset):
+        resets_at = None
+    if percent is None and resets_at is None:
+        return None
+    return {"label": "five-hour", "kind": "five_hour", "percent": percent, "resets_at": resets_at}
+
+
+# @beacon[
+#   id=oc-usage@read_claude_usage,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Read one stored login's quota. Keep weekly limits and scoped shares and read the named five-hour window beside them when supplied; a missing window stays unknown. Primary and banked reset requests retain separate backoffs.,
+# ]
 def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | None,
                        selected: dict, _banked: dict | None = None, _oauth: dict | None = None) -> dict:
-    """Read with a locally valid login; primary 429 stops GETs, banked-only limits keep healthy quota."""
+    """Read the stored login's weekly and five-hour windows; a primary 429 stops both GETs."""
     summary = oc_backend.account_summary(selected)
     oauth = _oauth
     if oauth is None:
@@ -830,11 +848,17 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
     if not isinstance(data, dict):
         return {"ok": False, "error": "usage endpoint returned no quota object", "account": summary, **banked}
     windows = []
+    short = None
     shares = {s.get("limit_index"): s for s in data.get("weekly_scoped_shares") or [] if isinstance(s, dict)}
     for i, lim in enumerate(data.get("limits") or []):
         if not isinstance(lim, dict):
             continue
         kind = lim.get("kind")
+        if kind == "five_hour":
+            candidate = _claude_five_hour(lim.get("percent"), lim.get("resets_at"))
+            if candidate and (short is None or short["percent"] is None):
+                short = candidate
+            continue
         if kind == "weekly_all":
             label = "weekly"
         elif kind == "weekly_scoped":
@@ -849,11 +873,20 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
             row["allowance_percent_of_weekly"] = share.get("allowance_percent_of_weekly")
             row["used_percent_of_weekly"] = share.get("used_percent_of_weekly")
         windows.append(row)
-    if not windows:  # older payload shape: the named weekly window only
+    if not windows:  # older payload shape: named weekly window
         week = data.get("seven_day")
         if isinstance(week, dict):
             windows.append({"label": "weekly", "kind": "seven_day", "percent": week.get("utilization"),
                             "resets_at": week.get("resets_at")})
+    # The named short window can sit beside weekly limits. Prefer an existing listed measurement
+    # and never combine a percentage from one representation with a reset from the other.
+    named_short = data.get("five_hour")
+    if isinstance(named_short, dict) and (short is None or short["percent"] is None):
+        candidate = _claude_five_hour(named_short.get("utilization"), named_short.get("resets_at"))
+        if candidate and (short is None or candidate["percent"] is not None):
+            short = candidate
+    if short is not None:
+        windows.append(short)
     opus_scoped = any("opus" in w["label"].lower() for w in windows)
     if not windows:
         return {"ok": False, "error": "usage endpoint returned no quota windows", "account": summary, **banked}
@@ -1511,22 +1544,32 @@ def render_chatgpt_accounts(data: dict) -> list[str]:
 
 def render(claude: dict, chatgpt: dict | None, frame_line: str | None = None,
            api_readings: dict[str, dict] | None = None) -> list[str]:
-    """The human lines; optional API-key readings append after the unchanged Claude/ChatGPT blocks."""
+    """Show the Claude windows separately; optional API-key readings follow Claude and ChatGPT."""
     lines = []
     if claude is not None:
         if claude.get("ok") or claude.get("stale"):
             title = claude.get("plan") or "?"
             lines.append(f"🔋 Claude Max ({title})" + _account_tail(claude)
                          + (" · STALE — historical reading, NOT current quota" if claude.get("stale") else ""))
-            if claude.get("observed_at") is not None:
+            observed = claude.get("observed_at")
+            if observed is not None:
                 lines.append("   " + _as_of(claude))
             for w in claude["windows"]:
+                if w.get("kind") == "five_hour":
+                    reset = _epoch(w["resets_at"])
+                    if reset is not None and reset <= time.time() and (observed is None or observed < reset):
+                        lines.append(f"   {w['label']:<14}unknown (reset since the last reading)")
+                        continue
                 tail = ""
                 if w.get("allowance_percent_of_weekly") is not None:
                     tail = (f"  (may use up to {_pct(w['allowance_percent_of_weekly'])} of the weekly total; "
                             f"so far {_pct(w.get('used_percent_of_weekly'))} of it)")
                 lines.append(f"   {w['label']:<14}{_pct(w['percent']):>5}  "
                              + ("recorded reset " if claude.get("stale") else "resets ") + when(w['resets_at']) + tail)
+            if not any(w.get("kind") == "five_hour" for w in claude["windows"]):
+                lines.append("   five-hour     unknown (no reading for this window)")
+            if not any(w.get("label") == "weekly" for w in claude["windows"]):
+                lines.append("   weekly        unknown (no reading for this window)")
             if not claude.get("opus_separate"):
                 lines.append("   Opus: no separate limit (it draws on the weekly total)")
             lines.append("   " + oc_backend.extra_usage_line(claude.get("extra_usage")))

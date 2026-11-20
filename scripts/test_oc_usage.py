@@ -85,6 +85,86 @@ def test_the_older_payload_shape_reads_weekly_room(tmp_path):
     assert claude["windows"][0]["percent"] == 53
 
 
+def test_claude_top_level_five_hour_survives_weekly_limits(tmp_path, monkeypatch):
+    import oc_subscriptions as subs
+
+    path, _ = _files(tmp_path, NOW + 3600)
+    reset = "2026-10-18T20:00:00+00:00"
+    payload = {**CLAUDE_PAYLOAD, "five_hour": {"utilization": 12.5, "resets_at": reset},
+               "seven_day": {"utilization": 99, "resets_at": reset}}
+    raw = oc_usage.claude_usage(lambda url, headers: payload, path, now=NOW, account=_account())
+    assert raw["ok"]
+    assert [(w["kind"], w["percent"]) for w in raw["windows"]] == [
+        ("weekly_all", 53), ("weekly_scoped", 9), ("five_hour", 12.5)]
+    assert raw["windows"][1]["allowance_percent_of_weekly"] == 50
+    assert raw["windows"][2] == {"label": "five-hour", "kind": "five_hour", "percent": 12.5, "resets_at": reset}
+    monkeypatch.setattr(oc_usage.time, "time", lambda: NOW)
+    assert any("five-hour" in line and "12.5%" in line for line in oc_usage.render(raw, None))
+    normalized = subs.normalize_claude(oc_usage._compat_subscription_account("claude", "work"), raw,
+                                       subs.Context(now=NOW))
+    assert [w["id"] for w in normalized["windows"]] == ["weekly", "weekly:fable", "5h"]
+    short = normalized["windows"][2]
+    assert short["scope"] == "account" and short["percent_used"] == 12.5
+    assert short["resets_at"] == oc_usage._epoch(reset)
+
+
+@pytest.mark.parametrize("five_hour, expected", [
+    (None, []),
+    ({}, []),
+    ({"utilization": True, "resets_at": "not a timestamp"}, []),
+    ({"utilization": 0, "resets_at": None}, [(0, None)]),
+    ({"utilization": None, "resets_at": NOW + 300}, [(None, NOW + 300)]),
+])
+def test_claude_five_hour_keeps_only_provider_values(tmp_path, five_hour, expected):
+    path, _ = _files(tmp_path, NOW + 3600)
+    payload = {"seven_day": CLAUDE_PAYLOAD["seven_day"], "five_hour": five_hour}
+    reading = oc_usage.claude_usage(lambda url, headers: payload, path, now=NOW, account=_account())
+    assert reading["ok"]
+    assert (reading["windows"][0]["kind"], reading["windows"][0]["percent"]) == ("seven_day", 53)
+    short = [(w["percent"], w["resets_at"]) for w in reading["windows"] if w["kind"] == "five_hour"]
+    assert short == expected
+    if not expected:
+        assert any("five-hour     unknown" in line for line in oc_usage.render(reading, None))
+
+
+@pytest.mark.parametrize("listed_percent", [None, 0])
+def test_claude_five_hour_prefers_measured_listed_window_without_duplication(tmp_path, listed_percent):
+    path, _ = _files(tmp_path, NOW + 3600)
+    payload = {"limits": [{"kind": "five_hour", "percent": listed_percent, "resets_at": NOW + 120}],
+               "five_hour": {"utilization": 20, "resets_at": NOW + 240}}
+    reading = oc_usage.claude_usage(lambda url, headers: payload, path, now=NOW, account=_account())
+    assert reading["ok"] and len(reading["windows"]) == 1
+    assert reading["windows"][0] == {
+        "label": "five-hour", "kind": "five_hour", "percent": 20 if listed_percent is None else 0,
+        "resets_at": NOW + (240 if listed_percent is None else 120),
+    }
+    assert any("weekly        unknown" in line for line in oc_usage.render(reading, None))
+
+
+def test_fresh_claude_weekly_only_does_not_reuse_a_historical_five_hour(tmp_path, monkeypatch):
+    path, _ = _files(tmp_path, NOW + 3600)
+    reset = NOW + 40
+    payload = {**CLAUDE_PAYLOAD, "five_hour": {"utilization": 20, "resets_at": reset}}
+    options = {"account": _account(), "cache_dir": tmp_path / "usage-cache", "force": True}
+
+    def read(fetch, now):
+        return oc_usage.claude_usage(fetch, path, now=now, **options)
+
+    def fail(url, headers):
+        raise oc_usage.UsageHTTPError(503)
+
+    fresh = read(lambda url, headers: payload, NOW)
+    assert fresh["observed_at"] == NOW and fresh["windows"][-1]["percent"] == 20
+    historical = read(fail, NOW + 30)
+    assert not historical["ok"] and historical["stale"]
+    assert historical["observed_at"] == NOW and historical["windows"] == fresh["windows"]
+    monkeypatch.setattr(oc_usage.time, "time", lambda: reset + 1)
+    assert any("unknown (reset since the last reading)" in line for line in oc_usage.render(historical, None))
+    weekly_only = read(lambda url, headers: {**CLAUDE_PAYLOAD, "five_hour": None}, NOW + 60)
+    assert weekly_only["ok"] and not weekly_only["stale"] and weekly_only["observed_at"] == NOW + 60
+    assert weekly_only["windows"] == fresh["windows"][:-1]
+
+
 def test_expired_codex_token_is_one_line_and_never_fetched(tmp_path):
     claude_path, codex_path = _files(tmp_path, NOW - 60)
     calls = []
@@ -602,19 +682,26 @@ def test_third_enrolled_usage_resolves_its_own_login_and_cache(tmp_path, monkeyp
     seen = []
 
     def fetch(url, headers):
-        seen.append(headers['Authorization'])
-        return _cedar() if 'cedar_ember' in url else CLAUDE_PAYLOAD
+        auth = headers["Authorization"]
+        seen.append(auth)
+        if "cedar_ember" in url:
+            return _cedar()
+        five_hour = {"utilization": 11, "resets_at": NOW + 60} if auth == "Bearer third-synthetic" else None
+        return {**CLAUDE_PAYLOAD, "five_hour": five_hour}
 
     monkeypatch.setattr(oc_usage, 'http_json', fetch)  # use the real shared-cache path with fake transport
     monkeypatch.setattr(oc_usage, 'CLAUDE_CACHE_DIR', tmp_path / 'state/claude-usage')
     third, _ = oc_usage.account_usage('third', fetch, now=NOW, cli_version='2.1.300')
     assert third['ok'] and third['account']['label'] == 'third'
+    assert third["windows"][-1] == {"label": "five-hour", "kind": "five_hour", "percent": 11, "resets_at": NOW + 60}
     assert seen and set(seen) == {'Bearer third-synthetic'}
     before = list(seen)
     repeated, _ = oc_usage.account_usage('third', fetch, now=NOW + 1, cli_version='2.1.300')
     assert repeated['ok'] and seen == before
+    assert repeated["windows"] == third["windows"]
     work, _ = oc_usage.account_usage('work', fetch, now=NOW + 1, cli_version='2.1.300')
     assert work['ok'] and work['account']['label'] == 'work'
+    assert not any(w["kind"] == "five_hour" for w in work["windows"])
     assert seen[-1] == 'Bearer work-synthetic'
     assert not accounts.selector_path().exists()
 
