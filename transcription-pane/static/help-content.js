@@ -204,7 +204,7 @@ window.opcHelpContent = {
               {title: 'Why we forklift to start a program', lines: [
                 '- **Your words go straight in.** You have to explain a program to the Manager anyway, and that explanation is the best source material there is. A [[forklift]] is a copy of that conversation: a straight line from your words to the program, with nothing watered down.',
                 '- **It spares the Manager\'s context.** Once a program exists, the program is the source of truth. Setting it up in a fork costs the same as doing it in the Manager, without filling the Manager\'s own conversation.',
-                '- **It knows how.** A plain fork would first have to look up how to start a program: extra tool calls. The forklift is handed that know-how.',
+                '- **It knows how, and its checks are done for it.** A plain fork would first have to look up how to start a program and run the usual checks: extra round trips, each re-reading the whole conversation. The forklift\'s call hands it that know-how and those checks as it starts, so it reads only what this program needs, planned in one go.',
                 '- **A quick worker would water it down.** The Manager would have to write it a prompt: an intermediary between your words and the program. Why not avoid it?',
               ]},
               {title: 'Good to know', lines: [
@@ -227,7 +227,7 @@ window.opcHelpContent = {
               ['Steering it', 'While it prepares: `oc.sh steer "[ap:REPORT]" --sid ‹forklift id› --socket "[ap:REPORT]" --rules --record --file …`, where REPORT is its `🚜 Forklift` Anchor Point. Once it has launched, steer the program\'s Conductor instead.'],
             ],
             fine: [
-              '- Before launching it checks quota, the health of the hosts, and programs already running on the same ground. Its ROUTE line says what it did about any overlap: PROCEED (it launched), PROCEED+NOTE (launched, with one spot named for care), STEERED → a program (a running program already owns the subject, so it passed your request to that program\'s Conductor instead), WAITING for a named event (it launches the program with that event as its gate; if the event is far off, it launches nothing), or ASK DAN (two of your requests contradict; it launched nothing and asks).',
+              '- Its call gathers the usual checks as it starts (quota, the health of the hosts, programs already running on the same ground), and the forklift reads them before it launches. Its ROUTE line says what it did about any overlap: PROCEED (it launched), PROCEED+NOTE (launched, with one spot named for care), STEERED → a program (a running program already owns the subject, so it passed your request to that program\'s Conductor instead), WAITING for a named event (it launches the program with that event as its gate; if the event is far off, it launches nothing), or ASK DAN (two of your requests contradict; it launched nothing and asks).',
               '- A reported STEERED, ASK DAN or far-off WAITING route ends cleanly, with the outcome first. The Manager tells you what happened in one line. Missing Results and unconfirmed launches still need attention.',
               '- A full program\'s bell rings at its launch only, whether `--doorbell` says launch or program.',
               '- The call watches for 3,000 s in all, then reports still running and prints the line that re-arms it: `oc.sh seat wait --forklift ‹id› --max 3000` (with `--doorbell program` if that was asked), or, once the bell has moved to the Conductor, a plain wait on the Conductor. This Manager notification exits 0; internal waits and other callers retain 2.',
@@ -1108,7 +1108,7 @@ window.opcHelpContent = {
           {group: 'Step 5 · The programs obey', sub: 'at the next start, never by stopping work', cat: 'al-program'},
           {text: [
             '**A Conductor obeys a line from its next start of a worker.** It keeps the line in its program\'s state record (the `allocator:` block of its [[ConductorState]], or `quick_state.allocator` in a quick program), so a successor obeys it too. Running workers land on the seats they started on.',
-            '**A forklift seeds a new program from the same reading:** it runs `oc.sh posture`, reads the priced menu, and writes an *Allocator seed advice* block, the cast and the lines into the new program\'s [[Brief]].',
+            '**A forklift seeds a new program from the same reading:** its call gathers `oc.sh posture` and the priced menu as it starts; it writes an *Allocator seed advice* block, the cast and the lines into the new program\'s [[Brief]].',
             '**A quick launch prints its seats\' posture:** one line naming each seat\'s subscription and band, and a warning that names the next open seat when one reads hot or wall.',
             'How each one reads it: {{al-obeys|How programs obey}}.',
           ]},
@@ -2325,7 +2325,7 @@ window.opcHelpContent = {
           {
             id: 'al-o-seed', cat: 'al-once', name: 'A forklift\'s seed step', toc: 'Seed advice',
             in: 'A new program starts from the same reading.',
-            lives: 'The forklift runs `oc.sh posture`, reads the priced menu, and writes an *Allocator seed advice* block, the cast and the lines into the Brief; it adds the program to the status page (a full one always).',
+            lives: 'The forklift reads `oc.sh posture` and the priced menu (its call gathers both as it starts) and writes an *Allocator seed advice* block, the cast and the lines into the Brief; it adds the program to the status page (a full one always).',
             back: '**The forklift**; it may ask the allocator.',
             brief: [
               {title: 'Its rules', lines: [
