@@ -296,5 +296,138 @@ class DisconnectedHistoryTests(unittest.TestCase):
             serving.join(2)
 
 
+class OpenCodeDepartureTests(unittest.TestCase):
+    """Queued OpenCode observation skips a departed viewer; Manager Send does not wait on that lock."""
+
+    def test_g_departed_queued_opencode_viewer_makes_no_upstream_request(self):
+        from test_opencode_conversation import SID, Wire, message
+        import opencode_conversation as oc
+
+        wire = Wire([message(i) for i in range(6)])
+        reader = oc.OpenCodeConversation(wire.request)
+        queued = QueuedLock(reader.lock)
+        reader.lock = queued
+        entered = threading.Event()
+
+        class Handler(server.Handler):
+            def log_message(self, *args):
+                pass
+
+            def _opencode_route(self, path, query):
+                try:
+                    return super()._opencode_route(path, query)
+                finally:
+                    entered.set()
+
+        httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        httpd.opencode_conversation = reader
+        serving = threading.Thread(target=httpd.serve_forever, daemon=True)
+        serving.start()
+        reader.lock.acquire()
+        before = len(wire.calls)
+        client = None
+        try:
+            client = socket.create_connection(httpd.server_address, timeout=2)
+            client.sendall(('GET /api/opencode/events?' + urlencode({'id': SID, 'fromSeq': 0}) +
+                            ' HTTP/1.1\r\nHost: 127.0.0.1:' + str(httpd.server_address[1]) +
+                            '\r\nConnection: close\r\n\r\n').encode())
+            self.assertTrue(queued.queued.wait(2), 'the OpenCode request never reached the reader queue')
+            client.shutdown(socket.SHUT_RDWR)
+            client.close()
+            client = None
+            reader.lock.release()
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(wire.calls[before:], [], 'a departed queued OpenCode viewer still read upstream')
+        finally:
+            if reader.lock.lock.locked():
+                try:
+                    reader.lock.release()
+                except RuntimeError:
+                    pass
+            if client is not None:
+                client.close()
+            httpd.shutdown()
+            httpd.server_close()
+            serving.join(2)
+
+    def test_i_manager_send_is_not_blocked_by_an_observation(self):
+        from test_opencode_conversation import SID, Wire, message
+        import opencode_conversation as oc
+
+        wire = Wire([message(0)])
+        reader = oc.OpenCodeConversation(wire.request)
+        held, release = threading.Event(), threading.Event()
+
+        class Managers:
+            def __init__(self):
+                self.calls = []
+
+            def defaults(self):
+                self.calls.append('defaults')
+                return {'schemaVersion': 1, 'backend': 'opencode', 'ok': True}
+
+            def receipt(self, operationId):
+                self.calls.append(('receipt', operationId))
+                return {'schemaVersion': 1, 'backend': 'opencode', 'operationId': operationId}
+
+            def execute(self, operationId, kind):
+                self.calls.append(('execute', kind, operationId))
+                return {'schemaVersion': 1, 'backend': 'opencode', 'ok': True, 'operationId': operationId}
+
+            def prepare(self, args):
+                self.calls.append('prepare')
+                return {'schemaVersion': 1, 'backend': 'opencode'}
+
+        managers = Managers()
+
+        class Handler(server.Handler):
+            def log_message(self, *args):
+                pass
+
+        httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        httpd.opencode_conversation = reader
+        httpd.opencode_managers = managers
+        serving = threading.Thread(target=httpd.serve_forever, daemon=True)
+        serving.start()
+
+        def hold():
+            with reader.lock:
+                held.set()
+                release.wait(3)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.assertTrue(held.wait(1))
+        try:
+            started = time.monotonic()
+            connection = http.client.HTTPConnection(*httpd.server_address, timeout=1)
+            connection.request('GET', '/api/opencode/launch-defaults')
+            answer = connection.getresponse()
+            self.assertEqual(answer.status, 200)
+            answer.read()
+            connection.close()
+            body = json.dumps({'schemaVersion': 1, 'backend': 'opencode', 'operationId': 'op_fixture'})
+            connection = http.client.HTTPConnection(*httpd.server_address, timeout=1)
+            connection.request('POST', '/api/opencode/send', body, {'Content-Type': 'application/json'})
+            answer = connection.getresponse()
+            self.assertEqual(answer.status, 200)
+            answer.read()
+            connection.close()
+            connection = http.client.HTTPConnection(*httpd.server_address, timeout=1)
+            connection.request('GET', '/api/opencode/receipt?' + urlencode({'operationId': 'op_fixture'}))
+            answer = connection.getresponse()
+            self.assertEqual(answer.status, 200)
+            answer.read()
+            connection.close()
+            self.assertLess(time.monotonic() - started, 0.8, 'Manager Send/receipt waited behind the observation lock')
+            self.assertEqual(managers.calls, ['defaults', ('execute', 'send', 'op_fixture'), ('receipt', 'op_fixture')])
+        finally:
+            release.set()
+            holder.join(2)
+            httpd.shutdown()
+            httpd.server_close()
+            serving.join(2)
+
+
 if __name__ == '__main__':
     unittest.main()
