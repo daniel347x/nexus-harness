@@ -17,7 +17,7 @@ Run from the product worktree, through the launcher:
 
 ```text
 bash scripts/oc.sh relay start --series "[ap:SERIES]" --program "[ap:PROG]" \
-  --agent cheap-one,cheap-two [--step-up-agent stronger|none] \
+  --agent cheap-one,cheap-two [--step-up-agent gpt-one,gpt-two|none] \
   [--implementer-agent frontier] [--legs 4] \
   (--audit "[ap:AUDIT]" --finder-agent finder --adjudicator-agent adjudicator \
     [--lump first | --lump-with "[ap:PREVIOUS]"] [--overlap] | --round) \
@@ -27,12 +27,12 @@ bash scripts/oc.sh relay start --series "[ap:SERIES]" --program "[ap:PROG]" \
 bash scripts/oc.sh relay wait --series "[ap:SERIES]" [--max 6900]
 bash scripts/oc.sh relay status [--series "[ap:SERIES]"] [--json]
 bash scripts/oc.sh relay resume --series "[ap:SERIES]" \
-  [--agent LIST] [--step-up-agent AGENT|none] \
+  [--agent LIST] [--step-up-agent LIST|none] \
   [--finder-agent AGENT] [--adjudicator-agent AGENT] \
   [--ruling "[ap:DECISION]"] [--audit-deferred]
 bash scripts/oc.sh relay cancel --series "[ap:SERIES]"
 bash scripts/oc.sh relay seats --series "[ap:SERIES]" \
-  [--agent LIST] [--step-up-agent AGENT|none] [--implementer-agent AGENT] \
+  [--agent LIST] [--step-up-agent LIST|none] [--implementer-agent AGENT] \
   [--finder-agent AGENT] [--adjudicator-agent AGENT]
 bash scripts/oc.sh relay prescreen --series "[ap:SERIES]" [--base COMMIT] [--head COMMIT]
 ```
@@ -40,8 +40,9 @@ bash scripts/oc.sh relay prescreen --series "[ap:SERIES]" [--base COMMIT] [--hea
 `start` validates the prepared first socket, standing prompt, agents and audit
 slots before starting, then detaches one owner. Exactly one of `--audit` and
 `--round` is required. P0 and `route: frontier` require `--implementer-agent`.
-`--legs` is 1–4. The ordered `--agent` list is only for step-down fallback;
-auditors and step-up legs never fall back to it.
+`--legs` is 1–4. The ordered `--agent` list is only for step-down fallback.
+Step-up legs try their own ordered list of GPT agents; neither they nor
+auditors fall back to the step-down list.
 
 Arm `wait` in the background. Exit 2 means re-arm the same command. `seats`
 changes the next start, not a running seat. `cancel` lets a running leg land and

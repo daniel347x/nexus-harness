@@ -1640,8 +1640,31 @@ def test_r3_pending_future_handup_runs_prerequisite_then_stronger_piece_without_
     assert len([c for c in runtime.captures if c[1].startswith("📊")]) == 1
 
 
-@pytest.mark.parametrize("refused", [False, True])
-def test_r3_no_stronger_seat_runs_only_transitively_independent_pieces_then_waits(process_fixture, refused):
+def test_c5_stepup_tries_the_second_agent_on_the_same_socket(process_fixture):
+    runtime = FakeRuntime(landings=[addendum(step_up="P2"), addendum(pieces_done=["P2"]),
+                                     addendum(pieces_done=["P3"])])
+    native, starts = runtime.start_leg, []
+
+    def start_leg(agent, socket, program, role):
+        starts.append((agent, socket, role))
+        if agent == "strong-first":
+            raise SystemExit(6)
+        return native(agent, socket, program, role)
+
+    runtime.start_leg = start_leg
+    assert R.start(start_args("--step-up-agent", "strong-first, strong-second"), runtime=runtime) == 0
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert [agent for agent, _, _ in starts] == ["cheap-one", "strong-first", "strong-second", "cheap-one"]
+    assert starts[1][1:] == starts[2][1:] == (state["legs"][1]["socket"], "step-up implementer")
+    assert [attempt["agent"] for attempt in state["legs"][1]["attempts"]] == ["strong-first", "strong-second"]
+    assert not state.get("unstarted_step_ups")
+
+
+@pytest.mark.parametrize("step_up_agent,expected", [
+    (None, []), ("none", []), ("strong-first,strong-second", ["strong-first", "strong-second"]),
+])
+def test_r3_no_stronger_seat_runs_only_transitively_independent_pieces_then_waits(
+        process_fixture, step_up_agent, expected):
     pieces = [piece(), piece("P2"), piece("P3", after=["P2"]), piece("P4", after=["P3"]),
               piece("P5"), piece("P6")]
     runtime = FakeRuntime(pieces=pieces, landings=[addendum(step_up="P2"),
@@ -1653,16 +1676,19 @@ def test_r3_no_stronger_seat_runs_only_transitively_independent_pieces_then_wait
             raise SystemExit(6)
         return native(agent, socket, program, role)
     runtime.start_leg = start
-    flags = ["--step-up-agent", "strong"] if refused else []
+    flags = ["--step-up-agent", step_up_agent] if step_up_agent else []
     assert R.start(start_args(*flags), runtime=runtime) == 3
     state = R.SeriesStore("[ap:SERIES]").read()
     assert state["outcome"]["reason"] == "step_up_wait"
     assert [leg["header"]["pieces"] for leg in state["legs"][1:]] == [["P5", "P6"]]
     assert len(state["legs"]) == 2
-    assert sum(role == "step-up implementer" for _, role in attempts) == int(refused)
-    if refused:
+    assert attempts == [("cheap-one", "step-down implementer"),
+                        *((agent, "step-up implementer") for agent in expected),
+                        ("cheap-one", "step-down implementer")]
+    if expected:
         assert len(state["unstarted_step_ups"]) == 1
-        assert state["unstarted_step_ups"][0]["attempts"][0]["status"] == "start_refused"
+        assert [(attempt["agent"], attempt["status"]) for attempt in state["unstarted_step_ups"][0]["attempts"]] == [
+            (agent, "start_refused") for agent in expected]
 
 
 def test_r3_waiting_handup_seats_and_resume_starts_it_and_reuses_a_matching_refused_socket(process_fixture, monkeypatch):
@@ -1686,12 +1712,18 @@ def test_r3_waiting_handup_seats_and_resume_starts_it_and_reuses_a_matching_refu
     assert waiting["outcome"]["reason"] == "step_up_wait"
     socket = waiting["unstarted_step_ups"][0]["socket"]
     runtime.start_leg = native
-    R.seats(R.parser().parse_args(["seats", "--series", "[ap:SERIES]", "--step-up-agent", "strong"]), runtime=runtime)
+    R.seats(R.parser().parse_args(["seats", "--series", "[ap:SERIES]", "--step-up-agent", "strong,alt"]), runtime=runtime)
+    assert store.read()["cast"]["step_up"] == ["strong", "alt"]
     monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
-    R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime)
+    R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]", "--step-up-agent", "alt,strong"]), runtime=runtime)
     assert R.owner(store, runtime=runtime) == 0
-    assert runtime.started[1]["socket"] == socket and runtime.started[1]["agent"] == "strong"
+    assert runtime.started[1]["socket"] == socket and runtime.started[1]["agent"] == "alt"
     assert [leg["leg"] for leg in store.read()["legs"]] == [1, 2, 3]
+
+
+def test_c5_validates_each_stepup_agent_before_arming(process_fixture):
+    with pytest.raises(R.FormError, match="Unknown agent"):
+        R.validate_start(start_args("--step-up-agent", "strong,unknown-agent"), FakeRuntime())
 
 
 def test_r3_finished_handup_never_starts_a_stronger_redo(process_fixture):

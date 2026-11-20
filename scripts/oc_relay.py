@@ -1802,20 +1802,24 @@ def claude_first_error(result: dict | None, messages: list[dict]) -> Evidence:
     return Evidence("available", True, f"{result['category']}: {result.get('terminal_reason') or result.get('subtype')}")
 
 
-def agent_list(value: str) -> list[str]:
+def agent_list(value: str, flag="--agent") -> list[str]:
     agents = [entry.strip() for entry in value.split(",") if entry.strip()]
-    require(bool(agents), "--agent must name an ordered list")
+    require(bool(agents), f"{flag} must name an ordered list")
     return agents
 
 
+def step_up_agents(value: str | None) -> list[str]:
+    return [] if value in (None, "none") else agent_list(value, "--step-up-agent")
+
+
 def cast_from_args(args) -> dict:
-    return {"step_down": agent_list(args.agent), "step_up": None if args.step_up_agent in (None, "none") else args.step_up_agent,
+    return {"step_down": agent_list(args.agent), "step_up": step_up_agents(args.step_up_agent),
             "implementer": args.implementer_agent, "finder": args.finder_agent, "adjudicator": args.adjudicator_agent}
 
 
 def validate_cast(cast: dict, runtime: Runtime) -> None:
-    for agent in dict.fromkeys(cast["step_down"] + [
-            a for key, a in cast.items() if key != "step_down" and a is not None]):
+    singles = [cast[key] for key in ("implementer", "finder", "adjudicator") if cast[key] is not None]
+    for agent in dict.fromkeys(cast["step_down"] + cast["step_up"] + singles):
         runtime.validate_agent(agent)
 
 
@@ -2496,21 +2500,27 @@ def observe_back(store: SeriesStore, runtime: Runtime, leg: dict, options: dict)
     return result, None
 
 
+def leg_agents(cast: dict, role: str) -> list[str]:
+    if role == "step-down implementer":
+        return cast["step_down"]
+    if role == "step-up implementer":
+        return cast["step_up"]
+    return [cast["implementer"]]
+
+
 # @beacon[
 #   id=oc-relay@start_with_fallback,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Uses the existing seat owner for cheap-list fallback or one frontier attempt diverting a refused step-up without trying a cheaper seat.,
+#   comment=Walks the armed list for the leg's own seat and diverts a step-up only after its list is exhausted.,
 # ]
 def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int | None:
-    """Only step-down legs walk a list; a refused stronger start is deferred."""
+    """Step-down and step-up legs each try their own ordered list."""
     import oc_backend
     while True:
         state = store.read()
         role = leg["header"]["role"]
-        agents = (state["cast"]["step_down"] if role == "step-down implementer" else
-                  [state["cast"]["implementer"]] if role == "implementer" else
-                  [state["cast"]["step_up"]] if state["cast"]["step_up"] else [])
+        agents = leg_agents(state["cast"], role)
         if leg.get("agent_list") != agents:
             leg["agent_list"], leg["agent_index"] = agents, 0
         index = leg.get("agent_index", 0)
@@ -2523,10 +2533,7 @@ def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int 
         def claim(current):
             if current["cancel_requested"]:
                 return
-            armed = (current["cast"]["step_down"] if role == "step-down implementer" else
-                     [current["cast"]["implementer"]] if role == "implementer" else
-                     [current["cast"]["step_up"]] if current["cast"]["step_up"] else [])
-            if armed != agents:
+            if leg_agents(current["cast"], role) != agents:
                 return
             leg.update(phase="starting", agent=agents[index], start=leg["start"] or utc_now())
             attempts = leg.setdefault("attempts", [])
@@ -2539,10 +2546,7 @@ def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int 
         current = store.update(claim)
         if current["cancel_requested"]:
             return finish(store, runtime, "cancelled", "No further leg was started")
-        armed = (current["cast"]["step_down"] if role == "step-down implementer" else
-                 [current["cast"]["implementer"]] if role == "implementer" else
-                 [current["cast"]["step_up"]] if current["cast"]["step_up"] else [])
-        if armed != agents:
+        if leg_agents(current["cast"], role) != agents:
             continue
         output = io.StringIO()
         try:
@@ -2565,15 +2569,15 @@ def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int 
 #   id=oc-relay@defer_step_up,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Keeps a refused stronger-seat attempt without charging a leg or cap slot and diverts independent work before step_up_wait.,
+#   comment=Keeps exhausted step-up attempts without charging a leg or cap slot and diverts independent work before step_up_wait.,
 # ]
 def defer_step_up(store: SeriesStore, leg: dict) -> None:
-    """A refused start is evidence, not a used leg; never retry it in this run."""
+    """Keep the exhausted list as evidence without counting an unstarted leg."""
     leg["phase"] = "step_up_deferred"
     def deferred(state):
         state.setdefault("unstarted_step_ups", []).append(copy.deepcopy(leg))
         state["step_up_unavailable"] = {
-            "agent": state["cast"]["step_up"], "detail": leg.get("start_error", "No step-up seat is armed")}
+            "agents": leg["agent_list"], "detail": leg.get("start_error", "No step-up seat is armed")}
         state["legs"].pop()
     store.update(deferred)
 
@@ -2916,8 +2920,10 @@ def status(args) -> int:
 def apply_seats(state: dict, args) -> None:
     if getattr(args, "agent", None) is not None:
         state["cast"]["step_down"] = agent_list(args.agent)
-    for flag, key in (("step_up_agent", "step_up"), ("implementer_agent", "implementer"),
-                      ("finder_agent", "finder"), ("adjudicator_agent", "adjudicator")):
+    if getattr(args, "step_up_agent", None) is not None:
+        state["cast"]["step_up"] = step_up_agents(args.step_up_agent)
+    for flag, key in (("implementer_agent", "implementer"), ("finder_agent", "finder"),
+                      ("adjudicator_agent", "adjudicator")):
         value = getattr(args, flag, None)
         if value is not None:
             state["cast"][key] = None if value == "none" else value
@@ -3215,7 +3221,7 @@ def parser() -> argparse.ArgumentParser:
     arm.add_argument("--series", required=True)
     arm.add_argument("--program", required=True)
     arm.add_argument("--agent", required=True)
-    arm.add_argument("--step-up-agent")
+    arm.add_argument("--step-up-agent", help="Ordered comma-separated GPT agents, or none")
     arm.add_argument("--implementer-agent")
     arm.add_argument("--legs", type=int, default=4)
     route = arm.add_mutually_exclusive_group(required=True)
@@ -3246,7 +3252,8 @@ def parser() -> argparse.ArgumentParser:
     changing = commands.add_parser("seats")
     changing.add_argument("--series", required=True)
     for command in (again, changing):
-        for flag in ("agent", "step-up-agent", "finder-agent", "adjudicator-agent"):
+        command.add_argument("--step-up-agent", help="Ordered comma-separated GPT agents, or none")
+        for flag in ("agent", "finder-agent", "adjudicator-agent"):
             command.add_argument(f"--{flag}")
     changing.add_argument("--implementer-agent")
     stopping = commands.add_parser("cancel")
