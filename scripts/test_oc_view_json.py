@@ -214,7 +214,7 @@ def test_text_projection_preserves_pinned_verbose_layout(world, capsys):
     expected = [
         "PROGRAM VIEW · [ap:AAAAAA] · 0 running · 1 need you · 0 finished · 0 Manager jobs/sessions (0 running) · 2027-01-15 03:00 EST",
         "", "═" * 96,
-        "⏸ [ap:AAAAAA] Alpha · halted · C-002 idle 60m · Dan: choose",
+        "⏸ [ap:AAAAAA] Alpha · halted · C-002 idle 60m · 2 agents over 5h · Dan: choose",
         "📇 Purpose · 12-31 19:00 · M", "   Purpose text.",
         "📇 Result · 12-31 19:00 · C · halted", "   Result text.",
         "📇 Owed · 12-31 19:00 · C", "   - Dan: choose",
@@ -729,7 +729,7 @@ def test_frozen_v1_field_sets_are_exact_and_no_rendered_blocks_are_data(world):
                          "omitted", "starredBeyond", "entries", "error"}
     entry = wire["entries"][0]
     assert set(entry) == {"kind", "handle", "title", "group", "reason", "updatedAt", "sealed", "owed", "markers", "busyCount",
-                          "lead", "card", "detail"}
+                          "agentCount", "firstAt", "lead", "card", "detail"}
     assert set(entry["detail"]) == {"records", "conductors", "busy", "omittedBusy", "summary"}
     assert set(entry["detail"]["conductors"][0]) == {"sid", "number", "role", "status", "messages", "latestTool", "wakeTexts", "error"}
     assert set(entry["detail"]["summary"]) == {"status", "text", "at", "cached", "model", "effort", "seconds", "usage", "error"}
@@ -1130,7 +1130,7 @@ def test_trimmed_programs_keep_their_rows_and_real_names_in_any_window(world):
     assert (gamma["title"], gamma["markers"]) == ("Gamma, the Conductor's title", [N.TRIMMED])
     assert entries["[ap:AAAAAA]"]["markers"] == [] and wire["status"] == "ok"
     assert set(delta) == {"kind", "handle", "title", "group", "reason", "updatedAt", "sealed", "owed", "markers",
-                          "busyCount", "lead", "card", "detail"}
+                          "busyCount", "agentCount", "firstAt", "lead", "card", "detail"}
     assert wire["counts"]["finished"] == 14 and not world.writer_calls
     handles = [e["handle"] for e in wire["entries"]]
     assert handles.index("[ap:DDDDDD]") < handles.index("[ap:GGGGGG]")   # newest activity first among the finished
@@ -1396,3 +1396,12 @@ def test_a_tool_question_claims_one_tool_build_and_json_reports_it_beside_the_fa
     code, _err, _seen, wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", TOOL_Q)
     assert code == 0 and wire["entries"][0]["detail"]["summary"]["update"]["runId"] == run["runId"]
     assert spawned == [run["runId"]]
+
+
+def test_entries_carry_the_programs_agent_count_and_first_activity(world):
+    """agentCount and firstAt come from the same snapshot as the text's 'N agents over …', older sessions included."""
+    populated(world)
+    snapshot = build(all=True)
+    alpha = next(e for e in N.snapshot_wire(snapshot)["entries"] if e["handle"] == "[ap:AAAAAA]")
+    assert alpha["agentCount"] == 3 and alpha["firstAt"] == NOW - 101 * HOUR
+    assert "3 agents over 4d" in "\n".join(N.render_now(snapshot))

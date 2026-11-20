@@ -13,7 +13,9 @@ database cannot be read), the Claude host's inventory and transcripts, the local
 the seal ledger, the star store, and History's program units through `--find`'s index (history_rows): a program
 whose conversations were all trimmed keeps its row, marked 📦 trimmed, under its real name. A program whose
 Conductors are shown (running, or expanded by `-v`) also gets its sessions of any age, as a named program does,
-so an idle Conductor older than the window and its predecessors still appear. The compact view makes no Workflowy call; verbose and `--records` read each program
+so an idle Conductor older than the window and its predecessors still appear. Every program line also says how
+many agents the program has had and over how long ("37 agents over 6d"; JSON `agentCount`, `firstAt`): every
+session it ever had on both backends, or History's count when larger (program_reach). The compact view makes no Workflowy call; verbose and `--records` read each program
 root note once, cache-only (oc_view.read_program_records_bounded). Text and --json project the same built
 snapshot, including selections, omissions and verbose material; JSON never renders or pushes a modal.
 """
@@ -151,6 +153,7 @@ class Window:
     source: str = "database"
     claude: list = field(default_factory=list)   # every Claude session the host listed, any age (program_sessions)
     source_status: dict = field(default_factory=dict)
+    history: dict = field(default_factory=dict)  # History's program units, once read (history_rows → program_reach)
 
     def __post_init__(self):
         if not self.source_status:
@@ -170,16 +173,19 @@ def display_status(window: Window) -> dict:
     return {s["id"]: session_status(window, s["id"]) or "UNKNOWN" for s in window.sessions}
 
 
-def program_sessions(handles, claude=(), *, window=None) -> list[dict]:
+def program_sessions(handles, claude=(), *, window=None, failed=None) -> list[dict]:
     """Every session of these programs, any age: OpenCode database rows whose title or metadata names a handle (one
     read per hundred handles) and the given Claude sessions whose title names one. An unreadable all-age
-    database read qualifies the shared window rather than pretending the older Conductors do not exist."""
+    database read qualifies the shared window rather than pretending the older Conductors do not exist; a caller
+    that must not touch the window's coverage passes a `failed` list instead, which gets one entry per failed read."""
     handles = [h for h in dict.fromkeys(handles) if h]
     found = []
     for start in range(0, len(handles), 100):
         part = handles[start:start + 100]
         where = " or ".join(["instr(title, ?) > 0 or instr(coalesce(metadata, ''), ?) > 0"] * len(part))
         rows = db_sessions(where, tuple(x for h in part for x in (h, h)))
+        if rows is None and failed is not None:
+            failed.append(part)
         if rows is None and window is not None:
             window.source_status["opencode"] = "unavailable"
             note = "OpenCode all-age program sessions unavailable: older Conductors UNKNOWN"
@@ -268,6 +274,9 @@ class Row:
     sealed: str | None = None
     markers: list = field(default_factory=list)
     trimmed: bool = False     # History holds its conversations only (history_rows)
+    agents: int | None = None  # every session the program ever had (program_reach); None = not counted
+    first: float | None = None  # its first activity, epoch ms (program_reach)
+    agents_partial: bool = False  # a source was unreadable: agents is a lower bound
 
 
 def _busy(state) -> bool:
@@ -370,14 +379,27 @@ def lead_text(row: Row, status: dict, now_ms: float) -> str:
     return f"{who} idle {age((lead.get('time') or {}).get('updated'), now_ms)}"
 
 
+def reach_text(row: Row) -> str | None:
+    """'37 agents over 6d': how many sessions the program has ever had and from its first to its latest activity
+    (program_reach); '≥' when a source was unreadable; None when not counted."""
+    if not row.agents:
+        return None
+    text = f"{'≥' if row.agents_partial else ''}{row.agents} agent{'' if row.agents == 1 else 's'}"
+    if row.first and row.updated and row.updated > row.first:
+        text += f" over {age(row.first, row.updated)}"
+    return text
+
+
 def row_line(row: Row, status: dict, now_ms: float) -> str:
-    """The one compact line of a program or job."""
+    """The one compact line of a program or job; a program's agent count and span follow its who/when part."""
     glyph = GLYPH[row.group]
     if row.kind == "program":
         parts = [f"{glyph} {row.handle} {brief(row.title, 72)}"]
         others = [s for s in row.busy if not row.lead or s["id"] != row.lead["id"]]
+        reach = reach_text(row)
         if row.group == "running":
             parts.append(lead_text(row, status, now_ms) + (f" +{len(others)} busy" if others else ""))
+            parts += [reach] if reach else []
             if row.owed:
                 parts.append(f"owed {len(row.owed)}")
             if row.markers:
@@ -386,11 +408,13 @@ def row_line(row: Row, status: dict, now_ms: float) -> str:
             parts += [row.reason.split(" · ")[0], TRIMMED if row.trimmed and not row.lead else lead_text(row, status, now_ms)]
             if row.trimmed and row.lead:
                 parts.append(TRIMMED)
+            parts += [reach] if reach else []
             if row.owed:
                 parts.append(brief(row.owed[0], 120) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         else:
             state = ("done" if ((row.card or {}).get("result") or {}).get("state") == "done" else row.reason)
             parts += [state, f"last active {age(row.updated, now_ms)}"] + ([TRIMMED] if row.trimmed else [])
+            parts += [reach] if reach else []
             if row.owed:
                 parts.append("owed: " + brief(row.owed[0], 80) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         return " · ".join(parts)
@@ -818,6 +842,7 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards
     from program_cards import ProgramCards, core_of
     import oc_seal_ledger
     history, roots, problem = history_sources()
+    window.history = history or {}
     if problem:
         window.notes.append(problem)
     if not history:
@@ -860,6 +885,43 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards
     return sorted(rows, key=lambda r: (order[r.group], -r.updated))
 
 
+# @beacon[
+#   id=oc-view-now@program_reach,
+#   slice_labels=opc-basic,opc-boom,
+#   kind=ast,
+#   comment=Each listed program's size and age for the NOW line, -v and JSON (agentCount, firstAt), so agents see what the Programs pane shows: every session it ever had on both backends, grouped by ViewEntries as the rows are (parked seat bases excluded), or History's conversation count when larger (trimmed programs), and its first activity; one all-age database read per hundred programs and no Workflowy call; an unreadable read or Claude inventory makes the count a lower bound (≥, one note), never a false total.,
+# ]
+def program_reach(rows: list[Row], window: Window) -> None:
+    """Set each program row's agents (every session it ever had), first (its first activity, ms) and
+    agents_partial; the window and its coverage are left as they are."""
+    from oc_view_entries import ViewEntries
+    from program_cards import core_of
+    programs = [r for r in rows if r.kind == "program"]
+    if not programs:
+        return
+    failed = []
+    older = program_sessions([r.handle for r in programs], window.claude, failed=failed)
+    pool = {}
+    for s in [*window.sessions, *older]:
+        if isinstance(s, dict) and s.get("id"):
+            pool.setdefault(s["id"], s)
+    groups = {e.key[1]: e for e in ViewEntries(list(pool.values())).groups.values() if e.key[0] == "program"}
+    partial = bool(failed) or window.source_status.get("claude") != "ok"
+    for r in programs:
+        members = getattr(groups.get(r.handle), "members", None) or []
+        h = window.history.get(core_of(r.handle)) or {}
+        r.agents = max(len(members), h.get("conversations") or 0) or None
+        starts = [t for t in [*((s.get("time") or {}).get("created") for s in members), h.get("first")]
+                  if isinstance(t, (int, float)) and t > 0]
+        r.first = min(starts) if starts else None
+        r.agents_partial = partial and r.agents is not None
+    if partial:
+        note = "agent counts are lower bounds (≥): " + ("OpenCode all-age program sessions unavailable" if failed
+                                                         else "Claude sessions unavailable")
+        if note not in window.notes:
+            window.notes.append(note)
+
+
 @dataclass
 class NowSnapshot:
     as_of: float
@@ -880,7 +942,7 @@ class NowSnapshot:
 #   id=oc-view-now@build_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds one shared NOW snapshot (the live rows, then History's names, 📦 trimmed marks and trimmed programs through history_rows) with existing selections records and detail; account observation returns cached perspective and live messages while the common owner handles eligible ordinary or tool-mode replacements (--tools and its overrides passed through to summarize_rows).,
+#   comment=Builds one shared NOW snapshot (the live rows, then History's names, 📦 trimmed marks and trimmed programs through history_rows, then each program's agent count and first activity through program_reach) with existing selections records and detail; account observation returns cached perspective and live messages while the common owner handles eligible ordinary or tool-mode replacements (--tools and its overrides passed through to summarize_rows).,
 # ]
 async def build_now(args) -> NowSnapshot:
     """Build one NOW observation, with immediate account projection and detached replacements, never a model wait."""
@@ -902,6 +964,7 @@ async def build_now(args) -> NowSnapshot:
     else:
         rows = history_rows(rows, now_ms - seconds * 1000, window, cards=cards)
         targets = [r for r in rows if r.kind == "program" and (r.group != "finished" or args.all)] if args.verbose else []
+    program_reach(rows, window)
     records = {}
     if (args.records or targets) and not args.no_workflowy:
         from oc_view import read_program_records_bounded
@@ -970,6 +1033,7 @@ def entry_wire(row: Row, snapshot: NowSnapshot) -> dict:
     return {"kind": row.kind, "handle": row.handle, "title": row.title, "group": row.group, "reason": row.reason,
             "updatedAt": wire_time(row.updated), "sealed": row.sealed, "owed": list(row.owed),
             "markers": list(row.markers) + ([TRIMMED] if row.trimmed else []), "busyCount": len(row.busy),
+            "agentCount": row.agents, "firstAt": wire_time(row.first),
             "lead": {"sid": lead["id"], "number": row.number, "status": session_status(snapshot.window, lead["id"]),
                      "updatedAt": wire_time((lead.get("time") or {}).get("updated"))} if lead else None,
             "card": card_wire(row.card),

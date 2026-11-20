@@ -266,3 +266,33 @@ def test_running_line_carries_the_first_relay_marker(stores):
     row.markers = ["⚠ final reply reached proxy 3m ago, turn still open", "⚠ other"]
     line = N.row_line(row, w.status, NOW)
     assert line.endswith("⚠ final reply reached proxy 3m ago, turn still open (+1 more sessions)")
+
+
+def test_program_reach_counts_every_session_of_any_age_and_takes_historys_larger_count(stores, monkeypatch):
+    """Agents = every session the program ever had (window and all-age read, parked seat bases left out) or History's
+    conversation count when larger; first = its earliest activity; the line says '3 agents over 4d'."""
+    older = [session("ses_o1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 100 * HOUR),
+             session("ses_o2", "[ap:AAAAAA]-001 ▸ worker", NOW - 99 * HOUR, parent="ses_o1", program="[ap:AAAAAA]"),
+             session("ses_warm", "[ap:AAAAAA] seat base", NOW - 98 * HOUR, kind="warm", program="[ap:AAAAAA]")]
+    monkeypatch.setattr(N, "db_sessions", lambda where, params: [s for s in older if any(h in s["title"] for h in params)])
+    in_window = [session("ses_c2", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - HOUR),
+                 session("ses_b1", "[ap:BBBBBB]-001 · PROGRAM · Beta", NOW - 2 * HOUR)]
+    cards = Cards({"AAAAAA": card("done"), "BBBBBB": card("done")})
+    w = window(list(in_window), {})
+    w.history = {"BBBBBB": {"conversations": 40, "first": NOW - 300 * HOUR}}
+    rows = N.program_rows(w, cards=cards, now_ms=NOW)
+    N.program_reach(rows, w)
+    alpha, beta = (next(r for r in rows if r.handle == h) for h in ("[ap:AAAAAA]", "[ap:BBBBBB]"))
+    assert (alpha.agents, alpha.first, alpha.agents_partial) == (3, NOW - 101 * HOUR, False)
+    assert (beta.agents, beta.first) == (40, NOW - 300 * HOUR)
+    assert "3 agents over 4d" in N.row_line(alpha, w.status, NOW)
+    assert "40 agents over 12d" in N.row_line(beta, w.status, NOW)
+    assert w.notes == [] and w.source_status["opencode"] == "ok" and len(w.sessions) == 2   # the window is untouched
+
+    monkeypatch.setattr(N, "db_sessions", lambda where, params: None)
+    w = window(list(in_window), {})
+    rows = N.program_rows(w, cards=cards, now_ms=NOW)
+    N.program_reach(rows, w)
+    alpha = next(r for r in rows if r.handle == "[ap:AAAAAA]")
+    assert (alpha.agents, alpha.agents_partial) == (1, True) and "≥1 agent" in N.row_line(alpha, w.status, NOW)
+    assert any("lower bounds" in n for n in w.notes) and w.source_status["opencode"] == "ok"

@@ -317,7 +317,10 @@ first Owed item; idle Manager jobs collapse into one count line (`--all` lists e
 halted beyond the window get one line. Sessions and messages come from OpenCode's own database read-only (the
 API when it cannot be read); cards, seals and stars from their local stores; History's program units, through
 `--find`'s index, keep a program whose conversations were all trimmed in the list under its real name, marked
-`📦 trimmed (in History)` (in `--json`, one of its `markers`); no Workflowy call.
+`📦 trimmed (in History)` (in `--json`, one of its `markers`); no Workflowy call. Each program's line also
+says how many agents it has had and over how long (`37 agents over 6d`; in `--json`, `agentCount` and `firstAt`):
+every session it ever had, any age, on both backends (parked seat bases excluded), or History's conversation
+count when larger; `≥` marks a lower bound when a source was unreadable.
 An idle OpenCode session with its own running shell is `bg-wait`, like Claude background waits: it counts as
 live in NOW, `--running` and their JSON/detail views, not as idle or stuck after the ten-minute quiet grace.
 One bounded shell-registry read covers only loaded directories, never booting evicted folders; unreadable
