@@ -459,8 +459,11 @@
     try { data = await engine().noteConversation(contextOf(r), settings, signal); }
     catch (e) { if (signal.aborted) throw e; why = e.message || 'unknown error'; }
     if (signal.aborted) throw Object.assign(new Error('cancelled'), { userCanceled: true });
-    // What could not come is said where he reads it, never cropped silently: why the conversation is missing, a turn over the reader's limit.
-    const part = data?.availability === 'oversize' ? ' · only part of this turn could be read: it is over the reader’s limit' : '';
+    // What could not come is said where he reads it, never cropped silently. The server owns the span;
+    // this only repeats its completeness: oversize, partial with the reader's reason, or a preview.
+    const part = data?.availability === 'oversize' ? ' · only part of this turn could be read: it is over the reader’s limit'
+      : data?.completeness?.status === 'partial' ? ' · only part of this turn could be read: ' + (data.completeness.reason || 'the reader could not prove both ends')
+      : data?.completeness === 'preview' ? ' · only a preview of this turn could be read' : '';
     // kind: what the turn is (subjectKind: a tool call, Dan's own message or an assistant's), by the row when nothing was read.
     return { history: data?.history || '', historyBoundaries: data?.historyBoundaries, after: data?.after || '', item: data?.item || texts.get(r.key) || '', why,
       kind: engine().subjectKind(data, r.turn.who === 'call' || r.turn.who === 'user' ? r.turn.who : 'assistant'),

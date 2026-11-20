@@ -109,6 +109,7 @@ class Route(unittest.TestCase):
         self.store = ItemStars(self.root / 'library' / 'item-favorites', self.root / 'state' / 'item-favorites.lock')
         self.rows, self.history_rows, self.reads, test = [], None, [], self
         self.indexing, self.asks = set(), 0  # which reads answer as a native transcript still indexing (no rows yet)
+        self.validating_left, self.source_progress = 0, None  # N empty validating answers, one constant sourceProgress
 
         def page(rows, start, cursor, backend):
             begin = int(cursor) if cursor else start or 0
@@ -116,6 +117,13 @@ class Route(unittest.TestCase):
             if test.asks - 1 in test.indexing:
                 test.reads.append(('indexing', begin))
                 return {'events': [], 'fileEpoch': 'e', 'hasMore': False, 'nextCursor': None, 'status': 'indexing'}
+            if test.validating_left:
+                test.validating_left -= 1
+                test.reads.append(('validating', begin))
+                held = {'events': [], 'fileEpoch': 'e', 'hasMore': False, 'nextCursor': None, 'status': 'validating'}
+                if test.source_progress is not None:
+                    held['sourceProgress'] = test.source_progress  # the same dict every time; not a stop
+                return held
             chosen = [dict(r) for r in rows if r['seq'] >= begin][:100]
             more = bool(chosen) and chosen[-1]['seq'] < rows[-1]['seq']
             test.reads.append((backend, begin))
@@ -198,9 +206,13 @@ class Route(unittest.TestCase):
         self.assertTrue(data['history'].startswith('[USER]\n0:'))
         self.assertTrue(data['after'].startswith('[ASSISTANT]\n21:'))
         self.assertEqual(self.store.all(), {})  # a reply needs no star and leaves none
-        far = self.conversation(200, 20)  # a ref too far from the key to find it fails plainly; the key decides, never a neighbour
-        code, data = self.request({'key': far, 'ref': item_keys.make_ref('opencode', [SID], 190)})
-        self.assertEqual(code, 409, data)
+        far = self.conversation(200, 20)  # the ref names a neighbour 170 rows away; the key decides, never that neighbour
+        code, data = self.request({'key': far, 'ref': item_keys.make_ref('opencode', [SID], 190),
+                                   'historyMode': 'whole', 'budgetBytes': 51200})
+        self.assertEqual(code, 200, data)
+        self.assertIn('20:', data['item'])
+        self.assertNotIn('190:', data['item'])
+        self.assertEqual(self.store.all(), {})
 
     def test_a_reply_gets_the_whole_turn_and_the_note_flow_stays_cut(self):
         import item_keys
@@ -326,6 +338,23 @@ class Route(unittest.TestCase):
         cold = self.request({'key': item})[1]
         self.assertEqual((cold['history'], cold['after'], cold['conversation']), (plain['history'], plain['after'], plain['conversation']))
         self.assertTrue(cold['history'])
+
+    def test_an_item_note_waits_out_several_empty_validating_pages(self):
+        """Five empty validating answers, one constant sourceProgress, then the same note context as a warm read."""
+        item = self.conversation(40, 20)
+        self.star(item, {'kind': 'message', 'role': 'user', 'text': 'noted'}, seq=20)
+        self.validating_left = 0
+        plain = self.request({'key': item, 'historyMode': 'whole', 'budgetBytes': 51200})[1]
+        self.reads.clear()
+        self.asks = 0
+        self.validating_left = 5
+        self.source_progress = {'indexedBytes': 2048, 'indexedRecords': 4, 'status': 'validating'}
+        code, cold = self.request({'key': item, 'historyMode': 'whole', 'budgetBytes': 51200})
+        self.assertEqual(code, 200, cold)
+        self.assertIsNone(cold['unavailable'])
+        self.assertEqual((cold['history'], cold['after'], cold['conversation']),
+                         (plain['history'], plain['after'], plain['conversation']))
+        self.assertGreaterEqual(sum(1 for kind, _begin in self.reads if kind == 'validating'), 5)
 
     def test_a_session_note_budgeted_uses_the_whole_budget_newest_first(self):
         key = self.session_rows(400, turn_bytes=1000)
