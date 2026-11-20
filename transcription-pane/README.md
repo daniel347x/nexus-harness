@@ -1290,11 +1290,10 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   lock file stays in WSL `lock_dir`). `?rev=R` answers `{unchanged:true}` while the index is the same;
   `?key=K` answers one star's `entry` and its saved `body`. An entry holds `pinned_at`, `kind` (message|call),
   `session`, `role`, `tool`, `status`, `time`, a 200-character `excerpt`, `availability`
-  (full|partial|preview|oversize), `seq`, `backend`, the display `label` (title, role, program, managerSession),
+  (full|partial|preview|oversize) and, beside it, `completeness` (`full`, `preview`, or `{status:partial, reason}`), `seq`, `backend`, the display `label` (title, role, program, managerSession),
   `body` `{file,sha256,bytes}` and an optional `note`. `POST` takes exactly `{schemaVersion:1,key,ref,starred:true}`
-  (optional `label`): the server reads the item again through its own reader at the stamped `ref` (a key not found
-  there is 409 `changed`, never a neighbour), saves it whole (`bodies/<sha256 of key>.json`, read back before the
-  ACK) and answers the index; an already starred key keeps its first copy, a retained one is restored exactly.
+  (optional `label`): the server reads the item again by its permanent key (`item_reader.py`). The stamped `ref` is only where to look first; an expired ref is found again in the live conversation, then in 📦 History, before any failure. A key no reader holds is 409 `changed`, never a neighbour. The save is the whole span, or labelled partial (with a reason) or preview — never `full` for a bounded subset. The body is `bodies/<sha256 of key>.json`, read back before the
+  ACK, and the reply is the index; an already starred key keeps its first copy, a retained one is restored exactly.
   `{schemaVersion:1,key,starred:true}` with no `ref` (the ★ list's Star again) only restores a retained star (404
   `missing` for a key never saved; nothing is read). `{schemaVersion:1,key,starred:false}` moves the entry and body to
   `retained`; adding `note:""` to that unstar clears its note and `noted` in the same locked index publication, including
@@ -1309,7 +1308,7 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   `historyBoundaries`: Refine's `[USER]`/`[ASSISTANT]` prose, whole or 80% of the budget) and a little after it (`after`:
   20% of the budget, at most 10 KiB), read through the star readers, the live copy first, else 📦 History
   (`conversation`); a conversation that cannot be read answers 200 with the item alone and `unavailable` saying why; 404 for
-  a key never saved. With `key=session:<session key>` (a session's note, starred, noted or neither) the same route answers
+  a key never saved. With `ref`, a turn never starred is read fresh by key (an expired ref is relocated the same way) and nothing is stored. With `key=session:<session key>` (a session's note, starred, noted or neither) the same route answers
   that session's WHOLE conversation as `history` (`kind:'session'`, no item, nothing after; Refine's own history choice and
   the whole budget, user and assistant prose only), read the same way, live first, else 📦 History (`note_context.session`).
   `GET /api/item-stars/resolve?key=K` answers where the item's conversation is now
@@ -2954,7 +2953,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   already on screen. Only the row (or tool bar) carrying that stamped key is flashed, never a neighbour. The saved
   position is not transferred between live host, native transcript and History readers; a whole-conversation scan
   has no page or elapsed-time cutoff. If the item is truly absent, it says so (on the desktop in Status messages too, for Programs hidden); a conversation no longer live (including
-  a still-listed Claude trim tombstone) opens its 📦 History copy. Found nowhere, the saved copy remains.
+  a still-listed Claude trim tombstone) opens its 📦 History copy. Found nowhere, the saved copy remains. A locate whose tab has already gone still answers; it does not fail the server.
 - **Activation:** server routes and stamping need the pane-server restart; the page parts need a reload.
 
 ### The Edit Note window (session notes and starred items)
@@ -3337,10 +3336,11 @@ tap stops and says so when an owner that held its pills has no version left, so 
 a reply of its own with the raw stored text in its box, on a ↩ chip, written back as a sound record; GC takes it like any other.
 
 **A turn needs no star:** `GET /api/item-stars/note-context` takes the row's `ref`, reading a turn never starred fresh through `_item_capture`,
-stored nowhere. **The turn goes whole:** `subject=whole` (the view's `context.whole`) lifts the note's 20 KiB head + 8 KiB tail crop, for a message
+stored nowhere. A stale ref is not his problem: the turn is found again by its key, in the live conversation then in 📦 History, before anything fails.
+**The turn goes whole:** `subject=whole` (the view's `context.whole`) lifts the note's 20 KiB head + 8 KiB tail crop, for a message
 only; the note flow is unchanged. Refine's history budget, in either mode, shapes the conversation around the turn and never the turn, and neither
 Refine nor the block writer cuts it. What remains is said where he reads it, never cropped silently: a message over the readers' 8 MiB goes as far as
-it can with *only part of this turn could be read*; a conversation over the route's 16 MiB gives *conversation unavailable* with its reason and
+it can with *only part of this turn could be read*, and so does a span the reader could not prove (its reason) or a preview; a conversation over the route's 16 MiB gives *conversation unavailable* with its reason and
 the row's own text; a request over the 8 MiB one writer call can take is refused before it goes, with its size and *choose Budgeted history*; the
 model's own limit comes back as its error, his words kept. Without the route's new parameters (a server not yet restarted) the context read fails
 and the row's own text stands in, without its conversation. Activation: the guarded pane restart, then reload the desktop pane and `/m`.
@@ -5509,7 +5509,7 @@ removing a note; a retained call's note on its closed bar and its ✎ opening th
 the bar or Inspecting; a note arriving above, or inside, the row being read leaving that line in place; Following staying
 pinned; 📦 History rows; rows that leave the page dropping out of the registry; a note rendered as Markdown on a closed
 phone tool bar (a heading at the note's own size, a list, a link that opens in a new tab and never opens the bar, its text
-still selecting) and, without the renderer, the exact text with its line breaks. `test_note_context.py` holds
+still selecting) and, without the renderer, the exact text with its line breaks. `test_item_reader.py` holds the whole-span proof: a message over 100 rows and a page byte boundary, tapped near its end, earlier and later continuations, a failed middle page, a mismatching key, an expired ref found again, a History preview, and one row versus the whole item. `test_note_context.py` holds
 `/api/item-stars/note-context`: the head-and-tail cuts (bytes, never a split character), the item as a message or a call,
 the history before and after in reading order, the budget split, the saved position as a checked hint, the 📦 History
 copy, the item alone when nothing reads, and the refusals; and the `session:` form: the whole conversation in order with
