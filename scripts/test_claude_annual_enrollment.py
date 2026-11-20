@@ -13,6 +13,7 @@ import textwrap
 import pytest
 
 from claude_headless import accounts, annual_enrollment as annual, launch
+from claude_headless import login_warnings
 import oc_claude_accounts as cli
 
 
@@ -284,3 +285,24 @@ def test_corrupt_record_has_unknown_metadata_and_is_not_read_as_a_token(home):
         path.write_text(content)
         assert annual.status('third') == {'label': 'third', 'phase': 'unknown',
                                           'deadline': None, 'revision': None, 'minted_at': None}
+        reading = login_warnings.annual_warning('third', now=MINT.timestamp())
+        assert reading['state'] == 'unknown' and reading['warning'] is None
+
+
+def test_annual_warning_uses_the_existing_store_estimate_and_three_day_margin(home):
+    stored = annual._store('third', fixture_token(private_code()))
+    deadline = datetime.fromisoformat(stored['deadline'])
+    edge = deadline - timedelta(days=3)
+    for clock, expected in ((edge - timedelta(seconds=1), 'ready'), (edge, 'expiring'),
+                            (deadline, 'past_estimate'), (deadline + timedelta(days=1), 'past_estimate')):
+        reading = login_warnings.annual_warning('third', now=clock.timestamp())
+        assert reading['state'] == expected
+        assert reading['deadline'] == stored['deadline'] and reading['revision'] == stored['revision']
+        if clock < edge:
+            assert reading['warning'] is None
+        else:
+            assert 'estimated deadline' in reading['warning'] or 'estimated annual token deadline' in reading['warning']
+            assert stored['deadline'] in reading['warning'] and 'Renew annual token for third' in reading['warning']
+            assert accounts.LOGIN_RUNBOOK in reading['warning']
+    absent = login_warnings.annual_warning('work', now=deadline.timestamp())
+    assert absent['state'] == 'not_enrolled' and absent['warning'] is None

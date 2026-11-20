@@ -2210,9 +2210,13 @@ does not clear the warning: a fresh, verified date for that login must move outs
 window. With reduced motion the warning stays bright without flashing. Send, drafts, the new-work
 default and running sessions are unaffected.
 
-To renew ahead of a warning, choose a label in desktop **Usage** or phone **Context → Claude Max**
-and tap **Renew sign-in**. **Set up annual token** opens the same private form for annual capture.
-**Stored locally** is not account or model verification and does not renew the monthly sign-in.
+The same headers flash separately for each annual enrollment starting three days before its
+**estimated deadline** (365 days after the recorded mint, not a provider expiry reading).
+Tap **Renew annual token** beside the named warning. Only a fresh reading of a newer annual
+revision for that label, outside the warning window, clears it. Closing the form or renewing the
+monthly sign-in cannot clear it. With no warning, choose the label in desktop **Usage** or phone
+**Context → Claude Max** and tap **Renew sign-in** or **Set up annual token**. **Stored locally**
+confirms capture, not account identity or working model access, and does not renew the monthly sign-in.
 `GET /api/claude/accounts` includes both separate readings. One guarded JSON `POST` route
 (`/api/claude/account-renewal`) carries each explicit start, paste or close. Pending flows live on
 the server in memory. The browser does not store or redisplay the paste or receive the annual token.
@@ -5377,10 +5381,11 @@ API transport, isolated Chrome profiles, never production 9911):
 `--suite NAME` (repeatable) runs only those suites, for a targeted check. A suite runs in 16 s of virtual time unless `VIRTUAL_MS` gives it more (`read-aloud-next`, which waits out auto-play's real countdowns), or it uses a real-frame CDP driver. `claude-follow` uses real frames for its row-end observations and full Following/paused/finished-round-marks/reload sequence, rather than cutting that sequence off at the virtual-time budget. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
-`claude-login-renewal` checks the actual desktop and phone header markup at 390 and 375 px with inert
-transport; `account-switch.test.cjs` covers the clock and ordered reads, and `test_pane_accounts.py`
-covers guarded writes and the real annual callable against a synthetic native executable. None of
-these observes an actual phone or provider approval.
+`claude-login-renewal` checks the separate monthly and annual alerts and named private actions in
+the actual desktop and phone markup (390 and 375 px) with inert transport. Run the focused Node check
+with `node --test transcription-pane/tests/account-switch.test.cjs`; `test_pane_accounts.py` covers the
+public warning dates, guarded writes and the real annual callable against a synthetic native
+executable. None of these observes an actual phone or provider approval.
 `conversation-harness` drives the actual editor/sessions frame and phone page with one source/action trace;
 `conversation-faults` schedules held/reordered/error reads and ACKs, two tabs, note/draft/marks overlap,
 inert background Refine, storage failure and renewal on those actual shells. The C13 transport, deterministic

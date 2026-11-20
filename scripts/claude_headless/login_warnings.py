@@ -1,29 +1,91 @@
-"""The live host's sign-in deadline alarms. Never selects, closes or continues work."""
+"""The live host's monthly and annual deadline alarms. Never selects, closes or continues work."""
 import asyncio
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from functools import partial
 import json
 from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import time
 
-from . import accounts
+from . import accounts, annual_enrollment
 
 
 WARNING_STATES = ('expiring', 'end_window', 'expired', 'signed_out')
+ANNUAL_KEY_PREFIX = 'annual:'
+ANNUAL_WARNING_LEAD = timedelta(days=3)  # Leave margin beyond two days for recurring observations.
 CHECK_EVERY = 60  # observation cadence, not a limit on sign-in or any user action
 LAUNCHER = Path(__file__).resolve().parents[1] / 'oc.sh'
 
 
+def annual_warning_at(enrollment):
+    """Use only the existing public estimate and its complete revision witness."""
+    if enrollment.get('phase') not in ('stored', 'expired') or not enrollment.get('revision'):
+        return None
+    minted = accounts._expiry(enrollment.get('minted_at'))
+    deadline = accounts._expiry(enrollment.get('deadline'))
+    if minted is not None and deadline is not None and minted < deadline:
+        return deadline - ANNUAL_WARNING_LEAD
+    return None
+
+
+# @beacon[
+#   id=opc@claude_annual_warning,
+#   slice_labels=opc-claude-restart,opc-claude-seats,
+#   kind=ast,
+#   comment=Project a named annual token warning three days before the local estimate. Use only public enrollment metadata and the opaque revision. This is not provider expiry or account qualification.,
+# ]
+def annual_warning(label, *, now=None):
+    """The host alarm and notice recheck share this projection, independent of monthly auth."""
+    enrollment = annual_enrollment.status(label)
+    warn_at = annual_warning_at(enrollment)
+    deadline = accounts._expiry(enrollment['deadline'])
+    state, warning = ('not_enrolled' if enrollment['phase'] == 'not_enrolled' else 'unknown'), None
+    if warn_at is not None:
+        clock = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc)
+        state = 'ready'
+        if clock >= warn_at:
+            state = 'past_estimate' if clock >= deadline else 'expiring'
+            when = (f'estimated annual token deadline {enrollment["deadline"]} has passed' if state == 'past_estimate'
+                    else f'annual token needs renewal before the estimated deadline {enrollment["deadline"]}')
+            warning = (f'Claude {label}: {when}. In the Manager App, tap Renew annual token for {label}. '
+                       f'Steps: {accounts.LOGIN_RUNBOOK}')
+    return {'label': label, 'source': 'annual', 'state': state, 'warning': warning,
+            'minted_at': enrollment['minted_at'], 'deadline': enrollment['deadline'],
+            'revision': enrollment['revision']}
+
+
 def warning_key(login):
+    """Monthly grants, annual revisions and recovery outcomes use distinct delivery keys."""
+    if login.get('source') == 'annual':
+        return ANNUAL_KEY_PREFIX + login['revision'] if login['state'] in ('expiring', 'past_estimate') else None
     if login['state'] in WARNING_STATES:
         return login.get('expires_at') or 'signed-out'
     return None
 
 
+def _annual_marker(login, key, prior):
+    """Retain the newest known revision even after its predecessor's alert clears."""
+    if login['state'] in ('unknown', 'not_enrolled'):
+        return None
+    witness = {field: login[field] for field in ('revision', 'minted_at', 'deadline')}
+    if all(prior.get(field) == value for field, value in witness.items()):
+        # Same revision cannot clear its warning, including across a clock correction.
+        return prior if prior.get('key') or not key else {**prior, 'key': key}
+    if prior.get('revision') == witness['revision']:
+        return None  # Contradictory dates for the same revision are not a renewal.
+    for field in ('minted_at', 'deadline'):
+        old = accounts._expiry(prior.get(field))
+        if old is not None and accounts._expiry(witness[field]) <= old:
+            return None
+    return {**witness, 'key': key}
+
+
 async def _send_notice(label, key):
     # The launcher supplies the same Workflowy dependencies as an ordinary Manager steer.
-    # Only the label and deadline or retained episode key cross the process boundary.
+    # Only the label and deadline, opaque revision key or retained episode key cross the process boundary.
     child = await asyncio.create_subprocess_exec(
         'bash', str(LAUNCHER), 'claude_accounts', '_expiry-notice', label, key,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -69,12 +131,15 @@ def recovery_notice_text(label, key):
 #   id=opc@ClaudeLoginWarnings,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Observe native sign-in deadlines off the live host's main loop. Keep a restart-stable delivery marker per label and cutoff for the existing topmost Windows popup and Manager-on-duty route. The current warning is independent of delivery or dismissal; no account selection or process effects.,
+#   comment=Observe monthly sign-in and estimated annual token deadlines off the host loop. Keep independent delivery markers for each label and source. Only newer named annual evidence can supersede a retained revision. Reuse the topmost popup and Manager on duty route without process or selector effects.,
 # ]
 class LoginWarnings:
-    def __init__(self, root, *, read=accounts.login_statuses, show=None, notify=_send_notice):
+    """One recurring observer and two existing delivery channels for both deadline sources."""
+
+    def __init__(self, root, *, read=None, show=None, notify=_send_notice):
         self.path = Path(root) / 'login-warnings.json'
-        self.read, self.show, self.notify = read, show, notify
+        self.read = partial(accounts.login_statuses, include_annual=True) if read is None else read
+        self.show, self.notify = show, notify
         self.next_check, self.task = 0, None
         try:
             saved = accounts._read(self.path)
@@ -110,21 +175,34 @@ class LoginWarnings:
         try:
             statuses = await asyncio.to_thread(self.read, now=now)
             for login in statuses:
-                label, key = login['label'], warning_key(login)
+                label = login['label']
                 if not accounts.valid_label(label):
                     continue
-                saved = self.retained.get(label)
+                key = warning_key(login)
+                annual = login.get('source') == 'annual'
+                slot = ANNUAL_KEY_PREFIX + label if annual else label
+                saved = self.retained.get(slot)
                 prior = saved if isinstance(saved, dict) else {}
-                if not key:
+                if annual:
+                    marker = _annual_marker(login, key, prior)
+                    if marker is None:
+                        continue
+                    if marker is not prior:
+                        self.retained[slot] = prior = marker
+                        save()
+                    if not key:
+                        continue
+                elif not key:
                     if prior and login['state'] == 'ready' and prior.get('key') != login['expires_at']:
                         self.retained.pop(label, None)
                         save()
                     continue
-                if prior.get('key') != key:
-                    prior = self.retained[label] = {'key': key}
+                elif prior.get('key') != key:
+                    prior = self.retained[slot] = {'key': key}
                 if not prior.get('popup_started'):
                     try:
-                        (self.show or popup)('Claude login needs renewal', login['warning'])
+                        title = 'Claude annual token needs renewal' if annual else 'Claude login needs renewal'
+                        (self.show or popup)(title, login['warning'])
                     except OSError:
                         pass  # on a host without Windows the Manager channel still works
                     else:

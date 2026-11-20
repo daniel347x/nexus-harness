@@ -16,6 +16,12 @@
   const startAt = Date.parse('2027-05-30T12:30:00Z') / 1000;
   const initialEarly = '2027-06-01T12:30:00Z', initialFinal = '2027-06-04T12:30:00Z';
   const healthyEarly = '2027-07-01T15:30:00Z', healthyFinal = '2027-07-04T15:30:00Z';
+  const dayMs = 86400000, annualEnd = '2027-06-02T12:30:00Z', laterAnnualEnd = '2028-05-29T12:30:00Z';
+  function enrollment(deadline, digit) {
+    const time = Date.parse(deadline);
+    return { phase: 'stored', deadline, minted_at: new Date(time - 365 * dayMs).toISOString(),
+      warn_at: new Date(time - 3 * dayMs).toISOString(), revision: digit.repeat(32) };
+  }
   const selectors = ['[data-claude-login-header]', '.claude-renewal-panel', '[data-login-label="third"]'];
   for (const [kind, width] of [['desktop', 1280], ['phone', 390], ['phone', 375]]) {
     const check = (name, value) => {
@@ -26,9 +32,10 @@
       const source = await (await fetch(new URL(kind === 'desktop' ? 'index.html' : 'm.html', base))).text();
       const assets = [...source.matchAll(/<script src="\/?((?:account-switch|claude-renewal)\.js)"><\/script>/g)];
       const session = new Map(), local = new Map(), requests = [], errors = [];
+      const annuals = {};
       const secret = crypto.randomUUID() + '#' + crypto.randomUUID();
       let observed = startAt, selected = 'personal', outcome = 'failed', available = true;
-      let changed = false, stale = false, hold = false, release, minted = false;
+      let changed = false, stale = false, hold = false, release;
       const login = (healthy, signedOut) => ({
         state: healthy ? 'ready' : signedOut ? 'signed_out' : 'expiring', verified: !signedOut,
         window_start_at: healthy ? healthyEarly : initialEarly,
@@ -41,8 +48,7 @@
           accounts: ['personal', 'work', 'third'].map(label => {
             const signedOut = label === 'third' && !changed && width === 375;
             return { label, enrolled: !signedOut, login: login(label !== 'third' || changed, signedOut),
-              annual_enrollment: label === 'third' && minted ? { phase: 'stored', minted_at: initialEarly, deadline: '2028-05-31T12:30:00Z' } :
-                { phase: 'not_enrolled' } };
+              annual_enrollment: annuals[label] || { phase: 'not_enrolled' } };
           }) };
       }
       window.renewalFixture = { session, local, errors, async transport(url, options = {}) {
@@ -64,7 +70,7 @@
           if (body.action === 'paste') {
             reply.phase = outcome;
             if (outcome === 'verified') reply.login = login(true, false);
-            if (outcome === 'stored') { minted = true; reply.deadline = '2028-05-31T12:30:00Z'; }
+            if (outcome === 'stored') reply.deadline = '2028-05-31T12:30:00Z';
           }
         } else throw new Error('No real transport is permitted in this fixture');
         return new Response(JSON.stringify(reply), { headers: { 'Content-Type': 'application/json' } });
@@ -90,6 +96,7 @@
       await until(() => controller.state.status);
       const [header, panel] = selectors.map(s => d.querySelector(s));
       const warning = () => d.querySelector(selectors[2]);
+      const annualWarning = label => d.querySelector(`[data-login-label="${label}"][data-login-mode="annual"]`);
       const text = () => panel.querySelector('[role="status"]').textContent;
       const flashing = () => warning()?.dataset.flashing === 'true';
       const folded = kind === 'desktop' ? d.getElementById('account-usage') : d.getElementById('m-context');
@@ -119,8 +126,8 @@
       const close = () => panel.querySelector('.claude-renewal-top button').click();
       const authorize = () => panel.querySelector('.claude-renewal-authorize');
       const input = panel.querySelector('input');
-      async function start() {
-        warning().querySelector('button').click();
+      async function start(mode = 'monthly') {
+        (mode === 'annual' ? annualWarning('third') : warning()).querySelector('button').click();
         await until(() => !authorize().hidden);
       }
       function paste() {
@@ -200,6 +207,60 @@
         header.hidden && !warning() && !send.disabled && draft.value === 'Ordinary draft left in place.' && !errors.length &&
         requests.filter(r => r.verb === 'POST').every(r => r.url === endpoint) &&
         !requests.some(r => r.url.includes('renew=1')));
+
+      // Keep the actual shell folded. Each alert comes from the same ordered status read.
+      changed = false;
+      annuals.third = enrollment(annualEnd, 'a');
+      annuals.work = enrollment(annualEnd, 'b');
+      await controller.refresh(false);
+      const yearly = () => annualWarning('third');
+      const annualFlashes = () => yearly()?.dataset.flashing === 'true';
+      check('the annual warning flashes separately from sign-in in the real header',
+        !header.hidden && folded.hidden && flashing() && annualFlashes() &&
+        annualWarning('work')?.dataset.flashing === 'true' &&
+        w.getComputedStyle(yearly()).animationName === 'claude-login-flash' &&
+        yearly().textContent.includes('Claude third') &&
+        yearly().textContent.includes('Estimated deadline 2027-06-02 12:30:00 UTC'));
+      check('the named annual action and Steps are reachable while both warnings are visible',
+        yearly().querySelector('a').href === steps && reachable(yearly().querySelector('button')) &&
+        reachable(yearly().querySelector('a')) && d.documentElement.scrollWidth <= w.innerWidth + 1);
+      await start('annual');
+      const opened = requests.filter(r => r.action === 'start').at(-1);
+      check('the annual warning opens the existing private flow for the named label, not the selected one',
+        opened?.url === endpoint && opened?.label === 'third' && opened?.mode === 'annual' &&
+        /annual Claude token.*third/.test(panel.querySelector('strong').textContent) &&
+        /for third/.test(authorize().textContent) && authorize().href === authLink && reachable(authorize()) &&
+        reachable(input) && !send.disabled);
+      close();
+      check('closing the annual flow does not dismiss either warning',
+        panel.hidden && !authorize().hasAttribute('href') && flashing() && annualFlashes());
+      await start('annual');
+      outcome = 'stored';
+      paste();
+      await until(() => text().includes('stored locally'));
+      check('annual paste stays private and a bare stored reply leaves both alerts active',
+        pastes().at(-1).label === 'third' && pastes().at(-1).mode === 'annual' && pastes().at(-1).exact &&
+        !d.documentElement.outerHTML.includes(secret) && !JSON.stringify([...session, ...local]).includes(secret) &&
+        !authorize().hasAttribute('href') && flashing() && annualFlashes());
+      close();
+      changed = true;
+      annuals.work = enrollment(laterAnnualEnd, 'c');
+      await controller.refresh(false);
+      check('monthly renewal and another annual label clear only their own alerts',
+        annualFlashes() && !annualWarning('work') && !d.querySelector('[data-login-label="third"][data-login-mode="monthly"]'));
+      stale = true;
+      const firstAnnual = annuals.third;
+      annuals.third = enrollment(laterAnnualEnd, 'd');
+      await controller.refresh(false);
+      check('a stale confirmation leaves the annual alert and its last known date visible',
+        annualFlashes() && yearly().textContent.includes('Last known') && yearly().textContent.includes('2027-06-02'));
+      stale = false;
+      await controller.refresh(false);
+      check('fresh later annual metadata clears just that label without blocking ordinary work',
+        header.hidden && !yearly() && !send.disabled && draft.value === 'Ordinary draft left in place.' && !errors.length);
+      annuals.third = firstAnnual;
+      await controller.refresh(false);
+      check('an older revision cannot bring the cleared annual warning back', header.hidden && !yearly());
     } catch (error) {
       if (!error.message.startsWith('Assertion:')) {
         checks.push({ name: `${kind} ${width} px: ${error.message}`, passed: false });

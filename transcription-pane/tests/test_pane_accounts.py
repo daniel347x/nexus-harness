@@ -290,7 +290,17 @@ class StatusReadingTests(SwitchFixture):
         public = claude_accounts.public_status(payload)['accounts'][1]
         self.assertEqual(public['login']['state'], 'expiring')
         self.assertEqual(public['annual_enrollment'], {'phase': 'stored', 'deadline': '2028-05-31T17:32:11Z',
-                                                       'revision': '1' * 32, 'minted_at': '2027-06-01T17:32:11Z'})
+                                                       'revision': '1' * 32, 'minted_at': '2027-06-01T17:32:11Z',
+                                                       'warn_at': '2028-05-28T17:32:11Z'})
+        for invalid in ({'minted_at': None}, {'deadline': None}, {'revision': 'invalid'},
+                        {'label': 'third'}, {'phase': 'unknown'}):
+            with self.subTest(invalid=invalid):
+                altered = {**row, 'annual_enrollment': {**row['annual_enrollment'], **invalid,
+                                                        'warn_at': '2028-05-20T17:32:11Z'}}
+                reading = claude_accounts.public_status({**payload, 'accounts': [altered]})['accounts'][0]
+                self.assertEqual(reading['annual_enrollment']['phase'], 'unknown')
+                self.assertIsNone(reading['annual_enrollment']['warn_at'])
+                self.assertEqual(reading['login'], public['login'])
 
     def test_unavailable_status_and_unreadable_registry_stay_unknown(self):
         switch = self.switch()
@@ -1135,7 +1145,8 @@ def test_annual_callable_through_pane_with_native_standin(annual_home, annual_pr
     assert code == 200 and after['selected']['label'] == 'personal'
     annual, monthly = after['accounts'][2]['annual_enrollment'], after['accounts'][2]['login']
     assert annual == {'phase': 'stored', 'minted_at': '2027-06-01T17:32:11Z',
-                      'deadline': '2028-05-31T17:32:11Z', 'revision': done['revision']}
+                      'deadline': '2028-05-31T17:32:11Z', 'revision': done['revision'],
+                      'warn_at': '2028-05-28T17:32:11Z'}
     assert done['revision'] and done['deadline'] == annual['deadline']
     assert monthly == waiting['accounts'][2]['login']
     assert (annual_home / '.claude-third' / '.credentials.json').read_text() == 'native login left alone'

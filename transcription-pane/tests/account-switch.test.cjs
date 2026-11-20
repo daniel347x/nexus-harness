@@ -212,23 +212,25 @@ function boot({ routes, storage = new Map(), body = accounts(), quotaRoute, stat
 
 const EARLY = Date.parse('2027-06-01T12:30:00Z');
 const LEAD = 48 * 60 * 60 * 1000;
+const DAY = 24 * 60 * 60 * 1000;
 const RUNBOOK = 'https://workflowy.com/#/a1b2c3d4e5f6';
 const AUTH_LINK = 'https://claude.com/cai/oauth/authorize?code=true&state=fixture';
 const date = ms => new Date(ms).toISOString();
 function healthReply(now, { selected = 'personal', early = EARLY, state = 'expiring', verified = true,
-  age = 0, available = true, omitThird = false, annual = null } = {}) {
+  age = 0, available = true, omitThird = false, annual = null, workAnnual = null } = {}) {
   const body = accounts({ third: !omitThird, selected, available });
   const login = (cutoff, phase, proof) => ({ window_start_at: date(cutoff), expires_at: date(cutoff + 3 * 86400000),
     state: phase, verified: proof, runbook_url: RUNBOOK });
   for (const row of body.accounts) {
     row.login = row.label === 'third' ? login(early, state, verified) : login(EARLY + 30 * 86400000, 'ready', true);
-    row.annual_enrollment = row.label === 'third' ? annual : null;
+    row.annual_enrollment = row.label === 'third' ? annual : row.label === 'work' ? workAnnual : null;
   }
   return { status: 200, body: { ...body, now: now / 1000, login_observed_at: now / 1000 - age } };
 }
 
-const warningFor = (page, label) =>
-  page.ui.header.children[0]?.children.find(row => row.getAttribute('data-login-label') === label);
+const warningFor = (page, label, mode = 'monthly') =>
+  page.ui.header.children[0]?.children.find(row => row.getAttribute('data-login-label') === label &&
+    (row.getAttribute('data-login-mode') || 'monthly') === mode);
 
 test('login warning crosses the exact early edge minus 48 hours and only newer named health can clear it', async () => {
   const clock = { now: EARLY - LEAD - 1 };
@@ -277,6 +279,71 @@ test('login warning crosses the exact early edge minus 48 hours and only newer n
   await control.refresh(false);
   assert.equal(warningFor(page, 'third'), undefined);
   assert.equal(page.ui.header.hidden, true);
+});
+
+test('annual warning has its own exact clock and clears only for a newer named annual revision', async () => {
+  const deadline = EARLY + DAY;
+  const clock = { now: deadline - 3 * DAY - 1 };
+  const enrollment = (end, digit) => ({ phase: 'stored', minted_at: date(end - 365 * DAY),
+    deadline: date(end), warn_at: date(end - 3 * DAY), revision: digit.repeat(32) });
+  const annual = enrollment(deadline, '1'), workAnnual = enrollment(deadline, '2');
+  let reply = healthReply(clock.now, { state: 'ready', annual, workAnnual });
+  const page = boot({ clock, statusRoute: () => typeof reply === 'function' ? reply() : reply,
+    renewalRoute: () => { throw new Error('Unexpected renewal'); } });
+  const named = (label = 'third') => warningFor(page, label, 'annual');
+  await tick();
+  assert.equal(page.ui.header.hidden, true);
+  clock.now++;
+  await page.fire(1);
+  assert.equal(named()?.getAttribute('data-flashing'), 'true', 'annual alert begins exactly three days early');
+  assert.match(named().outerHTML, /Claude third.*renew annual token.*Estimated deadline 2027-06-02 12:30:00 UTC/);
+  assert.equal(named('work')?.getAttribute('data-flashing'), 'true');
+  assert.ok(warningFor(page, 'third'), 'the same label has a separate monthly row');
+  assert.equal(page.requests.filter(row => row.url === '/api/claude/accounts').length, 1);
+
+  const control = page.api.get(page.ui.root);
+  async function refresh(options) {
+    reply = healthReply(++clock.now, { annual, workAnnual, ...options });
+    await control.refresh(false);
+  }
+  clock.now = deadline;
+  await refresh({ annual: { ...annual, phase: 'expired' } });
+  assert.match(named().outerHTML, /past its estimated deadline/);
+  const replacement = enrollment(deadline + 365 * DAY, '4');
+  const workReplacement = enrollment(deadline + 365 * DAY, '3');
+  await refresh({ early: EARLY + 30 * DAY, state: 'ready', workAnnual: workReplacement });
+  assert.equal(warningFor(page, 'third'), undefined, 'monthly renewal only clears monthly');
+  assert.equal(named('work'), undefined, 'the unrelated annual renewal only clears its own label');
+  assert.equal(named().getAttribute('data-flashing'), 'true');
+  for (const options of [
+    { annual: replacement, age: 120 },
+    { annual: { ...replacement, revision: annual.revision } },
+    { annual: { ...replacement, minted_at: annual.minted_at } },
+    { annual: { phase: 'not_enrolled' } },
+    { annual: { ...replacement, deadline: null } },
+    { available: false },
+  ]) {
+    await refresh({ workAnnual: workReplacement, ...options });
+    assert.equal(named().getAttribute('data-flashing'), 'true');
+    assert.match(named().outerHTML, /unknown.*Last known.*2027-06-02/);
+  }
+  const reload = boot({ clock, body: reply.body, storage: page.storage, renewalRoute: () => {} });
+  await tick();
+  assert.equal(warningFor(reload, 'third', 'annual')?.getAttribute('data-flashing'), 'true');
+  assert.equal(warningFor(reload, 'work', 'annual'), undefined);
+
+  let release;
+  reply = () => new Promise(resolve => { release = resolve; });
+  const older = control.refresh(false);
+  await refresh({ workAnnual: workReplacement });  // Latest read still has the old third revision.
+  release(healthReply(clock.now, { annual: replacement }));
+  await older;
+  assert.equal(named().getAttribute('data-flashing'), 'true', 'late reply cannot clear the warning');
+  await refresh({ annual: replacement, workAnnual: workReplacement });
+  assert.equal(named(), undefined);
+  assert.ok(warningFor(page, 'third'), 'annual renewal only clears annual');
+  await refresh({ workAnnual: workReplacement });
+  assert.equal(named(), undefined, 'an older annual revision cannot rearm');
 });
 
 test('one labelled private surface handles monthly and annual pastes without treating replies as warning clearance', async () => {
