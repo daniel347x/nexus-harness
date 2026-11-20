@@ -415,8 +415,11 @@
     if (!response.ok || data?.schemaVersion !== 1) throw new Error(data?.error || (response.status === 404 ? 'this pane server has no copy of it' : 'HTTP ' + response.status));
     const item = typeof data.item === 'string' ? data.item : '', call = data.kind === 'call', text = call ? item : item.slice(item.indexOf('\n') + 1);
     if (!text.trim()) throw new Error('no text of it was kept');
-    return { call, text, said: call ? (data.itemCut ? 'The middle of a long input or output is left out here; ⤢ Expand on its ★ Starred entry reads it whole.' : '')
-      : data.availability === 'oversize' ? 'Too large to save whole: what the reader allowed is kept.' : '' };
+    const said = call ? (data.itemCut ? 'The middle of a long input or output is left out here; ⤢ Expand on its ★ Starred entry reads it whole.' : '')
+      : data.availability === 'oversize' ? 'Too large to save whole: what the reader allowed is kept.'
+      : data.completeness?.status === 'partial' ? 'Only part of this message could be read: ' + (data.completeness.reason || 'the reader could not prove both ends')
+      : data.completeness === 'preview' ? 'Only a preview of this message could be read.' : '';
+    return { call, text, said };
   }
   // As the conversation draws it: GFM as written (a note's line breaks are a note's), sanitized; a tool call and a message past the bound as exact text.
   function drawMessage(node, text, call) {
