@@ -173,12 +173,55 @@ class Binding(unittest.TestCase):
         status, missing = self.get({'projection': 'history', 'sessionKey': SESSION})
         self.assertEqual(missing['outcome'], 'missing')
 
+    def test_history_opencode_key_reaches_the_archive_and_keeps_recorded_role(self):
+        """An archived OpenCode key must reach HistoryArchive.sessions(keys=), not the early kind guard."""
+        self.archive.found = {
+            'key': OC, 'role': 'quick-worker', 'displayRole': 'Quick worker', 'roleSource': 'archive',
+            'program': '6MU3WV', 'title': 'Archived OpenCode', 'manager': True, 'kind': 'manager',
+            'sessionRef': 'h_oc', 'scopes': [{'scopeRef': 'h_oc_main'}], 'fileEpoch': 'h_oc_epoch',
+            'archived': {'key': OC},
+        }
+        status, data = self.get({'projection': 'history', 'sessionKey': OC})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data['outcome'], 'ok')
+        self.assertEqual(self.archive.calls, [[OC]])
+        self.assertEqual(self.opencode.calls, [])
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(data['descriptor']['sessionKey'], OC)
+        self.assertEqual(data['descriptor']['roleFacts']['role'], 'quick-worker')
+        self.assertEqual(data['descriptor']['roleFacts']['provenance'], 'archive')
+        self.assertIs(data['descriptor']['roleFacts']['isManager'], False)
+        self.assertEqual(data['descriptor']['program'], '6MU3WV')
+        self.assertNotIn('manager', data)
+        self.assertNotIn('manager', data['descriptor'])
+        self.assertNotIn('manager', data['binding'])
+        self.assertEqual(data['binding'], {
+            'projection': 'history', 'sessionKey': OC, 'sessionRef': 'h_oc',
+            'scopeRef': 'h_oc_main', 'fileEpoch': 'h_oc_epoch', 'leaf': None,
+        })
+
     def test_invalid_source_never_cross_addresses(self):
         status, data = self.get({'projection': 'host', 'sessionKey': OC})
         self.assertEqual(status, 400, data)
+        self.assertEqual(data['outcome'], 'unavailable')
         self.assertIsNone(data.get('binding'))
         self.assertEqual(self.host.calls, [])
         self.assertEqual(self.opencode.calls, [])
+        self.assertEqual(self.archive.calls, [])
+        status, crossed = self.get({'projection': 'opencode', 'sessionKey': SESSION})
+        self.assertEqual(status, 400, crossed)
+        self.assertEqual(crossed['outcome'], 'unavailable')
+        self.assertIsNone(crossed.get('binding'))
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(self.opencode.calls, [])
+        self.assertEqual(self.archive.calls, [])
+        status, native = self.get({'projection': 'native', 'sessionKey': OC})
+        self.assertEqual(status, 400, native)
+        self.assertEqual(native['outcome'], 'unavailable')
+        self.assertIsNone(native.get('binding'))
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(self.opencode.calls, [])
+        self.assertEqual(self.archive.calls, [])
 
     def test_stale_history_epoch_is_changed_binding_not_another_conversation(self):
         self.archive.found['fileEpoch'] = 'h_body'
