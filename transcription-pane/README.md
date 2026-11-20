@@ -4133,7 +4133,7 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
   This selects Saved for that opening only: Recent roots keeps its remembered All/Saved choice. The switch inside the
   panel still remembers explicit choices as before. ★ switches an open Recent-roots list to Saved; pressed again while
   Saved is open, it closes the panel. Only the header door for the displayed mode lights. These doors remain with no
-  saved views yet (the panel explains how to save one), and hide only while the saved kind is unavailable. A page reload
+  saved views yet (the panel explains how to save one when the list is known). A failed first read shows unavailable there, not that there are none, and a save pressed then reads the list first. The doors stay while the kind is unavailable; they hide only while it is still loading or the server does not serve it. A page reload
   loads these browser-only controls; no restart.
 - **Notes detached:** a saved view has its own 📝 note, rendered as Markdown like the Recent-roots notes (`noteBody`,
   `renderNote`'s rule) and edited in the **Edit Note window** of the page around (`note-editor.js`, with its Refine; /m and
