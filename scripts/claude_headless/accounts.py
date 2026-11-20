@@ -783,9 +783,21 @@ def status():
     return {'active': selected_account(), 'accounts': login_rows()}
 
 
-def login_statuses(*, now=None):
-    """Only display/eligibility facts, not folder paths or native identity metadata."""
+# @beacon[
+#   id=opc@claude_login_statuses,
+#   slice_labels=opc-claude-seats,opc-claude-restart,
+#   kind=ast,
+#   comment=Read the existing public monthly health rows. The host deadline observer also requests separate annual warnings for the same named rows; quota and eligibility callers keep the monthly projection.,
+# ]
+def login_statuses(*, now=None, include_annual=False):
+    """Warning observations contain neither folder paths nor credential material."""
     try:
-        return [row['login'] for row in login_rows(now=now)]
+        rows = login_rows(now=now)
     except (OSError, ValueError, TypeError, AttributeError):
         return [login_health({'label': 'accounts'}, {}, now=now)]
+    logins = [row['login'] for row in rows]
+    if include_annual:
+        from .login_warnings import annual_warning
+
+        logins.extend(annual_warning(row['label'], now=now) for row in rows if valid_label(row['label']))
+    return logins

@@ -6,9 +6,9 @@ import threading
 from urllib.parse import urlsplit
 
 from claude_headless import annual_enrollment
-from claude_headless.accounts import LOGIN_RUNBOOK, valid_label
+from claude_headless.accounts import LOGIN_RUNBOOK, _iso, valid_label
 from claude_headless.login_flow import renew_login
-from claude_headless.login_warnings import WARNING_STATES
+from claude_headless.login_warnings import WARNING_STATES, annual_warning_at
 from claude_reader import ReaderError
 
 
@@ -44,12 +44,16 @@ def _annual_fields(value):
 
 
 def public_annual(value, label):
-    """Project C1's persisted metadata, distinct from the monthly identity or deadline."""
+    """Project named annual metadata and its warning threshold, not a provider expiry."""
     if not isinstance(value, dict) or value.get('label') != label:
         value = {}
     phase = value.get('phase')
-    return {'phase': phase if phase in ('stored', 'expired', 'not_enrolled') else 'unknown',
-            **_annual_fields(value), 'minted_at': _date(value.get('minted_at'))}
+    reading = {'phase': phase if phase in ('stored', 'expired', 'not_enrolled') else 'unknown',
+               **_annual_fields(value), 'minted_at': _date(value.get('minted_at'))}
+    warn_at = _iso(annual_warning_at(reading))
+    if phase in ('stored', 'expired') and warn_at is None:
+        reading['phase'] = 'unknown'
+    return {**reading, 'warn_at': warn_at}
 
 
 class _MonthlyFlow:
