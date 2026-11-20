@@ -585,8 +585,9 @@ admission only, not a runtime spending limit. An older host without health `fork
 default selection with one line, never receives the new parameters, and needs a warm host restart to
 activate affinity. OpenCode Manager forks refuse `--login` and are otherwise unchanged.
 
-A quick fork worker writes its result to a local session-Dock Anchor Point (`🍴 Result · ‹title›`),
-names that AP-ID first in its final message, and the Manager reads it and reports it. The launch prints
+A quick fork worker writes its result to a local session-Dock Anchor Point (`🍴 Result · ‹title›`)
+and its account to a `🗣️ For the human` child, which the Manager quotes and links. Its final message
+names the result's AP-ID first and gives the child's AP-ID on a `For the human →` line. The launch prints
 the AP-ID; the fork fills it in: before the first message, `fork_receipt` captures that Anchor Point (a
 forklift's receipt `🚜 Forklift · ‹title›`), holding one stub line, `Created by … "‹title›" (‹fork id›).`,
 in the session Dock the cache shows for certain (a stamp from the config must be the newest
@@ -613,9 +614,11 @@ no other existing AP, no Residue.
 New APs are allowed, slightly discouraged but encouraged when of clear value: local, in the session
 Dock, each opening with `Created by forklift "‹title›" (cc-…).` Whatever its route (launched, steered,
 waiting, asking Dan, refused or blocked), it ends by filling in its receipt `🚜 Forklift · ‹title›`
-(or, with no pre-created one, capturing it): ROUTE line and comparison, `Worker:` line, Purpose, then what it launched or steered, the
-other APs it created, its choices, minor issues and any question for Dan. Its final message is the
-receipt's AP-ID, then that same report; the Manager reads the receipt as it reads a `🍴 Result`.
+(or, with no pre-created one, capturing it): ROUTE line and comparison, `Worker:` line, Purpose,
+`For the human →` and the child's AP-ID, then what it launched or steered, the other APs it created,
+its choices, minor issues and any question for Dan. Its final message is the receipt's AP-ID, then
+that same report, copied from the receipt word for word and not written again. The Manager reads
+the receipt and, for Dan, its child, which it quotes to him with its handle.
 Both fork kinds route by PARALLEL PROGRAMS [ap:8TRTVQ] before launching or editing code/shared documentation,
 on fresh program views (`oc.sh view --running --records` and `--recent 30 --records`: a forklift's come in its
 first message, a quick fork worker runs them in its first read batch) and the git overview each runs itself,

@@ -556,7 +556,7 @@ def test_the_result_ap_is_made_once_the_fork_exists_and_leads_the_announce_line(
     prompt = native["sends"][0]["prompt"]
     kind, word = ("🚜 Forklift", "receipt") if forklift else ("🍴 Result", "result")
     assert f"into [ap:RCPT01] (`{kind} · {TITLE}`), the local Anchor Point this call already made for it" in prompt
-    assert "(`workflowy_node`, `verb: append_note`, then `edit`) and never create another" in prompt
+    assert "(`workflowy_node`, `verb: append_note`, then `edit`) and never create another in its place" in prompt
     assert f"AP-ID, [ap:RCPT01], then" in prompt and f"`{kind} · {TITLE}` (`ap_id: auto`)" not in prompt
     first = capsys.readouterr().out.splitlines()[0]
     assert first.startswith(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {NEW} · fork of {ME} ")
@@ -591,7 +591,8 @@ def test_a_forklift_keeps_the_shared_note_and_adds_its_own_stamp(native, capsys)
     assert BELLS["launch"] in native["sends"][0]["prompt"]
     assert "You are now the Manager's FORKLIFT" in native["sends"][0]["prompt"]
     for words in (f"`🚜 Forklift · {TITLE}` (`ap_id: auto`)", "whatever your route",      # the same receipt as on Claude
-                  "its first line is the receipt's AP-ID, then that same report", "`verb: point.capture`, with `ap_id: auto`"):
+                  "its first line is the receipt's AP-ID, then that same report, copied from the receipt word "
+                  "for word and not written again", "`verb: point.capture`, with `ap_id: auto`"):
         assert words in native["sends"][0]["prompt"], words
     assert f"🚜 FORKLIFT {NEW} · fork of {ME} (Manager-Session-227)" in capsys.readouterr().out
 

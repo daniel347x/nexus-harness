@@ -2369,7 +2369,7 @@ PLAN_THEN_READ = (
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Shared socketless fork doctrine (native tools, helpers, overlap routing, receipts, allocator seed and Purpose duties) whose starters append the fixed reads its call gathered (oc_fork_packet); forklifts plan then read, and write and launch a quick job in one call. A reported STEERED, WAITING or ASK DAN route is a clean outcome relayed in plain words. Results stay local and pre-created receipts are filled, not duplicated; only full programs get Board rows.,
+#   comment=Shared socketless fork doctrine (native tools, helpers, overlap routing, receipts, allocator seed and Purpose duties) whose starters append the fixed reads its call gathered (oc_fork_packet); forklifts plan then read, and write and launch a quick job in one call. A reported STEERED, WAITING or ASK DAN route is a clean outcome relayed in plain words. Fork results and forklift receipts point to a For the human child for verbatim relay; fork booms use their own output. Results stay local and pre-created receipts are filled, not duplicated; only full programs get Board rows.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
@@ -2378,9 +2378,11 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
     No socket or job is passed: the fork's assignment is the conversation up to its creating call, named by title
     and tool_use id. Quick results live in a local AP; a forklift prepares one launch or records its routing outcome,
     and whatever its route leaves one local receipt AP. `receipt` is that AP when the call pre-created it
-    (fork_receipt): the fork fills it in below its stub line and never creates another; None keeps create-your-own.
+    (fork_receipt): the fork fills it in below its stub line rather than replacing it; None keeps create-your-own.
     Both kinds' final messages share one first-lines order: the AP-ID, the clause's ROUTE line and comparison, then
-    the Worker line; a forklift's one Dan-facing Purpose (both birth routes) follows that line. Quick cards replace
+    the Worker line; a forklift's one Dan-facing Purpose (both birth routes) follows that line. Results point to
+    their For the human child rather than restating it; a fork boom uses its own output. A forklift copies its
+    receipt report word for word into its final message. Quick cards replace
     Board rows. Helpers try Go, Ollama, Command Code and Open Design before OpenRouter on outages only;
     the named company-facing exception stays unchanged.
     This overrides the socket clauses; the reader-keyed FORK prefix stays unchanged.
@@ -2438,6 +2440,10 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
     head = (f"You are a FORK (session {sid}) of {manager}, the Claude Manager conversation of Manager-Session-"
             f"{session}, copied just after the call that started you. You are a fork of the Manager, doing one job for it. Everything above "
             "is that conversation, what Dan said and what the Manager read and did, and you hold it as your own. "
+            "One difference survives the copy: Dan's own messages are his words, and what the Manager wrote about what "
+            "he said, decided or wants is the Manager's reading. Before you write a decision, rule or requirement into "
+            "a job, Brief, spec, gate or result as Dan's, find it in his own messages above and quote it; otherwise "
+            "attribute it to the Manager, or to the report it came from. "
             "The call that created you is the "
             f"`oc.sh seat quick {call} … --title \"{title}\"` call above (tool call {tool_use_id}): it took effect, and "
             f"you are its result. {bell} Never run it, or any `--fork-self`, again. Your copy may show that call as "
@@ -2446,7 +2452,7 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "calls): a notice in your copy may mark them stopped, because they run in the Manager's process, not "
          "yours. They are the Manager's to track: don't report them as stopped, and never re-arm them.")
     made = ("the local Anchor Point this call already made for it in this session's Dock: keep its one stub line, "
-            "write below it (`node.append_note`, then `node.edit`) and never create another")
+            "write below it (`node.append_note`, then `node.edit`) and never create another in its place")
     first = f", {receipt}," if receipt else ","
     if not forklift:
         return native(head + (
@@ -2464,7 +2470,12 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "request, and there is no note to read first; write your result, and any PARTIAL, "
             + (f"into {receipt} (`🍴 Result · {title}`), {made}; " if receipt else
                f"to a local Anchor Point in this session's Dock (`🍴 Result · {title}`, `ap_id: auto`); ")
-            + "Anchor Points are encouraged, consolidated there. An account for Dan, if one was asked for, ends that note; "
+            + "Anchor Points are encouraged, consolidated there. The account for Dan is that note's one child, never a "
+            f"section of it: create `🗣️ For the human · {title}` beneath it (`point.capture`, `tags: ['prog-human']`, "
+            "`ap_id: auto`), short and standing alone (what you did or found, and anything he must decide), ending "
+            "`Full record → ` and the result's AP-ID; the result note then opens, below any stub line, with "
+            "`For the human → ` and that child's AP-ID (a fork boom writes no such child: its result is the boom's "
+            "own output); "
             "your helpers' sockets go in this session's "
             f"Dock, the one this conversation captures into (its number is {session} by the shared stamp; where they "
             "differ, the Dock this conversation uses and its number win). None of the Manager's duties are yours: "
@@ -2483,12 +2494,12 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "`quick-haiku55-high` is the exception for restricted/company-facing programs (e.g. rule:no_chinese, "
             "where no Chinese model may run there), and Dan may change the default or name a "
             f"different helper for a particular program. {cwd} is not your project: use absolute paths in "
-            "the repository the request names. In that result Anchor Point put the outcome (done, partial or failed), "
+            "the repository the request names. Below that line the result Anchor Point holds the outcome (done, partial or failed), "
             "what you did and found, the evidence, the files and commits, and anything the Manager must decide or do. "
             f"End with a short final message, under 20,000 characters: its first line is the result's AP-ID{first} then "
             "the clause's ROUTE line and one-sentence comparison, then "
-            f"`Worker: {sid} · fork of Manager-Session-{session} ({manager})` and the outcome. "
-            "The doorbell prints that message; the Manager reads the Anchor Point and reports it to Dan."))
+            f"`Worker: {sid} · fork of Manager-Session-{session} ({manager})`, then `For the human → ` and the child's AP-ID, then the outcome in a line; the account itself is not written again there. "
+            "The doorbell prints that message; the Manager reads that child, quotes it to Dan and gives him its handle."))
     return native(head + (
          "\n\nYou are now the Manager's FORKLIFT: a quick worker that prepares and launches, for the Manager, the one "
         "program asked for just before that call, as the conversation up to and including that call states it "
@@ -2575,12 +2586,17 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
            f": one local Anchor Point in this session's Dock, `🚜 Forklift · {title}` (`ap_id: auto`). After its "
            "`Created by forklift` line it holds your report: ")
         + "the clause's ROUTE line and one-sentence comparison, then "
-        f"`Worker: {sid} · forklift of Manager-Session-{session} ({manager})`, then the same Purpose paragraph, then the "
+        f"`Worker: {sid} · forklift of Manager-Session-{session} ({manager})`, then the same Purpose paragraph, then `For the human → ` and the AP-ID of the receipt's one child (below), then the "
         "program root, its job or Brief, the worker and Conductor ids, the launch line, whether the full program's "
         "Board row landed, every other Anchor Point you created, minor issues and the choices you made, or the steer "
-        "receipt, named wait event or question for Dan. Then end with your final message, whole and under 20,000 "
-        f"characters: its first line is the receipt's AP-ID{first} then that same report. The doorbell prints that message; "
-        "the Manager reads the receipt, as it reads a fork's result. STEERED, WAITING or ASK DAN with no launch ends "
+        "receipt, named wait event or question for Dan. The account for Dan is the receipt's one child, never a "
+        f"section of it: `🗣️ For the human · {title}` beneath the receipt (`point.capture`, `tags: ['prog-human']`, "
+        "`ap_id: auto`, no `Created by` line), short and standing alone: what you launched or why you did not, the "
+        "choices you made for him, your answer to anything he asked you and anything he must decide, ending "
+        "`Full record → ` and the receipt's AP-ID. Create it first: the receipt and your final message carry its "
+        "AP-ID. Then end with your final message, whole and under 20,000 "
+        f"characters: its first line is the receipt's AP-ID{first} then that same report, copied from the receipt word for word and not written again. The doorbell prints that message; "
+        "the Manager reads the receipt and, for Dan, its child, which it quotes to him with its handle. STEERED, WAITING or ASK DAN with no launch ends "
         "cleanly; the Manager relays the outcome in one line without redoing your reconnaissance or discussing exit codes."))
 
 
