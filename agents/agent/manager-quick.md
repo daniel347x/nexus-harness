@@ -59,6 +59,8 @@ If your first message or prompt hands you a **Project Map**, render it in full b
 
 ## 4 · Finding code: file search = Slice Catalog
 
+**When your prompt hands you a starting map** (a small slice, or a list of symbols), start there: render it once, then read the first bodies you need in **one parallel round** of snippets, before any search. A slice is 15 to 30 functions, not a whole catalog family: if a tag would render hundreds of headings, `sift` it for a word or snippet the names you need instead.
+
 **The moment you reach for a file search in a mapped codebase, go to the project's Slice Catalog instead.** It lists the code's topics, one beacon tag each, with descriptions. `sift` a fitting tag for a word, or render it headings-only (`{"tags": ["‹tag›"], "root": "‹source-map FOLDER UUID›"}`): signatures, beacon comments and neighbouring functions, including ones in files you weren't thinking of. Then:
 
 - **`beacon(verb='snippet', params={'source_handle': '‹bare symbol name›'})`** reads one function or class live from disk, numbered with file line numbers (copy an edit's `oldString` from it without the `N | ` prefixes). It works for any symbol in a mapped file, beaconed or not; follow call chains by name. Past 64 lines it shows head and tail and names the lines left out; read windows with `start_line` / `end_line`. Symbols are for code only: never pass a Markdown heading or a node title to a `beacon` verb.
