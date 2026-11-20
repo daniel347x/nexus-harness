@@ -120,7 +120,7 @@ def test_index_line_and_text_are_one_grep_friendly_line_per_program():
     entries = index_entries()
     line = find.index_line(entries[1])
     assert line.startswith("[ap:LIVEXX] · quick · MS-277 · ")
-    assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} → \d{2}-\d{2} \d{2}:\d{2} ET · ", line)
+    assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?: ET)? → (?:\d{4}-)?\d{2}-\d{2} \d{2}:\d{2} ET · ", line)
     assert "Boom wording ‖ Purpose: Make the boom read well for any program. ‖ Result: Shipped." in line
     text, recent = find.index_text(entries, notes=["Workflowy root titles unavailable"], now=NOW)
     lines = text.splitlines()

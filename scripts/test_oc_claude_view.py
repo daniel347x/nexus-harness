@@ -294,6 +294,7 @@ class Boom(unittest.TestCase):
 
     def test_running_lists_live_claude_sessions_even_with_no_opencode_activity(self):
         with patch.object(oc_running, "oc_get", return_value={}), patch.object(oc_running, "oc_list", return_value=[]), \
+             patch("oc_client.oc_running_shells", return_value={}), \
              patch("oc_claude_view.inventory", return_value=claude_inventory()), \
              patch.object(oc_running, "proxy_states", return_value={}), \
              contextlib.redirect_stdout(io.StringIO()) as buf:
