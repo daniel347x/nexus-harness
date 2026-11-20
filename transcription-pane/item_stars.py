@@ -111,9 +111,7 @@ def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.t
                   'excerpt': item['text'][:EXCERPT], 'availability': item['availability'], **common}
         return fields, body
     call = item.get('call') or {}
-    snapshot = item.get('snapshot')
-    facts = {name: call.get(name) for name in ('name', 'status', 'previewData', 'inputBytes', 'outputBytes', 'time', 'resultTime')}
-    body = {'schemaVersion': SCHEMA, 'key': key, 'kind': 'call', **facts, 'message': message,
+    body = {'schemaVersion': SCHEMA, 'key': key, 'kind': 'call', **(item.get('callFacts') or {}), 'message': message,
             'savedAt': now, 'completeness': item['completeness'],
             'source': {'backend': source['backend'], 'session': session, 'seq': source['seq']}}
     body.update(item.get('snapshotFields') or {})

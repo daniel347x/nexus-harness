@@ -276,11 +276,12 @@ def _finish_call(key, backend, address, row, page, read_snapshot, message):
     names = ('input', 'output', 'diff', 'inputBytes', 'outputBytes', 'status', 'inputAvailability',
              'outputAvailability', 'inputFinal', 'time', 'resultTime', 'provenance')
     snapshot_fields = {name: snapshot[name] for name in names if isinstance(snapshot, dict) and name in snapshot}
+    call_facts = {name: call.get(name) for name in ('name', 'status', 'previewData', 'inputBytes', 'outputBytes', 'time', 'resultTime')}
     text = snapshot.get('input') if isinstance(snapshot, dict) and isinstance(snapshot.get('input'), str) else ''
     if not text and isinstance(row.get('text'), str):
         text = row['text']
     return {'itemKey': key, 'kind': 'call', 'rows': [row], 'text': text, 'call': call, 'page': page,
-            'snapshot': snapshot, 'snapshotFields': snapshot_fields, 'message': message,
+            'snapshot': snapshot, 'snapshotFields': snapshot_fields, 'callFacts': call_facts, 'message': message,
             'completeness': completeness, 'availability': availability,
             'source': {'backend': backend, 'address': list(address), 'seq': row['seq'],
                        'fileEpoch': page.get('fileEpoch') if isinstance(page, dict) else None}}

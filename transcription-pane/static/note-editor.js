@@ -407,6 +407,7 @@
   // The message a window answers, for showing only: note-context by key (and ref, a turn never starred) with subject=whole and the smallest
   // budget, a read of its own, so Refine's context and its status line never hear of it. A message comes whole, without the route's head line;
   // a tool call as the note's Refine reads it, its long input and output cut head and tail by the server, so a phone never fetches a huge output.
+  // Completeness is the server's: oversize, partial with its reason, or a preview. This view does not walk a span.
   async function readMessage(key, ref, signal) {
     const query = new URLSearchParams({ key, ...(ref ? { ref } : {}), subject: 'whole', historyMode: 'budgeted', budgetBytes: String(MESSAGE_BUDGET) });
     const response = await fetch('/api/item-stars/note-context?' + query, { cache: 'no-store', credentials: 'same-origin', signal });
