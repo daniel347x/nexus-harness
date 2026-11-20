@@ -56,13 +56,14 @@ def _ms(epoch) -> int:
 # ------------------------------------------------------------------------------------ sessions and status
 
 def session_of(record: dict) -> dict:
-    """One host record → an OpenCode-shaped session dict (the fields the observers read)."""
+    """One host record → an OpenCode-shaped session dict, including the Conductor's program kind stamp."""
     labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
     role = record.get("role")
     program = record.get("program") or (f"[ap:{labels['program_core']}]" if labels.get("program_core") else None)
     md = {
         "backend": "claude", "program": program, "socket": record.get("socket"),
         "kind": labels.get("kind") or (role if role in ("helper", "base") else None), "quick": labels.get("quick"),
+        "quick_program": labels.get("quick_program"),
         "parent_seat": record.get("parent") or labels.get("parent_seat"),
         "conductor_sid": labels.get("conductor_id") or record.get("owning_conductor"),
         "conductor_n": labels.get("conductor_n"), "manager_session": labels.get("manager_session"),

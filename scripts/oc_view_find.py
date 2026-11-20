@@ -200,7 +200,7 @@ def cached_roots() -> dict:
 
 def live_programs(days=LIVE_DAYS) -> tuple[dict, list]:
     """core → the NOW classification of every program with a session in the last `days`, on both backends."""
-    from oc_view_now import program_rows, window_inventory
+    from oc_view_now import program_kind, program_rows, window_inventory
     try:
         window = window_inventory(time.time() * 1000 - days * 86_400_000)
         rows = program_rows(window)
@@ -215,7 +215,7 @@ def live_programs(days=LIVE_DAYS) -> tuple[dict, list]:
         created = [(s.get("time") or {}).get("created") for s in members]
         out[found.group(1).upper()] = {"group": row.group, "reason": row.reason, "updated": row.updated or None,
                              "first": min((c for c in created if c), default=None), "busy": len(row.busy),
-                             "title": row.title}
+                             "title": row.title, "kind": program_kind(entry=row.entry)}
     return out, list(window.notes)
 
 
@@ -259,11 +259,12 @@ def _where(history, live, root, roots_known) -> str:
 #   id=oc-view-find@program_index,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The find index: one entry per program (never a quick seat outside a program) merged from History's units (trimmed programs included), the 📇 cards, the NOW classification of the last week's live sessions and Workflowy's live and archived #prog-root titles; seals and program stars give program_cards.group's verdict and reason; newest activity first, undated roots last; --since keeps the window. The compact NOW list names and adds its trimmed programs from it (oc_view_now.history_rows).,
+#   comment=The find index merges History (including trimmed programs), cards, the last week's session evidence and live or archived root titles. Kind comes from the card, root heading or sessions; seals and stars refine the verdict. Newest activity first, undated roots last, with --since limiting the window. NOW reuses the index for its trimmed rows.,
 # ]
 def program_index(history, cards, live, roots, *, seals=None, pins=None, since_ms=None, roots_known=None) -> list[dict]:
     """Merge the sources into index entries, newest activity first (undated Workflowy-only roots last)."""
     from program_cards import group
+    from oc_view_now import program_kind
     import oc_seal_ledger
     seals, pins = seals or {}, pins or {}
     roots_known = bool(roots) if roots_known is None else roots_known
@@ -290,7 +291,7 @@ def program_index(history, cards, live, roots, *, seals=None, pins=None, since_m
         entries.append({
             "core": core, "handle": f"[ap:{core}]",
             "title": (w or {}).get("title") or card.get("title") or (l or {}).get("title") or (h or {}).get("title") or "(untitled)",
-            "kind": card.get("kind") or (w or {}).get("kind"),
+            "kind": program_kind(c, w) or (l or {}).get("kind"),
             "ms": (h or {}).get("ms") or (w or {}).get("ms"),
             "first": first, "last": last, "group": display, "sealed": sealed, "sealedAt": sealed_at,
             "reason": (l.get("reason") or "") if l else verdict[1],
@@ -306,12 +307,8 @@ def program_index(history, cards, live, roots, *, seals=None, pins=None, since_m
 
 
 def span(entry) -> str:
-    first, last = day(entry.get("first")), day(entry.get("last"))
-    if not last:
-        return "dates unknown"
-    if not first or first == last:
-        return last
-    return f"{first} → {last[5:] if first[:4] == last[:4] else last}"
+    from oc_view_now import activity_text
+    return activity_text(entry.get("first"), entry.get("last"), compact=True)
 
 
 def index_line(entry) -> str:

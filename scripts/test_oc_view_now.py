@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -270,7 +271,7 @@ def test_running_line_carries_the_first_relay_marker(stores):
 
 def test_program_reach_counts_every_session_of_any_age_and_takes_historys_larger_count(stores, monkeypatch):
     """Agents = every session the program ever had (window and all-age read, parked seat bases left out) or History's
-    conversation count when larger; first = its earliest activity; the line says '3 agents over 4d'."""
+    conversation count when larger; first = its earliest activity."""
     older = [session("ses_o1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 100 * HOUR),
              session("ses_o2", "[ap:AAAAAA]-001 ▸ worker", NOW - 99 * HOUR, parent="ses_o1", program="[ap:AAAAAA]"),
              session("ses_warm", "[ap:AAAAAA] seat base", NOW - 98 * HOUR, kind="warm", program="[ap:AAAAAA]")]
@@ -285,8 +286,8 @@ def test_program_reach_counts_every_session_of_any_age_and_takes_historys_larger
     alpha, beta = (next(r for r in rows if r.handle == h) for h in ("[ap:AAAAAA]", "[ap:BBBBBB]"))
     assert (alpha.agents, alpha.first, alpha.agents_partial) == (3, NOW - 101 * HOUR, False)
     assert (beta.agents, beta.first) == (40, NOW - 300 * HOUR)
-    assert "3 agents over 4d" in N.row_line(alpha, w.status, NOW)
-    assert "40 agents over 12d" in N.row_line(beta, w.status, NOW)
+    assert "full program · 3 agents · 2027-01-10 22:00 → 01-15 02:00 ET" in N.row_line(alpha, w.status, NOW)
+    assert "full program · 40 agents · 2027-01-02 15:00 → 01-15 01:00 ET" in N.row_line(beta, w.status, NOW)
     assert w.notes == [] and w.source_status["opencode"] == "ok" and len(w.sessions) == 2   # the window is untouched
 
     monkeypatch.setattr(N, "db_sessions", lambda where, params: None)
@@ -296,3 +297,14 @@ def test_program_reach_counts_every_session_of_any_age_and_takes_historys_larger
     alpha = next(r for r in rows if r.handle == "[ap:AAAAAA]")
     assert (alpha.agents, alpha.agents_partial) == (1, True) and "≥1 agent" in N.row_line(alpha, w.status, NOW)
     assert any("lower bounds" in n for n in w.notes) and w.source_status["opencode"] == "ok"
+
+
+def test_activity_stamps_match_eastern_dst_midnight_and_cross_years():
+    def ms(iso):
+        return datetime.fromisoformat(iso).timestamp() * 1000
+    summer = ms("2026-07-04T04:12:00+00:00")
+    winter = ms("2027-01-04T05:31:00+00:00")
+    assert N.activity_text(summer, winter, compact=True) == "2026-07-04 00:12 ET → 2027-01-04 00:31 ET"
+    assert N.activity_text(None, winter, compact=True) == "? → 2027-01-04 00:31 ET"
+    assert N.activity_text(summer, None) == "2026-07-04 00:12 ET → ?"
+    assert N.activity_text(0, float("nan")) == "dates unknown"

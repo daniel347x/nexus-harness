@@ -212,9 +212,9 @@ def test_text_projection_preserves_pinned_verbose_layout(world, capsys):
                        "ses_current": [assistant(NOW - HOUR, "Current words."), assistant(NOW - HOUR + 1, tool="bash")]}
     code = asyncio.run(N.run_now(args(json=False, program=["AAAAAA"], verbose=True, summary=False, no_workflowy=True)))
     expected = [
-        "PROGRAM VIEW · [ap:AAAAAA] · 0 running · 1 need you · 0 finished · 0 Manager jobs/sessions (0 running) · 2027-01-15 03:00 EST",
+        "PROGRAM VIEW · [ap:AAAAAA] · 0 running · 1 need you · 0 finished · 0 Manager jobs/sessions (0 running) · 2027-01-15 03:00 ET",
         "", "═" * 96,
-        "⏸ [ap:AAAAAA] Alpha · halted · C-002 idle 60m · 2 agents over 5h · Dan: choose",
+        "⏸ [ap:AAAAAA] Alpha · halted · C-002 idle 60m · full program · 2 agents · 2027-01-14 21:00 → 01-15 02:00 ET · Dan: choose",
         "📇 Purpose · 12-31 19:00 · M", "   Purpose text.",
         "📇 Result · 12-31 19:00 · C · halted", "   Result text.",
         "📇 Owed · 12-31 19:00 · C", "   - Dan: choose",
@@ -729,7 +729,7 @@ def test_frozen_v1_field_sets_are_exact_and_no_rendered_blocks_are_data(world):
                          "omitted", "starredBeyond", "entries", "error"}
     entry = wire["entries"][0]
     assert set(entry) == {"kind", "handle", "title", "group", "reason", "updatedAt", "sealed", "owed", "markers", "busyCount",
-                          "agentCount", "firstAt", "lead", "card", "detail"}
+                          "agentCount", "programKind", "firstAt", "lastAt", "firstAtEt", "lastAtEt", "lead", "card", "detail"}
     assert set(entry["detail"]) == {"records", "conductors", "busy", "omittedBusy", "summary"}
     assert set(entry["detail"]["conductors"][0]) == {"sid", "number", "role", "status", "messages", "latestTool", "wakeTexts", "error"}
     assert set(entry["detail"]["summary"]) == {"status", "text", "at", "cached", "model", "effort", "seconds", "usage", "error"}
@@ -1130,7 +1130,9 @@ def test_trimmed_programs_keep_their_rows_and_real_names_in_any_window(world):
     assert (gamma["title"], gamma["markers"]) == ("Gamma, the Conductor's title", [N.TRIMMED])
     assert entries["[ap:AAAAAA]"]["markers"] == [] and wire["status"] == "ok"
     assert set(delta) == {"kind", "handle", "title", "group", "reason", "updatedAt", "sealed", "owed", "markers",
-                          "busyCount", "agentCount", "firstAt", "lead", "card", "detail"}
+                          "busyCount", "agentCount", "programKind", "firstAt", "lastAt", "firstAtEt", "lastAtEt", "lead", "card", "detail"}
+    assert delta["programKind"] == "quick" and delta["lastAt"] == delta["updatedAt"]
+    assert (delta["firstAtEt"], delta["lastAtEt"]) == ("2027-01-04 03:00 ET", "2027-01-05 03:00 ET")
     assert wire["counts"]["finished"] == 14 and not world.writer_calls
     handles = [e["handle"] for e in wire["entries"]]
     assert handles.index("[ap:DDDDDD]") < handles.index("[ap:GGGGGG]")   # newest activity first among the finished
@@ -1398,10 +1400,38 @@ def test_a_tool_question_claims_one_tool_build_and_json_reports_it_beside_the_fa
     assert spawned == [run["runId"]]
 
 
-def test_entries_carry_the_programs_agent_count_and_first_activity(world):
-    """agentCount and firstAt come from the same snapshot as the text's 'N agents over …', older sessions included."""
+def test_entries_carry_the_programs_kind_agent_count_and_activity_in_both_projections(world):
+    """The last clock is the whole row's update, not the idle Conductor's."""
     populated(world)
     snapshot = build(all=True)
     alpha = next(e for e in N.snapshot_wire(snapshot)["entries"] if e["handle"] == "[ap:AAAAAA]")
     assert alpha["agentCount"] == 3 and alpha["firstAt"] == NOW - 101 * HOUR
-    assert "3 agents over 4d" in "\n".join(N.render_now(snapshot))
+    assert alpha["lastAt"] == alpha["updatedAt"] == NOW - HOUR
+    assert alpha["lead"]["updatedAt"] != alpha["lastAt"]
+    assert (alpha["programKind"], alpha["firstAtEt"], alpha["lastAtEt"]) == (
+        "full", "2027-01-10 22:00 ET", "2027-01-15 02:00 ET")
+    assert "full program · 3 agents · 2027-01-10 22:00 → 01-15 02:00 ET" in "\n".join(N.render_now(snapshot))
+
+
+def test_kinds_use_available_local_evidence_without_reading_records(world):
+    world.roots = {"CACHED": {"kind": "full"}, "POLICY": {"kind": "quick"}}
+    world.cards = {"POLICY": card(title="Promoted program")}
+    world.sessions = [session("ses_stamp", "[ap:STAMPS]-001 · Renamed", NOW - HOUR, quick_program=True),
+                      session("ses_title", "[ap:LEGACY]-001 · ⚡ Old quick program", NOW - HOUR),
+                      session("ses_cache", "[ap:CACHED]-001 · ⚡ Promoted", NOW - HOUR, quick_program=True),
+                      session("ses_policy", "[ap:POLICY]-002 · ⚡ Old name", NOW - HOUR, quick_program=True)]
+    world.claude = [
+        session("cc-fork", "Manager-Session-300-b ▸ ⚡ quick fork worker · A job",
+                NOW - 2 * HOUR, quick=True, manager_session="300", kind="fork"),
+        session("cc-lift", "Manager-Session-300-b ▸ 🚜 forklift · A launch",
+                NOW - 3 * HOUR, quick=True, manager_session="300", kind="fork"),
+    ]
+    snapshot = build(all=True)
+    entries = {e["handle"]: e for e in N.snapshot_wire(snapshot)["entries"]}
+    assert {h: e["programKind"] for h, e in entries.items()} == {
+        "[ap:STAMPS]": "quick", "[ap:LEGACY]": "quick", "[ap:CACHED]": "full", "[ap:POLICY]": "full",
+        "cc-fork": "quick worker", "cc-lift": "forklift",
+    }
+    assert entries["cc-lift"]["kind"] == "job" and entries["cc-lift"]["agentCount"] is None
+    assert entries["cc-lift"]["firstAtEt"] == "2027-01-14 23:00 ET"
+    assert not world.records

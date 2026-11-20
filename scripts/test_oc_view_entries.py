@@ -175,6 +175,8 @@ class Rendering(unittest.TestCase):
                     *[{"type": "assistant", "content": [{"type": "text", "text": f"{sid} message {n}\nlong body"}]} for n in range(15)]]
         with patch.object(V, "oc_sessions", return_value=sessions), patch.object(V, "oc_status", return_value=(kwargs.get("status_ok", True), {})), \
              patch.object(V, "oc_messages", side_effect=messages) as histories, \
+             patch("oc_view_now.history_sources", return_value=({"PROG01": {"first": 1_705_298_400_000}}, {}, None)), \
+             patch("program_cards.ProgramCards.load", return_value=None), \
              patch.object(V, "push_modal", new_callable=AsyncMock) as modal, \
              patch("oc_running.verify_running_roots", new_callable=AsyncMock, return_value=({}, [])) as roots, \
              contextlib.redirect_stdout(buf):
@@ -342,7 +344,8 @@ class Rendering(unittest.TestCase):
         self.assertIn("2 total", out)
 
     def test_explicit_multi_program_state_pointers_registry_and_modal_preserved(self):
-        a, b = conductor(1), conductor(1, "OTHER1")
+        a, b = conductor(1, updated=1_705_302_000_000), conductor(1, "OTHER1")
+        a["time"]["created"] = a["time"]["updated"] - 600_000
         class WF:
             def __init__(self, **kwargs): pass
             async def __aenter__(self): return self
@@ -350,6 +353,7 @@ class Rendering(unittest.TestCase):
         async def load(wf, handle, compact):
             s = a if handle == "[ap:PROG01]" else b
             return {"handle": handle, "ap_core": handle[4:-1], "root_name": "[name: not editable] " + handle + " Human name",
+                    "quick": handle == "[ap:PROG01]",
                     "registry": [{"number": 1, "opencode_session_id": s["id"]}, {"number": 2, "opencode_session_id": "missing"}],
                     "state_lines": ["stage: implementation"], "pointers": ["Ledger: 2 items; Report [ap:REPORT]"], "error": ""}
         with patch.object(V, "Workflowy", WF), patch.object(V, "load_program", side_effect=load):
@@ -358,6 +362,8 @@ class Rendering(unittest.TestCase):
         self.assertEqual(out.count("Ledger: 2 items"), 2)
         self.assertIn("deleted/absent", out)
         self.assertEqual(out.count("Program [ap:"), 2)
+        self.assertIn("quick program · 2024-01-15 01:00 ET → 2024-01-15 02:00 ET", out)
+        self.assertIn("full program", out)
         modal.assert_awaited_once()
 
     def test_recent_lines_purpose_is_within_budget_and_not_duplicated(self):

@@ -145,7 +145,7 @@ class Inventory(unittest.TestCase):
 
     def test_records_become_sessions_with_launch_label_links(self):
         rows = [record(CONDUCTOR, labels={"title": "[ap:PROG01]-001 · Real name", "kind": "conductor",
-                                          "registry_n": 1, "program_core": "PROG01"}, program=None,
+                                          "registry_n": 1, "program_core": "PROG01", "quick_program": False}, program=None,
                        native_session_state="running"),
                 record(WORKER, role="worker", agent="quick-opus55-xhigh", socket="[ap:SOCK01]",
                        labels={"title": "[ap:PROG01]-001 ▸ ⚡ quick worker · [ap:SOCK01]", "kind": "seat", "quick": True,
@@ -160,6 +160,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(inv["status"], {CONDUCTOR: "busy", WORKER: "bg-wait"})
         c, w = by[CONDUCTOR], by[WORKER]
         self.assertEqual(c["metadata"]["program"], "[ap:PROG01]")
+        self.assertIs(c["metadata"]["quick_program"], False)
         self.assertEqual((c["agent"], c["model"]), ("conductor", {"providerID": "anthropic", "id": "claude-opus-5-5",
                                                                   "variant": "xhigh"}))
         self.assertEqual((c["time"]["created"], c["time"]["updated"]), (T0 * 1000, (T0 + 50) * 1000))

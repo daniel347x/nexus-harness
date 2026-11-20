@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import sqlite3
 import sys
 import time
@@ -119,6 +120,7 @@ def test_index_line_and_text_are_one_grep_friendly_line_per_program():
     entries = index_entries()
     line = find.index_line(entries[1])
     assert line.startswith("[ap:LIVEXX] · quick · MS-277 · ")
+    assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} → \d{2}-\d{2} \d{2}:\d{2} ET · ", line)
     assert "Boom wording ‖ Purpose: Make the boom read well for any program. ‖ Result: Shipped." in line
     text, recent = find.index_text(entries, notes=["Workflowy root titles unavailable"], now=NOW)
     lines = text.splitlines()
@@ -144,6 +146,7 @@ def test_match_lines_offer_ask_only_while_conversations_live():
     entries = {e["core"]: e for e in index_entries()}
     old = find.match_lines(1, {"core": "OLDOLD", "reason": "backed off 429s", "entry": entries["OLDOLD"]}, now=NOW)
     assert old[0].startswith("1. ✓ [ap:OLDOLD] OpenCode proxy: back off 429s for 25 minutes · full · MS-57 · ")
+    assert " ET (last active " in old[0]
     assert old[1] == "   why: backed off 429s"
     assert old[-1] == '   look closer: oc.sh view "[ap:OLDOLD]" -v · (no ask: its conversations were trimmed)'
     live = find.match_lines(2, {"core": "LIVEXX", "reason": "wording", "entry": entries["LIVEXX"]}, now=NOW)

@@ -1296,11 +1296,12 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc-view@run_selected,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One inventory and selector pass; lean recent rows carry at most one relay marker each from one proxy batch, never histories; named programs retain reports/telemetry, and exact SID/detail/full/modal and cache-only records semantics stay intact.,
+#   comment=One inventory and selector pass. Named programs add kind from the already read root or local evidence and Eastern activity from sessions and History, beside the existing reports and telemetry. Lean recent rows retain one relay batch and no histories; exact SID, detail, full, modal and cache-only records semantics stay intact.,
 # ]
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> int:
     """Project selected entries; worker/helper roster titles keep the header's 180-character task-name budget.
 
+    Explicit programs get kind and Eastern activity beside the existing registry and report sections.
     Lean recent reads one shared proxy batch for its rows' relay markers (one footer line explains them), never
     conversation histories.
 
@@ -1347,6 +1348,11 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
 
     from oc_running import Owner, brief, metadata, program_handle, verify_running_roots
     from oc_view_entries import ViewEntries, activity, links
+    if programs:
+        from oc_view_now import activity_text, first_activity, history_sources, program_kind
+        from program_cards import ProgramCards
+        history, cached_roots, _ = history_sources()
+        cards = ProgramCards()
     roots = {}
     for info in program_infos:
         h = program_handle(info.get("ap_core")) or program_handle(info["handle"]) or info["handle"]
@@ -1560,6 +1566,17 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
                 print("  " + record)
         if e:
             print(f"  {len(e.members)} observed sessions · latest activity {ago(e.updated)} · [{why}]")
+        if why == "explicit program":
+            ap = AP_RE.fullmatch(key[-1])
+            core = ap[1].upper() if ap else None
+            prior = history.get(core) or {}
+            if info and "quick" in info:
+                kind = "quick" if info["quick"] else "full"
+            else:
+                kind = program_kind(cards.load(core) if core else None, cached_roots.get(core), e)
+            first = first_activity(e.members if e else (), prior.get("first"))
+            last = (e.updated if e else None) or prior.get("last")
+            print(f"  {kind + ' program' if kind else 'program kind unknown'} · {activity_text(first, last)}")
         if info:
             if info.get("error"):
                 print(f"Workflowy: {info['error']}")

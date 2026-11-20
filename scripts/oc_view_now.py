@@ -13,10 +13,11 @@ database cannot be read), the Claude host's inventory and transcripts, the local
 the seal ledger, the star store, and History's program units through `--find`'s index (history_rows): a program
 whose conversations were all trimmed keeps its row, marked 📦 trimmed, under its real name. A program whose
 Conductors are shown (running, or expanded by `-v`) also gets its sessions of any age, as a named program does,
-so an idle Conductor older than the window and its predecessors still appear. Every program line also says how
-many agents the program has had and over how long ("37 agents over 6d"; JSON `agentCount`, `firstAt`): every
-session it ever had on both backends, or History's count when larger (program_reach). The compact view makes no Workflowy call; verbose and `--records` read each program
-root note once, cache-only (oc_view.read_program_records_bounded). Text and --json project the same built
+so an idle Conductor older than the window and its predecessors still appear. Program lines show their kind
+from local evidence, total agents on both backends (or History's count when larger), and first and last activity
+in Eastern time. Manager jobs show their kind and activity range too. The compact view makes no Workflowy call;
+verbose and `--records` read each program root note once, cache-only (oc_view.read_program_records_bounded).
+Text and --json project the same built
 snapshot, including selections, omissions and verbose material; JSON never renders or pushes a modal.
 """
 from __future__ import annotations
@@ -37,7 +38,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from oc_client import msg_created, msg_text, msg_tools, msg_type
-from oc_running import brief, metadata, program_handle
+from oc_running import CONDUCTOR_RE, brief, metadata, program_handle
 
 DB = Path.home() / ".local/share/opencode/opencode.db"
 WINDOW = "48h"
@@ -52,6 +53,7 @@ EASTERN = ZoneInfo("America/New_York")
 GLYPH = {"running": "▶", "needs_you": "⏸", "finished": "✓"}
 TRIMMED = "📦 trimmed (in History)"   # a program whose conversations History says were all trimmed
 WINDOW_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([mhd]?)\Z", re.I)
+FORKLIFT_TITLE = re.compile(r"^\s*Manager-Session-[0-9]{1,6}(?:-[A-Za-z])?\s*▸\s*🚜\s*forklift\s*·")
 
 
 def window_seconds(spec: str) -> float:
@@ -81,6 +83,26 @@ def clock(ms) -> str:
         return datetime.fromtimestamp(ms / 1000, EASTERN).strftime("%m-%d %H:%M")
     except (TypeError, ValueError, OverflowError, OSError):
         return "?"
+
+
+def eastern_stamp(ms) -> str | None:
+    """The Programs pane's 24-hour date and time, with DST from America/New_York."""
+    ms = wire_time(ms)
+    if ms is None:
+        return None
+    try:
+        return datetime.fromtimestamp(ms / 1000, EASTERN).strftime("%Y-%m-%d %H:%M ET")
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def activity_text(first, last, *, compact=False) -> str:
+    start, end = eastern_stamp(first), eastern_stamp(last)
+    if not start and not end:
+        return "dates unknown"
+    if compact and start and end and start[:4] == end[:4]:
+        return f"{start[:-3]} → {end[5:]}"
+    return f"{start or '?'} → {end or '?'}"
 
 
 def crop(text, head, end) -> str:
@@ -277,6 +299,7 @@ class Row:
     agents: int | None = None  # every session the program ever had (program_reach); None = not counted
     first: float | None = None  # its first activity, epoch ms (program_reach)
     agents_partial: bool = False  # a source was unreadable: agents is a lower bound
+    program_kind: str | None = None  # full · quick · quick worker · forklift, separate from row kind
 
 
 def _busy(state) -> bool:
@@ -289,11 +312,44 @@ def _name(label: str) -> str:
                   r"explicit selector; ownership unverified)\)\s*$", "", text)
 
 
+def first_activity(members, history_first=None) -> int | None:
+    """The earliest positive session creation or History clock, in Unix milliseconds."""
+    starts = (wire_time((s.get("time") or {}).get("created")) for s in members)
+    earliest = min((t for t in starts if t is not None), default=None)
+    return min((t for t in (earliest, wire_time(history_first)) if t is not None), default=None)
+
+
+def program_kind(card=None, root=None, entry=None) -> str | None:
+    """Prefer the card's root-policy fact, then a cached root heading, then the pane's session evidence."""
+    for source in (card, root):
+        if source and source.get("kind") in ("full", "quick"):
+            return source["kind"]
+    if not entry:
+        return None
+    for conductor in reversed(entry.conductors):
+        stamp = metadata(conductor).get("quick_program")
+        if isinstance(stamp, bool):
+            return "quick" if stamp else "full"
+    if entry.conductors:
+        title = entry.conductors[-1].get("title") or ""
+        prefix = CONDUCTOR_RE.match(title)
+        name = title[prefix.end():].lstrip(" ·:-–—") if prefix else title.strip()
+        return "quick" if name.startswith("⚡") else "full"
+    return "quick" if any(metadata(s).get("quick") is True for s in entry.members) else "full"
+
+
+def job_kind(lead) -> str:
+    """Mirror the Programs pane: Claude forklift titles get their own section, other jobs are quick workers."""
+    if lead and lead["id"].startswith("cc-") and FORKLIFT_TITLE.match(lead.get("title") or ""):
+        return "forklift"
+    return "quick worker"
+
+
 # @beacon[
 #   id=oc-view-now@program_rows,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one classification owner for text and JSON: ViewEntries groups programs jobs and sessions; observed busy members and program_cards.group decide each row with cards seals and stars; unavailable coverage never supplies false liveness or discards observed Claude activity.,
+#   comment=ViewEntries groups programs jobs and sessions; busy members and program_cards.group decide each row with cards seals and stars. Manager jobs get their pane kind and first observed activity here. Unavailable coverage never supplies false liveness or discards observed Claude activity.,
 # ]
 def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
     """Classify logical entries once; source coverage qualifies these observations, never proves acceptance."""
@@ -342,8 +398,10 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
         else:
             lead = (e.leads or e.members)[0] if (e.leads or e.members) else None
             label = e.label if e.key[0] != "session" else "Session · " + brief((lead or {}).get("title"), 110)
-            rows.append(Row(e.key, "job" if e.key[0] == "job" else "session", (lead or {}).get("id", ""), label,
-                            "running" if busy else "finished", "", e.updated, busy, lead, None, e))
+            job = e.key[0] == "job"
+            rows.append(Row(e.key, "job" if job else "session", (lead or {}).get("id", ""), label,
+                            "running" if busy else "finished", "", e.updated, busy, lead, None, e,
+                            first=first_activity(e.members) if job else None, program_kind=job_kind(lead) if job else None))
     order = {"running": 0, "needs_you": 1, "finished": 2}
     rows.sort(key=lambda r: (order[r.group], -r.updated))
     return rows
@@ -380,26 +438,24 @@ def lead_text(row: Row, status: dict, now_ms: float) -> str:
 
 
 def reach_text(row: Row) -> str | None:
-    """'37 agents over 6d': how many sessions the program has ever had and from its first to its latest activity
-    (program_reach); '≥' when a source was unreadable; None when not counted."""
+    """How many sessions the program has ever had; '≥' when a source was unreadable; None when not counted."""
     if not row.agents:
         return None
-    text = f"{'≥' if row.agents_partial else ''}{row.agents} agent{'' if row.agents == 1 else 's'}"
-    if row.first and row.updated and row.updated > row.first:
-        text += f" over {age(row.first, row.updated)}"
-    return text
+    return f"{'≥' if row.agents_partial else ''}{row.agents} agent{'' if row.agents == 1 else 's'}"
 
 
 def row_line(row: Row, status: dict, now_ms: float) -> str:
-    """The one compact line of a program or job; a program's agent count and span follow its who/when part."""
+    """The shared compact and verbose header: who/when, kind, agent count and Eastern activity range."""
     glyph = GLYPH[row.group]
     if row.kind == "program":
         parts = [f"{glyph} {row.handle} {brief(row.title, 72)}"]
         others = [s for s in row.busy if not row.lead or s["id"] != row.lead["id"]]
-        reach = reach_text(row)
+        facts = [f"{row.program_kind} program" if row.program_kind else "program kind unknown",
+                 reach_text(row), activity_text(row.first, row.updated, compact=True)]
+        facts = [part for part in facts if part]
         if row.group == "running":
             parts.append(lead_text(row, status, now_ms) + (f" +{len(others)} busy" if others else ""))
-            parts += [reach] if reach else []
+            parts += facts
             if row.owed:
                 parts.append(f"owed {len(row.owed)}")
             if row.markers:
@@ -408,21 +464,23 @@ def row_line(row: Row, status: dict, now_ms: float) -> str:
             parts += [row.reason.split(" · ")[0], TRIMMED if row.trimmed and not row.lead else lead_text(row, status, now_ms)]
             if row.trimmed and row.lead:
                 parts.append(TRIMMED)
-            parts += [reach] if reach else []
+            parts += facts
             if row.owed:
                 parts.append(brief(row.owed[0], 120) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         else:
             state = ("done" if ((row.card or {}).get("result") or {}).get("state") == "done" else row.reason)
             parts += [state, f"last active {age(row.updated, now_ms)}"] + ([TRIMMED] if row.trimmed else [])
-            parts += [reach] if reach else []
+            parts += facts
             if row.owed:
                 parts.append("owed: " + brief(row.owed[0], 80) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         return " · ".join(parts)
     title = re.sub(r"^Quick job · ", "", row.title)
-    parts = [f"{glyph} {'job' if row.kind == 'job' else 'session'} {brief(title, 100)}", lead_text(row, status, now_ms)]
+    parts = [f"{glyph} {row.program_kind or 'session'} {brief(title, 100)}", lead_text(row, status, now_ms)]
     others = [s for s in row.busy if not row.lead or s["id"] != row.lead["id"]]
     if others:
         parts.append(f"+{len(others)} busy")
+    if row.kind == "job":
+        parts.append(activity_text(row.first, row.updated, compact=True))
     return " · ".join(parts)
 
 
@@ -454,7 +512,7 @@ def select_rows(rows: list[Row], *, show_all=False, expanded=()) -> Selection:
 #   id=oc-view-now@render_compact,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Text projection of the shared NOW selection: unchanged compact header rows omissions starred-beyond and hints with optional expanded blocks; counts and display membership come from select_rows and incomplete source coverage stays visibly UNKNOWN.,
+#   comment=Text projection of the shared NOW selection: the header's as-of clock is Eastern time; compact rows and optional expanded blocks share kind and activity. Counts and omissions come from select_rows and incomplete source coverage stays visibly UNKNOWN.,
 # ]
 def render_compact(rows: list[Row], window: Window, spec: str, *, show_all=False, records=None, now_ms=None,
                    beyond=(), expanded=None, title=None, selection=None) -> list[str]:
@@ -467,7 +525,7 @@ def render_compact(rows: list[Row], window: Window, spec: str, *, show_all=False
     counts, omitted = selection.counts, selection.omitted
     head = (f"{title or 'NOW · active in the last ' + spec} · {counts['running']} running · {counts['needs_you']} need you · "
             f"{counts['finished']} finished · {counts['jobs']} Manager jobs/sessions ({counts['runningJobs']} running)"
-            f" · {datetime.now(EASTERN).strftime('%Y-%m-%d %H:%M')} EST")
+            f" · {eastern_stamp(now_ms)}")
     lines = [head] + [f"note: {brief(n, 200)}" for n in window.notes]
     if any(value != "ok" for value in window.source_status.values()):
         lines.append("note: source coverage incomplete; counts/groups are observed only, unavailable states UNKNOWN")
@@ -833,10 +891,10 @@ def history_sources() -> tuple[dict, dict, str | None]:
 #   id=oc-view-now@history_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=History's programs in the NOW list through --find's index (oc_view_find.program_index over History's units, the cards and the cached root titles; no Workflowy call): a listed program its sessions leave unnamed gets its real name; one whose conversations History says were all trimmed is marked 📦 trimmed unless it is busy or has a session started after History's last activity (a resumed program); with a window, each program active in it whose conversations were all trimmed and that no live source lists gets its own row; an unreadable History is one note.,
+#   comment=History's programs in the NOW list through --find's index (no Workflowy call): use the card or cached root's kind even without History, restore missing names and last activity, mark fully trimmed programs unless busy or resumed, and add otherwise unlisted fully trimmed rows active in the window. Unreadable History is one note.,
 # ]
 def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards=None) -> list[Row]:
-    """The rows with History's names, marks and (cut_ms given) trimmed programs added, re-sorted in NOW order."""
+    """Fill locally cached kinds, then apply History's names, marks and trimmed programs in NOW order."""
     from oc_pins import SessionPins
     from oc_view_find import program_index
     from program_cards import ProgramCards, core_of
@@ -845,9 +903,11 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards
     window.history = history or {}
     if problem:
         window.notes.append(problem)
+    listed = {core_of(r.handle): r for r in rows if r.kind == "program"}
+    for core, row in listed.items():
+        row.program_kind = program_kind(row.card, roots.get(core))
     if not history:
         return rows
-    listed = {core_of(r.handle): r for r in rows if r.kind == "program"}
     added = [core for core, h in history.items() if cut_ms is not None and core not in listed
              and (h.get("last") or 0) >= cut_ms and h.get("conversations") and h.get("trimmed", 0) >= h["conversations"]]
     wanted = set(added) | (set(listed) & set(history))
@@ -879,7 +939,7 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards
         return rows
     rows = rows + [Row(("program", entry["handle"]), "program", entry["handle"], entry["title"], entry["group"],
                        entry["reason"], history[core]["last"], [], None, None, None, loaded.get(core),
-                       list(entry["owed"]), entry["sealed"], trimmed=True)
+                       list(entry["owed"]), entry["sealed"], trimmed=True, program_kind=entry["kind"])
                    for core, entry in ((core, entries[core]) for core in added)]
     order = {"running": 0, "needs_you": 1, "finished": 2}
     return sorted(rows, key=lambda r: (order[r.group], -r.updated))
@@ -889,11 +949,10 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards
 #   id=oc-view-now@program_reach,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Each listed program's size and age for the NOW line, -v and JSON (agentCount, firstAt), so agents see what the Programs pane shows: every session it ever had on both backends, grouped by ViewEntries as the rows are (parked seat bases excluded), or History's conversation count when larger (trimmed programs), and its first activity; one all-age database read per hundred programs and no Workflowy call; an unreadable read or Claude inventory makes the count a lower bound (≥, one note), never a false total.,
+#   comment=Each listed program's count and first activity from all-age sessions on both backends (parked seat bases excluded) and History, plus session-kind evidence when neither the card nor cached root supplied a kind. One all-age database read per hundred programs and no Workflowy call. Unreadable sources qualify the count as a lower bound (≥).,
 # ]
 def program_reach(rows: list[Row], window: Window) -> None:
-    """Set each program row's agents (every session it ever had), first (its first activity, ms) and
-    agents_partial; the window and its coverage are left as they are."""
+    """Set count, count coverage and earliest activity; fill missing kinds from the same members."""
     from oc_view_entries import ViewEntries
     from program_cards import core_of
     programs = [r for r in rows if r.kind == "program"]
@@ -908,13 +967,14 @@ def program_reach(rows: list[Row], window: Window) -> None:
     groups = {e.key[1]: e for e in ViewEntries(list(pool.values())).groups.values() if e.key[0] == "program"}
     partial = bool(failed) or window.source_status.get("claude") != "ok"
     for r in programs:
-        members = getattr(groups.get(r.handle), "members", None) or []
+        entry = groups.get(r.handle)
+        members = entry.members if entry else []
         h = window.history.get(core_of(r.handle)) or {}
         r.agents = max(len(members), h.get("conversations") or 0) or None
-        starts = [t for t in [*((s.get("time") or {}).get("created") for s in members), h.get("first")]
-                  if isinstance(t, (int, float)) and t > 0]
-        r.first = min(starts) if starts else None
+        r.first = first_activity(members, h.get("first"))
         r.agents_partial = partial and r.agents is not None
+        if r.program_kind is None:
+            r.program_kind = program_kind(r.card, entry=entry)
     if partial:
         note = "agent counts are lower bounds (≥): " + ("OpenCode all-age program sessions unavailable" if failed
                                                          else "Claude sessions unavailable")
@@ -1030,10 +1090,13 @@ def card_wire(card: dict | None) -> dict | None:
 
 def entry_wire(row: Row, snapshot: NowSnapshot) -> dict:
     lead = row.lead
+    last = wire_time(row.updated)
     return {"kind": row.kind, "handle": row.handle, "title": row.title, "group": row.group, "reason": row.reason,
-            "updatedAt": wire_time(row.updated), "sealed": row.sealed, "owed": list(row.owed),
+            "updatedAt": last, "sealed": row.sealed, "owed": list(row.owed),
             "markers": list(row.markers) + ([TRIMMED] if row.trimmed else []), "busyCount": len(row.busy),
-            "agentCount": row.agents, "firstAt": wire_time(row.first),
+            "agentCount": row.agents, "programKind": row.program_kind,
+            "firstAt": wire_time(row.first), "lastAt": last,
+            "firstAtEt": eastern_stamp(row.first), "lastAtEt": eastern_stamp(last),
             "lead": {"sid": lead["id"], "number": row.number, "status": session_status(snapshot.window, lead["id"]),
                      "updatedAt": wire_time((lead.get("time") or {}).get("updated"))} if lead else None,
             "card": card_wire(row.card),
