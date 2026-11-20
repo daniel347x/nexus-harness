@@ -1,4 +1,5 @@
 """Offline contract tests for the series relay, not the proxy relay marker."""
+import contextlib
 import copy
 import hashlib
 import json
@@ -707,6 +708,9 @@ class FakeRuntime:
     def run_claim(self, item, git, worktree):
         return R.known({"run": item["run"], "exit": 0, "stdout": "", "stderr": ""})
 
+    def claim_batch(self, git, worktree):
+        return contextlib.nullcontext(lambda item, evidence: self.run_claim(item, evidence, worktree))
+
     def first_turn_error(self, sid):
         return R.known(False)
 
@@ -1296,6 +1300,136 @@ def test_r2_back_second_failure_or_resume_guard_stops_with_the_check_reason(proc
     state = R.SeriesStore("[ap:SERIES]").read()
     assert state["outcome"]["reason"] == "check_failed: addendum" and len(runtime.back_sends) == 1
     assert ("context target" if guard else "failed again") in state["outcome"]["detail"]
+
+
+@pytest.mark.parametrize("guard", [False, True])
+def test_c4_credit_skips_a_back_and_a_kind_two_stop_but_keeps_cause_lines(process_fixture, monkeypatch, guard):
+    runtime = BackRuntime(corrected=False, guard=guard)
+    runtime.landings = [addendum(landing="continues", piece_open="P2: halfway", step_up="P3")]
+    runtime.notes["[ap:SPROMP]"] += "\nAn unruled prompt change"
+    # Arming must see the locked copy; the change happens while the leg runs.
+    changed = runtime.notes["[ap:SPROMP]"]
+    runtime.notes["[ap:SPROMP]"] = runtime.prompt
+    head = "base"
+
+    def landed():
+        nonlocal head
+        head = "uncredited"
+        runtime.notes["[ap:SPROMP]"] = changed
+
+    runtime.on_wait = landed
+    monkeypatch.setattr(R, "git_facts", lambda worktree, previous, **kw: R.known({
+        "base": previous, "head": head, "tree": head, "pushed": True, "files": ["scripts/x.py"], "empty": False}))
+    runtime.run_claim = lambda item, *_: R.known({"run": item["run"], "exit": 1, "stdout": "", "stderr": ""})
+    store = R.SeriesStore("[ap:SERIES]")
+    resume_leg = runtime.resume_leg
+
+    def before_back(*args):
+        state = store.read()
+        assert state["done"] == [] and state["credited_head"] == "base"
+        assert state["spills"] == state["pending"] == {}
+        return resume_leg(*args)
+
+    runtime.resume_leg = before_back
+    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 3
+    state = store.read()
+    assert state["done"] == [] and state["head"] == "uncredited" and state["credited_head"] == "base"
+    assert state["pending"] == state["spills"] == {} and state["addenda"][0]["leg"] == 1
+    assert not state["legs"][0]["credited"]
+    assert state["outcome"]["landing_stop"] == "back" and state["outcome"]["reason"] == "check_failed: claim"
+    details = state["outcome"]["detail"].splitlines()
+    assert details[0] == "C1 · check_failed: prompt_changed · The standing prompt's UTF-8 sha256 changed"
+    assert details[1].startswith("C8 · check_failed: claim · ")
+    assert ("context target" if guard else "failed again") in details[1]
+
+
+def test_c4_credit_skips_destructive_and_names_the_earlier_held_cause(process_fixture):
+    runtime = FakeRuntime(landings=[addendum()])
+    native_ledger = runtime.ledger
+    runtime.on_wait = lambda: runtime.notes.update({"[ap:SPROMP]": runtime.prompt + "\nUnruled change"})
+
+    def ledger(*args, **kwargs):
+        facts = native_ledger(*args, **kwargs)
+        facts.value["tools"].append(tool("edit", ident="outside-edit", edited_paths=["/outside/example.py"]))
+        return facts
+
+    runtime.ledger = ledger
+    assert R.start(start_args(), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["done"] == [] and state["pending"] == state["spills"] == {}
+    assert state["legs"][0]["checks"][-1]["id"] == "C2" and not state["legs"][0]["credited"]
+    assert state["outcome"]["reason"] == "check_failed: destructive"
+    assert state["outcome"]["detail"].splitlines()[0].startswith("C1 · check_failed: prompt_changed · ")
+    assert state["outcome"]["detail"].splitlines()[1].startswith("C2 · check_failed: destructive · ")
+
+
+def test_c4_credit_keeps_a_piece_and_its_spill_at_a_held_stop(process_fixture):
+    pieces = [piece(risk="high", route="decide"), piece("P2", after=["P1"]), piece("P3")]
+    value = addendum(landing="continues", piece_open="P2: halfway", confidence="low")
+    runtime = FakeRuntime(pieces=pieces, landings=[value])
+    assert R.start(start_args(), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["outcome"]["reason"] == "check_due"
+    assert state["done"] == ["P1"] and state["spills"] == {"P2": 1}
+    assert state["legs"][0]["credited"] and state["legs"][0]["checks"][-1]["id"] == "C17"
+
+
+def test_c4_complete_done_set_is_done_at_the_cap_even_with_landing_next(process_fixture):
+    runtime = FakeRuntime(pieces=[piece()], landings=[addendum(landing="next")])
+    assert R.start(start_args("--legs", "1"), runtime=runtime) == 0
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["done"] == ["P1"] and state["outcome"]["reason"] == "series_done"
+    assert len(state["legs"]) == len(runtime.started) == 1
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_c4_unreadable_landing_retries_without_a_cached_result_and_honours_cancel(process_fixture, monkeypatch, cancel):
+    runtime = FakeRuntime(pieces=[piece()], landings=[addendum()])
+    store = R.SeriesStore("[ap:SERIES]")
+    native_read = runtime.read
+    reads = 0
+
+    def read(handle):
+        nonlocal reads
+        if handle == "[ap:FIRSTL]" and runtime.names[handle] == TITLE:
+            reads += 1
+            if reads == 1:
+                if cancel:
+                    store.update(lambda state: state.update(cancel_requested=True))
+                raise OSError("Fixture socket read failed")
+            if reads == 2:
+                assert not store.read()["legs"][0].get("evaluation_pending")
+        return native_read(handle)
+
+    runtime.read = read
+    monkeypatch.setattr(R.time, "sleep", lambda _: None)
+    assert R.start(start_args(), runtime=runtime) == (3 if cancel else 0)
+    state = store.read()
+    if cancel:
+        assert state["outcome"]["reason"] == "cancelled" and state["done"] == []
+        assert not state["legs"][0].get("evaluation_pending") and reads == 1
+    else:
+        assert len(state["legs"][0]["evaluations"]) == 1 and state["done"] == ["P1"]
+        assert reads >= 2
+
+
+def test_c4_status_reports_the_active_command_and_last_reached_row(process_fixture):
+    runtime = FakeRuntime(pieces=[piece()], landings=[addendum()])
+    observed = []
+    native_claim = runtime.run_claim
+
+    def read_while_running(item, git, worktree):
+        output = R.io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert R.status(R.parser().parse_args(["status", "--series", "[ap:SERIES]", "--json"])) == 0
+        observed.append(json.loads(output.getvalue()))
+        return native_claim(item, git, worktree)
+
+    runtime.run_claim = read_while_running
+    assert R.start(start_args(), runtime=runtime) == 0
+    assert len(observed) == 1 and observed[0]["last_check"]["id"] == "C7"
+    assert observed[0]["running_command"] == runtime.plan["pieces"][0]["done_when"][0]["run"]
+    assert not R.SeriesStore("[ap:SERIES]").read()["legs"][0].get("evaluation_pending")
 
 
 def test_r2_back_owner_death_recovers_the_exported_scope_without_sending_again(process_fixture, monkeypatch):

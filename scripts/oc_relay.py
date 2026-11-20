@@ -257,11 +257,19 @@ def leg_header_text(header: dict) -> str:
     return "```yaml\n" + yaml.safe_dump(block, sort_keys=False, allow_unicode=True) + "```\n"
 
 
-def leg_note(header: dict, addenda: list[dict]) -> str:
+def leg_note(header: dict, addenda: list[dict], *, reopened=None, not_credited: int | None = None) -> str:
     prompt, clause = header["standing_prompt"]["ap"], header["clause"]
     note = leg_header_text(header)
     note += (f"\nRead the standing prompt {prompt} whole, then the addenda below, newest last, then land as "
              f"worker clause LEG IN A SERIES {clause} says; read it whole now.\n")
+    if reopened:
+        note += (f"\nRe-opened: {header['pieces'][0]} by {reopened['ruling']} after {reopened['check']}. "
+                 "The addenda below record it as done; it is not. Read that record's ## Check (or ruling) first; "
+                 "repair what it found, nothing else, then land next, with no change if you find nothing to repair, "
+                 "saying why in new_facts; the relay holds the series for a second check.\n")
+    if not_credited is not None:
+        note += (f"\nNot credited: leg {not_credited}'s landing was not credited; its addendum's pieces_done "
+                 "do not stand; start at your header's first piece.\n")
     for previous in addenda:
         note += f"\n### Leg {previous['leg']} addendum\n\n{previous['text']}"
         if not note.endswith("\n"):
@@ -2032,19 +2040,20 @@ def validate_start(args, runtime: Runtime) -> dict:
     options["scratch"] = str(Path(args.scratch).expanduser()) if args.scratch else f"/tmp/opencode/{series_core(args.program)}"
     return {"schema": "relay-series/1", "revision": 0, "series": f"[ap:{series_core(args.series)}]",
             "program": args.program, "unit": h["unit"], "n": h["series"], "standing_prompt": h["standing_prompt"],
-            "clause": h["clause"], "plan": parsed, "options": options, "cast": cast, "audit_sockets": audit_sockets,
+            "clause": h["clause"], "first_header": h, "plan": parsed, "options": options,
+            "cast": cast, "audit_sockets": audit_sockets,
             "base": base.value["head"] if base.status == "available" else None,
             "head": base.value["head"] if base.status == "available" else None,
+            "credited_head": base.value["head"] if base.status == "available" else None,
             "initial_git": {"status": base.status, "detail": base.detail},
             "acceptance_baselines": None if p0 else acceptance_baselines(parsed, base),
             "audit": {"verdict": "none"}, "prescreen": None,
             "lumped_records": [prior] if args.lump_with else [],
-            "done": [], "spills": {}, "pending": {}, "addenda": [], "flags": [],
+            "done": [], "reopened": {}, "spills": {}, "pending": {}, "addenda": [], "flags": [],
             "cancel_requested": False, "ruling": None, "outcome": None, "report": None, "created": utc_now(),
             "ownerPid": None, "ownerStart": None,
             "legs": [{"leg": 1, "socket": socket, "header": h, "session": None, "phase": "prepared",
-                      "prior_done": [], "prior_spills": {}, "prior_pending": {}, "agent": None,
-                       "start": None, "end": None, "checks": []}]}
+                      "agent": None, "start": None, "end": None, "checks": []}]}
 
 
 def receipt_evidence(note: Evidence, runner: str) -> Evidence:
@@ -2124,6 +2133,8 @@ def build_facts(ctx: Landing, leg: dict) -> dict:
 
 def append_evaluation_facts(store: SeriesStore, runtime: Runtime, leg: dict, payload: dict, result: dict) -> None:
     pending = leg["evaluation_pending"]
+    if pending.get("written"):
+        return
     facts = copy.deepcopy(payload)
     facts.update(evaluation=pending["number"], checks=result["checks"])
     pending.update(facts=facts, result=result)
@@ -2260,8 +2271,11 @@ def write_report(store: SeriesStore, runtime: Runtime, outcome: dict) -> str:
     return runtime.capture(state["series"], title, note)
 
 
-def finish(store: SeriesStore, runtime: Runtime, reason: str, detail: str = "", code: int = 3) -> int:
+def finish(store: SeriesStore, runtime: Runtime, reason: str, detail: str = "", code: int = 3,
+           *, landing_stop: str | None = None) -> int:
     outcome = {"code": code, "reason": reason, "detail": detail}
+    if landing_stop:
+        outcome["landing_stop"] = landing_stop
     state = store.read()
     pinned = state.get("prescreen_run") or {}
     facts = git_facts(state["options"]["worktree"], pinned.get("base") or state["base"], head=pinned.get("head"))
@@ -2581,7 +2595,8 @@ def close_series(store: SeriesStore, runtime: Runtime, *, reason="series_done", 
 def print_report_head(state: dict) -> None:
     outcome = state.get("outcome")
     if outcome:
-        print(f"{outcome['reason']}: {outcome['detail']}", flush=True)
+        separator = "\n" if outcome.get("landing_stop") or outcome["reason"] == "cap_reached" else " "
+        print(f"{outcome['reason']}:{separator}{outcome['detail']}", flush=True)
         print(f"Series report: {state.get('report') or 'unknown'} · series {state['series']}", flush=True)
         if covered := state.get("audit", {}).get("covered_by"):
             print(f"Audit covered by {covered['series']} · report {covered['report']}", flush=True)
@@ -2596,17 +2611,23 @@ def save_leg(store: SeriesStore, leg: dict, **fields) -> dict:
     return store.update(edit)
 
 
+def back_stop(store: SeriesStore, runtime: Runtime, result: dict, detail: str) -> int:
+    row = {**result["checks"][-1], "detail": detail}
+    return finish(store, runtime, result["reason"], cause_lines([*result["causes"], row]), landing_stop="back")
+
+
 # @beacon[
 #   id=oc-relay@send_back,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Appends one BACK instruction and delegates once to the guarded resume owner while persisting its scope.,
+#   comment=Prepares one BACK for the same seat, or stops on a repeated failure with the preceding held causes.,
 # ]
 def send_back(store: SeriesStore, runtime: Runtime, leg: dict, result: dict) -> int | None:
+    """Journal the same-seat repair once per row, without crediting its landing."""
     check = result["checks"][-1]["id"]
     counts = leg.setdefault("back_counts", {})
     if counts.get(check, 0):
-        return finish(store, runtime, result["reason"], f"{check} failed again: {result['detail']}")
+        return back_stop(store, runtime, result, f"{check} failed again: {result['detail']}")
     counts[check] = 1
     message = back_message(check, result["detail"])
     leg["back"] = {"check": check, "reason": result["reason"], "message": message,
@@ -2640,7 +2661,9 @@ def observe_back(store: SeriesStore, runtime: Runtime, leg: dict, options: dict)
     if result.get("stalled") is not None:
         return result, finish(store, runtime, "stalled", str(result["stalled"]))
     if result["guard_refused"]:
-        return result, finish(store, runtime, request["reason"], result["text"])
+        leg["phase"], request["phase"] = "landed", "refused"
+        save_leg(store, leg)
+        return result, back_stop(store, runtime, leg["evaluation"], result["text"])
     return result, None
 
 
@@ -2730,29 +2753,39 @@ def defer_step_up(store: SeriesStore, leg: dict) -> None:
 #   id=oc-relay@prepare_next,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Closes a completed series or prepares a prerequisite-ready run, with no run past a planned check or repair.,
+#   comment=Closes on the done set or cap, otherwise prepares a prerequisite-ready run from credited landings and orders.,
 # ]
 def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
-    """Close the series or prepare a run whose transitive prerequisites are ready."""
+    """Close without another start at completion or the cap, else prepare the next run."""
     state = store.read()
     if state["cancel_requested"]:
         return finish(store, runtime, "cancelled", "The running leg's landing was processed; no further start")
-    previous = state["legs"][-1]
-    value = previous["addendum"]
-    if value["landing"] == "done" or not ({p["id"] for p in state["plan"]["pieces"]} - set(state["done"])):
-        if value["landing"] == "next":
+    previous = state["legs"][-1] if state["legs"] else None
+    credited = previous and previous.get("credited")
+    value = previous.get("addendum") if credited else None
+    pieces, done = state["plan"]["pieces"], set(state["done"])
+    if not ({p["id"] for p in pieces} - done):
+        if value and value["landing"] == "next":
             previous["landing"] = "next → done"
             series_result = None if previous.get("has_series_result") else "missing"
             save_leg(store, previous, series_result=series_result)
         return close_series(store, runtime)
+    not_credited = previous["leg"] if previous and previous.get("credited") is False else None
+    if len(state["legs"]) >= state["options"]["legs"]:
+        detail = "C17 · cap_reached · Pieces remain at the leg cap"
+        if not_credited is not None:
+            detail += f"; leg {not_credited}'s landing was not credited"
+        return close_series(store, runtime, reason="cap_reached", detail=detail, code=3)
     available = bool(state["cast"]["step_up"]) and not state.get("step_up_unavailable")
-    request = (previous.get("evaluation") or {}).get("step_up")
-    pieces, done = state["plan"]["pieces"], set(state["done"])
-    reopened = state.get("reopened", {})
+    request = (previous.get("evaluation") or {}).get("step_up") if credited else None
+    reopened = state["reopened"]
     if request and request["piece"] not in done and available and prerequisites_met(request["piece"], done, pieces):
-        selected = {"role": "step-up implementer", "pieces": [request["piece"]], "step_up": request}
+        pid = request["piece"]
+        selected = {"role": "step-up implementer", "pieces": [pid],
+                    "step_up": {"piece": pid, "reason": state["pending"].get(pid, request["reason"])}}
     else:
-        selected = next_seat(pieces, done, previous=previous["header"], addendum=value, pending=state["pending"],
+        selected = next_seat(pieces, done, previous=previous["header"] if credited else None,
+                             addendum=value, pending=state["pending"],
                              step_up_available=available, reopened=reopened)
     if selected["role"] == "step-up implementer" and not available:
         # A stronger-seat continuation may not go down; only independent pieces
@@ -2760,10 +2793,10 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
         selected = next_seat(pieces, done, pending=state["pending"], step_up_available=False, reopened=reopened)
     if not selected["pieces"]:
         return finish(store, runtime, "step_up_wait", "Independent pieces are done; the handed-up work needs a step-up seat")
-    h = {**state["legs"][0]["header"], **selected, "standing_prompt": state["standing_prompt"],
+    h = {**state["first_header"], **selected, "standing_prompt": state["standing_prompt"],
          "leg": len(state["legs"]) + 1, "ruling": state["ruling"]}
     title = f"⏳ {state['unit']} · S{state['n']} Leg {h['leg']} · {h['role']}"
-    note = leg_note(h, state["addenda"])
+    note = leg_note(h, state["addenda"], reopened=reopened.get(h["pieces"][0]), not_credited=not_credited)
     # A crash between creation and state publication is recovered by header identity.
     socket = next((item["socket"] for item in state.get("unstarted_step_ups", [])
                    if item["header"] == h), None)
@@ -2778,7 +2811,6 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
                 pass
     socket = socket or runtime.capture(state["series"], title, note)
     leg = {"leg": h["leg"], "socket": socket, "header": h, "session": None, "phase": "prepared",
-           "prior_done": state["done"], "prior_spills": state["spills"], "prior_pending": state["pending"],
            "agent": None, "start": None, "end": None, "checks": []}
     store.update(lambda current: current["legs"].append(leg))
     return None
@@ -2788,9 +2820,10 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
 #   id=oc-relay@owner,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Owns one leg at a time with native fallback facts BACK and hand-ups then resumes the journaled pre-screen and audit pair without rerunning landed work.,
+#   comment=Runs one leg at a time, journals its evaluations and credits only a full gate before choosing the next run.,
 # ]
 def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
+    """Own leg starts, landed evaluations, same-seat repairs and the journaled close."""
     runtime = runtime or Runtime()
     import oc_backend
     with store.locked() as lock:
@@ -2804,6 +2837,10 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
             state = store.read()
             if state.get("closing"):
                 return close_series(store, runtime)
+            if not state["legs"]:
+                if (code := prepare_next(store, runtime)) is not None:
+                    return code
+                continue
             leg = copy.deepcopy(state["legs"][-1])
             if leg["phase"] == "processed":
                 if (code := prepare_next(store, runtime)) is not None:
@@ -2885,23 +2922,34 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 if leg.get("back"):
                     leg["back"]["phase"] = "landed"
                 save_leg(store, leg)
-            note, title, prompt = Evidence("unknown"), Evidence("unknown"), Evidence("unknown")
+            prompt = Evidence("unknown")
             try:
                 name, body = runtime.read(leg["socket"])
                 title, note = known(name), known(body)
             except Exception as exc:
-                note = title = Evidence("unknown", detail=f"Leg socket read failed: {exc}")
+                flag = Check("L1", "unknown", detail=f"Leg socket read failed: {exc}").record()
+                observed = leg.setdefault("observation_flags", [])
+                if flag not in observed:
+                    observed.append(flag)
+                    leg["checks"] = [flag]
+                    save_leg(store, leg)
+                if store.read()["cancel_requested"]:
+                    return finish(store, runtime, "cancelled", "The landing socket could not be read; no further start")
+                time.sleep(1)
+                continue
             try:
                 _, body = runtime.read(state["standing_prompt"]["ap"])
                 prompt = known(body)
             except Exception as exc:
                 prompt = Evidence("unknown", detail=f"Standing prompt read failed: {exc}")
-            previous_head = state["base"] if len(state["legs"]) == 1 else (state["legs"][-2].get("git") or {}).get("head")
+            previous_head = state["credited_head"]
             facts = Evidence("n/a", detail="F has not been reached in this evaluation")
-            ctx = Landing(state["plan"], leg["header"], set(leg["prior_done"]), note, title, prompt, facts,
+            ctx = Landing(state["plan"], leg["header"], set(state["done"]), note, title, prompt, facts,
                           known(Check("W", "pass")), Evidence(**leg.get("stall", {"status": "n/a",
                               "detail": "A resumed landed leg needs no live stall observation"})),
-                          leg["prior_spills"], leg["prior_pending"], len(state["legs"]), state["options"]["legs"])
+                          state["spills"], state["pending"], len(state["legs"]), state["options"]["legs"],
+                          prompt_digest=state["standing_prompt"]["sha256"], reopened=set(state["reopened"]),
+                          destructive_ruling=leg.get("destructive_ruling"))
             pending_eval = leg.get("evaluation_pending")
             if not pending_eval:
                 pending_eval = {"number": len(leg.get("evaluations", [])) + 1}
@@ -2913,10 +2961,7 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 context.git = git_facts(state["options"]["worktree"], previous_head,
                     acceptance_files=state["plan"]["series"]["acceptance_files"], test_paths=state["plan"]["series"]["tests"]["paths"])
                 context.receipts = receipt_evidence(note, state["plan"]["series"]["tests"]["run"])
-                baseline = store.read().get("acceptance_baselines")
-                if baseline is None and context.addendum and "P0" in context.addendum["pieces_done"]:
-                    baseline = acceptance_baselines(state["plan"], context.git)
-                    store.update(lambda current: current.update(acceptance_baselines=baseline))
+                baseline = state.get("acceptance_baselines")
                 context.acceptance = Evidence(**baseline) if baseline is not None else Evidence(
                     "n/a", detail="P0 has not completed; no acceptance baseline exists yet")
                 context.facts = build_facts(context, leg)
@@ -2924,7 +2969,14 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 pending_eval["gathered"] = context.facts
                 save_leg(store, leg)
             ctx.facts_builder = gather
-            ctx.claim_runner = lambda item, git: runtime.run_claim(item, git, state["options"]["worktree"])
+            ctx.claim_batch = lambda: runtime.claim_batch(ctx.git, state["options"]["worktree"])
+            def running_command(command):
+                if command is None:
+                    pending_eval.pop("running_command", None)
+                else:
+                    pending_eval["running_command"] = command
+                save_leg(store, leg)
+            ctx.on_claim = running_command
             ctx.on_check = lambda checks: (pending_eval.update(checks=list(checks)), save_leg(store, leg))
             if pending_eval.get("result") is not None:
                 result = pending_eval["result"]
@@ -2955,37 +3007,37 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
             fields = {}
             if ctx.addendum:
                 leg["addendum"], leg["raw_addendum"] = ctx.addendum, ctx.raw_addendum
-            l2 = next((c for c in result["checks"] if c["id"] == "L2"), None)
-            if ctx.addendum and l2 and l2["status"] not in ("stop", "back"):
-                done = set(leg["prior_done"]) | set(ctx.addendum["pieces_done"])
-                pending = dict(leg["prior_pending"])
+                fields["addenda"] = [a for a in state["addenda"] if a["leg"] != leg["leg"]] + [
+                    {"leg": leg["leg"], "text": ctx.raw_addendum}]
+            leg["credited"] = bool(ctx.addendum and result["complete"])
+            if leg["credited"] and not pending_eval.get("credited"):
+                claimed = set(ctx.addendum["pieces_done"])
+                done = set(state["done"]) | claimed
+                pending = dict(state["pending"])
                 for check in result["checks"]:
                     if check["id"] == "C12" and check["status"] in ("step_up", "pending"):
                         pending[check["data"]["piece"]] = check["data"]["reason"]
                     if check.get("step_up"):
                         pending[check["step_up"]["piece"]] = check["step_up"]["reason"]
                 pending = {pid: reason for pid, reason in pending.items() if pid not in done}
-                spills = next((c["data"] for c in result["checks"] if c["id"] == "C16"), leg["prior_spills"])
+                spills = next((c["data"] for c in result["checks"] if c["id"] == "C16"), state["spills"])
                 fields.update(done=sorted(done), pending=pending, spills=spills)
-                fields["addenda"] = [a for a in state["addenda"] if a["leg"] != leg["leg"]] + [
-                    {"leg": leg["leg"], "text": ctx.raw_addendum}]
+                held = {item["piece"] for cause in result["causes"] if cause["id"] == "C14a"
+                        for item in cause["data"]}
+                fields["reopened"] = {pid: record for pid, record in state["reopened"].items()
+                                      if pid not in claimed or pid in held}
+                if facts.status == "available" and facts.value.get("head"):
+                    fields["credited_head"] = facts.value["head"]
+                if state["acceptance_baselines"] is None and "P0" in claimed:
+                    fields["acceptance_baselines"] = acceptance_baselines(state["plan"], facts)
+                pending_eval["credited"] = True
             fields["flags"] = [flag for flag in state["flags"] if flag.get("leg") != leg["leg"]] + [
                 {**flag, "leg": leg["leg"]} for flag in leg.get("observation_flags", []) + result["flags"]]
             if facts.status == "available":
                 fields["head"] = facts.value["head"]
             if result["action"] in ("continue", "step_up"):
-                if not ctx.addendum:
-                    # No next-piece decision can be made from an unreadable landing.
-                    # A failed note read FLAGs; it is not a new timeout or a STOP.
-                    leg["phase"] = "landed"
-                    observed = leg.setdefault("observation_flags", [])
-                    for flag in result["flags"]:
-                        if flag not in observed:
-                            observed.append(flag)
-                    save_leg(store, leg, **fields)
-                    time.sleep(1)
-                    continue
                 leg["phase"] = "processed"
+                leg.pop("evaluation_pending", None)
             save_leg(store, leg, **fields)
             if result["action"] == "back":
                 if (terminal := send_back(store, runtime, leg, result)) is not None:
@@ -2994,9 +3046,12 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
             if result["action"] == "stop":
                 if result["reason"] == "cap_reached":
                     leg["phase"] = "processed"
+                    leg.pop("evaluation_pending", None)
                     save_leg(store, leg)
                     return close_series(store, runtime, reason="cap_reached", detail=result["detail"], code=3)
-                return finish(store, runtime, result["reason"], result["detail"])
+                kind = ("held" if result["complete"] else
+                        "destructive" if result["reason"] == "check_failed: destructive" else None)
+                return finish(store, runtime, result["reason"], result["detail"], landing_stop=kind)
     except Exception as exc:
         return finish(store, runtime, "internal error", str(exc), code=1)
 
@@ -3045,18 +3100,22 @@ def status(args) -> int:
     result = []
     for store in stores:
         state = store.read()
-        leg = state["legs"][-1]
-        result.append({"series": state["series"], "owner_alive": owner_alive(state), "current_leg": leg["leg"],
-                       "session": leg["session"], "phase": leg["phase"], "last_landing": leg.get("landing") or
+        leg = state["legs"][-1] if state["legs"] else {}
+        evaluation = leg.get("evaluation_pending") or {}
+        checks = evaluation.get("checks") or leg.get("checks", [])
+        result.append({"series": state["series"], "owner_alive": owner_alive(state), "current_leg": leg.get("leg"),
+                       "session": leg.get("session"), "phase": leg.get("phase", "preparing"), "last_landing": leg.get("landing") or
                        (leg.get("addendum") or {}).get("landing"),
-                       "last_check": leg["checks"][-1] if leg["checks"] else None, "outcome": state.get("outcome"),
-                       "audit": state["audit"]})
+                       "last_check": checks[-1] if checks else None, "outcome": state.get("outcome"),
+                       "running_command": evaluation.get("running_command"), "audit": state["audit"]})
     if args.json:
         print(json.dumps(result[0] if args.series else result, ensure_ascii=False, indent=2))
     else:
         for row in result:
             print(f"{row['series']} · owner alive: {row['owner_alive']} · leg {row['current_leg']} · "
                   f"{row['phase']} · last landing: {row['last_landing']} · last check: {row['last_check']}")
+            if row["running_command"]:
+                print(f"Running command: {row['running_command']}")
             if covered := row["audit"].get("covered_by"):
                 print(f"Audit covered by {covered['series']} · report {covered['report']}")
     return 0
