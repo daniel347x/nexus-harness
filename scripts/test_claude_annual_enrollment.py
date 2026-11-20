@@ -1,0 +1,286 @@
+"""Annual enrollment through the real PTY and private store, with a stand-in for Claude Code."""
+from datetime import datetime, timedelta, timezone
+import hashlib
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import secrets
+import stat
+import sys
+import textwrap
+
+import pytest
+
+from claude_headless import accounts, annual_enrollment as annual, launch
+import oc_claude_accounts as cli
+
+
+LINK = ('https://claude.com/cai/oauth/authorize?code=true&'
+        'redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback'
+        '&state=test-flow&code_challenge=test-challenge')
+MINT = datetime(2027, 6, 1, 17, 32, 11, tzinfo=timezone.utc)  # 365 days crosses a leap day.
+RECORD = '.local/state/opencode-companion/claude-annual-enrollments/third.json'
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    root = tmp_path / 'operator'
+    monkeypatch.setenv('HOME', str(root))
+    accounts._write(accounts.registry_path(), {'emails': {'third': 'test@example.invalid'}})
+    (root / '.claude-third').mkdir()
+    (root / '.claude-third' / '.credentials.json').write_text('native login left alone')
+    accounts.selector_path().parent.mkdir(parents=True)
+    accounts.selector_path().write_text('selector left alone')
+    monkeypatch.setattr(annual, '_utc_now', lambda: MINT)
+    monkeypatch.setattr(accounts, 'auth_status', lambda *_: pytest.fail('annual capture must not use live auth'))
+    return root
+
+
+@pytest.fixture
+def provider(tmp_path, monkeypatch):
+    def install(mode='success'):
+        program = tmp_path / 'native-setup'
+        program.write_text(f'#!{sys.executable}\nmode = {mode!r}\nlink = {LINK!r}\n' + textwrap.dedent(r'''
+            import hashlib
+            import os
+            from pathlib import Path
+            import sys
+            import termios
+            import time
+            import tty
+
+            assert sys.argv[1:] == ['--debug-to-stderr', 'setup-token']
+            assert sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()
+            assert not termios.tcgetattr(0)[3] & (termios.ECHO | termios.ECHONL)
+            assert termios.tcgetwinsize(1)[1] > 80
+            assert Path.cwd() == Path.home()
+            assert os.environ['CLAUDE_CONFIG_DIR'] == str(Path.home() / '.claude')
+            assert os.environ['TMPDIR'] == str(Path.home())
+            for name in ('BROWSER', 'DISPLAY', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY',
+                         'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_PTY_RECORD', 'XDG_CONFIG_HOME'):
+                assert name not in os.environ
+            # Leave a non-secret witness for asserting exact scratch and child cleanup.
+            Path(__file__).with_suffix('.home').write_text(str(Path.home()))
+            if mode == 'no_link':
+                print('Finished without a manual flow.')
+                sys.exit(0)
+            if mode == 'foreign_link':
+                print(link.replace('claude.com/', 'not-the-provider.invalid/', 1))
+                print('Paste code here if prompted >')
+                sys.exit(0)
+            def success(value, footer=True):
+                print('\x1b[32m✓ Long-lived authentication token created successfully!\x1b[0m\r\n\r\n'
+                      ' Your\xa0OAuth token (valid for 1 year):\r\n\r\n', end='', flush=True)
+                print(' \x1b[33m' + value[:30], end='', flush=True)
+                time.sleep(0.025)
+                print(value[30:] + '\x1b[0m\r\n', flush=True)
+                if footer:
+                    print(' Store this token securely. You won’t be able to see it again.', flush=True)
+
+            tty.setraw(0)
+            if mode == 'premature_frame':
+                success('sk-ant-oat01-' + os.urandom(32).hex())
+            # The first read can end exactly after the redirect_uri, before OAuth state.
+            lead, tail = link.split('&state=')
+            print('\x1b]8;;' + lead, end='', flush=True)
+            time.sleep(0.025)
+            print('&state=' + tail + '\x1b\\Open this link\x1b]8;;\x1b\\', flush=True)
+            print('Paste code here if prompted > ', end='', flush=True)
+            data = b''
+            while not data.endswith(b'\r'):
+                chunk = os.read(0, 4096)
+                if not chunk:
+                    sys.exit(3)
+                data += chunk
+            assert data.startswith(b'\x1b[200~') and data.endswith(b'\x1b[201~\r')
+            code = data[6:-7]
+            assert code
+            if mode == 'premature_frame':
+                sys.exit(0)
+            token = 'sk-ant-oat01-' + hashlib.sha256(code).hexdigest()
+            # Exercise telemetry-looking noise, token-like bytes and even an echo in the PTY.
+            print('\r\nprivate transcript: ' + code.decode() + '\r\nexport CLAUDE_CODE_OAUTH_TOKEN=' + token,
+                  file=sys.stderr, flush=True)
+
+            if mode == 'rejected':
+                print('\x1b[31mNative exchange failed.\x1b[0m\r\n'
+                      'Press Enter to retry, or any other key to cancel.', flush=True)
+                # A native retry view stays open; a delayed faux success must not be credited.
+                time.sleep(0.15)
+            if mode == 'notice_only':
+                sys.exit(0)
+            if mode == 'incomplete':
+                success(token, footer=False)
+                sys.exit(0)
+            success(token)
+            success(token + 'other' if mode == 'ambiguous' else token)
+            sys.exit(9 if mode == 'nonzero' else 0)
+        '''))
+        program.chmod(0o700)
+        monkeypatch.setattr(launch, 'CLI', str(program))
+        return program.with_suffix('.home')
+    return install
+
+
+def private_code():
+    return secrets.token_urlsafe(24) + '#' + secrets.token_urlsafe(24)
+
+
+def fixture_token(code):
+    return 'sk-ant-oat01-' + hashlib.sha256(code.encode()).hexdigest()
+
+
+def assert_private(surface, code):
+    if code in surface or fixture_token(code) in surface or 'private transcript' in surface:
+        pytest.fail('The private paste or transcript left the native flow.', pytrace=False)
+
+
+def test_store_exact_capture_and_read_expiry_without_consulting_native_accounts(
+        home, provider, monkeypatch, capsys):
+    witness = provider()
+    for key in ('BROWSER', 'DISPLAY', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY',
+                'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_PTY_RECORD', 'XDG_CONFIG_HOME'):
+        monkeypatch.setenv(key, 'inherited value')
+    now = [MINT]
+    monkeypatch.setattr(annual, '_utc_now', lambda: now[0])
+    code = private_code()
+
+    with annual.start('third') as flow:
+        assert flow.result() == {'label': 'third', 'phase': 'awaiting_code',
+                                 'deadline': None, 'revision': None, 'authorization_url': LINK}
+        scratch = Path(witness.read_text())
+        assert scratch.is_dir()
+        assert annual.status('third')['phase'] == 'not_enrolled'
+        real_write = accounts._write
+
+        def during_commit(path, record):
+            assert flow.result() == {'label': 'third', 'phase': 'completing', 'deadline': None, 'revision': None}
+            real_write(path, record)
+
+        monkeypatch.setattr(accounts, '_write', during_commit)
+        result = flow.paste(code + '\n')
+    assert not scratch.exists()
+    assert_private(json.dumps(result), code)
+    record_path = home / RECORD
+    record = json.loads(record_path.read_bytes())
+    if not secrets.compare_digest(record['token'], fixture_token(code)):
+        pytest.fail('The stored token is not the complete provider field.', pytrace=False)
+    assert record['schema'] == 'claude-annual-enrollment/1'
+    assert stat.S_IMODE(record_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(record_path.parent.stat().st_mode) == 0o700
+    assert record_path.stat().st_uid == os.getuid()
+    assert set(result) == {'label', 'phase', 'deadline', 'revision'}
+    deadline = MINT + timedelta(days=365)
+    assert result['deadline'] == '2028-05-31T17:32:11Z'
+    assert result['phase'] == 'stored' and result['revision'] == record['revision']
+    assert annual.status('third') == {**result, 'minted_at': '2027-06-01T17:32:11Z'}
+    now[0] = deadline
+    phase = annual.status('third')
+    assert phase == {**result, 'phase': 'expired', 'minted_at': '2027-06-01T17:32:11Z'}
+    assert annual.status('work')['phase'] == 'not_enrolled'
+    assert not any(capsys.readouterr())
+    assert (home / '.claude-third' / '.credentials.json').read_text() == 'native login left alone'
+    assert accounts.selector_path().read_text() == 'selector left alone'
+
+
+@pytest.mark.parametrize('mode', ['no_link', 'foreign_link', 'premature_frame', 'rejected', 'notice_only',
+                                 'incomplete', 'nonzero', 'ambiguous'])
+def test_wrong_or_incomplete_native_flow_never_stores(mode, home, provider, capsys):
+    witness = provider(mode)
+    code = private_code()
+    with annual.start('third') as flow:
+        view = flow.result()
+        if mode not in ('no_link', 'foreign_link'):
+            assert view.get('authorization_url') == LINK
+            view = flow.paste(code)
+        assert view == {'label': 'third', 'phase': 'failed', 'deadline': None, 'revision': None}
+    assert not (home / RECORD).exists()
+    assert not Path(witness.read_text()).exists()
+    assert not any(capsys.readouterr())
+
+
+@pytest.mark.parametrize('code', [None, '', ' \n '])
+def test_empty_paste_and_a_second_submission_do_not_store(code, home, provider):
+    witness = provider()
+    with annual.start('third') as flow:
+        assert flow.paste(code)['phase'] == 'failed'
+        assert flow.paste(private_code())['phase'] == 'failed'
+    assert not (home / RECORD).exists()
+    assert not Path(witness.read_text()).exists()
+
+
+def test_abandon_and_unknown_label_do_not_change_store(home, provider):
+    witness = provider()
+    with pytest.raises(ValueError, match='No registered Claude account'):
+        annual.start('work')
+    with pytest.raises(ValueError, match='lowercase letters'):
+        annual.start('../third')
+    assert not witness.exists()
+    with annual.start('third') as flow:
+        assert flow.result()['phase'] == 'awaiting_code'
+    assert flow.result() == {'label': 'third', 'phase': 'cancelled', 'deadline': None, 'revision': None}
+    assert not Path(witness.read_text()).exists()
+    assert not (home / RECORD).exists()
+
+
+def test_replacement_is_atomic_and_a_failed_replace_keeps_old_token(home, provider, monkeypatch, capsys):
+    provider()
+    first, second = private_code(), private_code()
+    with annual.start('third') as flow:
+        assert flow.paste(first)['phase'] == 'stored'
+    path = home / RECORD
+    before = path.read_bytes()
+    original = annual.status('third')
+    monkeypatch.setattr(annual, '_utc_now', lambda: MINT + timedelta(minutes=4))
+    with monkeypatch.context() as failed_write:
+        def fail_replace(source, destination):
+            assert destination == path
+            assert stat.S_IMODE(Path(source).stat().st_mode) == 0o600
+            raise OSError('private transcript: ' + second)
+
+        failed_write.setattr(os, 'replace', fail_replace)
+        with annual.start('third') as flow:
+            assert flow.paste(second)['phase'] == 'failed'
+    if before != path.read_bytes():
+        pytest.fail('The prior token was modified before replacement.', pytrace=False)
+    assert annual.status('third') == original
+    with annual.start('third') as flow:
+        assert flow.paste(second)['phase'] == 'stored'
+    updated = annual.status('third')
+    assert updated['revision'] != original['revision']
+    assert updated['deadline'] == '2028-05-31T17:36:11Z'
+    assert list(path.parent.iterdir()) == [path]
+    got = json.loads(path.read_bytes())['token']
+    if not secrets.compare_digest(got, fixture_token(second)):
+        pytest.fail('The replacement did not store the second provider field.', pytrace=False)
+    assert not any(capsys.readouterr())
+
+
+def test_named_cli_paste_and_status_never_print_bearer_or_code(home, provider, monkeypatch, capsys):
+    provider()
+    code = private_code()
+    monkeypatch.setattr(sys, 'stdin', StringIO(code + '\n'))
+    assert cli.main(['setup-token', 'third']) == 0
+    output = capsys.readouterr()
+    assert_private(output.out + output.err, code)
+    assert output.out.count('https://') == 1
+    assert 'Paste the code#state here' in output.err
+    monkeypatch.setattr(cli.accounts, 'status', lambda: {'active': {}, 'accounts': [{'label': 'third'}]})
+    monkeypatch.setattr(cli, 'connect', lambda **_: (_ for _ in ()).throw(cli.SeatError('no test host')))
+    assert cli.main(['status', '--json']) == 0
+    output = capsys.readouterr()
+    assert_private(output.out + output.err, code)
+    reading = json.loads(output.out)['accounts'][0]['annual_enrollment']
+    assert reading == annual.status('third')
+    assert reading['phase'] == 'stored'
+    assert 'authorization_url' not in reading
+
+
+def test_corrupt_record_has_unknown_metadata_and_is_not_read_as_a_token(home):
+    path = home / RECORD
+    path.parent.mkdir(parents=True)
+    for content in ('false', '{"token":', json.dumps({'token': fixture_token(private_code())})):
+        path.write_text(content)
+        assert annual.status('third') == {'label': 'third', 'phase': 'unknown',
+                                          'deadline': None, 'revision': None, 'minted_at': None}

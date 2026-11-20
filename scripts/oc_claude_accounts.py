@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enroll, inspect or renew Claude Max logins; use LABEL for new work without restarting running work."""
+"""Enroll, inspect or renew Claude Max logins and capture annual setup tokens by registered label."""
 import argparse
 import asyncio
 import getpass
@@ -28,7 +28,10 @@ def use(label):
 
 def status():
     """Enrolled identities plus default and live-account observations; no absent host is auto-started. A status read:
-    one fast attempt, so it reports UNKNOWN instead of waiting out a restart."""
+    one fast attempt, so it reports UNKNOWN instead of waiting out a restart. Annual enrollment is a separate local
+    metadata read, not an auth or account-identity verdict."""
+    from claude_headless.annual_enrollment import status as annual_status
+
     result = accounts.status()
     result.update(default_for_new_work=result['active'], running_accounts=[], running_accounts_available=False)
     try:
@@ -38,6 +41,9 @@ def status():
             result['active'] = result['default_for_new_work']  # retained CLI compatibility alias
     except SeatError:
         pass  # unavailable live-owner inventory is not an empty fleet claim
+    for row in result['accounts']:
+        if accounts.valid_label(row.get('label')):
+            row['annual_enrollment'] = annual_status(row['label'])
     return result
 
 
@@ -76,9 +82,10 @@ async def _expiry_notice(label, key):
 #   id=opc@claude_accounts_main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=oc.sh claude_accounts enroll/list/status/login/use: expose each login's sign-in window beside actual running accounts, renew one folder by native manual paste or choose a default for new work. Never logs out, swaps credentials or restarts a process.,
+#   comment=oc.sh claude_accounts enroll/list/status/login/setup-token/use: show each sign-in window and separate annual enrollment reading, renew a monthly folder or capture one annual token by private native paste, or select a default for new work. Annual capture does not select or activate the token.,
 # ]
 def main(argv=None):
+    """Dispatch the account commands and reuse the hidden terminal paste for both native flows."""
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) == 3 and argv[0] == '_expiry-notice':
         return asyncio.run(_expiry_notice(*argv[1:]))
@@ -91,6 +98,8 @@ def main(argv=None):
         sub.add_parser(name).add_argument('--json', action='store_true')
     login = sub.add_parser('login', help='renew this enrolled login through the browser, without switching')
     login.add_argument('label', metavar='LABEL')
+    annual = sub.add_parser('setup-token', help='store an annual token for this label without activating it')
+    annual.add_argument('label', metavar='LABEL')
     choice = sub.add_parser('use', help='use this login for new work only; running processes are untouched')
     choice.add_argument('label', metavar='LABEL')
     choice.add_argument('--json', action='store_true')
@@ -102,6 +111,21 @@ def main(argv=None):
             if reading['warning']:
                 print(reading['warning'], file=sys.stderr)
             return 0
+        if args.verb == 'setup-token':
+            from claude_headless.annual_enrollment import start
+            with start(args.label) as flow:
+                view = flow.result()
+                if view['phase'] == 'awaiting_code':
+                    try:
+                        code = _paste_code(view['authorization_url'])
+                    except EOFError:
+                        code = ''
+                    view = flow.paste(code)
+                if view['phase'] == 'stored':
+                    return 0
+            print('Annual enrollment not confirmed. Check claude_accounts status before starting again.',
+                  file=sys.stderr)
+            return 1
         result = (accounts.enroll(args.label, args.email) if args.verb == 'enroll' else
                   use(args.label) if args.verb == 'use' else status())
         print(json.dumps(result, indent=2))
@@ -113,7 +137,7 @@ def main(argv=None):
             print(str(error))
         return 1
     except KeyboardInterrupt:
-        if args.verb != 'login':
+        if args.verb not in ('login', 'setup-token'):
             raise
         return 130
 

@@ -179,7 +179,7 @@ Account selection is explicitly commanded by **Dan or the Manager under his stan
 [ap:4Y02WI]**, never mechanical quota-triggered failover in the host. The on-demand weekly watch
 procedure is [ap:XLM018]; the Manager judges headroom and burn and selects the default for
 new work in the same turn while existing processes continue. Each login stays in its
-native folder; no token copies or custom OAuth client. Identify today's default with
+native folder; account selection never copies credentials. Identify today's default with
 `~/.local/bin/claude auth status --text`, then enroll each additional account in a WSL terminal.
 Labels use lowercase letters, digits and hyphens; `third` below is only an example:
 
@@ -213,6 +213,20 @@ verifies that folder's stored Max login, never logs out or switches the default,
 does not restart anything. Read `claude_accounts status` again to see the new date.
 The usage meter's zero-turn refresh only renews a short-lived access token; it
 cannot move the sign-in cutoff. The pane's renewal button is not part of this CLI.
+
+**Capture an annual setup token for an existing registered label.**
+
+```sh
+bash scripts/oc.sh claude_accounts setup-token LABEL
+```
+
+Open the link from that command in the intended browser account and paste the approval
+code only into the hidden prompt. `setup-token` does not pin or verify the browser account.
+The token is stored owner-only and is never displayed. `claude_accounts status --json`
+reports `annual_enrollment` separately from the monthly sign-in: local mint time, an
+estimated deadline 365 days later, and an opaque revision. `stored` confirms capture,
+not account identity or successful model access. This command does not renew the monthly
+sign-in, change the default for new work, or activate the token for any process.
 
 ```sh
 # Ordinary selection, including during the Manager's current turn:
