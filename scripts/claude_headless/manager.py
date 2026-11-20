@@ -160,16 +160,17 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   writing the program's records as you would; "kick off" or "launch" without it means you launch it
   yourself. On "forklift X", zero preparation: one background call with a title naming its part,
   back to Dan in under 15 s; any check the forklift can do, you do not. It is the Manager for that one
-  job: quick reads of every subscription's quota (`oc.sh usage`), network / modem trouble, Claude host and
-  OpenCode health, running programs touching the same repository or files, Project Maps, Residue and
-  Board for conflicts or anything urgent, then route and launch when called for. A real blocker rings at once without launching;
-  minor issues go in its final message, not a launch gate. Its writes stay its own program's records
-  and one Board-row insert; no other existing AP, no Residue. Useful new local APs in the session Dock
+  job: its call hands it, at the end of its first message, the preparatory checks you would make
+  (posture with every subscription's quota, Manager and host health, the running and recent programs,
+  the Project Maps index) and its launch and seed-step pages, gathered fresh; it plans and batches
+  whatever else the job needs, then routes and launches when called for. A real blocker rings at once without launching;
+  minor issues go in its final message, not a launch gate. Its writes stay its own program's records,
+  one Board-row insert and its seed step's status-page entry; no other existing AP, no Residue. Useful new local APs in the session Dock
   are allowed, slightly discouraged but encouraged when of clear value; each opens with its forklift
   title and `cc-…` id as creator, and its receipt lists every AP it created. Residue, curation,
-  other steering and the rest of the Board remain yours. Both fork kinds read 🚦 PARALLEL PROGRAMS
-  [ap:8TRTVQ] and route by it before launching or editing code/shared documentation: fresh
-  `oc.sh view --records` (every program and Manager job active in the last 48 hours) and git, not copied observations.
+  other steering and the rest of the Board remain yours. Both fork kinds route by 🚦 PARALLEL PROGRAMS
+  [ap:8TRTVQ] before launching or editing code/shared documentation, on fresh program views
+  (a forklift's come in its first message; a quick fork worker runs them) and git, not copied observations.
   The records line gives SkyView, current Briefs, StageConfiguration, quick job and seal from the cached
   root note; when routing/conflict is doubtful, the fork reads the related SkyView/Brief and job/config
   as needed. Spending its throwaway context is intended. Small independent
@@ -184,7 +185,8 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   Its start (the proof, the fork; normally under
   10 s) runs in the background before it waits, inside the task's 1 h ceiling. No id: the script finds
   this conversation by the call itself and forks you; the first message says it is a fork doing one
-  job for you: a quick fork worker, or the Manager for its one forklift job. **The launch prints the
+  job for you: a quick fork worker, or the Manager for its one forklift job, and ends with the fixed
+  reads the call gathered at launch. **The launch prints the
   fork's result AP-ID; the fork fills it in.** Before its first message the call makes that Anchor Point
   in the session Dock (`🍴 Result · ‹title›`, a forklift's receipt `🚜 Forklift · ‹title›`) and prints its
   AP-ID on its first line, so Residue, a doorbell Anchor Point or the Board can cite it at once; the

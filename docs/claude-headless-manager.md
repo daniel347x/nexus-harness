@@ -602,19 +602,24 @@ boom, titled `Boom · ‹what›`: Dan's hint, or else the conversation itself, 
 `🍴 Result` (`node.append_note` with `text_file`). With no hint to draw on, the Manager runs a plain boom itself.
 On "forklift X", the Manager does zero preparation: one background call with a title naming its part,
 a one-line "which title does what" for several, and back to Dan in under 15 s. Any check the forklift
-can do, the Manager does not. The forklift quickly checks every subscription's quota (`oc.sh usage`),
-network / modem trouble, Claude host and OpenCode health, running programs touching the same repository
-or files, Project Maps, Residue and Board for conflicts or anything urgent, then routes and launches when called for. A real
+can do, the Manager does not. The call gathers the forklift's fixed reads before its first message and
+appends them to it (the quick worker's rules, PARALLEL PROGRAMS with its two program views, posture,
+`oc.sh managers`, the codebook, QUICK PROGRAM's Manager part, the Project Maps index and the seed-step
+pages); under PLAN, THEN READ, which the message carries, the forklift plans and batches the rest,
+then routes and launches when called for. A real
 blocker means no launch and an immediate final message; minor issues are mentioned, not a launch gate.
-Its writes remain its own program's records and one Board-row insert; no other existing AP, no Residue.
+Its writes remain its own program's records, one Board-row insert and its seed step's status-page entry;
+no other existing AP, no Residue.
 New APs are allowed, slightly discouraged but encouraged when of clear value: local, in the session
 Dock, each opening with `Created by forklift "‹title›" (cc-…).` Whatever its route (launched, steered,
 waiting, asking Dan, refused or blocked), it ends by filling in its receipt `🚜 Forklift · ‹title›`
 (or, with no pre-created one, capturing it): ROUTE line and comparison, `Worker:` line, Purpose, then what it launched or steered, the
 other APs it created, its choices, minor issues and any question for Dan. Its final message is the
 receipt's AP-ID, then that same report; the Manager reads the receipt as it reads a `🍴 Result`.
-Both fork kinds read PARALLEL PROGRAMS [ap:8TRTVQ] before launching or editing code/shared documentation:
-fresh `oc.sh view --records` (every program and Manager job active in the last 48 hours, each program with its records line) and the git overview, never conversation copies.
+Both fork kinds route by PARALLEL PROGRAMS [ap:8TRTVQ] before launching or editing code/shared documentation,
+on fresh program views (`oc.sh view --running --records` and `--recent 30 --records`: a forklift's come in its
+first message, a quick fork worker runs them in its first read batch) and the git overview each runs itself,
+never conversation copies.
 The opt-in cached-root records line points to SkyView, current Briefs, StageConfiguration, quick job
 and seal; doubtful routing/conflict calls for reading the related SkyView/Brief and job/config as
 needed, spending the throwaway fork's context rather than guessing.

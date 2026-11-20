@@ -814,7 +814,9 @@ conversation as the question, runs `oc.sh view … -v --hint-file - --wait 540` 
 about 15 minutes) with a quoted heredoc in its own
 foreground (it blocks nobody; the Manager never waits so), one boom or
 several, redirects each to a file (exit 2: run its `--wait-on` line again), then appends the final output once
-byte-exact to that result AP (`node.append_note` with `text_file`). `--forklift` instead prepares and launches the one requested program, doing its own fresh PARALLEL PROGRAMS reads,
+byte-exact to that result AP (`node.append_note` with `text_file`). `--forklift` instead prepares and launches the
+one requested program from the fixed reads its call gathers at launch (PARALLEL PROGRAMS and its two program
+views among them; `oc_fork_packet`), planning and batching the rest,
 and on every route leaves a receipt AP there (`🚜 Forklift · ‹title›`). The call makes either AP before the fork's
 first message and prints its AP-ID at the end of its `🍴 QUICK FORK WORKER` / `🚜 FORKLIFT` line; the fork fills it in,
 and its final message leads with that ID. A `⚠️ … not pre-created` line instead (no certain session Dock, a Workflowy
