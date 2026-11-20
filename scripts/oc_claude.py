@@ -901,7 +901,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start under one quota/account admission and the existing cap; a capable host selects only a proven Manager fork's parent/default/explicit login and reports why. Old hosts retain default behavior with one line. Exact pre-spawn ticket expiry alone may retry after UUID observation; lost replies stay query-only.,
+#   comment=Start under one quota and account admission and the existing cap; show the chosen fork login and any sign-in warning for a new generation. Only a proved pre-spawn ticket expiry may retry after UUID observation; lost replies stay query-only.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -997,6 +997,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
         out(line)
     if line := channels_warning_line(record):
         out(line)
+    if warning := ((record.get("auth") or {}).get("login") or {}).get("warning"):
+        out(f"⚠️ {warning}")
     if fork_self_binding is not None:
         ready, receipt = _start_manager_fork_input(host, eid, prompt, ready_budget=ready_budget,
                                                   ack_budget=ack_budget, out=out, poll=poll, sleep=sleep, clock=clock,

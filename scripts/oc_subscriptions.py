@@ -54,7 +54,7 @@ SOURCE = {
     "ledger": "usage ledger estimate · this machine's calls at list prices",
 }
 ALLOWED_PROVIDER_DATA = {
-    "claude": {"opus_separate", "extra_usage", "frame_line", "needs_login", "account_stamp"},
+    "claude": {"opus_separate", "extra_usage", "frame_line", "needs_login", "account_stamp", "login"},
     "chatgpt": {"plan_type", "limit_reached", "token_expires_at", "quota_state", "account_stamp"},
     "kimi": {"user_level_name", "windows_ratio", "legacy_window", "parallel_limit"},
     "zai": {"level", "limit_rows", "mcp_monthly"},
@@ -942,7 +942,7 @@ def _claude_balances(raw: dict) -> list[dict]:
 #   comment=Normalize Claude account windows with provider-reported scoped allowance shares and matching banked-reset ids plus separate spend-cap/prepaid balances and honest status; never expose native paths or tokens.,
 # ]
 def normalize_claude(account: Account, raw: dict, ctx: Context) -> dict:
-    """Normalize account-bound Claude quota and scoped shares without changing point units."""
+    """Normalize account-bound quota and sign-in facts without joining their different clocks."""
     transformed = dict(raw)
     error_text = str(raw.get("error") or "").lower()
     not_enrolled = "not enrolled" in error_text or "no usable enrolled native login" in error_text
@@ -963,7 +963,9 @@ def normalize_claude(account: Account, raw: dict, ctx: Context) -> dict:
         status = "unavailable"
     error = raw.get("error")
     if status == "auth_needed" and error and "claude_accounts enroll" not in str(error):
-        error = f"{error}; run oc.sh claude_accounts enroll {account.label} --email EMAIL"
+        command = (f"enroll {account.label} --email EMAIL" if not_enrolled and "login" not in raw
+                   else f"login {account.label}")
+        error = f"{error}; run oc.sh claude_accounts {command}"
     stamp = raw.get("account") if isinstance(raw.get("account"), dict) else {}
     extra = raw.get("extra_usage") if isinstance(raw.get("extra_usage"), dict) else {}
     transformed.update({
@@ -978,6 +980,7 @@ def normalize_claude(account: Account, raw: dict, ctx: Context) -> dict:
                           "frame_line": (re.sub(r"\b[0-9a-f]{24,64}\b", "<identity>", _clean_text(raw.get("_frame_line")) or "")
                                          if raw.get("_frame_line") is not None else None),
                           "needs_login": raw.get("needs_login"),
+                          **({"login": raw["login"]} if isinstance(raw.get("login"), dict) else {}),
                           "account_stamp": {"label": stamp.get("label"), "epoch": stamp.get("epoch"),
                                             "identity": stamp.get("identity")}},
         "_now": ctx.now,

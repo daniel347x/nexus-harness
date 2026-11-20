@@ -6,6 +6,7 @@ CLAUDE_CONFIG_DIR *unset*, not ~/.claude (native .claude.json moves when set).
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -32,6 +33,9 @@ PROJECT_KEYS = {'allowedTools', 'hasTrustDialogAccepted', 'mcpServers', 'mcpCont
 PREFERENCE_KEYS = {'hasCompletedOnboarding', 'lastOnboardingVersion', 'installMethod',
                    'autoUpdates', 'autoUpdatesProtectedForNative', 'theme', 'verbose',
                    'preferredNotifChannel', 'mcpServers'}
+LOGIN_RUNBOOK = 'https://workflowy.com/#/a1b2c3d4e5f6'  # [ap:MKM0TW]
+SIGN_IN_WINDOW = timedelta(days=3)    # Claude 2.1.325 text gives this window, JSON gives its upper bound.
+LOGIN_LEAD = timedelta(days=2)
 
 
 def registry_path():
@@ -187,6 +191,77 @@ def max_plan(name):
     return str(name or '').lower() in ('max', 'ultra')
 
 
+def _expiry(value, *, millis=False):
+    try:
+        if millis and type(value) in (int, float) and value > 0:
+            return datetime.fromtimestamp(value / 1000, timezone.utc)
+        if isinstance(value, str):
+            date = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            if date.tzinfo is not None:
+                return date.astimezone(timezone.utc) if date.year > 1 else None
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def _iso(date):
+    return date.isoformat().replace('+00:00', 'Z') if date is not None else None
+
+
+# @beacon[
+#   id=opc@claude_login_health,
+#   slice_labels=opc-basic,opc-claude-seats,opc-allocator-agent,
+#   kind=ast,
+#   comment=Projects one native login's auth state and earliest and latest UTC sign-in end. Claude JSON gives the last date; only the refresh grant end can back it up after sign-out. Warn from two days before early cutoff; only proved sign-out or a reached cutoff makes the login unusable for new work.,
+# ]
+def login_health(account, auth, *, now=None):
+    """Secret-free projection. An unreadable deadline is not a sign-out or a quota reading."""
+    date = _expiry(auth.get('loginExpiresAt'))
+    logged_in = auth.get('loggedIn')
+    logged_in = logged_in if type(logged_in) is bool else None
+    method = auth.get('authMethod')
+    method = method if method in ('claude.ai', 'none', 'api_key', 'oauth_token', 'api_key_helper', 'third_party') else None
+    if date is None and method in (None, 'claude.ai', 'none') and 'config_dir' in account:
+        try:
+            oauth = _read(credentials_path(account)).get('claudeAiOauth') or {}
+            date = _expiry(oauth.get('refreshTokenExpiresAt'), millis=True)
+            if (oauth.get('loginEnded') == 'time_limit' and not oauth.get('accessToken')
+                    and not oauth.get('refreshToken')):
+                logged_in = False
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass  # Missing or unreadable metadata does not prove expiry.
+    now = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc)
+    start = date - SIGN_IN_WINDOW if date is not None else None
+    earliest, latest = _iso(start), _iso(date)
+    window = f'earliest cutoff {earliest}, ends by {latest}' if earliest else 'deadline unknown'
+    if logged_in is False:
+        state, usable, detail = 'signed_out', False, f'signed out; renew now ({window})'
+    elif start is None:
+        state, usable, detail = 'unknown', None, 'sign-in deadline unknown'
+    elif now >= date:
+        state, usable, detail = 'expired', False, f'sign-in cutoff has passed ({window}); renew now'
+    elif now >= start:
+        state, usable, detail = 'end_window', False, f'inside the sign-in end window ({window}); renew now'
+    elif now >= start - LOGIN_LEAD:
+        state, usable, detail = 'expiring', True if logged_in else None, f'renew before {earliest} (ends by {latest})'
+    elif logged_in is None:
+        state, usable, detail = 'unknown', None, f'sign-in state unknown ({window})'
+    else:
+        state, usable, detail = 'ready', True, f'sign-in ends between {earliest} and {latest}'
+    label = account.get('label') or 'default'
+    message = f'Claude {label}: {detail}'
+    warning = None if state == 'ready' else f'{message}. Steps: {LOGIN_RUNBOOK}'
+    return {'label': label, 'logged_in': logged_in, 'auth_method': method, 'state': state, 'usable_for_new_work': usable,
+            'window_start_at': earliest, 'expires_at': latest, 'message': message, 'warning': warning,
+            'runbook_url': LOGIN_RUNBOOK}
+
+
+# @beacon[
+#   id=opc@native_claude_auth_status,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Read native auth status in exactly one folder, returning only known account fields and a parsed sign-in end. Unset the default directory variable and never relay CLI diagnostics.,
+# ]
 def auth_status(config_dir=None):
     """Native status; return a whitelist only, never raw CLI diagnostics or credentials."""
     from .launch import CLI, sanitize_environment
@@ -195,17 +270,19 @@ def auth_status(config_dir=None):
                             capture_output=True, text=True, timeout=30)
     try:
         raw = json.loads(result.stdout)
-    except (ValueError, TypeError):
+        answer = {key: raw.get(key) for key in ('loggedIn', 'authMethod', 'apiProvider',
+                                               'email', 'accountId', 'subscriptionType')}
+    except (ValueError, TypeError, AttributeError):
         raise ValueError('native auth status unavailable; run claude auth status in the terminal') from None
-    return {key: raw.get(key) for key in ('loggedIn', 'authMethod', 'apiProvider',
-                                        'email', 'accountId', 'subscriptionType')}
+    answer['loginExpiresAt'] = _iso(_expiry(raw.get('loginExpiresAt')))
+    return answer
 
 
 # @beacon[
 #   id=opc@resolve_claude_account,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Resolve any enrolled label by native auth status in every enrolled folder, including an unlabelled default; the current default folder wins duplicates and no assumed personal/default mapping survives a manual login change.,
+#   comment=Resolve an enrolled label by verified native Max identity with the default folder first. An unreadable folder cannot hide a verified match in another folder or prove the requested account is signed out.,
 # ]
 def resolve_account(label):
     if not valid_label(label):
@@ -217,12 +294,19 @@ def resolve_account(label):
         expected = default['email']
     if not expected:
         raise ValueError(f'{label} is not enrolled; run oc.sh claude_accounts enroll {label} --email EMAIL')
+    unreadable = False
     for directory in [None, *registry.get('directories', [])]:
-        status = auth_status(directory)
+        try:
+            status = auth_status(directory)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            unreadable = True
+            continue
         if (status.get('loggedIn') and str(status.get('email') or '').casefold() == expected.casefold()
                 and status.get('authMethod') == 'claude.ai' and max_plan(status.get('subscriptionType'))):
             return {**_folder_identity(directory, registry), 'label': label,
                     'epoch': _read(selector_path()).get('epoch', 0), 'email': status['email']}
+    if unreadable:
+        raise ValueError(f'Claude account {label} sign-in is unknown; check claude_accounts status')
     raise ValueError(f'no enrolled native Max login currently holds {label}; check claude_accounts status')
 
 
@@ -529,19 +613,57 @@ def enroll(label, email):
     return {'label': label, 'config_dir': str(directory), 'auth': actual, **links}
 
 
-def status():
-    registry = _read(registry_path())
-    labels = account_labels(registry)
+# @beacon[
+#   id=opc@claude_login_rows,
+#   slice_labels=opc-basic,opc-claude-seats,opc-allocator-agent,
+#   kind=ast,
+#   comment=Reads each enrolled native folder once with the default variable unset; joins native identity to each label and retains per-folder expiry and unknowns independently. This is a read, not a selector change or quota renewal.,
+# ]
+def login_rows(registry=None, *, now=None):
+    registry = _read(registry_path()) if registry is None else registry
+    emails = registry.get('emails', {})
     rows = []
-    for directory in [None, *registry.get('directories', [])]:
-        auth = auth_status(directory)
-        row = _folder_identity(directory, registry)
-        email = str(auth.get('email') or '').casefold()
-        row['label'] = next((k for k, v in registry.get('emails', {}).items() if v.casefold() == email), row['label'])
-        if directory is not None and row['label'] not in labels:
+    unresolved = set()
+    for directory in dict.fromkeys([None, *registry.get('directories', [])]):
+        try:
+            auth = auth_status(directory)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            auth = {'loggedIn': None}
+        try:
+            row = _folder_identity(directory, registry)
+        except (OSError, ValueError, TypeError, AttributeError):
+            row = {'config_dir': directory, 'identity': None, 'login_at': None, 'email': None}
+        email = str(auth.get('email') or row.get('email') or '').casefold()
+        row['label'] = next((k for k, v in emails.items() if v.casefold() == email),
+                            'default' if directory is None else 'unmapped')
+        if directory is not None and not email and auth.get('loggedIn') is not True:
+            # The registry listed this folder, and enroll() names extra folders this way.
+            # This is not permission to guess which email once occupied the canonical folder.
+            row['label'] = next((k for k in emails if valid_label(k)
+                                 and Path(directory) == Path.home() / ('.claude-' + k)), 'unmapped')
+        if directory is not None and row['label'] not in emails:
+            if auth.get('loggedIn') is None:
+                unresolved.add(directory)
             continue  # an unregistered email in an old extra folder is not a selectable account label
-        rows.append({**row, 'auth': auth})
-    for label, email in registry.get('emails', {}).items():
+        if not any(prior['label'] == row['label'] for prior in rows):
+            rows.append({**row, 'auth': auth, 'login': login_health(row, auth, now=now)})
+        if auth.get('loggedIn') is None and not email:
+            unresolved.add(directory)
+    for label, email in emails.items():
         if not any(row['label'] == label for row in rows):
-            rows.append({'label': label, 'email': email, 'auth': {'loggedIn': False}})
-    return {'active': selected_account(), 'accounts': rows}
+            row = {'label': label, 'email': email}
+            auth = {'loggedIn': None if unresolved else False}
+            rows.append({**row, 'auth': auth, 'login': login_health(row, auth, now=now)})
+    return rows
+
+
+def status():
+    return {'active': selected_account(), 'accounts': login_rows()}
+
+
+def login_statuses(*, now=None):
+    """Only display/eligibility facts, not folder paths or native identity metadata."""
+    try:
+        return [row['login'] for row in login_rows(now=now)]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return [login_health({'label': 'accounts'}, {}, now=now)]

@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Enroll/inspect Claude Max logins; use LABEL for new work without restarting running work."""
+"""Enroll, inspect or renew Claude Max logins; use LABEL for new work without restarting running work."""
 import argparse
+import asyncio
+import getpass
 import json
+import sys
+import warnings
 from claude_headless import accounts
 from oc_backend import connect, SeatError
 
@@ -37,13 +41,47 @@ def status():
     return result
 
 
+def _paste_code(url):
+    print(f'Open this link in the browser signed into the intended Claude account:\n{url}', flush=True)
+    prompt = 'Paste the code#state here and press Enter: '
+    if sys.stdin.isatty():
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', getpass.GetPassWarning)
+            try:
+                return getpass.getpass(prompt)
+            except getpass.GetPassWarning:
+                raise ValueError('This terminal could not hide the paste; run the command in a WSL terminal.') from None
+    print(prompt, end='', file=sys.stderr, flush=True)
+    return sys.stdin.readline().rstrip('\r\n')
+
+
+async def _expiry_notice(label, key):
+    """An internal host notice uses the ordinary current Manager/inbox route, not Dan's voice."""
+    from claude_headless.login_warnings import warning_key
+    from oc_steer import build_parser, run_manager
+
+    login = next((row for row in accounts.login_statuses() if row['label'] == label), {})
+    if not login:
+        return 1  # a missing reading is not proof that the warning cleared
+    if warning_key(login) != key:
+        return 1 if login['state'] == 'unknown' else 0
+    args = build_parser().parse_args(['--manager', '--queue', '--asks', '--file', '-'])
+    text = ('CLAUDE LOGIN WARNING — message for Dan, not a ruling or a usage-limit switch.\n\n'
+            f"{login['warning']} ([ap:MKM0TW])\n\nPlease pass this to Dan. Renewal needs his browser approval. "
+            'No running sessions were stopped or moved.')
+    return await run_manager(args, text, args.manager, who={'kind': 'session', 'label': 'Claude login monitor'})
+
+
 # @beacon[
 #   id=opc@claude_accounts_main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=oc.sh claude_accounts enroll/list/status/use: enroll native folders, inspect actual default and live accounts, or choose a new-work default without restarting; never logs out or swaps credentials between accounts.,
+#   comment=oc.sh claude_accounts enroll/list/status/login/use: expose each login's sign-in window beside actual running accounts, renew one folder by native manual paste or choose a default for new work. Never logs out, swaps credentials or restarts a process.,
 # ]
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) == 3 and argv[0] == '_expiry-notice':
+        return asyncio.run(_expiry_notice(*argv[1:]))
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='verb', required=True)
     enroll = sub.add_parser('enroll')
@@ -51,11 +89,19 @@ def main(argv=None):
     enroll.add_argument('--email', required=True)
     for name in ('list', 'status'):
         sub.add_parser(name).add_argument('--json', action='store_true')
+    login = sub.add_parser('login', help='renew this enrolled login through the browser, without switching')
+    login.add_argument('label', metavar='LABEL')
     choice = sub.add_parser('use', help='use this login for new work only; running processes are untouched')
     choice.add_argument('label', metavar='LABEL')
     choice.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
     try:
+        if args.verb == 'login':
+            from claude_headless.login_flow import renew_login
+            reading = renew_login(args.label, _paste_code)
+            if reading['warning']:
+                print(reading['warning'], file=sys.stderr)
+            return 0
         result = (accounts.enroll(args.label, args.email) if args.verb == 'enroll' else
                   use(args.label) if args.verb == 'use' else status())
         print(json.dumps(result, indent=2))
@@ -66,6 +112,10 @@ def main(argv=None):
         else:
             print(str(error))
         return 1
+    except KeyboardInterrupt:
+        if args.verb != 'login':
+            raise
+        return 130
 
 
 if __name__ == '__main__':

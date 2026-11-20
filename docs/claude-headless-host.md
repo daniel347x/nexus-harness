@@ -848,6 +848,14 @@ process's account. Global cap unchanged; quota guards/reports are account-specif
 Notices stay at most 4,096 UTF-8 bytes, without per-session lists. Selecting adds no confirmation
 or quota-check gate; a default change is not a restart receipt or session migration.
 
+The Max launch preflight uses the captured folder's `claude auth status --json`.
+For a stored subscription login, the JSON expiry is the late edge of Claude Code's
+three-day sign-in window. A native sign-out or arrival at the early edge refuses
+**only a new process generation**. Unknown expiry warns and does not refuse.
+The live allocator excludes known unusable logins from proposals. Existing live
+Send and follow-up paths do not consult this deadline. Renewal and warning steps:
+[ap:MKM0TW](https://workflowy.com/#/a1b2c3d4e5f6).
+
 Health `fork_login: 1` gates the additive fork account parameters. `admit_account` takes
 `execution_id` plus, for a Manager self-fork only, `fork_from`, `fork_self_binding`, `model` and
 `login: "parent"|"default"|LABEL`; a fork resume uses `resume: true`. It proves the Manager binding

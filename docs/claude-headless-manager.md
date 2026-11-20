@@ -194,7 +194,25 @@ This runs native `auth login --claudeai` once with the extra `CLAUDE_CONFIG_DIR`
 approved email, and resolves the default login's label from its actual email in the registry.
 An unlabelled default stays `default`, never a label inferred by elimination. The browser must approve
 the intended account; `--email` merely pre-fills. Enrollment never logs out the default, changes
-the selector or restarts anything. Native authorization may eventually require renewal.
+the selector or restarts anything.
+
+**Renew before the early sign-in cutoff.** `oc.sh claude_accounts status --json` and
+`oc.sh usage` show each folder's sign-in window separately from its quota meters.
+The Claude host raises a topmost Windows popup and a notice to the Manager on duty
+or inbox starting two days before the earlier cutoff. `oc.sh managers` and
+`oc.sh posture` keep showing the warning until the date moves. Follow the
+[renewal steps in Workflowy](https://workflowy.com/#/a1b2c3d4e5f6) ([ap:MKM0TW]):
+
+```sh
+bash scripts/oc.sh claude_accounts login LABEL
+```
+
+Open the printed link in the browser signed into the intended account (a phone
+browser works), then paste Anthropic's code only at the waiting prompt. The command
+verifies that folder's stored Max login, never logs out or switches the default, and
+does not restart anything. Read `claude_accounts status` again to see the new date.
+The usage meter's zero-turn refresh only renews a short-lived access token; it
+cannot move the sign-in cutoff. The pane's renewal button is not part of this CLI.
 
 ```sh
 # Ordinary selection, including during the Manager's current turn:

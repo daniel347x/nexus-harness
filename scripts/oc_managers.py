@@ -801,6 +801,7 @@ def render(state: dict) -> str:
     if agent is not None:
         import oc_inbox_agent
         lines.append("Inbox: " + oc_inbox_agent.line({"title": None, "page": None, "host": None, **agent}))
+    lines.extend(f"⚠️  {login['warning']}" for login in state.get("claude_logins", []) if login.get("warning"))
     lines.append(you_line(state))
     if state.get("may_steer"):
         lines.append("You may steer: " + " · ".join(
@@ -811,7 +812,7 @@ def render(state: dict) -> str:
 
 def public(state: dict) -> dict:
     """The JSON form: everything but the full conversation inventory."""
-    return {k: state[k] for k in ("current", "sessions", "programs_ask", "watch", "allocator", "inbox_agent", "caller",
+    return {k: state[k] for k in ("current", "sessions", "programs_ask", "watch", "allocator", "inbox_agent", "claude_logins", "caller",
                                   "may_steer", "notes") if k in state}
 
 
@@ -819,7 +820,7 @@ def public(state: dict) -> dict:
 #   id=oc-managers@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only Manager directory with unchanged steering rules and selected-watch plus confirmed-coverage health in text and JSON, one Allocator: line and one Inbox: line (covering · starting · overdue · stopped) under Watch:, and a Programs ask: line naming the inbox agent while it covers; closed and superseded watches stand down. Exit 1 when the current primary is unknown.,
+#   comment=Read-only Manager directory with unchanged routing and coverage, Allocator and Inbox lines and current Claude sign-in warnings. JSON keeps the separate login statuses. Exit 1 when the current primary is unknown.,
 # ]
 def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):
@@ -836,6 +837,8 @@ def main(argv=None) -> int:
     if a.session is not None and not norm(a.session):
         ap.error(f"--session {a.session!r} is not NNN or NNN-x (e.g. 260, 258-a)")
     state = asyncio.run(manager_state(session=a.session))
+    from claude_headless.accounts import login_statuses
+    state["claude_logins"] = login_statuses()
     print(json.dumps(public(state), ensure_ascii=False, indent=2) if a.json else render(state))
     return 0 if state["current"] else 1
 

@@ -234,22 +234,27 @@ def initialize_confirms_subscription(account):
 #   id=opc@subscription_preflight,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Check native Max auth using the same immutable selected login folder as child launch after stripping inherited auth overrides; retains no credentials or email.,
+#   comment=Check native Max auth and sign-in cutoff in the immutable folder the new process will use. A proved signed-out login or reached cutoff refuses this new generation; unknown expiry is a warning. No credential or email in the report.,
 # ]
 async def subscription_preflight(account=None):
     """Read only native auth status; retain no email, account IDs, credentials or env values."""
     from .launch import CLI, sanitize_environment
     sanitized = sanitize_environment(dict(os.environ))
     env = sanitized[0] if isinstance(sanitized, tuple) else sanitized
-    from .accounts import selected_account, account_environment
-    env = account_environment(env, selected_account() if account is None else account)
+    from .accounts import selected_account, account_environment, login_health
+    account = selected_account() if account is None else account
+    env = account_environment(env, account)
     process = await asyncio.create_subprocess_exec(CLI, 'auth', 'status', '--json', env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     out, _ = await process.communicate()  # no host deadline
     try:
-        auth = safe_auth(json.loads(out))
+        raw = json.loads(out)
+        auth = safe_auth(raw)
     except (ValueError, UnicodeError, AttributeError):
         raise RuntimeError(f'native auth status unavailable (exit {process.returncode})') from None
+    login = login_health(account, raw)
+    if login['usable_for_new_work'] is False:
+        raise RuntimeError('Max-only launch refused: ' + login['warning'])
     problems = subscription_problems(auth)
     if problems:
         raise RuntimeError('Max-only launch refused: ' + '; '.join(problems) + ' (observed: '
@@ -259,6 +264,7 @@ async def subscription_preflight(account=None):
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     out, _ = await version.communicate()
     auth['cli_version'] = out.decode('utf-8', errors='replace').strip() if not version.returncode else 'unknown'
+    auth['login'] = login
     return auth
 
 
@@ -2106,7 +2112,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open/reconstruct the exclusive Store and row seeds; omit undecodable session bytes with one detached escalation and warm-uncertain UUID, never a stand-in record. Retain binary stdio proof and tail/shutdown/account state; recover frozen retirements without binding early.,
+    #   comment=Open and reconstruct the exclusive Store and row seeds. Record undecodable rows as warm-uncertain without replacing them. Keep stdio proofs and frozen retirements; the primary host alone owns the sign-in deadline alarms.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2163,6 +2169,11 @@ class Host:
         self.account_admissions = {}  # short-lived caller admissions, consumed once by their exact UUID launch
         self.server = None
         self.supervisor = Supervisor(self, clock, silence_threshold)
+        # An isolated smoke/test host must not pop up warnings or contact the live Manager.
+        self.login_warnings = None
+        if self.root == Path(STATE_ROOT) and not auth_check and not launch_builder:
+            from .login_warnings import LoginWarnings
+            self.login_warnings = LoginWarnings(self.root)
         from .observations import ObservationLedger
         self.observations = ObservationLedger(self)
         from .observer_recovery import ObserverRecovery
@@ -4385,7 +4396,7 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Start adopted catch-up, bind after reconstruction and own the shared channel/readiness/supervision/backfill/lag lifecycle. SIGTERM drains admitted work; ordinary cancellation gathers host and private coverage-notice tasks without touching native processes.,
+    #   comment=Start adopted catch-up, then own the bound channel, readiness, supervision and row lifecycle. SIGTERM drains admitted work; ordinary cancellation gathers host and private notice tasks including sign-in observation without touching native processes.,
     # ]
     async def serve(self):
         adoption.start(self)
@@ -4444,7 +4455,9 @@ class Host:
             await asyncio.gather(self.loop_lag_task, return_exceptions=True)
             # Alarm observers never keep shutdown alive; their durable episode/Send receipts resume observation.
             alarm_tasks = [task for task in [*self.supervisor.quota_wake.tasks.values(),
-                                             *self.supervisor.conductor_notices.tasks.values()] if not task.done()]
+                                             *self.supervisor.conductor_notices.tasks.values(),
+                                             self.login_warnings.task if self.login_warnings else None]
+                           if task and not task.done()]
             for task in alarm_tasks:
                 task.cancel()
             await asyncio.gather(*alarm_tasks, return_exceptions=True)

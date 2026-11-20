@@ -673,12 +673,14 @@ class Supervisor:
         return [dict(entry) for (key, _), entry in self.attention.items() if key == sid]
 
     async def tick(self):
-        """Existing supervision lifecycle, with one non-blocking throttled coverage observation."""
+        """Observe coverage and live-host sign-in deadlines without holding this lifecycle loop."""
         await self.host.lifecycle_tick()
         now = self.clock()
         self.quota_wake.tick(now)
         self.watch.tick(now)
         self.conductor_notices.tick(now)
+        if getattr(self.host, 'login_warnings', None) is not None:
+            self.host.login_warnings.tick(now)
         for session in list(self.host.sessions.values()):
             try:
                 self.observe_silence(session, now)

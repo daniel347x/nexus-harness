@@ -1082,7 +1082,7 @@ def _clear_claude_renewal(key: str, owner: str) -> None:
 #   id=oc-usage@claude_account_census,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read every enrolled Claude account through account_usage and shared identity caches, reusing the legacy primary. Trigger at most one detached due-login renewal and hold a short failure cooldown, returning account-bound ok/stale/refresh_triggered/auth_needed/rate_limited/unavailable readings with retry_at.,
+#   comment=Read every enrolled account through today's account-bound quota caches and attach each folder's separate sign-in state and window. Reuse the legacy primary and keep the existing detached zero-turn renewal evidence and retry_at.,
 # ]
 def claude_account_census(primary_reading: dict, primary_frame: str | None = None,
                           primary_label: str | None = None, read_options: dict | None = None,
@@ -1094,6 +1094,7 @@ def claude_account_census(primary_reading: dict, primary_frame: str | None = Non
     be synchronous. Every other due account is renewed through ``trigger_claude_renewal`` instead."""
     from claude_headless import accounts as native_accounts
     now = time.time() if now is None else now
+    statuses = {item["label"]: item for item in native_accounts.login_statuses(now=now)}
     labels = [label for label in native_accounts.account_labels() if isinstance(label, str) and label]
     try:
         selected = oc_backend.selected_account()
@@ -1122,6 +1123,7 @@ def claude_account_census(primary_reading: dict, primary_frame: str | None = Non
             reading = {"ok": False, "error": f"Claude account {label} reading unavailable ({type(error).__name__})",
                        "account": {"label": label, "epoch": None, "identity": None}}
         projected = copy.deepcopy(reading)
+        projected["login"] = statuses.get(label) or native_accounts.login_health({"label": label}, {}, now=now)
         retry_at = projected.get("retry_at")
         status = ("auth_needed" if projected.get("needs_login") else
                   "rate_limited" if projected.get("rate_limited") or
@@ -1532,6 +1534,9 @@ def render(claude: dict, chatgpt: dict | None, frame_line: str | None = None,
             lines.append(f"🔋 Claude Max: unavailable: {claude.get('error')}" + _account_tail(claude))
             if frame_line:
                 lines.append(f"   last host frame (no Fable limit): {frame_line}")
+        login = claude.get("login")
+        if login:
+            lines.append("   " + ("⚠️ " + login["warning"] if login.get("warning") else login["message"]))
         refreshing = claude.get("refresh_triggered") is True or claude.get("status") == "refresh_triggered"
         if refreshing:
             retry = claude.get("retry_at")
@@ -1566,6 +1571,12 @@ def render_claude_account_census(rows: list[dict]) -> list[str]:
             block[0] += " · selected for new work"
         lines.extend(block)
     return lines
+
+
+def _primary_login(claude, rows):
+    label = (claude.get("account") or {}).get("label")
+    login = next((r["reading"].get("login") for r in rows or [] if r["label"] == label), None)
+    return {**claude, "login": login} if login else claude
 
 
 def _compat_subscription_account(provider: str, label: str):
@@ -1721,7 +1732,7 @@ def _wake_command(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Subscription quota CLI: legacy raw readings and call forms stay compatible while the registry adds every account in adapter order including Open Design's saved Vela control login; P:L focused reads and normalized subscription/subscriptions JSON retain their shape. Claude raw census and snapshot share readings; due logins renew in detached workers and other stale meters through their declared wake. --wake P[:LABEL] is explicit and exit status follows the call's contract.,
+#   comment=Subscription quota CLI preserves the legacy and normalized views. Claude quota readings include separate native sign-in facts; due access tokens still refresh in detached zero-turn workers, and other meter wakes keep their own admission.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     import oc_subscriptions as subs
@@ -1893,6 +1904,7 @@ def main(argv: list[str] | None = None) -> int:
         if renewal_owner:
             _record_claude_renewal_failure(renewal_key, renewal_owner, claude)
         accounts, accounts_error = census(claude, frame)
+        claude = _primary_login(claude, accounts)
         raws, frames = claude_raw(claude, frame, accounts)
         readings = ([] if renewal_owner else
                     subs._read_selected(registry, "claude", renew=renew_mode, ctx=ctx, raw_readings=raws))
@@ -1937,6 +1949,7 @@ def main(argv: list[str] | None = None) -> int:
                     if args.refresh_only else oc_usage_api.read_all())
     frame = None if claude.get("ok") else claude_frame_line()
     accounts, accounts_error = census(claude, frame)
+    claude = _primary_login(claude, accounts)
     raws, frames = claude_raw(claude, frame, accounts)
     chatgpt_label = (chatgpt.get("account") or {}).get("label") or "default"
     raws[f"chatgpt:{chatgpt_label}"] = chatgpt

@@ -615,19 +615,47 @@ def _crossing_hours(login, aim) -> float | None:
 #   id=oc-posture@propose_logins,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=A4 §5d's login sort as proposals, never acts: Claude stays on its login until 95% or before the next wake, then the login under 90% resetting soonest, earlier only for 15 points expiring within 36 h on a sooner reset; ChatGPT stays until it would cross 95% before the next wake and names when, then the other login with 10 points, earlier only for 20 points lost within 24 h.,
+#   comment=A4's login sort as proposals only: exclude Claude logins proved signed out or at their sign-in cutoff. When the selected login is unusable, show a live alternative even if its meter is unknown. Otherwise keep both families' quota timing rules.,
 # ]
-def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float, next_wake_h: float) -> list[dict]:
+def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float, next_wake_h: float,
+                   claude_logins=()) -> list[dict]:
     proposals = []
     for family in ("claude", "chatgpt"):
+        auth = {item["label"]: item for item in claude_logins} if family == "claude" else {}
         members = [l for l in logins if l["family"] == family and l["window"] == PRIMARY_WINDOW[family]]
-        if not members:
+        if not members and not auth:
             continue
         choice = (selected.get(family) or {}).get("account")
         current = next((l for l in members if l["account"] == choice), None)
         others = [l for l in members if l is not current]
         proposal = {"family": family, "selected": choice, "selected_source": (selected.get(family) or {}).get("source"),
                     "proposal": "stay", "to": None, "switch_by": None, "why": ""}
+        unusable = {label for label, login in auth.items() if login.get("usable_for_new_work") is False}
+        if choice in unusable:
+            meters = {l["account"]: l for l in others}
+            ready = []
+            for label, login in auth.items():
+                if label in unusable:
+                    continue
+                meter = meters.get(label) or {}
+                used = None if meter.get("stale") else meter.get("used")
+                if used is None or used < aim:
+                    ready.append((login.get("usable_for_new_work") is not True, used is None,
+                                  meter.get("hours_left") or float("inf"), label))
+            proposal["why"] = auth[choice]["warning"]
+            proposal["selected_usable_for_new_work"] = False
+            if ready:
+                auth_unknown, quota_unknown, _, label = min(ready)
+                detail = f"; {label} is an alternative for new work"
+                if auth_unknown or quota_unknown:
+                    detail += f" ({'sign-in state' if auth_unknown else 'quota'} unknown)"
+                proposal.update(proposal="switch", to=label, why=proposal["why"] + detail)
+            else:
+                proposal["why"] += "; no alternative with room or an unknown meter"
+            proposals.append(proposal)
+            continue
+        members = [l for l in members if l["account"] not in unusable]
+        others = [l for l in members if l is not current]
         if current is None:
             ready = sorted((l for l in members if (l["used"] or 0) < 90 and l["hours_left"] is not None),
                            key=lambda l: l["hours_left"])
@@ -654,7 +682,8 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
                                 why=f"{expiring[0]['account']} would lose about {lost:.1f} points at its reset in "
                                     f"{expiring[0]['hours_left']:.1f} h, sooner than {choice}'s")
             else:
-                proposal["why"] = (f"{choice} at {current['used']:.1f}%" +
+                used_text = "unknown usage" if current["used"] is None else f"{current['used']:.1f}%"
+                proposal["why"] = (f"{choice} at {used_text}" +
                                    ("" if crossing is None else f"; at its 6 h burn it reaches {aim:.0f}% in "
                                                                 f"{crossing:.1f} h") +
                                    "; no other login has room expiring sooner")
@@ -688,13 +717,13 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Assembles the whole reading at one moment from an open read-only ledger snapshot: logins with spike-lowered lines, the family table, login proposals, per-program six-hour spend by family and role group with landed flags, the status page's entries, spike states and the drift list; live program state joins from oc.sh view when given.,
+#   comment=Assemble one read-only ledger snapshot with spike-lowered lines and program spend, and join separately observed Claude sign-in windows to live login proposals only. Historical replay never reads today's Claude sign-ins.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,
                   aim: float = AIM, buffer_a_day: float = BUFFER_POINTS_A_DAY,
                   next_wake_minutes: float = NEXT_WAKE_MINUTES, seals: set[str] | None = None,
-                  db_path: Path | None = None) -> dict:
+                  db_path: Path | None = None, claude_logins=()) -> dict:
     until = now  # every read stops at the moment: readings at or before it, calls before it
     queue = queue or {"entries": [], "spikes": [], "warnings": []}
     entries = queue["entries"]
@@ -735,7 +764,9 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
     selected = selected_logins(conn, until, replay)
     for login in logins:
         login["selected"] = (selected.get(login["family"]) or {}).get("account") == login["account"]
-    proposals = propose_logins(logins, selected, now=now, aim=aim, next_wake_h=next_wake_minutes / 60.0)
+    claude_logins = [] if replay else list(claude_logins)
+    proposals = propose_logins(logins, selected, now=now, aim=aim, next_wake_h=next_wake_minutes / 60.0,
+                              claude_logins=claude_logins)
 
     listed = {e["program"] for e in entries}
     lasts = last_calls(conn, sorted(listed), until)
@@ -784,6 +815,7 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
     return {"schema": "oc-posture/1", "at": iso(now), "replay": replay, "aim": aim,
             "buffer_points_a_day": buffer_a_day, "next_wake_minutes": next_wake_minutes,
             "families": families, "balances": balances, "logins": proposals, "selected": selected,
+            "claude_logins": claude_logins,
             "spikes": spikes, "programs": programs, "outside_programs": spend["outside"],
             "usd_by_family_h6": spend["usd"], "drift": drift,
             "queue": {"source": queue_source, "entries": len(entries), "error": queue_error,
@@ -852,6 +884,8 @@ def render(report: dict) -> str:
         move = f"{item['proposal']}" + (f" → {item['to']}" if item["to"] else "")
         out.append(f"  {item['family']}: on {item['selected']} · {move}"
                    f"{' by ' + item['switch_by'] if item['switch_by'] else ''} · {item['why']}")
+    out.extend("  " + ("⚠️ " + login["warning"] if login.get("warning") else login["message"])
+               for login in report.get("claude_logins", []))
     out.append("Spikes:" + ("" if report["spikes"] else " none"))
     for spike in report["spikes"]:
         out.append(f"  for {', '.join(map(str, spike['for']))} · from {spike['from']} · pace {spike['pace']} · "
@@ -896,7 +930,7 @@ def render(report: dict) -> str:
 #   id=oc-posture@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=oc.sh posture: opens the usage ledger read-only as one snapshot, reads the status page (live, a saved note, or none) and live program state, and prints the family table, login proposals, per-program spend by role group and drift (--json for the allocator). --at replays a past moment with now = until = at; liveness then comes from calls and the page is today's.,
+#   comment=oc.sh posture opens the usage ledger read-only and prints family and program spend, quota proposals and live Claude sign-in windows. --at replays a past moment without applying today's sign-ins or program liveness; the queue page is still today's.,
 # ]
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh posture", description=__doc__.split("\n\n")[0])
@@ -927,12 +961,14 @@ def main(argv=None) -> int:
     if not path.exists():
         print(f"oc.sh posture: no usage database at {path}", file=sys.stderr)
         return 2
+    from claude_headless.accounts import login_statuses
+    claude_logins = [] if replay else login_statuses(now=now)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=60)) as conn:
         conn.execute("BEGIN")  # one read snapshot while the ledger keeps filling
         report = build_posture(conn, now=now, replay=replay, queue=queue, queue_source=source,
                                queue_error=error, view=view, view_error=view_error, aim=args.aim,
                                buffer_a_day=args.buffer, next_wake_minutes=args.next_wake,
-                               seals=read_seals(now), db_path=path)
+                               seals=read_seals(now), db_path=path, claude_logins=claude_logins)
     if args.json:
         print(json.dumps(_clean(report), ensure_ascii=False, separators=(",", ":"), default=str))
     else:
