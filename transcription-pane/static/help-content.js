@@ -3167,6 +3167,9 @@ window.opcHelpContent = {
     title: 'Glossary',
     intro: 'Every internal word the entries use. A dotted underline anywhere in Help is one of these: point at it, or tap it.',
     glossary: [
+      {title: 'Editing in the Manager App', terms: [
+        {term: 'After ---', text: 'Type `---` or three dots (`...`, or `…` if your iPhone converts them) on a line by themselves. Refine cleans only the text after the last such line outside code fences. A selection takes priority; without either, Refine cleans the whole box. The same rule applies when you choose After ---, then Send or Save.'},
+      ]},
       {title: 'Where answers live', terms: [
         {term: 'Anchor Point', also: ['AP', 'Anchor Points', 'handle'], text: 'A Workflowy node with a handle you can cite, `[ap:XXXXXX]`. Results are written into Anchor Points, so a result is found again by its handle. Often written AP.'},
         {term: 'Session Dock', text: 'A Manager Session\'s own place in Workflowy, `Manager-Session-NNN`. Everything that Manager conversation makes lands there: sockets, fork Results, forklift reports, Q&As.'},

@@ -38,7 +38,7 @@ test('standalone defaults/core import publishes one frozen global with no page, 
   assert.deepEqual(f.effects, []);
 });
 
-test('the shared passage rule: a selection, else the whole text; After --- the text after the last --- line outside fences', () => {
+test('the shared passage rule: a selection, else the whole text; After --- the text after the last break line outside fences', () => {
   const { core } = standalone(), plain = obj => JSON.parse(JSON.stringify(obj));
   assert.deepEqual(plain(core.passage('one two three', 4, 7)), { original: 'one two three', usingSelection: true, start: 4, end: 7, transcription: 'two' });
   assert.deepEqual(plain(core.passage('one two', 3, 3)), { original: 'one two', usingSelection: false, start: 0, end: 7, transcription: 'one two' });
@@ -49,6 +49,21 @@ test('the shared passage rule: a selection, else the whole text; After --- the t
   assert.equal(after.transcription, 'first after\n```\n---\n```\nlast after');  // the fenced --- is not a break; blank space stays outside
   assert.equal(text.slice(0, after.start), 'above\n---\n\n');
   assert.equal(core.passage(text, 0, 5, true).transcription, 'above');  // a selection wins over After ---
+
+  for (const marker of ['...', '…', ' \t... \t\r', '\t… \r']) {
+    const before = `above\n${marker}\n`;
+    const dotted = core.passage(before + 'new part  \n', 0, 0, true);
+    assert.equal(dotted.sinceBreak, true, JSON.stringify(marker));
+    assert.equal(dotted.start, before.length);
+    assert.equal(dotted.transcription, 'new part');
+  }
+  const mixed = 'above\n---\nearlier section\n...\nnew part\n~~~\n...\n…\n~~~\ntail';
+  const last = core.passage(mixed, 0, 0, true);
+  assert.equal(last.transcription, 'new part\n~~~\n...\n…\n~~~\ntail');  // last real break wins
+  assert.equal(mixed.slice(0, last.start), 'above\n---\nearlier section\n...\n');
+  assert.equal(core.passage('above\n…\nolder\n---\nnew part', 0, 0, true).transcription, 'new part');
+  const noDotsBreak = 'inline ...\n....\n. . .\n… and more\n```\n...\n…\n```\ntail';
+  assert.equal(core.passage(noDotsBreak, 0, 0, true).transcription, noDotsBreak);
 });
 
 test('standalone assembly preserves exact order, effective parts and the whole transcription; the deprecated protected-terms wrapper is gone', () => {

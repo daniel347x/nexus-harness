@@ -15,7 +15,7 @@
  * and quietly says not kept locally, without blocking Save. A failure or a lost reply keeps the window open with the
  * text and says why, without inventing an unsaved result. Delete note asks once, then saves empty text through that
  * same path; it is offered only for a saved note.
- * Refine cleans the note (the selection, or the whole note; After --- the part after the last --- line) with this
+ * Refine cleans the note (the selection, or the whole note; After --- uses the shared break rule) with this
  * browser's Refine settings and prompts (opcRefineCore) and, as read-only context, for a starred item's note (open's
  * context.item) the item and its own conversation, for a session's note (context.session) that session's whole
  * conversation, with Cancel while it runs and one Undo. RA&S (Refine or After ---, then Save) does both in one tap: the
@@ -629,7 +629,7 @@
   }
 
   // What a Refine starts from, read from the window at the tap: this browser's settings and the passage (opcRefineCore.passage:
-  // the selection, else the whole note; After --- the part after the last --- line), or {refused, error} saying why not.
+  // including the shared break rule for After ---), or {refused, error} saying why not.
   function begin(open, mode) {
     const core = globalThis.opcRefineCore;
     if (!core?.buildRequest || !core.callWithRetry || !core.passage) return { refused: 'Refine is not available on this page; your note is unchanged.', error: true };
@@ -637,10 +637,10 @@
     if (!settings.apiKey) return { refused: 'Refine isn’t set up on this device yet: enter your Refine key in ' + config.setup + '. Your note is unchanged.', error: true };
     const { start: from, end: to } = selection(open), passage = core.passage(open.box.value, from, to, mode === 'break');
     if (!passage.original.trim()) return { refused: 'Nothing to Refine yet.' };
-    if (!passage.transcription.trim()) return { refused: passage.sinceBreak ? 'Nothing after the last ---; your note is unchanged.' : 'The selection is empty; your note is unchanged.' };
+    if (!passage.transcription.trim()) return { refused: passage.sinceBreak ? 'Nothing after the last break line (---, ... or …); your note is unchanged.' : 'The selection is empty; your note is unchanged.' };
     const thinking = core.THINK_LEVELS?.includes(settings.thinking) ? settings.thinking : 'medium';
     keepText(open, { original: passage.original });
-    return { core, settings, thinking, passage, what: passage.sinceBreak ? 'the part after the last ---' : passage.usingSelection ? 'the selection' : 'the whole note' };
+    return { core, settings, thinking, passage, what: passage.sinceBreak ? 'the part after the last break line (---, ... or …)' : passage.usingSelection ? 'the selection' : 'the whole note' };
   }
   const cancelled = () => Object.assign(new Error('Refine canceled.'), { userCanceled: true });
   // One Refine of a begun passage, the window's and a background Refine & Save's alike: the note's context first
@@ -1285,7 +1285,7 @@
     const refineButton = button('Refine', 'opc-note-refine', 'Clean up the selection, or the whole note, with your Refine settings' +
       (noteContext?.item ? ' and, as context, the item this note is about and its own conversation'
         : noteContext?.session ? ' and, as context, this session’s whole conversation' : ' (no conversation context)'));
-    const afterButton = button('After ---', 'opc-note-after', 'Clean up only the part after the last --- line (or the selection)');
+    const afterButton = button('After ---', 'opc-note-after', 'Clean up the selection, else the text after the last break line (---, ... or …), else the whole note');
     const undoButton = button('Undo', 'opc-note-undo', 'Put back the text from before the last Refine (once more brings the refined text back)');
     const cancel = button('Cancel', 'opc-note-cancel', 'Close without saving; unsaved text is dropped');
     const deleteButton = button('Delete note', 'opc-note-delete', 'Delete the saved note after confirmation (saves an empty note)');
@@ -1299,7 +1299,7 @@
     rasMenu.setAttribute('role', 'menu'); rasMenu.setAttribute('aria-label', 'Refine or After ---, then Save'); rasMenu.hidden = true;
     const choice = (label, hint, cls) => { const b = button(label, 'opc-note-ras-choice ' + cls, label + ': ' + hint); b.setAttribute('role', 'menuitem'); b.append(el('small', '', hint)); return b; };
     const rasRefine = choice('Refine, then Save', 'The selection, else the whole note', 'opc-note-ras-refine');
-    const rasBreak = choice('After ---, then Save', 'The text after the last ---, else the whole note', 'opc-note-ras-break');
+    const rasBreak = choice('After ---, then Save', 'The text after the last break line (---, ... or …), else the whole note', 'opc-note-ras-break');
     // With a subject Claude can read, ✍️ in one tap too (writeAndSave): Claude writes the blocks in the background and every one of them
     // is saved as the note, the window closing at once, as RA&B's → Send does for a reply. Full first: the one Dan reaches for.
     const writeThen = !noteContext ? [] : [['full', 'Every block Claude writes, full, becomes the note: no picking'], ['short', 'The same, with short blocks']].map(([mode, hint]) => {

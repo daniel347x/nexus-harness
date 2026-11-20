@@ -137,7 +137,7 @@
   //   id=opc-pane@refinePassage,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one rule for what Refine cleans in a text box, shared by the phone (refinePassage/breakPassage), the desktop (refineSelection/breakSelection) and the Edit Note window: a non-empty selection, else the whole text; afterBreak (After ---) takes the text after the last line that is only --- (outside ``` / ~~~ fences; surrounding blank lines left in place) as a selection-like range, so everything above goes as draft-before context, else the whole text.,
+  //   comment=The one rule for what Refine cleans in a text box, shared by desktop and phone (including session-start boxes), Edit Note and Reply: a non-empty selection wins; otherwise afterBreak (After ---) takes the text after the last line that is only --- or three dots (... or …), outside ``` / ~~~ fences. It leaves surrounding blank lines in place and treats the text above as draft-before context. Without a break it takes the whole text.,
   // ]
   function passage(text, selectionStart, selectionEnd, afterBreak = false) {
     const original = String(text ?? ''), usingSelection = Number.isInteger(selectionStart) && Number.isInteger(selectionEnd) && selectionEnd > selectionStart;
@@ -149,7 +149,7 @@
       const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
       if (fence) { if (mark && mark[0] === fence[0] && mark.length >= fence.length && !line.trim().slice(mark.length)) fence = null; }
       else if (mark) fence = mark;
-      else if (/^[ \t]*---[ \t]*\r?$/.test(line)) at = Math.min(offset + line.length + 1, original.length);
+      else if (/^[ \t]*(?:---|\.{3}|…)[ \t]*\r?$/.test(line)) at = Math.min(offset + line.length + 1, original.length);
       offset += line.length + 1;
     }
     if (at < 0) return whole;

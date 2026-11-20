@@ -2045,7 +2045,7 @@ view → open `http://127.0.0.1:9911` on the other side). He works only in this 
 **✨📤 RA&S** (Refine or After ---, then Send), beside Send, does both for when you will send as soon as Refine
 returns. A click opens a small menu above it with two choices; a click outside, Escape or RA&S again closes it.
 **Refine, then Send** refines exactly as ✨ Refine does (the selection, or everything); **After ---, then Send**
-refines the selection, else only the text after the last line that is just `---` (outside code fences; everything
+refines the selection, else only the text after the last line that is just `---`, `...` or `…` (outside code fences; everything
 above goes as draft-before context), else everything. Either runs at once (⏹ Cancel and +30s in Refine's place),
 and only once Refine has applied its result does the ordinary Send send the whole box, to whatever Send would send it
 to: the Manager selected when it was pressed (*Bound to where it started*, below). A failed or canceled Refine, or text
@@ -2628,7 +2628,7 @@ older overrides; all of it is background only, never cleaned, echoed, moved or m
 selected text is returned and spliced back. With no selection (the whole box) there are no draft blocks and the
 prompt tells the agent the transcription **is** the whole draft; that request layout is otherwise unchanged. Every
 Refine entry point (the button, Alt+R / Alt+Shift+R and both ✨📤 RA&S choices, Ctrl+Alt+Shift+R the first; After ---, then Send's text above the last
-`---` goes as draft-before, as a selection's would) takes this path. Whitespace-only sides are omitted, and
+break line, `---`, `...` or `…`, goes as draft-before, as a selection's would) takes this path. Whitespace-only sides are omitted, and
 **Refine without conversation context** suppresses chat history only, never the draft.
 
 **History choice:** ⚙ → **Refine context** defaults to **Whole conversation**, with no history crop on desktop,
@@ -3014,7 +3014,7 @@ failure or a reply that never arrived do not run it.
 
 **RA&S** (Refine & Save, between Cancel and Save: the main box's Refine & Send for a note, `refineAndSave`) does Refine and
 Save in one tap. Its menu has the main box's two choices: **Refine, then Save** (the selection, else the whole note) and
-**After ---, then Save** (the selection, else the text after the last `---` line, else the whole note). It refines with
+**After ---, then Save** (the selection; else the text after the last `---`, `...` or `…` line; else the whole note). It refines with
 the window's own Refine (below) and saves with the note's own Save, only once Refine has applied its result. **The window
 closes at once**, and the note is refined and saved in the background (`inBackground`). The caller's after-save runs
 only when that operation is acknowledged, so the next note can be started meanwhile: any number of notes at once, each saved to
@@ -3046,7 +3046,7 @@ as ✍️, every block kept, `---` lines between them; a tool call's one block).
 an instruction or his own words); blank means the whole subject. A note without a key, or a device that would not keep its
 text, runs the ordinary ✍️ in the window. ✍️ Short / ✍️ Full themselves are unchanged: wait, see the blocks, pick, Save.
 
-**Refine** in the window cleans the selection, or the whole note; **After ---** only the part after the last `---` line
+**Refine** in the window cleans the selection, or the whole note; **After ---** uses the last `---`, `...` or `…` line when there is no selection
 (the shared passage rule, `opcRefineCore.passage`, also behind the phone's and desktop's own Refine). For a starred (or
 retained) item's note it first reads **the item and its own conversation**, never the current Manager's
 (`/api/item-stars/note-context` above, with this browser's Refine context choice and the one budget; the server cuts a
@@ -3179,7 +3179,7 @@ inside the trusted lift (even if iOS sends no click), without blurring. A focus 
    `buildRequest` with this browser's saved parts and the standard draft wrappers), with `replyContext`'s THE TURN, CHAT AFTER and REPLY MODE
     (an instruction to the block writer, which may also say what he wants to ask; Refine keeps those words). **RA&B** opens four choices:
     **Refine → Short blocks · Refine → Full blocks · After --- → Short blocks · After --- → Full blocks**. Refine cleans the selection,
-    else the whole instruction; After --- cleans the selection, else only after the last `---` outside code fences, else the whole instruction.
+    else the whole instruction; After --- cleans the selection, else only after the last `---`, `...` or `…` line outside code fences, else the whole instruction.
     Once that Refine applies, the complete instruction goes straight to the existing Short or Full writer. Each choice's row ends in
     **→ Send**, the same chain carried on through Send (*RA&B → Send*, below). Each tap chooses every rule; no mode is remembered.
     While it runs the box is the holding box (below), and its Cancel, on the instruction's stub, acts at once,
@@ -3294,7 +3294,7 @@ at once; a refused Send leaves the whole message on its own draft chip with the 
 the page's Send marks one (not every early return does: no selected or ready Manager, an earlier Send still unresolved and the like leave a
 plain chip); if nothing could be staged every pill stays and it says why. A pill still refining also says why on the ↩ chip and the note with Open when the view is closed. **RA&S** opens the main box's two choices:
 **Refine, then Send** (the selection, else the whole response) and **After ---, then Send** (the selection, else after the
-last `---` line outside code fences, else the whole response). The chosen rule refines **every ticked pill** not refined
+last `---`, `...` or `…` line outside code fences, else the whole response). The chosen rule refines **every ticked pill** not refined
 as it stands, in parallel; a selection narrows only the pill in the box, the other pills have none. An unchanged clean
 draft skips Refine. It then sends exactly those pills, by identity and only if each still reads as the chain left it; words typed into another
 pill meanwhile stay for a later Send, and switching and background work stay free. A background result or failure with the view closed lands
@@ -5203,12 +5203,12 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   The same button turns amber **Cancel** while running; no phone inference deadline or message-length cap.
   Completed at xhigh or max, it adds the red thinking reminder under its status line (see *Thinking levels*).
   Incomplete/failed/cancelled output does not replace text, nor does output arriving after an edit.
-- **After ---** refines only the text after the last line that is just `---` (one you typed to mark
-  where the last Refine ended; a `---` inside a ``` or ~~~ code block does not count), sending
+- **After ---** refines only the text after the last line that is just `---` or three dots (`...`,
+  or `…` if your iPhone converts them). A break inside a code fence does not count. It sends
   everything above it as `<draft-before>` context exactly as a selection would; only that block is
   replaced, surrounding blank lines kept. Like a selected tail, it leaves an unhighlighted caret
   at the actual box's end (past any preserved trailing blank space) and scrolls there, keyboard down
-  unless already open. With no `---` it is Refine on the whole box. A selection still wins, the way
+  unless already open. With no break it is Refine on the whole box. A selection still wins, the way
   to clean a block in the middle and keep that replacement selected.
   While the box holds a selection After --- is dimmed (a tap would refine the selection, as Refine
   does); it is never truly disabled, so it can't get stuck. It turns into **Cancel** while its
@@ -5237,7 +5237,7 @@ later press of Send is a genuinely new message. Unreadable journal records are s
   pick one of its two choices in the small menu that opens above the row (like ⋯'s; a tap elsewhere
   or RA&S again closes it), and walk away. **Refine, then Send** refines what Refine would (the
   selection, else the whole box); **After ---, then Send** refines what After --- would (the
-  selection; else the text after the last `---` line; else the whole box). Either runs at once and,
+  selection; else the text after the last `---`, `...` or `…` line; else the whole box). Either runs at once and,
   only once that Refine has applied its result, sends the whole box exactly as Send
   does (the same journal, receipts, reconnect and steer, to the same Manager). Nothing else asks you
   anything. Refine's own checks are the only stops: a failed or cancelled Refine, another chip, or
@@ -5606,7 +5606,7 @@ colours, tool bars (sizes, preview, Copy, live refresh; Readable/Pretty/Raw inpu
 output and a Markdown body with Rendered/Source, sanitizing, a selection deferring a repaint, and Wrap
 scrolling inside the reader, never the page; the recorded Diff first in the opened bar with its line numbers,
 colors, Wrap, layout, shell/pending/none states, Show all and its reader stopped when the bar goes), thinking, ↓ Latest,
-the compact phone text box and growing tablet text box, the action row's real buttons (⋯ → Paste placement and selection, and After --- refining only the text after the last `---` line, included; RA&S has its own suite below), selection
+the compact phone text box and growing tablet text box, the action row's real buttons (⋯ → Paste placement and selection, and After --- refining only the text after the last `---`, `...` or `…` line, included; RA&S has its own suite below), selection
 Refine → journaled Send → exact clear, end-reaching Refine (whole box, selected tail and After --- with trailing blank
 lines) leaving no selection/ring, the caret at the actual end and long text scrolled to the bottom without focus, and
 middle-selection Refine retaining its selection/ring in normal and maximized composers; the red thinking reminder at max and xhigh (none at high or below), Send locked
@@ -5942,7 +5942,7 @@ row whole and thumb-sized with the keyboard down and up, maximized, and at 390×
 thumb-sized, on screen above the row, normal and maximized, moving nothing; closed by a tap outside, Escape, RA&S
 again or ⋯; one menu at a time); Refine alone, its cancelling second tap, After --- and Send alone unchanged; each
 choice applying, then sending exactly once the refined text through the journalled Send (Refine, then Send: the
-selection or the whole box, `---` and all; After ---, then Send: the selection, the text after the last `---`, or
+selection or the whole box, breaks and all; After ---, then Send: the selection, the text after the last `---`, `...` or `…` line, or
 the whole box; the whole box sent), on a Claude and an OpenCode Manager; nothing sent and the text kept, said by an
 error that stays, when Refine fails (either choice), is cancelled (RA&S's own Cancel or the Refine button; RA&S also
 cancelling Refine alone, opening no menu), the draft is edited, another chip is chosen, the box is empty or nothing
@@ -5971,7 +5971,7 @@ The desktop's ✨📤 RA&S is `refine-and-send.test.cjs` (`node --test`, the act
 Send with its menu (opened by a click, closed by a click outside, Escape or RA&S again, a click while a Refine runs
 cancelling it) and following Send's availability, one send of the refined box by either choice (the passage each
 refines, a fenced `---` not counting), the selection refined alone, and nothing sent on a failed or canceled
-Refine, nothing after the last `---`, an edited text or (the one-box page without drafts) a changed target; with drafts a
+Refine, nothing after the last break line (`---`, `...` or `…`), an edited text or (the one-box page without drafts) a changed target; with drafts a
 changed target is `background-refine-origin.test.cjs`'s origin binding.
 `phone-programs-max` runs the same way: the actual `/m` page with the actual Programs page in its frame (three Managers of
 one family, a dozen programs) at 390×844 with the visual viewport smaller than the layout viewport (664 px, as iOS reports

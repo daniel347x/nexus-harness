@@ -108,16 +108,16 @@ test('desktop ↳ RA&S: Refine, then Send starts it only once its Refine applied
   assert.equal(bad.f.el('claude-new-sub-send').disabled, false);
 });
 
-test('desktop: After --- refines only the text after the last --- line; an edit during Refine keeps the edit and parks the result', async () => {
+test('desktop: After --- refines only the text after an iPhone ellipsis line; an edit during Refine keeps the edit and parks the result', async () => {
   const {f, provider} = desktop();
   await f.api.openNewSub();
-  f.el('claude-new-sub-added').value = 'Kept above.\n\n---\n\nraw tail words';
+  f.el('claude-new-sub-added').value = 'Kept above.\n…\nraw tail words';
   const pending = f.api.refineAdded('sub', 'break');
   assert.equal(f.el('claude-new-sub-send').disabled, true);      // its launch waits for its Refine
   assert.equal(f.el('claude-new-sub-after').textContent, 'Cancel');
   await pending;
   assert.match(provider()[0], /raw tail words/);
-  assert.equal(f.el('claude-new-sub-added').value, 'Kept above.\n\n---\n\nCheck the overnight test run.');
+  assert.equal(f.el('claude-new-sub-added').value, 'Kept above.\n…\nCheck the overnight test run.');
   f.el('claude-new-sub-added').value = 'fresh words';
   const run = f.api.refineAdded('sub', 'refine');
   f.el('claude-new-sub-added').value = 'fresh words, and more said meanwhile';

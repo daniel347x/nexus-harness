@@ -3266,7 +3266,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@breakPassage,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The After --- button's passage through the shared rule (opcRefineCore.passage with afterBreak): the text after the last line that is only --- (outside ``` / ~~~ fences; surrounding blank lines left in place) as a selection-like range, so everything above goes as draft-before context. A non-empty selection wins and no --- means the whole box: exactly refinePassage.,
+  //   comment=The After --- button uses the shared rule (opcRefineCore.passage with afterBreak).,
   // ]
   function breakPassage(box) { return opcRefineCore.passage(box.value,box.selectionStart,box.selectionEnd,true); }
   // After --- only looks unavailable while the box holds a selection (aria-disabled, never disabled): a missed iOS
@@ -3405,7 +3405,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const holds=()=>drafts ? omit || originHolds(t,selection) : selection === state.selectionRevision && (omit || sameManagerTarget(t));
     if (chain) chain.origin=t && {...t};
     if (!original.trim()) { stop('Nothing to Refine.'); return 'refused'; }
-    if (!transcription.trim()) { stop(passage.sinceBreak ? 'Nothing after the last ---; text kept.' : 'The selection is empty; text kept.'); return 'refused'; }
+    if (!transcription.trim()) { stop(passage.sinceBreak ? 'Nothing after the last break line (---, ... or …); text kept.' : 'The selection is empty; text kept.'); return 'refused'; }
     if (!omit && !registered(t) && !ocReady(t)) { stop('Choose a validated Manager for Refine; text kept.',true); return 'refused'; }
     if (backendOf(t) === 'opencode' && !noContext() && !ocReady(t)) { stop('This OpenCode Manager is not validated yet; text kept.',true); return 'refused'; }
     resolved=resolved || phoneResolved();
@@ -3475,7 +3475,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (drafts) { drafts.transition(id,{text:next,alt:{text:original,kind:'original'}}); drafts.mark(id,chained ? null : 'refined'); }
       const cache=cacheLine(result.cache); // the provider's actual cache reads/writes, never an estimate
       recordLastRefine(cache,result);
-      say(stated((passage.sinceBreak ? 'Refined the part after the last ---.' : usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : '')+(chained ? ' Sending…' : '')),false,!backupNote);
+      say(stated((passage.sinceBreak ? 'Refined the part after the last break line (---, ... or …).' : usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : '')+(chained ? ' Sending…' : '')),false,!backupNote);
       remindThinking(thinking);
       return 'applied';
     } catch (e) {
@@ -4708,13 +4708,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // Bound to the Manager selected now, as phoneRefine is: selecting another meanwhile neither stops nor retargets it.
     const holds=()=>drafts ? omit || originHolds(t,selection) : selection === state.selectionRevision && (omit || sameManagerTarget(t));
     if (!original.trim()) return stop('Nothing to Refine yet.',chained);
-    if (!transcription.trim()) return stop((passage.sinceBreak ? 'Nothing after the last ---' : 'The selection is empty')+'; your words are kept.');
+    if (!transcription.trim()) return stop((passage.sinceBreak ? 'Nothing after the last break line (---, ... or …)' : 'The selection is empty')+'; your words are kept.');
     if (!omit && !registered(t) && !ocReady(t)) return stop('Refine reads the selected Manager’s conversation as its context: choose a validated Manager, or Refine without conversation context (Refine setup) · your words are kept.');
     if (backendOf(t) === 'opencode' && !omit && !ocReady(t)) return stop('This OpenCode Manager is not validated yet · your words are kept.');
     const resolved=phoneResolved(), p=resolved.provider, apiKey=setting('refine_'+p+'_api_key','').trim(), thinking=resolved.thinking;
     const sub=opcRefineResolver.substitutionNote(resolved), stated=text=>sub ? text+' · '+sub : text;
     if (!apiKey) return stop('Refine needs its key: Chat → Refine setup (under the text box) · your words are kept.');
-    const controller=new AbortController(), what=passage.sinceBreak ? 'the part after the last ---' : usingSelection ? 'the selection' : host.what;
+    const controller=new AbortController(), what=passage.sinceBreak ? 'the part after the last break line (---, ... or …)' : usingSelection ? 'the selection' : host.what;
     addedRuns.set(which,{controller,mode,chained}); renderNewManager();
     try {
       addedSay(which,lead+'Refining '+what+(omit ? ' without conversation context (explicit choice)…' : '… reading this Manager’s context'));

@@ -1,6 +1,6 @@
 // Desktop RA&S through the actual app.js (offline VM; inert provider stream and /api/send): a click on RA&S opens its two
 // choices; Refine, then Send refines the selection or everything, After ---, then Send the selection, else the text after
-// the last --- line, else everything; only an applied result goes on to the ordinary send() of the whole box. The phone's
+// the last break line, else everything; only an applied result goes on to the ordinary send() of the whole box. The phone's
 // RA&S is the refine-and-send browser suite.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -69,15 +69,15 @@ test('a selection is refined alone and the whole box is sent, by either choice',
   }
 });
 
-test('After ---, then Send refines only the text after the last --- line and sends the whole box once', async () => {
+test('After ---, then Send refines only the text after the last break line and sends the whole box once', async () => {
   const f = fixture({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned tail.' }] });
-  f.box.value = 'Part one, done.\n```\n---\n```\n---\n\nraw tail words\n\n';
+  f.box.value = 'Part one, done.\n---\n...\n\nraw tail words\n```\n---\n```\n';
   await press(f, 'break');
   assert.equal(calls(f).length, 1); assert.equal(menuOpen(f), false);
   // Only the tail went as the passage: the fenced --- did not count, and everything above was draft-before context.
   const user = JSON.stringify(calls(f)[0][1]);
   assert.match(user, /raw tail words/); assert.match(user, /Part one, done\./);
-  assert.deepEqual(sends(f).map(body => body.text), ['Part one, done.\n```\n---\n```\n---\n\nCleaned tail.']);  // Send trims, as ever
+  assert.deepEqual(sends(f).map(body => body.text), ['Part one, done.\n---\n...\n\nCleaned tail.']);  // Send trims, as ever
 });
 
 test('After ---, then Send with no --- refines the whole box; Refine, then Send refines the whole box even with one', async () => {
@@ -89,11 +89,11 @@ test('After ---, then Send with no --- refines the whole box; Refine, then Send 
   assert.deepEqual(sends(whole).map(body => body.text), ['Cleaned whole.']);
 });
 
-test('nothing after the last ---: After ---, then Send refuses before any call and sends nothing', async () => {
-  const f = fixture(); f.box.value = 'Above.\n\n---\n\n';
+test('nothing after the last break: After ---, then Send refuses before any call and sends nothing', async () => {
+  const f = fixture(); f.box.value = 'Above.\n\n…\n\n';
   await press(f, 'break');
-  assert.equal(calls(f).length, 0); assert.equal(sends(f).length, 0); assert.equal(f.box.value, 'Above.\n\n---\n\n');
-  assert.equal(statusText(f), 'nothing after the last --- · Refine & Send: nothing sent');
+  assert.equal(calls(f).length, 0); assert.equal(sends(f).length, 0); assert.equal(f.box.value, 'Above.\n\n…\n\n');
+  assert.equal(statusText(f), 'nothing after the last break line (---, ... or …) · Refine & Send: nothing sent');
 });
 
 test('a choice runs nothing while RA&S is unavailable (Send’s hold), and closes the menu', async () => {

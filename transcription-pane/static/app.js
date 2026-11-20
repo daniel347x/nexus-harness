@@ -1355,9 +1355,7 @@ function passageOf(box, afterBreak) {
 }
 // The passage Refine cleans: the box's selection, or the whole box when nothing is selected.
 function refineSelection(box) { return passageOf(box, false); }
-// RA&S's After --- passage, the phone's breakPassage rule (both opcRefineCore.passage): the text after the last line
-// that is only --- (outside ``` / ~~~ fences; surrounding blank lines left in place) as a selection-like range, so
-// everything above goes as draft-before context. A selection wins, and no --- means the whole box: exactly refineSelection.
+// RA&S's After --- uses opcRefineCore.passage with afterBreak, as the phone does.
 function breakSelection(box) { return passageOf(box, true); }
 // @beacon[
 //   id=opc-pane@refineRequest,
@@ -1482,7 +1480,7 @@ async function refine(mode, passage, chainFocus) {
   const box = $('transcript');
   const { full, a, b, usingSel, target, sinceBreak } = chained && passage === 'break' ? breakSelection(box) : refineSelection(box);
   if (!full.trim()) return status('nothing to refine' + unsent, 'err');
-  if (!target.trim()) return status((sinceBreak ? 'nothing after the last ---' : 'the selection is empty') + unsent, 'err');
+  if (!target.trim()) return status((sinceBreak ? 'nothing after the last break line (---, ... or …)' : 'the selection is empty') + unsent, 'err');
   const p = getProvider(), model = getModel(p);
   const apiKey = ensureKey(p);
   if (!apiKey) return;
@@ -1524,7 +1522,7 @@ async function refine(mode, passage, chainFocus) {
     // The one invalid-value policy stated in the outcome: substitutions the resolver made
     // (settings lines only, away from the focus/apply witnesses of this function).
     const substitutions = opcRefineResolver.substitutionNote(refineResolved());
-    status(who() + '✨ refining ' + (sinceBreak ? 'after the last ---' : usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
+    status(who() + '✨ refining ' + (sinceBreak ? 'after the last break line (---, ... or …)' : usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
       + ' · output cap ' + getOutputTokens(p, model) + ' tokens (thinking may share it)'
       + (usingSel ? ' · chat history ' + kb(utf8len(history)) + ' · draft before ' + kb(utf8len(draftBefore)) + ' · after ' + kb(utf8len(draftAfter))
         + (frozen.noContext ? ' · conversation context omitted by explicit choice' : '') :
@@ -2340,7 +2338,7 @@ async function refineAdded(which, mode = 'refine', chained = false) {
     return stop('Refine reads the selected Manager’s conversation as its context: select a Manager, or tick Refine without conversation context · your words are kept.');
   const {full, a, b, usingSel, target, sinceBreak} = passageOf(box, mode === 'break');
   if (!full.trim()) return stop('Nothing to Refine yet.', chained);
-  if (!target.trim()) return stop((sinceBreak ? 'Nothing after the last ---' : 'The selection is empty') + '; your words are kept.');
+  if (!target.trim()) return stop((sinceBreak ? 'Nothing after the last break line (---, ... or …)' : 'The selection is empty') + '; your words are kept.');
   const p = getProvider(), model = getModel(p), apiKey = ensureKey(p);
   const substitutions = opcRefineResolver.substitutionNote(refineResolved());
   const stated = text => substitutions ? text + ' · ' + substitutions : text;
@@ -2349,7 +2347,7 @@ async function refineAdded(which, mode = 'refine', chained = false) {
   const ctrl = new AbortController(), lead = chained ? 'Refine & ' + host.start + ' · ' : '', stopped = chained ? 'Refine & ' + host.start + ' stopped · ' : '';
   ctrl.end = Date.now() + refineDeadlineMs();
   addedRuns.set(which, {ctrl, mode, chained}); renderNewManager();
-  const what = sinceBreak ? 'the part after the last ---' : usingSel ? 'the selection' : host.what;
+  const what = sinceBreak ? 'the part after the last break line (---, ... or …)' : usingSel ? 'the selection' : host.what;
   let outcome = 'failed';
   try {
     newManagerStatus(lead + 'Refining ' + what + '… reading its context');

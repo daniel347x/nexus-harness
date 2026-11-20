@@ -174,22 +174,23 @@
     check('a selection the box lost before the tap is still the passage',calls.length===3&&calls[2].options.user===expected('First line.','','\nSecond line.\nThird line.'));
     calls[2].resolve({text:'First line!'});await sleep(5);
     check('…and only it is replaced',box().value==='First line!\nSecond line.\nThird line.');
-    // ---- After ---: only the part after the last --- line
-    type('Old part, kept.\n---\nnew part um');box().focus();box().setSelectionRange(box().value.length,box().value.length);
+    // ---- After ---: only the part after the last break line
+    const noteBeforeBreak='Old part, kept.\n...\n', refinedNote=noteBeforeBreak+'New part.';
+    type(noteBeforeBreak+'new part um');box().focus();box().setSelectionRange(box().value.length,box().value.length);
     tap($('.opc-note-after'));await sleep(5);
     const after=calls[3]?.options;
-    check('After ---: the part after the last --- line is the passage, everything above goes as draft before',calls.length===4&&after.user===expected('new part um','Old part, kept.\n---\n')&&
-      /after the last ---/.test(status())&&$('.opc-note-after').textContent==='Cancel Refine');
+    check('After ---: the part after the three dots is the passage, everything above goes as draft before',calls.length===4&&after.user===expected('new part um',noteBeforeBreak)&&
+      status().includes('after the last break line (---, ... or …)')&&$('.opc-note-after').textContent==='Cancel Refine');
     calls[3].resolve({text:'New part.'});await sleep(5);
-    check('…and only that part is replaced',box().value==='Old part, kept.\n---\nNew part.');
+    check('…and only that part is replaced',box().value===refinedNote);
     // ---- Cancel while it runs, a failure, and closing mid-Refine
     tap($('.opc-note-refine'));await sleep(5);const cancelled=calls[4];
     tap($('.opc-note-refine'));await sleep(5);
-    check('Cancel Refine stops the call and leaves the note as it was',cancelled.options.signal.aborted&&box().value==='Old part, kept.\n---\nNew part.'&&
+    check('Cancel Refine stops the call and leaves the note as it was',cancelled.options.signal.aborted&&box().value===refinedNote&&
       /Refine cancelled; your note is unchanged/.test(status())&&!box().readOnly&&$('.opc-note-refine').textContent==='Refine');
     tap($('.opc-note-refine'));await sleep(5);calls[5].reject(Object.assign(new Error('HTTP 500'),{status:500}));await sleep(5);
     check('a failed Refine says why and leaves the note as it was',/Refine failed: HTTP 500 · your note is unchanged/.test(status())&&$('.opc-note-status').dataset.error==='true'&&
-      box().value==='Old part, kept.\n---\nNew part.');
+      box().value===refinedNote);
     // The desktop editor's own Refine settings win when the page has them (app.js opcRefineSettings), as Read Aloud uses them.
     globalThis.opcRefineSettings=()=>({provider:'openrouter',model:'anthropic/claude-opus-5.5',apiKey:'or-key',thinking:'low',outputTokens:5000});
     tap($('.opc-note-refine'));await sleep(5);
@@ -198,7 +199,7 @@
     delete globalThis.opcRefineSettings;
     document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(5);
     check('closing mid-Refine stops the call and removes the window; the unsaved text is kept',calls[6].options.signal.aborted&&!editor()&&
-      draftOf('session:test:2')?.text==='Old part, kept.\n---\nNew part.');
+      draftOf('session:test:2')?.text===refinedNote);
     // ---- a starred item's note: the item and its OWN conversation go along (GET /api/item-stars/note-context)
     const realFetch=globalThis.fetch,asked=[],itemKey='item:opencode:ses_note1@msg_7';let reply=null;
     // An abort rejects the read, as a real fetch does.
@@ -309,7 +310,7 @@
       // A note with a subject Claude can read also offers ✍️ in one tap, full first (then save in the background).
       check('a tap on RA&S opens its menu: Refine, then Save · After ---, then Save, then ✍️ Full, then Save · ✍️ Short, then Save '+JSON.stringify(items),
         !$('.opc-note-ras-menu').hidden&&$('.opc-note-ras').getAttribute('aria-expanded')==='true'&&
-        JSON.stringify(items)==='["Refine, then Save / The selection, else the whole note","After ---, then Save / The text after the last ---, else the whole note","✍️ Full, then Save / Every block Claude writes, full, becomes the note: no picking","✍️ Short, then Save / The same, with short blocks"]'&&
+        JSON.stringify(items)==='["Refine, then Save / The selection, else the whole note","After ---, then Save / The text after the last break line (---, ... or …), else the whole note","✍️ Full, then Save / Every block Claude writes, full, becomes the note: no picking","✍️ Short, then Save / The same, with short blocks"]'&&
         [...$('.opc-note-ras-menu').querySelectorAll('.opc-note-ras-write')].map(b=>b.className).join('|')==='opc-note-button opc-note-ras-choice opc-note-ras-write opc-note-ras-write-full|opc-note-button opc-note-ras-choice opc-note-ras-write opc-note-ras-write-short');
       box().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(5);
       check('Escape closes the menu only; the window stays',!!editor()&&$('.opc-note-ras-menu').hidden);

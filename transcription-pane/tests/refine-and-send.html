@@ -232,10 +232,10 @@
       record('…then it sends exactly once, the refined text (no --- : the whole box), through the journalled Send, and the draft clears on its ACK ['+JSON.stringify(post.original)+' · '+status()+']',
         fx.claudePosts.length===posts+1&&post.original==='Dictated, refined.'&&post.submitted==='Dictated, refined.'&&post.executionId===A.executionId&&!error());
       record('…the outcome releases the wake lock, and the button reads RA&S again',fx.locks()===0&&fx.wake.join(',')==='request:screen,release'&&rs().textContent==='RA&S'&&rs().dataset.busy==='false');
-      await edit('Already refined part.\n\n---\n\nnew raw dictation');n=fx.calls.length;await ras('break');c=await held(n+1);
+      await edit('Already refined part.\n…\nnew raw dictation');n=fx.calls.length;await ras('break');c=await held(n+1);
       answer(c,'New dictation, refined.');await until(()=>fx.claudePosts.length===posts+2,'After ---, then Send');await settle();
-      record('After ---, then Send refines only the text after the last --- and sends the whole box ['+JSON.stringify(fx.claudePosts.at(-1).original)+']',
-        c.options.user.includes('new raw dictation')&&fx.claudePosts.at(-1).original==='Already refined part.\n\n---\n\nNew dictation, refined.');
+      record('After ---, then Send refines only the text after the iPhone ellipsis and sends the whole box ['+JSON.stringify(fx.claudePosts.at(-1).original)+']',
+        c.options.user.includes('new raw dictation')&&fx.claudePosts.at(-1).original==='Already refined part.\n…\nNew dictation, refined.');
       await until(()=>box.value==='','the ACK clearing the draft');
       await edit('Keep this. RAW MIDDLE. Keep that.');box.setSelectionRange(11,22);n=fx.calls.length;await ras('break');c=await held(n+1);
       answer(c,'Middle, refined.');await until(()=>fx.claudePosts.length===posts+3,'After ---, then Send with a selection');await settle();
@@ -286,7 +286,7 @@
         status()==='Refine & Send stopped · Nothing to Refine. Nothing sent.'&&fx.locks()===0);
       await edit('Above.\n\n---\n\n');n=fx.calls.length;await ras('break');await settle();await sleep(80);
       record('nothing after the last ---: After ---, then Send refuses before any call, nothing sent ['+status()+']',fx.calls.length===n&&fx.claudePosts.length===posts&&error()&&
-        status()==='Refine & Send stopped · Nothing after the last ---; text kept. Nothing sent.'&&box.value==='Above.\n\n---\n\n');
+        status()==='Refine & Send stopped · Nothing after the last break line (---, ... or …); text kept. Nothing sent.'&&box.value==='Above.\n\n---\n\n');
       await edit('');
     });
 
