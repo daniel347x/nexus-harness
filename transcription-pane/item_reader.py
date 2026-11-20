@@ -4,15 +4,21 @@
 and exact-row reads. Refs and positions are hints. Every returned part is checked
 against the stamped key. A whole read follows the reader's own continuations,
 including parts earlier than a near-end hint, and proves both ends from reader
-evidence or labels the result partial (with a reason) or preview. No page-count
-cap, no timeout, no second cache, no star written here.
+evidence or labels the result partial (with a reason) or preview. The end is a
+later different item key or source exhaustion: a keyless row, or this message's
+own tool row, is not the end. An empty indexing or validating answer is asked
+again, with no count, until the reader returns rows or a terminal status. It is
+not absence and not proof the span ended. No page-count cap, no timeout, no
+second cache, no star written here.
 """
 from __future__ import annotations
 
 import item_keys
 
-# A still-indexing reader is asked again, as locate always has. Two identical
-# indexing answers with no new rows are not growing: that boundary is partial.
+# A still-indexing or still-validating reader is asked again, as locate_item does,
+# with no count. An unchanged sourceProgress is not a stop: the native reader
+# re-checks a grown prefix one chunk per request and reports the same progress
+# until that chunk finishes. Two empty answers are not a boundary.
 _INDEXING = ('indexing', 'validating')
 
 
@@ -117,11 +123,58 @@ def _ingest(page, rows, pages):
 
 
 def _end_by_neighbour(rows, key, matches):
+    """A later row proves the end only when it carries a different item key.
+
+    A keyless row (reasoning, thinking, meta, a still-partial row) and a row
+    whose calls are all keyed under this message (``key/…``) never prove the
+    end. The walk follows the reader past them. Source exhaustion is a separate
+    proof, applied by the caller, not here.
+    """
     last = max(matches)
-    later = [seq for seq in rows if seq > last]
-    if not later:
+    prefix = key + '/'
+    for seq in sorted(seq for seq in rows if seq > last):
+        row = rows[seq]
+        if not isinstance(row, dict) or _carries(row, key):
+            continue
+        star = row.get('star')
+        other = star.get('key') if isinstance(star, dict) else None
+        if isinstance(other, str) and other and other != key and not other.startswith(prefix):
+            return True
+        for call in row.get('calls') or []:
+            if not isinstance(call, dict):
+                continue
+            cstar = call.get('star')
+            other = cstar.get('key') if isinstance(cstar, dict) else None
+            if isinstance(other, str) and other and other != key and not other.startswith(prefix):
+                return True
+    return False
+
+
+def _indexing_hold(page):
+    """An indexing or validating answer with no rows and no forward cursor.
+
+    Not source exhaustion and not an end. The native envelope has no
+    ``rowsAhead``, so ``_rows_exhausted`` would otherwise say the source ended.
+    A page that already names a forward cursor is a continuation, not a hold.
+    """
+    if not isinstance(page, dict) or page.get('status') not in _INDEXING:
         return False
-    return not _carries(rows[min(later)], key)
+    if _page_rows(page):
+        return False
+    return not (page.get('hasMore') and page.get('nextCursor'))
+
+
+def _hold_cursor(page, asked):
+    """The step to ask again after an indexing hold. None means the position read.
+
+    ``indexingContinuation``, else ``deltaCursor`` (the native reader hands back
+    the same cursor), else the cursor this answer was asked with. Repeating it
+    is not a stalled forward cursor. A position read is asked again from the
+    source start, as ``locate_item`` does.
+    """
+    if not isinstance(page, dict):
+        return asked
+    return page.get('indexingContinuation') or page.get('deltaCursor') or asked
 
 
 def _start_proven(rows, key, matches, began_at_source):
@@ -178,24 +231,46 @@ def _walk(key, backend, address, read_page):
 
     Begins at seq 0 so parts earlier than a near-end hint are found by following the reader,
     not by a fixed look-back. Follows every continuation, including a byte-short page's cursor.
+    A keyless row or this message's own tool row does not end the span. An empty indexing or
+    validating answer is asked again — the same cursor, or the position read when there is
+    none — with no count, until rows or a terminal status. That repeat is not a stalled cursor,
+    and an unchanged sourceProgress is not a stop.
     """
     rows, pages = {}, {}
-    seen, reasks = set(), 0
+    seen = set()
     reason = None
+    asked = None
     last = _ask(read_page, backend, address, 0)
     while True:
-        added = _ingest(last, rows, pages)
+        _ingest(last, rows, pages)
         matches = [seq for seq, row in rows.items() if _carries(row, key)]
         if matches and _end_by_neighbour(rows, key, matches):
             break
         if last.get('indexLimit') and not (matches and _end_by_neighbour(rows, key, matches)):
             reason = 'index-limit'
             break
-        step = None if _rows_exhausted(backend, last) and not (last.get('status') in _INDEXING and not matches) else _continue(last)
-        if _rows_exhausted(backend, last) and last.get('status') not in _INDEXING:
+        if _indexing_hold(last):
+            cursor = _hold_cursor(last, asked)
+            epoch = last.get('fileEpoch') if isinstance(last, dict) else None
+            try:
+                if cursor:
+                    last = _ask(read_page, backend, address, None, cursor=cursor, epoch=epoch)
+                else:
+                    last = _ask(read_page, backend, address, 0)
+            except Exception as error:
+                if _relocate(error) and not matches:
+                    raise
+                reason = 'page-failed: ' + str(error)
+                break
+            asked = cursor
+            continue
+        indexing = isinstance(last, dict) and last.get('status') in _INDEXING
+        exhausted = _rows_exhausted(backend, last)
+        step = None if exhausted and not indexing else _continue(last)
+        if exhausted and not indexing:
             step = None
         if step is None:
-            if matches and not _end_by_neighbour(rows, key, matches) and not _rows_exhausted(backend, last):
+            if matches and not _end_by_neighbour(rows, key, matches) and not exhausted:
                 reason = reason or 'unproven-end'
             break
         if step[0] == 'cursor':
@@ -210,11 +285,10 @@ def _walk(key, backend, address, read_page):
                     raise
                 reason = 'page-failed: ' + str(error)
                 break
+            asked = step[1]
             continue
-        reasks += 1
-        if reasks > 1 and added == 0 and not matches:
-            reason = 'indexing'
-            break
+        # Still indexing, with no forward cursor, and the page was not an empty hold
+        # (those already continued). Ask the position again, as locate_item does. No count.
         try:
             last = _ask(read_page, backend, address, 0)
         except Exception as error:
@@ -222,10 +296,16 @@ def _walk(key, backend, address, read_page):
                 raise
             reason = 'page-failed: ' + str(error)
             break
+        asked = None
     return rows, pages, reason, last
 
 
 def _message(key, backend, address, rows, pages, reason, last):
+    """The stamped text rows of one message. Full only when both ends are proved.
+
+    The end is a later different item key, or exhaustion of a terminal page. An
+    indexing or validating page is not that exhaustion. A missing end is partial.
+    """
     matches = sorted(seq for seq, row in rows.items() if (row.get('star') or {}).get('key') == key)
     if not matches:
         return None
@@ -233,7 +313,8 @@ def _message(key, backend, address, rows, pages, reason, last):
     texts = [row['text'] for row in parts if isinstance(row.get('text'), str)]
     oversize = len(texts) != len(parts)
     start_ok = _start_proven(rows, key, matches, True)
-    end_ok = _end_by_neighbour(rows, key, matches) or (_rows_exhausted(backend, last) and not reason)
+    terminal = not (isinstance(last, dict) and last.get('status') in _INDEXING)
+    end_ok = _end_by_neighbour(rows, key, matches) or (_rows_exhausted(backend, last) and not reason and terminal)
     if oversize:
         reason = reason or 'oversize'
     if not start_ok:
@@ -319,7 +400,7 @@ def _read_one(key, call_id, backend, address, read_page, read_snapshot):
 #   id=opc-pane@item_reader.read_item,
 #   slice_labels=opc-pane,opc-conversation,
 #   kind=ast,
-#   comment=Reads one item's whole native span by its stamped key. The hint ref only names where to look first; an expired ref is relocated through the candidate readers (live, then History) before any failure. Both ends are proved from reader evidence or the result is partial with a reason, or preview. Never a neighbour, never a bounded subset labelled full.,
+#   comment=Reads one item's whole native span by its stamped key. The hint ref only names where to look first; an expired ref is relocated through the candidate readers (live, then History) before any failure. The end is a different item key or source exhaustion, never a keyless or own-tool row. Empty indexing or validating answers are asked again with no count until rows or a terminal status. Both ends are proved from reader evidence or the result is partial with a reason, or preview. Never a neighbour, never a fragment labelled full.,
 # ]
 def read_item(key, read_page, *, hint=None, candidates=None, read_snapshot=None):
     """``{itemKey, rows, text, completeness, availability, source}`` for the stamped key.
