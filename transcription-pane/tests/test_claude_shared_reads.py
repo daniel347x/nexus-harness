@@ -428,5 +428,110 @@ class OpenCodeDepartureTests(unittest.TestCase):
             serving.join(2)
 
 
+class DepartedItemCommandTests(unittest.TestCase):
+    """CV-150: a star, a note-context read and a Show locate are commands. A departed viewer does not drop them."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        self.root = Path(tempfile.mkdtemp(prefix='cv150-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(self.root, True))
+        from item_stars import ItemStars
+        self.store = ItemStars(self.root / 'item-favorites', self.root / 'item-favorites.lock')
+        self.reads = []
+
+        class Departed(server.Handler):
+            def log_message(self, *args):
+                pass
+
+            def _history_connected(self):
+                return False
+
+        self.Handler = Departed
+
+    def serve(self, **readers):
+        httpd = ThreadingHTTPServer(('127.0.0.1', 0), self.Handler)
+        httpd.item_stars = self.store
+        for name, reader in readers.items():
+            setattr(httpd, name, reader)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+        return httpd
+
+    def post_star(self, httpd, key, ref):
+        connection = http.client.HTTPConnection('127.0.0.1', httpd.server_address[1], timeout=10)
+        body = json.dumps({'schemaVersion': 1, 'key': key, 'ref': ref, 'starred': True})
+        connection.request('POST', '/api/item-stars', body, {'Content-Type': 'application/json'})
+        response = connection.getresponse()
+        data = response.read()
+        connection.close()
+        return response.status, json.loads(data) if data else None
+
+    def page(self, key, backend):
+        def events(**params):
+            self.reads.append((backend, params))
+            return {'events': [{'seq': 0, 'kind': 'assistant', 'text': 'kept-' + backend, 'star': {'key': key},
+                                'calls': []}],
+                    'hasMore': False, 'rowsAhead': False, 'fileEpoch': 'e', 'status': 'complete'}
+        return events
+
+    def test_departed_first_time_capture_still_saves_for_every_backend(self):
+        import item_keys
+        uuid = '11111111-2222-4333-8444-555555555555'
+        history_key = 'item:opencode:ses_cv150hist01@msg_one'
+        history = type('Archive', (), {})()
+        history.route = lambda path, query, key=history_key: self.page(key, 'history')()
+        def reader_for(key, backend):
+            reader = type('R', (), {})()
+            reader.events = (lambda key, backend: lambda **params: self.page(key, backend)(**params))(key, backend)
+            reader.live_address = lambda *args: None
+            return reader
+        cases = (
+            ('opencode', 'item:opencode:ses_cv150depart@msg_one', item_keys.make_ref('opencode', ['ses_cv150depart'], 0),
+             'opencode_conversation', reader_for('item:opencode:ses_cv150depart@msg_one', 'opencode')),
+            ('claude', 'item:claude:cc-' + uuid + '@msg_one', item_keys.make_ref('claude', ['sess', 'main'], 0),
+             'claude_reader', reader_for('item:claude:cc-' + uuid + '@msg_one', 'claude')),
+            ('history', history_key, item_keys.make_ref('history', ['opencode:ses_cv150hist01'], 0),
+             'history_archive', history),
+        )
+        for backend, key, ref, attr, reader in cases:
+            with self.subTest(backend=backend):
+                self.reads.clear()
+                self.store = __import__('item_stars', fromlist=['ItemStars']).ItemStars(
+                    self.root / backend / 'item-favorites', self.root / backend / 'lock')
+                httpd = self.serve(**{attr: reader})
+                code, data = self.post_star(httpd, key, ref)
+                self.assertEqual(code, 200, data)
+                self.assertIn(key, self.store.all())
+                self.assertTrue(self.reads, 'a departed capture made no read')
+                httpd.shutdown()
+
+    def test_departed_locate_answers_without_a_traceback(self):
+        import item_keys
+        from claude_live import HistoryRequestGone
+        key = 'item:opencode:ses_cv150depart@msg_one'
+
+        class Gone:
+            def events(self, **params):
+                raise HistoryRequestGone()
+
+            def _metadata(self, sid):
+                raise ReaderError(404, 'missing', 'gone')
+
+        httpd = self.serve(opencode_conversation=Gone())
+        connection = http.client.HTTPConnection('127.0.0.1', httpd.server_address[1], timeout=10)
+        query = urlencode({'key': key, 'reader': json.dumps({'backend': 'opencode', 'address': ['ses_cv150depart']})})
+        connection.request('GET', '/api/item-stars/resolve?' + query)
+        response = connection.getresponse()
+        raw = response.read()
+        connection.close()
+        self.assertEqual(response.status, 200, raw)
+        self.assertNotIn(b'Traceback', raw)
+        data = json.loads(raw)
+        self.assertEqual(data.get('status'), 'stale')
+        self.assertIs(data.get('available'), False)
+
+
 if __name__ == '__main__':
     unittest.main()
