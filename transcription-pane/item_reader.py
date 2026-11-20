@@ -1,0 +1,384 @@
+"""The one permanent-key item reader (U15).
+
+``locate_item``, ``read_item`` and ``read_row`` are the only whole-span, relocation
+and exact-row reads. Refs and positions are hints. Every returned part is checked
+against the stamped key. A whole read follows the reader's own continuations,
+including parts earlier than a near-end hint, and proves both ends from reader
+evidence or labels the result partial (with a reason) or preview. No page-count
+cap, no timeout, no second cache, no star written here.
+"""
+from __future__ import annotations
+
+import item_keys
+
+# A still-indexing reader is asked again, as locate always has. Two identical
+# indexing answers with no new rows are not growing: that boundary is partial.
+_INDEXING = ('indexing', 'validating')
+
+
+class ItemReadError(Exception):
+    """The item could not be read. ``status`` ``changed`` means no reader holds the key."""
+
+    def __init__(self, code, status, message):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
+def _partial(reason):
+    return {'status': 'partial', 'reason': reason}
+
+
+def _carries(row, key):
+    if not isinstance(row, dict):
+        return False
+    star = row.get('star')
+    if isinstance(star, dict) and star.get('key') == key:
+        return True
+    return any(isinstance(call, dict) and isinstance(call.get('star'), dict) and call['star'].get('key') == key
+               for call in row.get('calls') or [])
+
+
+def _call_of(row, key):
+    for call in row.get('calls') or []:
+        if isinstance(call, dict) and isinstance(call.get('star'), dict) and call['star'].get('key') == key:
+            return call
+    return None
+
+
+def _page_rows(page):
+    if not isinstance(page, dict):
+        return []
+    return [row for row in [*(page.get('events') or []), *(page.get('eventUpdates') or [])]
+            if isinstance(row, dict) and type(row.get('seq')) is int]
+
+
+def _rows_exhausted(backend, page):
+    """No further rows, by this source's own end facts.
+
+    History's ``rowsAhead`` is always 0, even mid-conversation: only ``hasMore``
+    ends it. Claude's ``hasMore`` includes metadata; ``rowsAhead`` does not.
+    OpenCode's ``rowsAhead`` equals ``hasMore``. A page that names none of these
+    (a one-page test double) is exhausted.
+    """
+    if not isinstance(page, dict):
+        return True
+    if backend == 'history':
+        return not page.get('hasMore')
+    if backend == 'claude':
+        ahead = page.get('rowsAhead')
+        if ahead is False or ahead == 0:
+            return True
+        if ahead is True:
+            return False
+        return not page.get('hasMore') and not page.get('indexingContinuation')
+    if page.get('hasMore') or page.get('rowsAhead'):
+        return False
+    if 'hasMore' in page or 'rowsAhead' in page:
+        return True
+    return not page.get('nextCursor') and not page.get('indexingContinuation')
+
+
+def _continue(page):
+    """The reader's own next step: a continuation cursor, or an indexing re-ask. None when the source has stopped."""
+    if not isinstance(page, dict):
+        return None
+    cursor = page.get('nextCursor') if page.get('hasMore') else None
+    cursor = cursor or page.get('indexingContinuation')
+    if cursor:
+        return ('cursor', cursor, page.get('fileEpoch'))
+    if page.get('status') in _INDEXING:
+        return ('reask', None, page.get('fileEpoch'))
+    return None
+
+
+def _ask(read_page, backend, address, start, cursor=None, epoch=None):
+    if cursor:
+        return read_page(backend, address, None, cursor=cursor, file_epoch=epoch)
+    return read_page(backend, address, 0 if start is None else start)
+
+
+def _relocate(error):
+    """An expired handle, a changed epoch or a missing address: try the next reader. Not a neighbour."""
+    if type(error).__name__ == 'HistoryRequestGone':
+        return True
+    code, status = getattr(error, 'code', None), getattr(error, 'status', None)
+    return code in (404, 409) or status in ('stale', 'stale-epoch', 'changed', 'missing', 'gone')
+
+
+def _ingest(page, rows, pages):
+    added = 0
+    for row in _page_rows(page):
+        seq = row['seq']
+        if seq not in rows:
+            added += 1
+        rows[seq] = row
+        pages[seq] = page
+    return added
+
+
+def _end_by_neighbour(rows, key, matches):
+    last = max(matches)
+    later = [seq for seq in rows if seq > last]
+    if not later:
+        return False
+    return not _carries(rows[min(later)], key)
+
+
+def _start_proven(rows, key, matches, began_at_source):
+    """A different key before the first part, or the source start itself (the walk began at seq 0)."""
+    first = min(matches)
+    earlier = [seq for seq in rows if seq < first]
+    if earlier:
+        return not _carries(rows[max(earlier)], key)
+    return began_at_source
+
+
+# @beacon[
+#   id=opc-pane@item_reader.locate_item,
+#   slice_labels=opc-pane,opc-conversation,
+#   kind=ast,
+#   comment=Finds a stamped key in each candidate reader in order (live, then History): the first page through every continuation, including cold indexing, with no page or time cutoff. Returns each reached reader's address and completeness; a saved position is not a hint and a neighbour is never a hit.,
+# ]
+def locate_item(key, read_page, candidates):
+    """``[{reader, address, seq, fileEpoch, complete, completeness}]`` for candidates in order.
+
+    Stops at the first reader that holds the key. One destination (Show) is a one-element list.
+    ``complete`` is the existing scan flag: an index limit is not proof the item is absent.
+    """
+    item_keys.parse(key)
+    found = []
+    for backend, address in candidates:
+        page = _ask(read_page, backend, address, 0)
+        seen = set()
+        while True:
+            matches = [row['seq'] for row in _page_rows(page) if _carries(row, key)]
+            if matches:
+                found.append({'reader': backend, 'address': list(address), 'seq': min(matches),
+                              'fileEpoch': page.get('fileEpoch'), 'complete': True, 'completeness': 'full'})
+                return found
+            step = _continue(page)
+            if step and step[0] == 'cursor' and step[1] not in seen:
+                seen.add(step[1])
+                page = _ask(read_page, backend, address, None, cursor=step[1], epoch=step[2])
+                continue
+            if step and step[0] == 'reask':
+                page = _ask(read_page, backend, address, 0)
+                continue
+            complete = page.get('status') in (None, 'complete', 'incomplete-tail', 'empty') and not page.get('indexLimit')
+            reason = 'index-limit' if page.get('indexLimit') else ('indexing' if page.get('status') in _INDEXING else None)
+            found.append({'reader': backend, 'address': list(address), 'seq': None,
+                          'fileEpoch': page.get('fileEpoch'), 'complete': bool(complete),
+                          'completeness': _partial(reason) if reason else 'full'})
+            break
+    return found
+
+
+def _walk(key, backend, address, read_page):
+    """Every row of this reader from the source start until the key's span ends, or the source stops.
+
+    Begins at seq 0 so parts earlier than a near-end hint are found by following the reader,
+    not by a fixed look-back. Follows every continuation, including a byte-short page's cursor.
+    """
+    rows, pages = {}, {}
+    seen, reasks = set(), 0
+    reason = None
+    last = _ask(read_page, backend, address, 0)
+    while True:
+        added = _ingest(last, rows, pages)
+        matches = [seq for seq, row in rows.items() if _carries(row, key)]
+        if matches and _end_by_neighbour(rows, key, matches):
+            break
+        if last.get('indexLimit') and not (matches and _end_by_neighbour(rows, key, matches)):
+            reason = 'index-limit'
+            break
+        step = None if _rows_exhausted(backend, last) and not (last.get('status') in _INDEXING and not matches) else _continue(last)
+        if _rows_exhausted(backend, last) and last.get('status') not in _INDEXING:
+            step = None
+        if step is None:
+            if matches and not _end_by_neighbour(rows, key, matches) and not _rows_exhausted(backend, last):
+                reason = reason or 'unproven-end'
+            break
+        if step[0] == 'cursor':
+            if step[1] in seen:
+                reason = reason or 'cursor-stalled'
+                break
+            seen.add(step[1])
+            try:
+                last = _ask(read_page, backend, address, None, cursor=step[1], epoch=step[2])
+            except Exception as error:
+                if _relocate(error) and not matches:
+                    raise
+                reason = 'page-failed: ' + str(error)
+                break
+            continue
+        reasks += 1
+        if reasks > 1 and added == 0 and not matches:
+            reason = 'indexing'
+            break
+        try:
+            last = _ask(read_page, backend, address, 0)
+        except Exception as error:
+            if _relocate(error) and not matches:
+                raise
+            reason = 'page-failed: ' + str(error)
+            break
+    return rows, pages, reason, last
+
+
+def _message(key, backend, address, rows, pages, reason, last):
+    matches = sorted(seq for seq, row in rows.items() if (row.get('star') or {}).get('key') == key)
+    if not matches:
+        return None
+    parts = [rows[seq] for seq in matches]
+    texts = [row['text'] for row in parts if isinstance(row.get('text'), str)]
+    oversize = len(texts) != len(parts)
+    start_ok = _start_proven(rows, key, matches, True)
+    end_ok = _end_by_neighbour(rows, key, matches) or (_rows_exhausted(backend, last) and not reason)
+    if oversize:
+        reason = reason or 'oversize'
+    if not start_ok:
+        reason = reason or 'unproven-start'
+    if not end_ok:
+        reason = reason or 'unproven-end'
+    first = parts[0]
+    completeness = 'full' if reason is None and start_ok and end_ok else _partial(reason or 'unproven-end')
+    availability = 'oversize' if oversize else ('full' if completeness == 'full' else 'partial')
+    return {'itemKey': key, 'kind': 'message', 'rows': parts, 'text': '\n\n'.join(texts),
+            'completeness': completeness, 'availability': availability,
+            'source': {'backend': backend, 'address': list(address), 'seq': first['seq'],
+                       'fileEpoch': (pages.get(first['seq']) or {}).get('fileEpoch')},
+            'role': first.get('kind'), 'time': first.get('time'), 'model': first.get('model'),
+            'effort': first.get('effort'), 'textBytes': sum(row.get('textBytes') or 0 for row in parts),
+            'parts': len(parts)}
+
+
+def _finish_call(key, backend, address, row, page, read_snapshot, message):
+    call = _call_of(row, key)
+    availability, completeness, snapshot = 'preview', 'preview', None
+    if read_snapshot is not None:
+        try:
+            snapshot = read_snapshot(backend, address, page, call)
+        except Exception as error:
+            if getattr(error, 'status', None) == 'body-limit' or getattr(error, 'code', None) == 413:
+                availability, completeness = 'oversize', _partial('oversize')
+                snapshot = None
+            elif _relocate(error):
+                raise
+            else:
+                raise
+        else:
+            if snapshot is None:
+                availability, completeness = 'preview', 'preview'
+            else:
+                availability, completeness = 'full', 'full'
+                if not isinstance(snapshot.get('output'), str) or snapshot.get('inputFinal') is False:
+                    availability, completeness = 'partial', _partial('still-running')
+    text = snapshot.get('input') if isinstance(snapshot, dict) and isinstance(snapshot.get('input'), str) else ''
+    if not text and isinstance(row.get('text'), str):
+        text = row['text']
+    return {'itemKey': key, 'kind': 'call', 'rows': [row], 'text': text, 'call': call, 'page': page,
+            'snapshot': snapshot, 'message': message, 'completeness': completeness, 'availability': availability,
+            'source': {'backend': backend, 'address': list(address), 'seq': row['seq'],
+                       'fileEpoch': page.get('fileEpoch') if isinstance(page, dict) else None}}
+
+
+def _read_one(key, call_id, backend, address, read_page, read_snapshot):
+    if call_id:
+        located = locate_item(key, read_page, [(backend, address)])
+        hit = located[0]
+        if hit['seq'] is None:
+            if hit['completeness'] != 'full':
+                raise ItemReadError(409, hit['completeness']['reason'] if isinstance(hit['completeness'], dict) else 'indexing',
+                                    'that conversation is still being read; the item was not found there yet')
+            return None
+        # The call's own row, not the message span. read_row is the exact-row read.
+        got = read_row(item_keys.make_ref(backend, address, hit['seq']), read_page)
+        row = got.get('row')
+        if row is None or _call_of(row, key) is None:
+            return None
+        return _finish_call(key, backend, address, row, got.get('page') or {}, read_snapshot,
+                            item_keys.parse(key)[1])
+    try:
+        rows, pages, reason, last = _walk(key, backend, address, read_page)
+    except Exception as error:
+        if _relocate(error):
+            raise
+        raise
+    item = _message(key, backend, address, rows, pages, reason, last)
+    if item is None and reason in ('indexing', 'index-limit'):
+        raise ItemReadError(409, reason, 'that conversation is still being read; the item was not found there yet')
+    return item
+
+
+# @beacon[
+#   id=opc-pane@item_reader.read_item,
+#   slice_labels=opc-pane,opc-conversation,
+#   kind=ast,
+#   comment=Reads one item's whole native span by its stamped key. The hint ref only names where to look first; an expired ref is relocated through the candidate readers (live, then History) before any failure. Both ends are proved from reader evidence or the result is partial with a reason, or preview. Never a neighbour, never a bounded subset labelled full.,
+# ]
+def read_item(key, read_page, *, hint=None, candidates=None, read_snapshot=None):
+    """``{itemKey, rows, text, completeness, availability, source}`` for the stamped key.
+
+    ``completeness`` is ``full``, ``preview``, or ``{status: partial, reason}``.
+    ``availability`` stays ``full|partial|preview|oversize`` beside it. ``hint`` is a ref.
+    ``candidates`` are ``(backend, address)`` in relocation order, after the hint's own reader.
+    """
+    session, message, call_id = item_keys.parse(key)
+    order = []
+    if isinstance(hint, str) and hint:
+        backend, address, _seq = item_keys.read_ref(hint)
+        order.append((backend, address))
+    for candidate in candidates or []:
+        backend, address = candidate[0], candidate[1]
+        if (backend, tuple(address)) not in {(b, tuple(a)) for b, a in order}:
+            order.append((backend, address))
+    if not order:
+        raise ItemReadError(400, 'schema', 'an item read needs a ref or a reader')
+    last_error = None
+    for backend, address in order:
+        try:
+            item = _read_one(key, call_id, backend, address, read_page, read_snapshot)
+        except ItemReadError as error:
+            last_error = error
+            # Indexing is not proof the item is absent, so it is not a reason to read a later copy instead.
+            raise
+        except Exception as error:
+            if _relocate(error):
+                last_error = error
+                continue
+            raise
+        if item is not None:
+            return item
+    if isinstance(last_error, ItemReadError):
+        raise last_error
+    raise ItemReadError(409, 'changed',
+                        'that item is no longer where it was; open the conversation and star it again')
+
+
+# @beacon[
+#   id=opc-pane@item_reader.read_row,
+#   slice_labels=opc-pane,opc-conversation,
+#   kind=ast,
+#   comment=Reads one row by its ref and returns that row and its text. A different row at a nearby position is not a substitute. This is the exact Copy, hold and row Read Aloud read; it is not a whole-item span.,
+# ]
+def read_row(ref, read_page):
+    """``{row, text, source}`` for the ref's own seq. ``row`` is None when that seq is not on the page."""
+    backend, address, seq = item_keys.read_ref(ref)
+    page = _ask(read_page, backend, address, seq)
+    for row in _page_rows(page):
+        if row.get('seq') == seq:
+            text = row.get('text') if isinstance(row.get('text'), str) else ''
+            return {'row': row, 'text': text, 'page': page,
+                    'source': {'backend': backend, 'address': list(address), 'seq': seq}}
+    return {'row': None, 'text': '', 'page': page, 'missing': True,
+            'source': {'backend': backend, 'address': list(address), 'seq': seq}}
+
+
+def span(key, backend, address, read_page, hint=None):
+    """``(first, last)`` seq of the key in this reader, or None. The hint is not a window."""
+    try:
+        item = read_item(key, read_page, candidates=[(backend, address)])
+    except ItemReadError:
+        return None
+    seqs = [row['seq'] for row in item.get('rows') or [] if type(row.get('seq')) is int]
+    return (min(seqs), max(seqs)) if seqs else None
