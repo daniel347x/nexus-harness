@@ -93,23 +93,41 @@
   const failed = e => ({ok: false, status: e.status || 0, data: e.data || null, error: e.message || 'unknown error'});
   const classify = e => REJECTED.includes(e.status) ? 'rejected' : 'uncertain';
 
-  // One read lane per kind. At most one GET is in flight and at most one follow-up is waiting: a read-now asked while
-  // a read is in flight is not answered by that earlier GET. A reply adopts only when its ticket is still the newest
-  // and no own write has answered since it started. Anything else is discarded, so a late reply cannot repaint.
+  // One read lane per kind. A read asked while a GET is already in flight is not answered by that earlier GET:
+  // the calls of one turn share one follow-up, launched without waiting for the earlier GET to settle. The earlier
+  // GET stays outstanding (it is not aborted) and is fenced when it lands: it cannot clear the newer read, launch or
+  // settle the newer waiters, mark the kind unavailable, or advance the fence. A reply adopts only when it still owns
+  // the lane, its ticket is still the newest, and no own write has answered since it started. Anything else is
+  // discarded, so a late reply cannot repaint.
   function scheduleRead(lane, {recover = false, fields = null} = {}) {
     if (lane.gone || !lane.canRead()) return Promise.resolve({ok: false, status: lane.gone ? 404 : 0, data: null, error: '', adopted: false});
     let resolve;
     const promise = new Promise(done => { resolve = done; });
     const job = {recover: !!recover, fields: fields || null, resolve};
     if (lane.inflight) {
-      if (!lane.queued) lane.queued = {recover: false, fields: null, waiters: []};
+      const fresh = !lane.queued;
+      if (fresh) lane.queued = {recover: false, fields: null, waiters: []};
       lane.queued.waiters.push(resolve);
       if (job.recover) { lane.queued.recover = true; lane.queued.fields = job.fields; }
       else if (job.fields && !lane.queued.recover) lane.queued.fields = job.fields;
+      // After this turn, so a synchronous burst shares the one follow-up, and without waiting for the GET in flight.
+      if (fresh) Promise.resolve().then(() => launchFollowUp(lane));
       return promise;
     }
     launchRead(lane, job);
     return promise;
+  }
+  function launchFollowUp(lane) {
+    const queued = lane.queued;
+    if (!queued) return;
+    lane.queued = null;
+    if (lane.gone || !lane.canRead()) {
+      const missed = {ok: false, status: lane.gone ? 404 : 0, data: null, error: '', adopted: false};
+      for (const wait of queued.waiters) wait(missed);
+      return;
+    }
+    // Replaces lane.inflight. The GET already in flight is superseded, not aborted, and stays outstanding.
+    launchRead(lane, {recover: queued.recover, fields: queued.fields, resolve: ok => { for (const wait of queued.waiters) wait(ok); }});
   }
   function launchRead(lane, job) {
     job.seq = ++lane.readSeq;
@@ -123,10 +141,12 @@
       error => finishRead(lane, job, {ok: false, error}));
   }
   function finishRead(lane, job, result) {
-    if (lane.inflight === job) lane.inflight = null;
-    const queued = lane.queued;
-    lane.queued = null;
-    const current = job.seq >= lane.adoptedSeq && job.seen === lane.writes && job.gen === lane.generation && job.scope === lane.scope();
+    const ownsLane = lane.inflight === job;
+    if (ownsLane) lane.inflight = null;
+    // A superseded GET must not take the newer read's follow-up or clear its inflight.
+    const queued = ownsLane ? lane.queued : null;
+    if (ownsLane) lane.queued = null;
+    const current = ownsLane && job.seq >= lane.adoptedSeq && job.seen === lane.writes && job.gen === lane.generation && job.scope === lane.scope();
     let adopted = false;
     if (current && result.ok) {
       lane.adoptedSeq = job.seq;
@@ -209,7 +229,7 @@
   //   id=opc-pane@opcMarks.openKind,
   //   slice_labels=opc-pane,opc-marks,opc-rounds,
   //   kind=ast,
-  //   comment=The one ordered marks core for both client forms. One coalesced refresh per kind adopts only a reply that is still the newest and still belongs to the watched generation; a late reply cannot repaint over a newer one. A failed read keeps the last good document and sets unavailable, quietly; only a 404 makes the kind gone. A keyed reply that carries no list leaves status, entries and the order fence alone, so a list read already in flight is still adopted. recoverRead asks for an uncached read so a same-size restore is visible. Writes stay usable unless the kind is gone. Operations keep their captured owner, chunks and previous values through watch changes.,
+  //   comment=The one ordered marks core for both client forms. A read asked while a GET is in flight settles from one follow-up shared by that turn's calls and launched without waiting for the earlier GET; a superseded GET stays outstanding and cannot repaint, clear the newer read, settle its waiters, mark the kind unavailable, or advance the fence. A reply adopts only when it still owns the lane and is still the newest under the order fence and the watched generation; a late reply cannot repaint over a newer one. A failed read keeps the last good document and sets unavailable, quietly; only a 404 makes the kind gone. A keyed reply that carries no list leaves status, entries and the order fence alone, so a list read already in flight is still adopted. recoverRead asks for an uncached read so a same-size restore is visible. Writes stay usable unless the kind is gone. Operations keep their captured owner, chunks and previous values through watch changes.,
   // ]
   function openKind(name, spec) {
     const sharded = spec.shape === 'sharded';

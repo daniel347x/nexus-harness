@@ -738,7 +738,11 @@ test('U17 coalescing: a burst of read-now calls while a read is in flight starts
     const again=[];
     for(let i=0;i<5;i++)again.push(api.refresh());
     await tick();
-    assert.equal(fake.requests.length,before,'five read-now calls coalesce; none is answered by the GET that started before them');
+    assert.equal(fake.requests.length,before+1,'five read-now calls share one follow-up GET, started without waiting for the earlier GET');
+    let answered=0;
+    for(const p of again)p.then(()=>{answered++;});
+    await tick();
+    assert.equal(answered,0,'no caller is answered by the GET that started before them');
     await fake.drainNewest();
     await Promise.all(again);
     assert.equal(fake.requests.filter(r=>r.method==='GET').length,2,'exactly one follow-up GET started after the calls');
