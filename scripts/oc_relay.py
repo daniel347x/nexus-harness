@@ -116,10 +116,10 @@ def prompt_sha256(note: str) -> str:
 #   id=oc-relay@parse_piece_block,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Parses the locked piece plan with safe YAML and validates expectations and the after graph.,
+#   comment=Parses the piece plan with safe YAML and validates the optional check field, expectations and dependency graph.,
 # ]
 def parse_piece_block(note: str) -> dict:
-    """Read §6.1, including typed expectations and the acyclic after graph."""
+    """Read the piece block, defaulting check to null and validating the after graph."""
     block, _ = yaml_form(note, "pieces")
     keys(block, ("pieces", "series"), "Piece block")
     pieces, series = block["pieces"], block["series"]
@@ -136,6 +136,7 @@ def parse_piece_block(note: str) -> dict:
         require(piece["route"] is None if piece["risk"] == "low"
                 else piece["route"] in ("decide", "tests-first", "frontier"),
                 f"{pid}: invalid route for its risk")
+        require(piece.setdefault("check", None) in (None, "after"), f"{pid}.check must be null or after")
         for field in ("after", "touches", "tests"):
             strings(piece[field], f"{pid}.{field}")
         keys(piece["size"], ("calls", "land_by"), f"{pid}.size")
@@ -329,6 +330,8 @@ def validate_claims(addendum: dict, header: dict, pieces: list[dict], done: set[
         claimed.add(opened)
     require(claimed <= set(header["pieces"]), "Claim only your header's pieces")
     require(claimed <= ids, "A claim names an unknown piece")
+    finished = addendum["pieces_done"]
+    require(finished == header["pieces"][:len(finished)], "pieces_done must be a prefix of the header's pieces")
     require(addendum["step_up"] == "none" or addendum["step_up"] in ids,
             "step_up must name a planned piece")
     require(addendum["landing"] != "done" or ids <= done | set(addendum["pieces_done"]),
@@ -343,58 +346,60 @@ def piece_role(piece: dict, pending: dict[str, str]) -> str:
 
 def depends_on(pid: str, blocked: set[str], pieces: list[dict]) -> bool:
     by_id = {p["id"]: p for p in pieces}
-    return pid in blocked or any(depends_on(dep, blocked, pieces) for dep in by_id[pid]["after"])
+
+    def reaches(piece_id):
+        return piece_id in blocked or any(reaches(dep) for dep in by_id[piece_id]["after"])
+
+    return reaches(pid)
+
+
+def prerequisites_met(pid: str, done: set[str], pieces: list[dict]) -> bool:
+    planned = {p["id"] for p in pieces}
+    return pid in planned and not depends_on(pid, planned - done - {pid}, pieces)
 
 
 # @beacon[
 #   id=oc-relay@next_seat,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Selects the exact next seat and piece run with ready hand-ups frontier boundaries and transitive independent-work diversion.,
+#   comment=Selects a run with ready transitive prerequisites, ending at a planned check and keeping each repair in its own run.,
 # ]
 def next_seat(pieces: list[dict], done: set[str], *, previous: dict | None = None,
               addendum: dict | None = None, pending: dict[str, str] | None = None,
-              step_up_available: bool = True) -> dict | None:
-    """The locked piece run, ready hand-ups and no-seat diversion, without I/O."""
+              step_up_available: bool = True, reopened=()) -> dict | None:
+    """Select a prerequisite-ready run, with each reopened piece alone on its seat."""
     pending = dict(pending or {})
     undone = [p for p in pieces if p["id"] not in done]
     if not undone:
         return None
-    by_id = {p["id"]: p for p in pieces}
-    if previous and addendum and previous.get("step_up") and addendum["landing"] == "continues":
+    continuing = addendum and addendum["landing"] == "continues"
+    if previous and previous.get("step_up") and continuing:
         pid = previous["step_up"]["piece"]
-        if pid not in done:
-            return {"role": "step-up implementer", "pieces": [pid], "step_up": previous["step_up"]}
-    ready = [pid for pid in pending if pid not in done and set(by_id[pid]["after"]) <= done]
-    if ready and step_up_available:
-        pid = ready[0]
-        return {"role": "step-up implementer", "pieces": [pid], "step_up": {"piece": pid, "reason": pending[pid]}}
-    start = None
-    if addendum and addendum["landing"] == "continues":
-        start = open_piece(addendum["piece_open"], pieces)
-    candidates = [p for p in undone if not depends_on(p["id"], set(pending), pieces)] if not step_up_available else undone
-    if not candidates:
+        if pid not in done and prerequisites_met(pid, done, pieces):
+            return {"role": "step-up implementer", "pieces": [pid],
+                    "step_up": {"piece": pid, "reason": pending.get(pid, previous["step_up"]["reason"])}}
+    if step_up_available:
+        for pid, reason in pending.items():
+            if pid not in done and prerequisites_met(pid, done, pieces):
+                return {"role": "step-up implementer", "pieces": [pid], "step_up": {"piece": pid, "reason": reason}}
+    blocked = set(pending) - done
+    sequence = (undone if step_up_available else
+                [p for p in undone if not depends_on(p["id"], blocked, pieces)])
+    ready = [p for p in sequence if prerequisites_met(p["id"], done, pieces)]
+    if not ready:
         return {"role": "step-up implementer", "pieces": [], "step_up": None}
-    first = by_id[start] if start and any(p["id"] == start for p in candidates) else candidates[0]
+    start = open_piece(addendum["piece_open"], pieces) if continuing else None
+    first = next((p for p in ready if p["id"] == start), ready[0])
     role = piece_role(first, pending)
-    if role == "step-up implementer":
-        if set(first["after"]) <= done:
-            return {"role": role, "pieces": [first["id"]],
-                    "step_up": {"piece": first["id"], "reason": pending[first["id"]]}}
-        # A pending piece whose prerequisites are later in plan order is still
-        # a seat boundary, not permission to start the stronger seat early.
-        candidates = [p for p in undone if not depends_on(p["id"], set(pending), pieces)]
-        if not candidates:
-            return {"role": "step-up implementer", "pieces": [], "step_up": None}
-        first = candidates[0]
-        role = piece_role(first, pending)
     run = []
-    sequence = candidates if not step_up_available else undone
-    begin = sequence.index(first)
-    for piece in sequence[begin:]:
-        if piece_role(piece, pending) != role or depends_on(piece["id"], set(pending) - done, pieces):
+    for piece in sequence[sequence.index(first):]:
+        pid = piece["id"]
+        if (run and pid in reopened or piece_role(piece, pending) != role
+                or not prerequisites_met(pid, done | set(run), pieces)):
             break
-        run.append(piece["id"])
+        run.append(pid)
+        if piece.get("check") == "after" or pid in reopened:
+            break
     return {"role": role, "pieces": run, "step_up": None}
 
 
@@ -1846,12 +1851,18 @@ def validate_start(args, runtime: Runtime) -> dict:
     require(h["program"] == args.program, "The first leg header names a different program")
     _, prompt = runtime.read(h["standing_prompt"]["ap"])
     parsed = parse_piece_block(prompt)
+    pieces = parsed["pieces"]
+    for piece in pieces:
+        if piece["check"] == "after":
+            pid = piece["id"]
+            require(any(p["id"] != pid and depends_on(p["id"], {pid}, pieces) for p in pieces),
+                    f"{pid}: check: after needs a dependant in this series")
     standing_lines(prompt)
     digest = prompt_sha256(prompt)
     if digest != h["standing_prompt"]["sha256"]:
         print(f"Standing prompt sha256: {digest}", flush=True)
         raise FormError("The first header's standing prompt sha256 differs")
-    selected = next_seat(parsed["pieces"], set())
+    selected = next_seat(pieces, set())
     require(h["pieces"] == selected["pieces"] and h["role"] == selected["role"],
             "The first header's pieces and role must equal the next-seat run")
     cast = cast_from_args(args)
@@ -2586,10 +2597,10 @@ def defer_step_up(store: SeriesStore, leg: dict) -> None:
 #   id=oc-relay@prepare_next,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Closes a completed series or prepares its exact next piece run with stronger continuations pending hand-ups and independent no-seat diversion.,
+#   comment=Closes a completed series or prepares a prerequisite-ready run, with no run past a planned check or repair.,
 # ]
 def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
-    """Close the series or extend its one next-socket owner without a cheap redo."""
+    """Close the series or prepare a run whose transitive prerequisites are ready."""
     state = store.read()
     if state["cancel_requested"]:
         return finish(store, runtime, "cancelled", "The running leg's landing was processed; no further start")
@@ -2603,16 +2614,17 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
         return close_series(store, runtime)
     available = bool(state["cast"]["step_up"]) and not state.get("step_up_unavailable")
     request = (previous.get("evaluation") or {}).get("step_up")
-    if request and request["piece"] not in state["done"] and available:
+    pieces, done = state["plan"]["pieces"], set(state["done"])
+    reopened = state.get("reopened", {})
+    if request and request["piece"] not in done and available and prerequisites_met(request["piece"], done, pieces):
         selected = {"role": "step-up implementer", "pieces": [request["piece"]], "step_up": request}
     else:
-        selected = next_seat(state["plan"]["pieces"], set(state["done"]), previous=previous["header"],
-                             addendum=value, pending=state["pending"], step_up_available=available)
+        selected = next_seat(pieces, done, previous=previous["header"], addendum=value, pending=state["pending"],
+                             step_up_available=available, reopened=reopened)
     if selected["role"] == "step-up implementer" and not available:
         # A stronger-seat continuation may not go down; only independent pieces
         # are diverted, and the original piece remains in pending.
-        selected = next_seat(state["plan"]["pieces"], set(state["done"]),
-                             pending=state["pending"], step_up_available=False)
+        selected = next_seat(pieces, done, pending=state["pending"], step_up_available=False, reopened=reopened)
     if not selected["pieces"]:
         return finish(store, runtime, "step_up_wait", "Independent pieces are done; the handed-up work needs a step-up seat")
     h = {**state["legs"][0]["header"], **selected, "standing_prompt": state["standing_prompt"],

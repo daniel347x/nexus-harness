@@ -9,8 +9,9 @@ import yaml
 import oc_relay as R
 
 
-def piece(pid="P1", *, risk="low", route=None, after=()):
-    return {"id": pid, "risk": risk, "route": route, "after": list(after), "touches": ["scripts/*.py", "src/x.py:work"],
+def piece(pid="P1", *, risk="low", route=None, after=(), check=None):
+    return {"id": pid, "risk": risk, "route": route, "after": list(after), "check": check,
+            "touches": ["scripts/*.py", "src/x.py:work"],
             "tests": ["scripts/test_x.py::test_a"], "size": {"calls": 60, "land_by": 250000},
             "done_when": [{"id": pid + ".1", "kind": "test",
                            "run": "bash scripts/run_tests.sh scripts/test_x.py", "expect": {"exit": 0}}]}
@@ -61,6 +62,7 @@ def test_piece_block_parses_all_expect_forms_and_keeps_globs_and_symbol_hints():
     lambda p: p["pieces"][0]["done_when"][0].update(expect={"exit": "zero"}),
     lambda p: p["pieces"][0]["done_when"][0].update(expect={"missing": 0}),
     lambda p: p["pieces"][0].update(after=["P99"]),
+    lambda p: p["pieces"][0].update(check="before"),
     lambda p: p["series"].update(push="maybe"),
 ])
 def test_piece_block_rejects_invalid_forms(mutate):
@@ -73,6 +75,12 @@ def test_piece_block_rejects_invalid_forms(mutate):
 def test_after_cycle_is_refused():
     with pytest.raises(R.FormError, match="cycle"):
         R.parse_piece_block(fenced(plan(piece(after=["P2"]), piece("P2", after=["P1"]))))
+
+
+def test_c4_check_defaults_to_null_and_accepts_after():
+    value = plan(piece(), piece("P2", after=["P1"], check="after"))
+    value["pieces"][0].pop("check")
+    assert [p["check"] for p in R.parse_piece_block(fenced(value))["pieces"]] == [None, "after"]
 
 
 def test_standing_line_ids_and_binding_marks_ignore_yaml():
@@ -166,6 +174,46 @@ def test_l2_claims_done_missing_frontier_claim_and_unknown_ids(value, allowed, d
     pieces = [piece(), piece("P2", risk="high", route="frontier")]
     with pytest.raises(R.FormError, match=match):
         R.validate_claims(value, header(pieces=allowed), pieces, done)
+
+
+@pytest.mark.parametrize("claimed", [["P2"], ["P2", "P1"], ["P1", "P1"]])
+def test_c4_l2_requires_a_prefix_not_just_a_subset(claimed):
+    with pytest.raises(R.FormError, match="pieces_done must be a prefix"):
+        R.validate_claims(addendum(pieces_done=claimed), header(pieces=["P1", "P2"]), [piece(), piece("P2")], set())
+
+
+def test_c4_continues_and_handups_cannot_jump_a_transitively_reopened_producer():
+    pieces = [piece(), piece("P2", after=["P1"]), piece("P3", after=["P2"])]
+    continued = addendum(landing="continues", pieces_done=[], piece_open="P3: halfway")
+    previous = header(role="step-up implementer", pieces=["P3"], step_up={"piece": "P3", "reason": "Seam"})
+    opts = {"pending": {"P3": "Seam"}, "reopened": {"P1"}}
+    for extras in ({}, {"addendum": continued}, {"addendum": continued, "previous": previous}):
+        selected = R.next_seat(pieces, {"P2"}, **opts, **extras)
+        assert selected == {"role": "step-down implementer", "pieces": ["P1"], "step_up": None}
+    assert R.next_seat(pieces, {"P1", "P2"}, **opts)["pieces"] == ["P3"]
+
+
+def test_c4_a_run_does_not_extend_into_a_consumer_with_an_undone_ancestor():
+    pieces = [piece(), piece("P2", after=["P1"]), piece("P4"), piece("P3", after=["P2"])]
+    continued = addendum(landing="continues", pieces_done=[], piece_open="P4: halfway")
+    assert R.next_seat(pieces, {"P2"}, addendum=continued, reopened={"P1"})["pieces"] == ["P4"]
+    assert R.next_seat(pieces, {"P1", "P2"}, addendum=continued)["pieces"] == ["P4", "P3"]
+    # A valid plan with a forward dependency starts at its first ready piece, not at its first row.
+    assert R.next_seat([pieces[-1], *pieces[:-1]], {"P2"})["pieces"] == ["P1", "P4"]
+
+
+def test_c4_a_run_ends_after_a_planned_check_or_a_reopened_piece():
+    pieces = [piece(check="after"), piece("P2", after=["P1"])]
+    assert R.next_seat(pieces, set())["pieces"] == ["P1"]
+    pieces[0]["check"] = None
+    assert R.next_seat(pieces, set())["pieces"] == ["P1", "P2"]
+    assert R.next_seat(pieces, set(), reopened={"P1"})["pieces"] == ["P1"]
+
+
+def test_c4_a_same_seat_independent_piece_does_not_share_a_repair_run():
+    pieces = [piece(), piece("P2"), piece("P3", after=["P2"])]
+    assert R.next_seat(pieces, set(), reopened={"P2"})["pieces"] == ["P1"]
+    assert R.next_seat(pieces, {"P1"}, reopened={"P2"})["pieces"] == ["P2"]
 
 
 def test_next_seat_run_stops_at_both_seat_boundaries_and_continues_the_open_piece():
@@ -622,6 +670,22 @@ def fake_prescreen(state, runtime, **kw):
 def start_args(*flags):
     return R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
                                  "--agent", "cheap-one,cheap-two", "--round", "--foreground", *flags])
+
+
+def test_c4_start_refuses_a_first_header_that_runs_past_a_planned_check(process_fixture):
+    runtime = FakeRuntime([piece(check="after"), piece("P2", after=["P1"])])
+    state = R.validate_start(start_args(), runtime)
+    assert state["legs"][0]["header"]["pieces"] == ["P1"]
+    h = {**state["legs"][0]["header"], "pieces": ["P1", "P2"]}
+    runtime.notes["[ap:FIRSTL]"] = R.leg_note(h, [])
+    with pytest.raises(R.FormError, match="first header's pieces and role"):
+        R.validate_start(start_args(), runtime)
+
+
+def test_c4_start_refuses_a_check_without_a_dependant(process_fixture):
+    runtime = FakeRuntime([piece(check="after"), piece("P2")])
+    with pytest.raises(R.FormError, match="P1: check: after needs a dependant"):
+        R.validate_start(start_args(), runtime)
 
 
 def test_owner_two_legs_one_at_a_time_and_report_has_no_invented_measurements(process_fixture):
