@@ -3828,7 +3828,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._conversation_binding,
     #   slice_labels=opc-conversation,opc-pane,
     #   kind=ast,
-    #   comment=GET /api/conversation/binding: one exact read-only identity to binding, behind the /m origin guard. Host by execution id, native by live_address, OpenCode by ses_ id, History by HistoryArchive.sessions(keys=). No sidebar list, no process wake, no Send validation. Unknown role is not Manager; program only as a known program:CORE.,
+    #   comment=GET /api/conversation/binding: one exact read-only identity to binding, behind the /m origin guard. Host and native take a Claude key; OpenCode takes an opencode:ses_ key; History takes either archived key kind and reads HistoryArchive.sessions(keys=). No sidebar list, no process wake, no Send validation. A projection never cross-addresses the other backend. Unknown role is not Manager; program only as a known program:CORE.,
     # ]
     def _conversation_binding(self, query):
         try:
@@ -3850,7 +3850,7 @@ class Handler(BaseHTTPRequestHandler):
             if projection not in ('host', 'native', 'opencode', 'history'):
                 raise ReaderError(400, 'schema', 'projection must be host, native, opencode or history')
             identity = self._binding_identity(session)
-            if identity is None or (projection == 'opencode') != (identity['kind'] == 'opencode') or \
+            if identity is None or (projection == 'opencode' and identity['kind'] != 'opencode') or \
                     (projection in ('host', 'native') and identity['kind'] != 'claude'):
                 raise ReaderError(400, 'schema', 'projection does not match that session key')
             if projection == 'history':
