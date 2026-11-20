@@ -905,3 +905,71 @@ test('U17 MN5 deterministic schedule: two writers reply, then the older refresh 
   assert.equal(saved.get(VIEW).note,'B','server order of the two writers sticks; the older refresh does not repaint A');
   assert.deepEqual(fake.requests.filter(r=>r.method==='POST').slice(-2).map(r=>r.body.set[VIEW].note),['A','B']);
 });
+
+// W2: a keyed versions reply carries no list. It must not flip the kind to unavailable or fence out a newer list GET
+// already in flight. Red at e062d749: status unavailable, previous note kept, quiet line shown.
+async function versionsLookup(name,entity){
+  let release;const held=new Promise(done=>{release=done;});
+  let phase='old';
+  const fetch=async(url)=>{
+    const u=new URL(url,'http://pane.test');
+    const reply=(code,data)=>({ok:code<400,status:code,text:async()=>JSON.stringify(data)});
+    if(u.searchParams.has('versions'))return reply(200,{schemaVersion:1,kind:name,entityKey:entity,current:'Newer note',snapshotRevision:'r2',versions:[{id:'v2',text:'Newer note'}],versionCount:1});
+    if(phase==='old')return reply(200,{schemaVersion:1,kind:name,revision:'r1',entries:{[entity]:{note:'Previous note'}}});
+    const shot={schemaVersion:1,kind:name,revision:'r2',entries:{[entity]:{note:'Newer note'}}};
+    await held;return reply(200,shot);
+  };
+  const {marks,ctx}=load({fetch});
+  const notes=[];
+  ctx.document.body.append=node=>{notes.push(node);};
+  ctx.document.createElement=()=>({dataset:{},setAttribute(){},hidden:true,style:{},className:'',textContent:''});
+  const api=marks.kind(name);
+  await settle();
+  assert.equal(api.get(entity).note,'Previous note',name);
+  assert.equal(api.status(),'ok',name);
+  phase='newer';
+  const pending=api.refresh();
+  await tick();
+  const versions=await api.lookup({key:entity,versions:'1'});
+  assert.equal(versions.ok,true,name);
+  assert.equal(versions.status,200,name);
+  assert.equal(versions.error,'',name);
+  assert.equal(versions.data.current,'Newer note',name);
+  release();
+  await pending;
+  const banner=notes.find(node=>node.className==='opc-marks-quiet');
+  assert.equal(api.status(),'ok',name+' status stays ok');
+  assert.equal(api.available,true,name);
+  assert.equal(api.get(entity).note,'Newer note',name+' adopts the newer list');
+  assert.notEqual(banner?.textContent,'Marks unavailable — showing the last list',name+' versions open is not a failed list');
+}
+test('U17 a versions lookup leaves session-notes status and adopts the newer list already in flight',()=>versionsLookup('session-notes',SKEY));
+test('U17 a versions lookup leaves view-saved status and adopts the newer list already in flight',()=>versionsLookup('view-saved',VIEW));
+
+test('U17 a keyed versions 404 does not make the kind gone and a list lookup is still adopted',async()=>{
+  let mode='list';
+  const fetch=async url=>{
+    const u=new URL(url,'http://pane.test');
+    const reply=(code,data)=>({ok:code<400,status:code,text:async()=>JSON.stringify(data)});
+    if(u.searchParams.has('versions'))return reply(404,{schemaVersion:1,status:'missing',error:'no such note'});
+    if(mode==='one')return reply(200,{schemaVersion:1,kind:'view-roots',revision:'r9',limit:30,limits:[30],notedMax:null,entries:{[VIEW]:{note:'opened',count:1}},opened:{key:'node:ap:ROOT01',entries:[{id:1,handle:'[ap:ROOT01]'}],cursor:0}});
+    return reply(200,{schemaVersion:1,kind:'session-notes',revision:'r1',entries:{[SKEY]:{note:'kept'}}});
+  };
+  const {marks}=load({fetch}),notes=marks.kind('session-notes');
+  await settle();
+  assert.equal(notes.get(SKEY).note,'kept');
+  const missing=await notes.lookup({key:SKEY,versions:'1'});
+  assert.equal(missing.ok,false);
+  assert.equal(missing.status,404);
+  assert.equal(notes.gone(),false,'a keyed 404 is a missing note, not a missing kind');
+  assert.equal(notes.status(),'ok');
+  assert.equal(notes.get(SKEY).note,'kept');
+  mode='one';
+  const roots=marks.kind('view-roots');
+  await settle();
+  const one=await roots.lookup({key:'node:ap:ROOT01'});
+  assert.equal(one.ok,true);
+  assert.equal(one.data.opened.key,'node:ap:ROOT01');
+  assert.equal(roots.get(VIEW).note,'opened','a lookup that carries the list is still adopted');
+  assert.equal(roots.status(),'ok');
+});
