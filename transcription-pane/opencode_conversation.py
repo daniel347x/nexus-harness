@@ -22,6 +22,7 @@ from urllib.parse import quote, urlencode
 
 import conversation_rows
 import item_keys
+from claude_live import HistoryRequestGone, _OperationState, shared_history_read
 from opencode_programs import SESSION_ID, Unavailable, default_request
 from tool_diff import opencode_diff
 
@@ -514,7 +515,7 @@ def topology_same(old, messages, rows):
 #   id=opc-pane@OpenCodeConversation,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Authenticated GET-only conversation reader with exact wire snapshots, tail revalidation and reader-owned Inspect witnesses; every page also carries all current in-flight tool summaries and the actual busy-observation timestamp, independent of the history window.,
+#   comment=Authenticated GET-only conversation reader; one whole-source acquisition per logical traversal (same reader, session, epoch and revision) is reused for continuation pages, identical in-flight events share that acquisition, and a queued departed viewer is skipped before upstream work. Tail revalidation, Inspect witnesses and current busy summaries stay.,
 # ]
 class OpenCodeConversation:
     """Read stored rows and current open calls with exact wire sizes, Inspect facts and observation provenance."""
@@ -528,6 +529,12 @@ class OpenCodeConversation:
         # Stage and publish refreshes serially; no old overlapping acquisition can
         # overwrite a newer index. The mailbox never holds its lock over this work.
         self.lock = threading.RLock()
+        # Coalesce identical in-flight events before this lock. maps_lock never
+        # covers an upstream read or a copy of the answer (shared_history_read).
+        self._shared_reads = {}
+        self.maps_lock = threading.RLock()
+        self._read_depth = 0
+        self._operation = _OperationState()
         self.stats = {"requests": 0, "rawBytes": 0, "messagePages": 0}
 
     def _get(self, path):
@@ -627,11 +634,31 @@ class OpenCodeConversation:
         while len(self.cache) > self.cache_sessions or sum(i.retained for i in self.cache.values()) > self.cache_limit:
             self.cache.popitem(last=False)
 
-    def _refresh(self, sid, *, position=None, full=False):
+    def _messages_same(self, left, right):
+        if len(left) != len(right):
+            return False
+        return all(a.wire == b.wire and a.data.get("id") == b.data.get("id") for a, b in zip(left, right))
+
+    def _touch(self, sid, old, session, busy, observed_at):
+        """Reuse a traversal's indexed rows. Refresh session, busy and the clock; do not resize every row."""
+        running = running_calls(session["id"], old.messages, busy)
+        index = Index(session, old.messages, old.rows, old.stamps, old.epoch, old.revision,
+                      old.retained, old.raw_bytes, busy, running, observed_at)
+        self._publish(sid, index)
+        return index
+
+    def _refresh(self, sid, *, position=None, full=False, witness=None):
         old = self.cache.get(sid)
         session, meta_bytes = self._metadata(sid)
         busy = self._busy(sid)
         observed_at = time.time() if busy is not None else None
+        # witness is (epoch, revision, mode) from a continuation cursor. A matching
+        # witness is the same logical traversal: do not walk the whole source again
+        # merely because the page is older than the tail. Forward and delta still
+        # tail-check below. A middle edit outside that tail is seen at the next
+        # acquisition (fromSeq, cold, full, or a tail mismatch), not by a per-page rescan.
+        same = (old is not None and witness is not None and witness[0] == old.epoch
+                and witness[1] == old.revision and not full)
         if old is None or full:
             messages = self._pages(sid, "asc", 100)
         else:
@@ -648,7 +675,7 @@ class OpenCodeConversation:
                            (m.data["id"] not in old_ids or m.wire != old.messages[old_ids[m.data["id"]]].wire) for m in tail)
             tail_row = next((r["seq"] for r in old.rows if tail and r["uuid"] == row_ref(tail[0].data["id"],
                                  "p0" if tail[0].data.get("type") == "assistant" else "m")), len(old.rows))
-            if mismatch or boundary or position is not None and position < tail_row:
+            if mismatch or boundary or position is not None and position < tail_row and not same:
                 messages = self._pages(sid, "asc", 100)
             else:
                 messages = old.messages[:first] + tail
@@ -667,6 +694,8 @@ class OpenCodeConversation:
                                 raise
                             messages = self._pages(sid, "asc", 100)
                             break
+        if same and self._messages_same(messages, old.messages):
+            return self._touch(sid, old, session, busy, observed_at)
         index, changed = self._project(session, messages, busy, meta_bytes, old, observed_at)
         self._publish(sid, index)
         if changed:
@@ -707,6 +736,13 @@ class OpenCodeConversation:
                     "directory": string_value(object_value(session.get("location")).get("directory")),
                     "parentId": string_value(session.get("parentID"))}}
 
+    @shared_history_read
+    # @beacon[
+    #   id=opc-pane@OpenCodeConversation.events,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=One logical traversal reuses its checked index for continuation pages; identical in-flight calls share one acquisition, and a departed queued viewer is skipped after the lock before any upstream read.,
+    # ]
     def events(self, *, id, fileEpoch=None, cursor=None, fromSeq=None):
         if not isinstance(id, str) or SESSION_ID.fullmatch(id) is None:
             raise ReaderError(400, "schema", "invalid OpenCode session id")
@@ -715,8 +751,12 @@ class OpenCodeConversation:
         if fromSeq is not None and integer(fromSeq) is None:
             raise ReaderError(400, "schema", "fromSeq must be a nonnegative safe integer")
         position, mode, observed = self._decode(id, cursor, fileEpoch) if cursor is not None else (fromSeq, "f", None)
+        witness = (fileEpoch, observed, mode) if cursor is not None else None
         with self.lock:
-            index = self._refresh(id, position=position)
+            check = getattr(self._operation, "start_check", None)
+            if check is not None and not check():
+                raise HistoryRequestGone()
+            index = self._refresh(id, position=position, witness=witness)
             if fileEpoch is not None and fileEpoch != index.epoch:
                 raise ReaderError(409, "stale-epoch", "OpenCode index discarded/rebuilt; resync the same session by position")
             if observed is not None and observed > index.revision:

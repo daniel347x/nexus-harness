@@ -821,11 +821,12 @@ class TraversalReuseTests(unittest.TestCase):
         self.assertTrue(page["hasMore"])
         reader.events(id=SID, fileEpoch=page["fileEpoch"], cursor=page["nextCursor"])
         self.assertEqual(asc_walks(wire.calls), walks, "continuation re-walked before the source changed")
-        wire.messages.append(json.dumps(message(40, "compaction", summary="summary", recent="recent")))
+        del wire.messages[140]
+        wire.messages.append(json.dumps(message(150, "compaction", summary="summary", recent="recent")))
         with self.assertRaises(oc.ReaderError) as error:
             reader.events(id=SID, fileEpoch=page["fileEpoch"], cursor=page["deltaCursor"])
         self.assertEqual(error.exception.status, "changed-index")
-        self.assertGreater(asc_walks(wire.calls), walks, "a compaction did not re-acquire")
+        self.assertGreater(asc_walks(wire.calls), walks, "a tail-visible compaction did not re-acquire")
         fresh = reader.events(id=SID, fromSeq=0)
         self.assertNotEqual(fresh["fileEpoch"], page["fileEpoch"])
         with self.assertRaises(oc.ReaderError) as stale:
@@ -953,9 +954,10 @@ class TraversalReuseTests(unittest.TestCase):
                    "requests": reader.stats["requests"], "ms": elapsed_ms}
             report.append(row)
             print("MN1 " + json.dumps(row), flush=True)
-            self.assertGreaterEqual(row["rows"], count)
-            self.assertEqual(row["ascWalks"], 1, "fixture %s acquired once per page" % count)
         print("MN1 " + json.dumps(report), flush=True)
+        for row in report:
+            self.assertGreaterEqual(row["rows"], row["messages"])
+            self.assertEqual(row["ascWalks"], 1, "fixture %s acquired once per page" % row["messages"])
 
 
 if __name__ == "__main__":

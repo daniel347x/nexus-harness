@@ -424,7 +424,7 @@ def control_operation(fn):
 #   id=opc-pane@shared_history_read,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Only identical in-flight events addresses share one history operation; one leader publishes, every caller gets its own answer or the same failure, and a queued shared read starts only for a still-connected observer. Nothing is cached after completion.,
+#   comment=Only identical in-flight events addresses share one read; OpenCode and History events use this same coalescer, not a second scheduler. One leader runs, every caller gets its own answer or the same failure, and a departed leader keeps going for a live waiter. Nothing is cached after completion.,
 # ]
 def shared_history_read(fn):
     """Coalesce before the history lock; never hold maps while waiting or copying a page."""

@@ -339,11 +339,10 @@ class OpenCodeDepartureTests(unittest.TestCase):
             self.assertTrue(entered.wait(2))
             self.assertEqual(wire.calls[before:], [], 'a departed queued OpenCode viewer still read upstream')
         finally:
-            if reader.lock.lock.locked():
-                try:
-                    reader.lock.release()
-                except RuntimeError:
-                    pass
+            try:
+                reader.lock.release()
+            except RuntimeError:
+                pass
             if client is not None:
                 client.close()
             httpd.shutdown()
