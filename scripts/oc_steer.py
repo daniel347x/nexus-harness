@@ -824,12 +824,16 @@ def claude_quota(host, record) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with exact account receipts sender labels and existing admission; only confirmed Conductor delivery resumes a halted card. A queue deadline with a known busy target is a clean Manager notification but retains exit 2 for others; host-gap UNKNOWN stays 5 and nothing is sent. manager carries the target header and record home.,
+#   comment=Steer with exact receipts, sender labels and existing admission. Confirmed Conductor delivery alone resumes a halted card. Login expiry notices opt out of reopening ended recipients. Manager deadline normalization and host-gap UNKNOWN stay unchanged.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
     """Deliver once, recover its record separately, and stamp a halt resumed only on confirmed Conductor delivery."""
     host, eid, record = target["host"], target["id"], target["record"]
+    live_recipient_only = getattr(args, "live_recipient_only", False)
+    if live_recipient_only and record.get("owner") != "host":
+        print("NOT SENT: the current Claude recipient is unavailable; this notice does not reopen conversations.")
+        return 1
     role = str(record.get("role") or "?")
     is_worker = not manager and (role in oc_backend.SEAT_ROLES
                                  or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS)
@@ -967,6 +971,9 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                 return oc_backend.EXIT_UNKNOWN
             verdict, reason, record = got
             status = f"mid-turn → sent when its turn ended (--queue, {time.monotonic() - waited_from:.0f}s)"
+        if live_recipient_only and (verdict == "resume" or record.get("owner") != "host"):
+            print("NOT SENT: the current Claude recipient ended while waiting; this notice does not reopen it.")
+            return 1
         try:
             receipt = claude_send(host, eid, verdict, record, message, changes=changes, stamp=send_stamp)
             break

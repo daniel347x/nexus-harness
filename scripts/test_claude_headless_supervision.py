@@ -12,9 +12,18 @@ from claude_headless.supervision import classify_result, retry_due, DEFAULT_RETR
 from test_claude_headless_host import auth, builder, until, teardown
 
 
+TIME_LIMIT = ('Failed to authenticate: this login reached its time limit and cannot be renewed. '
+              'Run `claude auth login` to sign in again, or use `claude setup-token` and set '
+              'CLAUDE_CODE_OAUTH_TOKEN for unattended jobs')
+
+
 @pytest.mark.parametrize('event,category,handler', [
     ({'subtype':'success','is_error':False,'permission_denials':[{'tool':'Write'}]}, 'turn_receipt','retain'),
     ({'subtype':'success','is_error':True,'result':'Not logged in · Please run /login'}, 'auth','alert_no_retry'),
+    ({'subtype':'success','is_error':True,'result':TIME_LIMIT}, 'login_expiry','alert_no_retry'),
+    ({'subtype':'error_during_execution','errors':[TIME_LIMIT]}, 'login_expiry','alert_no_retry'),
+    ({'subtype':'error_during_execution','errors':['OAuth access token expired']}, 'auth','alert_no_retry'),
+    ({'subtype':'success','is_error':False,'result':TIME_LIMIT}, 'turn_receipt','retain'),
     ({'is_error':True,'result':'API Error: Request rejected (429) · INERT MOCK 429'}, 'capacity_quota','wait_continue_once'),
     ({'is_error':True,'result':'API Error: 529 INERT MOCK 529'}, 'capacity_quota','wait_continue_once'),
     ({'is_error':True,'result':"You've hit your session limit · resets 8am"}, 'capacity_quota','wait_continue_once'),

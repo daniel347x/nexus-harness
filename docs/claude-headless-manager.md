@@ -214,6 +214,13 @@ does not restart anything. Read `claude_accounts status` again to see the new da
 The usage meter's zero-turn refresh only renews a short-lived access token; it
 cannot move the sign-in cutoff. The pane's renewal button is not part of this CLI.
 
+If a witnessed stored login expires anyway, the host can resume the failed conversation only,
+on a different authorized login, leaving the default and healthy sessions alone. It sends a
+short reconciliation message, never a copy of the input that failed. If no healthy peer can be
+found or the resume fails, check that conversation's recovery receipt; it is not retried.
+The Manager on duty or inbox receives one labelled outcome for the failed login grant.
+Unknown readings do not trigger handoff, and quota exhaustion is a separate, manual path.
+
 **Capture an annual setup token for an existing registered label.**
 
 ```sh
@@ -1063,6 +1070,7 @@ arbitrary detached/external work. Do not widen it without qualification.
 | Guarded host restart | Explicit operator quiescence; shared predicate, optionally authorized idle EOFs, all owner/witness checks, one witness-checked host SIGTERM/start. | Stopped conversations reconnect lazily on Send. Script is not a global concurrent-use maintenance lock. |
 | Warm host restart, after installation | Host-only SIGTERM, writer drain, replacement and adoption from committed offsets. Channel generations keep native PID/UUID/generation/account/binding; pipes are interrupted, never adopted. | Adopted work carries on; required callers wait. No Manager end-turn requirement, continue or notice turn. Pipe recovery waits for proved exit. |
 | Usage-limit lockout (weekly window rejected, overage refused) | The host ends the turn sleeping in its 429 retry with its own authorized interrupt (`cancel_queued`: queued messages are cancelled, their texts stay in the receipts), records `quota_halt` and one `quota_halt` incident for Dan, schedules no session continuation, and closes the process (old login) once it is provably idle. | Manual Send/account switching and `oc_seat resume` remain available. Nothing resumes by itself. Generic Manager crash, interrupt and restart continuation stays banned. |
+| Proved stored sign-in expiry | Exact failed generation and grant; ordinary idle close or proved exit, then same UUID on one verified peer. No selector change. | Labelled reconciliation without replay; no peer or failed resume stays in the recovery journal. No healthy session is stopped. |
 | Host loss while a channel owner lives | Every new host attempts adoption, whether departure was planned or a crash. | Same process and turn if adoptable; otherwise uncertain, no second writer. An undecodable row stays untouched and omitted, named in health/escalation; exact lookup raises. A good host can adopt once the row is repaired, or `kill <exact pid>` ends the child; readable records take the orphan recheck's ended path. |
 | Host loss while a pipe owner lives | Pipes cannot be reattached; inherited UUID lock/PID witness may survive. Raw gaps and incomplete receipts remain uncertain. | Ownership unknown until proved exit and free lock; eligible workers then recover, but a Manager waits for deliberate Send. |
 | Host loss with owners gone | Reconstruct exited records; retain raw reconciliation gaps and recovery lineage. | Idle conversations reconnect on Send. Eligible unfinished-input crash recovery is separate, uses one new generic continue, never the original text. |
@@ -1209,7 +1217,8 @@ these keys; no automated erase/reset.
 For a deliberate native interrupt outside the pane, use `call interrupt` with a private file
 containing execution_id, generation, authority (e.g. `Dan explicit operator interrupt`),
 cancel_queued:true and optional reason; inspect its request_id/control_receipt and result/tasks.
-There is no silence-based kill/interrupt or automatic recovery purchase/auth change.
+There is no silence-based kill or interrupt. Expiry recovery uses an already authorized peer;
+it neither renews credentials nor changes the new-work default.
 
 **Close only this idle Manager:** after receipts/background work are settled, write
 `{"execution_id":"cc-UUID","generation":N}` privately, then

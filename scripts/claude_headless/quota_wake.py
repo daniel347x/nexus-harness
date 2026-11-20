@@ -69,13 +69,52 @@ def record_account_switch_notice(store, *, notice_id, recipient=None, requested_
 #   id=opc@QuotaWake,
 #   slice_labels=opc-basic,opc-claude-seats,opc-claude-restart,
 #   kind=ast,
-#   comment=Quota notices for observer recovery and account switches: every episode composes only from retained facts, keeps exact submissions and operator controls, and uses the one current-Manager exact-receipt delivery owner without replay or retarget.,
+#   comment=Durable observer, restart and login expiry notices. Restart retains its exact Manager submission; expiry claims one outcome per failed login grant and uses the existing Manager on duty or inbox route without reissuing an uncertain notice.,
 # ]
 class QuotaWake:
     def __init__(self, host, clock):
         self.host, self.store, self.clock = host, host.store, clock
         self.tasks = {}
         self.admissions = {}  # only exact notice Send tasks, never a reconnect or watched/native task
+
+    # @beacon[
+    #   id=opc@QuotaWake.stage_login_expiry,
+    #   slice_labels=opc-claude-restart,
+    #   kind=ast,
+    #   comment=Stage one sanitized outcome per expired login grant in the existing notice journal. Each affected UUID keeps its own recovery receipt. The notice does not resume another recipient or retry an uncertain delivery.,
+    # ]
+    def stage_login_expiry(self, recovery):
+        """One retained outcome notice per failed grant, not per terminal frame or host start."""
+        from .accounts import login_expiry_key
+
+        expiry = recovery['expiry']
+        label = expiry['binding']['label']
+        key = login_expiry_key(expiry['binding'])
+        if self.store.get('quota_checks', '', key) is not None:
+            return
+        outcome = ('resumed' if recovery['status'] == 'completed' else
+                   'no_peer' if recovery.get('failure') == 'no healthy authorized peer' else 'failed')
+        now = self.clock()
+        self.save({'episode_id': key, 'kind': 'login_expiry', 'detected_at': now, 'due_at': now,
+                   'status': 'scheduled', 'account': {'label': label}, 'outcome': outcome,
+                   'execution_id': recovery['execution_id'], 'generation': expiry['generation'],
+                   'destination': recovery.get('destination'), 'resumed_generation': recovery.get('resumed_generation'),
+                   'message_uuid': str(uuid.uuid4())})
+
+    async def deliver_login_expiry(self, episode):
+        """The existing sign-in notice bridge gets one durable admission, even across a host restart."""
+        warnings = self.host.login_warnings
+        if warnings is None or not self.enabled(episode):
+            return
+        # The child can outlive a lost reply or a shutdown. Never issue a second
+        # request just because its result is missing; the router owns its receipts.
+        self.save(episode, status='submitting', due_at=None)
+        try:
+            accepted = await warnings.notify(episode['account']['label'], episode['episode_id'])
+        except Exception:
+            accepted = False
+        self.save(episode, status='submitted' if accepted else 'delivery_problem',
+                  failure=None if accepted else 'notice delivery not confirmed; no repeat')
 
     def save(self, episode, **changes):
         # Offline lifecycle finalization can race this host connection. Writer admission
@@ -285,6 +324,9 @@ class QuotaWake:
         restored before admission; no historical independent resume, leaf wake or text replay.
         """
         episode = self.store.get('quota_checks', '', key)
+        if (episode or {}).get('kind') == 'login_expiry':
+            await self.deliver_login_expiry(episode)
+            return
         try:
             if self.reconcile_receipt(episode) or not self.enabled(episode):
                 return

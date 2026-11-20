@@ -183,6 +183,27 @@ def test_notice_routes_to_the_current_manager_on_duty_in_its_own_voice(monkeypat
     assert target == 'current' and args.queue and args.asks and not args.rules
     assert sender['label'] == 'Claude login monitor'
     assert row['warning'] in text and '[ap:MKM0TW]' in text
+    assert not hasattr(args, 'live_recipient_only')
+
+
+def test_recovery_outcome_uses_the_existing_duty_route_without_reopening(monkeypatch):
+    import oc_steer
+    key = 'login-expiry:' + 'a' * 64
+    text = 'CLAUDE LOGIN EXPIRY — sanitized fixture outcome'
+    monkeypatch.setattr(login_warnings, 'recovery_notice_text',
+                        lambda label, episode: text if (label, episode) == ('third', key) else None)
+    monkeypatch.setattr(accounts, 'login_statuses', lambda: pytest.fail('do not re-read current credentials for an outcome'))
+    sent = []
+
+    async def run_manager(args, message, target, *, who):
+        assert args.live_recipient_only and args.queue and args.asks and not args.rules
+        sent.append((target, message, who['label']))
+        return 0
+
+    monkeypatch.setattr(oc_steer, 'run_manager', run_manager)
+    assert asyncio.run(oc_claude_accounts._expiry_notice('work', key)) == 1
+    assert asyncio.run(oc_claude_accounts._expiry_notice('third', key)) == 0
+    assert sent == [('current', text, 'Claude login monitor')]
 
 
 def test_manual_paste_round_trip_is_private_in_a_real_pty(capsys, tmp_path):

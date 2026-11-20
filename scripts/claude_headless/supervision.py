@@ -18,6 +18,11 @@ RECOVERY_TEXT = ('continue\nThe previous native turn ended or its process exited
 LOSS_RECOVERY_TEXT = (RECOVERY_TEXT + ' Any background job or doorbell of this session was lost with its process: '
     'reconcile current worker Results and PARTIALs before repeating work, and re-arm only the waits still wanted. '
     'A "user declined" or refused tool call caused by the lost transport is not Dan\'s instruction.')
+LOGIN_EXPIRY_TEXT = ('CLAUDE LOGIN RECOVERY — automated notice, not a new instruction from Dan.\n\n'
+    'This conversation resumed on a different authorized login after its previous login expired. '
+    'Do not replay the prior request or repeat uncertain actions. Check current worker Results, PARTIALs, '
+    'receipts and actual effects; reconcile lost work and re-arm only the waits still needed.')
+LOGIN_TIME_LIMIT = 'this login reached its time limit and cannot be renewed'
 
 
 def user_origin(origin):
@@ -107,7 +112,7 @@ def clear_stale_native_markers(record: dict) -> dict:
 #   id=opc@classify_native_result,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Classifies terminal envelopes only; denials and tool errors remain evidence not task verdicts. An authorized interrupt's result is any aborted_* terminal reason (aborted_streaming when it lands mid-request or mid-retry).,
+#   comment=Classifies terminal envelopes only. The native sign-in time limit is a typed fact, distinct from ordinary auth and quota. An authorized abort remains an interrupt; tool errors and denials are not task verdicts.,
 # ]
 def classify_result(event, explicit_interrupt=False):
     subtype = str(event.get('subtype', ''))
@@ -118,10 +123,19 @@ def classify_result(event, explicit_interrupt=False):
         return {'category': 'turn_receipt', 'handler': 'retain', 'terminal_error': False,
                 'task_acceptance': 'unjudged'}
     text = '\n'.join([str(event.get('result') or ''), json.dumps(errors or [])]).lower()
+    fields = [event.get('result'), *(errors if isinstance(errors, list) else [errors])]
+    expiry = any(isinstance(value, str) and
+                (value.lower().strip() in (LOGIN_TIME_LIMIT, 'failed to authenticate: ' + LOGIN_TIME_LIMIT)
+                 or value.lower().lstrip().startswith(
+                     (LOGIN_TIME_LIMIT + '.', 'failed to authenticate: ' + LOGIN_TIME_LIMIT + '.')))
+                 for value in fields)
     if explicit_interrupt and (terminal in ('interrupted', 'aborted') or terminal.startswith('aborted_')
                                or 'interrupt' in text):
         category, handler = 'interrupted', 'record_only'
-    elif re.search(r'not logged in|authentication|unauthorized|\b401\b|invalid api.?key|oauth|token expired', text):
+    elif expiry:
+        return {'category': 'login_expiry', 'handler': 'alert_no_retry', 'terminal_error': True,
+                'expiry_basis': 'native_time_limit', 'task_acceptance': 'unjudged'}
+    elif re.search(r'not logged in|authentication|failed to authenticate|unauthorized|\b401\b|invalid api.?key|oauth|token expired', text):
         category, handler = 'auth', 'alert_no_retry'
     elif re.search(r'usage credits|extra usage|credit balance|billing|payment|spend limit|entitlement|not entitled|\b402\b|\b403\b', text):
         category, handler = 'financial_entitlement', 'alert_no_retry'
@@ -181,7 +195,7 @@ INPUT_ESCALATIONS = ('recovery_failed', 'recovery_uncertain', 'startup_failure',
 """Escalations that exist only because their inputs never got a result: releasing those inputs with a disposition
 answers them. Auth, billing, model-mismatch and every other alert stay open for their own disposition."""
 
-RECOVERY_BLOCKING_CATEGORIES = ('auth', 'financial_entitlement', 'recovery_failed', 'execution_model_mismatch')
+RECOVERY_BLOCKING_CATEGORIES = ('auth', 'login_expiry', 'financial_entitlement', 'recovery_failed', 'execution_model_mismatch')
 """Escalations that stop every automatic continue of their session, whatever input they name: no login, a billing or
 entitlement problem (no API/overage spend), a recovery that already failed (no resend storm), a native model that
 differs from the applied one (cost)."""
@@ -196,6 +210,9 @@ def recovery_escalations(store, record, recovery):
     related = []
     for key in record.get('pending_escalations') or []:
         body = store.get('incidents', sid, key) or {}
+        if (recovery.get('reason') == 'login_expiry' and body.get('category') == 'auth'
+                and body.get('generation') == recovery['expiry']['generation']):
+            continue  # This recovery is already replacing that failed login, not continuing on it.
         if (body.get('category') in RECOVERY_BLOCKING_CATEGORIES or key == recovery.get('recovery_id')
                 or mids & set(body.get('message_uuids') or [])):
             related.append(key)
@@ -206,7 +223,8 @@ def escalation(record, category):
     """Unknown-record and human-owned transport/auth alerts go to Dan; readable tasks keep their owner."""
     unknown = record is None
     record = record or {}
-    target = ('Dan' if unknown or record.get('role') == 'Manager' or category in ('auth', 'financial_entitlement', 'quota_halt', 'stdio_probe_failed')
+    target = ('Dan' if unknown or record.get('role') == 'Manager' or category in
+              ('auth', 'login_expiry', 'financial_entitlement', 'quota_halt', 'stdio_probe_failed')
               else 'owning_conductor')
     return {'status': 'pending', 'target': target,
             'owning_conductor': record.get('owning_conductor'), 'parent': record.get('parent'),
@@ -219,7 +237,7 @@ def escalation(record, category):
 #   id=opc@ClaudeSupervisor,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One incident feed and journaled eligible continuations, plus the lightweight watch-coverage owner on the same observation loop. Usage limits halt, silence only observes and Managers never get a generic continuation.,
+#   comment=One incident feed and recovery journal. A bound sign-in expiry can hand off only the failed UUID; usage limits halt, silence observes, and Managers never get a generic continuation.,
 # ]
 class Supervisor:
     def __init__(self, host, clock=time.time, silence_threshold=600):
@@ -287,11 +305,44 @@ class Supervisor:
     #   id=opc@Supervisor.result,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Classifies one native result and clears an ended retry; usage-limit results halt rather than continue, while an ordinary capacity error schedules its one eligible continue.,
+    #   comment=Classifies one native result and clears its retry. Bound sign-in expiry retains only its typed fact before scheduling an exact handoff. Weekly limits still halt and ordinary capacity keeps its own continuation.,
     # ]
     def result(self, session, event, cursor, mids, summary):
         interrupted = bool(session.record.get('interrupt_authorized'))
         classification = classify_result(event, interrupted)
+        category = classification['category']
+        # The result itself can carry an explicit rejected usage window. Do not treat that
+        # outcome as a failed login, even if its prose also mentions authentication.
+        lockout = usage_lockout(event.get('rate_limit_info'), self.clock())
+        if category in ('auth', 'login_expiry') and lockout:
+            classification = {**classification, 'category': 'capacity_quota', 'handler': 'wait_continue_once'}
+            classification.pop('expiry_basis', None)
+        if classification['category'] in ('auth', 'login_expiry'):
+            if self.host.sessions.get(session.sid) is not session:
+                return  # a detached generation's late frame has no authority over the current owner
+            native_basis = classification.get('expiry_basis')
+            named = [row for mid in mids if (row := self.store.get('receipts', session.sid, mid))]
+            if named and all(row.get('generation') != session.generation for row in named):
+                # A result that only names inputs of an earlier incarnation cannot
+                # change this one's login health or authorize a process operation.
+                summary.update(classification, handler='record_only', result='Earlier generation auth result.',
+                               errors=None, permission_denials=None)
+                return
+            expiry = self.login_expiry(session.record, cursor, mids, native_basis,
+                                      terminal=True, interrupted=interrupted)
+            if expiry or native_basis:
+                basis = (expiry or {}).get('detail', {}).get('basis') or native_basis
+                classification.update(category='login_expiry', expiry_basis=basis,
+                                      handler=expiry['handler'] if expiry else 'alert_no_retry')
+                summary.update(result='Claude login expired.', errors=None, permission_denials=None)
+                summary.update(classification)
+                # A background-origin terminal result also binds this exact frame and process.
+                session.update(native_retry_active=False,
+                               **({'interrupt_authorized': None} if user_origin(event.get('origin')) else {}))
+                if not expiry:
+                    self.incident(session.record, 'login_expiry', 'alert_no_retry', cursor, mids,
+                                  {'basis': basis, 'reason': 'no matching current login witness'}, True)
+                return
         summary.update(classification)
         if user_origin(event.get('origin')):
             session.update(native_retry_active=False, interrupt_authorized=None)
@@ -330,6 +381,42 @@ class Supervisor:
         elif handler == 'wait_continue_once' and not background:
             self.incident(session.record, 'unattributed_terminal_error', 'escalate', cursor,
                           mids, {'reason': 'no matching accepted input; no automatic continue'}, True)
+
+    # @beacon[
+    #   id=opc@Supervisor.login_expiry,
+    #   slice_labels=opc-claude-restart,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Bind terminal auth or proved exit to its generation and matching current login grant. Retain the health fact and one recovery together; an unrelated folder, unknown grant, manual close or quota halt is not expiry recovery authority.,
+    # ]
+    def login_expiry(self, record, cursor, mids, native_basis=None, *, terminal=False, interrupted=False):
+        from .accounts import EXPIRY_BASES, login_expiry_key, STORED_OAUTH
+
+        sid, generation = record['native_uuid'], record['generation']
+        if (not record.get('credential_binding') or not record.get('process_witness') or record.get('archived')
+                or record.get('close_reason') or quota_halt_active(record) or interrupted
+                or record.get('interrupt_authorized') or record.get('retention_gap')):
+            return None
+        binding = record['credential_binding']
+        current, structured, _ = self.host.login_observer(record['account'], binding['mode'])
+        basis = (native_basis or structured) if binding['mode'] == STORED_OAUTH else structured
+        if current != binding or basis not in EXPIRY_BASES.get(binding['mode'], ()):
+            return None
+        # The key carries no provider bytes, email or token hash. This fact and the
+        # generation's incident/recovery commit with the same read batch where possible.
+        with self.store.batch():
+            self.store.db.execute('INSERT OR IGNORE INTO meta VALUES (?, ?)', (login_expiry_key(binding), basis))
+            incident = self.incident(record, 'login_expiry', 'resume_same_uuid', cursor, mids, {
+                'basis': basis, 'binding': binding, 'terminal': terminal, 'input_replayed': False},
+                key=f'login-expiry:{generation}:{cursor or "exit"}')
+            session = self.host.sessions.get(sid)
+            if session and session.record is record:
+                old = self.store.get('recoveries', sid, record['pending_recovery']) if record.get('pending_recovery') else None
+                if (old or {}).get('reason') != 'login_expiry':
+                    self.cancel_recovery(session, 'superseded by proved login expiry')
+            # One recovery row per generation. Further native frames can refresh the evidence
+            # while that row is scheduled, but cannot rearm a cancelled or claimed action.
+            self.schedule(record, incident, 'login_expiry', mids, self.clock(), basis)
+        return incident
 
     # @beacon[
     #   id=opc@Supervisor.quota_halt,
@@ -495,7 +582,7 @@ class Supervisor:
             self.incident(record, 'recovery_withheld', 'retain', incident['cursor'], mids,
                           {'reason': 'usage-limit lockout halt: no automatic continuation', 'would_be': reason})
             return None
-        if record.get('role') == 'Manager':
+        if record.get('role') == 'Manager' and reason != 'login_expiry':
             # Dan's ruling (Manager-Session-208): a Manager is NEVER continued automatically after a crash, lockout or
             # restart. Only Dan knows what changed meanwhile; an automatic `continue` acts on stale context. His next
             # Send reconnects it.
@@ -511,18 +598,29 @@ class Supervisor:
             record['recovery_attempt_failed'] = True
             self.store.put('sessions', sid, record)
             return None
-        rid = incident['incident_id']
+        expiry = reason == 'login_expiry'
+        rid = f"login-expiry:{record['generation']}" if expiry else incident['incident_id']
         existing = self.store.get('recoveries', sid, rid)
         if existing:
+            if expiry and existing['status'] == 'scheduled' and record.get('pending_recovery') == rid:
+                existing.update(incident_cursor=incident['cursor'], source_message_uuids=sorted(
+                    set(existing['source_message_uuids']) | set(mids)),
+                    expiry={**existing['expiry'], 'result_cursor': incident['source_cursor']
+                            if incident['detail']['terminal'] else existing['expiry']['result_cursor']})
+                self.store.put('recoveries', sid, existing, rid)
             return existing
         if any(r['status'] not in ('completed', 'blocked', 'cancelled') for r in self.store.records('recoveries', sid)):
             return None
         recovery = {'recovery_id': rid, 'execution_id': 'cc-' + sid, 'generation': record['generation'],
             'reason': reason, 'incident_cursor': incident['cursor'], 'source_message_uuids': mids,
             'due_at': due, 'delay_basis': basis, 'action_uuid': str(uuid.uuid4()),
-            'submitted': LOSS_RECOVERY_TEXT if reason == 'crash' else RECOVERY_TEXT,
+            'submitted': LOGIN_EXPIRY_TEXT if expiry else LOSS_RECOVERY_TEXT if reason == 'crash' else RECOVERY_TEXT,
             'status': 'scheduled', 'original_replay': False,
             'effects': 'uncertain; inspect receipts/postconditions; never assume rollback'}
+        if expiry:
+            recovery['expiry'] = {'generation': record['generation'], 'binding': incident['detail']['binding'],
+                                  'last_input_uuid': record.get('last_input_uuid'),
+                                  'result_cursor': incident['source_cursor'] if incident['detail']['terminal'] else None}
         self.store.put('recoveries', sid, recovery, rid)
         record['pending_recovery'] = rid
         self.store.put('sessions', sid, record)
@@ -546,7 +644,7 @@ class Supervisor:
     #   id=opc@Supervisor.proved_loss,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=The one proved-loss classifier: record watch coverage loss without continuing that Manager, then preserve retention/quota/interrupt and eligible crash/background recovery branches. Unknown exit details decide nothing.,
+    #   comment=The one proved-loss classifier: retain watch coverage loss and exact login expiry before the distinct quota, interruption and crash cases. Unknown exit details do not prove expiry or success.,
     # ]
     def proved_loss(self, record, cursor, pending, stale, basis, save=None):
         """What a proved loss of this generation's process owes. ``pending`` is its unanswered input, ``stale`` the
@@ -559,6 +657,12 @@ class Supervisor:
             record.update(values)
             self.store.put('sessions', record['native_uuid'], record)
         save = save or recorded
+        pending_id = record.get('pending_recovery')
+        active = self.store.get('recoveries', record['native_uuid'], pending_id) if pending_id else None
+        if (active and active.get('reason') == 'login_expiry' and active['status'] in ('claimed', 'accepted')
+                and record['generation'] == active.get('resumed_generation')):
+            self.expiry_failed(record, active, 'replacement exited before reconciliation completed')
+            return
         exit_detail = {'exit_code': record.get('exit_code'),
                        **({'exit_code_unknown': True} if record.get('exit_code_unknown') else {})}
         if pending and record.get('retention_gap'):
@@ -577,6 +681,20 @@ class Supervisor:
                 {'effects': 'uncertain; usage-limit halt: no automatic continue', 'authority': halt.get('authority')},
                 True)
             return
+        rid = f"login-expiry:{record['generation']}"
+        expiry = self.store.get('recoveries', record['native_uuid'], rid)
+        if expiry and expiry['status'] == 'scheduled' and self.expiry_matches(record, expiry):
+            # A buffered exit may leave other exact inputs uncertain. Preserve their
+            # receipts and retire their old holds with the same action, never write them.
+            expiry['source_message_uuids'] = sorted(set(expiry['source_message_uuids']) | set(pending))
+            self.store.put('recoveries', record['native_uuid'], expiry, rid)
+            return
+        if expiry and expiry['expiry']['last_input_uuid'] == record.get('last_input_uuid'):
+            return  # This loss was already handled or cancelled; never rearm it as a generic crash.
+        if (not expiry and not halt and basis == 'proved_exit' and not record.get('exit_code_unknown')
+                and record.get('initialized') and (pending or stale or record.get('primary_turn_open'))
+                and self.login_expiry(record, cursor, pending)):
+            return  # A matching clearance at a newly witnessed unexpected exit, never old history.
         lost = bool(stale.get('background_unsettled') or stale.get('background_tasks'))
         wake = bool(stale.get('native_wake_pending') or record.get('primary_turn_open') is True)
         if pending:
@@ -723,6 +841,17 @@ class Supervisor:
         record = self.host.state(sid)
         if record.get('archived'):
             return  # forget owns the remaining rows; never schedule a tombstone's recovery
+        if recovery['reason'] == 'login_expiry':
+            if not self.expiry_matches(record, recovery):
+                self.cancel_expiry(record, recovery, 'failed generation or its terminal result was superseded')
+                return
+            session = self.host.sessions.get(sid)
+            if session is not None and record.get('owner') == 'host':
+                self.consider_expiry_close(session, recovery)
+            elif (record.get('owner') == 'gone' and session is None and not record.get('infrastructure_error')
+                  and not record.get('retention_gap')):
+                self.actions[key] = asyncio.create_task(self.execute(recovery))
+            return
         if record.get('role') == 'Manager':
             # Never run, even if scheduled before Dan's ruling (Manager-Session-208): cancel it at once, journaled,
             # not only when it falls due (a pending recovery would otherwise hold close/restart until then).
@@ -747,11 +876,66 @@ class Supervisor:
             return
         self.actions[key] = asyncio.create_task(self.execute(recovery))
 
+    @staticmethod
+    def expiry_matches(record, recovery):
+        """This is still the same failure, not a newer turn, owner or manual close."""
+        expiry = recovery['expiry']
+        return (not record.get('archived') and record.get('pending_recovery') == recovery['recovery_id']
+                and record['generation'] == expiry['generation']
+                and record.get('credential_binding') == expiry['binding']
+                and record.get('last_input_uuid') == expiry['last_input_uuid']
+                and not quota_halt_active(record) and not record.get('interrupt_authorized')
+                and record.get('close_reason') in (None, 'login_expiry')
+                and (expiry['result_cursor'] is None or record.get('last_result_cursor') == expiry['result_cursor']))
+
+    def cancel_expiry(self, record, recovery, reason):
+        """Dispose only the retained action, never a newer process or its input."""
+        sid, rid = recovery['execution_id'][3:], recovery['recovery_id']
+        recovery.update(status='cancelled', operator_disposition=reason)
+        with self.store.batch():
+            self.store.put('recoveries', sid, recovery, rid)
+            if record['generation'] == recovery['expiry']['generation'] and record.get('pending_recovery') == rid:
+                session = self.host.sessions.get(sid)
+                if session:
+                    session.update(pending_recovery=None)
+                else:
+                    stored = self.store.get('sessions', sid)
+                    stored['pending_recovery'] = None
+                    self.store.put('sessions', sid, stored)
+        self.host.changed.set()
+
+    # @beacon[
+    #   id=opc@Supervisor.consider_expiry_close,
+    #   slice_labels=opc-claude-restart,
+    #   kind=ast,
+    #   comment=On the ordinary lifecycle tick, close only the exact settled failed process through the shared writer. No signals or authority to close sibling owners. The writer rechecks the handoff before EOF.,
+    # ]
+    def consider_expiry_close(self, session, recovery):
+        """Observe settlement in the ordinary tick, then queue one exact native close."""
+        from .settlement import settlement_blockers
+        from .host import witness
+
+        record = session.record
+        # This check and admission share one event-loop step with no await.
+        if (recovery.get('close_admitted') or session.command_lock.locked() or session.collection_in_progress
+                or not record.get('initialized') or record['state'] != 'ready' or record.get('native_wake_pending')
+                or record.get('primary_turn_open') or session.process.returncode is not None
+                or settlement_blockers({**record, 'pending_recovery': None}, automatic=False)):
+            return
+        if witness(session.process.pid) == record['process_witness']:
+            try:
+                session.close_input(reason='login_expiry')
+            except RuntimeError:
+                self.cancel_expiry(record, recovery, 'the exact close no longer has its failed login proof')
+                return
+            recovery['close_admitted'] = True
+            self.store.put('recoveries', session.sid, recovery, recovery['recovery_id'])
+
     # @beacon[
     #   id=opc@Supervisor.execute,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=Claims one recovery before resume or Send; only a pre-effect account/host transition refusal during resume returns it to scheduled for a later tick, without spending the lineage. Every other failure stays blocked and escalated; accepted input is never replayed.,
+    #   comment=Claims the existing receipt before resume or Send. Login expiry binds one peer to the proved-gone generation and never retries a failed handoff. Generic recovery retains its pre-effect transition behavior. No original input is replayed.,
     # ]
     async def execute(self, recovery):
         """Run one claimed continuation; a transition-gate refusal before resume is still scheduled work."""
@@ -759,15 +943,42 @@ class Supervisor:
         record = self.host.state(sid)
         if record.get('archived'):
             return
+        expiry = recovery['reason'] == 'login_expiry'
+        if expiry:
+            recovery = self.store.get('recoveries', sid, rid)
+            if not recovery or recovery['status'] != 'scheduled' or not self.expiry_matches(record, recovery):
+                return
         # Durable claim precedes ANY launch/write: restart cannot repeat an uncertain action.
         recovery['status'] = 'claimed'
         self.store.put('recoveries', sid, recovery, rid)
         try:
             if record.get('owner') == 'gone':
                 try:
-                    resumed = await self.host.resume_snapshot(sid)
+                    if expiry:
+                        binding = recovery['expiry']['binding']
+                        peer = await self.host.expiry_peer(binding)
+                        current = self.host.state(sid)
+                        if not self.expiry_matches(current, recovery):
+                            self.cancel_expiry(current, recovery, 'another action replaced the failed generation')
+                            return
+                        seen, _, _ = self.host.login_observer(current['account'], binding['mode'])
+                        if seen != binding:
+                            self.cancel_expiry(current, recovery, 'the observed login no longer matches the failed grant')
+                            return
+                        if peer is None:
+                            self.expiry_failed(record, recovery, 'no healthy authorized peer')
+                            return
+                        recovery['destination'] = peer['label']
+                        self.store.put('recoveries', sid, recovery, rid)
+                        admission = self.host.bind_account(sid, peer, recovery_id=rid)
+                        try:
+                            resumed = await self.host.resume_snapshot(sid, admission_id=admission['admission_id'])
+                        finally:
+                            self.host.account_admissions.pop(admission['admission_id'], None)
+                    else:
+                        resumed = await self.host.resume_snapshot(sid)
                 except RuntimeError as error:
-                    if str(error) != 'Claude account/host transition in progress; retry after it settles':
+                    if expiry or str(error) != 'Claude account/host transition in progress; retry after it settles':
                         raise
                     # capture_selection/launch_gate refused before any launch effect. Keep the same
                     # action UUID and due time, with no wait limit; the existing tick tries it again.
@@ -795,7 +1006,8 @@ class Supervisor:
                 session.pending.discard(mid)
             session.update(pending_message_uuids=sorted(session.pending))
             receipt = await session.send(recovery['action_uuid'], recovery['submitted'], recovery['submitted'], recovery_id=rid,
-                                         stamp={'v': 1, 'kind': 'recovery', 'sender': 'host', 'sender_kind': 'host'})
+                                         stamp={'v': 1, 'kind': 'recovery', 'sender': 'host', 'sender_kind': 'host'},
+                                         **({'only_if_idle': True} if expiry else {}))
             recovery.update(status='accepted', message_receipt=receipt['message_uuid'], generation=session.generation)
             self.store.put('recoveries', sid, recovery, rid)
             self.incident(session.record, 'recovery_continue', 'inspect_then_continue', receipt['intent_cursor'],
@@ -803,6 +1015,9 @@ class Supervisor:
         except Exception as error:
             if (self.store.get('sessions', sid) or {}).get('archived'):
                 return  # forget may have committed while auth yielded; do not recreate its journal
+            if expiry:
+                self.expiry_failed(self.host.state(sid), recovery, 'resume or reconciliation failed: ' + type(error).__name__)
+                return
             recovery.update(status='blocked', failure=type(error).__name__)
             self.store.put('recoveries', sid, recovery, rid)
             session = self.host.sessions.get(sid)
@@ -816,6 +1031,26 @@ class Supervisor:
             self.incident(record, 'recovery_failed', 'escalate', recovery['incident_cursor'],
                           recovery['source_message_uuids'], {'failure': type(error).__name__}, True)
 
+    def expiry_failed(self, record, recovery, failure):
+        """One final outcome, with no fallback loop or write to an unrelated owner."""
+        sid, rid = recovery['execution_id'][3:], recovery['recovery_id']
+        with self.store.batch():
+            recovery.update(status='blocked', failure=failure)
+            self.store.put('recoveries', sid, recovery, rid)
+            if (record.get('pending_recovery') == rid and
+                    record['generation'] in (recovery['expiry']['generation'], recovery.get('resumed_generation'))):
+                live = self.host.sessions.get(sid)
+                if live:
+                    live.update(recovery_attempt_failed=True)
+                    record = live.record
+                else:
+                    record['recovery_attempt_failed'] = True
+                    self.store.put('sessions', sid, record)
+                self.incident(record, 'recovery_failed', 'escalate',
+                              recovery['incident_cursor'], recovery['source_message_uuids'],
+                              {'failure': failure, 'original_replay': False}, True)
+            self.quota_wake.stage_login_expiry(recovery)
+
     def recovery_result(self, session, receipt, classification):
         rid = receipt.get('recovery_id')
         if not rid:
@@ -824,8 +1059,13 @@ class Supervisor:
         if recovery:
             recovery['status'] = 'blocked' if classification['terminal_error'] else 'completed'
             recovery['result_cursor'] = receipt['results'][-1]['cursor']
+            expiry = recovery['reason'] == 'login_expiry'
+            if expiry and classification['terminal_error']:
+                recovery['failure'] = 'the reconciliation turn failed'
             self.store.put('recoveries', session.sid, recovery, rid)
             session.update(pending_recovery=None, recovery_attempt_failed=classification['terminal_error'])
+            if expiry:
+                self.quota_wake.stage_login_expiry(recovery)
 
     def resolve_incident(self, sid, incident_id, disposition):
         if not isinstance(disposition, str) or not disposition.strip():

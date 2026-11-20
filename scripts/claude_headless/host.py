@@ -234,7 +234,7 @@ def initialize_confirms_subscription(account):
 #   id=opc@subscription_preflight,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Check native Max auth and sign-in cutoff in the immutable folder the new process will use. A proved signed-out login or reached cutoff refuses this new generation; unknown expiry is a warning. No credential or email in the report.,
+#   comment=Check native Max auth and sign-in health in the captured folder. Matched expiry, proof of sign-out or a reached cutoff refuses only this new generation; unknown expiry warns. No credential or email in the report.,
 # ]
 async def subscription_preflight(account=None):
     """Read only native auth status; retain no email, account IDs, credentials or env values."""
@@ -633,13 +633,10 @@ class NativeSession:
     #   id=opc@NativeSession.close_input,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=The shared-predicate EOF admission point; durable escalation review survives collection, and native work arriving before the writer closes input revokes the authorization.,
+    #   comment=The shared-predicate EOF admission point. Login expiry may disregard only its own scheduled handoff; native work or a cancelled or superseded handoff revokes the authorization before the writer closes input.,
     # ]
     def close_input(self, *, reason='manual', settled_age=None):
-        from .settlement import settlement_blockers
-        # Operator close waives advisory markers; collection also ignores durable escalation review.
-        blockers = settlement_blockers(self.record, ignore_control=(self.settlement_probe or {}).get('request_id'),
-                                       automatic=reason == 'collected')
+        blockers = self.close_blockers(self.record, reason)
         if blockers:
             raise RuntimeError('cannot close input with unsettled work: ' + '; '.join(blockers))
         self.event('input_close_authorized', {'reason': reason, 'settled_age_seconds': settled_age})
@@ -648,6 +645,24 @@ class NativeSession:
         self.update(state='input_closing', close_reason=reason, collected_settled_age_seconds=settled_age,
                     collection_proof=None)
         self.writes.put_nowait('close_input')
+
+    def close_blockers(self, record, reason):
+        from .settlement import settlement_blockers
+        if reason == 'login_expiry':
+            rid = record.get('pending_recovery')
+            action = self.store.get('recoveries', self.sid, rid) if rid else None
+            if (not action or action.get('reason') != reason or action['status'] != 'scheduled'
+                    or not self.host.supervisor.expiry_matches(record, action)):
+                return ['the failed login handoff is no longer current']
+            if record.get('primary_turn_open') or record.get('native_wake_pending'):
+                return ['native turn open or a wake turn is due']
+            binding, _, _ = self.host.login_observer(record['account'], action['expiry']['binding']['mode'])
+            if binding != action['expiry']['binding']:
+                return ['the observed login no longer matches the failed grant']
+            record = {**record, 'pending_recovery': None}  # only this close's own handoff
+        # Operator close waives advisory markers; collection retains the other native holds.
+        return settlement_blockers(record, ignore_control=(self.settlement_probe or {}).get('request_id'),
+                                   automatic=reason == 'collected')
 
     def event(self, kind, detail=None, **raw):
         result = self.store.event(self.sid, self.generation, kind, detail, **raw)
@@ -834,10 +849,7 @@ class NativeSession:
                 return
             self.writer_busy = True
             if item == 'close_input':
-                from .settlement import settlement_blockers
-                blockers = settlement_blockers({**self.record, 'state': 'ready'},
-                    ignore_control=(self.settlement_probe or {}).get('request_id'),
-                    automatic=self.record.get('close_reason') == 'collected')
+                blockers = self.close_blockers({**self.record, 'state': 'ready'}, self.record.get('close_reason'))
                 if blockers or self.close_revision != self.work_revision:
                     self.event('input_close_revoked', {'reason': 'work changed before EOF', 'holds': blockers})
                     self.update(state='ready', close_reason=None, collected_settled_age_seconds=None,
@@ -2105,20 +2117,22 @@ class NativeSession:
 #   id=opc@ClaudeHost,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Independent native owner service with per-generation Workflowy readiness and restart/account-switch notice delivery; adopts host.lock before reconstruction and publishes launch/bound receipts, then ordinary-endpoint factual readiness beside resumable forget, without semantic replay or independent process recovery.,
+#   comment=Independent native owner service with per-generation readiness, authentication witnesses and exact restart and expiry receipts. Reconstructs under host.lock without replaying input or replacing healthy processes.,
 # ]
 class Host:
     # @beacon[
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open and reconstruct the exclusive Store and row seeds. Record undecodable rows as warm-uncertain without replacing them. Keep stdio proofs and frozen retirements; the primary host alone owns the sign-in deadline alarms.,
+    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
                  collection_threshold=10800, collection_cadence=180, host_lock_fd=None,
-                 operation_id=None, start_token=None, ready_probe=None, fork_probe=None, stdio_proof=None, stdio_probe=None):
+                 operation_id=None, start_token=None, ready_probe=None, fork_probe=None, stdio_proof=None, stdio_probe=None,
+                 login_observer=None):
         import math
+        from .accounts import observe_login
         if (not math.isfinite(collection_threshold) or collection_threshold < 0 or
                 not math.isfinite(collection_cadence) or collection_cadence <= 0):
             raise ValueError('collection threshold must be finite nonnegative; cadence positive')
@@ -2161,6 +2175,8 @@ class Host:
         self.store.rows_writer = self.append_rows
         self.changed = asyncio.Event()
         self.launch_builder, self.auth_check = launch_builder, auth_check
+        self.login_observer = login_observer or ((lambda account, mode: (None, None, None))
+                                                 if auth_check or launch_builder else observe_login)
         # The proof a fork's notice fix rests on (fork_notice.probe). A host handed a test auth check or builder has no
         # real CLI to prove, so it proves nothing, and its forks keep today's behaviour, unless a test hands it a probe.
         self.fork_probe = fork_probe or (None if auth_check or launch_builder else fork_notice_probe)
@@ -2811,15 +2827,22 @@ class Host:
         else is uncertain and never repeated."""
         sid = record['native_uuid']
         receipt = self.store.get('receipts', sid, action['action_uuid'])
+        expiry = action.get('reason') == 'login_expiry'
         if receipt and receipt.get('completed'):
             action['status'] = 'completed'
+            if expiry and any(result.get('terminal_error') for result in receipt.get('results', [])):
+                action.update(status='blocked', failure='the reconciliation turn failed')
         else:
             action['status'] = 'blocked'
             record['recovery_attempt_failed'] = True
             self.supervisor.incident(record, 'recovery_uncertain', 'escalate',
                 action['incident_cursor'], action['source_message_uuids'],
                 {'action_uuid': action['action_uuid'], 'semantic_replay': False}, True)
+        if expiry and action['status'] == 'blocked':
+            action.setdefault('failure', 'host changed before recovery could be confirmed; not repeated')
         self.store.put('recoveries', sid, action, action['recovery_id'])
+        if expiry:
+            self.supervisor.quota_wake.stage_login_expiry(action)
 
     # @beacon[
     #   id=opc@Host.classify_ended,
@@ -2991,7 +3014,7 @@ class Host:
     #   id=opc@Host.admit_account,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Capture an immutable account before quota admission and bind its one-use handle to the exact launch UUID. A proven Manager self-fork or its resume follows its recorded login with same-model weekly room, or an explicit fork login override; every other admission keeps the new-work default.,
+    #   comment=Capture an immutable account for a caller's quota check and exact launch UUID. Keep Manager self-fork affinity or the new-work default; the expiry supervisor alone can pin a peer through the same ticket owner.,
     # ]
     def admit_account(self, *, execution_id, fork_from=None, fork_self_binding=None, model=None,
                       login=None, resume=False):
@@ -3016,16 +3039,46 @@ class Host:
                                                      login=login or 'parent', root=self.root)
         else:
             account = capture_selection(root=self.root)
+        return self.bind_account(sid, account, decision)
+
+    def bind_account(self, sid, account, decision=None, *, recovery_id=None):
+        """One-use launch ticket. The internal recovery binding is never accepted from IPC."""
         admission_id = secrets.token_urlsafe(24)
-        self.account_admissions[admission_id] = (sid, account, decision)
+        self.account_admissions[admission_id] = (sid, dict(account), decision, recovery_id)
         return {'admission_id': admission_id, 'account': dict(account),
                 **({'fork_login': decision} if decision is not None else {})}
+
+    async def expiry_peer(self, failed):
+        """Resolve enrolled native identities off-loop; pass only local quota evidence."""
+        from .accounts import known_login_expiry, recovery_peer
+        rows = {sid: record for sid, record, _ in self.store.cached_sessions()}
+        rows.update((sid, session.record) for sid, session in self.sessions.items())
+        frames = [{k: row.get(k) for k in ('execution_id', 'last_rate_limit_info', 'last_rate_limit_account',
+                                           'last_rate_limit_at', 'last_rate_limit_cursor')}
+                  for row in rows.values() if row.get('last_rate_limit_info')]
+        return await asyncio.to_thread(recovery_peer, failed, frames, now=self.supervisor.clock(),
+                                       expiry_lookup=lambda binding: known_login_expiry(binding, root=self.root))
+
+    def check_expiry_admission(self, sid, rid, old, resume, peer):
+        """The ticket admits only a replacement for this still-exact, proved-gone failure."""
+        from .accounts import same_login_folder
+
+        recovery = self.store.get('recoveries', sid, rid)
+        if (not resume or not old or not owner_proved_gone(old) or not recovery or recovery['status'] != 'claimed'
+                or not self.supervisor.expiry_matches(old, recovery)):
+            raise RuntimeError('the failed login generation is no longer current')
+        expected = recovery['expiry']['binding']
+        current, _, _ = self.login_observer(old['account'], expected['mode'])
+        if current != expected:
+            raise RuntimeError('the failed login grant changed before same UUID admission')
+        if not same_login_folder(peer):
+            raise RuntimeError('the recovery peer no longer holds the admitted Max login')
 
     # @beacon[
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Consume the exact quota-admitted account, or capture through admit_account: only Manager self-forks and their resumes get fork login affinity. Keep launch/fork/resume proofs, binary-proved channels with warning-only pipe fallback, and the generation's fixed account and lane before spawn.,
+    #   comment=Consume the UUID-bound account ticket, including the expiry supervisor's exact replacement ticket. Keep snapshot and single-owner proofs, pin the actual stored OAuth witness before spawn, and preserve binary-proved channels with pipe fallback.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -3051,7 +3104,7 @@ class Host:
         while the current binary has passed its proof. A fork from before this has no boundary and keeps today's behaviour."""
         from .launch import build_launch
         from .context import validate_target
-        from .accounts import launch_gate
+        from .accounts import launch_gate, known_login_expiry, LOGIN_RUNBOOK, STORED_OAUTH
         if self.stopping:
             raise RuntimeError('host stopping; launch not admitted')
         validate_target(context_target)
@@ -3073,9 +3126,11 @@ class Host:
         admitted = self.account_admissions.pop(admission_id, None)
         if admitted is None or admitted[0] != sid:
             raise ValueError('account admission must name this exact launch UUID')
-        account, fork_login = admitted[1], admitted[2]
+        account, fork_login, recovery_id = admitted[1:]
         async with self.launch_lock, launch_gate(self.root):
             old = self.store.get('sessions', sid)
+            if recovery_id:
+                self.check_expiry_admission(sid, recovery_id, old, resume, account)
             if resume:
                 refuse_archived(old)
             if old and not resume:
@@ -3133,6 +3188,7 @@ class Host:
                     if labels is not None and labels != old.get('labels'):
                         raise ValueError('resume cannot change execution labels')
                     labels = old.get('labels')
+                before, _, _ = self.login_observer(account, STORED_OAUTH)
                 auth = await self.auth_check() if self.auth_check else await subscription_preflight(account)
                 stdio = await self.prove_stdio()
                 fork_proof = await self.prove_fork_notice() if base is not None or (old or {}).get('forked_from') else None
@@ -3140,6 +3196,8 @@ class Host:
                     raise RuntimeError('host stopping; launch not admitted')
                 if old:
                     refuse_archived(self.store.get('sessions', sid))
+                if recovery_id:
+                    self.check_expiry_admission(sid, recovery_id, self.store.get('sessions', sid), resume, account)
                 if base:
                     refuse_archived(self.store.get('sessions', base['native_uuid']))
                 generation = old['generation'] + 1 if old else 1
@@ -3199,15 +3257,42 @@ class Host:
                                 'all_other_snapshot_bytes': 'identical',
                                 'prior_generation': old['generation'] if old else None,
                                 **({} if old else {'fork_base': 'cc-' + base['native_uuid']})})
+                # The preflight alone cannot identify the spawned credential. A profile or a
+                # future transport can override the stored lane; leave that witness unknown.
+                profile = spec.get('profile') or {}
+                profile_env = profile.get('env') or {}
+                child_env = spec['env']
+                overrides = {'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
+                             'ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN',
+                             'CLAUDE_SECURESTORAGE_CONFIG_DIR', 'CLAUDE_CODE_API_KEY_HELPER',
+                             'CLAUDE_CODE_BARE', 'CLAUDE_CODE_SIMPLE'}
+                auth_override = (profile.get('apiKeyHelper') or any(
+                    name in overrides or name.startswith('CLAUDE_CODE_USE_') for name in child_env.keys() | profile_env.keys()))
+                binding = None
+                if (before and auth.get('authMethod') == 'claude.ai' and not auth_override
+                        and 'CLAUDE_CONFIG_DIR' not in profile_env
+                        and child_env.get('CLAUDE_CONFIG_DIR') == account['config_dir']):
+                    after, basis, _ = self.login_observer(account, STORED_OAUTH)
+                    if after == before:
+                        binding = after
+                        if basis or known_login_expiry(binding, db=self.store.db):
+                            raise RuntimeError(f"Max-only launch refused: Claude {binding['label']}: native sign-in "
+                                               f"ended; renew now. Steps: {LOGIN_RUNBOOK}")
                 private_file(run_dir / 'launch.json', json.dumps(spec['safe'], indent=2).encode())
                 if role == 'Manager':
                     from .manager import publish_manager_prompt
                     publish_manager_prompt(system_prompt, self.root / 'manager-prompt-latest.md')
+                pending_recovery = (old or {}).get('pending_recovery')
+                if pending_recovery and not recovery_id:
+                    action = self.store.get('recoveries', sid, pending_recovery)
+                    if (action or {}).get('reason') == 'login_expiry':
+                        pending_recovery = None  # an explicit replacement does not inherit the old failure's claim
                 record = {'execution_id': 'cc-' + sid, 'native_uuid': sid, 'backend': 'claude',
                     'generation': generation, 'role': role, 'agent': agent, 'program': program,
                     'socket': socket_handle, 'parent': parent, 'cwd': cwd,
                     'labels': labels, 'account': {key: account.get(key) for key in
                         ('label', 'config_dir', 'identity', 'epoch')},
+                    **({'credential_binding': binding} if binding else {}),
                     **({'fork_login': fork_login} if fork_login is not None else {}),
                     # A fork's provenance: its base, and the base's last completed call when it was forked (what
                     # its first call should read from the cache); its own first call is kept as it completes.
@@ -3236,7 +3321,7 @@ class Host:
                     'native_state_required': (not bool(self.launch_builder) or
                         bool(spec['safe'].get('collector_envelope'))),
                     'pending_native_requests': {}, 'pending_control_requests': [],
-                    'pending_recovery': (old or {}).get('pending_recovery'),
+                    'pending_recovery': pending_recovery,
                     'pending_escalations': (old or {}).get('pending_escalations', []),
                     'recovery_attempt_failed': (old or {}).get('recovery_attempt_failed', False),
                     'prompt_sha256': hashlib.sha256(system_prompt.encode()).hexdigest(),
@@ -3384,7 +3469,7 @@ class Host:
     #   id=opc@Host.resume_snapshot,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Resume the exact stored snapshot through launch and the same quota-account ticket; only a Manager fork keeps its own recorded login with fresh weekly room. Every other ended conversation retains new-work default selection.,
+    #   comment=Resume the exact stored snapshot through launch and its account ticket. A typed expiry ticket alone pins a recovery peer; ordinary resumes keep the default and Manager fork affinity rules.,
     # ]
     async def resume_snapshot(self, execution_id, admission_id=None):
         """Resume the exact snapshot: a Manager fork keeps its own login with room, others keep the default."""

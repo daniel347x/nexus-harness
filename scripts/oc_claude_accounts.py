@@ -61,20 +61,34 @@ def _paste_code(url):
     return sys.stdin.readline().rstrip('\r\n')
 
 
+# @beacon[
+#   id=opc@claude_account_expiry_notice,
+#   slice_labels=opc-claude-seats,opc-claude-restart,
+#   kind=ast,
+#   comment=Send deadline warnings and retained expiry outcomes through the existing Manager on duty or inbox route, in the host monitor's voice. Only an outcome refuses to reopen an ended Claude recipient.,
+# ]
 async def _expiry_notice(label, key):
     """An internal host notice uses the ordinary current Manager/inbox route, not Dan's voice."""
-    from claude_headless.login_warnings import warning_key
+    from claude_headless.login_warnings import recovery_notice_text, warning_key
     from oc_steer import build_parser, run_manager
 
-    login = next((row for row in accounts.login_statuses() if row['label'] == label), {})
-    if not login:
-        return 1  # a missing reading is not proof that the warning cleared
-    if warning_key(login) != key:
-        return 1 if login['state'] == 'unknown' else 0
+    recovery = key.startswith('login-expiry:')
+    if recovery:
+        text = recovery_notice_text(label, key)
+        if text is None:
+            return 1
+    else:
+        login = next((row for row in accounts.login_statuses() if row['label'] == label), {})
+        if not login:
+            return 1  # a missing reading is not proof that the warning cleared
+        if warning_key(login) != key:
+            return 1 if login['state'] == 'unknown' else 0
+        text = ('CLAUDE LOGIN WARNING — message for Dan, not a ruling or a usage-limit switch.\n\n'
+                f"{login['warning']} ([ap:MKM0TW])\n\nPlease pass this to Dan. Renewal needs his browser approval. "
+                'No running sessions were stopped or moved.')
     args = build_parser().parse_args(['--manager', '--queue', '--asks', '--file', '-'])
-    text = ('CLAUDE LOGIN WARNING — message for Dan, not a ruling or a usage-limit switch.\n\n'
-            f"{login['warning']} ([ap:MKM0TW])\n\nPlease pass this to Dan. Renewal needs his browser approval. "
-            'No running sessions were stopped or moved.')
+    if recovery:
+        args.live_recipient_only = True  # this notice cannot reopen a different conversation
     return await run_manager(args, text, args.manager, who={'kind': 'session', 'label': 'Claude login monitor'})
 
 

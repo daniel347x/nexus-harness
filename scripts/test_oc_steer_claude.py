@@ -571,6 +571,27 @@ def test_a_manager_mid_turn_is_steered_at_its_next_tool_step_and_a_dry_run_sends
     assert oc_steer.claude_gate(steer_env.host.records[ids["260-a"]])[0] == "refuse"   # only the --manager path
 
 
+@pytest.mark.parametrize("ends_while_waiting", [False, True])
+def test_expiry_notice_does_not_reopen_an_ended_manager(steer_env, monkeypatch, ends_while_waiting):
+    ids = managers(steer_env, monkeypatch)
+    record = steer_env.host.records[ids["260"]]
+    ended = {**record, "owner": "gone", "state": "exited"}
+    if ends_while_waiting:
+        record.update(primary_turn_open=True, native_session_state="running")
+        monkeypatch.setattr(oc_steer, "claude_queue", lambda *a, **k: ("resume", "ended", ended))
+    else:
+        record.update(ended)
+    options = dict(program=None, manager="260", session="260-a", rules=False, asks=True, queue=True)
+    code, out = steer(steer_env, live_recipient_only=True, **options)
+    assert code == 1 and "does not reopen" in out
+    assert not steer_env.host.sent and "resume" not in steer_env.host.methods()
+    # The private flag does not change ordinary Manager steering.
+    record.update(ended)
+    code, out = steer(steer_env, **options)
+    assert code == 0, out
+    assert steer_env.host.methods().count("resume") == 1 and len(steer_env.host.sent) == 1
+
+
 # ------------------------------------------------------------------------------------ the seal, both backends
 
 def seal_env(env, monkeypatch):

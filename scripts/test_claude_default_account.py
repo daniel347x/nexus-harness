@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+from pathlib import Path
 import sqlite3
 import time
 import uuid
@@ -18,6 +19,7 @@ from claude_headless.host import Host
 from test_claude_accounts import native, fake_native_status
 from test_claude_fork_host import real_builder, ready, turn, fork, launch_base, manager_mid_turn
 from test_claude_headless_host import auth, send, teardown, until
+from test_claude_headless_supervision import TIME_LIMIT, frame
 from test_oc_claude import FakeHost, live, done_receipt, S, nosleep
 
 
@@ -486,6 +488,361 @@ def test_recorded_fork_room_uses_real_observation_age_and_exact_identity(
         logins, weekly_meter, percent, age, reset, raw, expected):
     weekly_meter(logins[0], percent, age=age, reset=reset, raw=raw)
     assert accounts.fork_login_room(logins[0])[0] is expected
+
+
+FIXTURE_CREDENTIAL = 'synthetic credential, never projected'
+
+
+@pytest.fixture
+def expiry_host(tmp_path, real_builder, logins, monkeypatch):
+    """Same account fixtures and production launch builder, with native wire and auth stand-ins."""
+    from claude_headless import login_warnings
+
+    personal, work = logins
+    monkeypatch.setenv('OC_USAGE_DB', str(tmp_path / 'usage.sqlite'))
+    now = time.time()
+
+    def grant(account, *, end=None, **fields):
+        oauth = {'accessToken': FIXTURE_CREDENTIAL, 'refreshToken': 'synthetic refresh',
+                 'expiresAt': int((now + 8 * 3600) * 1000),
+                 'refreshTokenExpiresAt': int((now + 20 * 86400 if end is None else end) * 1000), **fields}
+        accounts._write(accounts.credentials_path(account), {'claudeAiOauth': oauth})
+
+    def status(directory=None):
+        row = fake_native_status(directory)
+        return {**row, 'apiProvider': 'firstParty'}  # no native command, no inference
+
+    monkeypatch.setattr(accounts, 'auth_status', status)
+    for account in logins:
+        grant(account)
+
+    async def start(auth_check=auth, login_observer=accounts.observe_login):
+        root = accounts.selector_path().parent / 'claude-headless'
+        host = Host(root, tmp_path / 'h.sock', auth_check=auth_check, login_observer=login_observer)
+        notices = []
+
+        async def notify(label, key):
+            notices.append((label, login_warnings.recovery_notice_text(label, key)))
+            return True
+
+        host.login_warnings = login_warnings.LoginWarnings(root, notify=notify)
+        host.login_warnings.next_check = float('inf')  # only the expiry outcome, not the recurring date alarms
+        return host, notices
+
+    async def launch_on(host, label=None, *, role='conductor'):
+        eid = str(uuid.uuid4())
+        ticket = (host.bind_account(eid, accounts.resolve_account(label))['admission_id'] if label else None)
+        row = await host.launch(native_uuid=eid, cwd=str(tmp_path), model='haiku', effort='low',
+                                system_prompt='same persona', role=role, admission_id=ticket)
+        await until(lambda: ready(host, eid))
+        return host.sessions[row['native_uuid']]
+
+    return start, grant, launch_on
+
+
+async def expiry_input(session):
+    mid = str(uuid.uuid4())
+    await session.send(mid, 'hold', 'original fixture text must never replay')
+    await until(lambda: session.store.get('receipts', session.sid, mid)['started'])
+    return mid
+
+
+def expiry_result(session, mid, result=TIME_LIMIT, **extra):
+    frame(session, {'type': 'result', 'uuid': 'expiry-result', 'subtype': 'success', 'is_error': True,
+                    'result': result, 'user_message_uuid': mid, **extra})
+    frame(session, {'type': 'system', 'subtype': 'session_state_changed', 'state': 'idle'})
+
+
+async def expiry_cleanup(host):
+    await teardown(host, asyncio.create_task(asyncio.sleep(999)))
+
+
+def test_terminal_login_expiry_recovers_only_the_failed_generation(expiry_host, logins, weekly_meter):
+    start, grant, launch_on = expiry_host
+
+    async def scenario():
+        host, notices = await start()
+        try:
+            home = Path.home()
+            directory = home / '.claude-third'
+            native(home, directory, 'third@example.test')
+            registry = accounts._read(accounts.registry_path())
+            registry['emails']['third'] = 'third@example.test'
+            registry['directories'].append(str(directory))
+            accounts._write(accounts.registry_path(), registry)
+            third = accounts.resolve_account('third')
+            grant(third)
+            weekly_meter(logins[1], 92)
+            weekly_meter(third, 97)
+            failed = await launch_on(host, role='Manager')
+            same_login = await launch_on(host, role='worker')
+            peer = await launch_on(host, 'work', role='worker')
+            healthy_mid = await expiry_input(same_login)
+            for session in (same_login, peer):
+                assert session.generation == 1
+            healthy_before = [(s.process.pid, s.record['process_witness']) for s in (same_login, peer)]
+            # Normal access-token rotation does not change the original refresh grant.
+            grant(logins[0], accessToken='another synthetic access token')
+            mid = await expiry_input(failed)
+            expiry_result(failed, mid, errors=['fixture provider diagnostic must not be projected'])
+            expiry_result(failed, mid)  # same native result identity, different arrival cursor
+            binding = failed.record['credential_binding']
+            proof = accounts.known_login_expiry(binding)
+            assert (binding['label'], binding['mode'], proof) == ('personal', 'stored_oauth', 'native_time_limit')
+            status = next(row['login'] for row in accounts.login_rows() if row['label'] == 'personal')
+            assert status['state'] == 'expired' and status['usable_for_new_work'] is False
+            with pytest.raises(RuntimeError, match='Max-only launch refused: Claude personal'):
+                await launch_on(host)
+            assert failed.process.returncode is None  # no close or replay from the result parser
+
+            await host.supervisor.tick()
+            await until(lambda: host.state(failed.sid)['owner'] == 'gone')
+            assert failed.record['close_reason'] == 'login_expiry'
+            await host.supervisor.tick()
+            await until(lambda: host.store.records('recoveries', failed.sid)[0]['status'] == 'completed')
+            action, = host.store.records('recoveries', failed.sid)
+            resumed = host.sessions[failed.sid]
+            assert resumed.generation == 2 and resumed.record['account']['label'] == 'work'
+            assert '--resume' in resumed.record['launch']['argv'] and failed.sid in resumed.record['launch']['argv']
+            for name in ('settings.json', 'mcp.json', 'prompt.md'):
+                assert (Path(failed.record['run_dir']) / name).read_bytes() == (Path(resumed.record['run_dir']) / name).read_bytes()
+            sends = [json.loads(line) for line in host.store.path(failed.sid, 2, 'stdin').read_bytes().splitlines()]
+            exact, = [line for line in sends if line['type'] == 'user']
+            assert exact['uuid'] == action['action_uuid'] and 'Check current worker Results' in exact['message']['content']
+            assert 'original fixture text' not in exact['message']['content']
+            receipt = host.store.get('receipts', failed.sid, mid)
+            assert receipt['results'][0]['category'] == 'login_expiry'
+            assert 'must not be projected' not in json.dumps(receipt)
+            assert FIXTURE_CREDENTIAL not in json.dumps(resumed.record) + json.dumps(action)
+            assert action['original_replay'] is False and action['message_receipt'] == exact['uuid']
+            assert [(s.process.pid, s.record['process_witness']) for s in (same_login, peer)] == healthy_before
+            assert not host.store.get('receipts', same_login.sid, healthy_mid)['completed']
+            assert not host.store.records('recoveries', same_login.sid)
+            assert not accounts.selector_path().exists()
+            grant(logins[0], end=time.time() + 25 * 86400)
+            renewed = await launch_on(host)
+            assert renewed.record['credential_binding'] != binding and not accounts.known_login_expiry(
+                renewed.record['credential_binding'])
+
+            # A delayed observation for the actual former object cannot touch generation 2.
+            host.supervisor.result(failed, {'is_error': True, 'result': TIME_LIMIT}, 'stale-result', [mid], {})
+            for _ in range(3):
+                await host.supervisor.tick()
+                await asyncio.gather(*host.supervisor.quota_wake.tasks.values())
+            assert host.sessions[failed.sid] is resumed
+            (label, text), = notices
+            assert label == 'personal' and 'Same conversation resumed on work (generation 2)' in text
+            assert 'original fixture text' not in text and 'must not be projected' not in text
+            assert len(host.store.records('quota_checks')) == 1
+        finally:
+            await expiry_cleanup(host)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('fact,expected', [
+    ('time_limit', 'login_ended_time_limit'), ('cleared', 'credential_cleared'),
+    ('other_folder', None), ('missing', None), ('new_grant', None),
+    ('annual_with_monthly_clear', None), ('annual_proof', 'annual_credential_expired'), ('annual_replaced', None),
+])
+def test_expiry_folder_evidence_is_bound_and_unknown_is_not_expiry(expiry_host, logins, fact, expected):
+    start, grant, launch_on = expiry_host
+
+    async def scenario():
+        revision = 'annual-fixture-revision'
+
+        def observe(account, mode):
+            if mode == accounts.ANNUAL_OAUTH:
+                basis = 'annual_credential_expired' if fact in ('annual_proof', 'annual_replaced') else None
+                return {**{k: account[k] for k in ('label', 'config_dir', 'identity')},
+                        'mode': mode, 'revision': revision}, basis, None
+            return accounts.observe_login(account, mode)
+
+        host, notices = await start(login_observer=observe)
+        try:
+            failed = await launch_on(host)
+            personal, work = logins
+            binding = failed.record['credential_binding']
+            if fact == 'time_limit':
+                grant(personal, loginEnded='time_limit')
+            if fact in ('cleared', 'annual_with_monthly_clear'):
+                grant(personal, accessToken='', refreshToken='', expiresAt=0)
+            if fact.startswith('annual'):
+                binding = observe(personal, accounts.ANNUAL_OAUTH)[0]
+                failed.update(credential_binding=binding)
+                if fact == 'annual_replaced':
+                    revision = 'another-annual-fixture-revision'
+            if fact == 'other_folder':
+                grant(work, loginEnded='time_limit')
+            if fact == 'missing':
+                accounts.credentials_path(personal).unlink()
+            if fact == 'new_grant':
+                grant(personal, end=time.time() + 25 * 86400)
+            mid = await expiry_input(failed)
+            expiry_result(failed, mid, TIME_LIMIT if fact == 'new_grant' else 'Unauthorized (401)')
+            receipt = host.store.get('receipts', failed.sid, mid)
+            assert receipt['results'][0].get('expiry_basis') == (expected or
+                ('native_time_limit' if fact == 'new_grant' else None))
+            assert accounts.known_login_expiry(binding) == expected
+            if fact == 'annual_proof':
+                assert not accounts.known_login_expiry(accounts.observe_login(personal, accounts.STORED_OAUTH)[0])
+            if expected:
+                assert host.store.records('recoveries', failed.sid)[0]['expiry']['binding'] == binding
+                # Cancellation uses the actual recovery owner while the process is still idle.
+                host.supervisor.resolve_recovery(failed.sid, failed.record['pending_recovery'], 'cancelled by fixture operator')
+            await host.supervisor.tick()
+            assert failed.process.returncode is None and failed.generation == 1 and not notices
+            if expected:
+                await host.dispatch({'method': 'close_input',
+                                     'params': {'execution_id': failed.record['execution_id'], 'generation': 1}})
+                await until(lambda: host.state(failed.sid)['owner'] == 'gone')
+                await host.supervisor.tick()
+                assert not host.sessions and not notices
+            assert [r['status'] for r in host.store.records('recoveries', failed.sid)] == (['cancelled'] if expected else [])
+        finally:
+            await expiry_cleanup(host)
+
+    asyncio.run(scenario())
+
+
+def test_proved_expiry_exit_reports_no_peer_and_dedupes_after_host_reopen(expiry_host, logins):
+    start, grant, launch_on = expiry_host
+
+    async def scenario():
+        first, notices = await start()
+        try:
+            failed = await launch_on(first)
+            # Valid Max auth is not enough: a proved quota lockout is not a healthy destination.
+            work = await launch_on(first, 'work')
+            work.update(last_rate_limit_account=work.record['account'], last_rate_limit_at=time.time(),
+                        last_rate_limit_info={'rateLimitType': 'seven_day', 'status': 'rejected',
+                                              'resetsAt': time.time() + 86400, 'overageStatus': 'rejected'})
+            mid = await expiry_input(failed)
+            grant(logins[0], accessToken='', refreshToken='', expiresAt=0)
+            failed.process.stdin.close()  # fixture exit without a result; not a production close
+            await until(lambda: first.state(failed.sid)['owner'] == 'gone')
+            await first.supervisor.tick()
+            await asyncio.gather(*first.supervisor.actions.values())
+            (held,), (notice,) = first.store.records('recoveries'), first.store.records('quota_checks')
+            assert held['status'] == 'blocked' and held['failure'] == 'no healthy authorized peer'
+            assert held['expiry']['result_cursor'] is None
+            assert first.store.get('receipts', failed.sid, mid)['status'] == 'uncertain'
+            assert len(first.store.receipts(failed.sid)) == 1
+            assert notice['status'] == 'scheduled' and not notices
+        finally:
+            await expiry_cleanup(first)
+
+        second, notices = await start()
+        try:
+            for _ in range(2):
+                await second.supervisor.tick()
+                await asyncio.gather(*second.supervisor.quota_wake.tasks.values())
+            assert not second.sessions and second.state(failed.sid)['generation'] == 1
+            assert second.store.records('recoveries') == [held]
+            assert second.store.records('quota_checks')[0]['status'] == 'submitted'
+            (_, text), = notices
+            assert 'no healthy authorized peer' in text
+        finally:
+            await expiry_cleanup(second)
+
+        third, notices = await start()
+        try:
+            await third.supervisor.tick()
+            assert not third.sessions and not third.supervisor.quota_wake.tasks and not notices
+        finally:
+            await expiry_cleanup(third)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('point', ['preflight', 'after_receipt'])
+def test_expiry_failed_resume_does_not_retry_or_emit_native_error(expiry_host, monkeypatch, point):
+    start, _, launch_on = expiry_host
+    from claude_headless.host import NativeSession
+
+    async def scenario():
+        attempts = []
+
+        async def auth_check():
+            attempts.append(True)
+            if len(attempts) == 2 and point == 'preflight':
+                raise RuntimeError('fixture provider diagnostic must not be projected')
+            return await auth()
+
+        real_send = NativeSession.send
+
+        async def lose_transport_after_admission(session, *args, **kwargs):
+            receipt = await real_send(session, *args, **kwargs)
+            if session.generation == 2 and kwargs.get('recovery_id'):
+                session.process.stdin.close()  # the exact fixture owner exits with no result
+            return receipt
+
+        if point == 'after_receipt':
+            monkeypatch.setattr(NativeSession, 'send', lose_transport_after_admission)
+        host, notices = await start(auth_check=auth_check)
+        try:
+            failed = await launch_on(host)
+            mid = await expiry_input(failed)
+            expiry_result(failed, mid)
+            await host.supervisor.tick()
+            await until(lambda: host.state(failed.sid)['owner'] == 'gone')
+            await host.supervisor.tick()
+            await asyncio.gather(*host.supervisor.actions.values())
+            if point == 'after_receipt':
+                await until(lambda: host.state(failed.sid)['owner'] == 'gone')
+            for _ in range(3):
+                await host.supervisor.tick()
+                await asyncio.gather(*host.supervisor.actions.values(), *host.supervisor.quota_wake.tasks.values())
+            action, = host.store.records('recoveries')
+            assert action['status'] == 'blocked' and action['destination'] == 'work'
+            assert len(attempts) == 2 and not host.sessions and not host.account_admissions
+            assert 'must not be projected' not in json.dumps(action) + json.dumps(notices)
+            if point == 'after_receipt':
+                assert host.store.get('receipts', failed.sid, action['action_uuid'])['status'] == 'uncertain'
+            (_, text), = notices
+            assert 'did not complete' in text
+        finally:
+            await expiry_cleanup(host)
+
+    asyncio.run(scenario())
+
+
+def test_stale_expiry_claim_cannot_replace_a_deliberate_same_uuid_resume(expiry_host, logins, monkeypatch):
+    start, grant, launch_on = expiry_host
+
+    async def scenario():
+        host, notices = await start()
+        choosing, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_peer(_):
+            choosing.set()
+            await release.wait()
+            return logins[1]
+
+        monkeypatch.setattr(host, 'expiry_peer', slow_peer)
+        try:
+            failed = await launch_on(host)
+            expiry_result(failed, await expiry_input(failed))
+            await host.supervisor.tick()
+            await until(lambda: host.state(failed.sid)['owner'] == 'gone')
+            await host.supervisor.tick()
+            await asyncio.wait_for(choosing.wait(), 3)
+            grant(logins[0], end=time.time() + 25 * 86400)
+            manual = await host.resume_snapshot(failed.sid)
+            await until(lambda: ready(host, failed.sid))
+            release.set()
+            await asyncio.gather(*host.supervisor.actions.values())
+            resumed = host.sessions[failed.sid]
+            assert resumed.generation == manual['generation'] == 2
+            assert resumed.record['account']['label'] == 'personal' and not resumed.record['pending_recovery']
+            assert host.store.records('recoveries')[0]['status'] == 'cancelled'
+            await host.supervisor.tick()
+            assert len(host.store.receipts(failed.sid)) == 1 and not notices
+        finally:
+            release.set()
+            await expiry_cleanup(host)
+
+    asyncio.run(scenario())
 
 
 def test_new_fork_client_keeps_old_host_api_and_says_why_it_takes_default(tmp_path, logins):

@@ -1,6 +1,10 @@
 """The live host's sign-in deadline alarms. Never selects, closes or continues work."""
 import asyncio
+from contextlib import closing
+import json
 from pathlib import Path
+import re
+import sqlite3
 import subprocess
 
 from . import accounts
@@ -19,11 +23,46 @@ def warning_key(login):
 
 async def _send_notice(label, key):
     # The launcher supplies the same Workflowy dependencies as an ordinary Manager steer.
-    # Only label and deadline cross the process boundary; the child rechecks the warning.
+    # Only the label and deadline or retained episode key cross the process boundary.
     child = await asyncio.create_subprocess_exec(
         'bash', str(LAUNCHER), 'claude_accounts', '_expiry-notice', label, key,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return await child.wait() == 0
+
+
+def recovery_notice_text(label, key):
+    """Read one committed outcome and compose from its typed fields, never provider output."""
+    if not accounts.valid_label(label) or not re.fullmatch(r'login-expiry:[0-9a-f]{64}', key):
+        return None
+    path = accounts.selector_path().parent / 'claude-headless' / 'host.sqlite3'
+    try:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as con:
+            row = con.execute("SELECT body FROM quota_checks WHERE sid='' AND rid=?", (key,)).fetchone()
+        episode = json.loads(row[0]) if row else {}
+        eid, generation = episode.get('execution_id'), episode.get('generation')
+        if (episode.get('kind') != 'login_expiry' or episode.get('status') != 'submitting'
+                or episode.get('account') != {'label': label} or not isinstance(eid, str)
+                or not re.fullmatch(r'cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', eid)
+                or type(generation) is not int or generation < 1):
+            return None
+    except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError):
+        return None
+    if episode.get('outcome') == 'resumed':
+        destination, resumed = episode.get('destination'), episode.get('resumed_generation')
+        if not accounts.valid_label(destination) or type(resumed) is not int or resumed != generation + 1:
+            return None
+        outcome = f'Same conversation resumed on {destination} (generation {resumed}) and received a reconciliation turn.'
+    elif episode.get('outcome') == 'no_peer':
+        outcome = 'Not resumed: no healthy authorized peer was available.'
+    elif episode.get('outcome') == 'failed':
+        outcome = 'Automatic resume or its reconciliation did not complete. Inspect the exact recovery receipt.'
+    else:
+        return None
+    return ('CLAUDE LOGIN EXPIRY — automated outcome, not a new instruction from Dan.\n\n'
+            f'The {label} login expired for {eid}, generation {generation}. {outcome} '
+            'No original input was replayed and the new-work default was not changed. '
+            'Other affected conversations have their own recovery receipts. '
+            'Please pass this to Dan; renewal steps: [ap:MKM0TW].')
 
 
 # @beacon[

@@ -5,7 +5,8 @@ terminal driver, pane server or replacement OpenCode client. Claude handles subs
 inference, native tools/retries and transcripts. The host adds **no execution/control/initialize
 deadline**. It neither purchases usage nor logs in/upgrades. It adds one journaled recovery
 `continue` only after an explicit terminal capacity error or proved missing-result process
-exit, never during native retries or because of silence, and never after a usage-limit lockout
+exit, plus a distinct same-conversation [sign-in expiry handoff](#stored-login-expiry-exact-generation-handoff).
+It never continues during native retries, because of silence or after a usage-limit lockout
 ([halt](#usage-limit-lockout-halted-never-resumed-automatically)). The pane provides viewing and Manager Send
 independently of the host's lifetime. Seats are started
 by the oc_* scripts through `scripts/oc_claude.py` ([Seats](#seats-through-the-oc_-scripts)).
@@ -630,6 +631,7 @@ Registry (`supervision.classify_result`), applied only to terminal result error 
 | Match | Handler |
 |---|---|
 | authorized interruption + interrupted/aborted/`aborted_*` native reason (2.1.300 ends an interrupted retry with `aborted_streaming`) | record; no continue |
+| native sign-in time limit, or terminal auth plus matching native grant clearance | retain typed expiry; only an exact bound failure can hand off |
 | not-logged-in/auth/401/OAuth | alert Dan; no auth changes/respawn |
 | entitlement/credits/billing/402/403/spend | alert Dan; no purchase/overage/fallback |
 | context/prompt too long; max turns; budget; invalid config/flag | continuation/configuration needed; escalate, never auto-compact |
@@ -684,7 +686,7 @@ A late orphan's `ownership_unknown` escalation is answered when the recheck prov
 open it would hold the recovery. Exit details are recorded, null when unknown; no decision reads an
 unknown exit as success or failure.
 
-### A Manager is never continued automatically
+### A Manager never gets a generic automatic continuation
 
 Dan's rule: after a crash, a lockout, an interrupt or a host restart, a **Manager** gets no automatic
 `continue`. Only Dan knows what changed meanwhile (another Manager, a sub-session, a ruling), so an automatic
@@ -698,7 +700,30 @@ Labelled notifications are exceptions, not continuations: watch-coverage ownersh
 notice use the appropriate current-primary/current-Manager reconnect/exact-receipt
 path (below). They carry no original input and ask the Manager to inspect current work and coordinate
 Conductors at existing program authority. Generic crash, interrupt, restart and
-weekly-window Manager continuations stay banned; the host never decides to switch accounts.
+weekly-window Manager continuations stay banned. A proved sign-in expiry uses the exact handoff
+below, not a generic continuation or a new default.
+
+### Stored login expiry: exact generation handoff
+
+Each new stored OAuth generation can retain its native account identity, folder, auth mode
+and refresh-grant witness. Access-token refresh does not renew that grant. The native sign-in
+time-limit error is distinct from ordinary auth and quota. A matching `loginEnded: time_limit`
+or explicitly cleared OAuth token pair can also establish expiry with terminal auth or a newly
+proved unexpected exit during unfinished work. A missing file, a clock alone, or a file from a
+different login does not establish a failed generation. Older adopted owners without a witness
+remain alert-only; adoption does not guess or retrofit a credential.
+
+An exact expiry marks only that grant unusable for new work. Only the failed generation can be
+closed, through the normal idle `close_input` path. If it still has work or ownership is
+uncertain, the host leaves it alone. Once the old owner and drains are gone, the existing
+recovery journal claims one same-UUID resume. Admission pins a different enrolled Max login,
+preferring current weekly headroom when available; unknown quota or expiry does not exclude
+an otherwise verified login. The selector is unchanged. The affected conversation, including
+a Manager where applicable, gets one labelled reconciliation input under an exact receipt, not
+the failed input. A cancelled or superseded handoff is never rearmed. No peer or a failed
+handoff is retained for inspection, not retried. The Manager on duty or inbox gets one labelled
+outcome per failed grant without reopening an unrelated Claude recipient. Read individual
+recovery receipts for other affected UUIDs.
 
 ### Watch coverage coordination
 
@@ -848,7 +873,8 @@ process's account. Global cap unchanged; quota guards/reports are account-specif
 Notices stay at most 4,096 UTF-8 bytes, without per-session lists. Selecting adds no confirmation
 or quota-check gate; a default change is not a restart receipt or session migration.
 
-The Max launch preflight uses the captured folder's `claude auth status --json`.
+The Max launch preflight uses the captured folder's `claude auth status --json` and any exact
+expiry fact for that stored grant.
 For a stored subscription login, the JSON expiry is the late edge of Claude Code's
 three-day sign-in window. A native sign-out or arrival at the early edge refuses
 **only a new process generation**. Unknown expiry warns and does not refuse.

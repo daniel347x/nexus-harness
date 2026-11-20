@@ -36,6 +36,10 @@ PREFERENCE_KEYS = {'hasCompletedOnboarding', 'lastOnboardingVersion', 'installMe
 LOGIN_RUNBOOK = 'https://workflowy.com/#/a1b2c3d4e5f6'  # [ap:MKM0TW]
 SIGN_IN_WINDOW = timedelta(days=3)    # Claude 2.1.325 text gives this window, JSON gives its upper bound.
 LOGIN_LEAD = timedelta(days=2)
+STORED_OAUTH = 'stored_oauth'
+ANNUAL_OAUTH = 'annual_oauth'
+EXPIRY_BASES = {STORED_OAUTH: ('native_time_limit', 'login_ended_time_limit', 'credential_cleared'),
+                ANNUAL_OAUTH: ('annual_credential_expired',)}
 
 
 def registry_path():
@@ -209,33 +213,101 @@ def _iso(date):
 
 
 # @beacon[
+#   id=opc@claude_observe_login,
+#   slice_labels=opc-claude-seats,opc-claude-restart,
+#   kind=ast,
+#   comment=Observe the exact folder identity and refresh grant end without exporting tokens or hashing them. A precise grant end survives access refresh; without it only the unchanged file version binds. Missing and torn reads prove nothing; the annual lane has a separate revision owner.,
+# ]
+def observe_login(account, mode):
+    """Return (binding, expiry basis, grant end) without retaining the native credential document."""
+    if mode != STORED_OAUTH or 'config_dir' not in account:
+        return None, None, None
+    path = credentials_path(account)
+    try:
+        def version(stat):
+            return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+        with path.open('rb') as stream:
+            before = version(os.fstat(stream.fileno()))
+            oauth = json.load(stream).get('claudeAiOauth')
+        if not isinstance(oauth, dict) or before != version(path.stat()):
+            return None, None, None
+        date = _expiry(oauth.get('refreshTokenExpiresAt'), millis=True)
+        cleared = (oauth.get('accessToken') == oauth.get('refreshToken') == ''
+                   and type(oauth.get('expiresAt')) in (int, float) and oauth['expiresAt'] == 0)
+        basis = ('login_ended_time_limit' if oauth.get('loginEnded') == 'time_limit' else
+                 'credential_cleared' if cleared else None)
+        binding = None
+        if account.get('identity') and valid_label(account.get('label')):
+            if not same_login_folder(account):
+                return None, None, None
+            if before != version(path.stat()):
+                return None, None, None
+            if date or basis or oauth.get('accessToken') or oauth.get('refreshToken'):
+                revision = ('grant:' + _iso(date) if date else
+                            'file:' + hashlib.sha256(json.dumps(before).encode()).hexdigest())
+                binding = {**{k: account[k] for k in ('label', 'identity', 'config_dir')},
+                           'mode': mode, 'revision': revision}
+        return binding, basis, date
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None, None, None
+
+
+def same_login_folder(account):
+    current = _folder_identity(account['config_dir'], _read(registry_path()))
+    return all(current[k] == account[k] for k in ('label', 'identity', 'config_dir'))
+
+
+def login_expiry_key(binding):
+    """One key per actual login grant, independent of the new-work selector epoch."""
+    return 'login-expiry:' + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+
+
+def known_login_expiry(binding, *, db=None, root=None):
+    """Read the host's committed matching fact; no host contact and no refusal on missing evidence."""
+    if not binding:
+        return None
+    key = login_expiry_key(binding)
+    sql = 'SELECT value FROM meta WHERE key=?'
+    try:
+        if db is not None:
+            row = db.execute(sql, (key,)).fetchone()
+        else:
+            path = (Path(root) if root is not None else selector_path().parent / 'claude-headless') / 'host.sqlite3'
+            with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as con:
+                row = con.execute(sql, (key,)).fetchone()
+        return row[0] if row and row[0] in EXPIRY_BASES.get(binding['mode'], ()) else None
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+
+
+# @beacon[
 #   id=opc@claude_login_health,
 #   slice_labels=opc-basic,opc-claude-seats,opc-allocator-agent,
 #   kind=ast,
-#   comment=Projects one native login's auth state and earliest and latest UTC sign-in end. Claude JSON gives the last date; only the refresh grant end can back it up after sign-out. Warn from two days before early cutoff; only proved sign-out or a reached cutoff makes the login unusable for new work.,
+#   comment=Projects native sign-in state and its early and late edges. A native clear or a retained terminal expiry applies only to the matching stored login witness, never a replacement or annual credential. Unknown expiry stays nonblocking.,
 # ]
-def login_health(account, auth, *, now=None):
+def login_health(account, auth, *, now=None, expiry_lookup=known_login_expiry):
     """Secret-free projection. An unreadable deadline is not a sign-out or a quota reading."""
     date = _expiry(auth.get('loginExpiresAt'))
     logged_in = auth.get('loggedIn')
     logged_in = logged_in if type(logged_in) is bool else None
     method = auth.get('authMethod')
     method = method if method in ('claude.ai', 'none', 'api_key', 'oauth_token', 'api_key_helper', 'third_party') else None
-    if date is None and method in (None, 'claude.ai', 'none') and 'config_dir' in account:
-        try:
-            oauth = _read(credentials_path(account)).get('claudeAiOauth') or {}
-            date = _expiry(oauth.get('refreshTokenExpiresAt'), millis=True)
-            if (oauth.get('loginEnded') == 'time_limit' and not oauth.get('accessToken')
-                    and not oauth.get('refreshToken')):
-                logged_in = False
-        except (OSError, ValueError, TypeError, AttributeError):
-            pass  # Missing or unreadable metadata does not prove expiry.
+    binding, native_end, grant = (observe_login(account, STORED_OAUTH) if method in (None, 'claude.ai', 'none')
+                                  else (None, None, None))
+    date = date or grant
+    if native_end == 'credential_cleared' or (native_end and logged_in is not True):
+        logged_in = False
+    retained = expiry_lookup(binding) if binding else None
     now = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc)
     start = date - SIGN_IN_WINDOW if date is not None else None
     earliest, latest = _iso(start), _iso(date)
     window = f'earliest cutoff {earliest}, ends by {latest}' if earliest else 'deadline unknown'
     if logged_in is False:
         state, usable, detail = 'signed_out', False, f'signed out; renew now ({window})'
+    elif retained or native_end:
+        state, usable, detail = 'expired', False, f'native sign-in ended; renew now ({window})'
     elif start is None:
         state, usable, detail = 'unknown', None, 'sign-in deadline unknown'
     elif now >= date:
@@ -253,7 +325,7 @@ def login_health(account, auth, *, now=None):
     warning = None if state == 'ready' else f'{message}. Steps: {LOGIN_RUNBOOK}'
     return {'label': label, 'logged_in': logged_in, 'auth_method': method, 'state': state, 'usable_for_new_work': usable,
             'window_start_at': earliest, 'expires_at': latest, 'message': message, 'warning': warning,
-            'runbook_url': LOGIN_RUNBOOK}
+            'runbook_url': LOGIN_RUNBOOK, **({'expiry_basis': retained or native_end} if retained or native_end else {})}
 
 
 # @beacon[
@@ -459,11 +531,22 @@ def capture_selection(*, root=None):
 #   id=opc@fork_login_room,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Read only the latest recorded weekly meter for this exact Claude identity; below 90 percent and at most two hours old admits parent affinity. Missing, stale or unusable evidence takes the default without a network read.,
+#   comment=Parent affinity uses the shared local weekly reading for this exact Claude identity. Below 90 percent with current evidence admits affinity; unknown room takes the default without a network read.,
 # ]
 def fork_login_room(account, *, now=None):
     """Return (has room, reason) from the offline usage ledger, never a live meter call."""
     now = time.time() if now is None else now
+    reading, reason = _weekly_reading(account, now)
+    if reading is None:
+        return False, reason
+    age, percent = reading
+    if percent >= 90:
+        return False, f'weekly usage is {percent:g}% (parent affinity needs below 90%)'
+    return True, f'weekly usage is {percent:g}%, reading {age / 60:.0f} min old'
+
+
+def _weekly_reading(account, now):
+    """The current identity-matched weekly reading shared by fork affinity and expiry recovery."""
     try:
         from usage_db_quota import default_db
         with contextlib.closing(sqlite3.connect(default_db().resolve().as_uri() + '?mode=ro', uri=True,
@@ -473,23 +556,21 @@ def fork_login_room(account, *, now=None):
                 "WHERE provider='claude' AND account=? AND window='weekly' "
                 "ORDER BY observed_at DESC, sampled_at DESC, id DESC LIMIT 1", (account['label'],)).fetchone()
         if row is None:
-            return False, 'weekly room is unknown (no recorded reading)'
+            return None, 'weekly room is unknown (no recorded reading)'
         observed, percent, reset, reported_age, raw = row
         payload = json.loads(raw or '{}')
         identity = (payload.get('account') or {}).get('identity')
         if not account.get('identity') or identity != account['identity']:
-            return False, 'weekly room is unknown (reading belongs to another or unknown login identity)'
-        if any(not isinstance(value, (int, float)) or not math.isfinite(value)
-               for value in (observed, percent, reset)):
-            return False, 'weekly room is unknown (incomplete recorded reading)'
+            return None, 'weekly room is unknown (reading belongs to another or unknown login identity)'
+        if (any(type(value) not in (int, float) or not math.isfinite(value) for value in (observed, percent, reset))
+                or percent < 0):
+            return None, 'weekly room is unknown (incomplete recorded reading)'
         age = max(now - observed, reported_age or 0)
         if observed > now or age > 7200 or reset <= now:
-            return False, 'weekly room is unknown (recorded reading is stale or its window ended)'
-        if not 0 <= percent < 90:
-            return False, f'weekly usage is {percent:g}% (parent affinity needs below 90%)'
-        return True, f'weekly usage is {percent:g}%, reading {age / 60:.0f} min old'
+            return None, 'weekly room is unknown (recorded reading is stale or its window ended)'
+        return (age, percent), None
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, ImportError):
-        return False, 'weekly room is unknown (recorded meter unavailable)'
+        return None, 'weekly room is unknown (recorded meter unavailable)'
 
 
 # @beacon[
@@ -617,9 +698,9 @@ def enroll(label, email):
 #   id=opc@claude_login_rows,
 #   slice_labels=opc-basic,opc-claude-seats,opc-allocator-agent,
 #   kind=ast,
-#   comment=Reads each enrolled native folder once with the default variable unset; joins native identity to each label and retains per-folder expiry and unknowns independently. This is a read, not a selector change or quota renewal.,
+#   comment=Reads each enrolled native folder once with the default variable unset; joins native identity and matching expiry evidence to each label without changing selection or renewing quota.,
 # ]
-def login_rows(registry=None, *, now=None):
+def login_rows(registry=None, *, now=None, expiry_lookup=known_login_expiry):
     registry = _read(registry_path()) if registry is None else registry
     emails = registry.get('emails', {})
     rows = []
@@ -646,15 +727,56 @@ def login_rows(registry=None, *, now=None):
                 unresolved.add(directory)
             continue  # an unregistered email in an old extra folder is not a selectable account label
         if not any(prior['label'] == row['label'] for prior in rows):
-            rows.append({**row, 'auth': auth, 'login': login_health(row, auth, now=now)})
+            rows.append({**row, 'auth': auth, 'login': login_health(row, auth, now=now, expiry_lookup=expiry_lookup)})
         if auth.get('loggedIn') is None and not email:
             unresolved.add(directory)
     for label, email in emails.items():
         if not any(row['label'] == label for row in rows):
             row = {'label': label, 'email': email}
             auth = {'loggedIn': None if unresolved else False}
-            rows.append({**row, 'auth': auth, 'login': login_health(row, auth, now=now)})
+            rows.append({**row, 'auth': auth, 'login': login_health(row, auth, now=now, expiry_lookup=expiry_lookup)})
     return rows
+
+
+# @beacon[
+#   id=opc@claude_expiry_recovery_peer,
+#   slice_labels=opc-claude-seats,opc-claude-restart,
+#   kind=ast,
+#   comment=Choose a different authorized stored Max login for this one recovery, never a new default. Prefer current weekly headroom, skip known exhausted peers, and keep unknown quota and unknown expiry eligible after native Max auth is proved.,
+# ]
+def recovery_peer(failed, records, *, now, expiry_lookup=known_login_expiry):
+    from oc_backend import quota_snapshot
+    from .supervision import usage_lockout
+
+    registry = _read(registry_path())
+    epoch = _read(selector_path()).get('epoch', 0)
+    peers = []
+    for row in login_rows(registry, now=now, expiry_lookup=expiry_lookup):
+        auth, login = row['auth'], row['login']
+        if (not row.get('identity') or any(row.get(k) == failed[k] for k in ('label', 'config_dir', 'identity'))
+                or auth.get('loggedIn') is not True or auth.get('authMethod') != 'claude.ai'
+                or auth.get('apiProvider') != 'firstParty' or not max_plan(auth.get('subscriptionType'))
+                or login['usable_for_new_work'] is False):
+            continue
+        account = {**{k: row[k] for k in ('label', 'config_dir', 'identity', 'login_at')}, 'epoch': epoch}
+        reading, _ = _weekly_reading(account, now)
+        age, percent = reading if reading else (math.inf, None)
+        frames = [r for r in records if (r.get('last_rate_limit_account') or {}).get('identity') == row['identity']]
+        snap = quota_snapshot(frames, now, login_at=account['login_at'], account=account)
+        if snap['known']:
+            fact = next((r['last_rate_limit_info'] for r in frames if r.get('execution_id') == snap['source']), {})
+            lockout = usage_lockout(fact, now)
+            if lockout and lockout['resets_at'] is not None:
+                continue
+            at, week = snap['as_of'], snap['windows'].get('seven_day') or {}
+            value, reset = week.get('utilization'), week.get('resets_at')
+            if (type(at) in (int, float) and 0 <= now - at <= min(age, 7200)
+                    and type(value) in (int, float) and math.isfinite(value) and value >= 0
+                    and type(reset) in (int, float) and reset > now):
+                percent = 100 * value
+        if percent is None or percent < 100:
+            peers.append((math.inf if percent is None else percent, row['label'], account))
+    return min(peers)[2] if peers else None
 
 
 def status():
