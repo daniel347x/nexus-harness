@@ -13,6 +13,7 @@ from . import accounts
 
 
 _ANSI = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]')
+_SETUP_PARTS = re.compile(_ANSI.pattern.decode('ascii') + r'|[\r\n]|[^\x1b\r\n]+|\x1b')
 # Native CLI output can hyperlink the URL with OSC 8. BEL or ESC may terminate
 # the target before any whitespace, including when the displayed label is not the URL.
 _URL = re.compile(rb'https://[^\s<>"\x00-\x1f\x7f]+(?=[\s<>"\x00-\x1f\x7f])')
@@ -43,9 +44,62 @@ def _authorization_url(output):
     return None
 
 
+# @beacon[
+#   id=opc@claude_setup_screen,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Recover the annual setup text in memory from Ink cursor moves and styling. Keep field boundaries and earlier completed rows for the existing exact frame match.,
+# ]
 def _setup_screen(output):
-    """Read the native result text without terminal styling or nonbreaking spaces."""
-    return _ANSI.sub(b'', output).replace(b'\xc2\xa0', b' ')
+    """Project the native setup text, including Ink's forward cursor drawing."""
+    rows, row, column = [], {}, 0
+    text = output.decode('utf-8', errors='replace').replace('\xa0', ' ')
+    for part in _SETUP_PARTS.findall(text):
+        if part == '\r':
+            column = 0
+            continue
+        if part == '\n':
+            rows.append(row)
+            row, column = {}, 0
+            continue
+        if part.startswith('\x1b['):
+            command, argument = part[-1], part[2:-1]
+            if command in 'mhl':  # Styling and terminal modes do not move the cursor.
+                continue
+            if command in 'BCEGK' and (not argument or argument.isdecimal()):
+                amount = int(argument or 0)
+                if command in 'BE':
+                    rows.append(row)
+                    row = {}
+                    if command == 'E':
+                        column = 0
+                elif command == 'C':
+                    column += max(1, amount)
+                elif command == 'G':
+                    column = max(1, amount) - 1  # Absolute columns are one based.
+                elif amount == 0:  # Erase line from the cursor to the end.
+                    row = {index: char for index, char in row.items() if index < column}
+                elif amount == 1:
+                    row = {index: char for index, char in row.items() if index > column}
+                elif amount == 2:
+                    row.clear()
+                continue
+        # Do not discard unmodelled controls between text fragments.
+        row.update(enumerate(part, column))
+        column += len(part)
+    rows.append(row)
+    lines = []
+    for row in rows:
+        # Unwritten cells are gaps, not adjacent characters. Their size is immaterial
+        # to the result frame; likewise a down move need not materialize blank rows.
+        parts, end = [], 0
+        for index, char in sorted(row.items()):
+            if index > end:
+                parts.append(' ')
+            parts.append(char)
+            end = index + 1
+        lines.append(''.join(parts))
+    return '\n'.join(lines).encode('utf-8')
 
 
 def _paste(master, code, *, setup_token):

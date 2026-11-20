@@ -9,10 +9,11 @@ import secrets
 import stat
 import sys
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 
-from claude_headless import accounts, annual_enrollment as annual, launch
+from claude_headless import accounts, annual_enrollment as annual, launch, login_flow
 import oc_claude_accounts as cli
 
 
@@ -39,9 +40,10 @@ def home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def provider(tmp_path, monkeypatch):
-    def install(mode='success'):
+    def install(mode='success', *, layout='ink'):
         program = tmp_path / 'native-setup'
-        program.write_text(f'#!{sys.executable}\nmode = {mode!r}\nlink = {LINK!r}\n' + textwrap.dedent(r'''
+        program.write_text(f'#!{sys.executable}\nmode = {mode!r}\nlayout = {layout!r}\nlink = {LINK!r}\n'
+                           + textwrap.dedent(r'''
             import hashlib
             import os
             from pathlib import Path
@@ -70,6 +72,28 @@ def provider(tmp_path, monkeypatch):
                 print('Paste code here if prompted >')
                 sys.exit(0)
             def success(value, footer=True):
+                if layout != 'plain':
+                    # Claude Code 2.1.325 draws these rows without literal newlines.
+                    field = value.encode('ascii')
+                    if mode == 'token_gap':
+                        field = field[:30] + b'\x1b[C' + field[30:]
+                    data = (
+                        b'\r\x1b[1C\x1b[1B\x1b[38;5;114m\xe2\x9c\x93 '
+                        b'Long-lived authentication token created successfully!\r\x1b[1B\x1b[39m\x1b[K'
+                        b'\r\x1b[1C\x1b[1BYour\x1b[7GOAuth\x1b[13Gtoken\x1b[19G(valid'
+                        b'\x1b[26Gfor\x1b[30G1\x1b[32Gyear):\r\x1b[1C\x1b[1B\x1b[K'
+                        b'\r\x1b[1C\x1b[1B\x1b[38;5;220m' + field
+                    )
+                    if footer:
+                        move = {
+                            'ink': b'\r\x1b[1C\x1b[2B',
+                            'adjacent': b'\r\x1b[1C\x1b[1B',
+                            'same_row': b'\r',
+                        }[layout]
+                        data += move + b"\x1b[38;5;246mStore this token securely. You won't be able to see it again."
+                    sys.stdout.buffer.write(data)
+                    sys.stdout.buffer.flush()
+                    return
                 print('\x1b[32m✓ Long-lived authentication token created successfully!\x1b[0m\r\n\r\n'
                       ' Your\xa0OAuth token (valid for 1 year):\r\n\r\n', end='', flush=True)
                 print(' \x1b[33m' + value[:30], end='', flush=True)
@@ -79,6 +103,8 @@ def provider(tmp_path, monkeypatch):
                     print(' Store this token securely. You won’t be able to see it again.', flush=True)
 
             tty.setraw(0)
+            if layout != 'plain':
+                print('Welcome\x1b[9Gto\x1b[12GClaude', flush=True)
             if mode == 'premature_frame':
                 success('sk-ant-oat01-' + os.urandom(32).hex())
             # The first read can end exactly after the redirect_uri, before OAuth state.
@@ -106,6 +132,13 @@ def provider(tmp_path, monkeypatch):
             if mode == 'rejected':
                 print('\x1b[31mNative exchange failed.\x1b[0m\r\n'
                       'Press Enter to retry, or any other key to cancel.', flush=True)
+            cursor_failures = {
+                'ink_retry': 'Press\x1b[7GEnter\x1b[13Gto\x1b[16Gretry, or any other key to cancel.',
+                'ink_close': 'Press\x1b[7Gany\x1b[11Gkey\x1b[15Gto\x1b[18Gclose.',
+            }
+            if mode in cursor_failures:
+                print('\r\x1b[1E\x1b[31m' + cursor_failures[mode] + '\x1b[0m', end='', flush=True)
+            if mode == 'rejected' or mode in cursor_failures:
                 # A native retry view stays open; a delayed faux success must not be credited.
                 time.sleep(0.15)
             if mode == 'notice_only':
@@ -136,9 +169,14 @@ def assert_private(surface, code):
         pytest.fail('The private paste or transcript left the native flow.', pytrace=False)
 
 
+@pytest.mark.parametrize('layout', ['plain', 'ink', 'adjacent'])
 def test_store_exact_capture_and_read_expiry_without_consulting_native_accounts(
-        home, provider, monkeypatch, capsys):
-    witness = provider()
+        layout, home, provider, monkeypatch, capsys):
+    witness = provider(layout=layout)
+    if layout != 'plain':
+        # Split every CSI, the UTF-8 check mark and the token across real PTY reads.
+        monkeypatch.setattr(login_flow, 'os', SimpleNamespace(
+            read=lambda fd, _: os.read(fd, 1), close=os.close, write=os.write))
     for key in ('BROWSER', 'DISPLAY', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY',
                 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_PTY_RECORD', 'XDG_CONFIG_HOME'):
         monkeypatch.setenv(key, 'inherited value')
@@ -162,6 +200,7 @@ def test_store_exact_capture_and_read_expiry_without_consulting_native_accounts(
         result = flow.paste(code + '\n')
     assert not scratch.exists()
     assert_private(json.dumps(result), code)
+    assert result['phase'] == 'stored'
     record_path = home / RECORD
     record = json.loads(record_path.read_bytes())
     if not secrets.compare_digest(record['token'], fixture_token(code)):
@@ -173,7 +212,7 @@ def test_store_exact_capture_and_read_expiry_without_consulting_native_accounts(
     assert set(result) == {'label', 'phase', 'deadline', 'revision'}
     deadline = MINT + timedelta(days=365)
     assert result['deadline'] == '2028-05-31T17:32:11Z'
-    assert result['phase'] == 'stored' and result['revision'] == record['revision']
+    assert result['revision'] == record['revision']
     assert annual.status('third') == {**result, 'minted_at': '2027-06-01T17:32:11Z'}
     now[0] = deadline
     phase = annual.status('third')
@@ -184,10 +223,21 @@ def test_store_exact_capture_and_read_expiry_without_consulting_native_accounts(
     assert accounts.selector_path().read_text() == 'selector left alone'
 
 
-@pytest.mark.parametrize('mode', ['no_link', 'foreign_link', 'premature_frame', 'rejected', 'notice_only',
-                                 'incomplete', 'nonzero', 'ambiguous'])
-def test_wrong_or_incomplete_native_flow_never_stores(mode, home, provider, capsys):
-    witness = provider(mode)
+def test_cursor_positioned_welcome_is_not_a_setup_result():
+    screen = login_flow._setup_screen(b'\x1b[1mWelcome\x1b[9Gto\x1b[12GClaude\x1b[0m')
+    assert screen == b'Welcome to Claude'
+    assert login_flow._SETUP_TOKEN.search(screen) is None
+    assert not any(marker in screen for marker in login_flow._SETUP_FAILURE)
+
+
+@pytest.mark.parametrize('mode,layout', [
+    ('no_link', 'plain'), ('foreign_link', 'plain'), ('premature_frame', 'ink'),
+    ('rejected', 'plain'), ('notice_only', 'ink'), ('incomplete', 'ink'),
+    ('nonzero', 'ink'), ('ambiguous', 'ink'), ('token_gap', 'ink'), ('success', 'same_row'),
+    ('ink_retry', 'plain'), ('ink_close', 'plain'),
+])
+def test_wrong_or_incomplete_native_flow_never_stores(mode, layout, home, provider, capsys):
+    witness = provider(mode, layout=layout)
     code = private_code()
     with annual.start('third') as flow:
         view = flow.result()
