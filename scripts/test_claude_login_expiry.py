@@ -1,6 +1,6 @@
 """Time seams, a real PTY with a stand-in CLI, and observational warning/guard coverage."""
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import subprocess
@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from claude_headless import accounts, host, login_flow, login_warnings
+from claude_headless import accounts, annual_enrollment, host, login_flow, login_warnings
 import oc_claude_accounts
 import oc_posture
 import oc_usage
@@ -163,6 +163,89 @@ def test_first_warning_reaches_both_channels_once_and_renewal_clears_it(tmp_path
     assert len(sent) == len(shown) == 1
     check(datetime(2026, 12, 17, tzinfo=timezone.utc).timestamp())
     assert len(sent) == len(shown) == 2
+
+
+def annual_metadata(label, digit, deadline):
+    return {'label': label, 'phase': 'stored', 'revision': digit * 32,
+            'minted_at': accounts._iso(deadline - timedelta(days=365)), 'deadline': accounts._iso(deadline)}
+
+
+def test_annual_delivery_is_per_source_and_only_newer_named_enrollment_clears(tmp_path, monkeypatch):
+    shown, sent = [], []
+    deadline = datetime.fromtimestamp(WARN, timezone.utc) + timedelta(days=3)
+    first = annual_metadata('third', '1', deadline)
+    source = {'third': first, 'work': annual_metadata('work', '2', deadline)}
+    monthly = dict(AUTH)
+    monkeypatch.setattr(accounts, 'observe_login', lambda *_: (None, None, None))
+    monkeypatch.setattr(accounts, 'login_rows', lambda *, now: [
+        {'label': label, 'login': accounts.login_health({'label': label}, auth, now=now)}
+        for label, auth in [('third', monthly), ('work', {})]])
+    monkeypatch.setattr(annual_enrollment, 'status', source.__getitem__)
+
+    async def send(label, key):
+        sent.append((label, key))
+        return True
+
+    def check(now):
+        monitor = login_warnings.LoginWarnings(tmp_path, show=lambda *args: shown.append(args), notify=send)
+        asyncio.run(monitor.observe(now))
+        return accounts._read(monitor.path)
+
+    check(WARN - 1)
+    assert not shown and not sent
+    markers = check(WARN)
+    assert sorted(title for title, _ in shown) == ['Claude annual token needs renewal'] * 2 + ['Claude login needs renewal']
+    assert all('estimated' in text and accounts._iso(deadline) in text and accounts.LOGIN_RUNBOOK in text
+               for title, text in shown if 'annual' in title)
+    monthly_key = accounts._iso(datetime.fromisoformat(LAST))
+    assert set(sent) == {('third', monthly_key), ('third', 'annual:' + '1' * 32), ('work', 'annual:' + '2' * 32)}
+    assert markers['third']['key'] == monthly_key
+    active = markers['annual:third']
+
+    monthly['loginExpiresAt'] = '2026-12-19T13:44:01.955Z'
+    source['work'] = annual_metadata('work', '3', deadline + timedelta(days=362))
+    source['third'] = {'label': 'third', 'phase': 'unknown', 'revision': None, 'minted_at': None, 'deadline': None}
+    markers = check(WARN + 1)
+    assert 'third' not in markers and markers['annual:work']['key'] is None
+    assert markers['annual:third'] == active
+    source['third'] = annual_metadata('third', '1', deadline + timedelta(days=362))
+    assert check(WARN + 2)['annual:third'] == active  # the same revision with contradictory dates
+    source['third'] = first
+    assert check(WARN + 3)['annual:third'] == active  # popup was dismissed; no repeated delivery
+
+    source['third'] = annual_metadata('third', '4', deadline + timedelta(days=362))
+    renewed = check(WARN + 4)['annual:third']
+    assert renewed['key'] is None and renewed['revision'] == '4' * 32
+    source['third'] = first
+    assert check(WARN + 5)['annual:third'] == renewed  # an older revision cannot rearm after renewal
+    assert len(shown) == len(sent) == 3
+
+
+def test_annual_notice_rechecks_its_own_revision_and_reuses_the_duty_route(monkeypatch):
+    import oc_steer
+    deadline = datetime.fromtimestamp(EARLY, timezone.utc)
+    source = {'third': annual_metadata('third', '1', deadline), 'work': annual_metadata('work', '2', deadline)}
+    monkeypatch.setattr(annual_enrollment, 'status', source.__getitem__)
+    project = login_warnings.annual_warning
+    monkeypatch.setattr(login_warnings, 'annual_warning', lambda label: project(label, now=EARLY))
+    monkeypatch.setattr(accounts, 'login_statuses', lambda: pytest.fail('annual notice must not read monthly auth'))
+    sent = []
+
+    async def run_manager(args, text, target, *, who):
+        assert args.queue and args.asks and not hasattr(args, 'live_recipient_only')
+        sent.append((target, text, who['label']))
+        return 0
+
+    monkeypatch.setattr(oc_steer, 'run_manager', run_manager)
+    key = 'annual:' + '1' * 32
+    assert asyncio.run(oc_claude_accounts._expiry_notice('work', key)) == 1
+    assert not sent
+    assert asyncio.run(oc_claude_accounts._expiry_notice('third', key)) == 0
+    (target, text, sender), = sent
+    assert target == 'current' and sender == 'Claude login monitor'
+    assert text.startswith('CLAUDE ANNUAL TOKEN WARNING')
+    assert 'estimated annual token deadline' in text and 'has passed' in text and accounts._iso(deadline) in text
+    assert 'Renew annual token for third' in text and '[ap:MKM0TW]' in text
 
 
 def test_notice_routes_to_the_current_manager_on_duty_in_its_own_voice(monkeypatch):

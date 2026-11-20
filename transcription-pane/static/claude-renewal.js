@@ -5,6 +5,7 @@
   const RENEWAL_URL = '/api/claude/account-renewal';
   const RUNBOOK_URL = 'https://workflowy.com/#/a1b2c3d4e5f6'; // [ap:MKM0TW], including when status cannot answer.
   const ALERT_KEY = 'pane_claude_login_alerts_v1';
+  const ANNUAL_ALERT_KEY = 'pane_claude_annual_alerts_v1';
   const LEAD_MS = 48 * 60 * 60 * 1000;
   const URGENT = ['expiring', 'end_window', 'expired', 'signed_out'];
   const labelOK = label => typeof label === 'string' && /^[a-z0-9-]+$/.test(label);
@@ -46,11 +47,30 @@
     return result;
   }
 
+  function annualEvidence(row) {
+    const { revision, minted, deadline, warnAt, observed } = row;
+    if (typeof revision !== 'string' || !/^[0-9a-f]{32}$/.test(revision) ||
+        ![minted, deadline, warnAt, observed].every(Number.isFinite) ||
+        minted >= deadline || warnAt >= deadline) return null;
+    return { revision, minted, deadline, warnAt, observed, flashing: row.flashing === true };
+  }
+
+  function restoreAnnualAlerts() {
+    const result = new Map();
+    try {
+      for (const row of JSON.parse(sessionStorage.getItem(ANNUAL_ALERT_KEY) || '[]')) {
+        const evidence = row && annualEvidence(row);
+        if (evidence && labelOK(row.label)) result.set(row.label, evidence);
+      }
+    } catch (_) { /* The warning still works in memory without browser storage. */ }
+    return result;
+  }
+
   // @beacon[
   //   id=opc-pane@mountLoginRenewal,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paint named sign-in warnings outside Usage and Context until ordered health moves the corresponding deadline. One nonmodal surface shows the target label and its own status email while handing a private paste to either native flow. Annual capture is distinct from verified monthly health.,
+  //   comment=Paint independent monthly and estimated annual warnings from ordered account reads and one local clock. Later verified monthly dates or a newer annual revision for the same label clear its cue only outside the warning window. The shared private form and link show the target label and its own available email.,
   // ]
   function mountLoginRenewal(root, { readJson, refresh, newId, freshnessMs, caption = label => label }) {
     const header = document.querySelector('[data-claude-login-header]');
@@ -58,6 +78,8 @@
     const controls = root.querySelector('[data-account-renewal-controls]');
     const details = root.querySelector('[data-account-details]');
     const alerts = restoreAlerts();
+    const annualAlerts = restoreAnnualAlerts();
+    let annualRead = new Set();
     let labels = [], readings = new Map(), fresh = false, observed = -Infinity, offset = 0;
     let clockTimer, paintKey, active = null, shown = null, stepsURL = RUNBOOK_URL;
     const warnings = element('div', 'claude-login-warnings');
@@ -110,6 +132,24 @@
       return start(shown, mode);
     }
 
+    function acceptAnnual(label, annual, at) {
+      const row = annualEvidence({ revision: annual?.revision, minted: stamp(annual?.minted_at),
+        deadline: stamp(annual?.deadline), warnAt: stamp(annual?.warn_at), observed: at });
+      if (!row || !['stored', 'expired'].includes(annual?.phase)) return false;
+      const prior = annualAlerts.get(label);
+      if (prior) {
+        if (at < prior.observed) return false;
+        if (row.revision === prior.revision) {
+          if (row.minted !== prior.minted || row.deadline !== prior.deadline) return false;
+          row.flashing = prior.flashing;
+        } else if (at <= prior.observed || row.minted <= prior.minted || row.deadline <= prior.deadline) {
+          return false;
+        }
+      }
+      annualAlerts.set(label, row);
+      return true;
+    }
+
     function observe(status, reported, startedAt) {
       labels = reported.filter(labelOK);
       const now = status?.now, at = status?.login_observed_at;
@@ -119,10 +159,13 @@
       if (fresh) {
         offset = now * 1000 - Date.now();
         observed = at;
+        annualRead = new Set();
         const next = new Map();
         for (const row of Array.isArray(status.accounts) ? status.accounts : []) {
           const label = row?.label, login = row?.login;
-          if (!labelOK(label) || !login) continue;
+          if (!labelOK(label)) continue;
+          if (acceptAnnual(label, row.annual_enrollment, at)) annualRead.add(label);
+          if (!login) continue;
           if (login.runbook_url === RUNBOOK_URL) stepsURL = login.runbook_url;
           const early = stamp(login.window_start_at), final = stamp(login.expires_at);
           const state = login.state;
@@ -154,12 +197,20 @@
           }
         } else if (warnAt > now) next = Math.min(next, warnAt);
       }
+      for (const row of annualAlerts.values()) {
+        if (row.warnAt <= now) row.flashing = true;
+        else if (!row.flashing) next = Math.min(next, row.warnAt);
+        if (row.flashing && row.deadline > now) next = Math.min(next, row.deadline);
+      }
       if (Number.isFinite(next)) clockTimer = setTimeout(paintWarnings, Math.min(0x7fffffff, Math.ceil(next - now)));
       try {
-        if (alerts.size) {
-          const saved = JSON.stringify([...alerts.values()]);
-          if (sessionStorage.getItem(ALERT_KEY) !== saved) sessionStorage.setItem(ALERT_KEY, saved);
-        } else sessionStorage.removeItem(ALERT_KEY);
+        for (const [key, rows] of [[ALERT_KEY, [...alerts.values()]], [ANNUAL_ALERT_KEY,
+          [...annualAlerts].map(([label, row]) => ({ label, ...row }))]]) {
+          if (rows.length) {
+            const saved = JSON.stringify(rows);
+            if (sessionStorage.getItem(key) !== saved) sessionStorage.setItem(key, saved);
+          } else sessionStorage.removeItem(key);
+        }
       } catch (_) { /* Only public warning facts, and never required for the action. */ }
 
       const display = [];
@@ -174,20 +225,33 @@
           (unknown && alert ? 'Last known · ' : '') + 'Early cutoff ' + utc(early) + ' · Final ' + utc(final) : 'Deadline unknown';
         display.push({ label, flashing: !!alert, headline, dates });
       }
+      for (const [label, row] of annualAlerts) {
+        if (!row.flashing) continue;
+        const unknown = !fresh || !annualRead.has(label);
+        const headline = 'Claude ' + label + (unknown ? ' · annual token status unknown' :
+          now >= row.deadline ? ' · annual token past its estimated deadline' : ' · renew annual token');
+        const dates = (unknown ? 'Last known · ' : '') + 'Estimated deadline ' + utc(row.deadline);
+        display.push({ label, mode: 'annual', flashing: true, headline, dates });
+      }
       if (!fresh && !display.length && !labels.length) {
         display.push({ headline: 'Claude sign-in health unknown', dates: 'Deadline unknown', flashing: false });
       }
       const key = JSON.stringify(display);
       if (key !== paintKey) {
         paintKey = key;
-        warnings.replaceChildren(...display.map(({ label, flashing, headline, dates }) => {
+        warnings.replaceChildren(...display.map(({ label, mode = 'monthly', flashing, headline, dates }) => {
           const row = element('div', 'claude-login-warning');
           if (label) row.setAttribute('data-login-label', label);
+          row.setAttribute('data-login-mode', mode);
           row.setAttribute('data-flashing', String(flashing));
           const words = element('div');
           words.append(element('strong', '', headline), element('div', 'claude-login-dates', dates));
           const actions = element('div', 'claude-login-actions');
-          if (label) actions.append(button('Renew ' + label, () => start(label)));
+          if (label) {
+            const action = button(mode === 'annual' ? 'Renew annual token' : 'Renew ' + label, () => start(label, mode));
+            if (mode === 'annual') action.setAttribute('aria-label', 'Renew annual token for ' + label);
+            actions.append(action);
+          }
           actions.append(link('Steps', stepsURL));
           row.append(words, actions);
           return row;

@@ -235,6 +235,11 @@ estimated deadline 365 days later, and an opaque revision. `stored` confirms cap
 not account identity or successful model access. This command does not renew the monthly
 sign-in, change the default for new work, or activate the token for any process.
 
+Starting three days before that estimate, the existing Windows popup and Manager notice
+and both app headers identify the named annual token separately from its monthly sign-in.
+Choose **Renew annual token** on the named header, or use `setup-token LABEL` above.
+Dismissal and monthly renewal do not clear the annual warning.
+
 ```sh
 # Ordinary selection, including during the Manager's current turn:
 bash scripts/oc.sh claude_accounts use work --json
