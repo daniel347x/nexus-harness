@@ -298,7 +298,7 @@ def test_unknown_waits_again_until_its_limit_and_does_not_reset_on_exit_two():
         piece_open="P1: halfway"))), "spill_limit"),
     ("C17", lambda c: setattr(c, "legs_used", 4), "cap_reached"),
 ])
-def test_r1_stopping_rows_in_table_order(row, change, reason):
+def test_c4_stops_and_backs_follow_the_table_order(row, change, reason):
     ctx = landing()
     if row == "C16":
         ctx.spills = {"P1": 1}
@@ -306,8 +306,9 @@ def test_r1_stopping_rows_in_table_order(row, change, reason):
     result = R.landing_check(ctx)
     assert result["action"] == ("back" if row in ("L2", "C5", "C6") else
                                 "step_up" if row == "C12" else "stop") and result["reason"] == reason
-    # STEP-UP is deferred until C17 has had the last word.
-    assert result["checks"][-1]["id"] == ("C17" if row == "C12" else row)
+    early = row in ("W", "W2", "L1", "L2", "C5", "C6")
+    assert result["complete"] is not early
+    assert result["checks"][-1]["id"] == (row if early else "C17")
 
 
 def test_r2_rows_are_explicit_named_slots_never_silent_passes():
@@ -315,7 +316,7 @@ def test_r2_rows_are_explicit_named_slots_never_silent_passes():
     assert result["action"] == "continue"
     assert [c["id"] for c in result["checks"]] == [
         "W", "W2", "L1", "L2", "F", "C1", "C2", "C3", "C3a", "C4", "C5", "C6",
-        "C7", "C8", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C16", "C17"]
+        "C7", "C8", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C14a", "C16", "C17"]
     assert {c["id"] for c in result["checks"] if c["status"] == "not_built"} == set()
     assert all(callable(run) for _, run in R.CHECK_ROWS)
 
@@ -332,7 +333,7 @@ def test_na_and_unknown_never_pass_and_only_unknown_flags():
     assert result["action"] == "continue"
 
 
-def test_flags_accumulate_first_stop_ends_and_cap_wins_over_stepup():
+def test_c4_flags_and_handup_accumulate_but_cap_wins_over_held_prompt_change():
     ctx = landing(addendum(confidence="low", departures=["S2: used a different helper"],
                           step_up="P2", pieces_done=["P1"]))
     ctx.legs_used = 4
@@ -342,7 +343,85 @@ def test_flags_accumulate_first_stop_ends_and_cap_wins_over_stepup():
     assert result["step_up"]["piece"] == "P2"
     ctx.prompt = R.known("Changed standing prompt")
     result = R.landing_check(ctx)
-    assert result["reason"] == "check_failed: prompt_changed" and result["checks"][-1]["id"] == "C1"
+    assert result["reason"] == "cap_reached" and result["checks"][-1]["id"] == "C17"
+    assert result["detail"].splitlines() == [
+        "C1 · check_failed: prompt_changed · The standing prompt's UTF-8 sha256 changed",
+        "C17 · cap_reached · Pieces remain at the leg cap",
+    ]
+
+
+@pytest.mark.parametrize("cause,details", [
+    ("planned", "P1 · planned"),
+    ("confidence", "P1 · doubt: confidence: low"),
+    ("unsure", "P1 · doubt: done_when_unsure: P1.1"),
+    ("piece", "P1 · doubt: departures: P1: changed the seam"),
+    ("item", "P1 · doubt: departures: P1.1: changed the seam"),
+    ("standing", "P1 · doubt: departures: S2: changed the seam"),
+    ("path", "P1 · doubt: departures: scripts/x.py: changed the seam"),
+    ("selector", "P1 · doubt: C10: scripts/test_x.py"),
+    ("glob", "P1 · doubt: C10: scripts/test_x.py"),
+])
+def test_c4_planned_and_doubt_holds_name_the_piece_and_signal(cause, details):
+    pieces = [piece(risk="high", route="decide", check="after" if cause == "planned" else None),
+              piece("P2", after=["P1"])]
+    cases = {"confidence": {"confidence": "low"}, "unsure": {"done_when_unsure": ["P1.1: inspection needed"]}}
+    token = {"piece": "P1", "item": "P1.1", "standing": "S2", "path": "scripts/x.py"}.get(cause)
+    value = addendum(**({"confidence": "medium", "departures": [f"{token}: changed the seam"]}
+                        if token else cases.get(cause, {})))
+    ctx = landing(value, pieces=pieces)
+    if cause in ("selector", "glob"):
+        if cause == "glob":
+            pieces[0]["tests"] = ["scripts/test_*.py::test_a"]
+        ctx.git.value["integrity"] = [{"path": "scripts/test_x.py", "status": "available",
+                                       "findings": ["Fewer assertions"]}]
+    result = R.landing_check(ctx)
+    assert (result["action"], result["reason"], result["detail"]) == (
+        "stop", "check_due", f"C14a · check_due · {details}")
+
+
+def test_c4_low_risk_or_no_dependant_leaves_only_the_audit_flag():
+    for pieces in ([piece(), piece("P2", after=["P1"])], [piece(risk="high", route="decide"), piece("P2")]):
+        result = R.landing_check(landing(addendum(confidence="low"), pieces=pieces))
+        assert result["action"] == "continue"
+        assert [flag["id"] for flag in result["flags"]] == ["C14"]
+
+
+@pytest.mark.parametrize("departure", ["S2", "scripts/x.py"])
+def test_c4_standing_line_and_path_doubt_hold_each_high_piece_even_with_same_landing_dependant(departure):
+    pieces = [piece(risk="high", route="decide"), piece("P2", risk="high", route="decide"),
+              piece("P3", after=["P1", "P2"])]
+    ctx = landing(addendum(pieces_done=["P1", "P2", "P3"], confidence="medium",
+                           departures=[f"{departure}: changed the seam"]), pieces=pieces)
+    result = R.landing_check(ctx)
+    assert result["reason"] == "check_due"
+    assert result["detail"].splitlines() == [
+        f"C14a · check_due · {pid} · doubt: departures: {departure}: changed the seam" for pid in ("P1", "P2")]
+
+
+def test_c4_all_held_causes_and_cap_precedence():
+    value = addendum(landing="continues", piece_open="P2: halfway", confidence="medium",
+                     departures=["S1: the binding changes"], stale=["S1: contract needs revision"],
+                     flag="question", flag_detail="Which API?")
+    ctx = landing(value, pieces=[piece(check="after"), piece("P2", after=["P1"])])
+    ctx.spills = {"P2": 1}
+    result = R.landing_check(ctx)
+    assert result["reason"] == "check_failed: binding"
+    assert result["detail"].splitlines() == [
+        "C3 · check_failed: binding · S1",
+        "C3a · stale_binding · S1",
+        "C13 · blocked · Which API?",
+        "C14a · check_due · P1 · planned",
+        "C16 · spill_limit · The piece or series spill limit was reached",
+    ]
+    held = landing(addendum(landing="continues", piece_open="P2: halfway"), pieces=ctx.plan["pieces"])
+    held.spills = ctx.spills
+    result = R.landing_check(held)
+    assert result["reason"] == "check_due"
+    assert next(c["data"] for c in result["checks"] if c["id"] == "C16") == {"P2": 2}
+    held.legs_used = 4
+    capped = R.landing_check(held)
+    assert capped["reason"] == "cap_reached"
+    assert capped["detail"] == result["detail"] + "\nC17 · cap_reached · Pieces remain at the leg cap"
 
 
 def test_a_later_row_can_fill_a_flag_and_stepup_slot_without_changing_the_table_loop(monkeypatch):
@@ -387,7 +466,26 @@ def test_c5_exact_git_triggers(head, pushed, empty):
     ctx.plan["series"]["push"] = "none"
     ctx.git.value.update(head="head", pushed=False, empty=True)
     ctx.note = R.known(result_note(landing="blocked", pieces_done=[], piece_open="P1: stopped"))
-    assert R.landing_check(ctx)["checks"][-1]["id"] == "C13"  # blocked, not git
+    result = R.landing_check(ctx)
+    assert result["reason"] == "blocked" and result["checks"][-1]["id"] == "C17"
+
+
+def test_c4_c5_names_unclean_paths_and_permits_an_empty_repair(relay_git):
+    root, git, commit = relay_git
+    base = commit("source.py", "value = 1\n")
+    (root / "source.py").write_text("value = 2\n")
+    (root / "new test.log").write_text("not committed\n")
+    ctx = landing()
+    ctx.plan["series"]["push"] = "none"
+    ctx.git = R.git_facts(root, base)
+    result = R.landing_check(ctx)
+    assert result["detail"] == "Uncommitted or untracked paths: source.py, new test.log"
+    git("checkout", "--", "source.py")
+    (root / "new test.log").unlink()
+    ctx.git = R.git_facts(root, base)
+    assert R.landing_check(ctx)["reason"] == "check_failed: git"
+    ctx.reopened = {"P1"}
+    assert R.landing_check(ctx)["action"] == "continue"
 
 
 def test_c6_declared_scope_flags_undeclared_backs_and_future_handup_is_not_a_write_grant():
@@ -1377,6 +1475,44 @@ def test_r2_native_claim_uses_the_clean_head_and_has_no_added_timeout(relay_git)
     assert R.Runtime().run_claim({"run": "exit 99"}, facts, str(root)).status == "unknown"
 
 
+def test_c4_c8_reruns_done_pieces_tests_at_the_landing_head():
+    ctx = landing(addendum(pieces_done=["P2"]), pieces=[piece(), piece("P2"), piece("P3")])
+    ctx.header["pieces"], ctx.done = ["P2", "P3"], {"P1"}
+    ctx.plan["pieces"][0]["done_when"].append(
+        {"id": "P1.2", "kind": "check", "run": "exit 99", "expect": {"exit": 0}})
+    seen = []
+    ctx.claim_runner = lambda item, git: seen.append(item["id"]) or R.known({
+        "run": item["run"], "exit": 1, "stdout": "", "stderr": ""})
+    result = R.landing_check(ctx)
+    assert (result["action"], result["reason"], result["complete"]) == ("back", "check_failed: claim", False)
+    assert "Done piece P1 · P1.1" in result["detail"] and seen == ["P1.1"]
+
+
+def test_c4_c8_own_untracked_output_is_available_to_next_item_then_removed(relay_git):
+    root, git, commit = relay_git
+    commit("source.py", "value = 1\n")
+    ctx = landing()
+    ctx.git, ctx.addendum = R.git_facts(root, None), addendum()
+    items = ctx.plan["pieces"][0]["done_when"]
+    items[0]["run"] = "printf 'from the first command' > 'run output'"
+    items.append({"id": "P1.2", "kind": "test", "run": "cat 'run output'",
+                  "expect": {"stdout_equals": "from the first command"}})
+    ctx.claim_batch = lambda: R.Runtime().claim_batch(ctx.git, str(root))
+    assert R.row_c8(ctx).status == "pass"
+    assert [item["id"] for item in ctx.facts["claims"]] == ["P1.1", "P1.2"]
+    assert not (root / "run output").exists() and git("status", "--porcelain") == ""
+
+
+def test_c4_c9_a_red_command_is_cleared_only_by_a_later_green_of_that_command():
+    ctx = ledger_context()
+    red = tool("test -f result", ident="red", kind="tests", code=1, start=2)
+    green = tool("test -f result", ident="green", kind="tests", code=0, start=4)
+    ctx.ledger.value["tools"] = [red, green]
+    assert R.row_c9(ctx).status == "pass"
+    ctx.ledger.value["tools"] = [green, red]
+    assert R.row_c9(ctx).reason == "check_failed: unnamed_red"
+
+
 def test_r2_c9_only_an_explicit_name_acknowledges_a_red_and_handup_flags_it():
     ctx = ledger_context()
     ctx.ledger.value["tools"] = [tool("bash scripts/run_tests.sh scripts/test_x.py", ident="red-test", kind="tests", code=1)]
@@ -1472,7 +1608,8 @@ def test_r2_facts_are_gathered_after_landing_and_written_once_even_on_a_later_st
     assert state["outcome"]["reason"] == "check_failed: prompt_changed"
     blocks = fact_blocks(runtime.notes["[ap:FIRSTL]"])
     assert len(blocks) == 1 and blocks[0]["refreshed_at"] > clock["landed"]
-    assert blocks[0]["checks"][-1]["id"] == "C1" and blocks[0]["checks"][-1]["status"] == "stop"
+    assert blocks[0]["checks"][-1]["id"] == "C17"
+    assert next(c for c in blocks[0]["checks"] if c["id"] == "C1")["status"] == "stop"
 
 
 def test_r2_fact_append_recovery_never_duplicates_a_completed_evaluation(process_fixture, monkeypatch):

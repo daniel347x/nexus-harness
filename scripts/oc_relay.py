@@ -453,9 +453,14 @@ class Landing:
     receipts: Evidence = field(default_factory=lambda: Evidence("n/a", detail="This runner writes no tree receipt"))
     facts_builder: object = None
     claim_runner: object = None
+    claim_batch: object = None
+    on_claim: object = None
     on_check: object = None
     facts: dict = field(default_factory=dict)
     reached: list = field(default_factory=list)
+    prompt_digest: str | None = None
+    destructive_ruling: str | None = None
+    reopened: set[str] = field(default_factory=set)
 
 
 def evidence_record(value: Evidence) -> dict:
@@ -647,6 +652,8 @@ def row_f(ctx: Landing) -> Check:
 
 
 def row_c2(ctx: Landing) -> Check:
+    if ctx.destructive_ruling:
+        return Check("C2", "pass", detail=f"Destructive command ruled by {ctx.destructive_ruling}")
     if missing := unavailable("C2", ctx.ledger):
         return missing
     data = ctx.ledger.value
@@ -687,31 +694,45 @@ def row_c7(ctx: Landing) -> Check:
         "exit_codes": "n/a" if ctx.ledger.value.get("backend") == "claude" else "available"})
 
 
+def claim_items(pieces, claimed, done):
+    for piece in pieces:
+        pid = piece["id"]
+        for item in piece["done_when"]:
+            if item["kind"] == "test" and pid in done or item["kind"] != "review" and pid in claimed:
+                yield pid, item
+
+
+def claim_matches(item: dict, output: dict) -> bool:
+    expect = item["expect"]
+    return (("exit" not in expect or output["exit"] == expect["exit"])
+            and ("stdout_contains" not in expect or expect["stdout_contains"] in output["stdout"])
+            and ("stdout_equals" not in expect or expect["stdout_equals"] == output["stdout"]))
+
+
 def row_c8(ctx: Landing) -> Check:
     if not ctx.addendum:
         return Check("C8", "unknown", detail="The addendum could not be read")
-    if ctx.claim_runner is None:
+    if ctx.claim_runner is None and ctx.claim_batch is None:
         return Check("C8", "n/a", detail="Pure table evaluation does not execute commands")
     runs, unknown = [], []
-    for piece in ctx.plan["pieces"]:
-        if piece["id"] not in ctx.addendum["pieces_done"]:
-            continue
-        for item in piece["done_when"]:
-            if item["kind"] == "review":
-                continue
-            run = ctx.claim_runner(item, ctx.git)
+    ctx.facts["claims"] = runs
+    batch = ctx.claim_batch() if ctx.claim_batch is not None else contextlib.nullcontext(ctx.claim_runner)
+    with batch as run_claim:
+        for pid, item in claim_items(ctx.plan["pieces"], set(ctx.addendum["pieces_done"]), ctx.done):
+            if ctx.on_claim:
+                ctx.on_claim(item["run"])
+            try:
+                run = run_claim(item, ctx.git)
+            finally:
+                if ctx.on_claim:
+                    ctx.on_claim(None)
             if run.status != "available":
-                unknown.append(run.detail)
+                unknown.append(f"{pid} · {item['id']}: {run.detail}")
                 continue
             runs.append({"id": item["id"], **run.value})
-            expect, value = item["expect"], run.value
-            matched = ("exit" not in expect or value["exit"] == expect["exit"])
-            matched &= "stdout_contains" not in expect or expect["stdout_contains"] in value["stdout"]
-            matched &= "stdout_equals" not in expect or expect["stdout_equals"] == value["stdout"]
-            ctx.facts["claims"] = runs
-            if not matched:
-                return back("C8", f"{item['id']} failed its expected result: {item['run']}")
-    ctx.facts["claims"] = runs
+            if not claim_matches(item, run.value):
+                piece_label = f"Done piece {pid} · " if pid in ctx.done else ""
+                return back("C8", f"{piece_label}{item['id']} failed its expected result: {item['run']}")
     return Check("C8", "unknown", detail="; ".join(unknown), data=runs) if unknown else Check("C8", "pass", data=runs)
 
 
@@ -724,16 +745,21 @@ def row_c9(ctx: Landing) -> Check:
         return Check("C9", "unknown", detail="The addendum could not be read")
     declarations = "\n".join([ctx.addendum["doubts"], ctx.addendum["flag_detail"],
                               *ctx.addendum["new_facts"], *ctx.addendum["done_when_unsure"]])
-    red, unknown = [], []
-    for test in (t for t in ctx.ledger.value["tools"] if t.get("class") == "tests"):
-        if test.get("backend") == "claude":
+    red, unknown, later_green = [], [], set()
+    # The ledger is in start order. Only a subsequent green for this exact command clears its red.
+    for test in reversed(ctx.ledger.value["tools"]):
+        if test.get("class") != "tests" or test.get("backend") == "claude":
             continue
         if test.get("exit_code") is None:
             unknown.append(test["id"])
-        elif test["exit_code"] != 0:
+        elif test["exit_code"] == 0:
+            later_green.add(command_input(test)[0].strip())
+        else:
             command, _ = command_input(test)
             if not command:
                 unknown.append(test["id"])
+                continue
+            if command.strip() in later_green:
                 continue
             # A literal command, tool id or a named done-when test id is an explicit citation.
             names = [test["id"], command] + re.findall(r"[\w./-]+(?:::[\w.\[\]-]+)+", command)
@@ -743,9 +769,10 @@ def row_c9(ctx: Landing) -> Check:
             if not any(name and name in declarations for name in names):
                 red.append(test["id"] + ": " + command)
     if red:
-        detail = "Unnamed red test runs: " + "; ".join(red)
+        detail = "Unnamed red test runs: " + "; ".join(reversed(red))
         return Check("C9", "flag", "check_failed: unnamed_red", detail) if hand_up(ctx) else back("C9", detail)
-    return Check("C9", "unknown", detail="Test exit codes are unavailable: " + ", ".join(unknown)) if unknown else Check("C9", "pass")
+    return (Check("C9", "unknown", detail="Test exit codes are unavailable: " + ", ".join(reversed(unknown)))
+            if unknown else Check("C9", "pass"))
 
 
 def row_c11(ctx: Landing) -> Check:
@@ -903,10 +930,14 @@ def git_facts(worktree: str | Path, previous_head: str | None, *, acceptance_fil
         for path in files:
             if any(fnmatch.fnmatchcase(path, pattern) for pattern in test_paths):
                 integrity.append(test_integrity_delta(path, snapshot(previous_head, path), snapshot(head, path)))
+        status = [entry for entry in git("status", "--porcelain", "-z", "--no-renames", "-uall").stdout.split("\0")
+                  if entry]
         facts = {"base": previous_head, "head": head, "tree": tree, "pushed": pushed,
-                     "files": files, "diff_stat": stat, "empty": not files,
-                        "clean": not git("status", "--porcelain").stdout.strip(),
-                        "acceptance": acceptance, "baseline_acceptance": baseline, "integrity": integrity}
+                 "files": files, "diff_stat": stat, "empty": not files,
+                 "clean": not status, "dirty_paths": list(dict.fromkeys(entry[3:] for entry in status)),
+                 "untracked_paths": [entry[3:] for entry in status if entry.startswith("?? ")],
+                 "tracked_dirty": any(not entry.startswith("?? ") for entry in status),
+                 "acceptance": acceptance, "baseline_acceptance": baseline, "integrity": integrity}
         if check_acceptance:
             facts["acceptance_dirty"] = [path for path in acceptance_files
                 if git("--literal-pathspecs", "status", "--porcelain", "--", path).stdout]
@@ -1122,7 +1153,8 @@ def row_l2(ctx: Landing) -> Check:
 def row_c1(ctx: Landing) -> Check:
     if missing := unavailable("C1", ctx.prompt):
         return missing
-    if prompt_sha256(ctx.prompt.value) != ctx.header["standing_prompt"]["sha256"]:
+    digest = ctx.prompt_digest if ctx.prompt_digest is not None else ctx.header["standing_prompt"]["sha256"]
+    if prompt_sha256(ctx.prompt.value) != digest:
         return Check("C1", "stop", "check_failed: prompt_changed", "The standing prompt's UTF-8 sha256 changed")
     return Check("C1", "pass")
 
@@ -1186,9 +1218,12 @@ def row_c5(ctx: Landing) -> Check:
     facts = ctx.git.value
     if not facts["head"]:
         return back("C5", "No head commit")
+    if facts.get("clean") is False:
+        return back("C5", "Uncommitted or untracked paths: " + ", ".join(facts["dirty_paths"]))
     if ctx.plan["series"]["push"] == "required" and not facts["pushed"]:
         return back("C5", "The head is not pushed")
-    if facts["empty"] and ctx.addendum["landing"] != "blocked":
+    if (facts["empty"] and ctx.addendum["landing"] != "blocked"
+            and not (len(ctx.header["pieces"]) == 1 and ctx.header["pieces"][0] in ctx.reopened)):
         return back("C5", "An empty diff on a landing other than blocked")
     return Check("C5", "pass")
 
@@ -1223,8 +1258,7 @@ def row_c12(ctx: Landing) -> Check:
     done = ctx.done | set(value["pieces_done"])
     if pid == "none" or pid in done:
         return Check("C12", "pass")
-    target = next(p for p in ctx.plan["pieces"] if p["id"] == pid)
-    ready = pid == open_piece(value["piece_open"], ctx.plan["pieces"]) or set(target["after"]) <= done
+    ready = prerequisites_met(pid, done, ctx.plan["pieces"])
     data = {"piece": pid, "reason": value["doubts"] or value["flag_detail"] or "The leg requested a hand-up"}
     return Check("C12", "step_up" if ready else "pending", detail=data["reason"], data=data)
 
@@ -1258,6 +1292,53 @@ def row_c15(ctx: Landing) -> Check:
             if ctx.addendum["departures"] else Check("C15", "pass"))
 
 
+# @beacon[
+#   id=oc-relay@row_c14a,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Holds claimed pieces with undone dependants for planned checks, repair checks or high-risk doubt signals.,
+# ]
+def row_c14a(ctx: Landing) -> Check:
+    """Name every finished piece that needs a check before its consumers start."""
+    value = ctx.addendum
+    if not value:
+        return Check("C14a", "unknown", detail="The addendum could not be read")
+    pieces = ctx.plan["pieces"]
+    git_paths = set((ctx.git.value or {}).get("files", []))
+    c10_paths = [entry["path"] for check in ctx.reached if check["id"] == "C10" and check["status"] == "flag"
+                 for entry in check["data"] if entry.get("findings")]
+    unsure = {entry_id(entry) for entry in value["done_when_unsure"]}
+    held = []
+    for piece in pieces:
+        pid = piece["id"]
+        if pid not in value["pieces_done"] or not any(
+            p["id"] != pid and p["id"] not in ctx.done and depends_on(p["id"], {pid}, pieces) for p in pieces
+        ):
+            continue
+        if piece.get("check") == "after" or pid in ctx.reopened:
+            held.append({"piece": pid, "detail": f"{pid} · planned"})
+            continue
+        if piece["risk"] != "high":
+            continue
+        signals = ["confidence: low"] if value["confidence"] == "low" else []
+        item_ids = {item["id"] for item in piece["done_when"]}
+        signals += [f"done_when_unsure: {iid}" for iid in sorted(unsure & item_ids)]
+        for entry in value["departures"]:
+            token = entry_id(entry).strip("`'\"")
+            path = (token in git_paths or "/" in token or "\\" in token
+                    or re.search(r"\.[A-Za-z][\w-]*(?::\d+)?$", token))
+            if token == pid or token in item_ids or re.fullmatch(r"S\d+", token) or path:
+                signals.append("departures: " + " ".join(entry.splitlines()))
+        tests = [entry.partition("::")[0] for entry in piece["tests"]]
+        signals += [f"C10: {path}" for path in c10_paths
+                    if any(path == test or fnmatch.fnmatchcase(path, test) for test in tests)]
+        if signals:
+            held.append({"piece": pid, "detail": f"{pid} · doubt: " + "; ".join(signals)})
+    if held:
+        return Check("C14a", "stop", "check_due", "\n".join(item["detail"] for item in held), held)
+    return Check("C14a", "pass")
+
+
 def row_c16(ctx: Landing) -> Check:
     if not ctx.addendum:
         return Check("C16", "unknown", detail="The addendum could not be read")
@@ -1285,45 +1366,66 @@ CHECK_ROWS = (
     ("C1", row_c1), ("C2", row_c2), ("C3", row_c3), ("C3a", row_c3a), ("C4", row_c4),
     ("C5", row_c5), ("C6", row_c6), ("C7", row_c7), ("C8", row_c8), ("C9", row_c9), ("C10", row_c10),
     ("C11", row_c11), ("C12", row_c12), ("C13", row_c13), ("C14", row_c14), ("C15", row_c15),
-    ("C16", row_c16), ("C17", row_c17),
+    ("C14a", row_c14a), ("C16", row_c16), ("C17", row_c17),
 )
+
+
+def cause_lines(causes) -> str:
+    return "\n".join(
+        f"{cause['id']} · {cause['reason']} · {detail}"
+        for cause in causes
+        for detail in ([item["detail"] for item in cause["data"]] if cause["id"] == "C14a"
+                       else [" ".join(cause["detail"].splitlines())])
+    )
 
 
 # @beacon[
 #   id=oc-relay@landing_check,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Runs the fixed landing table with fresh F inputs accumulated FLAGs first BACK or STOP and STEP-UP only after the final row.,
+#   comment=Runs the landing table through C17 unless a BACK or early stop intervenes, retaining every held cause in table order.,
 # ]
 def landing_check(ctx: Landing) -> dict:
-    """The relay's entire judgment: §6.4, with STEP-UP deferred until the end."""
-    checks, flags = [], []
+    """Evaluate once, distinguishing a full gate from one that stopped early."""
+    checks, flags, held = [], [], []
     step_up, waiting = None, None
+
+    def result(action, reason="", detail="", *, complete=False, causes=None):
+        return {"action": action, "reason": reason, "detail": detail, "checks": checks,
+                "flags": flags, "step_up": step_up, "complete": complete,
+                "causes": held if causes is None else causes}
+
     for row, evaluate in CHECK_ROWS:
         check = evaluate(ctx)
-        checks.append(check.record())
+        record = check.record()
+        checks.append(record)
         ctx.reached = list(checks)
         if ctx.on_check is not None:
             ctx.on_check(checks)
         if check.status in ("flag", "unknown"):
-            flags.append(check.record())
+            flags.append(record)
         if check.step_up is not None:
             step_up = step_up or check.step_up
         if check.status == "wait" and row == "W":
             waiting = check
             continue  # W2 still observes a running session before another wait.
-        if check.status in ("stop", "back", "wait"):
-            return {"action": check.status, "reason": check.reason, "detail": check.detail,
-                    "checks": checks, "flags": flags, "step_up": step_up}
+        if check.status in ("back", "wait"):
+            return result(check.status, check.reason, check.detail)
+        if check.status == "stop":
+            if row in ("W", "W2", "L1"):
+                return result("stop", check.reason, check.detail)
+            held.append(record)
+            if row in ("C2", "C17"):
+                return result("stop", check.reason, cause_lines(held), complete=row == "C17")
         if row == "W2" and waiting:
-            return {"action": "wait", "reason": "", "detail": waiting.detail,
-                    "checks": checks, "flags": flags, "step_up": None}
+            return result("wait", detail=waiting.detail)
         if check.status == "step_up":
             step_up = step_up or check.data
+    if held:
+        return result("stop", held[0]["reason"], cause_lines(held), complete=True)
     if step_up:
-        return {"action": "step_up", "reason": "", "detail": step_up["reason"],
-                "checks": checks, "flags": flags, "step_up": step_up}
-    return {"action": "continue", "reason": "", "detail": "", "checks": checks, "flags": flags, "step_up": None}
+        return result("step_up", detail=step_up["reason"], complete=True)
+    return result("continue", complete=True)
 
 
 def utc_now() -> str:
@@ -1687,14 +1789,45 @@ class Runtime:
             pass  # The scan records unknown for every ownership fact not obtained.
         return owners
 
-    def run_claim(self, item: dict, git: Evidence, worktree: str) -> Evidence:
+    def run_claim(self, item: dict, git: Evidence, worktree: str, *, own_outputs=False, on_run=None) -> Evidence:
         if git.status != "available" or not git.value.get("head"):
             return Evidence("unknown", detail="The claim's head could not be read")
         current = git_facts(worktree, git.value["head"])
-        if (current.status != "available" or not current.value.get("clean")
-                or current.value["head"] != git.value["head"] or current.value["tree"] != git.value["tree"]):
-            return Evidence("unknown", detail="The worktree is not clean at the leg's head; no claim command ran")
+        if current.status != "available":
+            return Evidence("unknown", detail=current.detail)
+        at_head = current.value["head"] == git.value["head"] and current.value["tree"] == git.value["tree"]
+        clean = current.value.get("clean") or own_outputs and current.value.get("tracked_dirty") is False
+        if not at_head or not clean:
+            dirty = ", ".join(current.value.get("dirty_paths", []))
+            return Evidence("unknown", detail="The worktree is not clean at the leg's head; no claim command ran"
+                            + (f": {dirty}" if dirty else ""))
+        if on_run:
+            on_run()
         return run_command(item["run"], worktree)
+
+    @contextlib.contextmanager
+    def claim_batch(self, git: Evidence, worktree: str):
+        # The first command must see the clean pinned head; only later commands
+        # may see untracked outputs made by this batch.
+        ran = False
+
+        def started():
+            nonlocal ran
+            ran = True
+
+        def run(item, evidence):
+            return self.run_claim(item, evidence, worktree, own_outputs=ran, on_run=started)
+
+        try:
+            yield run
+        finally:
+            if ran:
+                current = git_facts(worktree, git.value["head"])
+                if current.status == "available" and current.value["head"] == git.value["head"]:
+                    paths = sorted(set(current.value.get("untracked_paths", [])) - set(git.value.get("untracked_paths", [])))
+                    if paths:
+                        subprocess.run(["git", "--literal-pathspecs", "-C", worktree, "clean", "-fd", "--", *paths],
+                                       capture_output=True)
 
     def prescreen_worktrees(self, worktree: str, paths: dict, facts: Evidence) -> Evidence:
         """Only constructions here; all git observations come from git_facts."""
