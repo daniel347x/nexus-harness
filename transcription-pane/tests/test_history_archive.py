@@ -706,5 +706,83 @@ class Version3(Pane):
         self.assertEqual(rows[1]['turnEnd'], 'succeeded')
 
 
+class DepartedHistoryTests(unittest.TestCase):
+    """A queued /api/history/events viewer that has gone does no archive open or SQL."""
+
+    def test_h_departed_queued_history_viewer_does_no_sql(self):
+        import socket
+        from types import SimpleNamespace
+
+        opened = []
+        archive = HistoryArchive(settings=lambda: SimpleNamespace(archive_path='/tmp/opencode/u14-missing-history.sqlite3'))
+        real_open = archive._open
+
+        def counting_open():
+            opened.append('open')
+            return real_open()
+
+        archive._open = counting_open
+        queued = threading.Event()
+        lock = archive.lock
+
+        class QueuedLock:
+            def acquire(self, *args, **kwargs):
+                if threading.get_ident() != holder[0]:
+                    queued.set()
+                return lock.acquire(*args, **kwargs)
+
+            def release(self):
+                return lock.release()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *args):
+                self.release()
+
+        holder = [threading.get_ident()]
+        archive.lock = QueuedLock()
+        served = threading.Event()
+
+        class Handler(server.Handler):
+            def log_message(self, *args):
+                pass
+
+            def _history_route(self, path, query):
+                try:
+                    return super()._history_route(path, query)
+                finally:
+                    served.set()
+
+        httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        httpd.history_archive = archive
+        serving = threading.Thread(target=httpd.serve_forever, daemon=True)
+        serving.start()
+        lock.acquire()
+        client = None
+        try:
+            client = socket.create_connection(httpd.server_address, timeout=2)
+            client.sendall(('GET /api/history/events?key=opencode:ses_fixture0001 HTTP/1.1\r\nHost: 127.0.0.1:' +
+                            str(httpd.server_address[1]) + '\r\nConnection: close\r\n\r\n').encode())
+            self.assertTrue(queued.wait(2), 'the History request never reached the archive lock')
+            client.shutdown(socket.SHUT_RDWR)
+            client.close()
+            client = None
+            lock.release()
+            self.assertTrue(served.wait(2))
+            self.assertEqual(opened, [], 'a departed queued History viewer still opened the archive')
+            self.assertEqual(archive.stats['bodies'], 0)
+        finally:
+            if lock.locked():
+                lock.release()
+            if client is not None:
+                client.close()
+            httpd.shutdown()
+            httpd.server_close()
+            serving.join(2)
+            archive._close()
+
+
 if __name__ == '__main__':
     unittest.main()

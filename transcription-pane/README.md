@@ -1152,7 +1152,11 @@ owns its observer deadline and row/frame staging; the host transport receives a 
 never shared mutable deadline state. Shared handle/index maps use only short sections, never IPC.
 Inventory and target metadata hold neither lane across host calls. Identical in-flight events pages
 share one host read sequence, with a separate answer for each caller (no answer cache or expiry).
-A queued viewer whose client has disconnected is skipped before its history work starts; no native
+OpenCode and History event reads share that same coalescer: one whole-source OpenCode acquisition
+per logical traversal (same reader, session, epoch and revision), reused for that traversal's
+continuation pages until the traversal ends, the binding changes, the epoch or revision changes,
+the cache evicts the index or the pane restarts. A queued viewer whose client has disconnected
+is skipped before its Claude history, OpenCode or History-archive work starts; no native
 Send or control is ever cancelled to retire a viewer.
 The sidebar has no inventory page or row cap; its existing 12-program/30-entry DOM pages bound what is drawn.
 Whole far-edge events are evicted; earlier history stays reachable by checkpoint
@@ -1239,6 +1243,10 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   The epoch is index-local: after a pane-server restart or cache eviction an old epoch answers 409
   `stale-epoch` and the viewer re-reads the same `ses_…` by position (rows that no longer match reload that
   conversation's tail with a notice); 502 `read-failure` retries with the usual backoff.
+  One logical traversal acquires the message source once and reuses those indexed rows for its
+  continuation pages. A forward or delta continuation still re-checks the tail. A middle edit outside
+  that tail is seen at the next acquisition, not by a per-page whole-source rescan. Identical in-flight
+  event reads share one acquisition; a queued viewer that has already disconnected gets no answer.
 - `POST /api/opencode/inspect` — same-origin JSON naming exactly one viewer call (`id`, `messageId`,
   `partIndex`, `callRef`, `fileEpoch`, selector, sequence); the server checks that part against its own read
   and admits it to the shared `/api/tool-selection` mailbox (below); never Send or control.

@@ -38,7 +38,7 @@ import oc_history_settings  # noqa: E402  (the one settings loader: archive_path
 import claude_launch  # noqa: E402  (apply_names: the one chosen-name rule)
 import conversation_rows  # noqa: E402  (the one row-contract owner)
 import item_keys  # noqa: E402  (the one ☆ item-key grammar)
-from claude_live import host_row_fields  # noqa: E402
+from claude_live import HistoryRequestGone, _OperationState, host_row_fields, shared_history_read  # noqa: E402
 from claude_reader import ReaderError, folder_role, parse_record, preview_data  # noqa: E402
 from opencode_conversation import encoded, text_bytes  # noqa: E402
 from opencode_programs import GLANCE_MESSAGES, SESSION_ID, glance_messages, opencode_row  # noqa: E402
@@ -538,6 +538,12 @@ class HistoryArchive:
     def __init__(self, settings=None):
         self._settings = settings or oc_history_settings.load
         self.lock = threading.Lock()
+        # Identical in-flight events share one read via shared_history_read.
+        # maps_lock is not this lock: route/_read takes the non-reentrant lock itself.
+        self._shared_reads = {}
+        self.maps_lock = threading.RLock()
+        self._read_depth = 0
+        self._operation = _OperationState()
         self.connection = None
         self.opened = None                     # (path, st_dev, st_ino) of the file the connection reads
         self.stats = {'opens': 0, 'bodies': 0}
@@ -627,6 +633,9 @@ class HistoryArchive:
     def _read(self):
         """One read transaction on the archive under the lock (None when the archive file is absent)."""
         with self.lock:
+            check = getattr(self._operation, "start_check", None)
+            if check is not None and not check():
+                raise HistoryRequestGone()
             db = self._open()
             if db is None:
                 yield None
@@ -778,11 +787,12 @@ class HistoryArchive:
         return _answer('complete', key=key, messages=glance_messages(texts), call=call,
                        lastAt=_seconds(member['last_at']), model=model, partial=False)
 
+    @shared_history_read
     # @beacon[
     #   id=opc-history@HistoryArchive.events,
     #   slice_labels=opc-history,
     #   kind=ast,
-    #   comment=GET /api/history/events?key=[&fileEpoch=][&fromSeq=|&cursor=]: a schema-1 conversation page shaped like /api/opencode/events: one row per turn, dense seq, ≤ 100 rows and 8 MiB (413, never cropped); no parameter = the newest page, fromSeq/cursor read forward from a position; a fileEpoch other than the body's is 409 stale-epoch. Rows and calls carry ☆ star {key, ref} only where the turn was archived with native ids.,
+    #   comment=GET /api/history/events?key=[&fileEpoch=][&fromSeq=|&cursor=]: a schema-1 conversation page shaped like /api/opencode/events. Identical in-flight calls share one archive read; a departed queued viewer is skipped after the lock, before the open. One row per turn, dense seq, ≤ 100 rows and 8 MiB (413, never cropped); no parameter = the newest page; a fileEpoch other than the body's is 409 stale-epoch.,
     # ]
     def events(self, key, fileEpoch=None, fromSeq=None, cursor=None) -> dict:
         handles = refs(key, '')

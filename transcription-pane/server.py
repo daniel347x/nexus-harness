@@ -113,7 +113,7 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
 from __future__ import annotations
 
 import copy
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import datetime
 from email.header import decode_header, make_header
 from email.utils import formatdate, parsedate_to_datetime
@@ -2324,6 +2324,33 @@ class Handler(BaseHTTPRequestHandler):
             raise HistoryRequestGone()
         return result
 
+    @contextmanager
+    # @beacon[
+    #   id=opc-pane@Handler._observation,
+    #   slice_labels=opc-pane,opc-history,
+    #   kind=ast,
+    #   comment=The OpenCode and History HTTP start boundary: binds the connected-viewer peek without taking the reader lock, so a queued departed viewer is skipped after that reader's own lock and History's non-reentrant lock cannot deadlock.,
+    # ]
+    def _observation(self, reader):
+        """Bind this thread's connected-viewer peek. Does not take reader.lock.
+
+        HistoryArchive.lock is a non-reentrant Lock taken inside route/_read;
+        wrapping route in it deadlocks. OpenCode events takes its own RLock and
+        checks this peek after acquiring it. A test double with no _operation
+        just calls through.
+        """
+        if not self._history_connected():
+            raise HistoryRequestGone()
+        operation = getattr(reader, "_operation", None)
+        previous = getattr(operation, "start_check", None) if operation is not None else None
+        if operation is not None:
+            operation.start_check = self._history_connected
+        try:
+            yield
+        finally:
+            if operation is not None:
+                operation.start_check = previous
+
     # @beacon[
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
@@ -3073,9 +3100,12 @@ class Handler(BaseHTTPRequestHandler):
             claude = getattr(self.server, 'claude_reader', _claude_reader)
             return self._claude_history_read(claude, claude.events, sessionRef=address[0], scopeRef=address[1], **params)
         if backend == 'opencode':
-            return getattr(self.server, 'opencode_conversation', _opencode_conversation).events(id=address[0], **params)
-        return getattr(self.server, 'history_archive', _history_archive).route(
-            '/api/history/events', urlencode({'key': address[0], **params}))
+            reader = getattr(self.server, 'opencode_conversation', _opencode_conversation)
+            with self._observation(reader):
+                return reader.events(id=address[0], **params)
+        archive = getattr(self.server, 'history_archive', _history_archive)
+        with self._observation(archive):
+            return archive.route('/api/history/events', urlencode({'key': address[0], **params}))
 
     # @beacon[
     #   id=opc-pane@Handler._item_capture,
@@ -3561,7 +3591,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and an additive role=Manager that answers the same payload with only its Manager rows (the Manager pickers' small read), and returns stored session titles without Workflowy reads; each row gains an additive launchRow (LaunchRows: the programs pane's role line). Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials. Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read).,
+    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and an additive role=Manager that answers the same payload with only its Manager rows (the Manager pickers' small read), and returns stored session titles without Workflowy reads; each row gains an additive launchRow (LaunchRows: the programs pane's role line). Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials. Events take lean=1 after the read, and a queued departed events viewer is skipped with no answer. Send/control never waits on an observation.,
     # ]
     def _opencode_route(self, path, query):
         """One guarded OpenCode funnel with stored-label inventory, no Workflowy reads or legacy Manager Send bridge."""
@@ -3641,7 +3671,14 @@ class Handler(BaseHTTPRequestHandler):
                         args["fromSeq"] = int(args["fromSeq"])
                 except ValueError:
                     raise ReaderError(400, "schema", "invalid OpenCode events query schema") from None
-                result = reader.events(**args)
+                try:
+                    with self._observation(reader):
+                        result = reader.events(**args)
+                    if not self._history_connected():
+                        raise HistoryRequestGone()
+                except HistoryRequestGone:
+                    self.close_connection = True
+                    return
                 if lean:
                     from lean_rows import lean_page
                     result = lean_page(result)
@@ -3772,6 +3809,12 @@ class Handler(BaseHTTPRequestHandler):
         except ReaderError as e:
             return self._json(e.code, {"schemaVersion": 1, "backend": "telemetry", "status": e.status, "error": str(e)})
 
+    # @beacon[
+    #   id=opc-pane@Handler._history_copy,
+    #   slice_labels=opc-history,
+    #   kind=ast,
+    #   comment=The archived row's recorded role and known program, from HistoryArchive.sessions(keys=). None when the key is absent.,
+    # ]
     def _history_copy(self, session):
         """The archived row's recorded role and known program, from HistoryArchive.sessions(keys=). None when the key is absent."""
         found = getattr(self.server, 'history_archive', _history_archive).sessions(keys=[session])
@@ -3935,14 +3978,23 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._history_route,
     #   slice_labels=opc-pane,opc-history,
     #   kind=ast,
-    #   comment=GET /api/history/ routes (📦 History) behind the /m origin guard (_claude_origin), GET only (405), answered by HistoryArchive.route, which opens the archive read-only on the first such request, and encoded by encode_answer (stored telemetry spliced in undecoded); errors keep §3.8's statuses (400 bad-request, 404 missing, 409 stale-epoch, 413 response-limit, 503 unavailable).,
+    #   comment=GET /api/history/ routes (📦 History) behind the /m origin guard (_claude_origin), GET only (405), answered by HistoryArchive.route, which opens the archive read-only on the first such request, and encoded by encode_answer (stored telemetry spliced in undecoded); a queued departed viewer is skipped before the archive open. Errors keep §3.8's statuses (400 bad-request, 404 missing, 409 stale-epoch, 413 response-limit, 503 unavailable).,
     # ]
     def _history_route(self, path, query):
         try:
             self._claude_origin()
             if self.command != "GET":
                 raise ReaderError(405, "method", "read-only History route")
-            body = encode_answer(getattr(self.server, "history_archive", _history_archive).route(path, query))
+            archive = getattr(self.server, "history_archive", _history_archive)
+            try:
+                with self._observation(archive):
+                    answer = archive.route(path, query)
+                if not self._history_connected():
+                    raise HistoryRequestGone()
+            except HistoryRequestGone:
+                self.close_connection = True
+                return
+            body = encode_answer(answer)
             if path == "/api/history/events" and len(body) > TOOL_PART_LIMIT:
                 raise ReaderError(413, "response-limit", "History events exceed 8 MiB; not cropped")
             return self._send(200, body)

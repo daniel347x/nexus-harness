@@ -6,6 +6,7 @@ import pathlib
 import subprocess
 import sys
 import threading
+import time
 import types
 import unittest
 from urllib.parse import parse_qs, urlsplit
@@ -671,6 +672,292 @@ class PagingTests(unittest.TestCase):
         self.assertFalse(a.is_alive() or b.is_alive())
         self.assertEqual(len(results), 2)
         self.assertEqual(len(self.reader.cache[SID].rows), 2)
+
+
+def asc_walks(calls, start=0):
+    """One whole-source acquisition is one run of order=asc limit=100 message pages."""
+    walks, pending = 0, False
+    for path in calls[start:]:
+        if "/message?" in path and "order=asc" in path and "limit=100" in path:
+            if not pending:
+                walks += 1
+                pending = True
+        else:
+            pending = False
+    return walks
+
+
+def desc_checks(calls, start=0):
+    return sum(1 for path in calls[start:] if "/message?" in path and "order=desc" in path and "limit=20" in path)
+
+
+class TraversalReuseTests(unittest.TestCase):
+    """U14: one whole-source acquisition per logical traversal; continuation pages reuse it."""
+
+    def reader_of(self, count):
+        wire = Wire([message(i) for i in range(count)])
+        return oc.OpenCodeConversation(wire.request), wire
+
+    def page_forward(self, reader, page):
+        rows = list(page["events"])
+        while page["hasMore"]:
+            page = reader.events(id=SID, fileEpoch=page["fileEpoch"], cursor=page["nextCursor"])
+            rows.extend(page["events"])
+        return rows, page
+
+    def test_a_older_traversal_acquires_the_source_once(self):
+        reader, wire = self.reader_of(150)
+        page = reader.events(id=SID, fromSeq=0)
+        self.assertEqual(asc_walks(wire.calls), 1)
+        rows, _ = self.page_forward(reader, page)
+        self.assertEqual(asc_walks(wire.calls), 1, "each older continuation re-walked the message endpoint")
+        self.assertEqual([r["seq"] for r in rows], list(range(len(rows))))
+        self.assertEqual(len(rows), len(reader.cache[SID].rows))
+
+    def test_b_forward_and_delta_keep_the_tail_check(self):
+        reader, wire = self.reader_of(40)
+        page = reader.events(id=SID)
+        before = len(wire.calls)
+        delta = reader.events(id=SID, fileEpoch=page["fileEpoch"], cursor=page["deltaCursor"])
+        self.assertGreaterEqual(desc_checks(wire.calls, before), 1, "delta continuation skipped its tail check")
+        self.assertEqual(asc_walks(wire.calls, before), 0, "an unchanged delta re-walked the whole source")
+        self.assertEqual(delta["fileEpoch"], page["fileEpoch"])
+        forward_reader, forward_wire = self.reader_of(150)
+        forward = forward_reader.events(id=SID, fromSeq=0)
+        before = len(wire.calls)
+        self.assertTrue(forward["hasMore"])
+        before = len(forward_wire.calls)
+        forward_reader.events(id=SID, fileEpoch=forward["fileEpoch"], cursor=forward["nextCursor"])
+        self.assertGreaterEqual(desc_checks(forward_wire.calls, before), 1, "forward continuation skipped its tail check")
+        self.assertEqual(asc_walks(forward_wire.calls, before), 0)
+
+    def test_bridge_from_the_middle_acquires_once(self):
+        reader, wire = self.reader_of(180)
+        page = reader.events(id=SID, fromSeq=40)
+        self.assertEqual(asc_walks(wire.calls), 1)
+        rows, _ = self.page_forward(reader, page)
+        self.assertEqual(asc_walks(wire.calls), 1, "a bridge continuation re-walked the message endpoint")
+        self.assertEqual(rows[0]["seq"], 40)
+        self.assertEqual(rows[-1]["seq"], len(reader.cache[SID].rows) - 1)
+
+    def test_c_identical_concurrent_reads_share_one_acquisition(self):
+        reader, wire = self.reader_of(30)
+        entered, release = threading.Event(), threading.Event()
+
+        def hook(path):
+            if "/message?" in path and "order=asc" in path and not entered.is_set():
+                entered.set()
+                if not release.wait(3):
+                    raise AssertionError("test did not release its own upstream read")
+
+        wire.hook = hook
+        answers, errors = [], []
+
+        def read():
+            try:
+                answers.append(reader.events(id=SID, fromSeq=0))
+            except BaseException as error:
+                errors.append(error)
+
+        one, two = threading.Thread(target=read), threading.Thread(target=read)
+        one.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            two.start()
+            until = time.monotonic() + 0.5
+            while time.monotonic() < until:
+                shared = getattr(reader, "_shared_reads", None)
+                if shared is not None:
+                    with reader.maps_lock:
+                        if any(len(entry.checks) > 1 for entry in shared.values()):
+                            break
+                time.sleep(0.001)
+        finally:
+            release.set()
+            one.join(4)
+            two.join(4)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(answers), 2)
+        self.assertEqual(answers[0], answers[1])
+        answers[0]["events"][0]["text"] = "handler-local"
+        self.assertNotEqual(answers[0]["events"][0]["text"], answers[1]["events"][0]["text"])
+        self.assertEqual(asc_walks(wire.calls), 1, "identical in-flight reads each acquired the source")
+        wire.calls.clear()
+        reader.events(id=SID, fromSeq=0)
+        self.assertEqual(asc_walks(wire.calls), 1, "coalescing became a persistent answer cache")
+
+    def test_d_different_reads_do_not_share(self):
+        wire = Wire([message(i) for i in range(40)])
+        reader = oc.OpenCodeConversation(wire.request)
+        other = "ses_fixture0002"
+        entered, release = threading.Event(), threading.Event()
+
+        def hook(path):
+            if "/message?" in path and "order=asc" in path and not entered.is_set():
+                entered.set()
+                release.wait(3)
+
+        wire.hook = hook
+        answers = []
+
+        def read(sid):
+            answers.append(reader.events(id=sid, fromSeq=0))
+
+        threads = [threading.Thread(target=read, args=(sid,)) for sid in (SID, other)]
+        threads[0].start()
+        self.assertTrue(entered.wait(2))
+        threads[1].start()
+        release.set()
+        for thread in threads:
+            thread.join(4)
+        self.assertEqual(len(answers), 2)
+        self.assertEqual({page["sessionRef"] for page in answers}, {SID, other})
+        self.assertEqual(asc_walks(wire.calls), 2, "different sessions shared one acquisition")
+
+    def test_e_tail_visible_change_reacquires_and_keeps_409(self):
+        reader, wire = self.reader_of(150)
+        page = reader.events(id=SID, fromSeq=0)
+        walks = asc_walks(wire.calls)
+        self.assertTrue(page["hasMore"])
+        reader.events(id=SID, fileEpoch=page["fileEpoch"], cursor=page["nextCursor"])
+        self.assertEqual(asc_walks(wire.calls), walks, "continuation re-walked before the source changed")
+        del wire.messages[140]
+        wire.messages.append(json.dumps(message(150, "compaction", summary="summary", recent="recent")))
+        with self.assertRaises(oc.ReaderError) as error:
+            reader.events(id=SID, fileEpoch=page["fileEpoch"], cursor=page["deltaCursor"])
+        self.assertEqual(error.exception.status, "changed-index")
+        self.assertGreater(asc_walks(wire.calls), walks, "a tail-visible compaction did not re-acquire")
+        fresh = reader.events(id=SID, fromSeq=0)
+        self.assertNotEqual(fresh["fileEpoch"], page["fileEpoch"])
+        with self.assertRaises(oc.ReaderError) as stale:
+            reader.events(id=SID, fileEpoch=page["fileEpoch"], cursor=page["nextCursor"])
+        self.assertEqual(stale.exception.status, "stale-epoch")
+
+    def test_e_missing_tail_id_reacquires(self):
+        reader, wire = self.reader_of(30)
+        page = reader.events(id=SID)
+        del wire.messages[22]
+        with self.assertRaises(oc.ReaderError) as error:
+            reader.events(id=SID, fileEpoch=page["fileEpoch"], cursor=page["deltaCursor"])
+        self.assertEqual(error.exception.status, "changed-index")
+        fresh = reader.events(id=SID, fromSeq=0)
+        self.assertNotEqual(fresh["fileEpoch"], page["fileEpoch"])
+        self.assertNotIn("msg_22_m", [row["uuid"] for row in fresh["events"]])
+
+    def test_f_failed_upstream_reaches_every_waiter_and_does_not_poison(self):
+        reader, wire = self.reader_of(12)
+        entered, release = threading.Event(), threading.Event()
+        wire.fail = lambda path: "/message?" in path and entered.is_set() and release.is_set()
+
+        def hook(path):
+            if "/message?" in path and not entered.is_set():
+                entered.set()
+                release.wait(3)
+
+        wire.hook = hook
+        errors = []
+
+        def read():
+            try:
+                reader.events(id=SID, fromSeq=0)
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=read), threading.Thread(target=read)]
+        threads[0].start()
+        try:
+            self.assertTrue(entered.wait(2))
+            threads[1].start()
+            until = time.monotonic() + 0.5
+            while time.monotonic() < until:
+                shared = getattr(reader, "_shared_reads", None)
+                if shared is not None:
+                    with reader.maps_lock:
+                        if any(len(entry.checks) > 1 for entry in shared.values()):
+                            break
+                time.sleep(0.001)
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(4)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all(isinstance(error, oc.ReaderError) for error in errors))
+        self.assertEqual(asc_walks(wire.calls), 1, "each waiter repeated the failed upstream page")
+        wire.fail = None
+        wire.hook = None
+        wire.calls.clear()
+        page = reader.events(id=SID, fromSeq=0)
+        self.assertTrue(page["events"])
+        self.assertEqual(asc_walks(wire.calls), 1)
+
+    def test_g_departed_leader_still_serves_a_live_waiter(self):
+        reader, wire = self.reader_of(40)
+        answers, errors = [], []
+        reader.lock.acquire()
+
+        def read(connected):
+            operation = getattr(reader, "_operation", None)
+            if operation is not None:
+                operation.start_check = lambda: connected
+            try:
+                answers.append(reader.events(id=SID, fromSeq=0))
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=read, args=(connected,)) for connected in (False, True)]
+        try:
+            for number, thread in enumerate(threads, 1):
+                thread.start()
+                until = time.monotonic() + 1
+                joined = False
+                while time.monotonic() < until:
+                    shared = getattr(reader, "_shared_reads", None)
+                    if shared is not None:
+                        with reader.maps_lock:
+                            joined = any(len(entry.checks) >= number for entry in shared.values())
+                    if joined:
+                        break
+                    time.sleep(0.001)
+        finally:
+            reader.lock.release()
+            for thread in threads:
+                thread.join(4)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(answers), 2)
+        self.assertTrue(all(answer["events"] for answer in answers))
+        self.assertEqual(asc_walks(wire.calls), 1, "a departed leader discarded or repeated the live waiter's page")
+
+    def test_j_new_instance_is_a_changed_witness(self):
+        reader, wire = self.reader_of(15)
+        page = reader.events(id=SID, fromSeq=0)
+        other = oc.OpenCodeConversation(wire.request)
+        before = len(wire.calls)
+        with self.assertRaises(oc.ReaderError) as error:
+            other.events(id=SID, fileEpoch=page["fileEpoch"], cursor=page["nextCursor"])
+        self.assertEqual(error.exception.status, "stale-epoch")
+        self.assertEqual(asc_walks(wire.calls, before), 1, "a new reader reused another instance's acquisition")
+        self.assertNotEqual(other.cache[SID].epoch, page["fileEpoch"])
+
+    def test_l_mn1_fixture_timings(self):
+        report = []
+        for count in (531, 965, 1290):
+            reader, wire = self.reader_of(count)
+            started = time.perf_counter()
+            page = reader.events(id=SID, fromSeq=0)
+            pages = 1
+            while page["hasMore"]:
+                page = reader.events(id=SID, fileEpoch=page["fileEpoch"], cursor=page["nextCursor"])
+                pages += 1
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+            row = {"rows": len(reader.cache[SID].rows), "messages": count, "clientPages": pages,
+                   "ascWalks": asc_walks(wire.calls), "messagePages": reader.stats["messagePages"],
+                   "requests": reader.stats["requests"], "ms": elapsed_ms}
+            report.append(row)
+            print("MN1 " + json.dumps(row), flush=True)
+        print("MN1 " + json.dumps(report), flush=True)
+        for row in report:
+            self.assertGreaterEqual(row["rows"], row["messages"])
+            self.assertEqual(row["ascWalks"], 1, "fixture %s acquired once per page" % row["messages"])
 
 
 if __name__ == "__main__":

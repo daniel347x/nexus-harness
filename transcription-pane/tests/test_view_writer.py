@@ -305,6 +305,27 @@ def test_unreadable_optional_history_keeps_owner_and_quiet_newest_fallback():
     assert result['found'] and result['position'] == 'newest-row'
 
 
+def test_k_index_is_one_refresh_and_returns_messages_and_session():
+    created = []
+
+    class Counting:
+        def __init__(self, *args, **kwargs):
+            created.append(self)
+
+        def _refresh(self, sid, **kwargs):
+            self.messages = [SimpleNamespace(data={'id': sid})]
+            self.session = {'id': sid, 'time': {'created': 1000}}
+            return self
+
+    with patch('opencode_conversation.OpenCodeConversation', Counting):
+        index = WriterSources().index(seat())
+    assert len(created) == 1
+    assert index.messages and index.session['id'] == SID
+    again = WriterSources()
+    again._indexes[SID] = index
+    assert again.index(seat()) is index
+
+
 def test_real_page_bridge_fixtures_are_exact_resolver_turn_outputs():
     fixtures = json.loads((HERE / 'tests/fixtures/view-writer-turns.json').read_text())
     facade = Mock()
