@@ -1,12 +1,14 @@
 // The Claude account control, offline: a VM/DOM double of the actual static/account-switch.js.
 // No fetch, no credentials, no real timer, no browser.
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '../static/account-switch.js'), 'utf8');
+const renewalFile = path.join(__dirname, '../static/claude-renewal.js');
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 test('default-only Use is independent of a pending restart and lost replies never repost', async () => {
@@ -57,6 +59,7 @@ function element(attrs = {}) {
     attrs: { ...attrs }, textContent: '', title: '', disabled: false, hidden: false, listeners: {}, children: [], className: '',
     getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
     setAttribute(name, value) { this.attrs[name] = String(value); },
+    removeAttribute(name) { delete this.attrs[name]; delete this[name]; },
     addEventListener(name, handler) { this.listeners[name] = handler; },
     append(...nodes) { this.children.push(...nodes); },
     insertBefore(node, before) { const at=this.children.indexOf(before); this.children.splice(at < 0 ? this.children.length : at,0,node); node.parentNode=this; },
@@ -78,6 +81,7 @@ function panel() {
   work.parentNode = buttonRow;
   buttonRow.appendChild = function (node) { this.children.push(node); buttons.push(node); };
   const viewing = element(), switchButton = element(), cancel = element(), quotas = element(), quotaStatus = element(), refresh = element();
+  const renewalControls = element();
   switchButton.parentNode = buttonRow;
   const parts = {
     '[data-account-current]': current,
@@ -89,6 +93,7 @@ function panel() {
     '[data-account-quotas]': quotas,
     '[data-account-quota-status]': quotaStatus,
     '[data-account-refresh]': refresh,
+    '[data-account-renewal-controls]': renewalControls,
   };
   const root = {
     attrs: {},
@@ -97,7 +102,8 @@ function panel() {
     setAttribute(name, value) { this.attrs[name] = String(value); },
     getAttribute(name) { return this.attrs[name] ?? null; },
   };
-  return { root, current, identity, status, personal, work, buttons, buttonRow, viewing, switchButton, cancel, quotas, quotaStatus, refresh };
+  return { root, current, identity, status, personal, work, buttons, buttonRow, viewing, switchButton, cancel, quotas, quotaStatus,
+    refresh, renewalControls, header: element() };
 }
 
 function accounts({ selected = 'personal', epoch = 4, available = true, installed = true, operation = null, error = null,
@@ -144,7 +150,7 @@ function quotaNoGood(label) {
       error:'usage endpoint: HTTP 429', account:{label} } };
 }
 
-function boot({ routes, storage = new Map(), body = accounts(), quotaRoute } = {}) {
+function boot({ routes, storage = new Map(), body = accounts(), quotaRoute, statusRoute, renewalRoute, clock } = {}) {
   const ui = panel();
   const requests = [], events = [], timers = [];
   let nextTimer = 1;
@@ -152,7 +158,7 @@ function boot({ routes, storage = new Map(), body = accounts(), quotaRoute } = {
   const document = {
     readyState: 'complete',
     querySelectorAll(selector) { return selector === '[data-oc-accounts]' ? [ui.root] : []; },
-    querySelector() { return null; },
+    querySelector(selector) { return renewalRoute && selector === '[data-claude-login-header]' ? ui.header : null; },
     createElement() { return element(); },
     addEventListener() {},
     dispatchEvent(event) { events.push(event); return true; },
@@ -163,20 +169,24 @@ function boot({ routes, storage = new Map(), body = accounts(), quotaRoute } = {
     removeItem: (key) => storage.delete(key),
   };
   const context = {
-    window: { crypto: { randomUUID: () => 'op-1' } },
+    window: { crypto: { randomUUID: renewalRoute ? randomUUID : () => 'op-1' }, addEventListener() {} },
+    Date: clock ? class extends Date { static now() { return clock.now; } } : Date,
     document,
     sessionStorage,
     CustomEvent: function CustomEvent(type, init) { this.type = type; this.detail = init && init.detail; },
     fetch: async (url, options) => {
-      requests.push({ url, method: (options && options.method) || 'GET',
-        body: options && options.body ? JSON.parse(options.body) : null });
+      const payload = options?.body ? JSON.parse(options.body) : null;
+      const safeBody = payload && Object.fromEntries(Object.entries(payload).filter(([name]) => name !== 'code'));
+      requests.push({ url, method: options?.method || 'GET', body: safeBody });
       if (url.startsWith('/api/usage')) {
         const label = new URL(url, 'http://fixture').searchParams.get('account');
         const reply = quotaRoute ? await quotaRoute(label, url) : {status:200,body:quota(label)};
         return {ok:reply.status===200,status:reply.status,json:async()=>reply.body};
       }
       const next = replies.shift();
-      const answer = await (typeof next === 'function' ? next(url, options) : next);
+      const answer = url === '/api/claude/account-renewal' && renewalRoute ? await renewalRoute(payload) :
+        url.startsWith('/api/claude/accounts') && statusRoute ? await statusRoute() :
+        await (typeof next === 'function' ? next(url, options) : next);
       if (answer instanceof Error) throw answer;
       const reply = answer || { status: 200, body: body };
       return { ok: reply.status >= 200 && reply.status < 300, status: reply.status, json: async () => reply.body };
@@ -188,6 +198,7 @@ function boot({ routes, storage = new Map(), body = accounts(), quotaRoute } = {
     },
   };
   vm.createContext(context);
+  if (renewalRoute && fs.existsSync(renewalFile)) vm.runInContext(fs.readFileSync(renewalFile, 'utf8'), context);
   vm.runInContext(source, context);
   return { ui, requests, events, storage, timers, api: context.window.OCAccounts,
     // The control's 2 s switch poll only: the 60 s idle refresh never runs in these tests.
@@ -198,6 +209,157 @@ function boot({ routes, storage = new Map(), body = accounts(), quotaRoute } = {
       await tick();
     } };
 }
+
+const EARLY = Date.parse('2027-06-01T12:30:00Z');
+const LEAD = 48 * 60 * 60 * 1000;
+const RUNBOOK = 'https://workflowy.com/#/a1b2c3d4e5f6';
+const AUTH_LINK = 'https://claude.com/cai/oauth/authorize?code=true&state=fixture';
+const date = ms => new Date(ms).toISOString();
+function healthReply(now, { selected = 'personal', early = EARLY, state = 'expiring', verified = true,
+  age = 0, available = true, omitThird = false, annual = null } = {}) {
+  const body = accounts({ third: !omitThird, selected, available });
+  const login = (cutoff, phase, proof) => ({ window_start_at: date(cutoff), expires_at: date(cutoff + 3 * 86400000),
+    state: phase, verified: proof, runbook_url: RUNBOOK });
+  for (const row of body.accounts) {
+    row.login = row.label === 'third' ? login(early, state, verified) : login(EARLY + 30 * 86400000, 'ready', true);
+    row.annual_enrollment = row.label === 'third' ? annual : null;
+  }
+  return { status: 200, body: { ...body, now: now / 1000, login_observed_at: now / 1000 - age } };
+}
+
+const warningFor = (page, label) =>
+  page.ui.header.children[0]?.children.find(row => row.getAttribute('data-login-label') === label);
+
+test('login warning crosses the exact early edge minus 48 hours and only newer named health can clear it', async () => {
+  const clock = { now: EARLY - LEAD - 1 };
+  let reply = healthReply(clock.now, { state: 'ready' }), hold;
+  const page = boot({ clock, renewalRoute: () => { throw new Error('Unexpected renewal'); },
+    statusRoute: () => typeof reply === 'function' ? reply() : reply });
+  await tick();
+  assert.equal(page.ui.header.hidden, true, 'the header mounts, but is quiet just before the threshold');
+  assert.equal(warningFor(page, 'third'), undefined);
+  clock.now += 1;
+  await page.fire(1);
+  assert.equal(warningFor(page, 'third')?.getAttribute('data-flashing'), 'true');
+  assert.match(warningFor(page, 'third').outerHTML, /Claude third.*2027-06-01 12:30:00 UTC.*2027-06-04 12:30:00 UTC/);
+  assert.equal(warningFor(page, 'third').children[1].children[1].href, RUNBOOK);
+  assert.equal(page.requests.filter(row => row.url === '/api/claude/accounts').length, 1, 'clock crossing makes no read');
+
+  const control = page.api.get(page.ui.root);
+  const later = EARLY + 30 * 86400000;
+  reply = () => new Promise(resolve => { hold = resolve; });
+  const olderRequest = control.refresh(false);
+  reply = healthReply(++clock.now, { selected: 'work' });
+  await control.refresh(false);
+  hold(healthReply(clock.now, { early: later, state: 'ready' }));
+  await olderRequest;
+  assert.equal(warningFor(page, 'third').getAttribute('data-flashing'), 'true');
+  assert.equal(control.state.shown, 'work');
+
+  for (const scenario of [
+    { age: 120, early: later, state: 'ready' },
+    { omitThird: true, selected: 'work' },
+    { available: false },
+    { early: later, state: 'ready', verified: false },
+    { early: EARLY, state: 'ready' },
+  ]) {
+    reply = healthReply(++clock.now, scenario);
+    await control.refresh(false);
+    assert.equal(warningFor(page, 'third').getAttribute('data-flashing'), 'true');
+  }
+  reply = healthReply(++clock.now, { available: false });
+  const reload = boot({ clock, body: reply.body, storage: page.storage, renewalRoute: () => {} });
+  await tick();
+  assert.match(warningFor(reload, 'third').outerHTML, /unknown.*Last known.*2027-06-01/);
+  assert.equal(warningFor(reload, 'third').getAttribute('data-flashing'), 'true');
+  assert.equal(warningFor(reload, 'personal')?.getAttribute('data-flashing'), 'false');
+  reply = healthReply(++clock.now, { early: later, state: 'ready' });
+  await control.refresh(false);
+  assert.equal(warningFor(page, 'third'), undefined);
+  assert.equal(page.ui.header.hidden, true);
+});
+
+test('one labelled private surface handles monthly and annual pastes without treating replies as warning clearance', async () => {
+  const clock = { now: EARLY - LEAD + 1000 }, secret = randomUUID() + '#' + randomUUID();
+  let outcome = 'failed', received = 0, exact = true, annualMeta = null, loseReply;
+  const page = boot({ clock, statusRoute: () => healthReply(++clock.now, { annual: annualMeta }), renewalRoute: payload => {
+    const { action, account, flowId, mode } = payload;
+    const body = { label: account, flowId, mode, phase: 'cancelled' };
+    if (action === 'start') Object.assign(body, { phase: 'awaiting_code', authorization_url: AUTH_LINK });
+    if (action === 'paste') {
+      received++;
+      exact &&= payload.code === secret;
+      if (outcome === 'lose') return new Promise((_, reject) => { loseReply = reject; });
+      body.phase = outcome;
+      if (outcome === 'stored') {
+        annualMeta = { phase: 'stored', minted_at: date(clock.now), deadline: date(clock.now + 365 * 86400000) };
+        body.deadline = annualMeta.deadline;
+      }
+    }
+    return { status: 200, body };
+  } });
+  await tick();
+  const warning = () => warningFor(page, 'third');
+  assert.ok(warning(), 'the named header must be mounted');
+  const panel = page.ui.header.children[1], [top, message, authorize, form] = panel.children;
+  const [field] = form.children;
+  const start = () => warning().children[1].children[0].listeners.click();
+  const paste = () => field.listeners.paste({ clipboardData: { getData: () => secret }, preventDefault() {} });
+  const close = () => top.children[1].listeners.click();
+  const control = page.api.get(page.ui.root);
+  await start();
+  assert.equal(authorize.href, AUTH_LINK);
+  assert.match(authorize.textContent, /for third/);
+  control.select('work');
+  assert.match(top.outerHTML, /third/);
+  close();
+  assert.equal(panel.hidden, true);
+  assert.equal(warning().getAttribute('data-flashing'), 'true');
+  assert.equal(authorize.href, undefined);
+  await start();
+  paste();
+  paste();
+  await tick();
+  assert.equal(received, 1);
+  assert.ok(exact, 'only the private code is sent');
+  assert.match(message.textContent, /not verified/);
+  assert.equal(warning().getAttribute('data-flashing'), 'true');
+  assert.equal(field.value, '');
+  assert.ok(!JSON.stringify([...page.storage]).includes(secret) && !page.ui.header.outerHTML.includes(secret));
+
+  outcome = 'verified'; // An uncorroborated success flag is not verification.
+  await start();
+  paste();
+  await tick();
+  assert.match(message.textContent, /not verified/);
+  assert.equal(warning().getAttribute('data-flashing'), 'true');
+
+  outcome = 'lose';
+  await start();
+  paste();
+  const lost = page.requests.at(-1).body.flowId;
+  close();
+  loseReply(new Error('fixture lost the response'));
+  await tick();
+  assert.equal(panel.hidden, true);
+  assert.equal(warning().getAttribute('data-flashing'), 'true');
+  assert.equal(page.requests.filter(row => row.body?.flowId === lost && row.body.action === 'paste').length, 1);
+  assert.equal(page.requests.filter(row => row.body?.flowId === lost && row.body.action === 'close').length, 1);
+
+  control.select('third');
+  outcome = 'stored';
+  await page.ui.renewalControls.children[1].listeners.click();
+  paste();
+  await tick();
+  assert.match(message.textContent, /stored locally.*did not verify the account or model access/);
+  assert.match(page.ui.renewalControls.children[2].textContent, /Minted.*Estimated end/);
+  assert.equal(warning().getAttribute('data-flashing'), 'true');
+  assert.equal(received, 4);
+  const posts = page.requests.filter(row => row.method === 'POST');
+  assert.ok(posts.every(row => row.url === '/api/claude/account-renewal' && row.body.account === 'third'));
+  assert.equal(posts.filter(row => row.body.action === 'paste' && row.body.mode === 'annual').length, 1);
+  assert.ok(page.requests.every(row => !row.url.includes('renew=1')));
+});
 
 test('the mount rings the active login, selects its view and keeps both view buttons enabled', async () => {
   const page = boot();

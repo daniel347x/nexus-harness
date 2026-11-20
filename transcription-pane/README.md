@@ -2201,6 +2201,24 @@ page reload. Checks: `tests/running-strip.test.cjs`, and the `Running strip:` ca
 
 ### Claude accounts: new-work default and separate full restart
 
+**Renew a Claude sign-in.** The desktop title bar and phone header flash from 48 hours before the
+named login's earliest cutoff, even with Usage closed or Chat showing. The warning shows the early
+cutoff and final date in UTC and links the [renewal steps](https://workflowy.com/#/a1b2c3d4e5f6).
+Tap **Renew ‹label›**, open its authorization link in the intended Claude account, then paste the
+code into the private field. Closing the form, an unknown reading or a successful reply on its own
+does not clear the warning: a fresh, verified date for that login must move outside the warning
+window. With reduced motion the warning stays bright without flashing. Send, drafts, the new-work
+default and running sessions are unaffected.
+
+To renew ahead of a warning, choose a label in desktop **Usage** or phone **Context → Claude Max**
+and tap **Renew sign-in**. **Set up annual token** opens the same private form for annual capture.
+**Stored locally** is not account or model verification and does not renew the monthly sign-in.
+`GET /api/claude/accounts` includes both separate readings. One guarded JSON `POST` route
+(`/api/claude/account-renewal`) carries each explicit start, paste or close. Pending flows live on
+the server in memory. The browser does not store or redisplay the paste or receive the annual token.
+No host restart is required for this pane feature; after approval, activate with the usual quiet
+pane restart and page reload.
+
 **Use ‹label› for new work** changes only the default for new native generations, immediately,
 without waiting or restarting. Running processes keep their actual login. The account ring is labelled
 **default for new work**, and **Still running on …** reports the host's actual process-account counts.
@@ -5354,6 +5372,10 @@ API transport, isolated Chrome profiles, never production 9911):
 `--suite NAME` (repeatable) runs only those suites, for a targeted check. A suite runs in 16 s of virtual time unless `VIRTUAL_MS` gives it more (`read-aloud-next`, which waits out auto-play's real countdowns), or it uses a real-frame CDP driver. `claude-follow` uses real frames for its row-end observations and full Following/paused/finished-round-marks/reload sequence, rather than cutting that sequence off at the virtual-time budget. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
+`claude-login-renewal` checks the actual desktop and phone header markup at 390 and 375 px with inert
+transport; `account-switch.test.cjs` covers the clock and ordered reads, and `test_pane_accounts.py`
+covers guarded writes and the real annual callable against a synthetic native executable. None of
+these observes an actual phone or provider approval.
 `conversation-harness` drives the actual editor/sessions frame and phone page with one source/action trace;
 `conversation-faults` schedules held/reordered/error reads and ACKs, two tabs, note/draft/marks overlap,
 inert background Refine, storage failure and renewal on those actual shells. The C13 transport, deterministic

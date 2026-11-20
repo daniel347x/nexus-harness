@@ -5,8 +5,8 @@ The selector is **not** the pane's. ``scripts/oc_claude_accounts.py`` (through
 active, which native login folder each label uses, and the selector's monotonic ``epoch``. This
 module reads that answer, selects a new-work default, or starts the separate full restart:
 
-* ``status`` reads the CLI status, forwards labels, the public identity (email/plan) and the epoch,
-  and never a login folder path or a secret;
+* ``status`` reads the CLI status and projects labels, the public identity (email/plan), the epoch
+  and the named sign-in windows, never a login folder path or a secret;
 * ``switch`` spawns the **existing** queued guarded restart
   (``scripts/oc_claude_restart.py --_worker``) with ``--account <label> --close-idle`` and, when
    a registered Manager is observed, ``--resume <uuid>`` for the newest Manager (even halted/ended), so the same conversation continues
@@ -34,8 +34,8 @@ because running generations may still use older logins. ``use`` never waits on r
 ``epoch`` is a monotonically increasing integer that changes whenever the selector changes.
 Missing/alias fields are tolerated (``active``/``current`` for ``selected``, ``name`` for
 ``label``), but a status without a determinable selected label is reported unavailable rather than
-guessed. Only ``label``, ``epoch``, ``enrolled`` and the identity's ``email``/``plan``/``loggedIn``
-reach a browser.
+guessed. The browser receives public identity, selector and running-account facts, plus the
+allowlisted login state and dates. The health observation clock is independent of selector epoch.
 
 **Restart contract.** ``scripts/claude_headless/restart.py`` accepts ``--account <label>`` for any
 enrolled label; ``scripts/oc_claude_restart.py`` passes unknown arguments through to
@@ -62,8 +62,9 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 SCRIPTS = REPO / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
-from claude_headless.accounts import account_labels, valid_label  # noqa: E402
+from claude_headless.accounts import account_labels, max_plan, valid_label  # noqa: E402
 from claude_headless.restart import RestartControl  # noqa: E402
+from claude_renewal import LoginRenewals, public_annual, public_login  # noqa: E402
 STATUS_SCRIPT = SCRIPTS / 'oc_claude_accounts.py'
 RESTART_WRAPPER = SCRIPTS / 'oc_claude_restart.py'
 STATE_PATH = Path.home() / '.local/state/opencode-companion/transcription-pane/claude-account-switch.json'
@@ -139,10 +140,10 @@ def _epoch_of(value):
 #   id=opc-pane@public_status,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Project the new-work default and actual running-account counts with public email/plan only; drop login paths hashes and credentials from every row.,
+#   comment=Project the selector and running counts apart from per-label monthly health and annual local capture metadata. Whitelist public fields and require a matching signed-in Max proof for monthly health.,
 # ]
 def public_status(payload):
-    """Normalize the actual default and running accounts into a browser-safe reading, or None if unusable."""
+    """Project selector, running accounts, monthly health and annual metadata without private fields."""
     if not isinstance(payload, dict):
         return None
     selected = payload.get('selected') or payload.get('active') or payload.get('current') or {}
@@ -172,7 +173,12 @@ def public_status(payload):
         if enrolled is None and isinstance(auth.get('loggedIn'), bool):
             enrolled = auth['loggedIn']
         accounts.append({'label': label, 'enrolled': True if enrolled is None else bool(enrolled),
-                         'identity': identity, 'active': fields.get('active') is True})
+                         'identity': identity, 'active': fields.get('active') is True,
+                         'login': public_login(fields.get('login'), label,
+                                               verified=auth.get('loggedIn') is True and
+                                               auth.get('authMethod') == 'claude.ai' and
+                                               max_plan(auth.get('subscriptionType'))),
+                         'annual_enrollment': public_annual(fields.get('annual_enrollment'), label)})
     label = _label_of(selected)
     if label is None:
         label = next((row['label'] for row in accounts if row['active']), None)
@@ -181,7 +187,8 @@ def public_status(payload):
     if label not in {row['label'] for row in accounts}:
         # The selector names a label the registry did not list: report it, never hide it.
         accounts.append({'label': label, 'enrolled': True,
-                         'identity': _public_identity(selected.get('identity')), 'active': True})
+                         'identity': _public_identity(selected.get('identity')), 'active': True,
+                         'login': public_login(None, label), 'annual_enrollment': public_annual(None, label)})
     epoch = _epoch_of(selected.get('epoch'))
     if epoch is None:
         epoch = _epoch_of(payload.get('epoch'))
@@ -223,18 +230,19 @@ def _alive(pid, witness):
 #   id=opc-pane@AccountSwitch,
 #   slice_labels=opc-pane,opc-claude-restart,
 #   kind=ast,
-#   comment=Independent synchronous new-work default selection plus retained durable full-restart switch/cancel receipts; public status separates default from actual running accounts and historical restart outcomes.,
+#   comment=Project per-label sign-in health beside the default and actual running accounts. Private renewal is separate from synchronous default selection and durable full-restart switch and cancel receipts.,
 # ]
 class AccountSwitch:
-    """New-work selection independent of the durable full restart and waiting-only cancellation."""
+    """Account reads and new-work selection, independent of renewal and durable full restarts."""
 
     def __init__(self, *, state_path=STATE_PATH, log_path=LOG_PATH, run_status=None, spawn=None,
                  clock=time.time, alive=_alive, reader=None, timeout=RESTART_TIMEOUT,
-                 interval=RESTART_INTERVAL, read_operation=None, state_root=None, run_use=None):
+                 interval=RESTART_INTERVAL, read_operation=None, state_root=None, run_use=None, renewals=None):
         self.state_path = Path(state_path)
         self.log_path = Path(log_path)
         self.run_status = run_status or self._run_status
         self.run_use = run_use or self._run_use
+        self.renewals = renewals if renewals is not None else LoginRenewals()
         self.spawn = spawn or self._spawn
         self.clock = clock
         self.alive = alive
@@ -248,6 +256,7 @@ class AccountSwitch:
 
     # ---- the CLI's answer
     def _run_status(self):
+        """Read one CLI snapshot without passing through any native diagnostics on failure."""
         if not STATUS_SCRIPT.is_file():
             raise AccountError(503, 'unavailable', 'the claude_accounts command is not installed in this checkout')
         try:
@@ -258,9 +267,7 @@ class AccountSwitch:
             raise AccountError(503, 'unavailable',
                                f'the account status could not be read: {type(error).__name__}') from None
         if result.returncode != 0:
-            detail = (result.stderr or result.stdout or '').strip().splitlines()
-            raise AccountError(503, 'unavailable',
-                               'the account status failed: ' + (detail[0][:300] if detail else f'exit {result.returncode}'))
+            raise AccountError(503, 'unavailable', f'the account status failed (exit {result.returncode})')
         try:
             return json.loads(result.stdout)
         except ValueError:
@@ -309,23 +316,24 @@ class AccountSwitch:
                 **body, 'action': 'default_only', 'changed': answer.get('changed') is True, 'restarted': False}
 
     def _snapshot(self, force=False, pending=False):
-        now = self.clock()
         with self.lock:
+            now = self.clock()
             ttl = PENDING_TTL if pending else STATUS_TTL
             if not force and self._snapshot_cache is not None and self._snapshot_at is not None and now - self._snapshot_at < ttl:
-                return {'snapshot': self._snapshot_cache, 'error': None}
+                return {'snapshot': self._snapshot_cache, 'error': None, 'observed_at': self._snapshot_at}
             try:
                 snapshot, error = public_status(self.run_status()), None
                 if snapshot is None:
                     raise AccountError(503, 'unavailable', 'the account status did not name the selected account')
             except AccountError as failure:
                 snapshot, error = None, str(failure)
-            except Exception as error_:  # noqa: BLE001 — an unreadable CLI is an unavailable selector, not a crash
-                snapshot, error = None, f'{type(error_).__name__}: {error_}'
+            except Exception:
+                snapshot, error = None, 'the account status could not be read'
             self._snapshot_cache, self._snapshot_at = snapshot, now
-        return {'snapshot': snapshot, 'error': error}
+        return {'snapshot': snapshot, 'error': error, 'observed_at': now if snapshot is not None else None}
 
     def status(self, force=False):
+        """Read the one account projection, retaining the real observation time on a cache hit."""
         operation = self.operation()['operation']
         pending = bool(operation and operation.get('phase') not in TERMINAL)
         reading = self._snapshot(force=force, pending=pending)
@@ -345,13 +353,16 @@ class AccountSwitch:
             'installed': STATUS_SCRIPT.is_file(),
             'available': snapshot is not None,
             'now': self.clock(),
+            'login_observed_at': reading['observed_at'],
             'labels': labels,
             'selected': snapshot['selected'] if snapshot else None,
             'default_for_new_work': snapshot['default_for_new_work'] if snapshot else None,
             'running_accounts': snapshot['running_accounts'] if snapshot else [],
             'running_accounts_available': snapshot['running_accounts_available'] if snapshot else False,
-            'accounts': snapshot['accounts'] if snapshot else [{'label': label, 'enrolled': None, 'identity': {},
-                                                                'active': False} for label in labels],
+            'accounts': snapshot['accounts'] if snapshot else [
+                {'label': label, 'enrolled': None, 'identity': {}, 'active': False,
+                 'login': public_login(None, label), 'annual_enrollment': public_annual(None, label)}
+                for label in labels],
             'operation': operation,
             'error': reading['error'],
         }

@@ -65,3 +65,40 @@
   color: var(--account-attention); background: var(--account-attention-bg); border: 2px solid var(--account-attention); border-radius: 7px;
   padding: 8px 10px; font-size: 18px; font-weight: 750; line-height: 1.4; white-space: pre-line;
 }
+.claude-login-header { flex: 1 0 100%; min-width: 0; max-width: 100%; }
+.claude-login-header [hidden], .claude-renewal-controls[hidden] { display: none; }
+.claude-login-warnings { display: flex; flex-wrap: wrap; gap: 6px; }
+.claude-login-warning {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 3px 12px;
+  max-width: 100%; padding: 4px 8px; border-radius: 8px; border: 2px solid #b3813d;
+  background: #352713; color: #fff0cf; overflow-wrap: anywhere;
+}
+.claude-login-warning[data-flashing="true"] {
+  color: #fff0ec; border-color: #ff6b61; background: #67251f;
+  animation: claude-login-flash 1.4s step-end infinite;
+}
+@keyframes claude-login-flash {
+  50% { border-color: #ffcc73; background: #8f342a; box-shadow: inset 0 0 0 1px #ffcc73; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .claude-login-warning[data-flashing="true"] { animation: none; border-color: #ffcc73; }
+}
+.claude-login-dates { font-size: 13px; }
+.claude-login-actions, .claude-renewal-top, .claude-renewal-form, .claude-renewal-controls {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px;
+}
+.claude-login-header button, .claude-renewal-controls button {
+  padding: 4px 8px; border: 1px solid #a5b4ce; background: #25334b; color: #fff; cursor: pointer;
+}
+.claude-login-header a { color: inherit; text-decoration: underline; }
+.claude-renewal-panel {
+  display: grid; gap: 6px; width: min(100%, 38em); margin-top: 4px; padding: 8px;
+  border: 1px solid #a5b4ce; border-radius: 8px; background: #202837; color: #fff;
+}
+.claude-renewal-top { justify-content: space-between; }
+.claude-renewal-form input { flex: 1 1 13em; min-width: 0; max-width: 100%; }
+.claude-renewal-controls { margin: 8px 0; }
+.claude-annual-status { flex: 1 0 100%; font-size: 13px; color: #d8e8ff; overflow-wrap: anywhere; }
+#m-top .claude-login-warning { width: 100%; }
+#m-top .claude-login-header button, #m-top .claude-login-header a { min-height: 36px; }
+#m-top .claude-login-header a { display: inline-flex; align-items: center; }
