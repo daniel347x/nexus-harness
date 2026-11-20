@@ -3,6 +3,7 @@
  * Quota caches are account-labelled; the server gives the active label and its named view one reading.
  * Use posts once then reads status; full restart and Cancel retain durable operation IDs.
  * Lost replies are read-only recovery, never automatic reposts.
+ * Both headers receive the same ordered login status, separate from quota and selection.
  */
 'use strict';
 
@@ -48,7 +49,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,
   //   kind=ast,
-  //   comment=Claude weekly quota follows changed new-work defaults; missing weekly windows stay unknown. Comparisons and historical readings have separate prominent orange notices, with historical numbers retained even when a login needs renewal. Only explicit Refresh carries renew=1 and an in-flight passive read queues it once. Use never waits on restart receipts or quota; full restart/cancel and lost replies retain same-ID read-only recovery and latest-status ordering.,
+  //   comment=One ordered account status reader feeds the visible login warning apart from quota and selection. Claude quota follows changed defaults and keeps separate comparison and stale notices. Only explicit quota Refresh carries renew=1. Use never waits on restart receipts; restart and Cancel keep same-ID read-only recovery.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -77,6 +78,8 @@
       looping: false, shown: null, lastSelected: null, submitting: false, using: false, defaultError: null, cancelling: false, opRevision: 0, statusRead: 0, polling: false,
       quotas: new Map(), quotaBusy: new Set(), quotaErrors: new Map(), quotaTimers: new Map(),
       quotaRenewing: new Set(), quotaRenewPending: new Set() };
+    const renewal = window.OCClaudeRenewal?.mount(root, { readJson, newId, freshnessMs: IDLE_MS,
+      refresh: () => refreshStatus(true) });
 
     function remember(id) {
       try { sessionStorage.setItem(STORE_KEY, JSON.stringify({ id: id })); } catch (error) { /* private mode */ }
@@ -194,6 +197,7 @@
       if (statusEl) statusEl.textContent = text;
       root.setAttribute('data-phase', phase || (available ? 'ready' : 'unavailable'));
       root.setAttribute('data-busy', busy ? 'true' : 'false');
+      renewal?.show(view.shown, byLabel[view.shown]?.annual_enrollment);
       paintQuota();
     }
 
@@ -374,6 +378,7 @@
 
     async function refreshStatus(force) {
       const read = ++view.statusRead;
+      const startedAt = Date.now();
       try {
         const result = await readJson(STATUS_URL + (force ? '?refresh=1' : ''));
         if (read !== view.statusRead) return;
@@ -401,6 +406,7 @@
         view.status = { available: false, accounts: [], selected: null };
         view.error = 'account status unreachable: ' + error.message;
       }
+      renewal?.observe(view.status, view.labels, startedAt);
       paint();
       if (view.pendingId) beginLoop();
       if (quotaEl) for (const row of view.status?.accounts || []) {

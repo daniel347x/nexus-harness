@@ -90,8 +90,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET|HEAD /files/<absolute path> one local file for View's images (/files/mnt/e/…; E:/… is /mnt/e/…), streamed with
                                   ETag/Last-Modified revalidation; same origin policy as /m, no folder allowlist
   POST /api/files/meta            {"paths": [...]} → each file's existence, size, mtime, type and image width/height
-  GET  /api/claude/accounts       the selected Claude account, its labels and public identity, and the last switch
-                                  operation (same Claude origin policy; never a login folder path or a secret)
+  GET  /api/claude/accounts       selected and running accounts, named sign-in health, and the last switch
+  POST /api/claude/account-renewal start, paste or close one private named login attempt; no effect on the selector
   POST /api/claude/account-switch one durable, enrolled-label switch {schemaVersion 1, backend, account, operationId},
                                   queued through the existing guarded restart; the same operationId never starts a second
   GET  /api/claude/account-switch[?operationId=…] the operation's phase: waiting → switching → active (or refused/failed)
@@ -2357,13 +2357,14 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded Claude funnel routes independent default-only selection beside Manager controls and viewer reads; departed queued readers skip their history start without cancelling native work, and inventory/target authority remain independent. The session inventory's host rows gain an additive launchRow (LaunchRows: the programs pane's role line). Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read; summary updates and targetInfo skipped).,
+    #   comment=Guarded Claude funnel routes private login renewal and independent default selection beside Manager controls and viewer reads. Departed readers skip queued history starts without cancelling native work. Inventory adds launchRow and events take lean=1 for the rounds map.,
     # ]
     def _claude_route(self, path, query):
-        """Route independent default choice, Manager controls and viewer reads; skip only departed observation."""
+        """Share the Claude origin policy across account actions, Manager controls and viewer reads."""
         try:
             self._claude_origin()
-            if path in ('/api/claude/accounts', '/api/claude/account-default', '/api/claude/account-switch', '/api/claude/account-switch/cancel'):
+            if path in ('/api/claude/accounts', '/api/claude/account-renewal', '/api/claude/account-default',
+                        '/api/claude/account-switch', '/api/claude/account-switch/cancel'):
                 return self._claude_accounts_route(path, query)
             if path in ('/api/claude/send', '/api/claude/control', '/api/claude/reconnect', '/api/claude/resolve-incident',
                         '/api/claude/state', '/api/claude/receipt', '/api/claude/control-receipt'):
@@ -3524,7 +3525,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_accounts_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Public default/running-account reads and synchronous default-only selection independent of the retained guarded restart/cancel routes; strict same-origin JSON carries labels and IDs only.,
+    #   comment=Public selector and login health reads. Strict same-origin JSON carries a private renewal paste only on the independent renewal route; default selection and restart or cancel keep their existing schemas.,
     # ]
     def _claude_accounts_route(self, path, query):
         accounts = getattr(self.server, 'claude_accounts', _accounts_switch)
@@ -3536,8 +3537,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, accounts.status(force=query == 'refresh=1'))
         if self.command == 'POST':
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
-                raise ReaderError(403, 'origin', 'pane same-origin JSON account switch only')
+                raise ReaderError(403, 'origin', 'pane same-origin JSON account action only')
             args = self._bounded_json(4096)
+            if path == '/api/claude/account-renewal':
+                return self._json(200, accounts.renewals.request(args))
             if path == '/api/claude/account-default':
                 if (not isinstance(args, dict) or type(args.get('schemaVersion')) is not int
                         or args.get('schemaVersion') != 1 or args.get('backend') != 'claude'

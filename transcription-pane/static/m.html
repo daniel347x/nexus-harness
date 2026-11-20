@@ -29,16 +29,19 @@
       <div id="m-app">
         <header id="m-top">
           <h1 class="m-sr">Managers</h1>
-          <div id="m-views" role="group" aria-label="Phone views">
-            <button id="m-view-chat" type="button" aria-pressed="true">Chat</button>
-            <button id="m-view-programs" type="button" aria-pressed="false">Programs</button>
-            <button id="m-view-starred" type="button" aria-pressed="false" aria-label="Starred" title="★ Starred: the messages and tool calls you starred or noted">★</button>
-            <button id="m-view-context" type="button" aria-pressed="false">Context</button>
-            <button id="m-view-glimpse" type="button" aria-pressed="false" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it">View</button>
+          <div class="m-top-nav">
+            <div id="m-views" role="group" aria-label="Phone views">
+              <button id="m-view-chat" type="button" aria-pressed="true">Chat</button>
+              <button id="m-view-programs" type="button" aria-pressed="false">Programs</button>
+              <button id="m-view-starred" type="button" aria-pressed="false" aria-label="Starred" title="★ Starred: the messages and tool calls you starred or noted">★</button>
+              <button id="m-view-context" type="button" aria-pressed="false">Context</button>
+              <button id="m-view-glimpse" type="button" aria-pressed="false" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it">View</button>
+            </div>
+            <button id="m-glare" type="button" data-glare-toggle aria-pressed="false" aria-label="Outdoor glare mode" title="Outdoor glare mode: bright white text and larger small print everywhere, for reading in the sun. Stays on until you tap it again."><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.3" fill="currentColor"/><path d="M12 2.4v2.7M12 18.9v2.7M2.4 12h2.7M18.9 12h2.7M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M5.2 18.8l1.9-1.9M16.9 7.1l1.9-1.9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
+            <!-- ❓ Help (help.js; content in help-content.js): the row's last button, a modal with tabs. -->
+            <button id="m-help" type="button" data-opc-help aria-haspopup="dialog" aria-expanded="false" aria-label="Help" title="Help: every way to ask an agent, and where its answer comes back">?</button>
           </div>
-          <button id="m-glare" type="button" data-glare-toggle aria-pressed="false" aria-label="Outdoor glare mode" title="Outdoor glare mode: bright white text and larger small print everywhere, for reading in the sun. Stays on until you tap it again."><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.3" fill="currentColor"/><path d="M12 2.4v2.7M12 18.9v2.7M2.4 12h2.7M18.9 12h2.7M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M5.2 18.8l1.9-1.9M16.9 7.1l1.9-1.9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
-          <!-- ❓ Help (help.js; content in help-content.js): the row's last button, a modal with tabs. -->
-          <button id="m-help" type="button" data-opc-help aria-haspopup="dialog" aria-expanded="false" aria-label="Help" title="Help: every way to ask an agent, and where its answer comes back">?</button>
+          <div class="claude-login-header" data-claude-login-header hidden></div>
         </header>
         <div id="m-chat-view">
           <section id="m-chat" aria-labelledby="m-title">
@@ -156,6 +159,7 @@
             <div class="account-quota-foot"><span data-account-quota-status></span><button type="button" class="m-small" data-account-refresh>Refresh quota</button></div>
             <div class="account-actions"><button type="button" data-account-switch disabled>Switch</button><button type="button" data-account-cancel hidden>Cancel switch</button></div>
             <div class="account-hint">Account names only view quota. Switch restarts the Claude host when running work is quiet, then resumes the Manager.</div>
+            <div class="claude-renewal-controls" data-account-renewal-controls hidden></div>
             <div class="m-account-status" data-account-status role="status"></div>
             <strong>Banked resets</strong>
             <div id="m-banked" class="m-meters"></div>
@@ -352,6 +356,7 @@
   <script src="/conversation-reader.js"></script>
   <script src="/m.js"></script>
   <script src="/rounds-timing.js"></script>
+  <script src="/claude-renewal.js"></script>
   <script src="/account-switch.js"></script>
   <script src="/chatgpt-accounts.js"></script>
   <script src="/teams-break.js"></script>

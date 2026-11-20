@@ -39,7 +39,8 @@ button:disabled { opacity: .5; cursor: default; }
 #m-chat-view, #m-programs, #m-context, #m-glimpse, #m-starred { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 /* Primary views: a switch whose buttons share the row but never shrink below a thumb's width;
    past three or four they slide sideways instead of squeezing. The ☀ glare switch sits at the row's end. */
-#m-top { display: flex; gap: 6px; }
+#m-top { display: flex; flex-direction: column; gap: 6px; }
+.m-top-nav { display: flex; gap: 6px; min-width: 0; }
 #m-views { flex: 1 1 auto; min-width: 0; display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #1b212c;
   overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x proximity; scrollbar-width: none; }
 #m-views::-webkit-scrollbar { display: none; }

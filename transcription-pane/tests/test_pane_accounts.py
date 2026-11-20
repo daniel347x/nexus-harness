@@ -1,16 +1,12 @@
-"""The Manager App's Claude account switch, offline: the CLI status reading, the one durable
-operation (waiting → switching → active / refused / failed), idempotence across a lost reply or a
-pane restart, and the two same-origin HTTP routes.
+"""The Manager App's Claude accounts, offline: CLI status, private renewal and the durable switch."""
 
-No native login is touched: the status reader and the restart process are injected, and a synthetic
-state directory under a temporary HOME keeps every write away from real state.
-"""
 import scratch_settings
 import contextlib
 import http.client
 import json
 import os
 from pathlib import Path
+import secrets
 import sys
 import tempfile
 import threading
@@ -27,6 +23,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import claude_accounts
 import server
+from test_claude_annual_enrollment import (
+    LINK as ANNUAL_TEST_LINK, assert_private, home as annual_home, private_code, provider as annual_provider,
+)
+
+RENEW = '/api/claude/account-renewal'
+TEST_LINK = 'https://claude.com/cai/oauth/authorize?code=true&state=synthetic-browser-link'
+
+
+def login_health(label, state='expiring', **changes):
+    return {'label': label, 'state': state, 'logged_in': state != 'signed_out', 'auth_method': 'claude.ai',
+            'window_start_at': '2027-06-01T12:30:00Z', 'expires_at': '2027-06-04T12:30:00Z',
+            **changes}
+
+
+def renewal_args(action, *, label='third', key='fixture-flow-1', mode='monthly', **extra):
+    return {'schemaVersion': 1, 'backend': 'claude', 'action': action, 'account': label,
+            'mode': mode, 'flowId': key, **extra}
 
 
 def test_default_only_independent_of_restart_and_private_projection(tmp_path):
@@ -91,6 +104,7 @@ class Machine:
         self.spawns = []
         self.reads = 0
         self.receipts = {}
+        self.login = {}
 
     def status(self):
         """The actual shape of scripts/claude_headless/accounts.py::status()."""
@@ -104,6 +118,9 @@ class Machine:
                              'auth': {'loggedIn': True, 'authMethod': 'claude.ai',
                                       'subscriptionType': 'max', 'email': label + '@example.test',
                                       'accessToken': 'never-a-real-token'}})
+            if label in self.login:
+                accounts[-1]['login'] = self.login[label]
+                accounts[-1]['auth']['loggedIn'] = self.login[label]['logged_in']
         return {'active': {'label': self.selected,
                            'config_dir': '/home/daniel347x/.claude-work' if self.selected == 'work' else None,
                            'identity': 'deadbeefdeadbeefdeadbeef', 'email': self.selected + '@example.test',
@@ -220,6 +237,60 @@ class StatusReadingTests(SwitchFixture):
         self.assertEqual(reading['labels'], ['personal', 'work', 'third'])
         self.assertEqual([row['label'] for row in reading['accounts']], ['personal', 'work', 'third'])
         self.assertEqual(reading['selected']['label'], 'third')
+
+    def test_named_login_health_projects_dates_without_private_fields_and_needs_max_proof(self):
+        payload = self.machine.status()
+        personal, work = payload['accounts']
+        personal['login'] = login_health('personal', 'ready', message='FAKE DIAGNOSTIC /fake/login',
+                                        warning='FAKE DIAGNOSTIC', runbook_url='file:///fake/login',
+                                        expires_at='2027-06-04T14:30:00+02:00')
+        work['login'] = login_health('work', 'signed_out', accessToken='SYNTHETIC_NONSECRET')
+        work['auth']['loggedIn'] = False
+        ready, signed_out = claude_accounts.public_status(payload)['accounts']
+        self.assertEqual(ready['login'], {'state': 'ready', 'verified': True,
+            'window_start_at': '2027-06-01T12:30:00Z', 'expires_at': '2027-06-04T12:30:00Z',
+            'runbook_url': claude_accounts.public_login(None, 'personal')['runbook_url']})
+        self.assertFalse(signed_out['enrolled'])
+        self.assertEqual(signed_out['login']['state'], 'signed_out')
+        self.assertFalse(signed_out['login']['verified'])
+        self.assertNotIn('SYNTHETIC_NONSECRET', json.dumps(signed_out))
+        personal['auth']['subscriptionType'] = 'pro'
+        self.assertFalse(claude_accounts.public_status(payload)['accounts'][0]['login']['verified'])
+        personal['login']['label'] = 'work'
+        unknown = claude_accounts.public_status(payload)['accounts'][0]['login']
+        self.assertEqual(unknown['state'], 'unknown')
+        self.assertIsNone(unknown['window_start_at'])
+
+    def test_login_status_keeps_the_cached_observation_clock_and_marks_a_read_failure_unknown(self):
+        self.machine.login['work'] = login_health('work')
+        switch = self.switch()
+        before = switch.status()
+        self.machine.clock.now += 5
+        cached = switch.status()
+        self.assertEqual(cached['now'] - before['now'], 5)
+        self.assertEqual(cached['login_observed_at'], before['login_observed_at'])
+        self.assertEqual(self.machine.reads, 1)
+        refreshed = switch.status(force=True)
+        self.assertGreater(refreshed['login_observed_at'], cached['login_observed_at'])
+        with patch.object(claude_accounts, 'account_labels', return_value=['personal', 'work']):
+            switch.run_status = lambda: (_ for _ in ()).throw(OSError('FAKE DIAGNOSTIC /fake/login'))
+            unknown = switch.status(force=True)
+        self.assertFalse(unknown['available'])
+        self.assertIsNone(unknown['login_observed_at'])
+        self.assertTrue(all(row['login']['state'] == 'unknown' for row in unknown['accounts']))
+        self.assertNotIn('FAKE DIAGNOSTIC', json.dumps(unknown))
+
+    def test_annual_metadata_is_separate_and_projects_neither_bearer_nor_link(self):
+        payload = self.machine.status()
+        row = payload['accounts'][1]
+        row['login'] = login_health('work')
+        row['annual_enrollment'] = {'label': 'work', 'phase': 'stored', 'deadline': '2028-05-31T17:32:11Z',
+                                    'minted_at': '2027-06-01T17:32:11Z', 'revision': '1' * 32,
+                                    'authorization_url': 'stale link', 'token': 'FAKE BEARER'}
+        public = claude_accounts.public_status(payload)['accounts'][1]
+        self.assertEqual(public['login']['state'], 'expiring')
+        self.assertEqual(public['annual_enrollment'], {'phase': 'stored', 'deadline': '2028-05-31T17:32:11Z',
+                                                       'revision': '1' * 32, 'minted_at': '2027-06-01T17:32:11Z'})
 
     def test_unavailable_status_and_unreadable_registry_stay_unknown(self):
         switch = self.switch()
@@ -666,6 +737,12 @@ class HttpTests(SwitchFixture):
     def setUp(self):
         super().setUp()
         self.accts = self.switch()
+        self.renew_labels = []
+        self.renew_inputs = []
+        self.renew_closed = threading.Event()
+        self.renew_fail = False
+        if hasattr(claude_accounts, 'LoginRenewals'):  # Also run the wire assertions against pre-renewal bytes.
+            self.accts.renewals = claude_accounts.LoginRenewals(monthly=self.fake_monthly)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.claude_accounts = self.accts
         self.httpd.usage_readings = server.UsageReadings(
@@ -684,6 +761,18 @@ class HttpTests(SwitchFixture):
         self.httpd.server_close()
         self.thread.join()
         super().tearDown()
+
+    def fake_monthly(self, label, ask):
+        self.renew_labels.append(label)
+        code = ask(TEST_LINK)
+        if code is None:
+            self.renew_closed.set()
+            raise ValueError('cancelled')
+        self.renew_inputs.append(code)
+        if self.renew_fail:
+            raise ValueError('FAKE DIAGNOSTIC /fake/login ' + code)
+        return login_health(label, 'ready', message='FAKE DIAGNOSTIC /fake/login ' + code,
+                            expires_at='2027-07-04T12:30:00Z', window_start_at='2027-07-01T12:30:00Z')
 
     def call(self, route, *, method='GET', body=None, headers=None):
         raw = json.dumps(body).encode('utf-8') if body is not None else None
@@ -719,15 +808,115 @@ class HttpTests(SwitchFixture):
         return response.status, json.loads(response.read() or b'{}')
 
     def test_status_route_reports_labels_without_paths_or_secrets(self):
+        self.machine.labels.append('third')
+        self.machine.login['third'] = login_health('third', 'signed_out')
         code, body = self.call('/api/claude/accounts')
         self.assertEqual(code, 200)
         self.assertTrue(body['available'])
         self.assertEqual(body['selected']['label'], 'personal')
-        self.assertEqual([row['label'] for row in body['accounts']], ['personal', 'work'])
+        self.assertEqual([row['label'] for row in body['accounts']], ['personal', 'work', 'third'])
+        self.assertEqual(body['accounts'][2]['login']['window_start_at'], '2027-06-01T12:30:00Z')
+        self.assertFalse(body['accounts'][2]['enrolled'])
+        self.assertEqual(body['accounts'][2]['login']['state'], 'signed_out')
         self.assertNotIn('/home/', json.dumps(body))
         self.assertNotIn('a1b2c3d4e5f6', json.dumps(body))
         self.assertNotIn('never-a-real-token', json.dumps(body))
         self.assertIsNone(body['operation'])
+
+    def test_monthly_renewal_submits_once_privately_without_holding_account_reads_or_selection(self):
+        self.machine.labels.append('third')
+        self.machine.login['third'] = login_health('third', 'signed_out')
+        first_code, first = self.call(RENEW, method='POST', body=renewal_args('start'))
+        self.assertEqual((first_code, first['label'], first['phase']), (200, 'third', 'awaiting_code'))
+        self.assertEqual(first['authorization_url'], TEST_LINK)
+        _, status = self.call('/api/claude/accounts?refresh=1')  # Human has not pasted anything.
+        self.assertEqual(status['accounts'][2]['login']['state'], 'signed_out')
+        self.assertEqual(self.renew_inputs, [])
+        self.accts.run_use = lambda label: {'action': 'default_only', 'account': {'label': label},
+                                           'running_accounts': [], 'changed': True}
+        code, selected = self.call('/api/claude/account-default', method='POST',
+                                   body={'schemaVersion': 1, 'backend': 'claude', 'account': 'work'})
+        self.assertEqual((code, selected['selected']['label']), (200, 'work'))
+        self.assertEqual(self.call('/api/usage?account=work')[0], 200)
+
+        paste = secrets.token_urlsafe(24) + '#' + secrets.token_urlsafe(24)
+        self.assertEqual(self.call(RENEW, method='POST', body=renewal_args('paste', label='work', code=paste))[0], 409)
+        code, reply = self.call(RENEW, method='POST', body=renewal_args('paste', code=paste))
+        self.assertEqual((code, reply['phase'], reply['label']), (200, 'verified', 'third'))
+        self.assertEqual(reply['login']['expires_at'], '2027-07-04T12:30:00Z')
+        self.assertTrue(reply['login']['verified'])
+        self.assertTrue(self.renew_inputs == [paste], 'the exact private code must reach the callback once')
+        self.assertFalse(paste in json.dumps(reply), 'private paste escaped the callback')
+        self.assertNotIn('FAKE DIAGNOSTIC', json.dumps(reply))
+        self.assertNotIn('authorization_url', reply)
+        self.assertEqual(self.call(RENEW, method='POST', body=renewal_args('paste', code=paste))[0], 409)
+        self.assertEqual(self.renew_labels, ['third'])
+        self.assertEqual(self.machine.spawns, [])
+        self.assertFalse(self.accts.state_path.exists())
+
+    def test_monthly_close_and_failed_verification_never_echo_native_output(self):
+        self.call(RENEW, method='POST', body=renewal_args('start'))
+        _, answer = self.call(RENEW, method='POST', body=renewal_args('close'))
+        self.assertEqual(answer['phase'], 'cancelled')
+        self.assertTrue(self.renew_closed.wait(2))
+        self.renew_fail = True
+        self.call(RENEW, method='POST', body=renewal_args('start', key='retry-test-flow'))
+        paste = secrets.token_urlsafe(24) + '#' + secrets.token_urlsafe(24)
+        _, answer = self.call(RENEW, method='POST', body=renewal_args('paste', key='retry-test-flow', code=paste))
+        self.assertEqual(answer['phase'], 'failed')
+        self.assertFalse(paste in json.dumps(answer), 'private paste was echoed on error')
+        self.assertNotIn('FAKE DIAGNOSTIC', json.dumps(answer))
+        self.assertNotIn('authorization_url', answer)
+        self.assertNotIn('login', answer)
+
+    def test_renewal_posts_share_existing_origin_and_json_guards(self):
+        start = renewal_args('start')
+        self.assertEqual(self.call(RENEW)[0], 405)
+        self.assertEqual(self.call(RENEW, method='OPTIONS')[0], 403)
+        self.assertEqual(self.call(RENEW + '?attempt=fixture', method='POST', body=start)[0], 403)
+        self.assertEqual(self.call(RENEW, method='POST', body={**start, 'code': 'unexpected field'})[0], 400)
+        self.assertEqual(self.call(RENEW, method='POST', body=start, headers={'Origin': 'https://foreign.test'})[0], 403)
+        request = urllib.request.Request(f'http://127.0.0.1:{self.port}{RENEW}', data=b'{}',
+                                         headers={'Content-Type': 'text/plain'})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        self.assertEqual(caught.exception.code, 403)
+        self.httpd.remote_origin_policy = server.RemoteOriginPolicy(
+            'https://pane.example.ts.net', 'pane.example.ts.net', 'fixture@example.test')
+        allowed = {'host': 'pane.example.ts.net', 'origin': 'https://pane.example.ts.net',
+                   'login': 'fixture@example.test', 'site': 'same-origin'}
+        for wrong in ({'login': None}, {'login': 'foreign@example.test'}, {'site': 'cross-site'},
+                      {'host': 'wrong.example.ts.net'}, {'origin': 'https://foreign.test'}):
+            self.assertEqual(self.wire(RENEW, method='POST', body=start, **(allowed | wrong))[0], 403)
+        self.assertEqual(self.renew_labels, [])
+        self.assertEqual(self.wire(RENEW, method='POST', body=start, **allowed)[1]['phase'], 'awaiting_code')
+        self.assertEqual(self.wire(RENEW, method='POST', body=renewal_args('close'), **allowed)[1]['phase'], 'cancelled')
+        self.assertTrue(self.renew_closed.wait(2))
+
+    def test_renewal_uses_the_existing_cloudflare_door_when_configured(self):
+        assertion = secrets.token_hex(12)
+        authority = 'pane.example.test'
+        origin = 'https://' + authority
+
+        def verify(candidate):
+            if candidate != assertion:
+                raise server.AccessDenied('Access did not verify this request')
+
+        door = server.CloudflareDoor(origin, authority, SimpleNamespace(verify=verify))
+        self.httpd.remote_origin_policy = server.RemoteOriginPolicy(None, None, None, door)
+        headers = {'Host': authority, 'Origin': origin, 'Sec-Fetch-Site': 'same-origin'}
+        start = renewal_args('start')
+        self.assertEqual(self.call(RENEW, method='POST', body=start, headers=headers)[0], 403)
+        headers['Cf-Access-Jwt-Assertion'] = assertion
+        self.assertEqual(self.call(RENEW, method='POST', body=start,
+                                   headers=headers | {'Sec-Fetch-Site': 'cross-site'})[0], 403)
+        self.assertEqual(self.call(RENEW, method='POST', body=start,
+                                   headers=headers | {'Host': f'127.0.0.1:{self.port}'})[0], 403)
+        self.assertEqual(self.renew_labels, [])
+        self.assertEqual(self.call(RENEW, method='POST', body=start, headers=headers)[1]['phase'], 'awaiting_code')
+        self.assertEqual(self.call(RENEW, method='POST', body=renewal_args('close'), headers=headers)[1]['phase'],
+                         'cancelled')
+        self.assertTrue(self.renew_closed.wait(2))
 
     def test_default_route_is_separate_strict_and_never_spawns_restart(self):
         calls = []
@@ -903,6 +1092,55 @@ class HttpTests(SwitchFixture):
                                     origin=headers.get('origin', 'https://pane.example.ts.net'),
                                     login=headers.get('login', 'dan@example.test'), site=headers.get('site'))
                 self.assertEqual(code, 403)
+
+
+def test_annual_callable_through_pane_with_native_standin(annual_home, annual_provider, monkeypatch, request):
+    """Real C1 API, PTY parsing and private store behind the actual pane HTTP route."""
+    import oc_claude_accounts as cli
+
+    witness = annual_provider()
+    http = HttpTests()
+    http.setUp()
+    request.addfinalizer(http.tearDown)
+    http.machine.labels.append('third')
+    http.machine.login['third'] = login_health('third')
+    monkeypatch.setattr(cli.accounts, 'status', http.machine.status)
+    monkeypatch.setattr(cli, 'connect', lambda **_: SimpleNamespace(health={}))
+    http.accts.run_status = cli.status  # Same CLI projection, but all account and host input is inert.
+
+    def post(action, **fields):
+        return http.call(RENEW, method='POST', body=renewal_args(action, mode='annual', **fields))
+
+    code, first = post('start')
+    assert (code, first['label'], first['phase']) == (200, 'third', 'awaiting_code')
+    assert first['authorization_url'] == ANNUAL_TEST_LINK
+    waiting_home = Path(witness.read_text())
+    assert waiting_home.is_dir()
+    code, waiting = http.call('/api/claude/accounts?refresh=1')
+    assert code == 200 and waiting['accounts'][2]['annual_enrollment']['phase'] == 'not_enrolled'
+    assert post('close')[1]['phase'] == 'cancelled'
+    assert not waiting_home.exists()
+
+    key = 'annual-native-2'
+    assert post('start', key=key)[1]['phase'] == 'awaiting_code'
+    paste = private_code()
+    code, done = post('paste', key=key, code=paste)
+    assert_private(json.dumps(done), paste)
+    assert (code, done['phase'], done['label']) == (200, 'stored', 'third')
+    assert 'authorization_url' not in done and 'login' not in done
+    assert post('paste', key=key, code=paste)[0] == 409
+    assert not Path(witness.read_text()).exists()
+    code, after = http.call('/api/claude/accounts?refresh=1')
+    assert_private(json.dumps(after), paste)
+    assert code == 200 and after['selected']['label'] == 'personal'
+    annual, monthly = after['accounts'][2]['annual_enrollment'], after['accounts'][2]['login']
+    assert annual == {'phase': 'stored', 'minted_at': '2027-06-01T17:32:11Z',
+                      'deadline': '2028-05-31T17:32:11Z', 'revision': done['revision']}
+    assert done['revision'] and done['deadline'] == annual['deadline']
+    assert monthly == waiting['accounts'][2]['login']
+    assert (annual_home / '.claude-third' / '.credentials.json').read_text() == 'native login left alone'
+    assert (annual_home / '.local/state/opencode-companion/claude-account.json').read_text() == 'selector left alone'
+    assert http.renew_labels == [] and http.machine.spawns == []
 
 
 class NamedUsageTests(unittest.TestCase):

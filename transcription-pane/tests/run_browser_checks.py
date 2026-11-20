@@ -23,7 +23,7 @@ from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 BASELINE_SUITES = {f'conversation-baseline-{source}-{rows}': f'conversation-baseline.html?source={source}&rows={rows}'
                    for source in ('host-stored', 'host-replay', 'opencode', 'history') for rows in (531, 965, 1290)}
 SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
-          'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown', 'phone-table-widths', 'view-table-widths', 'conversation-status-line',
+          'claude-voice', 'tool-inspector', 'claude-target-stability', 'claude-login-renewal', 'message-markdown', 'phone-table-widths', 'view-table-widths', 'conversation-status-line',
           'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-quiet-hold', 'phone-thinking', 'phone-glare', 'help-modal', 'opencode-conversations',
           'teams-break', 'paste-markdown', 'diff-view', 'glimpse-view', 'boom-view', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
           'standing-agents',
@@ -138,7 +138,7 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual-markup suites including C13 source/scale, captured read-operation races and settled origin-local baselines on ephemeral HTTP with external receipts and finally-cleaned profiles; observer budgets are not product thresholds. Layout/read and native-dialog phone checks use real frames; the phone fixtures retain their true completion-marker requirement. Trusted-input suites keep their shared mouse driver. Sweeps day-old crash leftovers.,
+#   comment=Runs actual-markup suites including the two-shell Claude sign-in warning and private renewal on ephemeral HTTP with external receipts and disposable profiles. Layout and native-dialog checks can use real frames; trusted-input suites keep their shared mouse driver. Observer budgets are not product thresholds.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

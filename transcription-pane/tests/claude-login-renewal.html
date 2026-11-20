@@ -1,0 +1,213 @@
+<!doctype html><meta charset="utf-8"><title>Claude login warning and private renewal in both shells</title>
+<style>body{margin:0}iframe{height:844px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="pane" title="Actual Manager App markup with inert account transport"></iframe><pre id="results">running…</pre>
+<script>
+(async () => {
+  const checks = [], frame = document.getElementById('pane');
+  const base = new URL('../static/', location.href);
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function until(condition) {
+    for (let i = 0; i < 160; i++) { if (condition()) return; await pause(5); }
+    throw new Error('The inert account action did not settle');
+  }
+  const endpoint = '/api/claude/account-renewal';
+  const steps = 'https://workflowy.com/#/a1b2c3d4e5f6';
+  const authLink = 'https://claude.com/cai/oauth/authorize?code=true&state=browser-fixture';
+  const startAt = Date.parse('2027-05-30T12:30:00Z') / 1000;
+  const initialEarly = '2027-06-01T12:30:00Z', initialFinal = '2027-06-04T12:30:00Z';
+  const healthyEarly = '2027-07-01T15:30:00Z', healthyFinal = '2027-07-04T15:30:00Z';
+  const selectors = ['[data-claude-login-header]', '.claude-renewal-panel', '[data-login-label="third"]'];
+  for (const [kind, width] of [['desktop', 1280], ['phone', 390], ['phone', 375]]) {
+    const check = (name, value) => {
+      checks.push({ name: `${kind} ${width} px: ${name}`, passed: !!value });
+      if (!value) throw new Error('Assertion: ' + name);
+    };
+    try {
+      const source = await (await fetch(new URL(kind === 'desktop' ? 'index.html' : 'm.html', base))).text();
+      const assets = [...source.matchAll(/<script src="\/?((?:account-switch|claude-renewal)\.js)"><\/script>/g)];
+      const session = new Map(), local = new Map(), requests = [], errors = [];
+      const secret = crypto.randomUUID() + '#' + crypto.randomUUID();
+      let observed = startAt, selected = 'personal', outcome = 'failed', available = true;
+      let changed = false, stale = false, hold = false, release, minted = false;
+      const login = (healthy, signedOut) => ({
+        state: healthy ? 'ready' : signedOut ? 'signed_out' : 'expiring', verified: !signedOut,
+        window_start_at: healthy ? healthyEarly : initialEarly,
+        expires_at: healthy ? healthyFinal : initialFinal, runbook_url: steps,
+      });
+      function status() {
+        const now = ++observed;
+        return { schemaVersion: 1, backend: 'claude-accounts', now, login_observed_at: available ? now - (stale ? 120 : 0) : null,
+          available, selected: available ? { label: selected } : null, labels: ['personal', 'work', 'third'],
+          accounts: ['personal', 'work', 'third'].map(label => {
+            const signedOut = label === 'third' && !changed && width === 375;
+            return { label, enrolled: !signedOut, login: login(label !== 'third' || changed, signedOut),
+              annual_enrollment: label === 'third' && minted ? { phase: 'stored', minted_at: initialEarly, deadline: '2028-05-31T12:30:00Z' } :
+                { phase: 'not_enrolled' } };
+          }) };
+      }
+      window.renewalFixture = { session, local, errors, async transport(url, options = {}) {
+        const path = new URL(url, 'http://inert.invalid'), verb = options.method || 'GET';
+        const body = options.body ? JSON.parse(options.body) : null;
+        // The fixture records only binding, count and exactness, not even the synthetic paste.
+        requests.push({ url, verb, action: body?.action, label: body?.account, mode: body?.mode,
+          exact: body?.code === secret, hasCode: body && 'code' in body });
+        let reply;
+        if (path.pathname === '/api/claude/accounts' && verb === 'GET') {
+          reply = status();
+          if (hold) await new Promise(resolve => { release = resolve; });
+        } else if (path.pathname === '/api/usage' && verb === 'GET') {
+          reply = { schemaVersion: 1, backend: 'usage', now: observed,
+            claude: { ok: true, account: { label: path.searchParams.get('account') }, windows: [] } };
+        } else if (url === endpoint && verb === 'POST') {
+          reply = { label: body.account, mode: body.mode, flowId: body.flowId, phase: 'cancelled' };
+          if (body.action === 'start') Object.assign(reply, { phase: 'awaiting_code', authorization_url: authLink });
+          if (body.action === 'paste') {
+            reply.phase = outcome;
+            if (outcome === 'verified') reply.login = login(true, false);
+            if (outcome === 'stored') { minted = true; reply.deadline = '2028-05-31T12:30:00Z'; }
+          }
+        } else throw new Error('No real transport is permitted in this fixture');
+        return new Response(JSON.stringify(reply), { headers: { 'Content-Type': 'application/json' } });
+      } };
+      const mock = `<script>
+        const f = parent.renewalFixture;
+        addEventListener('error', e => f.errors.push(e.message));
+        addEventListener('unhandledrejection', e => f.errors.push(String(e.reason)));
+        const storage = map => ({ getItem: k => map.get(k) ?? null, setItem: (k,v) => map.set(k,String(v)), removeItem: k => map.delete(k) });
+        Object.defineProperty(window,'sessionStorage',{value:storage(f.session)});
+        Object.defineProperty(window,'localStorage',{value:storage(f.local)});
+        window.fetch = (...args) => f.transport(...args);
+        <\/script>`;
+      frame.style.width = width + 'px';
+      const loaded = new Promise(resolve => { frame.onload = resolve; });
+      frame.srcdoc = source.replace('<head>', `<head><base href="${base.href}">`)
+        .replace(/href="\/(?!\/)/g, 'href="' + base.href)
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+        .replace('</body>', () => mock + assets.map(([, file]) => `<script src="${new URL(file, base)}"><\/script>`).join('') + '</body>');
+      await loaded;
+      const w = frame.contentWindow, d = w.document, root = d.querySelector('[data-oc-accounts]');
+      const controller = w.OCAccounts.get(root);
+      await until(() => controller.state.status);
+      const [header, panel] = selectors.map(s => d.querySelector(s));
+      const warning = () => d.querySelector(selectors[2]);
+      const text = () => panel.querySelector('[role="status"]').textContent;
+      const flashing = () => warning()?.dataset.flashing === 'true';
+      const folded = kind === 'desktop' ? d.getElementById('account-usage') : d.getElementById('m-context');
+      const containingBar = kind === 'desktop' ? d.querySelector('.title').parentElement : d.getElementById('m-top');
+      function reachable(element) {
+        const r = element.getBoundingClientRect();
+        const hit = d.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+        return r.x >= 0 && r.right <= w.innerWidth && r.y >= 0 && r.bottom <= w.innerHeight &&
+          r.width > 0 && r.height > 0 && (element === hit || element.contains(hit));
+      }
+      check('non-default login flashes in the visible header while Usage or Context is closed',
+        header && containingBar.contains(header) && !folded.contains(header) && folded.hidden &&
+        (kind === 'desktop' || d.body.dataset.view === 'chat') && flashing() &&
+        w.getComputedStyle(warning()).animationName === 'claude-login-flash');
+      check('the label, both UTC dates, and reachable actions fit the actual shell',
+        warning().textContent.includes('Claude third') && warning().textContent.includes('2027-06-01 12:30:00 UTC') &&
+        warning().textContent.includes('2027-06-04 12:30:00 UTC') && warning().querySelector('a').href === steps &&
+        reachable(warning().querySelector('button')) && reachable(warning().querySelector('a')) &&
+        d.documentElement.scrollWidth <= w.innerWidth + 1);
+      check('one existing account read feeds the header, with no passive renewal',
+        requests.filter(r => r.url === '/api/claude/accounts').length === 1 &&
+        requests.every(r => r.verb === 'GET' && !r.url.includes('renew=1')));
+
+      const draft = d.getElementById(kind === 'desktop' ? 'transcript' : 'm-draft');
+      const send = d.getElementById(kind === 'desktop' ? 'send-btn' : 'm-send');
+      draft.value = 'Ordinary draft left in place.';
+      const close = () => panel.querySelector('.claude-renewal-top button').click();
+      const authorize = () => panel.querySelector('.claude-renewal-authorize');
+      const input = panel.querySelector('input');
+      async function start() {
+        warning().querySelector('button').click();
+        await until(() => !authorize().hidden);
+      }
+      function paste() {
+        const event = new w.Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'clipboardData', { value: { getData: () => secret } });
+        input.dispatchEvent(event);
+      }
+      await start();
+      check('one tap opens the named private surface and the labelled authorization link',
+        !panel.hidden && /for third/.test(authorize().textContent) && authorize().href === authLink &&
+        authorize().target === '_blank' && reachable(authorize()) && reachable(input) && !send.disabled &&
+        draft.value === 'Ordinary draft left in place.');
+      close();
+      check('Close abandons the waiting flow without dismissing its warning',
+        panel.hidden && !authorize().hasAttribute('href') && flashing() &&
+        requests.some(r => r.url === endpoint && r.action === 'close' && r.label === 'third' && !r.hasCode));
+      await start();
+      controller.select('work');
+      selected = 'work';
+      await controller.refresh(false);
+      check('comparison and a new default do not relabel the action or clear the warning',
+        /for third/.test(authorize().textContent) && controller.state.shown === 'work' && flashing());
+      paste();
+      paste();
+      await until(() => text().includes('not verified'));
+      const pastes = () => requests.filter(r => r.action === 'paste');
+      check('one paste goes only to the renewal POST and is never echoed or stored',
+        pastes().length === 1 && pastes()[0].exact && pastes()[0].label === 'third' && pastes()[0].verb === 'POST' &&
+        pastes()[0].url === endpoint && input.value === '' && !authorize().hasAttribute('href') &&
+        !d.documentElement.outerHTML.includes(secret) && !JSON.stringify([...session, ...local]).includes(secret) && flashing());
+      close();
+
+      changed = true;
+      hold = true;
+      const old = controller.refresh(false);
+      await until(() => !!release);
+      hold = changed = false;
+      await controller.refresh(false);
+      release();
+      await old;
+      check('an older good reply arriving last cannot cancel the warning', flashing());
+      changed = stale = true;
+      await controller.refresh(false);
+      stale = false;
+      available = false;
+      await controller.refresh(false);
+      check('stale and unavailable reads retain the last known cutoff and mark health unknown',
+        flashing() && warning().textContent.includes('health unknown') && warning().textContent.includes('2027-06-01'));
+      available = true;
+      changed = false;
+      await controller.refresh(false);
+
+      if (kind === 'desktop') {
+        folded.hidden = false;
+        root.querySelector('[data-account-details]').open = true;
+        controller.select('third');
+        const annual = root.querySelector('.claude-renewal-controls button:nth-child(2)');
+        annual.click();
+        await until(() => !authorize().hidden);
+        outcome = 'stored';
+        paste();
+        await until(() => text().includes('stored locally'));
+        check('annual capture uses the same surface and does not verify or clear the monthly login',
+          text().includes('did not verify') && pastes().at(-1).mode === 'annual' && pastes().at(-1).exact && flashing());
+        close();
+        folded.hidden = true;
+      }
+      outcome = 'verified';
+      await start();
+      paste();
+      await until(() => text().includes('Stored Max login verified'));
+      check('verification without current date movement keeps the warning', flashing());
+      changed = true;
+      await controller.refresh(false);
+      close();
+      check('later verified health for that login clears the header without touching the draft or Send',
+        header.hidden && !warning() && !send.disabled && draft.value === 'Ordinary draft left in place.' && !errors.length &&
+        requests.filter(r => r.verb === 'POST').every(r => r.url === endpoint) &&
+        !requests.some(r => r.url.includes('renew=1')));
+    } catch (error) {
+      if (!error.message.startsWith('Assertion:')) {
+        checks.push({ name: `${kind} ${width} px: ${error.message}`, passed: false });
+      }
+    }
+  }
+  window.testResults = { passed: checks.filter(c => c.passed).length, failed: checks.filter(c => !c.passed).length, checks };
+  document.body.dataset.testPassed = String(testResults.failed === 0);
+  document.getElementById('results').textContent = JSON.stringify(testResults, null, 2);
+})();
+</script>
