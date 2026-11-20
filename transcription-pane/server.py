@@ -2955,7 +2955,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._marks_route,
     #   slice_labels=opc-pane,opc-marks,
     #   kind=ast,
-    #   comment=The one guarded marks route retains kind schemas aliases body limits and failure envelopes; a promised-batch kind's POST may carry an operationId, and its reply carries the kind's operation receipt (confirmed|uncertain, per-key prior/result values) additively. A MarkError payload is merged into the failure envelope, so a failed promised-batch publication answers 502 with that receipt and the fresh entries when the read works; a MarkError with no payload answers the same bytes as before. Note-capable kinds extend their existing writes with C8 and expose only the on-demand key plus versions=1 query; stores still own every fresh read lock and canonical publication. No bespoke note route or replay authority.,
+    #   comment=The one guarded marks route retains kind schemas aliases body limits and failure envelopes; a promised-batch kind's POST may carry an operationId, and its reply carries the kind's operation receipt (confirmed|uncertain, per-key prior/result values) additively. GET uncached=1 asks the kind to re-read past a matching stamp. A MarkError payload is merged into the failure envelope, so a failed promised-batch publication answers 502 with that receipt and the fresh entries when the read works; a MarkError with no payload answers the same bytes as before. Note-capable kinds extend their existing writes with C8 and expose only the on-demand key plus versions=1 query; stores still own every fresh read lock and canonical publication. No bespoke note route or replay authority.,
     # ]
     def _marks_route(self, kind, query):
         """One route for every mark kind; the kind (marks.py) addresses, reads, validates and writes its documents."""
@@ -2975,7 +2975,9 @@ class Handler(BaseHTTPRequestHandler):
                     if set(args) != {'key', 'versions'} or args['versions'] != '1' or not hasattr(handler, 'note_versions'):
                         raise ReaderError(400, 'schema', 'note versions take exactly key= and versions=1 on a note kind')
                     return self._json(200, handler.note_versions(args['key']))
-                return self._json(200, handler.read(handler.shard_of(args), args.get('rev')))
+                uncached = args.get('uncached') == '1'
+                return self._json(200, handler.read(handler.shard_of(args), None if uncached else args.get('rev'),
+                                                    uncached=uncached))
             if self.command != 'POST':
                 raise ReaderError(405, 'method', 'marks are GET or POST only')
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':

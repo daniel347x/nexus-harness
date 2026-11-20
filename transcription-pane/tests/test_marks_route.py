@@ -335,6 +335,39 @@ class ViewSavedRoute(RouteCase):
         assert status == 200 and list(reply['entries']) == [VIEW]
         assert [p.read_text() for p in path.parent.glob(path.name + '.unreadable-*')] == ['{broken']
 
+    def test_uncached_sees_a_same_stamp_restore_and_a_rev_poll_stays_unchanged(self):
+        view = {'entries': trail(), 'cursor': 0, 'note': 'old-note!', 'device': 'phone'}
+        status, written = self.request(SAVED, 'POST', saved({VIEW: view}))
+        assert status == 200
+        rev = written['revision']
+        path = self.kind.store.path
+        stat = path.stat()
+        raw = path.read_bytes()
+        restored = raw.replace(b'old-note!', b'new-note!', 1)
+        assert restored != raw and len(restored) == len(raw)
+        path.write_bytes(restored)
+        os.utime(path, ns=(stat.st_mtime_ns, stat.st_mtime_ns))
+        assert self.request(SAVED + '?rev=' + quote(rev, safe=''))[1]['unchanged'] is True
+        status, fresh = self.request(SAVED + '?uncached=1&rev=' + quote(rev, safe=''))
+        assert status == 200 and fresh['entries'][VIEW]['note'] == 'new-note!'
+
+
+class RoundReadsUncached(RouteCase):
+    def test_uncached_sees_a_same_stamp_restore(self):
+        status, written = self.request(method='POST', data=body({key('msg_a'): True}))
+        assert status == 200
+        rev = written['revision']
+        path = self.store.path(SESSION)
+        stat = path.stat()
+        raw = path.read_bytes()
+        restored = raw.replace(b'1234.5', b'1234.6', 1)
+        assert restored != raw and len(restored) == len(raw)
+        path.write_bytes(restored)
+        os.utime(path, ns=(stat.st_mtime_ns, stat.st_mtime_ns))
+        assert self.request(of(key('msg_a'), rev))[1]['unchanged'] is True
+        status, fresh = self.request(of(key('msg_a')) + '&uncached=1')
+        assert status == 200 and fresh['reads'][key('msg_a')]['at'] == 1234.6
+
 
 if __name__ == '__main__':
     unittest.main()

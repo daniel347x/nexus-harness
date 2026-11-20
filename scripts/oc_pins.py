@@ -195,12 +195,25 @@ class SessionPins:
             return {key: dict(self._retained[key]) for key in keys
                     if key not in pins and key in self._retained}
 
-    def standing(self):
-        """Freshly stat/read the ★ store: R4 trusts only a parsed document with lineage."""
+    # @beacon[
+    #   id=opc-history@SessionPins.snapshot,
+    #   slice_labels=opc-history,opc-marks,
+    #   kind=ast,
+    #   comment=Fresh entries and the change witness captured under the store lock, after the cache is dropped. A marks GET uses this revision with these entries, so a concurrent write cannot pair newer entries with the stamp from before it. standing() is the same read without the witness, for callers that already depend on that dict.,
+    # ]
+    def snapshot(self):
+        """Entries, state and change witness captured under the store lock, after a fresh read."""
         with self.lock:
             self._stamp = None
             pins = {key: dict(value) for key, value in self._read().items()}
-            return {'state': self._state, 'pins': pins, 'path': str(self.path), 'detail': self._detail}
+            return {'state': self._state, 'pins': pins, 'path': str(self.path), 'detail': self._detail,
+                    'revision': self._witness()}
+
+    def standing(self):
+        """Freshly stat/read the ★ store: R4 trusts only a parsed document with lineage."""
+        shot = self.snapshot()
+        shot.pop('revision', None)
+        return shot
 
     def _set_change(self, key, pinned):
         """The per-key mutation behind set(): applies to the in-batch pins, holding no lock itself."""
