@@ -198,9 +198,13 @@ class Route(unittest.TestCase):
         self.assertTrue(data['history'].startswith('[USER]\n0:'))
         self.assertTrue(data['after'].startswith('[ASSISTANT]\n21:'))
         self.assertEqual(self.store.all(), {})  # a reply needs no star and leaves none
-        far = self.conversation(200, 20)  # a ref too far from the key to find it fails plainly; the key decides, never a neighbour
-        code, data = self.request({'key': far, 'ref': item_keys.make_ref('opencode', [SID], 190)})
-        self.assertEqual(code, 409, data)
+        far = self.conversation(200, 20)  # the ref names a neighbour 170 rows away; the key decides, never that neighbour
+        code, data = self.request({'key': far, 'ref': item_keys.make_ref('opencode', [SID], 190),
+                                   'historyMode': 'whole', 'budgetBytes': 51200})
+        self.assertEqual(code, 200, data)
+        self.assertIn('20:', data['item'])
+        self.assertNotIn('190:', data['item'])
+        self.assertEqual(self.store.all(), {})
 
     def test_a_reply_gets_the_whole_turn_and_the_note_flow_stays_cut(self):
         import item_keys

@@ -2,8 +2,8 @@
 
 The noted item comes from the star's own saved copy (``ItemStars.body``); its neighbours from the item's OWN
 conversation, never the current Manager's, read through the same events readers star capture and Show in conversation
-use (``Handler._item_read_page``): the live copy first, else its 📦 History copy, the key located by scanning that reader
-(``item_stars.locate_item``) unless the saved position still holds it. So it works alike for live OpenCode, live Claude
+use (``Handler._item_read_page``): the live copy first, else its 📦 History copy, the key's span owned by
+``item_reader`` (``find`` is a thin delegate). So it works alike for live OpenCode, live Claude
 (Managers, Conductors, workers, native subagents) and History. A session's note (``session``) reads that session's
 whole conversation through the same readers, as the main Refine sends its own: no item, nothing after it.
 
@@ -23,7 +23,7 @@ and what followed; it never counts against the budget, which only shapes the con
 from __future__ import annotations
 
 from claude_reader import HISTORY_SEPARATOR, HistoryBlocks, ReaderError, utf8_tail
-import item_stars
+import item_reader
 
 MESSAGE = (32 * 1024, 20 * 1024, 8 * 1024)   # whole up to, else head + tail (UTF-8 bytes)
 INPUT = (8 * 1024, 6 * 1024, 2 * 1024)
@@ -118,11 +118,6 @@ def item_text(entry, body, whole=False):
     return '\n'.join(lines), cut
 
 
-def _carries(row, key):
-    return ((row.get('star') or {}).get('key') == key
-            or any((call.get('star') or {}).get('key') == key for call in row.get('calls') or [] if isinstance(call, dict)))
-
-
 def _prose(row):
     """(label, text) for a user or assistant row with prose; None for tools, thinking-only rows and notices."""
     label, text = LABELS.get(row.get('kind')), row.get('text')
@@ -163,18 +158,9 @@ def _rows(read_page, backend, address, start, stop=None, limit=None):
 
 
 def find(key, backend, address, read_page, hint=None):
-    """(first, last) seq of the rows carrying ``key`` in this reader, or None. The saved position is only a hint, used
-    when that reader still holds the key there; otherwise the whole conversation is scanned (locate_item)."""
-    def span(start):
-        seqs = [row['seq'] for row in _rows(read_page, backend, address, start, limit=item_stars.LOOK_BACK * 3)
-                if _carries(row, key)]
-        return (min(seqs), max(seqs)) if seqs else None
-    if type(hint) is int and hint >= 0:
-        found = span(max(0, hint - item_stars.LOOK_BACK))
-        if found:
-            return found
-    seq = item_stars.locate_item(key, backend, address, read_page)['seq']
-    return (seq, (span(seq) or (seq, seq))[1]) if seq is not None else None
+    """(first, last) seq of the key in this reader, or None. Thin delegate: item_reader owns the span.
+    The hint is not a window."""
+    return item_reader.span(key, backend, address, read_page, hint=hint)
 
 
 def _admit(history, rows):
@@ -230,13 +216,14 @@ def after(read_page, backend, address, last, budget):
 #   id=opc-pane@note_context,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Builds a starred item's note context: the item from its saved copy (item_text, cut head and tail, or whole for a reply), then its own conversation from the first reader candidate (live, then 📦 History) that holds its key (find: the saved position as a checked hint, else a whole scan): the history before it by Refine's choice (whole, or budgeted at 80% of the budget, newest first, Refine's [USER]/[ASSISTANT] serialization with UTF-16 boundaries) and what followed (20% of the budget, at most 10 KiB, oldest first). A reader that fails or lacks the key leaves the item alone, with unavailable saying why.,
+#   comment=Builds a starred item's note context: the item from its saved copy (item_text, cut head and tail, or whole for a reply), then its own conversation from the first reader candidate (live, then History) that holds its key (find delegates the span to item_reader). History before it follows Refine's choice; what followed is 20% of the budget, at most 10 KiB. A reader that fails or lacks the key leaves the item alone, with unavailable saying why. completeness is passed through when the capture recorded it.,
 # ]
 def build(key, entry, body, candidates, read_page, mode, budget, whole=False):
     """The note-context reply's fields for one starred item; ``candidates`` are (backend, address) readers to try."""
     item, cut = item_text(entry, body, whole)
     reply = {'kind': 'call' if (body or {}).get('kind') == 'call' else 'message', 'item': item,
              'itemBytes': len(item.encode('utf-8')), 'itemCut': cut, 'availability': entry.get('availability') or 'full',
+             'completeness': entry.get('completeness') or body.get('completeness'),
              'history': '', 'historyBoundaries': [], 'historyTurns': 0, 'historyBytes': 0, 'users': 0, 'historyMode': mode,
              'after': '', 'afterTurns': 0, 'afterBytes': 0, 'conversation': None, 'unavailable': None}
     reasons = []
