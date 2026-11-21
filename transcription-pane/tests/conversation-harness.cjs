@@ -253,12 +253,17 @@
           modern=Object.hasOwn(command,'text'), legacy=Object.hasOwn(command,'note'), star=Object.hasOwn(command,'starred');
         let words=modern ? command.text : command.note, base=command.base;
         if ((modern || legacy) && typeof words!=='string') return failure(400,'schema','fixture note text must be a string');
-        if (shared && (modern && legacy || (Object.hasOwn(command,'base') && typeof base!=='string') ||
-            (Object.hasOwn(command,'operationId') && (typeof command.operationId!=='string' || !command.operationId)) ||
-            (Object.hasOwn(command,'retry') && typeof command.retry!=='boolean') ||
-            (star ? typeof command.starred!=='boolean' || (modern || legacy) && !(command.starred===false && !modern && words==='') :
-              !(modern || legacy) || Object.keys(command).some(field=>!['text','note','base','operationId','retry'].includes(field))))
-          return failure(400,'schema','invalid item-favorites command');
+        if (shared) {
+          const fields=Object.keys(command), only=(...allowed)=>fields.every(field=>allowed.includes(field));
+          const valid=star ? (
+            command.starred===true && (fields.length===1 || typeof command.ref==='string' && only('starred','ref','label')) ||
+            command.starred===false && only('starred','ref','note') && (!legacy || words==='')) :
+            modern!==legacy && only('text','note','base','operationId','retry') &&
+              (!Object.hasOwn(command,'base') || typeof base==='string') &&
+              (!Object.hasOwn(command,'operationId') || typeof command.operationId==='string' && command.operationId.length>0) &&
+              (!Object.hasOwn(command,'retry') || typeof command.retry==='boolean');
+          if (!valid) return failure(400,'schema','invalid item-favorites command');
+        }
         if (modern || legacy) {
           if (shared && legacy) {
             words=words.replace(/\r\n?/g,'\n').trim();
@@ -299,7 +304,10 @@
         if (entry.starred && !shared) stars[key]=entries[key];
         if (!entry.starred && (entry.note || !shared)) {
           retainedNotes[key]=entry.note || '';
-          if (entry.note) retainedNoted[key]=entries[key];
+          if (entry.note) {
+            retainedNoted[key]={...entries[key]};
+            if (shared) delete retainedNoted[key].starred;
+          }
         }
       }
       const reply={schemaVersion:1,revision:String(itemRevision),entries,retainedNotes,retainedNoted,
