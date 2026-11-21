@@ -451,7 +451,8 @@ def test_a_pending_recovery_cannot_recreate_forgotten_rows(tmp_path, monkeypatch
                 await release.wait()
                 return await resume(eid)
             monkeypatch.setattr(host, 'resume_snapshot', paused)
-            recovery = {'execution_id': record['execution_id'], 'recovery_id': 'fixture', 'status': 'scheduled'}
+            recovery = {'execution_id': record['execution_id'], 'recovery_id': 'fixture',
+                        'reason': 'crash', 'status': 'scheduled'}
             task = asyncio.create_task(host.supervisor.execute(recovery))
             await waiting.wait()
             await call(host, 'forget', execution_ids=[record['execution_id']])
