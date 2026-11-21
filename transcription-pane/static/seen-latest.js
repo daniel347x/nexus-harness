@@ -623,11 +623,42 @@
     summary.append(label, preview); fold.append(summary, node);
     return fold;
   }
+  // Phone sheet only. A classic document scrollbar narrows #m-rounds-list by its own width; Edit Note's overflow:hidden
+  // removes it and the list widens, which unwraps a preview that was within that width of a line break. Pin each preview
+  // box to the width it has without that scrollbar, so the line count does not change when the scrollbar comes or goes.
+  // The jump's content width is the measure (a pinned line must not be read as the natural width). A paint while the
+  // scrollbar is already gone keeps the classic width in the pin, so the scrollbar's return does not rewrap either.
+  // An overlay scrollbar is 0 and, never having been seen, pins nothing: a real iPhone is unchanged. Desktop lists are
+  // not this id, and are not touched.
+  function pinPhoneRoundLines(list, nodes) {
+    if (list.id !== 'm-rounds-list') return;
+    const view = list.ownerDocument.defaultView, root = list.ownerDocument.documentElement;
+    const bar = view && root ? Math.max(0, Math.round(view.innerWidth - root.clientWidth)) : 0;
+    const classic = Math.max(bar, list._roundBar || 0);
+    if (!classic) return;
+    const lines = [], ends = [];
+    for (const li of nodes) {
+      const text = li.jumpButton?.querySelector('.round-text');
+      if (!text) continue;
+      const line = text.querySelector('.round-line'), end = text.querySelector('.round-end');
+      if (line) lines.push(line);
+      if (end) ends.push(end);
+    }
+    const jump = lines[0]?.closest('.round-jump');
+    if (!view || !jump) return;
+    const pad = view.getComputedStyle(jump);
+    const natural = jump.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight);
+    if (!(natural > 0)) return;
+    const cap = (natural + bar) + 'px', barPx = classic + 'px';
+    for (const el of lines) { el.style.setProperty('--round-bar', barPx); el.style.setProperty('--round-line-cap', cap); }
+    for (const el of ends) { el.style.width = 'calc(100% + ' + barPx + ')'; el.style.maxWidth = cap; }
+    list._roundBar = classic;
+  }
   // @beacon[
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared desktop and phone Rounds list. Stars, notes, menus and read dots stay while a marks read is unavailable and the last list remains; only a 404 removes them. Controls are siblings of the jump. No request or conversation scroll of its own.,
+  //   comment=The shared desktop and phone Rounds list. Stars, notes, menus and read dots stay while a marks read is unavailable and the last list remains; only a 404 removes them. Controls are siblings of the jump. No request or conversation scroll of its own. On the phone list, a classic document scrollbar's width is pinned into each preview line so hiding that scrollbar does not rewrap the row; an overlay scrollbar pins nothing.,
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null}) {
     const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.key, li]));
@@ -766,7 +797,9 @@
     const used = new Set(nodes);
     for (const li of keep.values()) if (!used.has(li)) li.remove();
     nodes.forEach((li, i) => { if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null); });
+    pinPhoneRoundLines(list, nodes);
     // A short message takes its start-and-end form only when more than six lines of it would show here (one layout read).
+    // The phone pin, when it applies, is already on the line, so this reads the stable width rather than the scrollbar-narrow one.
     const over = measure.map(box => box.firstChild.scrollHeight > box.firstChild.clientHeight + 1);
     measure.forEach((box, i) => { if (over[i]) box.dataset.clip = 'split'; });
     if (anchor?.isConnected) { const moved = anchor.getBoundingClientRect().top - at; if (Math.abs(moved) >= 1) list.scrollTop += Math.round(moved); }

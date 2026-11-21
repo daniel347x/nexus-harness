@@ -723,9 +723,13 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds-list .round-wake { flex: 1; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #m-rounds-list .round-meta { flex: none; font-size: 12.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
 /* A row's preview (seen-latest.js fill): a short message whole (six lines at most), else its first three lines, a very
-   small ⋯ row and its last three (the end box bottom-aligned, so what does not fit is cut at its top). */
+   small ⋯ row and its last three (the end box bottom-aligned, so what does not fit is cut at its top). The line keeps
+   the width it has when the document's classic scrollbar is not taking space (paintRounds pins --round-bar and
+   --round-line-cap on the phone list only), so that scrollbar coming or going does not add or drop a line. Unset, the
+   width is the column's own: a real phone's overlay scrollbar takes none, and nothing is pinned. */
 #m-rounds-list .round-text { display: block; margin-top: 2px; font-size: 14px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; white-space: pre-line; }
-#m-rounds-list .round-line { display: block; max-height: calc(6 * 1.35em); overflow: hidden; }
+#m-rounds-list .round-line { display: block; max-height: calc(6 * 1.35em); overflow: hidden;
+  width: calc(100% + var(--round-bar, 0px)); max-width: var(--round-line-cap, none); }
 #m-rounds-list .round-text:is([data-clip="split"], [data-clip="open"]) .round-line { max-height: calc(3 * 1.35em); }
 #m-rounds-list .round-gap { display: none; height: 10px; font-size: 13px; line-height: 8px; color: var(--faint); }
 #m-rounds-list .round-text:is([data-clip="split"], [data-clip="open"]) .round-gap { display: block; }
