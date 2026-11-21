@@ -56,6 +56,19 @@
           if(body){for(const[k,v]of Object.entries(body.set)){if(v===null)delete fx.reads[k];else fx.reads[k]={read:v,at:Date.now()/1000};}fx.readRevision++;}
           return {schemaVersion:1,kind:'round-reads',session,since:0,revision:String(fx.readRevision),reads:fx.reads};
         }
+        if(url.startsWith('/api/marks/item-favorites')) {
+          const packed=body;
+          const command=packed&&packed.set?{schemaVersion:1,key:Object.keys(packed.set)[0],...packed.set[Object.keys(packed.set)[0]]}:packed;
+          if(command) {
+            const e=fx.E.find(e=>e.star?.key===command.key);
+            if(command.starred===true)fx.stars[command.key]=entry(e);
+            if(command.starred===false)delete fx.stars[command.key];
+            fx.revision++;
+          }
+          const entries={};
+          for(const [k,v] of Object.entries(fx.stars))entries[k]={...v,starred:true};
+          return {schemaVersion:1,kind:'item-favorites',revision:String(fx.revision),entries,retainedNotes:{},retainedNoted:{},...(command?{key:command.key,entry:fx.stars[command.key]?{...fx.stars[command.key],starred:true}:null}:{})};
+        }
         if(url.startsWith('/api/item-stars')) {
           if(body) {
             const e=fx.E.find(e=>e.star?.key===body.key);

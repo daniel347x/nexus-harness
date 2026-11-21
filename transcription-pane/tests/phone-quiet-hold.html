@@ -90,6 +90,7 @@
         if(u.pathname==='/api/claude/control-receipt')return json(env({...identity(),controlReceipt:null}));
         if(u.pathname==='/api/marks/round-reads'){await new Promise(r=>setTimeout(r,fixture.readsDelay));
           return json({schemaVersion:1,kind:'round-reads',session:'${session}',since:0,revision:'1',reads:{}});}
+        if(u.pathname==='/api/marks/item-favorites')return json({schemaVersion:1,kind:'item-favorites',revision:'1',entries:{},retainedNotes:{},retainedNoted:{}});
         if(u.pathname==='/api/item-stars')return json({schemaVersion:1,revision:'1',stars:{},retainedNotes:{}});
         if(u.pathname==='/api/opencode/managers')return json({schemaVersion:1,backend:'opencode',managers:[],status:'complete'});
         if(u.pathname==='/api/opencode/programs')return json({schemaVersion:1,backend:'opencode',sessions:[],status:'complete'});

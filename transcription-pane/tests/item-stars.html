@@ -350,7 +350,7 @@
          detail=JSON.stringify({status,wording,id:first?.operationId,retry:second?.retry,sameId:first?.operationId===second?.operationId});
          if(editor())editor().querySelector('.opc-note-cancel').click();
        }catch(e){detail=String(e.message||e);}
-       record(prefix+': a lost note reply says The reply did not arrive, and Save again resends the same operationId with retry '+detail,wording&&same);
+       record(prefix+': a lost note reply says The reply did not arrive, and Save again resends the same operationId with retry',wording&&same);
      }
      for(const key of keys){delete S.stars[key];delete S.retained[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
     const restoredFilter=host.querySelector('.opc-stars-filter');restoredFilter.value=oldFilter;restoredFilter.dispatchEvent(new w.Event('input'));host.querySelector('[data-scope="'+oldScope+'"]').click();

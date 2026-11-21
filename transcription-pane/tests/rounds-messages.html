@@ -46,6 +46,22 @@
           if(body){fx.readPosts.push(body);for(const[k,v]of Object.entries(body.set)){if(v===null)delete fx.reads[k];else fx.reads[k]={read:v,at:Date.now()/1000};}fx.readRev++;}
           return {schemaVersion:1,kind:'round-reads',session,since:0,revision:String(fx.readRev),reads:fx.reads};
         }
+        if(url.startsWith('/api/marks/item-favorites')){
+          const packed=body;
+          const command=packed&&packed.set?{schemaVersion:1,key:Object.keys(packed.set)[0],...packed.set[Object.keys(packed.set)[0]]}:packed;
+          let noteSave=null;
+          if(command){fx.starPosts.push(command);const e=fx.E.find(e=>e.star?.key===command.key);
+            if(command.starred===true)fx.stars[command.key]={kind:'message',role:e.kind,session,seq:e.seq,time:e.time,label:command.label||{},pinned_at:e.time,excerpt:e.text.slice(0,160)};
+            const words=Object.hasOwn(command,'text')?command.text:(Object.hasOwn(command,'note')?command.note:undefined);
+            if(words!==undefined){if(words)fx.stars[command.key].note=words;else delete fx.stars[command.key].note;noteSave=words;}
+            fx.rev++;}
+          const stars=fx.stars;
+          const entries={};
+          for(const [k,v] of Object.entries(stars))entries[k]={...v,starred:true};
+          const reply={schemaVersion:1,kind:'item-favorites',revision:String(fx.rev),entries,retainedNotes:{},retainedNoted:{},...(command?{key:command.key,entry:stars[command.key]?{...stars[command.key],starred:true}:null}:{})};
+          if(noteSave!==null){reply.outcome='applied';reply.current=noteSave;reply.snapshotRevision=String(fx.rev);}
+          return reply;
+        }
         if(url.startsWith('/api/item-stars')){
           let noteSave=null;
           if(body){fx.starPosts.push(body);const e=fx.E.find(e=>e.star?.key===body.key);
