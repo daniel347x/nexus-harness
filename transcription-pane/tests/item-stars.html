@@ -206,7 +206,7 @@
       await until(()=>item(231)?.querySelector('.opc-stars-reader'),'cached newer capture');
       S.stars[prefix+231].body={sha256:'restored-first-copy'};S.bodies[prefix+231]={kind:'message',text:'Exact restored first copy'};
       S.rev++;const beforeReads=S.bodyReads.length;await api.refresh();await sleep(150);
-      const restored=shaRow.querySelector('.opc-stars-reader')?.textContent.trim(),reads=S.bodyReads.length-beforeReads;
+      const restored=shaRow.querySelector('.opc-stars-reader .inspector-md-rendered')?.textContent.trim(),reads=S.bodyReads.length-beforeReads;
       checks.push({name:'CV-198: after the adopted saved-body SHA changes the open reader reads the restored first copy, not its cache',
         passed:reads===1&&item(231)===shaRow&&restored==='Exact restored first copy',reads,restored});
       const clipboard=Object.getOwnPropertyDescriptor(w.navigator,'clipboard');let copied='';
