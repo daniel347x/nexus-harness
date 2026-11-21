@@ -230,41 +230,111 @@ def initialize_confirms_subscription(account):
     return account.get('apiProvider') in (None, 'firstParty') and any(word in name for word in ('max', 'ultra'))
 
 
+def _annual_native_identity(email):
+    """An account comparison fingerprint, never a credential fingerprint."""
+    return hashlib.sha256(('annual-email:' + email.casefold()).encode()).hexdigest()[:24]
+
+
+def _annual_account_evidence(facts, expected):
+    email, plan = facts.get('email'), facts.get('subscriptionType')
+    identity = 'unknown'
+    if email not in (None, ''):
+        identity = ('matches' if isinstance(email, str) and _annual_native_identity(email) == expected
+                    else 'mismatch')
+    max_plan = 'unconfirmed'
+    if plan not in (None, ''):
+        max_plan = ('confirmed' if isinstance(plan, str)
+                    and re.search(r'\b(max|ultra)\b', plan.lower().replace('_', ' ')) else 'mismatch')
+    return {'native_identity': identity, 'max_plan': max_plan}
+
+
+def _annual_auth(raw, returncode, credential):
+    """Project the native route, not the enrollment's intended label as identity."""
+    if (returncode != 0 or raw.get('loggedIn') is not True or raw.get('authMethod') != 'oauth_token'
+            or raw.get('apiProvider') != 'firstParty' or raw.get('apiKey')
+            or raw.get('apiKeySource') not in (None, 'none') or raw.get('auth_conflict')):
+        raise RuntimeError('Native preflight did not confirm the first-party annual OAuth route.')
+    expected = _annual_native_identity(credential.expected_email)
+    evidence = _annual_account_evidence(raw, expected)
+    if 'mismatch' in evidence.values():
+        raise RuntimeError('Native preflight contradicted the enrolled annual account or Max plan.')
+    return {'loggedIn': True, 'authMethod': 'oauth_token', 'apiProvider': 'firstParty', 'apiKey': False,
+            # Comparison intent survives a host change during initialize, separately from identity proof.
+            'expected_identity': expected, **evidence}
+
+
+def _annual_initialize(body, auth):
+    """Check any initialize corroboration against the same generation's native preflight."""
+    from .launch import _ANNUAL_TOKEN_ENV
+
+    account = body.get('account')
+    account = account if isinstance(account, dict) else {}
+    route = (auth.get('authMethod') == 'oauth_token' and auth.get('apiProvider') == 'firstParty'
+             and account.get('apiProvider') in (None, 'firstParty')
+             and account.get('authMethod') in (None, 'oauth_token')
+             and account.get('tokenSource') in (None, _ANNUAL_TOKEN_ENV)
+             and account.get('apiKeySource') in (None, 'none') and not account.get('apiKey')
+             and body.get('apiKeySource') in (None, 'none') and not body.get('auth_conflict'))
+    evidence = _annual_account_evidence(account, auth.get('expected_identity'))
+    return {'accepted': route and 'mismatch' not in evidence.values(), **evidence}
+
+
+def _annual_fallback_warning(label):
+    return f'Claude {label}: annual credential could not be captured; this launch uses same-account monthly verification.'
+
+
 # @beacon[
 #   id=opc@subscription_preflight,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Check native Max auth and sign-in health in the captured folder. Matched expiry, proof of sign-out or a reached cutoff refuses only this new generation; unknown expiry warns. No credential or email in the report.,
+#   comment=Check native auth on the captured route. Stored OAuth keeps its Max and sign-in checks; annual OAuth checks the exact environment source and affirmative contradictions without consulting monthly health. No raw native diagnostics leave the annual check.,
 # ]
-async def subscription_preflight(account=None):
+async def subscription_preflight(account=None, *, annual_credential=None, monthly_expected=None):
     """Read only native auth status; retain no email, account IDs, credentials or env values."""
-    from .launch import CLI, sanitize_environment
+    from .launch import CLI, sanitize_environment, _with_annual_token, _without_annual_overrides
     sanitized = sanitize_environment(dict(os.environ))
     env = sanitized[0] if isinstance(sanitized, tuple) else sanitized
     from .accounts import selected_account, account_environment, login_health
     account = selected_account() if account is None else account
     env = account_environment(env, account)
-    process = await asyncio.create_subprocess_exec(CLI, 'auth', 'status', '--json', env=env,
+    annual = annual_credential is not None
+    if monthly_expected is not None:
+        env = _without_annual_overrides(env)
+    args = ('--debug-to-stderr', 'auth', 'status', '--json') if annual else ('auth', 'status', '--json')
+    process = await asyncio.create_subprocess_exec(CLI, *args,
+        env=_with_annual_token(env, annual_credential) if annual else env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     out, _ = await process.communicate()  # no host deadline
     try:
         raw = json.loads(out)
-        auth = safe_auth(raw)
+        auth = _annual_auth(raw, process.returncode, annual_credential) if annual else safe_auth(raw)
+        if monthly_expected is not None:
+            email = raw.get('email')
+            auth['apiKey'] = bool(raw.get('apiKey')) or raw.get('apiKeySource') not in (None, 'none')
+            if (process.returncode != 0 or auth.get('authMethod') != 'claude.ai'
+                    or not isinstance(email, str) or email.casefold() != monthly_expected
+                    or subscription_problems(auth)):
+                raise RuntimeError('Native status did not verify the same account on the monthly fallback route.')
     except (ValueError, UnicodeError, AttributeError):
+        if annual:
+            raise RuntimeError('Native annual auth status is unavailable; no auth outcome was proved.') from None
         raise RuntimeError(f'native auth status unavailable (exit {process.returncode})') from None
-    login = login_health(account, raw)
-    if login['usable_for_new_work'] is False:
-        raise RuntimeError('Max-only launch refused: ' + login['warning'])
-    problems = subscription_problems(auth)
-    if problems:
-        raise RuntimeError('Max-only launch refused: ' + '; '.join(problems) + ' (observed: '
-                           + ', '.join(f'{key}={value!r}' for key, value in auth.items())
-                           + f', exit {process.returncode})')
+    if not annual:
+        login = login_health(account, raw)
+        if login['usable_for_new_work'] is False:
+            raise RuntimeError('Max-only launch refused: ' + login['warning'])
+        problems = subscription_problems(auth)
+        if problems:
+            raise RuntimeError('Max-only launch refused: ' + '; '.join(problems) + ' (observed: '
+                               + ', '.join(f'{key}={value!r}' for key, value in auth.items())
+                               + f', exit {process.returncode})')
+        auth['login'] = login
     version = await asyncio.create_subprocess_exec(CLI, '--version', env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     out, _ = await version.communicate()
-    auth['cli_version'] = out.decode('utf-8', errors='replace').strip() if not version.returncode else 'unknown'
-    auth['login'] = login
+    version_text = out.decode('utf-8', errors='replace').strip() if not version.returncode else 'unknown'
+    auth['cli_version'] = (version_text if not annual or re.fullmatch(r'\d+\.\d+\.\d+(?: \(Claude Code\))?', version_text)
+                           else 'unknown')
     return auth
 
 
@@ -656,8 +726,7 @@ class NativeSession:
                 return ['the failed login handoff is no longer current']
             if record.get('primary_turn_open') or record.get('native_wake_pending'):
                 return ['native turn open or a wake turn is due']
-            binding, _, _ = self.host.login_observer(record['account'], action['expiry']['binding']['mode'])
-            if binding != action['expiry']['binding']:
+            if not self.host.supervisor.expiry_binding_matches(record, action['expiry']['binding']):
                 return ['the observed login no longer matches the failed grant']
             record = {**record, 'pending_recovery': None}  # only this close's own handoff
         # Operator close waives advisory markers; collection retains the other native holds.
@@ -1069,10 +1138,18 @@ class NativeSession:
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Projects primary lifecycles and same-key Workflowy outcomes while isolating Agent scopes; retains task/root-search/fork witnesses. Subscription extra usage is a normal rate-limit observation, never a financial-route block; API-key route checks remain.,
+    #   comment=Projects primary lifecycles and same-key Workflowy outcomes while isolating Agent scopes. Keeps initialized route evidence distinct from native Max proof and stamps each rate observation with its own generation and account. Extra usage is not API billing.,
     # ]
     def project(self, event, text, cursor):
+        from .accounts import ANNUAL_OAUTH
+
         typ = event.get('type')
+        annual = (self.record.get('credential_binding') or {}).get('mode') == ANNUAL_OAUTH
+        primary_route_frame = typ in ('assistant', 'result', 'rate_limit_event') or (
+            typ == 'system' and event.get('subtype') == 'init')
+        if annual and primary_route_frame and event.get('session_id') not in (None, self.sid):
+            return  # No foreign primary frame can open or confirm a turn on this annual owner.
+        turn_start = self.record.get('primary_turn_cursor') if self.record.get('primary_turn_open') else None
         if typ == 'user':
             blocks = (event.get('message') or {}).get('content')
             for block in blocks if isinstance(blocks, list) else []:
@@ -1111,6 +1188,8 @@ class NativeSession:
         # result, so the Send gate needs this witness to tell the two apart.
         if typ == 'system' and event.get('subtype') == 'init':
             self.update(primary_turn_open=True, primary_turn_cursor=cursor, native_wake_pending=False)
+            if self.record.get('annual_auth_candidate'):
+                self.update(annual_auth_candidate=None)
         elif typ == 'result':
             self.update(primary_turn_open=False, primary_turn_cursor=cursor, native_wake_pending=False)
             self.bash_in_flight.clear()
@@ -1202,19 +1281,26 @@ class NativeSession:
                                 for pending_request, pending_raw in array_items_raw(member_raw(text, *path)):
                                     self.permission(pending_request, pending_raw, cursor)
                 elif control['subtype'] == 'initialize':
-                    account = response.get('response', {}).get('account', {})
-                    native_state = response.get('response', {}).get('session_state')
+                    body = response.get('response', {})
+                    native_state = body.get('session_state')
                     if native_state in ('idle', 'running', 'requires_action'):
                         self.update(native_session_state=native_state, native_state_cursor=cursor)
                     # The running binary's own version (display/diagnosis; never a collection gate).
-                    self.update(native_cli_version=response.get('response', {}).get('claude_code_version'))
-                    confirmed = initialize_confirms_subscription(account)
-                    self.update(initialized=response.get('subtype') == 'success',
-                                initialize_max_confirmed=confirmed,
+                    self.update(native_cli_version=body.get('claude_code_version'))
+                    success = response.get('subtype') == 'success'
+                    evidence = {}
+                    if annual:
+                        facts = _annual_initialize(body, self.record.get('auth') or {})
+                        confirmed = facts['accepted']
+                        evidence['annual_initialize'] = {**facts, 'accepted': confirmed and success}
+                        max_confirmed = confirmed and success and facts['max_plan'] == 'confirmed'
+                    else:
+                        confirmed = max_confirmed = initialize_confirms_subscription(body.get('account', {}))
+                    self.update(initialized=success, initialize_max_confirmed=max_confirmed, **evidence,
                                 state=('initializing' if self.record.get('workflowy_readiness_required')
                                        and not self.record.get('workflowy_ready') else 'ready')
-                                 if confirmed and response.get('subtype') == 'success' else 'launch_blocked')
-                    if confirmed and response.get('subtype') == 'success':
+                                 if confirmed and success else 'launch_blocked')
+                    if confirmed and success:
                         task = asyncio.create_task(self.verify_initial_settings())
                         self.control_tasks.add(task)
                         task.add_done_callback(self.control_tasks.discard)
@@ -1224,7 +1310,8 @@ class NativeSession:
                             task.add_done_callback(self.control_tasks.discard)
                     else:
                         self.host.supervisor.incident(self.record, 'auth', 'alert_no_retry', cursor,
-                            detail={'reason': 'native initialize did not confirm Max'}, attention=True)
+                            detail={'reason': 'native initialize did not confirm the admitted annual route'
+                                    if annual else 'native initialize did not confirm Max'}, attention=True)
                     # Official initialize redelivery envelopes use the same request
                     # shape. Transplant their lexical inputs, not decoded float values.
                     for key in ('pending_permission_requests', 'pending_user_dialog_requests'):
@@ -1299,7 +1386,7 @@ class NativeSession:
                 'user_message_uuid', 'user_message_uuids', 'queued_turn_count')}
             summary['cursor'] = cursor
             self.store.put_result(self.sid, identity_key, cursor, background)
-            self.host.supervisor.result(self, event, cursor, [mid for mid in mids if mid], summary)
+            self.host.supervisor.result(self, event, cursor, [mid for mid in mids if mid], summary, turn_start=turn_start)
             if background:
                 self.store.put_result(self.sid, identity_key, cursor, True, summary)  # classified by result()
             for mid in mids:
@@ -1323,6 +1410,9 @@ class NativeSession:
         elif typ == 'system' and event.get('subtype') == 'init':
             if event.get('apiKeySource') not in (None, 'none'):
                 self.update(state='launch_blocked', financial_route_attention=True)
+                if annual:
+                    self.update(**{key: None for key in ('last_rate_limit_info', 'last_rate_limit_at',
+                        'last_rate_limit_cursor', 'last_rate_limit_account', 'last_rate_limit_generation')})
                 self.host.supervisor.incident(self.record, 'financial_entitlement', 'alert_no_retry', cursor,
                     detail={'reason': 'native init apiKeySource was not none'}, attention=True)
             self.update(actual_model=event.get('model'), mcp_servers=event.get('mcp_servers'),
@@ -1338,6 +1428,8 @@ class NativeSession:
                     self.store.put('receipts', self.sid, receipt, mid)
         elif typ == 'assistant':
             from .context import input_tokens
+            if annual:
+                self.host.supervisor.observe_annual_auth(self, event, cursor, turn_start)
             message = event.get('message') or {}
             # Remember only explicit background tool inputs; attach in either native frame order.
             for block in message.get('content') or []:
@@ -1374,9 +1466,13 @@ class NativeSession:
                         last_assistant_cursor=cursor)
             self.verify_model_witness(event.get('message', {}).get('model'), cursor)
         elif typ == 'rate_limit_event':
+            if (annual and (not (self.record.get('annual_initialize') or {}).get('accepted')
+                         or self.record.get('financial_route_attention'))):
+                return  # Never publish a contradicted route or another conversation's frame as annual evidence.
             info = event.get('rate_limit_info', {})
             self.update(last_rate_limit_info=info, last_rate_limit_cursor=cursor,
-                        last_rate_limit_at=time.time(), last_rate_limit_account=self.record.get('account'))
+                        last_rate_limit_at=time.time(), last_rate_limit_account=self.record.get('account'),
+                        last_rate_limit_generation=self.generation)
             # Paid usage credits are part of the subscription route, not API-key billing.
             # The provider's actual exhaustion errors and usage_lockout still stop unavailable work.
             if self.record.get('native_retry_active'):
@@ -1902,7 +1998,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-#   comment=One journaled user line per caller UUID, never resent, after Workflowy readiness. An optional internal coordination admission check runs under the command lock after readiness and before receipt admission; the caller's send stamp (validate_stamp; an invalid one kept as {"invalid": …}, never a refusal) is stored as receipt["stamp"]. only_if_idle=True (a question, oc_ask; never with steer) refuses with the typed SendBusy (own_turn · pending_input · wake_due · retry; background tasks never refuse it) under the same lock before any write, writes the line with priority "later", and records only_if_idle, priority and opened_turn (null until its started/init/echo frame order shows it) on the receipt; without it, ordinary Send, observer retirement and steer semantics stay byte-identical.,
+    #   comment=Journal one user line per caller UUID after existing native and Workflowy readiness for that owner's route. Never resend. Coordination checks and caller stamps remain under the same lock; only-if-idle keeps its exact busy and opened-turn receipt.,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None, stamp=None,
                    only_if_idle=False):
@@ -1922,8 +2018,8 @@ class NativeSession:
                 return previous  # no second semantic write, including uncertain receipts
             if self.record.get('observation_transition') or getattr(self.host, 'observer_switch', None):
                 raise RuntimeError('account transition is retiring this exact observer-only owner; reconnect after its exit')
-            from .controls import ensure_workflowy_ready
-            if self.record.get('initialized') and self.record.get('initialize_max_confirmed'):
+            from .controls import ensure_workflowy_ready, initialize_route_ready
+            if self.record.get('initialized') and initialize_route_ready(self.record):
                 await ensure_workflowy_ready(self)
             if self.record['state'] != 'ready' or self.process.returncode is not None:
                 raise RuntimeError('native session not initialized and Max-confirmed/ready')
@@ -2993,7 +3089,8 @@ class Host:
             row = accounts.setdefault(key, {**{k: account.get(k) for k in ('identity', 'epoch')},
                                            'label': account.get('label') or 'unknown', 'count': 0})
             row['count'] += 1
-        return {'default_for_new_work': selected_account(),
+        default = selected_account(for_launch=True) if not (self.auth_check or self.launch_builder) else selected_account()
+        return {'default_for_new_work': default,
                 'running_accounts': list(accounts.values()), 'running_accounts_available': True}
 
     # @beacon[
@@ -3014,7 +3111,7 @@ class Host:
     #   id=opc@Host.admit_account,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Capture an immutable account for a caller's quota check and exact launch UUID. Keep Manager self-fork affinity or the new-work default; the expiry supervisor alone can pin a peer through the same ticket owner.,
+    #   comment=Capture the selected account and annual revision for the caller's quota check and exact launch UUID. Manager self-fork affinity and explicit overrides still choose the account; only the expiry owner can pin a stored recovery route.,
     # ]
     def admit_account(self, *, execution_id, fork_from=None, fork_self_binding=None, model=None,
                       login=None, resume=False):
@@ -3034,28 +3131,53 @@ class Host:
                     source = old  # Also retain a Manager fork created before fork_login was recorded.
         if login is not None and source is None:
             raise ValueError('login belongs only to a Manager self-fork')
+        for_launch = not (self.auth_check or self.launch_builder)
         if source is not None:
             account, decision = capture_fork_account(source, model or source.get('requested_model'),
-                                                     login=login or 'parent', root=self.root)
+                                                     login=login or 'parent', root=self.root, for_launch=for_launch)
         else:
-            account = capture_selection(root=self.root)
+            account = capture_selection(root=self.root, for_launch=for_launch)
         return self.bind_account(sid, account, decision)
 
     def bind_account(self, sid, account, decision=None, *, recovery_id=None):
-        """One-use launch ticket. The internal recovery binding is never accepted from IPC."""
+        """One-use admission. The private capture or stored recovery override is never accepted over IPC."""
+        from .accounts import ANNUAL_OAUTH, STORED_OAUTH
+        from .annual_enrollment import AnnualCredentialUnavailable, capture_launch_credential
+
+        credential, monthly_expected, monthly_binding = None, None, None
+        if recovery_id is None and not (self.auth_check or self.launch_builder):
+            try:
+                credential = capture_launch_credential(account['label'])
+            except AnnualCredentialUnavailable as unavailable:
+                monthly_expected = unavailable.expected_email
+        elif recovery_id is not None:
+            recovery = self.store.get('recoveries', sid, recovery_id)
+            if ((recovery or {}).get('expiry', {}).get('binding') or {}).get('mode') == ANNUAL_OAUTH:
+                monthly_expected = account.get('email')
+                monthly_binding, basis, _ = self.login_observer(account, STORED_OAUTH)
+                if not monthly_expected or not monthly_binding or basis:
+                    raise RuntimeError('The chosen monthly recovery route no longer has its verified grant.')
+        warned = monthly_expected is not None and recovery_id is None
+        public = ({'mode': ANNUAL_OAUTH, 'label': credential.label, 'revision': credential.revision}
+                  if credential else {'mode': STORED_OAUTH, 'label': account['label'], 'revision': None}
+                  if monthly_expected else None)
         admission_id = secrets.token_urlsafe(24)
-        self.account_admissions[admission_id] = (sid, dict(account), decision, recovery_id)
+        self.account_admissions[admission_id] = (sid, dict(account), decision, recovery_id,
+                                                 credential, monthly_expected, monthly_binding)
         return {'admission_id': admission_id, 'account': dict(account),
+                **({'credential_binding': public} if public else {}),
+                **({'admission_warning': _annual_fallback_warning(account['label'])} if warned else {}),
                 **({'fork_login': decision} if decision is not None else {})}
 
     async def expiry_peer(self, failed):
         """Resolve enrolled native identities off-loop; pass only local quota evidence."""
-        from .accounts import known_login_expiry, recovery_peer
+        from .accounts import ANNUAL_OAUTH, known_login_expiry, recovery_peer
         rows = {sid: record for sid, record, _ in self.store.cached_sessions()}
         rows.update((sid, session.record) for sid, session in self.sessions.items())
         frames = [{k: row.get(k) for k in ('execution_id', 'last_rate_limit_info', 'last_rate_limit_account',
                                            'last_rate_limit_at', 'last_rate_limit_cursor')}
-                  for row in rows.values() if row.get('last_rate_limit_info')]
+                  for row in rows.values() if row.get('last_rate_limit_info')
+                  and (row.get('credential_binding') or {}).get('mode') != ANNUAL_OAUTH]
         return await asyncio.to_thread(recovery_peer, failed, frames, now=self.supervisor.clock(),
                                        expiry_lookup=lambda binding: known_login_expiry(binding, root=self.root))
 
@@ -3068,8 +3190,7 @@ class Host:
                 or not self.supervisor.expiry_matches(old, recovery)):
             raise RuntimeError('the failed login generation is no longer current')
         expected = recovery['expiry']['binding']
-        current, _, _ = self.login_observer(old['account'], expected['mode'])
-        if current != expected:
+        if not self.supervisor.expiry_binding_matches(old, expected):
             raise RuntimeError('the failed login grant changed before same UUID admission')
         if not same_login_folder(peer):
             raise RuntimeError('the recovery peer no longer holds the admitted Max login')
@@ -3078,7 +3199,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Consume the UUID-bound account ticket, including the expiry supervisor's exact replacement ticket. Keep snapshot and single-owner proofs, pin the actual stored OAuth witness before spawn, and preserve binary-proved channels with pipe fallback.,
+    #   comment=Consume the existing UUID ticket once. Preflight and both native spawn lanes use the ticket's captured annual value or exact stored route; the actual generation owns its public binding. Snapshot and single-owner proofs are unchanged.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -3104,7 +3225,7 @@ class Host:
         while the current binary has passed its proof. A fork from before this has no boundary and keeps today's behaviour."""
         from .launch import build_launch
         from .context import validate_target
-        from .accounts import launch_gate, known_login_expiry, LOGIN_RUNBOOK, STORED_OAUTH
+        from .accounts import launch_gate, known_login_expiry, LOGIN_RUNBOOK, STORED_OAUTH, ANNUAL_OAUTH
         if self.stopping:
             raise RuntimeError('host stopping; launch not admitted')
         validate_target(context_target)
@@ -3126,7 +3247,8 @@ class Host:
         admitted = self.account_admissions.pop(admission_id, None)
         if admitted is None or admitted[0] != sid:
             raise ValueError('account admission must name this exact launch UUID')
-        account, fork_login, recovery_id = admitted[1:]
+        account, fork_login, recovery_id, credential, monthly_expected, monthly_binding = admitted[1:]
+        warned = monthly_expected is not None and recovery_id is None
         async with self.launch_lock, launch_gate(self.root):
             old = self.store.get('sessions', sid)
             if recovery_id:
@@ -3188,8 +3310,17 @@ class Host:
                     if labels is not None and labels != old.get('labels'):
                         raise ValueError('resume cannot change execution labels')
                     labels = old.get('labels')
-                before, _, _ = self.login_observer(account, STORED_OAUTH)
-                auth = await self.auth_check() if self.auth_check else await subscription_preflight(account)
+                before = None
+                route_kwargs = {}
+                if credential is not None:
+                    route_kwargs = {'annual_credential': credential}
+                    auth = await subscription_preflight(account, **route_kwargs)
+                else:
+                    before, _, _ = self.login_observer(account, STORED_OAUTH)
+                    auth = await self.auth_check() if self.auth_check else await subscription_preflight(account,
+                        **({'monthly_expected': monthly_expected} if monthly_expected else {}))
+                    if monthly_expected is not None:
+                        route_kwargs = {'verified_monthly': True}
                 stdio = await self.prove_stdio()
                 fork_proof = await self.prove_fork_notice() if base is not None or (old or {}).get('forked_from') else None
                 if self.stopping:
@@ -3209,7 +3340,7 @@ class Host:
                     model=model, effort=effort, system_prompt=system_prompt, resume=resume and base is None,
                     workflowy_url=workflowy_url,
                     **({'role': role, 'account': account, **({'snapshot_source': old['run_dir']} if old else {}), **fork_kwargs}
-                       if not self.launch_builder else {}))
+                       if not self.launch_builder else {}), **route_kwargs)
                 if base is not None and old:
                     spec['safe']['resume_strategy'] = 're-fork: an unstarted fork forked from its base again'
                 elif (old and not self.launch_builder and '--resume' in spec['argv'] and
@@ -3268,7 +3399,10 @@ class Host:
                              'CLAUDE_CODE_BARE', 'CLAUDE_CODE_SIMPLE'}
                 auth_override = (profile.get('apiKeyHelper') or any(
                     name in overrides or name.startswith('CLAUDE_CODE_USE_') for name in child_env.keys() | profile_env.keys()))
-                binding = None
+                binding = ({'mode': ANNUAL_OAUTH, 'label': credential.label, 'revision': credential.revision,
+                            'config_dir': account['config_dir'],
+                            'identity': auth['expected_identity'] if auth['native_identity'] == 'matches' else None}
+                           if credential is not None else None)
                 if (before and auth.get('authMethod') == 'claude.ai' and not auth_override
                         and 'CLAUDE_CONFIG_DIR' not in profile_env
                         and child_env.get('CLAUDE_CONFIG_DIR') == account['config_dir']):
@@ -3278,6 +3412,8 @@ class Host:
                         if basis or known_login_expiry(binding, db=self.store.db):
                             raise RuntimeError(f"Max-only launch refused: Claude {binding['label']}: native sign-in "
                                                f"ended; renew now. Steps: {LOGIN_RUNBOOK}")
+                if monthly_binding is not None and binding != monthly_binding:
+                    raise RuntimeError('The exact monthly recovery grant changed before spawn.')
                 private_file(run_dir / 'launch.json', json.dumps(spec['safe'], indent=2).encode())
                 if role == 'Manager':
                     from .manager import publish_manager_prompt
@@ -3293,6 +3429,7 @@ class Host:
                     'labels': labels, 'account': {key: account.get(key) for key in
                         ('label', 'config_dir', 'identity', 'epoch')},
                     **({'credential_binding': binding} if binding else {}),
+                    **({'admission_warning': _annual_fallback_warning(account['label'])} if warned else {}),
                     **({'fork_login': fork_login} if fork_login is not None else {}),
                     # A fork's provenance: its base, and the base's last completed call when it was forked (what
                     # its first call should read from the cache); its own first call is kept as it completes.
@@ -3358,6 +3495,9 @@ class Host:
                 self.sessions[sid] = session
                 session.update()
                 session.event('process_started', {'pid': process.pid, 'process_witness': record['process_witness']})
+                if warned:
+                    self.supervisor.incident(record, 'annual_capture_unavailable', 'record_only',
+                        detail={'label': account['label'], 'warning': record['admission_warning']}, attention=True)
                 session.start()
                 record['root_search_hook'] = fresh_root_search_witness(record['generation'])
                 record['initialize_request_id'] = session.control('initialize', {'hooks': INITIALIZE_HOOKS})['request_id']
@@ -3469,7 +3609,7 @@ class Host:
     #   id=opc@Host.resume_snapshot,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Resume the exact stored snapshot through launch and its account ticket. A typed expiry ticket alone pins a recovery peer; ordinary resumes keep the default and Manager fork affinity rules.,
+    #   comment=Resume the exact stored snapshot through the sole launch owner. Ordinary resumes capture the selected annual revision while retaining the same default and fork affinity rules; an exact expiry ticket alone pins stored OAuth.,
     # ]
     async def resume_snapshot(self, execution_id, admission_id=None):
         """Resume the exact snapshot: a Manager fork keeps its own login with room, others keep the default."""

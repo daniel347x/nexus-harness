@@ -109,19 +109,31 @@ def recovery_notice_text(label, key):
             return None
     except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError):
         return None
+    annual_failure = episode.get('failed_mode') == accounts.ANNUAL_OAUTH
     if episode.get('outcome') == 'resumed':
         destination, resumed = episode.get('destination'), episode.get('resumed_generation')
         if not accounts.valid_label(destination) or type(resumed) is not int or resumed != generation + 1:
             return None
-        outcome = f'Same conversation resumed on {destination} (generation {resumed}) and received a reconciliation turn.'
+        if annual_failure:
+            if episode.get('destination_mode') != accounts.STORED_OAUTH:
+                return None
+            route = 'the same account' if destination == label else f'the authorized {destination} account'
+            outcome = (f'The same conversation resumed using monthly OAuth on {route} '
+                       f'(generation {resumed}) and received a reconciliation turn.')
+        else:
+            outcome = f'Same conversation resumed on {destination} (generation {resumed}) and received a reconciliation turn.'
     elif episode.get('outcome') == 'no_peer':
-        outcome = 'Not resumed: no healthy authorized peer was available.'
+        outcome = ('Not resumed: neither this account nor an authorized peer had usable monthly OAuth.'
+                   if annual_failure else 'Not resumed: no healthy authorized peer was available.')
     elif episode.get('outcome') == 'failed':
         outcome = 'Automatic resume or its reconciliation did not complete. Inspect the exact recovery receipt.'
     else:
         return None
-    return ('CLAUDE LOGIN EXPIRY — automated outcome, not a new instruction from Dan.\n\n'
-            f'The {label} login expired for {eid}, generation {generation}. {outcome} '
+    title = 'CLAUDE ANNUAL AUTH FAILURE' if annual_failure else 'CLAUDE LOGIN EXPIRY'
+    failure = (f'The annual Claude credential for {label} failed authentication'
+               if annual_failure else f'The {label} login expired')
+    return (f'{title} — automated outcome, not a new instruction from Dan.\n\n'
+            f'{failure} for {eid}, generation {generation}. {outcome} '
             'No original input was replayed and the new-work default was not changed. '
             'Other affected conversations have their own recovery receipts. '
             'Please pass this to Dan; renewal steps: [ap:MKM0TW].')

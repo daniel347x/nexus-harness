@@ -1134,11 +1134,20 @@ def workflowy_status(record):
     return server, bool(server and server.get('status') == 'connected' and actual_tools)
 
 
+def initialize_route_ready(record):
+    """Interpret native readiness without rewriting the owner or asserting a missing Max plan."""
+    from .accounts import ANNUAL_OAUTH
+
+    if (record.get('credential_binding') or {}).get('mode') == ANNUAL_OAUTH:
+        return (record.get('annual_initialize') or {}).get('accepted') is True
+    return bool(record.get('initialize_max_confirmed'))
+
+
 # @beacon[
 #   id=opc@ensure_workflowy_ready,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Keeps a fresh generation initializing until its actual Workflowy catalog returns: native status then reconnect failed connections then re-observe tools; input waits on that same process without a health-probe model turn.,
+#   comment=Keeps a fresh generation initializing until its own route and actual Workflowy catalog are ready. Reconnect failed tools on the same process without a health-probe model turn.,
 # ]
 async def ensure_workflowy_ready(session):
     """Same process, no deadline/refusal/reseat; callers may stop observing without stopping it."""
@@ -1154,7 +1163,7 @@ async def ensure_workflowy_ready(session):
                            workflowy_status_request_id=status['request_id'])
             if ready:
                 if (session.record.get('state') == 'initializing' and session.record.get('initialized')
-                        and session.record.get('initialize_max_confirmed')):
+                        and initialize_route_ready(session.record)):
                     session.update(state='ready')
                 session.event('workflowy_tools_ready', {'request_id': status['request_id'],
                                                        'tools': len(server['tools'])})

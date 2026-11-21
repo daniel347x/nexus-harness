@@ -170,6 +170,30 @@ def assert_private(surface, code):
         pytest.fail('The private paste or transcript left the native flow.', pytrace=False)
 
 
+def test_private_launch_capture_is_owner_only_and_keeps_the_exact_revision(home, monkeypatch):
+    marker = 'fixture-' + secrets.token_hex(16)
+    first = annual._store('third', marker)['revision']
+    path = home / RECORD
+    monkeypatch.setattr(annual, '_utc_now', lambda: MINT + timedelta(days=366))
+    capture = annual.capture_launch_credential('third', first)
+    assert capture.revision == first
+    if capture.token != marker or marker in repr(capture):
+        pytest.fail('Private annual capture was not kept in memory only.', pytrace=False)
+    second = annual._store('third', 'different fixture value')['revision']
+    assert capture.revision != second and annual.capture_launch_credential('third').revision == second
+    with pytest.raises(annual.AnnualCredentialUnavailable):
+        annual.capture_launch_credential('third', first)
+    path.chmod(0o640)
+    with pytest.raises(annual.AnnualCredentialUnavailable):
+        annual.capture_launch_credential('third')
+    path.chmod(0o600)
+    other = path.with_suffix('.replaced')
+    path.rename(other)
+    path.symlink_to(other)
+    with pytest.raises(annual.AnnualCredentialUnavailable):
+        annual.capture_launch_credential('third')
+
+
 @pytest.mark.parametrize('layout', ['plain', 'ink', 'adjacent'])
 def test_store_exact_capture_and_read_expiry_without_consulting_native_accounts(
         layout, home, provider, monkeypatch, capsys):

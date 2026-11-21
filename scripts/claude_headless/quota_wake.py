@@ -81,7 +81,7 @@ class QuotaWake:
     #   id=opc@QuotaWake.stage_login_expiry,
     #   slice_labels=opc-claude-restart,
     #   kind=ast,
-    #   comment=Stage one sanitized outcome per expired login grant in the existing notice journal. Each affected UUID keeps its own recovery receipt. The notice does not resume another recipient or retry an uncertain delivery.,
+    #   comment=Stage one sanitized outcome per failed grant or annual revision in the existing notice journal. Carry the failed route and actual recovery route for the duty notice. Each UUID keeps its own receipt; delivery never reopens another recipient.,
     # ]
     def stage_login_expiry(self, recovery):
         """One retained outcome notice per failed grant, not per terminal frame or host start."""
@@ -97,6 +97,7 @@ class QuotaWake:
         now = self.clock()
         self.save({'episode_id': key, 'kind': 'login_expiry', 'detected_at': now, 'due_at': now,
                    'status': 'scheduled', 'account': {'label': label}, 'outcome': outcome,
+                   'failed_mode': expiry['binding']['mode'], 'destination_mode': recovery.get('destination_mode'),
                    'execution_id': recovery['execution_id'], 'generation': expiry['generation'],
                    'destination': recovery.get('destination'), 'resumed_generation': recovery.get('resumed_generation'),
                    'message_uuid': str(uuid.uuid4())})

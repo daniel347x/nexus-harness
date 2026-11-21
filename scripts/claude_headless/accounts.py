@@ -38,8 +38,9 @@ SIGN_IN_WINDOW = timedelta(days=3)    # Claude 2.1.325 text gives this window, J
 LOGIN_LEAD = timedelta(days=2)
 STORED_OAUTH = 'stored_oauth'
 ANNUAL_OAUTH = 'annual_oauth'
+ANNUAL_AUTH_FAILED = 'annual_authentication_failed'
 EXPIRY_BASES = {STORED_OAUTH: ('native_time_limit', 'login_ended_time_limit', 'credential_cleared'),
-                ANNUAL_OAUTH: ('annual_credential_expired',)}
+                ANNUAL_OAUTH: ('annual_credential_expired', ANNUAL_AUTH_FAILED)}
 
 
 def registry_path():
@@ -165,6 +166,29 @@ def _folder_identity(config_dir, registry):
             'identity': identity, 'email': email or None, 'login_at': login_at}
 
 
+def _launch_folder_identity(directory, registry, retained):
+    """Resolve routing from native local metadata, or an already authorized folder with no native email."""
+    try:
+        row = _folder_identity(directory, registry)
+    except (OSError, ValueError, TypeError, AttributeError):
+        # Missing/unreadable identity isn't a different native identity. Never infer
+        # the canonical account from other labels or follow an unregistered path.
+        row = {'label': 'default' if directory is None else 'unmapped', 'config_dir': directory,
+               'identity': None, 'email': None, 'login_at': 0}
+    if row['email'] or (directory is not None and directory not in registry.get('directories', ())):
+        return row
+    labels = registry.get('emails', {})
+    label = retained.get('label')
+    if retained.get('config_dir') == directory and label in labels:
+        return {**row, 'label': label, 'identity': retained.get('identity') or row['identity']}
+    if directory is not None:
+        label = next((name for name in labels if valid_label(name)
+                      and Path(directory) == Path.home() / ('.claude-' + name)), None)
+        if label:
+            return {**row, 'label': label}
+    return row
+
+
 # @beacon[
 #   id=opc@claude_account_labels,
 #   slice_labels=opc-basic,opc-claude-seats,
@@ -182,11 +206,13 @@ def account_labels(registry=None):
 #   id=opc@selected_claude_account,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Resolve the secret-free selector against the folder's actual native OAuth identity; unset config means the existing default login and inherited directory overrides never select an account.,
+#   comment=Read the secret-free selector. Ordinary callers use native folder identity; launch can retain an authorized label when monthly metadata is absent. An unset config directory still means the canonical native folder.,
 # ]
-def selected_account():
+def selected_account(*, for_launch=False):
     registry, selector = _read(registry_path()), _read(selector_path())
-    account = _folder_identity(selector.get('config_dir'), registry)
+    directory = selector.get('config_dir')
+    account = (_launch_folder_identity(directory, registry, selector) if for_launch
+               else _folder_identity(directory, registry))
     return {**account, 'epoch': selector.get('epoch', 0)}
 
 
@@ -354,12 +380,19 @@ def auth_status(config_dir=None):
 #   id=opc@resolve_claude_account,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Resolve an enrolled label by verified native Max identity with the default folder first. An unreadable folder cannot hide a verified match in another folder or prove the requested account is signed out.,
+#   comment=Resolve the same enrolled folders with the default first. Stored OAuth callers verify native monthly Max auth; annual launch resolves registered routing without a working monthly auth probe and checks its own native route later.,
 # ]
-def resolve_account(label):
+def resolve_account(label, *, for_launch=False):
     if not valid_label(label):
         raise ValueError('account label must contain only lowercase letters, digits or hyphens')
     registry = _read(registry_path())
+    if for_launch and label in registry.get('emails', {}):
+        selector = _read(selector_path())
+        for directory in dict.fromkeys([None, *registry.get('directories', [])]):
+            row = _launch_folder_identity(directory, registry, selector)
+            if row['label'] == label:
+                return {**row, 'epoch': selector.get('epoch', 0)}
+        raise ValueError(f'No enrolled native folder resolves to Claude {label}.')
     expected = registry.get('emails', {}).get(label)
     default = _folder_identity(None, registry)
     if not expected and label == default['label']:
@@ -521,10 +554,10 @@ def selector_lock(*, root=None):
         os.close(fd)
 
 
-def capture_selection(*, root=None):
+def capture_selection(*, root=None, for_launch=False):
     """One immutable admission snapshot; compatible with the separate full-restart gate."""
     with transition_lock(root=root, shared=True), selector_lock(root=root):
-        return selected_account()
+        return selected_account(for_launch=for_launch) if for_launch else selected_account()
 
 
 # @beacon[
@@ -577,16 +610,16 @@ def _weekly_reading(account, now):
 #   id=opc@capture_fork_account,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Capture a Manager fork or its resume on its recorded login for the same model with fresh weekly room; otherwise use the captured new-work default. Explicit default or enrolled-label overrides never change the selector or any child launch.,
+#   comment=Capture a Manager fork or its resume on its recorded account for the same model with fresh weekly room; otherwise use the captured default. Annual routing needs no monthly sign-in. Explicit overrides still use the enrolled resolver and never change selection.,
 # ]
-def capture_fork_account(record, model, *, login='parent', root=None):
+def capture_fork_account(record, model, *, login='parent', root=None, for_launch=False):
     """One fork-only account decision; explicit labels retain ordinary quota admission."""
     from .controls import compare_model
-    default = capture_selection(root=root)
+    default = capture_selection(root=root, for_launch=for_launch)
     decision = {'requested': login, 'source': 'default', 'reason': 'explicit default'}
     account = default
     if login not in ('parent', 'default'):
-        account = resolve_account(login)  # Enrolled and logged in before a ticket or process exists.
+        account = resolve_account(login, for_launch=for_launch)
         decision.update(source='explicit', reason='explicit override')
     elif login == 'parent':
         effective = (record.get('actual_model') or (record.get('controls_effective') or {}).get('model')
@@ -596,9 +629,13 @@ def capture_fork_account(record, model, *, login='parent', root=None):
         else:
             previous = record.get('account') or {}
             try:
-                current = _folder_identity(previous.get('config_dir'), _read(registry_path()))
+                registry = _read(registry_path())
+                annual = for_launch and previous.get('label') in registry.get('emails', {})
+                directory = previous.get('config_dir')
+                current = (_launch_folder_identity(directory, registry, previous) if annual
+                           else _folder_identity(directory, registry))
                 if (not previous.get('identity') or current['identity'] != previous['identity']
-                        or current['label'] != previous.get('label') or not current['login_at']):
+                        or current['label'] != previous.get('label') or (not annual and not current['login_at'])):
                     raise ValueError('recorded login changed or is not logged in')
                 room, reason = fork_login_room(current)
                 decision['reason'] = reason
@@ -742,7 +779,7 @@ def login_rows(registry=None, *, now=None, expiry_lookup=known_login_expiry):
 #   id=opc@claude_expiry_recovery_peer,
 #   slice_labels=opc-claude-seats,opc-claude-restart,
 #   kind=ast,
-#   comment=Choose a different authorized stored Max login for this one recovery, never a new default. Prefer current weekly headroom, skip known exhausted peers, and keep unknown quota and unknown expiry eligible after native Max auth is proved.,
+#   comment=Choose one verified stored Max route for an exact login recovery. Annual auth failure prefers the same registered account, then a peer. Stored expiry still requires a different login. Current quota evidence ranks usable candidates and never initiates recovery.,
 # ]
 def recovery_peer(failed, records, *, now, expiry_lookup=known_login_expiry):
     from oc_backend import quota_snapshot
@@ -750,15 +787,26 @@ def recovery_peer(failed, records, *, now, expiry_lookup=known_login_expiry):
 
     registry = _read(registry_path())
     epoch = _read(selector_path()).get('epoch', 0)
+    annual_failure = failed.get('mode') == ANNUAL_OAUTH
     peers = []
     for row in login_rows(registry, now=now, expiry_lookup=expiry_lookup):
         auth, login = row['auth'], row['login']
-        if (not row.get('identity') or any(row.get(k) == failed[k] for k in ('label', 'config_dir', 'identity'))
+        same_label = row['label'] == failed['label']
+        if (not row.get('identity')
                 or auth.get('loggedIn') is not True or auth.get('authMethod') != 'claude.ai'
                 or auth.get('apiProvider') != 'firstParty' or not max_plan(auth.get('subscriptionType'))
                 or login['usable_for_new_work'] is False):
             continue
+        if annual_failure:
+            email = registry.get('emails', {}).get(row['label'])
+            if (not email or str(auth.get('email') or '').casefold() != email.casefold()
+                    or (not same_label and row.get('config_dir') == failed['config_dir'])):
+                continue
+        elif any(row.get(k) == failed[k] for k in ('label', 'config_dir', 'identity')):
+            continue
         account = {**{k: row[k] for k in ('label', 'config_dir', 'identity', 'login_at')}, 'epoch': epoch}
+        if annual_failure:
+            account['email'] = email.casefold()  # Private comparator for the host's chosen stored preflight.
         reading, _ = _weekly_reading(account, now)
         age, percent = reading if reading else (math.inf, None)
         frames = [r for r in records if (r.get('last_rate_limit_account') or {}).get('identity') == row['identity']]
@@ -775,8 +823,9 @@ def recovery_peer(failed, records, *, now, expiry_lookup=known_login_expiry):
                     and type(reset) in (int, float) and reset > now):
                 percent = 100 * value
         if percent is None or percent < 100:
-            peers.append((math.inf if percent is None else percent, row['label'], account))
-    return min(peers)[2] if peers else None
+            peers.append((not (annual_failure and same_label),
+                          math.inf if percent is None else percent, row['label'], account))
+    return min(peers)[3] if peers else None
 
 
 def status():
