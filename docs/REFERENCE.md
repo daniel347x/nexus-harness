@@ -429,7 +429,8 @@ final LF UTF-8 output appended once, byte-exact (`node.append_note text_file`), 
 **Follow-ups.** Before a question's key is computed, one sealed call in the foreground (`oc_view_run.follow_up`,
 `oc_view_summary.combine_questions`; `--combiner-model`, default `claude-opus-5-5:xhigh`, measured at 3–10 s on 5–17K
 tokens) receives the question and the program's last 10 distinct stored questions (oldest first, each with its newest
-whole answer and its time; never the same words) and returns the ones it follows up on: zero, one or more. The bar:
+whole answer and its time; never the same words), plus Dan's own newest three when a prompt author's questions have
+pushed them out of those ten (`THREAD_HUMAN_RESERVE`), and returns the ones it follows up on: zero, one or more. The bar:
 would the question be misunderstood, or answered worse, without that earlier question and its answer? Explicit
 references ("that", "following up", "as above") always count; topical overlap does not, nor does a shared fact: a
 question that names and explains an event or decision an earlier answer also mentions stands alone, because the
@@ -447,6 +448,19 @@ records the attached and dropped questions (`thread`), projected additively as `
 with `standalone: true`, which `earlier_questions` never offers, so an agent's question never joins Dan's thread;
 the same words later asked without it make the account an ordinary one, and a rebuild by a standalone ask never
 takes an ordinary one back. Without a question the flag does nothing; `--wait-on` takes it from the receipt.
+**`--prompt-author`** (a quick program's prompt author asking about its own program) is the opposite: an ordinary
+question in the same thread, under the ordinary key, marked `promptAuthor: true` on its receipt and on its entry only
+while every ask was the author's (Dan asking the same words, or joining its build, makes it his). Once an author's
+question is a candidate or the new one, the combiner, and the gatherer choosing with `earlier N`, see who asked each
+(`COMBINER_ASKERS`): Dan's bare "following up on that" means his own most recent question it fits, while a clearly
+related author question stays selectable; a history of Dan's alone gets the prompt it always had. The asking session,
+read from its own environment (`callerSession`), and any caller that joins the build are named in the gatherer's and
+the answering agent's briefs, and in the chained-ask request, as waiting: never asked and never paused. This is
+prompt-only: `oc.sh ask` and `steer` do not refuse it. `--wait-on` takes the flag from the receipt. To copy an answer
+byte for byte, take its run id (JSON `detail.summary.update.runId`, or `build.runId` when `cache.focusMatched`), wait
+with `oc.sh view --wait-on RUN --no-summary --wait 3000` (a pure wait: 0 ready, 4 failed, 2 still building), then
+take the text of the entry whose `account.runId` is RUN (`jq -j .account.text`), never `summary.text`, which carries a
+fallback label or the live messages.
 
 **Immediate display and the common background owner.** Without `--wait`, a verbose request displays its requested account first,
 else a labelled fallback: for the standing account, the newest standing account (an earlier boom version's accounts
