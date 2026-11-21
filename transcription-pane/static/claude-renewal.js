@@ -6,7 +6,9 @@
   const RUNBOOK_URL = 'https://workflowy.com/#/a1b2c3d4e5f6'; // [ap:MKM0TW], including when status cannot answer.
   const ALERT_KEY = 'pane_claude_login_alerts_v1';
   const ANNUAL_ALERT_KEY = 'pane_claude_annual_alerts_v1';
-  const LEAD_MS = 48 * 60 * 60 * 1000;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const MONTHLY_LEAD_MS = 3 * DAY_MS;
+  const ANNUAL_FLASH_MS = 2 * DAY_MS;
   const URGENT = ['expiring', 'end_window', 'expired', 'signed_out'];
   const labelOK = label => typeof label === 'string' && /^[a-z0-9-]+$/.test(label);
   const stamp = value => typeof value === 'string' ? Date.parse(value) : NaN;
@@ -52,6 +54,7 @@
     if (typeof revision !== 'string' || !/^[0-9a-f]{32}$/.test(revision) ||
         ![minted, deadline, warnAt, observed].every(Number.isFinite) ||
         minted >= deadline || warnAt >= deadline) return null;
+    // The stored v1 `flashing` flag latches visibility, not the current visual phase.
     return { revision, minted, deadline, warnAt, observed, flashing: row.flashing === true };
   }
 
@@ -70,7 +73,7 @@
   //   id=opc-pane@mountLoginRenewal,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paint independent monthly and estimated annual warnings from ordered account reads and one local clock. Later verified monthly dates or a newer annual revision for the same label clear its cue only outside the warning window. The shared private form and link show the target label and its own available email.,
+  //   comment=Paint amber monthly warnings three days before the unchanged cutoff and violet annual warnings with a daily glow and a final 48-hour flash. One clock and ordered reads preserve separate date and revision clearance. The private action remains bound to the named account.,
   // ]
   function mountLoginRenewal(root, { readJson, refresh, newId, freshnessMs, caption = label => label }) {
     const header = document.querySelector('[data-claude-login-header]');
@@ -171,7 +174,7 @@
           const state = login.state;
           const old = alerts.get(label);
           if (old && at > old.observed && login.verified === true && state === 'ready' &&
-              early > now * 1000 + LEAD_MS && final >= early &&
+              early > now * 1000 + MONTHLY_LEAD_MS && final >= early &&
               (!Number.isFinite(old.early) || early > old.early) && (!Number.isFinite(old.final) || final > old.final)) {
             alerts.delete(label);
           }
@@ -188,7 +191,7 @@
       let next = Infinity;
       for (const row of readings.values()) {
         const old = alerts.get(row.label);
-        const warnAt = row.early - LEAD_MS;
+        const warnAt = row.early - MONTHLY_LEAD_MS;
         if (URGENT.includes(row.state) || warnAt <= now) {
           if (!old || row.observed >= old.observed) {
             alerts.set(row.label, { label: row.label, observed: row.observed,
@@ -197,10 +200,27 @@
           }
         } else if (warnAt > now) next = Math.min(next, warnAt);
       }
-      for (const row of annualAlerts.values()) {
+      const annualDisplay = [], annualGlow = new Map();
+      for (const [label, row] of annualAlerts) {
         if (row.warnAt <= now) row.flashing = true;
-        else if (!row.flashing) next = Math.min(next, row.warnAt);
-        if (row.flashing && row.deadline > now) next = Math.min(next, row.deadline);
+        if (!row.flashing) {
+          next = Math.min(next, row.warnAt);
+          continue;
+        }
+        const flashAt = row.deadline - ANNUAL_FLASH_MS;
+        const flashing = now >= flashAt;
+        if (flashing) {
+          if (row.deadline > now) next = Math.min(next, row.deadline);
+        } else {
+          const day = Math.max(0, Math.floor((now - row.warnAt) / DAY_MS));
+          annualGlow.set(label, Math.min(0.78, 0.12 + day * 0.06).toFixed(2));
+          next = Math.min(next, flashAt, row.warnAt + (day + 1) * DAY_MS);
+        }
+        const unknown = !fresh || !annualRead.has(label);
+        const headline = 'Claude ' + label + (unknown ? ' · annual token status unknown' :
+          now >= row.deadline ? ' · annual token past its estimated deadline' : ' · renew annual token');
+        const dates = (unknown ? 'Last known · ' : '') + 'Estimated deadline ' + utc(row.deadline);
+        annualDisplay.push({ label, mode: 'annual', flashing, headline, dates });
       }
       if (Number.isFinite(next)) clockTimer = setTimeout(paintWarnings, Math.min(0x7fffffff, Math.ceil(next - now)));
       try {
@@ -225,14 +245,7 @@
           (unknown && alert ? 'Last known · ' : '') + 'Early cutoff ' + utc(early) + ' · Final ' + utc(final) : 'Deadline unknown';
         display.push({ label, flashing: !!alert, headline, dates });
       }
-      for (const [label, row] of annualAlerts) {
-        if (!row.flashing) continue;
-        const unknown = !fresh || !annualRead.has(label);
-        const headline = 'Claude ' + label + (unknown ? ' · annual token status unknown' :
-          now >= row.deadline ? ' · annual token past its estimated deadline' : ' · renew annual token');
-        const dates = (unknown ? 'Last known · ' : '') + 'Estimated deadline ' + utc(row.deadline);
-        display.push({ label, mode: 'annual', flashing: true, headline, dates });
-      }
+      display.push(...annualDisplay);
       if (!fresh && !display.length && !labels.length) {
         display.push({ headline: 'Claude sign-in health unknown', dates: 'Deadline unknown', flashing: false });
       }
@@ -257,6 +270,12 @@
           return row;
         }));
       }
+      // Daily glow changes only style, leaving the action and live-region text in place.
+      display.forEach(({ label, mode, flashing }, i) => {
+        if (mode === 'annual' && !flashing) {
+          warnings.children[i].style.setProperty('--claude-annual-glow', annualGlow.get(label));
+        }
+      });
       paintPanel();
     }
 

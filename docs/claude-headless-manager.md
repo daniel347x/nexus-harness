@@ -199,7 +199,8 @@ the selector or restarts anything.
 **Renew before the early sign-in cutoff.** `oc.sh claude_accounts status --json` and
 `oc.sh usage` show each folder's sign-in window separately from its quota meters.
 The Claude host raises a topmost Windows popup and a notice to the Manager on duty
-or inbox starting two days before the earlier cutoff. `oc.sh managers` and
+or inbox starting three days before the unchanged earlier cutoff. Both app headers
+show the monthly warning in amber. `oc.sh managers` and
 `oc.sh posture` keep showing the warning until the date moves. Follow the
 [renewal steps in Workflowy](https://workflowy.com/#/a1b2c3d4e5f6) ([ap:MKM0TW]):
 
@@ -235,8 +236,10 @@ estimated deadline 365 days later, and an opaque revision. `stored` confirms cap
 not account identity or successful model access. This command does not renew the monthly
 sign-in, change the default for new work, or activate the token for any process.
 
-Starting three days before that estimate, the existing Windows popup and Manager notice
-and both app headers identify the named annual token separately from its monthly sign-in.
+Starting fourteen days before that estimate, the existing Windows popup and Manager notice
+identify the named annual token separately from its monthly sign-in. Both app headers show a
+violet warning whose faint glow grows each day. It flashes in the final 48 hours, or stays
+bright and still with reduced motion. The daily visual steps do not repeat the popup or notice.
 Choose **Renew annual token** on the named header, or use `setup-token LABEL` above.
 Dismissal and monthly renewal do not clear the annual warning.
 

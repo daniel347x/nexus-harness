@@ -35,7 +35,7 @@ PREFERENCE_KEYS = {'hasCompletedOnboarding', 'lastOnboardingVersion', 'installMe
                    'preferredNotifChannel', 'mcpServers'}
 LOGIN_RUNBOOK = 'https://workflowy.com/#/a1b2c3d4e5f6'  # [ap:MKM0TW]
 SIGN_IN_WINDOW = timedelta(days=3)    # Claude 2.1.325 text gives this window, JSON gives its upper bound.
-LOGIN_LEAD = timedelta(days=2)
+LOGIN_LEAD = timedelta(days=3)  # Warning lead, separate from the eligibility cutoff.
 STORED_OAUTH = 'stored_oauth'
 ANNUAL_OAUTH = 'annual_oauth'
 EXPIRY_BASES = {STORED_OAUTH: ('native_time_limit', 'login_ended_time_limit', 'credential_cleared'),
@@ -285,10 +285,10 @@ def known_login_expiry(binding, *, db=None, root=None):
 #   id=opc@claude_login_health,
 #   slice_labels=opc-basic,opc-claude-seats,opc-allocator-agent,
 #   kind=ast,
-#   comment=Projects native sign-in state and its early and late edges. A native clear or a retained terminal expiry applies only to the matching stored login witness, never a replacement or annual credential. Unknown expiry stays nonblocking.,
+#   comment=Projects native sign-in state and its early and late edges. Warns three days before the unchanged earliest cutoff. A native clear or retained expiry applies only to its matching stored login. Unknown expiry stays nonblocking.,
 # ]
 def login_health(account, auth, *, now=None, expiry_lookup=known_login_expiry):
-    """Secret-free projection. An unreadable deadline is not a sign-out or a quota reading."""
+    """Secret-free sign-in state with a three-day warning lead; an unreadable deadline is not a sign-out."""
     date = _expiry(auth.get('loginExpiresAt'))
     logged_in = auth.get('loggedIn')
     logged_in = logged_in if type(logged_in) is bool else None

@@ -15,13 +15,13 @@ from . import accounts, annual_enrollment
 
 WARNING_STATES = ('expiring', 'end_window', 'expired', 'signed_out')
 ANNUAL_KEY_PREFIX = 'annual:'
-ANNUAL_WARNING_LEAD = timedelta(days=3)  # Leave margin beyond two days for recurring observations.
+ANNUAL_WARNING_LEAD = timedelta(days=14)
 CHECK_EVERY = 60  # observation cadence, not a limit on sign-in or any user action
 LAUNCHER = Path(__file__).resolve().parents[1] / 'oc.sh'
 
 
 def annual_warning_at(enrollment):
-    """Use only the existing public estimate and its complete revision witness."""
+    """Start fourteen days before the public estimate when the revision witness is complete."""
     if enrollment.get('phase') not in ('stored', 'expired') or not enrollment.get('revision'):
         return None
     minted = accounts._expiry(enrollment.get('minted_at'))
@@ -35,7 +35,7 @@ def annual_warning_at(enrollment):
 #   id=opc@claude_annual_warning,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=Project a named annual token warning three days before the local estimate. Use only public enrollment metadata and the opaque revision. This is not provider expiry or account qualification.,
+#   comment=Project a named annual token warning fourteen days before the local estimate. Use only public enrollment metadata and the opaque revision. This is not provider expiry or account qualification.,
 # ]
 def annual_warning(label, *, now=None):
     """The host alarm and notice recheck share this projection, independent of monthly auth."""
@@ -131,10 +131,10 @@ def recovery_notice_text(label, key):
 #   id=opc@ClaudeLoginWarnings,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Observe monthly sign-in and estimated annual token deadlines off the host loop. Keep independent delivery markers for each label and source. Only newer named annual evidence can supersede a retained revision. Reuse the topmost popup and Manager on duty route without process or selector effects.,
+#   comment=Observe three-day monthly and fourteen-day estimated annual warnings off the host loop. Keep independent delivery markers by label and source. Only newer named annual evidence supersedes a retained revision. Reuse both delivery channels without process or selector effects.,
 # ]
 class LoginWarnings:
-    """One recurring observer and two existing delivery channels for both deadline sources."""
+    """One recurring observer and two existing delivery channels, independent of the pane's glow."""
 
     def __init__(self, root, *, read=None, show=None, notify=_send_notice):
         self.path = Path(root) / 'login-warnings.json'

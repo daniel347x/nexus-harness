@@ -13,22 +13,35 @@
   const endpoint = '/api/claude/account-renewal';
   const steps = 'https://workflowy.com/#/a1b2c3d4e5f6';
   const authLink = 'https://claude.com/cai/oauth/authorize?code=true&state=browser-fixture';
-  const startAt = Date.parse('2027-05-30T12:30:00Z') / 1000;
+  const startAt = Date.parse('2027-05-29T12:30:00Z') / 1000 - 1;
   const initialEarly = '2027-06-01T12:30:00Z', initialFinal = '2027-06-04T12:30:00Z';
   const healthyEarly = '2027-07-01T15:30:00Z', healthyFinal = '2027-07-04T15:30:00Z';
   const emails = { personal: 'personal@example.test', work: 'work@example.test',
     third: 'selected-third-with-a-long-address@example.test' };
-  const dayMs = 86400000, annualEnd = '2027-06-02T12:30:00Z', laterAnnualEnd = '2028-05-29T12:30:00Z';
+  const dayMs = 86400000, annualEnd = '2027-06-12T12:35:00Z', laterAnnualEnd = '2028-05-29T12:30:00Z';
   function enrollment(deadline, digit) {
     const time = Date.parse(deadline);
     return { phase: 'stored', deadline, minted_at: new Date(time - 365 * dayMs).toISOString(),
-      warn_at: new Date(time - 3 * dayMs).toISOString(), revision: digit.repeat(32) };
+      warn_at: new Date(time - 14 * dayMs).toISOString(), revision: digit.repeat(32) };
   }
-  const selectors = ['[data-claude-login-header]', '.claude-renewal-panel', '[data-login-label="third"]'];
+  const rgb = color => color.match(/[\d.]+/g).slice(0, 3).map(Number);
+  function luminance(color) {
+    const [r, g, b] = rgb(color).map(value => {
+      const c = value / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  function contrast(first, second) {
+    const a = luminance(first), b = luminance(second);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  }
+  const selectors = ['[data-claude-login-header]', '.claude-renewal-panel',
+    '[data-login-label="third"][data-login-mode="monthly"]'];
   for (const [kind, width] of [['desktop', 1280], ['phone', 390], ['phone', 375]]) {
-    const check = (name, value) => {
-      checks.push({ name: `${kind} ${width} px: ${name}`, passed: !!value });
-      if (!value) throw new Error('Assertion: ' + name);
+    const check = (name, value, { fatal = true, detail } = {}) => {
+      checks.push({ name: `${kind} ${width} px: ${name}`, passed: !!value, detail });
+      if (!value && fatal) throw new Error('Assertion: ' + name);
     };
     try {
       const source = await (await fetch(new URL(kind === 'desktop' ? 'index.html' : 'm.html', base))).text();
@@ -39,7 +52,8 @@
       let observed = startAt, selected = 'personal', outcome = 'failed', available = true;
       let changed = false, stale = false, hold = false, release;
       const login = (healthy, signedOut) => ({
-        state: healthy ? 'ready' : signedOut ? 'signed_out' : 'expiring', verified: !signedOut,
+        state: healthy ? 'ready' : signedOut ? 'signed_out' : observed * 1000 >= Date.parse(initialFinal) ? 'expired' :
+          observed * 1000 >= Date.parse(initialEarly) ? 'end_window' : 'expiring', verified: !signedOut,
         window_start_at: healthy ? healthyEarly : initialEarly,
         expires_at: healthy ? healthyFinal : initialFinal, runbook_url: steps,
       });
@@ -103,18 +117,25 @@
       const annualWarning = label => d.querySelector(`[data-login-label="${label}"][data-login-mode="annual"]`);
       const text = () => panel.querySelector('[role="status"]').textContent;
       const flashing = () => warning()?.dataset.flashing === 'true';
+      const reduced = w.matchMedia('(prefers-reduced-motion: reduce)').matches;
       const folded = kind === 'desktop' ? d.getElementById('account-usage') : d.getElementById('m-context');
       const containingBar = kind === 'desktop' ? d.querySelector('.title').parentElement : d.getElementById('m-top');
+      function urgentStyle(element) {
+        const style = w.getComputedStyle(element);
+        return reduced ? style.animationName === 'none' && contrast(style.borderTopColor, style.backgroundColor) >= 3 :
+          style.animationName === 'claude-login-flash';
+      }
       function reachable(element) {
         const r = element.getBoundingClientRect();
         const hit = d.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
         return r.x >= 0 && r.right <= w.innerWidth && r.y >= 0 && r.bottom <= w.innerHeight &&
           r.width > 0 && r.height > 0 && (element === hit || element.contains(hit));
       }
-      check('non-default login flashes in the visible header while Usage or Context is closed',
+      check('non-default sign-in warning is visible three days early with Usage or Context closed',
         header && containingBar.contains(header) && !folded.contains(header) && folded.hidden &&
-        (kind === 'desktop' || d.body.dataset.view === 'chat') && flashing() &&
-        w.getComputedStyle(warning()).animationName === 'claude-login-flash');
+        (kind === 'desktop' || d.body.dataset.view === 'chat') && flashing());
+      check(reduced ? 'reduced motion keeps a bright static monthly warning' : 'standard motion flashes the monthly warning',
+        urgentStyle(warning()));
       check('the label, both UTC dates, and reachable actions fit the actual shell',
         warning().textContent.includes('Claude third') && warning().textContent.includes('2027-06-01 12:30:00 UTC') &&
         warning().textContent.includes('2027-06-04 12:30:00 UTC') && warning().querySelector('a').href === steps &&
@@ -223,18 +244,91 @@
       changed = false;
       annuals.third = enrollment(annualEnd, 'a');
       annuals.work = enrollment(annualEnd, 'b');
-      await controller.refresh(false);
       const yearly = () => annualWarning('third');
       const annualFlashes = () => yearly()?.dataset.flashing === 'true';
-      check('the annual warning flashes separately from sign-in in the real header',
-        !header.hidden && folded.hidden && flashing() && annualFlashes() &&
-        annualWarning('work')?.dataset.flashing === 'true' &&
-        w.getComputedStyle(yearly()).animationName === 'claude-login-flash' &&
+      const edge = Date.parse(annuals.third.warn_at), end = Date.parse(annualEnd);
+      async function at(now) {
+        observed = now / 1000 - 1;
+        await controller.refresh(false);
+      }
+      function glow() {
+        const style = w.getComputedStyle(yearly());
+        return { strength: parseFloat(style.getPropertyValue('--claude-annual-glow')),
+          shadow: style.boxShadow, animation: style.animationName };
+      }
+      function warningSamples(row) {
+        function sample() {
+          const style = w.getComputedStyle(row);
+          const action = w.getComputedStyle(row.querySelector('button'));
+          const stepsStyle = w.getComputedStyle(row.querySelector('a'));
+          return { background: style.backgroundColor, text: style.color, stepsText: stepsStyle.color,
+            actionBackground: action.backgroundColor, actionText: action.color };
+        }
+        const flash = row.getAnimations().find(animation => animation.animationName === 'claude-login-flash');
+        if (!flash) return [sample()];
+        // Sample both faces explicitly, even if the rows are out of phase or the paint clock is virtual.
+        const duration = flash.effect.getTiming().duration;
+        flash.pause();
+        try {
+          return [0.25, 0.75].map(phase => {
+            flash.currentTime = phase * duration;
+            return sample();
+          });
+        } finally {
+          flash.play();
+        }
+      }
+      function checkPalette(stage, final = false) {
+        const monthly = warningSamples(warning()), annual = warningSamples(yearly());
+        const distinctFrames = (samples, flashingNow) =>
+          new Set(samples.map(value => value.background)).size === (!reduced && flashingNow ? 2 : 1);
+        // Leave color-only failures nonfatal so the old palette is measured in every phase.
+        check(`${stage}: computed backgrounds stay distinct amber and violet`, distinctFrames(monthly, true) &&
+          distinctFrames(annual, final) && monthly.every(({ background }) => {
+            const [r, g, b] = rgb(background);
+            return r - g >= 20 && g - b >= 15;
+          }) && annual.every(({ background }) => {
+            const [r, g, b] = rgb(background);
+            return b - r >= 20 && r - g >= 12;
+          }), { fatal: false, detail: { reduced, monthly, annual } });
+        check(`${stage}: warning text and actions have at least 4.5:1 contrast`, [...monthly, ...annual].every(colors =>
+          contrast(colors.text, colors.background) >= 4.5 && contrast(colors.stepsText, colors.background) >= 4.5 &&
+          contrast(colors.actionText, colors.actionBackground) >= 4.5));
+        const signIn = warning().querySelector('button'), token = yearly().querySelector('button');
+        check(`${stage}: named actions and Steps fit both warnings without relying on color`,
+          signIn.textContent === 'Renew third' && token.getAttribute('aria-label') === 'Renew annual token for third' &&
+          [signIn, token].every(reachable) && [warning(), yearly()].every(row => {
+            const link = row.querySelector('a');
+            return row.querySelector('strong').textContent.includes('Claude third') && link.href === steps && reachable(link);
+          }) && d.documentElement.scrollWidth <= w.innerWidth + 1);
+      }
+      await at(edge - 1000);
+      check('one second before the fourteen-day annual window only the monthly warning shows', flashing() && !yearly());
+      await at(edge);
+      let previous = glow();
+      check('at fourteen days the named annual row has a faint static glow, separate from sign-in',
+        !header.hidden && folded.hidden && flashing() && urgentStyle(warning()) &&
+        yearly().dataset.flashing === 'false' && annualWarning('work')?.dataset.flashing === 'false' &&
+        previous.strength > 0 && previous.strength < 0.25 && previous.shadow !== 'none' && previous.animation === 'none' &&
         yearly().textContent.includes('Claude third') &&
-        yearly().textContent.includes('Estimated deadline 2027-06-02 12:30:00 UTC'));
-      check('the named annual action and Steps are reachable while both warnings are visible',
-        yearly().querySelector('a').href === steps && reachable(yearly().querySelector('button')) &&
-        reachable(yearly().querySelector('a')) && d.documentElement.scrollWidth <= w.innerWidth + 1);
+        yearly().textContent.includes('Estimated deadline 2027-06-12 12:35:00 UTC'));
+      checkPalette('annual warning entry');
+      for (const day of [1, 2]) {
+        await at(edge + day * dayMs);
+        const current = glow();
+        check(`annual glow is visibly stronger on consecutive day ${day} without flashing`,
+          current.strength > previous.strength && current.shadow !== previous.shadow && current.animation === 'none' &&
+          !annualFlashes() && flashing());
+        previous = current;
+      }
+      checkPalette('annual glow on day 2');
+      await start();
+      const monthlyOpened = requests.filter(r => r.action === 'start').at(-1);
+      check('the amber warning still opens the named monthly flow while the annual warning is visible',
+        monthlyOpened?.url === endpoint && monthlyOpened.mode === 'monthly' && monthlyOpened.label === 'third' &&
+        !monthlyOpened.emailSent && title() === 'Renew Claude sign-in · third · ' + emails.third &&
+        authorize().textContent === namedLink && !send.disabled && !!yearly());
+      close();
       await start('annual');
       const opened = requests.filter(r => r.action === 'start').at(-1);
       check('the annual warning opens the private flow with the warned account email, not the default email',
@@ -244,8 +338,16 @@
         authorize().textContent === namedLink && authorize().href === authLink && reachable(authorize()) &&
         reachable(input) && !send.disabled);
       close();
-      check('closing the annual flow does not dismiss either warning',
-        panel.hidden && !authorize().hasAttribute('href') && flashing() && annualFlashes());
+      check('closing the early annual flow does not dismiss either warning',
+        panel.hidden && !authorize().hasAttribute('href') && flashing() && !!yearly() && !annualFlashes());
+      await at(end - 2 * dayMs - 1000);
+      check('one second before the last 48 hours the annual row still glows without flashing',
+        yearly().dataset.flashing === 'false' && glow().strength > previous.strength && glow().animation === 'none');
+      await at(end - 2 * dayMs);
+      check(reduced ? 'reduced motion shows a bright static annual warning in the final 48 hours' :
+        'standard motion flashes the annual warning from the final 48 hours',
+        annualFlashes() && urgentStyle(yearly()) && flashing());
+      checkPalette('final 48 hours', true);
       await start('annual');
       outcome = 'stored';
       paste();
@@ -267,7 +369,7 @@
       annuals.third = enrollment(laterAnnualEnd, 'd');
       await controller.refresh(false);
       check('a stale confirmation leaves the annual alert and its last known date visible',
-        annualFlashes() && yearly().textContent.includes('Last known') && yearly().textContent.includes('2027-06-02'));
+        annualFlashes() && yearly().textContent.includes('Last known') && yearly().textContent.includes('2027-06-12'));
       stale = false;
       await controller.refresh(false);
       check('fresh later annual metadata clears just that label without blocking ordinary work',

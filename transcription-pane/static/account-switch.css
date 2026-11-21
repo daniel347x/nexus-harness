@@ -73,20 +73,39 @@
 .claude-login-header { flex: 1 0 100%; min-width: 0; max-width: 100%; }
 .claude-login-header [hidden], .claude-renewal-controls[hidden] { display: none; }
 .claude-login-warnings { display: flex; flex-wrap: wrap; gap: 6px; }
+/* The named text and actions identify the credential; each palette keeps its hue through the flash. */
 .claude-login-warning {
+  --claude-warning-urgent-bg: #593611;
+  --claude-warning-urgent-border: #eab35c;
+  --claude-warning-flash-bg: #784613;
+  --claude-warning-flash-border: #ffcc73;
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 3px 12px;
   max-width: 100%; padding: 4px 8px; border-radius: 8px; border: 2px solid #b3813d;
   background: #352713; color: #fff0cf; overflow-wrap: anywhere;
 }
+.claude-login-warning[data-login-mode="annual"] {
+  --claude-warning-urgent-bg: #482778;
+  --claude-warning-urgent-border: #b18af7;
+  --claude-warning-flash-bg: #5e3791;
+  --claude-warning-flash-border: #e2caff;
+  background-color: #382455; color: #f8eeff;
+}
+.claude-login-warning[data-login-mode="annual"][data-flashing="false"] {
+  border-color: rgba(212, 184, 255, var(--claude-annual-glow));
+  box-shadow: inset 0 0 12px rgba(167, 113, 244, var(--claude-annual-glow));
+}
 .claude-login-warning[data-flashing="true"] {
-  color: #fff0ec; border-color: #ff6b61; background: #67251f;
+  border-color: var(--claude-warning-urgent-border); background-color: var(--claude-warning-urgent-bg);
   animation: claude-login-flash 1.4s step-end infinite;
 }
 @keyframes claude-login-flash {
-  50% { border-color: #ffcc73; background: #8f342a; box-shadow: inset 0 0 0 1px #ffcc73; }
+  50% { border-color: var(--claude-warning-flash-border); background-color: var(--claude-warning-flash-bg);
+    box-shadow: inset 0 0 0 1px var(--claude-warning-flash-border); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .claude-login-warning[data-flashing="true"] { animation: none; border-color: #ffcc73; }
+  .claude-login-warning[data-flashing="true"] {
+    animation: none; border-color: var(--claude-warning-flash-border); background-color: var(--claude-warning-flash-bg);
+  }
 }
 .claude-login-dates { font-size: 13px; }
 .claude-login-actions, .claude-renewal-top, .claude-renewal-form, .claude-renewal-controls {

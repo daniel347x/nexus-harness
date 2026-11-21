@@ -339,10 +339,10 @@ def test_corrupt_record_has_unknown_metadata_and_is_not_read_as_a_token(home):
         assert reading['state'] == 'unknown' and reading['warning'] is None
 
 
-def test_annual_warning_uses_the_existing_store_estimate_and_three_day_margin(home):
+def test_annual_warning_uses_the_existing_store_estimate_and_fourteen_day_lead(home):
     stored = annual._store('third', fixture_token(private_code()))
     deadline = datetime.fromisoformat(stored['deadline'])
-    edge = deadline - timedelta(days=3)
+    edge = deadline - timedelta(days=14)
     for clock, expected in ((edge - timedelta(seconds=1), 'ready'), (edge, 'expiring'),
                             (deadline, 'past_estimate'), (deadline + timedelta(days=1), 'past_estimate')):
         reading = login_warnings.annual_warning('third', now=clock.timestamp())

@@ -55,8 +55,10 @@ test('a late pre-choice status cannot undo the new default ring', async () => {
 });
 
 function element(attrs = {}) {
+  const styles = new Map();
   return {
     attrs: { ...attrs }, textContent: '', title: '', disabled: false, hidden: false, listeners: {}, children: [], className: '',
+    style: { setProperty(name, value) { styles.set(name, String(value)); }, getPropertyValue(name) { return styles.get(name) ?? ''; } },
     getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
     setAttribute(name, value) { this.attrs[name] = String(value); },
     removeAttribute(name) { delete this.attrs[name]; delete this[name]; },
@@ -211,8 +213,8 @@ function boot({ routes, storage = new Map(), body = accounts(), quotaRoute, stat
 }
 
 const EARLY = Date.parse('2027-06-01T12:30:00Z');
-const LEAD = 48 * 60 * 60 * 1000;
 const DAY = 24 * 60 * 60 * 1000;
+const LEAD = 3 * DAY;
 const RUNBOOK = 'https://workflowy.com/#/a1b2c3d4e5f6';
 const AUTH_LINK = 'https://claude.com/cai/oauth/authorize?code=true&state=fixture';
 const date = ms => new Date(ms).toISOString();
@@ -232,7 +234,7 @@ const warningFor = (page, label, mode = 'monthly') =>
   page.ui.header.children[0]?.children.find(row => row.getAttribute('data-login-label') === label &&
     (row.getAttribute('data-login-mode') || 'monthly') === mode);
 
-test('login warning crosses the exact early edge minus 48 hours and only newer named health can clear it', async () => {
+test('login warning crosses the exact early cutoff minus three days and only newer named health can clear it', async () => {
   const clock = { now: EARLY - LEAD - 1 };
   let reply = healthReply(clock.now, { state: 'ready' }), hold;
   const page = boot({ clock, renewalRoute: () => { throw new Error('Unexpected renewal'); },
@@ -281,11 +283,11 @@ test('login warning crosses the exact early edge minus 48 hours and only newer n
   assert.equal(page.ui.header.hidden, true);
 });
 
-test('annual warning has its own exact clock and clears only for a newer named annual revision', async () => {
+test('annual warning grows on the existing clock and clears only for a newer named annual revision', async () => {
   const deadline = EARLY + DAY;
-  const clock = { now: deadline - 3 * DAY - 1 };
+  const clock = { now: deadline - 14 * DAY - 1 };
   const enrollment = (end, digit) => ({ phase: 'stored', minted_at: date(end - 365 * DAY),
-    deadline: date(end), warn_at: date(end - 3 * DAY), revision: digit.repeat(32) });
+    deadline: date(end), warn_at: date(end - 14 * DAY), revision: digit.repeat(32) });
   const annual = enrollment(deadline, '1'), workAnnual = enrollment(deadline, '2');
   let reply = healthReply(clock.now, { state: 'ready', annual, workAnnual });
   const page = boot({ clock, statusRoute: () => typeof reply === 'function' ? reply() : reply,
@@ -295,10 +297,33 @@ test('annual warning has its own exact clock and clears only for a newer named a
   assert.equal(page.ui.header.hidden, true);
   clock.now++;
   await page.fire(1);
-  assert.equal(named()?.getAttribute('data-flashing'), 'true', 'annual alert begins exactly three days early');
+  assert.equal(named()?.getAttribute('data-flashing'), 'false', 'annual glow starts exactly fourteen days early without flashing');
   assert.match(named().outerHTML, /Claude third.*renew annual token.*Estimated deadline 2027-06-02 12:30:00 UTC/);
-  assert.equal(named('work')?.getAttribute('data-flashing'), 'true');
-  assert.ok(warningFor(page, 'third'), 'the same label has a separate monthly row');
+  assert.equal(named('work')?.getAttribute('data-flashing'), 'false');
+  assert.equal(warningFor(page, 'third'), undefined, 'an early annual warning does not start the monthly alert');
+  const glow = () => Number(named().style.getPropertyValue('--claude-annual-glow'));
+  let previous = glow();
+  assert.ok(previous > 0 && previous < 0.25, 'the first glow is faint');
+  function nextWarningDay() {
+    const pending = page.timers.filter(entry => entry?.fn.name === 'paintWarnings');
+    assert.equal(pending.length, 1, 'one existing clock owns the next warning change');
+    assert.equal(pending[0].ms, DAY);
+    clock.now += DAY;
+    pending[0].fn();
+  }
+  const firstRow = named();
+  for (let day = 1; day < 12; day++) {
+    nextWarningDay();
+    assert.equal(named().getAttribute('data-flashing'), 'false');
+    assert.ok(glow() > previous, `day ${day} has a stronger glow`);
+    previous = glow();
+    if (day === 1) assert.equal(named(), firstRow, 'a visual step does not replace the focused action');
+  }
+  assert.equal(warningFor(page, 'third').getAttribute('data-flashing'), 'true', 'monthly urgency stays separate');
+  nextWarningDay();
+  assert.equal(clock.now, deadline - 2 * DAY);
+  assert.equal(named().getAttribute('data-flashing'), 'true', 'the last 48 hours begin with full flashing');
+  assert.equal(named().style.getPropertyValue('--claude-annual-glow'), '');
   assert.equal(page.requests.filter(row => row.url === '/api/claude/accounts').length, 1);
 
   const control = page.api.get(page.ui.root);

@@ -17,7 +17,7 @@ import oc_usage
 LAST = '2026-11-27T06:19:59.777Z'
 END = datetime.fromisoformat(LAST).timestamp()
 EARLY = END - 3 * 86400
-WARN = EARLY - 2 * 86400
+WARN = EARLY - 3 * 86400
 AUTH = {'loggedIn': True, 'authMethod': 'claude.ai', 'apiProvider': 'firstParty',
         'subscriptionType': 'max', 'loginExpiresAt': LAST}
 URL = ('https://claude.com/cai/oauth/authorize?code=true&state=flow-state&'
@@ -86,7 +86,7 @@ def test_status_uses_each_native_folder_and_an_unreadable_one_does_not_mask_the_
 
 @pytest.mark.parametrize(('auth', 'now', 'refused'), [
     (AUTH, EARLY, True), ({**AUTH, 'loggedIn': False}, WARN - 1, True),
-    (AUTH, EARLY - 1, False), ({**AUTH, 'loginExpiresAt': None}, EARLY, False),
+    (AUTH, WARN, False), (AUTH, EARLY - 1, False), ({**AUTH, 'loginExpiresAt': None}, EARLY, False),
 ])
 def test_launch_preflight_refuses_only_known_auth_end(tmp_path, monkeypatch, auth, now, refused):
     class Process:
@@ -172,7 +172,7 @@ def annual_metadata(label, digit, deadline):
 
 def test_annual_delivery_is_per_source_and_only_newer_named_enrollment_clears(tmp_path, monkeypatch):
     shown, sent = [], []
-    deadline = datetime.fromtimestamp(WARN, timezone.utc) + timedelta(days=3)
+    deadline = datetime.fromtimestamp(WARN, timezone.utc) + timedelta(days=14)
     first = annual_metadata('third', '1', deadline)
     source = {'third': first, 'work': annual_metadata('work', '2', deadline)}
     monthly = dict(AUTH)
@@ -201,23 +201,27 @@ def test_annual_delivery_is_per_source_and_only_newer_named_enrollment_clears(tm
     assert set(sent) == {('third', monthly_key), ('third', 'annual:' + '1' * 32), ('work', 'annual:' + '2' * 32)}
     assert markers['third']['key'] == monthly_key
     active = markers['annual:third']
+    assert check(WARN + 86400)['annual:third'] == active
+    final_phase = WARN + 12 * 86400
+    assert check(final_phase)['annual:third'] == active
+    assert len(shown) == len(sent) == 3  # no repeat on a daily step or in the final 48 hours
 
     monthly['loginExpiresAt'] = '2026-12-19T13:44:01.955Z'
     source['work'] = annual_metadata('work', '3', deadline + timedelta(days=362))
     source['third'] = {'label': 'third', 'phase': 'unknown', 'revision': None, 'minted_at': None, 'deadline': None}
-    markers = check(WARN + 1)
+    markers = check(final_phase + 1)
     assert 'third' not in markers and markers['annual:work']['key'] is None
     assert markers['annual:third'] == active
     source['third'] = annual_metadata('third', '1', deadline + timedelta(days=362))
-    assert check(WARN + 2)['annual:third'] == active  # the same revision with contradictory dates
+    assert check(final_phase + 2)['annual:third'] == active  # the same revision with contradictory dates
     source['third'] = first
-    assert check(WARN + 3)['annual:third'] == active  # popup was dismissed; no repeated delivery
+    assert check(final_phase + 3)['annual:third'] == active  # popup was dismissed; no repeated delivery
 
     source['third'] = annual_metadata('third', '4', deadline + timedelta(days=362))
-    renewed = check(WARN + 4)['annual:third']
+    renewed = check(final_phase + 4)['annual:third']
     assert renewed['key'] is None and renewed['revision'] == '4' * 32
     source['third'] = first
-    assert check(WARN + 5)['annual:third'] == renewed  # an older revision cannot rearm after renewal
+    assert check(final_phase + 5)['annual:third'] == renewed  # an older revision cannot rearm after renewal
     assert len(shown) == len(sent) == 3
 
 
