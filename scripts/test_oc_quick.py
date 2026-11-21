@@ -9,7 +9,8 @@ maps empty and map null when omitted; quick_state
 with no support runs or history summary yet; a root promoted in place is no longer quick but keeps its registry and
 Project Maps), the quick ignition (never INIT), main's launch order (fork and fresh start
 the worker before the Conductor, scouted leaves it to the Conductor), the fork boundary (recorded, or derived when the Manager forks itself), the fork worker's restamp, the Board
-row and the leading-JSON reader.
+row and the leading-JSON reader; and the job's SkyView line (read only where the template puts it, resolved before any
+write, seeded as seed.skyview) reaching the boom's orientation frame.
 """
 from __future__ import annotations
 
@@ -1030,3 +1031,240 @@ def test_the_launch_output_keeps_todays_bytes_and_moves_the_inbox_agents_watch_l
     line = ("📥 Inbox-001 watches [ap:ROOT01] (Conductor ses_c1): its stop rides the inbox's next batch to the "
             "Manager; arm no doorbell of your own.")
     assert q.launch_output(f"LAUNCHED · ⚡ x\n  sid: ses_c1\n{line}\n") == ("LAUNCHED · ⚡ x\n  sid: ses_c1", line)
+
+
+# ----------------------------------------------------------------------------- K1: the job's SkyView reaches the seed
+
+def template_job(skyview_line: str) -> str:
+    """The QUICK PROGRAM job template ([ap:XUWU84], *The job*) as a Manager copies it, its SkyView line given."""
+    return ("## Task\nWhat to do; what not to do; when to stop and report instead of widening the job.\n"
+            "Code jobs that run tests: the test plan (what to run; which broad run, if any, to fire and collect\n"
+            "before the push) and TEST CALLING [ap:6D81N6] as a read.\n"
+            f"## Purpose\n{skyview_line}\n"
+            "What Dan wants and what must not be lost: a sentence or two, a to-do handle that carries it,\n"
+            "or (fork) \"as discussed above; this job governs\".\n"
+            "## Materials\n- Project Map [ap:K8FSEV], one line per map where they exist\n"
+            "- Repository /mnt/e/… · source-map folder ‹uuid› (code jobs)\n"
+            "## Known\nWhat is already established: findings, suspects, decisions.\n"
+            "## May change\nFiles, repositories, Workflowy nodes; commit and push or not.\n"
+            "## Bring back\n## Result in this note; a \"🗣️ For the human · ‹what›\" child tagged prog-human: yes | no;\n"
+            "for code, the symbols you added, changed or removed.\n")
+
+
+PLACEHOLDER = "SkyView: [ap:‹SKYVIEW›]   (optional; only when one was written for this job)"
+# A real job's Purpose (ULJ6H5's shape): a blank line, the SkyView with commentary naming other handles, then prose.
+REAL_PURPOSE = ("## Task\nMeasure it.\n\n## Purpose\n\nSkyView: [ap:SKY001] (Dan's words on this job; read it right "
+                "after this job). The broader direction: [ap:OTHER1] and the parallel program's SkyView [ap:OTHER2].\n\n"
+                "Dan wants a picture he can refer back to.\n\n## Known\nSkyView: [ap:KNOWN1] was the old program's.\n")
+
+
+class SkyViewDeclarations(unittest.TestCase):
+    """The job's SkyView line, read only where the template puts it (pure: no Workflowy)."""
+    def handles(self, text):
+        return [d["handle"] for d in oc_quick.skyview_declarations(text)]
+
+    def test_the_template_line_following_purpose_is_the_declaration(self):
+        filled = template_job("SkyView: [ap:SKY001]   (optional; only when one was written for this job)")
+        self.assertEqual(oc_quick.skyview_declarations(filled),
+                         [{"line": 6, "value": "[ap:SKY001]   (optional; only when one was written for this job)",
+                           "handle": "[ap:SKY001]"}])
+        # A blank line before it, commentary after it: only the handle the value opens with; Known is never read.
+        self.assertEqual(self.handles(REAL_PURPOSE), ["[ap:SKY001]"])
+
+    def test_no_line_none_and_the_unfilled_placeholder_name_no_handle(self):
+        self.assertEqual(self.handles(template_job("Dan's purpose, in a sentence.")), [])
+        self.assertEqual(self.handles("Do it"), [])
+        for line in (PLACEHOLDER, "SkyView: none.", "SkyView: none. Dan wants a picture [ap:TODO01] carries.",
+                     "SkyView:", "SkyView: —", "SkyView: 3c3bbfe6-b17d (cut short)"):
+            with self.subTest(line=line):
+                self.assertEqual(self.handles(template_job(line)), [None])
+
+    def test_examples_other_sections_and_the_report_body_are_never_read(self):
+        fenced = "## Purpose\n```text\nSkyView: [ap:FENCED]\n```\nDan's purpose.\n~~~\nSkyView: [ap:TILDE1]\n~~~\n"
+        other = "## Task\nSkyView: [ap:TASK01]\n## Materials\nSkyView: [ap:MATS01]\n## Known\nSkyView: [ap:KNOWN1]\n"
+        report = ("## Purpose\nDan's purpose.\n## Result\nSkyView: [ap:REPORT]\n## Purpose\nSkyView: [ap:AFTER1]\n")
+        indented = "## Purpose\n    SkyView: [ap:INDENT]\n- SkyView: [ap:BULLET]\n"
+        for text in (fenced, other, report, indented):
+            with self.subTest(text=text):
+                self.assertEqual(self.handles(text), [])
+        # The template's own Bring-back line opens with "## Result": nothing after it is read.
+        self.assertEqual(self.handles(template_job("Purpose prose.") + "## Purpose\nSkyView: [ap:LATE01]\n"), [])
+
+    def test_the_header_line_and_purpose_variants_and_handle_forms(self):
+        head = "SkyView: [ap:HEAD01] — read it first and reread it before the decisive changes.\n\n# Dan's problem\nFix it.\n"
+        self.assertEqual(self.handles(head), ["[ap:HEAD01]"])
+        cases = {"**SkyView:** [ap:sky001]": "[ap:sky001]", "Skyview: [ap:SKY001].": "[ap:SKY001]",
+                 "SkyView: `3c3bbfe6`": "3c3bbfe6", "SkyView: 3c3bbfe6-b17d-4257-92b9-056a034a744d.":
+                 "3c3bbfe6-b17d-4257-92b9-056a034a744d"}
+        for line, handle in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(self.handles(f"## Purpose\n{line}\n"), [handle])
+        for heading in ("## Purpose and done", "# 🎯 Purpose", "### purpose"):
+            with self.subTest(heading=heading):
+                self.assertEqual(self.handles(f"{heading}\n\nSkyView: [ap:SKY001]\n"), ["[ap:SKY001]"])
+        self.assertEqual(self.handles("## Purposeful\nSkyView: [ap:SKY001]\n"), [])
+        two = "SkyView: [ap:SKY001]\n## Purpose\nSkyView: [ap:SKY002]\nSkyView: none\n"
+        self.assertEqual(self.handles(two), ["[ap:SKY001]", "[ap:SKY002]", None])
+
+
+class SkyViewLaunch(unittest.TestCase):
+    """main() with the real check() and root note; only Workflowy (node.resolve), sessions and the Conductor stubbed."""
+    UUID_S, UUID_T = "aaaa1111-1111-1111-1111-111111111111", "bbbb2222-2222-2222-2222-222222222222"
+    NAME = "[ap:SKY001] SkyView · Boom-fed prompt author · rev 1 #prog-skyview"
+    SEED_LINE = '    skyview: {handle: "[ap:SKY001]", revision: 1}\n'
+
+    def setUp(self):
+        self.calls = []
+        owner = self
+        nodes = {"[ap:PARENT]": ("parent-uuid", None, "Manager-Session-999"),
+                 "[ap:SKY001]": (self.UUID_S, "[ap:SKY001]", self.NAME), "[ap:sky001]": (self.UUID_S, "[ap:SKY001]", self.NAME),
+                 "aaaa1111": (self.UUID_S, "[ap:SKY001]", self.NAME),
+                 "[ap:SKY002]": (self.UUID_T, "[ap:SKY002]", "[ap:SKY002] SkyView · another program"),
+                 "cccc3333": ("cccc3333-3333-3333-3333-333333333333", "no anchor point available", "A plain page")}
+
+        class FakeWorkflowy:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def call(self, family, verb, params):
+                owner.assertEqual((family, verb), ("node", "resolve"))
+                owner.calls.append(params["node_handle"])
+                if params["node_handle"] not in nodes:
+                    return json.dumps({"success": True, "match_count": 0, "hint": "(no node carries this AP-ID)"})
+                uuid, ap_id, name = nodes[params["node_handle"]]
+                return json.dumps({"success": True, "match_count": 1, "uuid": uuid, "ap_id": ap_id, "name": name})
+
+        p = patch.object(oc_quick, "Workflowy", FakeWorkflowy)
+        p.start()
+        self.addCleanup(p.stop)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def launch(self, job_text, *, dry=False, refused=None):
+        job = Path(self.tmp.name) / "job.md"
+        job.write_text(job_text, encoding="utf-8")
+        argv = ["oc_quick.py", "--parent", "[ap:PARENT]", "--title", "skyview", "--job", str(job), "--route", "fresh",
+                "--authority", AUTH, "--purpose", "Why Dan wants it.", "--no-map", "--row", "RESEARCH.design"]
+        out = io.StringIO()
+        with patch.object(sys, "argv", argv + (["--dry-run"] if dry else [])), \
+             patch.object(oc_quick, "check_runtimes") as runtimes, patch.object(oc_quick, "load_config", return_value={}), \
+             patch.object(oc_quick, "create_home", return_value=("[ap:ROOT01]", "root-uuid", "[ap:JOB001]")) as home, \
+             patch.object(oc_quick, "write_root", return_value=True) as write, \
+             patch.object(oc_seat, "start_quick", return_value="ses_worker") as fresh, \
+             patch.object(oc_quick.subprocess, "run", return_value=argparse.Namespace(
+                 returncode=0, stdout=f"sid: {LaunchOrder.CONDUCTOR}", stderr="")) as conductor, \
+             contextlib.redirect_stdout(out):
+            if refused:
+                with self.assertRaisesRegex(SystemExit, refused):
+                    oc_quick.main()
+                for step in (runtimes, home, write, fresh, conductor):
+                    step.assert_not_called()      # no write-first failure: refused before anything is written
+                return out.getvalue(), None
+            self.assertEqual(oc_quick.main(), 0)
+            if dry:
+                for step in (home, write, fresh, conductor):
+                    step.assert_not_called()
+                return out.getvalue(), out.getvalue()
+            write.assert_called_once()
+            return out.getvalue(), write.call_args.args[1]
+
+    def seed(self, written):
+        return oc_common.registry_from_note(written, history=False)[0]["seed"]
+
+    def test_the_template_skyview_is_resolved_before_writes_and_seeded_as_full_programs_seed_it(self):
+        out, written = self.launch(template_job("SkyView: [ap:SKY001]   (optional; only when one was written for this job)"))
+        self.assertEqual(self.calls, ["[ap:PARENT]", "[ap:SKY001]"])
+        self.assertEqual(self.seed(written)["skyview"], {"handle": "[ap:SKY001]", "revision": 1})
+        self.assertIn("    kind: quick\n" + self.SEED_LINE + '    stage_configuration: {handle: "[ap:ROOT01]"', written)
+        self.assertEqual(oc_view._record_handle(self.seed(written)["skyview"]), "[ap:SKY001]")   # the boom's reader
+        self.assertEqual(oc_view.program_records(written).split(" · ")[0], "records: SkyView [ap:SKY001]")
+        self.assertIn(f"🧭 SkyView [ap:SKY001] recorded in the seed: {self.NAME}", out)
+        # The dry run resolves the same way and prints the same seed line.
+        dry, _ = self.launch(REAL_PURPOSE, dry=True)
+        self.assertIn(self.SEED_LINE, dry)
+        self.assertIn("DRY RUN — nothing written", dry)
+
+    def test_aliases_of_one_node_collapse_and_record_its_ap_id_else_its_uuid(self):
+        _, written = self.launch("SkyView: aaaa1111 — read it first\n\n## Purpose\nSkyView: [ap:sky001]\n")
+        self.assertEqual(self.seed(written)["skyview"]["handle"], "[ap:SKY001]")
+        _, written = self.launch("## Purpose\nSkyView: cccc3333\n")
+        self.assertEqual(self.seed(written)["skyview"]["handle"], "cccc3333-3333-3333-3333-333333333333")
+        self.assertEqual(oc_view._record_handle(self.seed(written)["skyview"]), "cccc3333")
+
+    def test_a_job_with_no_skyview_writes_todays_root_note(self):
+        for text in ("## Task\nthree rows instead of two\n", template_job("Dan's purpose, in a sentence.")):
+            with self.subTest(text=text[:20]):
+                self.calls.clear()
+                out, written = self.launch(text)
+                self.assertEqual(self.calls, ["[ap:PARENT]"])     # nothing extra resolved
+                self.assertNotIn("skyview", written)
+                self.assertNotIn("skyview", self.seed(written))
+                self.assertNotIn("🧭", out)
+        # The only bytes a SkyView adds are its one seed line.
+        self.assertEqual(note(skyview="[ap:SKY001]").replace(self.SEED_LINE, ""), note())
+        self.assertEqual(note(skyview=None), note())
+
+    def test_a_placeholder_or_none_launches_as_before_and_says_so(self):
+        for line, shown in ((PLACEHOLDER, "[ap:‹SKYVIEW›]"), ("SkyView: none.", "none."), ("SkyView:", "empty")):
+            with self.subTest(line=line):
+                self.calls.clear()
+                out, written = self.launch(template_job(line))
+                self.assertEqual(self.calls, ["[ap:PARENT]"])
+                self.assertNotIn("skyview", written)
+                self.assertIn("🧭 no SkyView recorded: the job's SkyView: line (line 6) names no handle (", out)
+                self.assertIn(shown, out)
+        # A line naming a handle outranks one naming none.
+        _, written = self.launch("SkyView: none\n## Purpose\nSkyView: [ap:SKY001]\n")
+        self.assertEqual(self.seed(written)["skyview"]["handle"], "[ap:SKY001]")
+
+    def test_an_unknown_skyview_or_two_different_ones_are_refused_before_any_write(self):
+        self.launch(template_job("SkyView: [ap:TYPO99]"), refused=r"❌ the job's SkyView \(line 6\): \[ap:TYPO99\] "
+                                                                 r"does not resolve .*: nothing written")
+        self.launch(template_job("SkyView: [ap:TYPO99]"), dry=True, refused="does not resolve")
+        self.launch("SkyView: [ap:SKY001]\n\n## Purpose\nSkyView: [ap:SKY002]\n",
+                    refused=r"❌ the job names 2 different SkyViews \(\[ap:SKY001\], \[ap:SKY002\]\); keep one "
+                            r"SkyView: line .*: nothing written")
+
+
+def story_row(number, core, title, note="", *, parent=1, tags=()):
+    """An inventory row as the boom's fixtures build them (test_oc_view_story.node)."""
+    import uuid
+    now = 1_794_000_000
+    return {"id": str(uuid.UUID(int=number)), "name": f"[ap:{core}] {title}" + "".join(" #" + tag for tag in tags),
+            "parent_id": str(uuid.UUID(int=parent)) if parent is not None else None, "note": note,
+            "created_at": now - 5000, "modified_at": now - 1000, "completed": False}
+
+
+def test_the_launchers_root_note_puts_the_jobs_skyview_in_the_booms_frame():
+    """The existing consumer, unchanged: oc_view_story.select_sources reads seed.skyview into the orientation frame
+    every reader gets first. Before K1 the same SkyView, a root child only the job names, was soft history (priority 2,
+    'unlinked historical orientation') that the selection target can drop, and an outside one was never read."""
+    import oc_view_story as S
+    job = template_job("SkyView: [ap:SKY001]   (optional; only when one was written for this job)")
+
+    def rows(skyview):
+        return [story_row(1, "ROOT01", "⚡ QUICK PROGRAM · boom-fed", note(map_handles=[], skyview=skyview), parent=None,
+                          tags=["prog-root"]),
+                story_row(2, "JOB001", "⚡ QUICK · boom-fed", job, tags=["prog-result"]),
+                story_row(3, "SKY001", "SkyView · boom-fed · rev 1", "SKYVIEW BODY: Dan's purpose, in his words.",
+                          tags=["prog-skyview"])]
+
+    seeded, before = rows("[ap:SKY001]"), rows(None)
+    after = S.select_sources(seeded, {})
+    sky = [item for item in after["items"] if item["id"] == seeded[2]["id"]]
+    assert [(item["class"], item["section"]) for item in sky] == [("skyview", "orientation")]
+    assert "SKYVIEW BODY" in after["orientation"]
+    assert seeded[2]["id"] in [source["id"] for source in after["purposeSources"]]
+    interface = oc_common.registry_from_note(seeded[0]["note"], history=False)[0]
+    assert "[ap:SKY001]" in S._required_references(seeded, interface)   # read even when it lives outside the root
+
+    old = S.select_sources(before, {})
+    soft = [item for item in old["inventory"] if item["id"] == before[2]["id"]]
+    assert [(item["class"], item["section"], item["attribution"]) for item in soft] == \
+        [("skyview", "history", "unlinked historical orientation")]
+    assert "SKYVIEW BODY" not in old["orientation"]
+    assert "[ap:SKY001]" not in S._required_references(before, oc_common.registry_from_note(before[0]["note"],
+                                                                                              history=False)[0])

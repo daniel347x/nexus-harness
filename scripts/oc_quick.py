@@ -17,7 +17,9 @@ an omitted worker speed still uses the launcher's Fast fallback, not a policy ch
 Everything is checked before the first write:
   checks   --row is a codebook row (refused, with every option, when missing or unknown; `oc.sh stamp --rows`) ·
            the job file is non-empty · the route · --fork-from on the fork route · the worker's agent file · the parent,
-            and every supplied Project Map resolve · Purpose/Owed pass the card limits · on the fork route the Manager session exists and the fork
+            and every supplied Project Map resolve · the job's SkyView: line (optional; under ## Purpose, or above the
+           job's first heading), when it names a handle, resolves to one node: none or a placeholder records no SkyView,
+           an unknown handle or two different SkyViews are refused · Purpose/Owed pass the card limits · on the fork route the Manager session exists and the fork
            boundary is found: the first message after its latest user message (or --before), so the fork holds Dan's
            request and none of the turn in progress. --map is repeatable, accepts several values or comma lists,
            and collapses duplicate nodes. Omitted maps are inferred from repositories named in the job, using
@@ -39,7 +41,8 @@ Then, in order:
      (oc_seat.start_quick_fork / start_quick). A failed start is recorded in quick_state and left to the Conductor.
      The scouted route starts no worker here: the Conductor prepares the first primary prompt, with any useful
      support, then starts it;
-  4. the root note: program_interface (seed accepted, first step: prepare and run the bounded job with its useful
+  4. the root note: program_interface (seed accepted, with the job's SkyView as seed.skyview when it names one, the
+     field the boom's orientation frame reads; first step: prepare and run the bounded job with its useful
      support; registry row 001 reserved for oc_launch to adopt), policy (this program's StageConfiguration instance,
      profile quick; `row` the job's codebook row, which the Conductor passes to the workers it starts) and quick_state
      (running with its worker, or seeded; no support runs or history summary yet);
@@ -130,17 +133,20 @@ def yq(value) -> str:
 #   role=root_note_text,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Creates the quick root with one live reservation and an unbound registry-archive pointer; oc_launch binds model and variant and registry close moves stopped rows. Policy maps, the job row and quick_state retain their existing meanings.,
+#   comment=Creates the quick root with one live reservation and an unbound registry-archive pointer; oc_launch binds model and variant and registry close moves stopped rows. The seed carries the job's SkyView as seed.skyview ({handle, revision: 1}, the Program Interface's field, which the boom's frame reads) only when the job names one; without one the note is unchanged. Policy maps, the job row and quick_state retain their existing meanings.,
 # ]
 def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles: list[str], worker: str,
                    fork_from: str | None, before: str | None, continuations: int, authority: str, state: str,
-                   worker_sid: str | None, record: str | None, now: str, day: str, row: str | None = None) -> str:
+                   worker_sid: str | None, record: str | None, now: str, day: str, row: str | None = None,
+                   skyview: str | None = None) -> str:
     """The initial live-only root; the archive pointer is bound on its first close.
     program_interface and policy sit in separate fences: oc_launch edits the first
     (registry), the Conductor the second (quick_state). quick_state starts with no support runs (`support: []`) and no
     history summary (`history_summary: null`); the Conductor fills both as it supplies support. policy.maps is the full
     ordered map list; policy.map keeps its first entry (or null) for scalar-reader compatibility. policy.row (when
-    given) is the job's codebook row, the --row the Conductor passes on."""
+    given) is the job's codebook row, the --row the Conductor passes on. skyview (when given) is the job's resolved
+    SkyView (resolve_skyview), written as a seeded program's is (`skyview: {handle: "[ap:…]", revision: 1}`), the one
+    SkyView the boom's orientation frame reads (oc_view_story.select_sources); with none, no seed line is written."""
     fork = f"{{session: {yq(fork_from)}, before: {yq(before)}}}" if fork_from else "null"
     workers = f"[{yq(worker_sid)}]" if worker_sid else "[]"
     return (
@@ -153,7 +159,8 @@ def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles:
         "  seed:\n"
         "    state: accepted\n"
         "    kind: quick\n"
-        f"    stage_configuration: {{handle: {yq(root)}, revision: 1}}\n"
+        + (f"    skyview: {{handle: {yq(skyview)}, revision: 1}}\n" if skyview else "")
+        + f"    stage_configuration: {{handle: {yq(root)}, revision: 1}}\n"
         f"    authorization: {{by: \"Dan\", record: {yq(authority)}, first_step: \"prepare and run the bounded job with its useful support\"}}\n"
         "    acceptance_record: \"quick profile: accepted at launch on the authority above\"\n"
         "  seal: null\n"
@@ -214,6 +221,45 @@ def as_ap(value) -> str | None:
 
 def reply_ap(j: dict) -> str | None:
     return as_ap(j.get("ap_id") or (j.get("detail") or {}).get("ap_id"))
+
+
+# The job template's SkyView line ([ap:XUWU84]: `SkyView: [ap:‹SKYVIEW›]` under ## Purpose). Its value opens with one
+# handle: an AP-ID, a UUID or its 8-hex segment; the rest of the line is commentary. A fence (oc_socket_wait's rule)
+# holds examples; the first Result or PARTIAL heading (oc_view_story.RESULT: where the boom's assignment ends) is the
+# report body. Neither is ever read for a declaration.
+SKYVIEW_LINE = re.compile(r"^(?:\*\*|__)?SkyView[ \t]*:(?:\*\*|__)?[ \t]*(.*?)[ \t]*$", re.I)
+SKYVIEW_HANDLE = re.compile(r"\[ap:[A-Za-z0-9]+\]|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\w-])|[0-9a-f]{8}(?![\w-])",
+                            re.I)
+_FENCE = re.compile(r"^[ \t]*(```|~~~)")
+_HEADING = re.compile(r"^#{1,6}[ \t]+(.*?)[ \t#]*$")
+_RESULT = re.compile(r"^#{1,3}\s+(?:Result|PARTIAL)\b", re.I)
+
+
+def skyview_declarations(job_text: str) -> list[dict]:
+    """The job's `SkyView:` lines where the template puts one → [{line, value, handle}] in order; handle is None when
+    the value names none (the template's placeholder, `none`, other words).
+
+    A declaration is a line opening `SkyView:` in the job's Purpose section (a heading whose first word is Purpose:
+    the template's `## Purpose`) or above the job's first heading (a socket's header line); a SkyView line anywhere
+    else, inside a fence, or after the first Result or PARTIAL heading is not one."""
+    found, section, fenced = [], "head", False
+    for number, line in enumerate((job_text or "").splitlines(), 1):
+        if _FENCE.match(line):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        if _RESULT.match(line):
+            break
+        heading = _HEADING.match(line)
+        if heading:
+            section = "purpose" if re.match(r"purpose\b", re.sub(r"^[\W_]+", "", heading.group(1)), re.I) else "other"
+            continue
+        m = SKYVIEW_LINE.match(line) if section in ("head", "purpose") else None
+        if m:
+            handle = SKYVIEW_HANDLE.match(m.group(1).lstrip("*_` "))
+            found.append({"line": number, "value": m.group(1), "handle": handle.group(0) if handle else None})
+    return found
 
 
 # @beacon[
@@ -316,8 +362,44 @@ async def resolve(wf: Workflowy, handle: str, what: str) -> dict:
     return j
 
 
+# @beacon[
+#   id=oc-quick@resolve_skyview,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The job's optional SkyView line (template ## Purpose, or above the first heading; never a fenced example or the report body) resolved before any write into the one handle root_note_text seeds as seed.skyview, the boom frame's SkyView: no line is silent, a value naming no handle records none with one line, an unknown handle or two different SkyViews refuse with nothing written, repeats collapse by node.,
+# ]
+async def resolve_skyview(wf: Workflowy, job_text: str) -> str | None:
+    """The job's one SkyView before any write → its AP-ID (else its UUID), or None when the job names none.
+
+    The declarations are skyview_declarations'. No SkyView line: None, silently (the launch is as before). Lines that
+    name no handle (the template's placeholder, `none`): None, with one line saying so. Every named handle resolves
+    as --map's do (one that does not refuses: nothing written); handles naming one node collapse, two different
+    nodes refuse (the boom's frame reads one SkyView). A line naming a handle outranks one naming none."""
+    declared = skyview_declarations(job_text)
+    named = [d for d in declared if d["handle"]]
+    if not named:
+        if declared:
+            value = declared[0]["value"]
+            print(f"🧭 no SkyView recorded: the job's SkyView: line (line {declared[0]['line']}) names no handle "
+                  f"({value[:80] + ('…' if len(value) > 80 else '') if value else 'empty'})", flush=True)
+        return None
+    found: dict[str, tuple[str, str]] = {}
+    for d in named:
+        j = await resolve(wf, d["handle"], f"the job's SkyView (line {d['line']}):")
+        if j["uuid"] not in found:
+            ap = str(j.get("ap_id") or "")
+            found[j["uuid"]] = (ap if ap_core(ap) else j["uuid"], str(j.get("name") or ""))
+    if len(found) > 1:
+        raise SystemExit(f"❌ the job names {len(found)} different SkyViews ({', '.join(h for h, _ in found.values())}); "
+                         "keep one SkyView: line (the boom's frame reads one): nothing written")
+    handle, name = next(iter(found.values()))
+    print(f"🧭 SkyView {handle} recorded in the seed: {name[:100] + ('…' if len(name) > 100 else '')}", flush=True)
+    return handle
+
+
 async def check(a, job_text: str) -> dict:
-    """Before writes: resolve supplied handles, or infer maps from the job unless --no-map; keep map order and AP-IDs."""
+    """Before writes: resolve supplied handles and the job's SkyView, or infer maps from the job unless --no-map;
+    keep map order and AP-IDs."""
     async with Workflowy() as wf:
         parent = await resolve(wf, a.parent, "--parent")
         maps, seen = [], set()
@@ -327,9 +409,10 @@ async def check(a, job_text: str) -> dict:
                 ap = str(mp.get("ap_id") or "")
                 maps.append(ap if ap_core(ap) else mp["uuid"])
                 seen.add(mp["uuid"])
+        skyview = await resolve_skyview(wf, job_text)
         if not a.map and not a.no_map:
             maps = await oc_seat.infer_maps(job_text, wf=wf)
-    return {"parent": parent, "maps": maps}
+    return {"parent": parent, "maps": maps, "skyview": skyview}
 
 
 async def create_home(a, job_text: str) -> tuple[str, str, str]:
@@ -372,7 +455,7 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch a quick program with existing row Purpose/runtime checks and Opus-first Conductor default; preflight immediate Kimi starts before writes, then use the shared seat/Conductor start gates and preserve their exit 10. Scouted workers wait for their actual start gate; posture remains warning-only and suggests non-Kimi Conductor alternatives. Retain root/card/job ordering fork inheritance and the single final wake line, which is the inbox agent's watch line while it covers (oc_launch registered the program with its bell).,
+#   comment=Launch a quick program with existing row Purpose/runtime checks and Opus-first Conductor default; the job's SkyView, resolved with the other handles before any write, reaches the root note's seed. Preflight immediate Kimi starts before writes, then use the shared seat/Conductor start gates and preserve their exit 10. Scouted workers wait for their actual start gate; posture remains warning-only and suggests non-Kimi Conductor alternatives. Retain root/card/job ordering fork inheritance and the single final wake line, which is the inbox agent's watch line while it covers (oc_launch registered the program with its bell).,
 # ]
 def main() -> int:
     """Launch one quick program with a Purpose card and birth star, never a Board row.
@@ -478,6 +561,7 @@ def main() -> int:
     found = asyncio.run(check(a, job_text))
     parent = found["parent"]["uuid"]
     map_handles = found["maps"]
+    skyview = found.get("skyview")
 
     check_runtimes(a.worker, a.model, a.variant, dry_run=a.dry_run)
 
@@ -518,7 +602,7 @@ def main() -> int:
                              worker=a.worker, fork_from=fork_from, before=before, continuations=a.continuations,
                              authority=a.authority, state="running" if a.route != "scouted" else "seeded",
                              worker_sid="ses_‹worker›" if a.route != "scouted" else None, record=None, now=now, day=day,
-                             row=a.row))
+                             row=a.row, skyview=skyview))
         print("DRY RUN — nothing written, no session created.")
         print(RULE)
         return 0
@@ -550,7 +634,8 @@ def main() -> int:
     # ---- 4. the root note (the card tracks the program; no Board row)
     note = root_note_text(root=root, job=job, parent=parent, route=a.route, map_handles=map_handles, worker=a.worker,
                           fork_from=fork_from, before=before, continuations=a.continuations, authority=a.authority,
-                          state=state, worker_sid=worker_sid, record=record, now=now, day=day, row=a.row)
+                          state=state, worker_sid=worker_sid, record=record, now=now, day=day, row=a.row,
+                          skyview=skyview)
     asyncio.run(write_root(root, note))
     if worker_limit:
         print(f"QUICK PROGRAM SEEDED · {root} · {job}: Kimi worker refused; no Conductor started.")
