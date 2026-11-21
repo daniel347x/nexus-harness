@@ -1013,12 +1013,13 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   (Dan's standing permission; logged `ruled`). Any other `--rules` from it is refused.
 - **The batch:** `tick` (in the inbox's background shell) sends one `📦 Batch B0007` to the current primary once the
   primary's turn is closed (urgent: at once), 15 minutes after the window opened (an hour while `oc.sh posture` reads
-  Claude hot). The primary answers in its own chat, one line per item: `B0007.N → [ap:PROG]: …`, with
+  Claude hot). The primary answers in its own chat, one line per item: `B0007.N → [ap:TARGET]: …`, with
   `(rules, under [ap:X])` or `(Dan rules)` after the handle for a ruling, `B0007.N (noted)`, or `B0007 (hold)`. The
   tick reads that reply from the primary's conversation and sends each line verbatim under the primary's own label,
   naming the inbox in the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)`. Only those lines are sent;
-  a reply without one is asked about once, never guessed; unanswered items ride the next batch. `collect BATCH`
-  re-attaches to a batch still out.
+  a reply without one is asked about once, never guessed; unanswered items ride the next batch. Use the program
+  root or the standing agent's current page. A current allocator notice includes its reply page; a steer to
+  that page wakes its session even when idle. `collect BATCH` re-attaches to a batch still out.
 - **Doorbells:** while it covers or is starting, every Conductor start (`oc.sh launch`, `oc.sh quick`, a forklift's,
   a self-resume) registers its program with the inbox, printed in place of the wake line; by hand,
   `watch (SESSION | "[ap:PROG]") [--program "[ap:P]"]` (exit 3 when it does not cover: arm your own), `unwatch`,
@@ -1033,7 +1034,8 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   final message never rings twice. Watches move with `--successor-of`. `status` adds `watching` and `bell`
   (live · down); `Inbox:` ends `watching N, bell …`. A finish never wakes the primary on its own: it rides a batch.
 - **History:** `log [--since 24h] [--json]`, and after each batch the day's history as `📜 Inbox log · YYYY-MM-DD`
-  under the inbox's session page (readable in the Manager App's 📄 View). `queue` lists the open items. Doorbell
+  under the inbox's session page (readable in the Manager App's 📄 View). Failed relays show why.
+  `queue` lists the open items. Doorbell
   events: `watch`, `unwatch`, `rang`, `rewatch`, `handover`, `merged`.
 - **The hourly check-in:** while no `#mgr-watch` page is open the inbox is the watch (*Watch coverage*, above): the
   bare `oc.sh view`, `-v --since 1h --no-summary` only for a candidate, quota (`oc.sh usage`) unless the allocator
