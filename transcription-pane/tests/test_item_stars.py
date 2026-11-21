@@ -976,5 +976,114 @@ class U18ItemKind(unittest.TestCase):
         self.assertNotEqual(hashlib.sha256(path.read_bytes()).hexdigest(), recorded)
 
 
+class Wo1FirstBody(Store):
+    """WO-1: a damaged-index ☆ press must not destroy an existing saved body.
+
+    The two cases are split so each fails on its own before the fix. Together they pin
+    end-state items 1, 2 and 4. The healthy case is the item-5 guard and passes before the fix.
+    """
+
+    FIRST_SHA = '752feef7940869f23bf1713dc8fb7871c2df44d0a32f44c4996788ddd5b9f54a'
+    NEWER_SHA = '172cb4b4712da12c2650635394d40bd3fe9460387a97ad74737dea5bc299f5c8'
+
+    def _fresh(self, name):
+        root = self.root / name
+        return ItemStars(root / 'library' / 'item-favorites', root / 'state' / 'item-favorites.lock',
+                         clock=lambda: next(self.clock))
+
+    def _seed_retained(self, store):
+        entry, how = store.star(self.key, self.capture('exact words'))
+        self.assertEqual(how, 'captured')
+        path = store.bodies / entry['body']['file']
+        first = path.read_bytes()
+        self.assertEqual(path.name, hashlib.sha256(self.key.encode('utf-8')).hexdigest() + '.json')
+        self.assertEqual(len(first), 106)
+        self.assertEqual(hashlib.sha256(first).hexdigest(), self.FIRST_SHA)
+        self.assertEqual(first, json.dumps(
+            {'schemaVersion': 1, 'key': self.key, 'kind': 'message', 'text': 'exact words'},
+            ensure_ascii=False, separators=(',', ':')).encode())
+        self.assertTrue(store.unstar(self.key))
+        self.assertEqual(store.get(self.key)[1], 'retained')
+        return path, first, store.index_path.read_bytes()
+
+    def _damage(self, store, retained):
+        damaged = retained + b'\n{broken'
+        store.index_path.write_bytes(damaged)
+        store._stamp = None
+        return damaged
+
+    def test_wo1_damaged_index_capture_keeps_and_restores_the_first_body(self):
+        store = self._fresh('overwrite')
+        path, first, retained = self._seed_retained(store)
+        damaged = self._damage(store, retained)
+        entry, how = store.star(self.key, self.capture('newer live words'))
+        self.assertEqual(how, 'captured')
+        self.assertEqual(set(store.all()), {self.key})
+        self.assertEqual(entry['body']['sha256'], self.NEWER_SHA)
+        self.assertEqual(entry['body']['bytes'], 111)
+        copies = list(store.bodies.glob(path.name + '.unreadable-*'))
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies[0].read_bytes(), first)
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), self.NEWER_SHA)
+        self.assertIn(damaged, [p.read_bytes() for p in store.folder.glob('index.json.unreadable-*')])
+        self.assertIn(self.key, json.loads(store.index_path.read_text(encoding='utf-8'))['stars'])
+        store.index_path.write_bytes(retained)
+        store._stamp = None
+        self.assertEqual(store.body(self.key)['text'], 'exact words')
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), self.FIRST_SHA)
+        self.assertTrue(any(hashlib.sha256(p.read_bytes()).hexdigest() == self.FIRST_SHA
+                            for p in store.bodies.glob(path.name + '.unreadable-*')))
+
+    def test_wo1_failed_body_copy_leaves_the_first_body_and_index(self):
+        import item_stars
+        store = self._fresh('failed-copy')
+        path, first, retained = self._seed_retained(store)
+        damaged = self._damage(store, retained)
+        real = item_stars.mark_files.preserve_unreadable
+
+        def wrapped(target):
+            if Path(target).parent == store.bodies:
+                raise OSError('body preservation failed')
+            return real(target)
+
+        with patch('item_stars.mark_files.preserve_unreadable', wrapped):
+            with self.assertRaises(OSError):
+                store.star(self.key, self.capture('newer live words'))
+        self.assertEqual(path.read_bytes(), first)
+        self.assertEqual(len(path.read_bytes()), 106)
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), self.FIRST_SHA)
+        self.assertEqual(store.index_path.read_bytes(), damaged)
+        self.assertEqual(list(store.bodies.glob(path.name + '.unreadable-*')), [])
+        # _change still copies the damaged index before the body step. That copy is not a publication.
+        self.assertIn(damaged, [p.read_bytes() for p in store.folder.glob('index.json.unreadable-*')])
+
+    def test_wo1_healthy_presses_and_same_bytes_copy_nothing(self):
+        entry, how = self.store.star(self.key, self.capture('exact words'))
+        self.assertEqual(how, 'captured')
+        self.assertEqual(self.captures, 1)
+        self.assertEqual(list(self.store.bodies.glob('*.unreadable-*')), [])
+        again, how = self.store.star(self.key, self.capture('changed'))
+        self.assertEqual((how, again), ('existing', entry))
+        self.assertEqual(self.captures, 1)
+        self.assertEqual(list(self.store.bodies.glob('*.unreadable-*')), [])
+        self.assertTrue(self.store.unstar(self.key))
+
+        def refused():
+            raise AssertionError('capture ran on a retained key')
+
+        restored, how = self.store.star(self.key, refused)
+        self.assertEqual(how, 'restored')
+        self.assertEqual(self.captures, 1)
+        self.assertEqual(list(self.store.bodies.glob('*.unreadable-*')), [])
+        store = self._fresh('same-bytes')
+        path, first, retained = self._seed_retained(store)
+        self._damage(store, retained)
+        entry, how = store.star(self.key, self.capture('exact words'))
+        self.assertEqual(how, 'captured')
+        self.assertEqual(path.read_bytes(), first)
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), self.FIRST_SHA)
+        self.assertEqual(list(store.bodies.glob(path.name + '.unreadable-*')), [])
+
+
 if __name__ == '__main__':
     unittest.main()
