@@ -268,6 +268,8 @@
       E.configure({sheet:false});localStorage.clear();context=()=>json(200,ctx);
       const M2=typeof NOTE_WRITER_BLOCK_MARK==='string'?NOTE_WRITER_BLOCK_MARK:'<<<NOTE-BLOCK>>>';
       const landed=[],captures=[],afterSaves=[],toasts=()=>[...document.querySelectorAll('.opc-note-toast')],clearToasts=()=>toasts().forEach(t=>t.remove());
+      // Dan, 2026-11-21: an outcome away from the window goes to the host's status line (captured here), never a floating toast.
+      const said=[];E.configure({notify:(text,error)=>said.push({text,error})});const lastSaid=()=>said.at(-1)?.text||'';
       const saverFor=key=>(text,capture)=>{landed.push({key,text});captures.push({key,text,base:capture?.base,operationId:capture?.operationId,retry:capture?.retry===true});return Promise.resolve(true);};
       const openKeyed=(key,text='',extra={})=>{localStorage.removeItem('opc_note_draft_v1:'+key);
         return E.open({title:'📝 Note · 💬 Answer',subtitle:'This conversation',text,key,context:{item:key},save:saverFor(key),afterSave:()=>afterSaves.push(key),...extra});};
@@ -295,9 +297,9 @@
         fullReq.user.includes('<existing-note>\nmy own hint\n</existing-note>')&&!fullReq.system.includes('THIS TIME: SHORT SUMMARIES')&&
         fullReq.model==='claude-opus-5-5'&&fullReq.effort==='medium');
       const sameNote=E.open({title:'📝 Note · 💬 Answer',subtitle:'This conversation',text:'',key:itemKey,context:{item:itemKey},save:saverFor(itemKey)});
-      check('…the same note does not open while it is being written and saved: a note over the page says so, its text still on this device',
-        sameNote===false&&!editor()&&toasts().length===1&&toasts()[0].dataset.error==='false'&&
-        /📝 Note · 💬 Answer \(This conversation\) is still being written or refined and saved in the background \(RA&S\); open it again once it has saved\./.test(toasts()[0].textContent)&&
+      check('…the same note does not open while it is being written and saved: the host status line says so, its text still on this device',
+        sameNote===false&&!editor()&&!toasts().length&&said.at(-1)?.error===false&&
+        /📝 Note · 💬 Answer \(This conversation\) is still being written or refined and saved in the background \(RA&S\); open it again once it has saved\./.test(said.at(-1)?.text || '')&&
         recordText(itemKey,'my own hint')?.text==='my own hint');
       clearToasts();
       reply(M2+'\nFirst block.\n'+M2+'\nSecond block.');await sleep(20);
@@ -316,14 +318,14 @@
       reply(M2+'\nOnly block.');await sleep(20);
       check('…one block alone becomes the note as it is, with no --- added',JSON.stringify(landed.at(-1))==='{"key":"'+shortKey+'","text":"Only block."}'&&E.status(shortKey)==='done');
       // A failed writer call: the host status line says it, nothing saved, the text kept on this device (Dan, 2026-11-21: no floating toast).
-      clearToasts();openKeyed(failKey,'saved before');type('kept words');
+      const failKey='item:opencode:ses_w1@msg_ras_fail';clearToasts();openKeyed(failKey,'saved before');type('kept words');
       const beforeFail=writes.length,landedBefore=landed.length;rasWrite('full');await writesReach(beforeFail+1);
       reply(null,500,{schemaVersion:1,error:'boom'});await sleep(30);
       check('a failed writer call: nothing is saved, the host status line names the note, the row marked failed, and the text stays on this device '+(lastSaid()||''),
         landed.length===landedBefore&&!toasts().length&&said.at(-1)?.error===true&&E.status(failKey)==='failed'&&
         /Refine failed: Claude couldn’t write the note: boom\. Nothing was saved; your text is kept on this device\./.test(lastSaid())&&
         !E.pending().length&&recordText(failKey,'kept words')?.text==='kept words');
-      E.open({title:'📝 Note · 💬 Answer',subtitle:'This conversation',key:failKey,context:{item:failKey},save:saverFor(failKey)});
+      E.open({title:'📝 Note · 💬 Answer',subtitle:'This conversation',text:'saved before',key:failKey,context:{item:failKey},save:saverFor(failKey)});
       check('…opening the note again brings it back with its text offered back from this device (the failed mark cleared)',!!editor()&&E.status(failKey)===''&&box().value==='kept words'&&!toasts().length&&
         /Unsaved text from .* on this device · Cancel drops it\./.test($('.opc-note-restored')?.textContent||''));
       tap($('.opc-note-cancel'));clearToasts();

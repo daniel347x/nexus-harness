@@ -185,7 +185,7 @@
       await until(()=>mark(message)==='failed'&&/Refine failed: HTTP 529/.test(statusText()),'red row and status line');await sleep(10);
       // Dan, 2026-11-21: no floating toast — the failure keeps a red outline on the note's row and says why on the page's
       // own status surface (the phone's Status node, the sessions frame's line under the list).
-      const failed=mark(message)==='failed'&&!ed.querySelector('.opc-note-toast')&&/Refine & Save stopped/.test(statusText())&&!!ed.querySelector('[data-note-pending="failed"]');
+      const failed=mark(message)==='failed'&&!ed.querySelector('.opc-note-toast')&&!d.querySelector('.opc-note-toast')&&/Refine & Save stopped/.test(statusText());
       record(prefix+': RA&S outlines each entry while its note refines and saves, through a repaint of the list; then the brief done cue, then nothing; a failed Refine keeps the row marked failed (red) with the reason on the status line, no toast '+
         JSON.stringify({both,repainted,done,cleared,failed}),both&&repainted&&done&&cleared&&failed);
     }catch(e){record(prefix+': the pending outline: '+(e.message || e),false);}
@@ -296,9 +296,10 @@
          confirmed=true;
          if(key===message){
             S.fail=1;choose(key,'.opc-stars-note-delete');
-           await until(()=>((d.getElementById('m-status')||d.getElementById('sessions-notice'))?.textContent || '').startsWith('Note not deleted:'),'failed delete');
-           check(prefix+': failed list delete says why (the status line, no toast) and keeps the note and star',!!api.noteOf(key)&&api.isStarred(key)&&!d.querySelector('.opc-star-note')&&
-             /no longer where/.test((d.getElementById('m-status')||d.getElementById('sessions-notice')).textContent));
+           const lineOf=()=>d.getElementById('m-status')||d.getElementById('sessions-notice')||d.defaultView.parent?.document?.getElementById('m-status');
+           let deleteWhy='';try{await until(()=>(lineOf()?.textContent || '').startsWith('Note not deleted:'),'failed delete');}catch(e){deleteWhy='TIMEOUT saw '+(lineOf()?.textContent||'none');}
+           check(prefix+': failed list delete ['+deleteWhy+'] says why (the status line, no toast) and keeps the note and star',!!api.noteOf(key)&&api.isStarred(key)&&!d.querySelector('.opc-star-note')&&
+             /no longer where/.test(lineOf().textContent));
          }
           const posts=S.posts.length,n=questions.length;choose(key,'.opc-stars-note-delete');await until(()=>!api.noteOf(key),'deleted note');
          check(prefix+': '+(key===message?'starred entry keeps its star, note and Delete button gone':'noted, unstarred entry leaves the 📝 group')+' after one confirm and empty write',
@@ -766,9 +767,11 @@
 
     // A failed save rolls the ★ back and says why.
     PS.fail=1;starOf('The build is green.').click();await sleep(80);
-    check('phone: a failed save rolls the ★ back to ☆ and says why on the status line (the red ⋯), with no toast',
+    // (this fixture's page loads no status-toast.js, so the red ⋯ mark itself belongs to the status-toast suites)
+    check('phone: a failed save rolls the ★ back to ☆ and says why on the status line, with no toast '+
+      JSON.stringify({status:d.getElementById('m-status')?.textContent,star:starOf('The build is green.')?.textContent,isStarred:w.opcItemStars.isStarred(finalKey)}),
       !w.opcItemStars.isStarred(finalKey)&&starOf('The build is green.').textContent==='☆'&&
-      d.getElementById('m-status').textContent.startsWith('Star not saved:')&&d.getElementById('m-more').dataset.error==='true'&&!d.querySelector('.opc-star-note'));
+      d.getElementById('m-status').textContent.startsWith('Star not saved:')&&d.getElementById('m-status').dataset.error==='true'&&!d.querySelector('.opc-star-note'));
 
     // The keyboard and the bell's press hold: with the text box's keyboard up, a ☆ press keeps the keyboard (its pointerdown
     // is held) and holds the shell until its click, like the composer's buttons.
@@ -1165,6 +1168,9 @@
       .replace('</head>',()=>'<style>'+sidebarCSS+programsCSS+'</style></head>')
       .replace('</body>',()=>'<div id="stars-pane" style="display:flex;height:600px"></div>'+[frameMock,records,reading,marked,purify,markdown,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await loaded;const fw=programs.contentWindow,fh=fw.document.getElementById('stars-pane');await fw.opcItemStars.ready;
+    // This harness frame loads no sessions.js; the real m-programs frame's sessions.js wires the notifier to its
+    // #sessions-notice line. Wire it the same way here (Dan, 2026-11-21: failures go to the host's line, no toast).
+    fw.opcItemStars.setNotifier((text,error)=>{const n=fw.document.getElementById('sessions-notice');if(n){n.hidden=false;n.textContent=text;n.dataset.error=String(!!error);}});
     fw.opcItemStars.openList({host:fh});await reviewNotes(fw,fh,FS,'phone Programs frame / parent editor',w);fw.opcItemStars.closeList();programs.remove();
 
     // ---------------------------------------------------------------- the desktop viewer inside its editor frame

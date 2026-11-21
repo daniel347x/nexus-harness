@@ -116,6 +116,12 @@ phone, the ⋯ that holds Status messages too): a refused, failed, uncertain, re
 cancelled or failed Refine, every RA&S stop. The mark covers nothing and stays, whatever notes follow,
 until Status messages is opened. The costly-thinking reminder (xhigh/max) is logged with the note it sits
 beneath. This changes presentation only, not receipt ownership, draft clearing or Send/Refine behavior.
+**No confirmation toast anywhere (Dan, 2026-11-21):** star/unstar on messages and in the ★ list, Copy for a
+Manager and every other ordinary success are silent — the ☆/★, the note's presence and the clipboard are the
+feedback, and a failure goes to the same Status messages (the red mark) or the owning surface's line, never a floating
+pop-up. The Undo actions that remain live inline in the surface that owns them: Mark all read's beside its button in
+the rounds sheet/panel (left open for it, about 10 s), Cards' clear in the 📍 Cards overlay's own top; the Edit Note
+window's background failures keep the note's row outlined red until it is opened.
 
 Host-registered Manager/Conductor/worker/helper/base sessions use the independent
 headless host's **durable conversation rows** through `claude_live.py` when complete; missing,
@@ -228,7 +234,7 @@ backends, Managers and viewed sessions), and beside every tool bar whose input i
 the bar, never inside its Inspect target), so the stars stand in one column at the right. One click
 saves that exact item whole in the ★ Starred store (`/api/item-stars`, `static/item-stars.js`), with no
 confirmation and nothing else moving; the ☆ shows on hover, a lit ★ always. A row still streaming has
-none until its id settles; a failed save puts the ☆ back and says why in a short toast. A star made here
+none until its id settles; a failed save puts the ☆ back and says why on the page's status line (no toast: Dan, 2026-11-21 — success is silent, the ★ itself is the feedback). A star made here
 carries the conversation's name, role, program and Manager-Session as display labels. A small
 **context pie** at the left of the status bar shows the share of the window used by the
 session's last completed call — for Managers, every subagent (its own sidechain calls from
@@ -260,8 +266,9 @@ never hides an unread round; each row's item note under it with its ✎, and a s
 phone): a row jumps straight to its message or round (`showTurn`, an instant scroll, no read state changed), a handle in
 its preview included; a **press-and-hold or right-click** on a row opens that whole message in the ★ list's large reader
 over the viewer (`roundWhole`, as on the phone, below), the panel left open under it; its **↓ Latest** does what the toggle does (the newest turn, Following; ⟳ Reconnect on a view that
-stopped updating); **Mark all read** (a Manager conversation, once its outline is in) marks every unread round read,
-with **Undo** in a toast for about 10 s; ✕, Escape or a click outside only close it.
+stopped updating); **Mark all read** (a Manager conversation, once its outline is in) marks every unread round read and
+leaves the panel open with its **Undo** — an inline control beside the button for about 10 s (no toast: Dan, 2026-11-21);
+✕, Escape or a click outside only close it.
 **🔔 Rounds** in the desktop header re-hosts this very same list beside the conversation (`roundsHost`), not a second list:
 the pane has the same stars, notes, ⋯ menus, ★ filter, dots, whole-message reader, Mark all read / Undo and Latest / Reconnect.
 A round tapped leaves it open, keeps its list scroll and rows, and moves ↩ last opened without writing a read mark;
@@ -623,8 +630,8 @@ Claude and OpenCode alike.
 **Clear all N forgettable** clears exactly the cores shown in that rendered group, even if a
 recommendation changes before the press arrives. Clear → ordinary ★ on restores the
 same whole star entry as ★ off/on. **Undo** also restores their original fields without
-overwriting an active entry or a newer Keep edit; it remains available if the pop-up
-is closed. Cards and `oc.sh starred`, including its offline fallback, use original
+overwriting an active entry or a newer Keep edit; it is one inline row in the Cards overlay's own top (Dan, 2026-11-21:
+no bottom toast) and survives the overlay being closed — reopening 📍 Cards shows it again. Cards and `oc.sh starred`, including its offline fallback, use original
 star chronology within each group (equal timestamps break by pin key). Card text
 and execution never change from these actions; real progress can still change the
 group and star colour. No confirmation, favorite cap or expiry.
@@ -2962,7 +2969,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   **Note**, **★ Unstar** (or **☆ Star**), **⋯**, then **▴**. Note opens the Edit Note window (`editNote`, below); **⋯** also holds a message's or a tool call's **↩ Reply**.
   **⋯ → Copy** (formerly **⧉ Manager**) copies a Markdown block for pasting into a Manager conversation: what,
   where with its session id and program, when, the note (a multi-line note indented under its bullet), the key and the
-  excerpt; nothing is sent. A toast reports Copied or Copy failed after the menu closes. **Delete note**, in that same
+  excerpt; nothing is sent. Success is silent (Dan, 2026-11-21: no toast — the clipboard holds it); a failed copy says why on the status line. **Delete note**, in that same
   menu only when a note exists, asks **Delete this note?**, then saves empty text through the same note route. Declining changes nothing; a failed
   delete says why and keeps the note. A starred item stays starred, with its saved copy untouched. A successful **Save** folds just that entry back to
   its collapsed row with the saved note under its head, on desktop and phone (its **RA&S** folds it at once, the refined
@@ -3293,9 +3300,8 @@ carry on with the view closed: the writer is the reply's, not the view's (`write
 reply (`land`) whether a view shows it or not. One block becomes its pill, his held words poured in as ever; several wait as **`r.sheet`**,
 stored with the reply, so reopening (↩ again, the ↩ chip, or a reload) draws the same checkbox sheet above the same holding box, exactly as
 if he had stayed. Reopened while the chain still runs, the stub and its Cancel / Stop Claude are back. How a chain that ended with no view
-on it ended (blocks to choose, a stop, a failure) is kept as **`r.said`**: a note over the page with **Open** says it once, the status line
-says it on reopening (which takes that note down, however the reply opens, so it never lies over the reopened view's pills, ? and ✕ on the
-phone), and the reply's **↩ chip** in the draft row carries it: **⟳** pulsing while a chain works on it with the view closed,
+on it ended (blocks to choose, a stop, a failure) is kept as **`r.said`**: the page's status line says it once (never a floating toast: Dan, 2026-11-21), the status line
+says it on reopening too, and the reply's **↩ chip** in the draft row carries it: **⟳** pulsing while a chain works on it with the view closed,
 **✎** (solid) when that chain left it waiting for him, **!** when it failed, its tooltip saying what happened. Only the page itself going
 away (a reload, a closed tab, iOS discarding it) ends a chain; backgrounding can pause it until the page returns, not cancel it.
 The screen is held awake meanwhile, as for RA&S.
@@ -3315,7 +3321,7 @@ uses the holding box again, keeping earlier pills. Phase 3 has no per-block writ
 The stored `holding.writeOnly` flag changes only direct-writer help and reload wording; RA&B's lifecycle and help stay as before.
 
 Each **→ Send** closes the view itself (2026-11-12), the moment its Refine has started: the chain, the blocks and the Send
-carry on exactly as after ✕, and the ↩ chip and a note over the page say how it ended. A refusal before the Refine (nothing
+carry on exactly as after ✕, and the ↩ chip and the page's status line say how it ended (no note over the page: Dan, 2026-11-21). A refusal before the Refine (nothing
 to refine, no key) leaves the view open with its reason; the plain RA&B choices keep the view open as before.
 
 **Send** (`send`, `section`) joins the ticked pills into one message, `---` lines between them; each section says it replies to an earlier
@@ -4802,7 +4808,8 @@ the conversation back first, and a round no longer loaded is read again from 20 
 View's Show in conversation does. The sheet's **↓ Latest** is the old jump to the newest, Following;
 **Mark all read** (a Manager conversation, once its outline is in) captures the currently known unread round keys and
 marks them read in the existing chunks of at most 2,000 keys. Switching conversations does not cancel those writes or
-paint their replies into the new conversation. **Undo**, offered in a toast for about 10 s, restores the captured
+paint their replies into the new conversation. **Undo**, an inline control beside the Mark all read button in the
+sheet (left open for it) for about 10 s, restores the captured
 conversation's previous explicit values (including no entry), even from another conversation. A later chunk failure
 keeps confirmed chunks and the Undo values; partial or uncertain completion is labelled, not reported as all saved.
 A lost acknowledgement is checked against the captured shard; deliberate reconciliation resends the original setters,
@@ -5519,10 +5526,11 @@ session, the main Refine's cache breakpoint, and a failed or empty read sending 
 Cancel, Undo/Redo and the no-key warning, with the model call stubbed; and RA&S: its place and menu (Escape and a press
 elsewhere closing only the menu), the window closing at once with its afterSave and the text kept on the device, the
 applied result saved for the note it began on and the copy then dropped, two notes at once landing in either order, the
-same note refused while its run is on its way, a failed Refine and a failed save each toasting by name with Open bringing
-the text back, Refine's own stops saving nothing, and the in-window run (no key, or storage refusing the copy): Cancel,
+same note refused while its run is on its way, a failed Refine and a failed save each said by name on the host's status
+line with the row kept marked failed (red) until the note is reopened (which offers the text back), Refine's own stops
+saving nothing, and the in-window run (no key, or storage refusing the copy): Cancel,
 a failure, a failed save keeping the window; and the note's row status (pending already as afterSave runs, done then
-cleared, cleared by a failed Refine or save, two notes independent, none for the in-window run, a throwing listener
+cleared, failed (red, until opened) by a failed Refine or save, two notes independent, none for the in-window run, a throwing listener
 dropped). `message-in-view` drives both windows at 390×844 in real touch on a simulated keyboard (`run_phone_device_browser.cjs`): a finger scrolling the view, a real tap on ⤢, a finger that starts on ⤢ and moves, the room each row leaves at 430 and 360 px, ✍️ Short and ✍️ Full on one line with the rest of their row in both windows; RA&B's four choices on screen above that unchanged row, trusted taps keeping the selection and keyboard-up focus, each chaining to the exact chosen writer, and immediate Cancel; the shared holding box at 430 and 360 px (RA&B and direct ✍️ Short / Full: the stub and the box on screen, a real tap on the stub's Cancel or Stop Claude, the sheet above the box, real taps on its ticks and OK, a real tap on a pulsing pill with the next words landing there, one block taking the words with no tap, and ⌨ in the holding box).
 `reply` checks the reply view with the real prompts, Refine core and note-editor engine (fetch and the page's host stubbed): the three phases, the exact Refine and block-writer requests, a pill refining in the background, an edit meanwhile, ticks, a refused Send, the message's exact format, this conversation and another, RA&S, ＋, the sheet skipped for one block, failures, the store and its collection, and the two modes (✍️ Full posting the reply's request as it always was, ✍️ Short and Ctrl/⌘+Enter the short one; RA&B's four choices across both layouts, with selection, multiple breaks, no break and fenced breaks, stops and menu closing; Stop Claude on the stub, every shortcut waiting while held, the mode said in the status, ✍️ Full giving way on a pill). Its holding checks cover RA&B unchanged and direct ✍️ in both modes/layouts: immediate hold before context arrives, the writer getting the instruction alone, one block taking the words with the caret's place kept, a draft staying first, the sheet above the box, the pulsing pick surviving a reopen, every stop, failure, close and reload pouring the words back into the instruction, blank instructions, another round through ＋, a tool call, the phone's tap rule and help.
 `reply-desktop` also checks RA&B on the actual editor page, every Send shortcut still starting Short after a Full RA&B choice, and each shortcut and ✍️ Full opening the same holding box, waiting during it, then giving its words and caret to a block without touching the hidden main draft; and RA&B → Send with the view closed mid-Refine going as one journalled POST.
@@ -5540,7 +5548,7 @@ These are isolated Chrome/VM/server fixtures, not native iPhone/WebKit, Wispr or
 `reply-send-hosts` uses both actual page hosts and their ordinary Send, never a fake `host.send`: Claude and OpenCode Managers, an empty or nonempty main draft, one or two drafted blocks, and the reply view open or closed during Refine or the writer. It checks the empty holding box, verified staging into a separate draft, one journalled Send of both sections without another Refine or tap, and the main draft staying untouched. Only transport is inert; these checks do not establish which stop occurred on a physical iPhone.
 
 `reply-send-activity` adds carrying on after closing: an ordinary Send held in its POST, reconnect or readiness; accepted/unacknowledged input and a busy Manager's queued steer; another Manager's Send; selection versus a read-only Chat switch (the actual sessions viewer on desktop; a selection made after → Send still sends to the Manager selected at the tap); typing/paste before and as blocks land; two Reply chains; visibility/pagehide/pageshow during the calls and Send; and edited/deleted waiting drafts and duplicate taps. Open-view twins keep the overlapping state comparable. The transport alone holds/releases requests; every reply still stages and uses real ordinary Send. It records the status, both kinds of chip, their notes, recovery and focus. Lifecycle events do not emulate iOS killing/discarding a page or prove physical Wispr input.
-`reply` also closes the view mid-chain: RA&B during its Refine and its writer, one block and several, and direct ✍️, the chain carrying on, the blocks landing in the stored reply (a pill, or the stored sheet over the held words, also after a reload), the ↩ chip's ⟳ / ✎ / ! and the note with Open, reopening as if he had stayed (by the ↩ chip too, which takes the note down) or onto a writer still running (its Stop Claude); and RA&B → Send: the four → Send items (hidden in phase 3), every block drafted (one message with no tap, view open, closed while refining, closed while writing; a tool call's joined block), a block with no draft (no Send, the box on it, the drafts still unread, Open), words said meanwhile (one block and several), a failed Refine or writer, a stop from a reopened view and no Manager selected (nothing sent, words kept), and the phone's help. `message-in-view` adds → Send in real touch: thumb-sized at each row's end, a real ✕ mid-Refine with the message then sent with no view, and a block without a draft stopping on that block with the focus kept, its note over the page gone once the reply reopens and a real tap where it lay reaching the pill.
+`reply` also closes the view mid-chain: RA&B during its Refine and its writer, one block and several, and direct ✍️, the chain carrying on, the blocks landing in the stored reply (a pill, or the stored sheet over the held words, also after a reload), the ↩ chip's ⟳ / ✎ / ! saying how it ended, reopening as if he had stayed (by the ↩ chip too) or onto a writer still running (its Stop Claude); and RA&B → Send: the four → Send items (hidden in phase 3), every block drafted (one message with no tap, view open, closed while refining, closed while writing; a tool call's joined block), a block with no draft (no Send, the box on it, the drafts still unread, Open), words said meanwhile (one block and several), a failed Refine or writer, a stop from a reopened view and no Manager selected (nothing sent, words kept), and the phone's help. `message-in-view` adds → Send in real touch: thumb-sized at each row's end, a real ✕ mid-Refine with the message then sent with no view, and a block without a draft stopping on that block with the focus kept, its status line saying so, and a real tap where the note used to lie reaching the pill.
 `note-writer.test.cjs` (Node, no page) composes both writers' requests from `fixtures/note-writer-cases.json`: full mode against `fixtures/note-writer-golden.json`, recorded from main before short mode existed, byte for byte; short mode as exactly that request plus `NOTE_WRITER_SHORT_ADDITION` and `NOTE_WRITER_SHORT_REMINDER`; only an intentional change of the full prompts rewrites the golden (`GOLDEN=write`); the subject's kinds as the writers now read them: an assistant's message still that golden, Dan's own message that request plus its one section, a tool call's input and output in the places of the conversation before and after it (no conversation) with one block asked, `callParts` on the server's layout. `conversation-notes` adds the ↩ on the actual pages, a tool bar's too (the desktop's bar line, the phone's opened top row). `reply` also replies to a tool call (its title, the Refine's call turn, its one-block request, two blocks joined into one pill, its Send) and to Dan's own message (its request, its follow-up Send); `note-writer` a tool call's note (one block on the sheet) and Dan's own message's; `item-stars` ↩ Reply in a tool call's ⋯. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no buttons without a subject,
 the context read once per window, the exact request (the fixed system prompt, conversation · subject · what followed · the
 task, the existing text as its own block, a session's whole conversation as the subject; ✍️ Short with the short addition and
@@ -5754,7 +5762,7 @@ headless): the ☆ after the date on settled messages and beside each tool bar w
 the right; none while a row streams or a call's input is not final; transparent until hover, a lit ★ always), one click
 posting exactly `{schemaVersion:1,key,ref,starred:true}` with the conversation's labels, never moving the conversation,
 never Inspecting or sending; the tool column's head-row ☆ for the held call, one state with its bar in both directions,
-gone on ✕ clear and for a call with no star; a failed save rolled back with a toast; a row that settles gains its ☆ in
+gone on ✕ clear and for a call with no star; a failed save rolled back with the reason on the status line (no toast); a row that settles gains its ☆ in
 place. In 📦 History, a star saved at live row 443 lands on History row 230 (outside its newest page); an archived
 call in the already-open copy flashes its own bar, with no Send, Inspect or star write.
 `assistant-colors` renders all four read/star states in the actual desktop and phone pages, on both live backends,
@@ -5784,8 +5792,8 @@ head then "●1"; at the end with "↑1" and the ★ filter left on, the unread 
 "Background task", your message); Close, Escape, a tap outside leave everything exactly as it was; a round finishing
 while it is open is listed unread and moves nothing in it; a round tapped lands at the top (a tall reply) and flashes a
 brighter red of its own, the rounds passed over staying unread; Mark all read (one write of every unread round, the
-sheet closed, a toast whose captured Undo writes back the previous explicit values, null where none); the CV-06 walks in
-`round-reads` switch between two actual Manager conversations both during a held post-commit ACK and after the toast is
+sheet left open with the inline Undo beside its button, whose captured receipt writes back the previous explicit values, null where none); the CV-06 walks in
+`round-reads` switch between two actual Manager conversations both during a held post-commit ACK and after the Undo is
 offered, with exact restoration, unchanged B paint and zero B writes on desktop and phone. `marks.test.cjs` covers
 multi-chunk completion, later failure, lost/reordered ACKs, original-setter reconciliation and true/false/absence.
 The targeted C13 `captured-read-operations` suite adds two same-origin desktop tabs, the actual phone shell, Manager

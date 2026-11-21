@@ -69,12 +69,12 @@
     const said=[];api.setNotifier((text,error)=>said.push({text,error}));
     const item=id=>rows().find(n=>n.dataset.key===key(id)),sort=host.querySelector('.opc-stars-sort');
     const choose=value=>{if(sort){sort.value=value;sort.dispatchEvent(new w.Event('change'));}};
-    return {w,d,host,state,api,rows,ids,item,sort,choose,phone};
+    return {w,d,host,state,api,rows,ids,item,sort,choose,phone,said};
   }
   try{
     check('both real Starred hosts load the existing Manager-order owner',assets['sessions.html'].includes('src="/manager-order.js"')&&assets['m.html'].includes('src="/manager-order.js"'));
     for(const phone of [false,true]){
-      const h=await mount(phone),{w,d,host,state,api,rows,ids,item,sort,choose}=h,p=phone?'phone: ':'desktop: ';
+      const h=await mount(phone),{w,d,host,state,api,rows,ids,item,sort,choose,said}=h,p=phone?'phone: ':'desktop: ';
       const before=JSON.stringify([state.S,state.R]),reads=state.gets.length;
       check(p+'default Manager sort: newest family, primary earliest to latest, letters, stable missing dates, then non-Managers '+ids(),
         ids().join()===['early','late','subA','subB','missingA','missingB','old','renamedSub','legacy','program','daily','worker','retainedA','retainedOld'].join());

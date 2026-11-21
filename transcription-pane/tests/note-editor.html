@@ -356,8 +356,8 @@
         three.options.user===expected('um third note','Kept part.\n---\n','',{kind:'item'})&&JSON.stringify(E.pending())==='["item:ras-two","item:ras-three"]');
       const opened=E.open({title:'📝 Note · again',text:'',key:'item:ras-two',save:keyedSaver('item:ras-two')});
       check('the same note does not open while its RA&S is on its way: a note over the page says so; its text stays on this device',
-        opened===false&&!editor()&&toasts().length===1&&toasts()[0].dataset.error==='false'&&
-        /📝 Note · item:ras-two \(Where it is\) is still being written or refined and saved in the background \(RA&S\); open it again once it has saved\./.test(toasts()[0].textContent)&&
+        opened===false&&!editor()&&!toasts().length&&said.at(-1)?.error===false&&
+        /📝 Note · item:ras-two \(Where it is\) is still being written or refined and saved in the background \(RA&S\); open it again once it has saved\./.test(said.at(-1)?.text || '')&&
         draftOf('item:ras-two')?.text==='um second note');
       three.resolve({text:'Third note.'});await sleep(10);two.resolve({text:'Second note.'});await sleep(10);
       check('…each lands for its own note, in whatever order its Refine finishes '+JSON.stringify(landed),
@@ -401,8 +401,10 @@
         !toasts().length&&said.at(-1)?.error===true&&E.status('item:ras-fail')==='failed'&&
         /Refine & Save stopped · 📝 Note · item:ras-fail \(Where it is\): Refine failed: HTTP 529\. Nothing was saved; your text is kept on this device\./.test(lastSaid())&&
         landed.length===0&&draftOf('item:ras-fail')?.text==='um failing note'&&!E.pending().length);
-      E.open({title:'📝 Note · item:ras-fail',subtitle:'Where it is',key:'item:ras-fail',context:{item:'item:ras-fail'},save:keyedSaver('item:ras-fail')});
-      check('opening the note again brings its window back with the text offered back from this device (and clears the failed mark)',!toasts().length&&E.status('item:ras-fail')===''&&box()?.value==='um failing note'&&
+      const reopened=E.open({title:'📝 Note · item:ras-fail',subtitle:'Where it is',text:'saved before',key:'item:ras-fail',context:{item:'item:ras-fail'},save:keyedSaver('item:ras-fail')});
+      check('opening the note again brings its window back with the text offered back from this device (and clears the failed mark) '+
+        JSON.stringify({reopened,status:E.status('item:ras-fail'),box:box()?.value,restored:$('.opc-note-restored')?.textContent}),
+        reopened===true&&!toasts().length&&E.status('item:ras-fail')===''&&box()?.value==='um failing note'&&
         /Unsaved text from .* on this device · Cancel drops it\./.test($('.opc-note-restored')?.textContent || ''));
       saveAnswer=()=>Promise.reject(new Error('disk full'));n=calls.length;ras('refine');await callsReach(n+1);calls.at(-1).resolve({text:'Failing note.'});await sleep(10);
       check('a failed save after an applied Refine: the host status line names the note, the row marked failed, the refined text kept on this device '+(lastSaid() || ''),
@@ -476,10 +478,10 @@
       await sleep(1700);
       check('…then B clears on its own',E.status('item:st-b')===''&&heard.at(-1)==='item:st-b=');
       a.reject(Object.assign(new Error('HTTP 529'),{status:529}));await sleep(10);
-      check('a failed Refine clears A at once and keeps its red notice',E.status('item:st-a')===''&&heard.at(-1)==='item:st-a='&&toasts().length===1&&toasts()[0].dataset.error==='true');
+      check('a failed Refine marks A failed at once (red, until opened) and says why on the host line',E.status('item:st-a')==='failed'&&heard.at(-1)==='item:st-a=failed'&&!toasts().length&&said.at(-1)?.error===true);
       clearToasts();saveAnswer=()=>false;n=calls.length;
       openNote('item:st-c','');type('um note C');ras('refine');await callsReach(n+1);calls.at(-1).resolve({text:'Note C.'});await sleep(10);
-      check('a failed save clears its status too, its red notice kept',E.status('item:st-c')===''&&heard.slice(-2).join('|')==='item:st-c=pending|item:st-c='&&toasts().length===1);
+      check('a failed save marks its row failed too (red, until opened), the reason on the host line',E.status('item:st-c')==='failed'&&heard.slice(-2).join('|')==='item:st-c=pending|item:st-c=failed'&&!toasts().length&&said.at(-1)?.error===true);
       clearToasts();saveAnswer=()=>true;const before=heard.length;
       E.open({title:'no key',text:'',save:keyedSaver(null)});type('um keyless status');ras('refine');await sleep(5);calls.at(-1).resolve({text:'Keyless status.'});await sleep(10);
       check('the in-window run (no key) has no row status: the window is its own cue',!editor()&&heard.length===before);
