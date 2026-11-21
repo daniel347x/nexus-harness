@@ -158,7 +158,7 @@
       for(let i=0;i<232;i++){
         const key=prefix+i;
         S.stars[key]={kind:'message',role:'assistant',session,label:{title:'Keyed fixture',program:'KEYED1'},time:1760000000+i,
-          pinned_at:1760000000+i,excerpt:'Keyed fixture entry '+i,note:words(i),body:{sha256:'newer-capture'}};
+          pinned_at:1760000000+(i===230?1000:i),excerpt:'Keyed fixture entry '+i,note:words(i),body:{sha256:'newer-capture'}};
         S.bodies[key]={kind:'message',text:'Newer capture '+i+'\n\n'+('A line of evidence.\n\n'.repeat(35))};
       }
       S.rev++;await api.refresh();items.scrollTop=0;await sleep(150);
@@ -177,7 +177,7 @@
         item(231)===openRow&&item(0)===far&&item(230)===target&&item(231).querySelector('.opc-stars-reader')===reader&&reader.scrollTop===oldY&&oldY>0);
       const draws=renders.slice(rendersBefore).filter(text=>text?.startsWith('### Keyed note ')||text==='### One adopted change');
       checks.push({name:'U19: one external note change does not rerender unrelated Markdown even past the old 200 entry cache',
-        passed:draws.length<=1&&draws.every(text=>text==='### One adopted change'),drawCount:draws.length,initialDraws,
+        passed:draws.length===1&&draws[0]==='### One adopted change',drawCount:draws.length,initialDraws,
         changedDraws:draws.filter(text=>text==='### One adopted change').length});
       record('U19: an unrelated open native menu survives an external note change',topMenu.matches(':popover-open'));
       S.indexFailure=true;await api.refresh();await sleep(50);
@@ -206,8 +206,19 @@
       await until(()=>item(231)?.querySelector('.opc-stars-reader'),'cached newer capture');
       S.stars[prefix+231].body={sha256:'restored-first-copy'};S.bodies[prefix+231]={kind:'message',text:'Exact restored first copy'};
       S.rev++;const beforeReads=S.bodyReads.length;await api.refresh();await sleep(150);
-      record('CV-198: after the adopted saved-body SHA changes the open reader reads the restored first copy, not its cache',
-        S.bodyReads.length===beforeReads+1&&item(231)===shaRow&&item(231).querySelector('.opc-stars-reader')?.textContent==='Exact restored first copy');
+      const restored=shaRow.querySelector('.opc-stars-reader')?.textContent.trim(),reads=S.bodyReads.length-beforeReads;
+      checks.push({name:'CV-198: after the adopted saved-body SHA changes the open reader reads the restored first copy, not its cache',
+        passed:reads===1&&item(231)===shaRow&&restored==='Exact restored first copy',reads,restored});
+      const clipboard=Object.getOwnPropertyDescriptor(w.navigator,'clipboard');let copied='';
+      Object.defineProperty(w.navigator,'clipboard',{configurable:true,value:{writeText:async text=>{copied=text;}}});
+      try{
+        shaRow.querySelector('.opc-stars-copy-saved').click();await sleep(20);
+        shaRow.querySelector('.opc-stars-note-edit').click();await sleep(20);
+        const edited=d.querySelector('.opc-note-editor .opc-msg-text')?.textContent.trim();
+        d.querySelector('.opc-note-editor .opc-note-cancel')?.click();
+        checks.push({name:'CV-198: exact Copy and Edit Note context use the restored first saved copy',
+          passed:copied==='Exact restored first copy'&&edited==='Exact restored first copy',copied,edited});
+      }finally{if(clipboard)Object.defineProperty(w.navigator,'clipboard',clipboard);else delete w.navigator.clipboard;}
       // Restore-only is pending, but the retained note remains readable and actionable before the reply.
       const key=prefix+231;S.retained[key]=S.stars[key];delete S.stars[key];S.rev++;await api.refresh();await sleep(60);
       items.scrollTop=items.scrollHeight;await sleep(100);
@@ -669,13 +680,15 @@
          }
          // The pre-existing press and text-selection holds still own asynchronous paints.
         const held=head(keys[24]);held.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
+        const occurrences=words=>item(keys[0]).querySelector('.opc-stars-note-text').textContent.split(words).length-1;
+        const presses=occurrences('Changed while pressed'),selections=occurrences('Changed while selected');
         S.stars[keys[0]].note+='\nChanged while pressed';S.rev++;await api.refresh();
-        const updated=words=>item(keys[0]).querySelector('.opc-stars-note-text').textContent.includes(words);
-        const pressed=head(keys[24])===held&&!updated('Changed while pressed');d.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch'}));
-        record(prefix+' scroll: '+mode+' never rebuilt under a finger; release catches up',pressed&&head(keys[24])===held&&updated('Changed while pressed'));
+        const pressed=head(keys[24])===held&&occurrences('Changed while pressed')===presses;d.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch'}));
+        record(prefix+' scroll: '+mode+' never rebuilt under a finger; release catches up',pressed&&head(keys[24])===held&&occurrences('Changed while pressed')===presses+1);
         const selected=head(keys[24]);d.getSelection().selectAllChildren(item(keys[24]).querySelector('.opc-stars-note-text'));await sleep(5);
         S.stars[keys[0]].note+='\nChanged while selected';S.rev++;await api.refresh();
-        const selecting=head(keys[24])===selected&&!updated('Changed while selected');d.getSelection().removeAllRanges();await until(()=>updated('Changed while selected'),'selection release');
+        const selecting=head(keys[24])===selected&&occurrences('Changed while selected')===selections;
+        d.getSelection().removeAllRanges();await until(()=>occurrences('Changed while selected')===selections+1,'selection release');
         record(prefix+' scroll: '+mode+' never rebuilt under a text selection; its end catches up',selecting&&head(keys[24])===selected);
       }
       // Leaving the pane and coming back: the same place, the opened entry and its reader's scroll as they were.
