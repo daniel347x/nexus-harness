@@ -637,8 +637,7 @@ def done(n: int, note: str | None = None, *, session: str | None = None, now: fl
 
 
 def route_of(item: dict) -> tuple[str | None, str | None]:
-    """(program handle, session id) a reply to this item goes to: the sender's own reply route (`oc.sh steer "[ap:P]"
-    [--sid S]`), else its program's current Conductor; (None, None) when it has none (the Seat allocator)."""
+    """(target handle, session id) from the sender's steer route, else its program, else (None, None)."""
     route = item.get("reply") or ""
     m = re.search(r'oc\.sh steer "(\[ap:[A-Za-z0-9]+\])"(?:\s+--sid\s+(\S+))?', route)
     if m:
@@ -716,7 +715,7 @@ def next_batch_id(state: dict) -> str:
 #   id=oc-inbox-agent@compose_batch,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=One batch as the primary reads it: a head (📦 Batch or ⚡ Urgent, its id, item count, the inbox and the time), one line per item (its id B0007.N, the sender and program, 📥N and when, the inbox's summary, the sender's recommendation, how often it was asked before), and the reply format: one line per item, `B0007.N → [ap:PROG]: …` with (rules, under [ap:X]) or (Dan rules) for a ruling, `B0007.N (noted)`, `B0007 (hold)`; other text is ignored.,
+#   comment=One batch as the primary reads it: a head, each item's sender and program or reply page, the inbox's summary and the sender's recommendation, then the accepted answer line formats.,
 # ]
 def compose_batch(batch_id: str, items: list[dict], *, title: str, now: float, urgent: bool = False) -> str:
     head = (f"{'⚡ Urgent' if urgent else '📦 Batch'} {batch_id} · {len(items)} item{'' if len(items) == 1 else 's'} · "
@@ -724,13 +723,14 @@ def compose_batch(batch_id: str, items: list[dict], *, title: str, now: float, u
     lines = [head, ""]
     for k, item in enumerate(items, 1):
         who = item.get("sender") or "?"
-        program = item.get("program")
-        where = f" · {program}" if program and program not in who else ""
+        target = item.get("program") or route_of(item)[0]
+        where = f" · {target}" if target and target not in who else ""
         again = f" · asked {item['asked']}× before" if item.get("asked") else ""
         rec = f" Recommends: {item['recommends']}" if item.get("recommends") else ""
         lines.append(f"{batch_id}.{k} · {who}{where} · {TOKEN}{item['n']} {hhmm(item['at'])}{again} · "
                      f"{item.get('summary') or ''}{rec}")
-    lines += ["", f"Reply in your own chat, one line per item: `{batch_id}.N → [ap:PROG]: your words` (after the "
+    lines += ["", f"Reply in your own chat, one line per item: `{batch_id}.N → [ap:TARGET]: your words` (use the program "
+                  "root or standing agent's current page; after the "
                   "handle, `(rules, under [ap:X])` for your ruling under that delegation, `(Dan rules)` for Dan's "
                   f"own), `{batch_id}.N (noted)` to settle it with no message, `{batch_id} (hold)` to keep them all. "
                   "I send only those lines, each under your own label; I ignore the rest."]
@@ -814,7 +814,7 @@ def relay_send(*, target: str, sid: str | None, text: str, kind: str, under: str
 #   id=oc-inbox-agent@settle,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Fans one batch's answer lines out: each line becomes its own steer under the primary's own label via the inbox (to the asking worker's session when the line names the item's own program, else that program's current Conductor), never sent twice; (noted) settles an item with no message, (hold) keeps the batch; an item with no line stays open and rides the next batch, its asked count raised.,
+#   comment=Fans out the primary's lines through steer by program, explicit worker route or standing agent page. Logs delivery diagnostics on failed relays. Noted settles an item without sending; unanswered items ride the next batch.,
 # ]
 def settle(batch_id: str, lines: list[dict], *, relay=None, now: float | None = None, state_dir=None) -> dict:
     now = time.time() if now is None else now
@@ -844,6 +844,8 @@ def settle(batch_id: str, lines: list[dict], *, relay=None, now: float | None = 
                                        under=line.get("under"), number=batch["number"], via=via, state_dir=state_dir)
         entry = {"item": n, "target": line["target"], "sid": sid, "kind": line["kind"], "under": line.get("under"),
                  "text": line["text"], "rc": rc, "at": now, "record": record_handle(out)}
+        if rc != 0:
+            entry["output"] = out[-1500:].strip()
         log_event("relayed", state_dir=state_dir, now=now, batch=batch_id, **entry)
         with transaction(state_dir) as st:
             st["batches"][batch_id].setdefault("relays", {})[key] = entry
@@ -852,7 +854,7 @@ def settle(batch_id: str, lines: list[dict], *, relay=None, now: float | None = 
             if n:
                 answered.add(n)
         else:
-            failed.append({**entry, "output": out[-1500:]})
+            failed.append(entry)
     with transaction(state_dir) as st:
         b = st["batches"][batch_id]
         left = []
@@ -1707,9 +1709,13 @@ def render_event(e: dict) -> str:
     if ev == "answered":
         return f"{t} 💬 {e.get('batch')} answered by the primary · {e.get('lines')} line(s)"
     if ev == "relayed":
+        failure = ""
+        if e.get("rc") != 0:
+            failure = f" · FAILED (exit {e.get('rc')})"
+            if e.get("output"):
+                failure += f" · {clip(e['output'].splitlines()[-1], 320)}"
         return (f"{t} ➜ {e.get('batch')} → {e.get('target')} · {e.get('kind')}"
-                f"{' under ' + e['under'] if e.get('under') else ''} · {clip(e.get('text'))}"
-                + ("" if e.get("rc") == 0 else f" · FAILED (exit {e.get('rc')})"))
+                f"{' under ' + e['under'] if e.get('under') else ''} · {clip(e.get('text'))}{failure}")
     if ev == "noted":
         return f"{t} ✓ {e.get('n')} noted by the primary ({e.get('batch')})"
     if ev in ("asked-again", "unanswered", "unsent"):

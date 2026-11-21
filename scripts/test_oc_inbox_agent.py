@@ -256,9 +256,18 @@ def test_the_batch_reads_as_one_message_with_the_reply_format(tmp_path):
     assert text.splitlines()[0].startswith("📦 Batch B0007 · 3 items · Inbox-001 · ")
     assert f"B0007.1 · Conductor -004 of [ap:PROGA1] · 📥{a} " in text and "Recommends: yes" in text
     assert f"B0007.3 · Seat allocator · 📥{c} " in text
-    assert "`B0007.N → [ap:PROG]: your words`" in text and "`B0007 (hold)`" in text and "I ignore the rest" in text
+    assert "`B0007.N → [ap:TARGET]: your words`" in text and "`B0007 (hold)`" in text and "I ignore the rest" in text
     assert inbox.compose_batch("B0008", items[:1], title="Inbox-001", now=T0, urgent=True).startswith(
         "⚡ Urgent B0008 · 1 item ·")
+
+
+def test_an_allocator_item_displays_its_reply_page_without_claiming_a_program(tmp_path):
+    started(tmp_path)
+    n = message(tmp_path, sender="Seat allocator", program=None, reply='oc.sh steer "[ap:ALLOC2]"',
+                kind="allocator")
+    inbox.hold(n, "Asks about a wall.", now=T0, state_dir=tmp_path, band_reader=cold)
+    text = inbox.compose_batch("B0007", inbox.waiting(inbox.load(tmp_path)), title="Inbox-001", now=T0)
+    assert f"B0007.1 · Seat allocator · [ap:ALLOC2] · 📥{n} " in text
 
 
 def test_the_reply_guard_takes_only_this_batchs_lines():
@@ -352,6 +361,20 @@ def test_a_worker_asker_gets_the_answer_in_its_own_session(tmp_path):
     primary, relays = Primary(("answered", "B0001.1 → [ap:PROGA1]: The locked spec, rev 3.")), Relays()
     assert run_tick(tmp_path, primary, relays)[0] == 0
     assert relays.calls[0]["sid"] == "cc-1234abcd"
+
+
+def test_a_failed_relay_leaves_its_error_in_both_views_of_the_log(tmp_path):
+    _, _, n = held_batch(tmp_path)
+    error = "[ap:ALLOC1]: no `sessions` registry rows in the root note — give --sid"
+    primary = Primary(("answered", "B0001.3 → [ap:ALLOC1]: Leave the queue as it stands."))
+    code, out = run_tick(tmp_path, primary, lambda **_: (1, f"{'x' * 2000}\n{error}\n"))
+    assert code == 4 and error in out
+    events = inbox.read_log(tmp_path)
+    failure, = (e for e in events if e["event"] == "relayed")
+    assert (failure["item"], failure["rc"], failure["sid"]) == (n, 1, None)
+    assert len(failure["output"]) <= 1500 and failure["output"].endswith(error)
+    assert f"FAILED (exit 1) · {error}" in inbox.render_log(events)
+    assert "output" not in {k for e in events if e["event"] == "answered" for k in e}
 
 
 def test_an_unanswered_item_rides_the_next_batch_with_its_count(tmp_path):
