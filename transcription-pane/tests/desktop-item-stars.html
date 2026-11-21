@@ -113,7 +113,7 @@
     d.body.classList.add('claude-mode');el('claude-viewer').hidden=false;
     const inner=el('claude-sessions-frame');
     inner.srcdoc=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(reading)}<\/script><script>${safe(marksJs)}</script><script>${safe(stars)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(reading)}<\/script><script>${safe(marksJs)}<\/script><script>${safe(stars)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     await new Promise(r=>inner.onload=r);await sleep(150);
     const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id),api=hw.fixture.api;
     // Open the Manager's conversation as the sidebar does (browse its listed row; the row sits inside its program there).

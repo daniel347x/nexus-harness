@@ -36,6 +36,18 @@
   // S.order (a list): each POST is applied at once, its reply frozen as the store stood right after it, and handed over
   // only when the check calls its send(), so replies can arrive in any order (two saves landing at the same moment).
   const route=(S,url,init)=>{
+    if(String(url).includes('/api/marks/item-favorites')){
+      let next=init;
+      if(init?.method==='POST' && init.body){const packed=JSON.parse(init.body);if(packed.set){const key=Object.keys(packed.set)[0];next={...init,body:JSON.stringify({schemaVersion:1,key,...packed.set[key]})};}}
+      const out=route(S,'/api/item-stars',next);
+      const wrap=data=>{
+        if(!data || data.unchanged)return data;
+        const entries={};for(const [k,v] of Object.entries(data.stars||{}))entries[k]={...v,starred:true};
+        for(const [k,v] of Object.entries(data.retainedNoted||{}))if(!entries[k])entries[k]={...v,starred:false};
+        return {...data,kind:'item-favorites',entries,retainedNotes:data.retainedNotes||{},retainedNoted:data.retainedNoted||{}};
+      };
+      return out && typeof out.then==='function'?out.then(answer=>({...answer,data:wrap(answer.data)})):{...out,data:wrap(out.data)};
+    }
     if(!S.order||init?.method!=='POST')return answer(S,url,init);
     const out=answer(S,url,init),frozen={status:out.status,data:JSON.parse(JSON.stringify(out.data))};
     return new Promise(resolve=>S.order.push({key:JSON.parse(init.body).key,send:()=>resolve(frozen)}));
@@ -682,7 +694,7 @@
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       window.fetch=async(url,init)=>{
         url=String(url);fixture.requests.push(url);
-         if(url.startsWith('/api/item-stars')){const r=await parent.itemStarsPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
+         if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.itemStarsPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
         if(url.startsWith('/api/history/events'))return new Response(JSON.stringify(parent.historyPhone(url)));
         const q=Object.fromEntries(new URL(url,parent.location.href).searchParams),who=m=>({source:'host',role:m.role||'Manager',executionId:m.executionId,generation:1,targetRef:m.targetRef,uuid:m.uuid,sessionRef:m.sessionRef,scopeRef:m.scopes?.[0]?.scopeRef});
         const pack=fixture.packs?.[q.sessionRef],m=pack?null:(q.sessionRef===fixture.B.sessionRef || q.executionId===fixture.B.executionId?fixture.B:fixture.A),E=pack?pack.events:(m===fixture.B?fixture.EB:fixture.EA);
@@ -1151,7 +1163,7 @@
     const loaded=new Promise(r=>programs.onload=r);
     programs.srcdoc=programsHTML.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</head>',()=>'<style>'+sidebarCSS+programsCSS+'</style></head>')
-      .replace('</body>',()=>'<div id="stars-pane" style="display:flex;height:600px"></div>'+[frameMock,records,reading,marked,purify,markdown,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace('</body>',()=>'<div id="stars-pane" style="display:flex;height:600px"></div>'+[frameMock,records,reading,marked,purify,markdown,marks,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await loaded;const fw=programs.contentWindow,fh=fw.document.getElementById('stars-pane');await fw.opcItemStars.ready;
     fw.opcItemStars.openList({host:fh});await reviewNotes(fw,fh,FS,'phone Programs frame / parent editor',w);fw.opcItemStars.closeList();programs.remove();
 
@@ -1178,7 +1190,7 @@
         executionId:'cc-'+uuid,generation:1,createdAt:created,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-'+n,label:'main'}]});
       const S=[session(1,'${u1}',1002),session(2,'${u2}',1001)];
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);
-         if(url.startsWith('/api/item-stars')){const r=await parent.itemStarsDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+         if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.itemStarsDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
         const q=Object.fromEntries(new URL(url,'http://x').searchParams);
         if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:S,hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
@@ -1195,7 +1207,7 @@
     `;
     const desk=document.getElementById('claude-sessions-frame');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,refineSettings,editRecords,noteEditor,itemStars,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,refineSettings,editRecords,noteEditor,marks,itemStars,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),pop=de('stars-pane'),dbigHost=de('item-stars'),rect=n=>n.getBoundingClientRect();

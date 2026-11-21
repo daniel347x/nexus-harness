@@ -53,6 +53,8 @@ test('U18 star and note use the one marks transport, with no second cadence', as
   assert.ok(posts.every(row => row.url.startsWith('/api/marks/item-favorites')), JSON.stringify(posts));
   assert.equal(posts.filter(row => row.url.startsWith('/api/item-stars')).length, 0);
   assert.equal(intervals(), 1, 'one cadence, the marks client\'s');
-  assert.equal(posts[0].body.set[KEY].starred, true);
-  assert.ok('text' in posts[1].body.set[KEY] || 'note' in posts[1].body.set[KEY]);
+  assert.equal(posts[0].body.key, KEY);
+  assert.equal(posts[0].body.starred, true);
+  assert.equal(posts[1].body.key, KEY);
+  assert.ok('text' in posts[1].body || 'note' in posts[1].body);
 });

@@ -65,6 +65,9 @@
     }
     retainedKnown = true;
     const entries = kind.entries() || {};
+    const meta = kind.meta() || {};
+    const extraNotes = meta.retainedNotes && typeof meta.retainedNotes === 'object' ? meta.retainedNotes : {};
+    const extraNoted = meta.retainedNoted && typeof meta.retainedNoted === 'object' ? meta.retainedNoted : {};
     const nextStars = new Map(), nextNotes = new Map(), nextNoted = new Map();
     for (const [key, entry] of Object.entries(entries)) {
       if (entry && entry.starred === false) {
@@ -73,6 +76,11 @@
           nextNoted.set(key, viewOf(entry));
         }
       } else if (entry) nextStars.set(key, viewOf(entry));
+    }
+    for (const [key, note] of Object.entries(extraNotes)) {
+      if (nextStars.has(key) || typeof note !== 'string' || !note) continue;
+      nextNotes.set(key, note);
+      if (extraNoted[key] && !nextNoted.has(key)) nextNoted.set(key, viewOf(extraNoted[key]));
     }
     for (const key of new Set([...stars.keys(), ...nextStars.keys(), ...retainedNotes.keys(), ...nextNotes.keys(), ...retainedNoted.keys(), ...nextNoted.keys()])) {
       const star = nextStars.get(key), noted = nextNoted.get(key), note = nextNotes.has(key) ? nextNotes.get(key) : null;
@@ -122,6 +130,7 @@
       : {starred: false, ...(clearNote ? {note: ''} : {})};
     return marksKind().set(key, value).then(ok => {
       if (ok) showNote(clearNote ? 'Star removed and note deleted · saved copy kept' : on ? 'Starred · saved' : 'Unstarred · kept in the ★ list’s history', false);
+      else showNote((clearNote ? 'Remove star and delete note not confirmed: ' : on ? 'Star not saved: ' : 'Unstar not saved: ') + (marksKind().error() || 'unknown error'), true);
       return !!ok;
     });
   }

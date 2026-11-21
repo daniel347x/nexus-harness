@@ -59,6 +59,15 @@
         return Object.keys(next).length ? next : null;
       }
       return current || null;
+    }, writeBody(_op, chunk) {
+      const key = chunk.keys[0];
+      return {schemaVersion: 1, key, ...chunk.set[key]};
+    }, normalize(data) {
+      if (!data || data.entries || data.unchanged || !data.stars) return data;
+      const entries = {};
+      for (const [key, entry] of Object.entries(data.stars)) if (entry && typeof entry === 'object') entries[key] = {...entry, starred: true};
+      for (const [key, entry] of Object.entries(data.retainedNoted || {})) if (entry && typeof entry === 'object' && !entries[key]) entries[key] = {...entry, starred: false};
+      return {...data, entries, retainedNotes: data.retainedNotes || {}, retainedNoted: data.retainedNoted || {}};
     }},
     'model-choices': {shape: 'document', prefix: 'model:', what: 'Model choice', project(value, current) {
       const next = {...(current || {pinned: false})};
@@ -313,7 +322,7 @@
     function acceptRead(data) {
       const first = !lane.available;
       if (data.unchanged) { lane.available = true; lane.readStatus = 'ok'; paintQuiet(); if (first) emit(); return true; }
-      const adopted = sharded ? adoptShard(data) : adoptDocument(data);
+      const adopted = sharded ? adoptShard(data) : adoptDocument(spec.normalize ? spec.normalize(data) : data);
       if (!adopted) { noteUnavailable(); return false; }
       lane.available = true; lane.readStatus = 'ok'; paintQuiet(); emit(); return true;
     }
@@ -480,13 +489,14 @@
         }
         emit();
       },
-      body: (_op, chunk) => ({schemaVersion: 1, set: chunk.set}),
-      accept: data => object(data?.entries),
+      body: (op, chunk) => spec.writeBody ? spec.writeBody(op, chunk) : ({schemaVersion: 1, set: chunk.set}),
+      accept: data => object((spec.normalize ? spec.normalize(data) : data)?.entries),
       async reconcile() { return null; },
       onError(e) { lane.lastError = e.message || 'unknown error'; lane.lastReceived = e.received === false || e.status === 0 ? false : e.name !== 'TypeError'; },
       retireChunk(op, chunk) { for (const key of chunk.keys) retireOne(key, op._commands.get(key)); },
-      paintable: data => object(data?.entries),
+      paintable: data => object((spec.normalize ? spec.normalize(data) : data)?.entries),
       paint(data, _gen, _op, chunk) {
+        data = spec.normalize ? spec.normalize(data) : data;
         lane.writes++;
         if (adoptDocument(data)) { lane.available = true; lane.readStatus = 'ok'; }
         if (data.noteSaves) lane.lastNoteSave = data.noteSaves;
