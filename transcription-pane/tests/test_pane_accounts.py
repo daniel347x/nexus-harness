@@ -29,6 +29,37 @@ from test_claude_annual_enrollment import (
 
 RENEW = '/api/claude/account-renewal'
 TEST_LINK = 'https://claude.com/cai/oauth/authorize?code=true&state=synthetic-browser-link'
+METER_NOW = 1_800_000_000
+METER_REVISION = 'a' * 32
+ANNUAL_METER_WIRE = Path(__file__).with_name('fixtures') / 'claude-annual-meter.json'
+
+
+def meter_wire():
+    """Raw focused usage envelope from producer 44febe22's offline field checks, not pane JSON."""
+    return json.loads(ANNUAL_METER_WIRE.read_text(encoding='utf-8'))
+
+
+def meter_accounts(monkeypatch, selector, revision):
+    """Leave the real pane public projection in place; neither native store nor process is opened."""
+    from claude_headless import accounts, annual_enrollment
+
+    monthly = []
+
+    def resolve(label):
+        monthly.append(label)
+        raise ValueError(f'no enrolled native Max login currently holds {label}')
+
+    def enrollment(label):
+        if label != 'third' or not revision[0]:
+            return {'label': label, 'phase': 'not_enrolled'}
+        return {'label': label, 'phase': 'stored', 'revision': revision[0],
+                'minted_at': '2026-12-01T00:00:00Z', 'deadline': '2027-12-01T00:00:00Z'}
+
+    monkeypatch.setattr(accounts, 'selected_account', lambda: dict(selector))
+    monkeypatch.setattr(accounts, 'resolve_account', resolve)
+    monkeypatch.setattr(annual_enrollment, 'status', enrollment)
+    monkeypatch.setattr(claude_accounts, 'account_labels', lambda: ['personal', 'work', 'third'])
+    return monthly
 
 
 def login_health(label, state='expiring', **changes):
@@ -1537,7 +1568,7 @@ class NamedUsageTests(unittest.TestCase):
                                      view_account='work', start=lambda job: job())
         previous = self.reading('work', 85)['claude']
         previous.update(observed_at=600, age_seconds=400)
-        cache.account_key = ('work-private', None)
+        cache.account_key = cache._key({'label': 'work', 'identity': 'work-private'})
         cache._publish(previous)
         now[0] += 1
         body = cache.snapshot_body(force=True, renew=True)
@@ -1546,6 +1577,168 @@ class NamedUsageTests(unittest.TestCase):
         self.assertEqual(body['claude']['windows'][0]['percent'], 85)
         self.assertEqual(body['claude']['observed_at'], 600)
         self.assertEqual(body['ageSeconds'], 401, 'a failed lookup cannot restamp old quota as current')
+
+
+def test_named_annual_usage_reaches_cli_with_monthly_auth_unavailable(monkeypatch):
+    selector = {'label': 'personal', 'identity': 'fixture-personal', 'epoch': 7}
+    monthly = meter_accounts(monkeypatch, selector, [METER_REVISION])
+    calls = []
+
+    def cli(*args, **kwargs):
+        calls.append(args)
+        data = meter_wire()
+        data['claude_frame_line'] = 'Compatibility text: weekly 99 percent'
+        data['claude']['credential_binding']['fixture_unprojected'] = '/fixture/private/path'
+        data['claude']['login']['warning'] = 'fixture-private-native-diagnostic'
+        return data
+
+    monkeypatch.setattr(server, '_usage_script', cli)
+    cache = server.UsageReadings(clock=lambda: METER_NOW + 10, start=lambda work: work(),
+                                 run_chatgpt=lambda: pytest.fail('a named view must not read GPT'))
+    body = cache.snapshot(account='third', force=True)
+    assert calls == [('--account', 'third', '--refresh-only')]
+    assert monthly == ['third']
+    assert body['claude']['account']['label'] == 'third'
+    assert [(w['kind'], w['percent']) for w in body['claude']['windows']] == [('seven_day', 41), ('five_hour', 20)]
+    assert body['claude']['windows'][0]['resets_at'] == METER_NOW + 86400
+    assert body['observedAt'] == METER_NOW - 6 and body['ageSeconds'] == 16
+    assert body['claude']['login']['state'] == 'expired' and body['claude']['needs_login']
+    assert body['claude']['native_overage']['state'] == 'allowed'
+    assert body['claude']['extra_usage'] is body['claude']['reset_credits'] is None
+    history = body['claude']['monthly']
+    assert history['status'] == 'stale' and history['windows'][0]['percent'] == 13
+    assert history['observed_at'] == METER_NOW - 200 and history['age_seconds'] == 210
+    assert history['extra_usage']['used_credits'] == 450 and history['extra_usage']['monthly_limit'] == 1000
+    assert history['reset_credits'][0]['count'] == 1 and history['reset_credits_stale']
+    assert history['reset_credits_observed_at'] == METER_NOW - 230 and history['reset_credits_age_seconds'] == 240
+    assert body['claudeFrameLine'] is None and 'chatgpt' not in body
+    assert selector == {'label': 'personal', 'identity': 'fixture-personal', 'epoch': 7}
+    assert not any(value in json.dumps(body) for value in ('fixture-monthly-identity', 'fixture-private-native',
+                                                          'Compatibility text', '/fixture/private', 'cc-fixture', 'fixture:1'))
+
+
+@pytest.mark.parametrize('drift', ['binding', 'viewed label', 'source', 'no enrollment', 'not in registry'])
+def test_unmatched_annual_usage_never_publishes(monkeypatch, drift):
+    selector = {'label': 'personal', 'identity': 'fixture-personal', 'epoch': 7}
+    meter_accounts(monkeypatch, selector, [None if drift == 'no enrollment' else METER_REVISION])
+    data = meter_wire()
+    if drift == 'binding':
+        data['claude']['credential_binding']['revision'] = 'b' * 32
+    elif drift == 'viewed label':
+        data['claude']['account']['label'] = 'work'
+    elif drift == 'source':
+        data['claude']['source'] = 'fixture wrong meter source'
+    elif drift == 'not in registry':
+        monkeypatch.setattr(claude_accounts, 'account_labels', lambda: ['personal', 'work'])
+    monkeypatch.setattr(server, '_usage_script', lambda *a, **kw: data)
+    cache = server.UsageReadings(clock=lambda: METER_NOW, start=lambda work: work())
+    body = cache.snapshot(account='third')
+    assert 'claude' not in body and body['observedAt'] is None and body['ageSeconds'] is None
+
+
+def test_annual_usage_revalidates_revision_during_and_after_a_read(monkeypatch):
+    selector, revision = {'label': 'personal', 'identity': 'fixture-personal', 'epoch': 7}, [METER_REVISION]
+    meter_accounts(monkeypatch, selector, revision)
+    now, jobs, rotate = [METER_NOW], [], [True]
+
+    def cli(*args):
+        data = meter_wire()
+        data['claude']['credential_binding']['revision'] = revision[0]
+        if rotate[0]:
+            revision[0] = 'b' * 32  # Rotation while the old read is held.
+        return data
+
+    monkeypatch.setattr(server, '_usage_script', cli)
+    cache = server.UsageReadings(clock=lambda: now[0], start=jobs.append)
+    cache.snapshot(account='third')
+    jobs.pop()()
+    assert 'claude' not in cache.snapshot(account='third')
+    rotate[0] = False
+    now[0] += 30
+    cache.snapshot(account='third')
+    jobs.pop()()
+    assert cache.snapshot(account='third')['claude']['credential_binding']['revision'] == 'b' * 32
+    revision[0] = 'c' * 32  # The next cache hit must not need a provider read to hide older evidence.
+    assert 'claude' not in cache.snapshot(account='third')
+
+
+def test_selected_annual_usage_does_not_replay_a_prior_selector_epoch(monkeypatch):
+    selector = {'label': 'third', 'identity': 'fixture-third', 'epoch': 7}
+    meter_accounts(monkeypatch, selector, [METER_REVISION])
+    now, jobs, calls = [METER_NOW], [], []
+
+    def cli(*args):
+        calls.append(args)
+        data = meter_wire()
+        data['claude']['account'].update(epoch=selector['epoch'], identity=selector['identity'])
+        if len(calls) == 1:
+            selector.update(label='personal', epoch=8)
+            selector.update(label='third', epoch=9)
+        return data
+
+    monkeypatch.setattr(server, '_usage_script', cli)
+    cache = server.UsageReadings(clock=lambda: now[0], start=jobs.append,
+                                 run_chatgpt=lambda: {'chatgpt': {'ok': True}})
+    cache.snapshot(force=True)
+    jobs.pop(0)()
+    jobs.pop(0)()
+    assert 'claude' not in cache.snapshot()
+    assert cache.snapshot(account='third')['claude']['windows'][0]['percent'] == 41
+    now[0] += 30
+    cache.snapshot()
+    assert len(jobs) == 1
+    jobs.pop(0)()
+    selected, named = cache.snapshot(), cache.snapshot(account='third')
+    assert selected['claude'] == named['claude']
+    assert selected['claude']['account'] == {'label': 'third', 'epoch': 9}
+    assert selected['observedAt'] == named['observedAt'] == METER_NOW - 6
+    assert calls == [('--provider', 'claude', '--refresh-only'), ('--provider', 'claude')]
+
+
+@pytest.mark.parametrize('shape', ['aged cache', 'elapsed reset', 'missing reset', 'missing observation'])
+def test_annual_usage_keeps_unknown_distinct_from_monthly_history(monkeypatch, shape):
+    meter_accounts(monkeypatch, {'label': 'personal', 'epoch': 7}, [METER_REVISION])
+    now, jobs, data = [METER_NOW], [], meter_wire()
+    clause = data['claude']
+    clause['windows'].pop()  # No restored short window, even if one was previously cached.
+    if shape == 'elapsed reset':
+        clause['windows'][0]['resets_at'] = METER_NOW
+    elif shape == 'missing reset':
+        clause['windows'][0]['resets_at'] = None
+    elif shape == 'missing observation':
+        clause['observed_at'] = None
+        clause['native_quota']['observed_at'] = None
+        clause['native_overage'].update(state='unknown', observed_at=None, isUsingOverage=True)
+    monkeypatch.setattr(server, '_usage_script', lambda *a: data)
+    cache = server.UsageReadings(clock=lambda: now[0], start=jobs.append)
+    cache.snapshot(account='third')
+    jobs.pop()()
+    if shape == 'aged cache':
+        now[0] += 114  # Exactly 120 seconds since the frame, not since it entered the pane.
+    body = cache.snapshot(account='third')
+    reading = body['claude']
+    assert not reading['ok'] and [w['percent'] for w in reading['windows']] == [None]
+    assert body['observedAt'] == clause['observed_at']
+    assert reading['monthly']['windows'][0]['percent'] == 13 and reading['monthly']['status'] == 'stale'
+    assert reading['monthly']['reset_credits_observed_at'] == METER_NOW - 230
+    if shape in ('aged cache', 'missing observation'):
+        assert reading['native_overage']['state'] == 'unknown'
+
+
+def test_annual_metadata_neither_lends_a_short_window_nor_overrides_a_legacy_monthly_read(monkeypatch):
+    selected, revision = {'label': 'third', 'identity': 'third-private', 'epoch': 7}, [METER_REVISION]
+    meter_accounts(monkeypatch, selected, revision)
+    now, payload = [METER_NOW], [NamedUsageTests.reading('third', 12)]
+    payload[0]['claude']['windows'].append({'label': 'five-hour', 'percent': 29})
+    monkeypatch.setattr(server, '_usage_script', lambda *a: payload[0])
+    cache = server.UsageReadings(clock=lambda: now[0], start=lambda work: work())
+    assert [w['percent'] for w in cache.snapshot(account='third')['claude']['windows']] == [12, 29]
+    now[0] += 30
+    payload[0] = meter_wire()
+    payload[0]['claude']['windows'].pop()
+    body = cache.snapshot(account='third', force=True)
+    assert [w['percent'] for w in body['claude']['windows']] == [41]
+    assert body['ageSeconds'] == 36
 
 
 if __name__ == '__main__':

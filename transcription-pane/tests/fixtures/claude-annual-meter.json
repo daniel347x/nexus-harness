@@ -1,0 +1,73 @@
+{
+  "claude": {
+    "ok": true,
+    "status": "ok",
+    "source": "native rate-limit frame · Claude Code annual OAuth",
+    "account": {"label": "third", "epoch": null, "identity": null},
+    "windows": [
+      {"label": "weekly", "kind": "seven_day", "percent": 41, "resets_at": 1800086400},
+      {"label": "five-hour", "kind": "five_hour", "percent": 20, "resets_at": 1800009000}
+    ],
+    "observed_at": 1799999994,
+    "age_seconds": 6,
+    "stale": false,
+    "error": null,
+    "needs_login": true,
+    "login": {"label": "third", "state": "expired", "usable_for_new_work": false},
+    "plan": null,
+    "opus_separate": null,
+    "extra_usage": null,
+    "extra_usage_enabled": null,
+    "reset_credits": null,
+    "monthly": {
+      "account": {"label": "third", "epoch": null, "identity": "fixture-monthly-identity"},
+      "source": "api/oauth/usage · Claude Code login",
+      "status": "stale",
+      "stale": true,
+      "observed_at": 1799999800,
+      "age_seconds": 200,
+      "windows": [
+        {"label": "Fable weekly", "kind": "weekly_scoped", "percent": 13, "resets_at": "2027-01-14T08:00:00Z"}
+      ],
+      "extra_usage": {
+        "is_enabled": true,
+        "used_credits": 450,
+        "monthly_limit": 1000,
+        "currency": "USD",
+        "decimal_places": 2,
+        "monthly_remaining": 550
+      },
+      "reset_credits": [{"count": 1, "expires_at": 1800086400, "clears": ["seven_day"]}],
+      "reset_credits_observed_at": 1799999770,
+      "reset_credits_age_seconds": 230,
+      "reset_credits_stale": true
+    },
+    "credential_binding": {"mode": "annual_oauth", "label": "third", "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    "native_quota": {
+      "observed_at": 1799999994,
+      "age_seconds": 6,
+      "stale": false,
+      "execution_id": "cc-fixture-1",
+      "generation": 2,
+      "cursor": "fixture:1",
+      "status": "allowed_warning",
+      "type": "seven_day",
+      "resets_at": 1800086400,
+      "exhausted": false
+    },
+    "native_overage": {
+      "state": "allowed",
+      "overageStatus": "allowed",
+      "overageDisabledReason": null,
+      "isUsingOverage": null,
+      "overageResetsAt": null,
+      "observed_at": 1799999994,
+      "age_seconds": 6,
+      "stale": false,
+      "reset_passed": false
+    }
+  },
+  "chatgpt": null,
+  "claude_frame_line": null,
+  "account_requested": "third"
+}

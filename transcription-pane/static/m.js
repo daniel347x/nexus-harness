@@ -596,20 +596,31 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneQuotaShade,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Display-only weekly quota shading from cached readings: Claude uses the actual generation login in OCAccounts or a matching-labelled default reading; unknown login never borrows the default. OpenCode openai models use ChatGPT. No per-chip request; missing unavailable or reset windows shade nothing.,
+  //   comment=Display-only weekly quota shading for the actual generation login or ChatGPT model family. Native annual evidence expires on its own clock and must match the viewed label and revision. No per-chip read or change to measured context.,
   // ]
   function quotaShade(row) {
     const model=typeof row?.model === 'string' ? row.model : row?.model ? [row.model.providerID,row.model.id].join('/') : '';
     const family=backendOf(row) === 'opencode' ? (/^openai\//.test(model) ? 'chatgpt' : null) : 'claude';
     const label=row?.account?.label;
-    const cached=family === 'claude' && label ? window.OCAccounts?.get($('account'))?.state.quotas.get(label)?.claude : null;
-    const reading=family === 'claude' ? (label ? (cached?.account?.label === label ? cached :
-      state.usage?.claude?.account?.label === label ? state.usage.claude : null) : null) : family ? state.usage?.[family] : null;
+    const accounts=family === 'claude' ? window.OCAccounts?.get($('account'))?.state : null;
+    const cached=family === 'claude' && label ? accounts?.quotas.get(label) : null;
+    const data=family === 'claude' ? (cached?.claude?.account?.label === label && label ? cached :
+      label && state.usage?.claude?.account?.label === label ? state.usage : null) : state.usage;
+    const reading=family ? data?.[family] : null;
     if (!reading || (!reading.ok && !reading.stale)) return null;
-    const now=Date.now()/1000, windows=Array.isArray(reading.windows) ? reading.windows : [];
+    let now=Date.now()/1000;
+    const annual=family === 'claude' && reading.source === window.OCAccounts?.ANNUAL_SOURCE && !!reading.source;
+    if (annual) {
+      const drift=Math.max(0, (Date.now()-data.receivedAt)/1000);
+      now=data.now+drift;
+      if (!reading.ok || !window.OCAccounts.annualQuotaMatches(reading,label,accounts?.status) ||
+          !window.OCAccounts.annualQuotaCurrent(reading,now,Number.isFinite(data.ageSeconds) ? data.ageSeconds+drift : null)) return null;
+    }
+    const windows=Array.isArray(reading.windows) ? reading.windows : [];
     const level=w => {
       if (!w || typeof w.percent !== 'number' || !Number.isFinite(w.percent)) return null;
       const resets=typeof w.resets_at === 'number' ? w.resets_at : typeof w.resets_at === 'string' ? Date.parse(w.resets_at)/1000 : NaN;
+      if (annual && (!Number.isFinite(resets) || resets <= now)) return null;
       if (Number.isFinite(resets) && resets <= now) return 0; // reset since the reading: nothing to show
       return Math.max(0,Math.min(1,(w.percent-QUOTA_SHADE_FROM)/(QUOTA_SHADE_FULL-QUOTA_SHADE_FROM)));
     };
@@ -5126,7 +5137,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // Banked rate-limit resets, one entry per source that reports them, each reading carrying a
   // reset_credits list of the same shape (a Claude grant adds count and clears).
   // GPT banked resets belong to the viewed native account in OCChatGPTAccounts, not this default poll.
-  const BANKED_SOURCES=[{name:'Claude (active account)',reading:u=>u?.claude}];
+  const BANKED_SOURCES=[{name:'Claude (active account)',reading:u=>u?.claude?.source &&
+    u.claude.source === window.OCAccounts?.ANNUAL_SOURCE ? u.claude.monthly : u?.claude}];
   const WEEKDAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
   const CLEARS={seven_day:'weekly'};
   // "Thu 10-22 15:24": the phone's local time, to the minute.
@@ -5138,7 +5150,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@bankedResetNodes,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Banked resets by source: held grants, expiry/countdown and cleared windows, urgent within 24h; primary or banked-only 429s show a quiet note and the shared endpoint retry countdown, never a false zero. Retained lists show their own observation age and stale flag independently of healthy quota, and a stale summary is a boxed 18px orange warning.,
+  //   comment=Banked resets are monthly detail; an annual fallback keeps any retained list on the monthly banked observation, not the frame clock. Preserve the separate stale marker, grant expiry and primary or banked retry notes.,
   // ]
   function bankedResetNodes(u, now, waiting) {
     const nodes=[], at=c=>Number.isFinite(c?.expires_at) ? c.expires_at : Infinity, count=c=>Number.isInteger(c.count) && c.count > 0 ? c.count : 1;

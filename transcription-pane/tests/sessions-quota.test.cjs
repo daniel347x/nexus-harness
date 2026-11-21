@@ -96,6 +96,19 @@ test('a stale Claude last-good reading keeps its windows with the provider age a
   assert.doesNotMatch(noGood[0].title,/HTTP 429/);
 });
 
+test('the default annual quota never uses the monthly stale-grace period or an absent reset',()=>{
+  const {claude}=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/claude-annual-meter.json'),'utf8'));
+  const now=claude.observed_at+6;
+  const u=reading({claude,ageSeconds:6,now,chatgpt:{ok:true,windows:[{label:'weekly',percent:70,resets_at:now+86400}]}});
+  const good=quotaGauges(u,now);
+  assert.deepEqual(brief(good),[['claude','wk',41,'known'],['claude','five-hour',20,'known'],['chatgpt','wk',70,'known']]);
+  assert.match(good[0].title,/Annual fallback.*as of/);
+  assert.deepEqual(brief(quotaGauges({...u,ageSeconds:120},now+114)).slice(0,2),
+    [['claude','wk',null,'unknown'],['claude','five-hour',null,'unknown']]);
+  claude.windows[0].resets_at=null;
+  assert.deepEqual(brief(quotaGauges(u,now))[0],['claude','wk',null,'unknown']);
+});
+
 test('narrow rows give up the bracketed time first (short, then gone), then the provider words, then the window names',()=>{
   const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
   const width=sel=>+new RegExp('@container \\(max-width:(\\d+)px\\) \\{ \\.'+sel+' \\{ display:none').exec(css)[1];

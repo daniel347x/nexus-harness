@@ -1110,6 +1110,18 @@
       !bankedNotes().includes('as of the last reading')&&!bankedNotes().includes('next read in'));
     check('a banked list from the provider’s 1 h cache names its own read age, never the quota reading’s ['+bankedNotes()+']',
       bankedNotes()==='Claude (active account) · none banked · banked list read 30 min ago');
+    const annualWire=(await (await fetch(new URL('fixtures/claude-annual-meter.json',location.href))).json()).claude;
+    const nativeClock=nowSeconds()-6, monthlyClock=nowSeconds()-600, bankedClock=nowSeconds()-1800;
+    const priorUsage=phoneFixture.usage;
+    phoneFixture.usage={...priorUsage, observedAt:nativeClock, ageSeconds:6, claude:{
+      ...annualWire, observed_at:nativeClock, native_quota:{...annualWire.native_quota,observed_at:nativeClock},
+      monthly:{...annualWire.monthly, observed_at:monthlyClock, reset_credits_observed_at:bankedClock,
+        reset_credits:[{count:1,expires_at:nowSeconds()+172800,clears:['seven_day']}]}}};
+    await api.readUsage(true);
+    check('a current annual reading keeps the active banked list dated and stale on its original clock',
+      bankedNotes()==='Claude (active account) · 1 available · as of the last reading · banked list read 30 min ago [stale]'&&
+      bankedSubs(0)==='clears weekly');
+    phoneFixture.usage=priorUsage;await api.readUsage(true);
     phoneFixture.readouts[A.executionId]={state:'unavailable',reason:'no matching-generation host call and the generation cutoff is unknown'};
     phoneFixture.now+=11000;await api.readContexts();
     check('a newer unknown read keeps the last measured figure, marked as last known (the desktop gauge’s rule)',
@@ -1805,6 +1817,15 @@
     const mixedReads=phoneFixture.requests.length;
     check('mixed accounts: actual Personal generation uses cached Personal 80%, not new-default Work 99%; display makes no request',
       api.quotaShade(A)?.weekly===0.5&&phoneFixture.requests.length===mixedReads);
+    const annualData={now:phoneFixture.now/1000,receivedAt:phoneFixture.now,ageSeconds:6,claude:{
+      ...annualWire,account:{label:'personal'},observed_at:phoneFixture.now/1000-6,
+      credential_binding:{...annualWire.credential_binding,label:'personal'},
+      windows:[{label:'weekly',kind:'seven_day',percent:80,resets_at:phoneFixture.now/1000+3600}]}};
+    shadeAccounts.set('personal',annualData);
+    check('a current annual window shades its own login without repainting the measured context gauge',
+      api.quotaShade(A)?.weekly===0.5&&phoneFixture.requests.length===mixedReads);
+    annualData.ageSeconds=120;
+    check('stale annual evidence shades nothing, without another poll',api.quotaShade(A)===null&&phoneFixture.requests.length===mixedReads);
     shadeAccounts.delete('personal');
     check('mixed accounts: no actual-account reading or no actual login never borrows the default',
       api.quotaShade(A)===null&&api.quotaShade({...A,account:null})===null);
