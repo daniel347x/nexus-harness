@@ -3,7 +3,7 @@
 // The fixture asks for a layout with window.deviceRequest {width, height, mobile}; this applies it and resolves the
 // page's deviceRequest handshake (mobile defaults true; mobile:false gives a desktop layout). window.tapAt asks for a trusted mouse click (or kind:'touch' tap) at a fixed point (the browser's own
 // focus/blur and hit-testing, not element.click); count:2 repeats at the same point, and holdMs holds the last touch.
-// window.wheelAt {x, y, deltaY, count, interval} asks for that many trusted
+// window.wheelAt {x, y, deltaX=0, deltaY, count, interval} asks for that many trusted
 // wheel events; window.gestureAt {x, y, yDistance, steps, interval} for a trusted touch drag released while still moving,
 // which flings on (Chrome's own compositor momentum). window.touchDownAt {x, y} puts a trusted finger down and keeps it
 // there until the page sets window.touchUpAt (true), which lifts it in place: what the page models meanwhile (a keyboard
@@ -78,8 +78,8 @@ const metrics=(width,height,mobile=true)=>({width,height,deviceScaleFactor:2,mob
       }
       const wheel=await evaluate('window.wheelAt?JSON.stringify(window.wheelAt):""');
       if(wheel){
-        const {x,y,deltaY,count,interval}=JSON.parse(wheel);await evaluate('window.wheelAt=null');
-        for(let i=0;i<count;i++){await call('Input.dispatchMouseEvent',{type:'mouseWheel',x,y,deltaX:0,deltaY});await sleep(interval);}
+        const {x,y,deltaX=0,deltaY,count,interval}=JSON.parse(wheel);await evaluate('window.wheelAt=null');
+        for(let i=0;i<count;i++){await call('Input.dispatchMouseEvent',{type:'mouseWheel',x,y,deltaX,deltaY});await sleep(interval);}
         await evaluate('window.wheeled=true');
       }
       const gesture=await evaluate('window.gestureAt?JSON.stringify(window.gestureAt):""');

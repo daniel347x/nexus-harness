@@ -36,7 +36,7 @@
       {schemaVersion:1,revision:String(revision),stars,retainedNotes:{},retainedNoted:{}}));
   };
   const events=[];for(const type of ['wheel','touchstart','touchmove'])document.addEventListener(type,e=>{
-    const row={type,trusted:e.isTrusted,target:e.target.className};events.push(row);queueMicrotask(()=>row.prevented=e.defaultPrevented);
+    const row={type,trusted:e.isTrusted,target:e.target.className,...(type==='wheel'?{deltaX:e.deltaX,deltaY:e.deltaY}:{})};events.push(row);queueMicrotask(()=>row.prevented=e.defaultPrevented);
   },{passive:true});
   const device=async(width,height,mobile)=>{const token=Date.now();window.deviceRequest={width,height,mobile,token};await until(()=>window.deviceApplied===token,'device layout');await sleep(100);};
   const tap=async(node,kind='mouse')=>{node.scrollIntoView({block:'nearest',inline:'nearest'});await sleep(80);const r=node.getBoundingClientRect();
@@ -62,10 +62,10 @@
       scrollWidth:reader.scrollWidth,overflowX:s.overflowX,overflowY:s.overflowY,overscrollY:s.overscrollBehaviorY},
     regions:{height:r.clientHeight,scrollHeight:r.scrollHeight,overscrollY:getComputedStyle(r).overscrollBehaviorY}
   };};
-  const input=async(p,touch)=>{
+  const input=async(p,touch,deltaX)=>{
     if(touch){window.gestured=false;window.gestureAt={x:p.x,y:p.y,yDistance:-200,steps:16,interval:12};
       await until(()=>window.gestured,'trusted touch drag');
-    }else{window.wheeled=false;window.wheelAt={x:p.x,y:p.y,deltaY:180,count:3,interval:35};await until(()=>window.wheeled,'trusted wheel');}
+    }else{window.wheeled=false;window.wheelAt={x:p.x,y:p.y,deltaX,deltaY:180,count:3,interval:35};await until(()=>window.wheeled,'trusted wheel');}
     await sleep(250);
   };
   const scrollCheck=async(name,{touch=false,node=null,wideExpected=false,probe=false}={})=>{
@@ -106,10 +106,28 @@
       big().querySelector('[data-mode="'+mode+'"]').click();if((wrap().getAttribute('aria-pressed')==='true')!==wrapped)wrap().click();
       await scrollCheck('desktop Expand '+mode+', Wrap '+(wrapped?'on':'off'),{wideExpected:mode==='source'&&!wrapped,probe:true});
     }
-    reader().scrollLeft=100;record('Wrap off keeps sideways scrolling and horizontal containment',reader().scrollLeft===100&&getComputedStyle(reader()).overscrollBehaviorX==='contain');
+    reader().scrollLeft=100;record('Wrap off keeps sideways scrolling and horizontal containment',reader().scrollLeft===100&&getComputedStyle(regions()).overscrollBehaviorX==='contain');
     record('Source remains the exact saved message',reader().textContent===text);
     record('inline list still owns its capped, contained scroller',getComputedStyle(desktop.item(key).querySelector('.opc-stars-reader')).overscrollBehaviorY==='contain'&&
       desktop.item(key).querySelector('.opc-stars-reader').scrollHeight>desktop.item(key).querySelector('.opc-stars-reader').clientHeight);
+    // Give the document behind the fixed overlay real horizontal room, so this is not a computed-style assertion.
+    const spacer=document.createElement('div');spacer.style.cssText='position:absolute;left:2200px;top:0;width:40px;height:1px';fixture.append(spacer);
+    const behind=document.scrollingElement,beforeURL=location.href,behindList=desktop.host.querySelector('.opc-stars-items');
+    const angled=async (name,wrapped)=>{
+      if ((wrap().getAttribute('aria-pressed')==='true')!==wrapped) wrap().click();
+      regions().scrollTop=0;reader().scrollLeft=reader().scrollWidth;await sleep(120);
+      const p=textPoint(reader()),x=reader().scrollLeft,cap=reader().scrollWidth-reader().clientWidth,y=regions().scrollTop,n=events.length;
+      const outside=[behind.scrollLeft,behind.scrollTop,behindList.scrollLeft,behindList.scrollTop];
+      await input(p,false,55);
+      const after=regions().scrollTop,seen=events.slice(n);
+      record(name,(wrapped?cap===0:cap>0&&x===cap)&&after>y+30&&seen.some(e=>e.trusted&&e.deltaX>0&&e.deltaY>0&&!e.prevented),{x,cap,y,after,seen});
+      return {outside,same:outside.every((v,i)=>v===[behind.scrollLeft,behind.scrollTop,behindList.scrollLeft,behindList.scrollTop][i])};
+    };
+    const noRoom=await angled('CV-03: an angled wheel over text with no sideways room scrolls it vertically',true);
+    const rightEdge=await angled('CV-03: an angled wheel at the Wrap-off right end scrolls vertically',false);
+    record('CV-03: sideways wheel motion neither scrolls nor navigates the page behind the reader',
+      behind.scrollWidth>behind.clientWidth&&noRoom.same&&rightEdge.same&&location.href===beforeURL,{noRoom,rightEdge,behindWidth:behind.scrollWidth});
+    spacer.remove();
     await tap(big().querySelector('.opc-stars-expanded-close'));record('Close removes only the reader',!big()&&!!desktop.item(key).querySelector('.opc-stars-reader'));
     await tap(desktop.item(key).querySelector('.opc-stars-entry-more'));const menu=desktop.item(key).querySelector('.opc-stars-entry-menu');
     await tap(menu.querySelector('.opc-stars-menu-large'));await until(big,'Large view');await scrollCheck('desktop ⋯ → Large view, over Source text',{wideExpected:true});
@@ -123,6 +141,14 @@
     // The table must be brought into view without resetting the outer scroller for this one probe.
     const tp=textPoint(table),tb=regions().scrollTop;await input(tp,false);record('desktop rendered table chains to content',regions().scrollTop>tb+30,{before:tb,after:regions().scrollTop});
     big().click();record('press outside removes whole reader',!big());
+    await open(desktop);
+    const expand=desktop.item(key).querySelector('.opc-stars-expand'),focus=document.activeElement?.className,oldTop=behindList.scrollTop;
+    regions().scrollTop=0;await press('PageDown',34);const paged=regions().scrollTop;
+    await press('ArrowDown',40);const arrowed=regions().scrollTop,listTop=behindList.scrollTop;
+    await press('Escape',27);
+    record('CV-04: trusted mouse Expand gives PageDown and ArrowDown to the reader; Escape returns focus to Expand',
+      focus==='opc-stars-regions'&&paged>30&&arrowed>paged&&listTop===oldTop&&!big()&&document.activeElement===expand,
+      {focus,paged,arrowed,oldTop,listTop,returned:document.activeElement?.className});
     await open(desktop,callKey);big().querySelector('[data-mode="raw"]').click();wrap().click();
     await scrollCheck('desktop saved tool Output, Wrap off',{wideExpected:true,node:big().querySelector('[data-region="output"]'),probe:true});
     big().querySelector('.opc-stars-expanded-close').click();

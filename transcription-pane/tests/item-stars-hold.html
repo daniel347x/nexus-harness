@@ -16,7 +16,8 @@
     for(let n=0;n<14;n++)S[key(n)]={kind:'message',role:'assistant',session:'opencode:ses_hold',time:1760000000+n,pinned_at:1760001000-n,availability:'full',
       excerpt:'Hold entry '+n+': '+'a line of its saved text. '.repeat(5),label:{title:'Manager-Session-248',role:'Manager',managerSession:'248'},...(n%3?{}:{note:'Note '+n})};
     const real=window.fetch.bind(window);
-    const listBody=()=>{const entries={};for(const [k,v] of Object.entries(S))entries[k]={...v,starred:true};return {schemaVersion:1,kind:'item-favorites',revision:'1',entries,retainedNotes:{},retainedNoted:{}};};
+    let revision=1;
+    const listBody=()=>{const entries={};for(const [k,v] of Object.entries(S))entries[k]={...v,starred:true};return {schemaVersion:1,kind:'item-favorites',revision:String(revision),entries,retainedNotes:{},retainedNoted:{}};};
     window.fetch=async(url,init)=>String(url).startsWith('/api/marks/item-favorites')?new Response(JSON.stringify(listBody())):String(url).startsWith('/api/item-stars')?new Response(JSON.stringify({schemaVersion:1,revision:'1',stars:S,retainedNotes:{},retainedNoted:{}})):real(url,init);
     const opened=[];window.opcNoteEditor={open(spec){opened.push(spec);return true;}};  // availability, and who asked
     for(const code of [marks,stars]){const script=document.createElement('script');script.textContent=code;document.body.append(script);}
@@ -44,6 +45,13 @@
     record('a real drag that starts on a head scrolls the list: no menu, no entry opened '+JSON.stringify({before,after:Math.round(list.scrollTop),from,
       height:[list.scrollHeight,list.clientHeight],page:scrollY,hit:document.elementFromPoint(from.x,from.y)?.className}),
       list.scrollTop>before+50&&!host.querySelector('.opc-stars-menu:popover-open')&&!host.querySelector('.opc-stars-item[data-open="true"]'));
+    list.scrollTop=0;await sleep(200);
+    const held=item(1),other=item(0);await down(at(head(1)));await sleep(650);
+    S[key(0)].note='Note changed during trusted hold';revision++;await opcItemStars.refresh();
+    const beforeLift=held===item(1)&&held.dataset.held==='true'&&!other.textContent.includes(S[key(0)].note);
+    await up();await sleep(450);
+    record('U19: trusted press holds an adopted note repaint through lift and opens the same row menu',
+      beforeLift&&item(1)===held&&item(0)===other&&other.textContent.includes(S[key(0)].note)&&isOpen(1)&&!held.dataset.open);
   }catch(e){record('fixture: '+(e.message || e),false);}
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));

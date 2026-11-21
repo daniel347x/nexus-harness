@@ -762,10 +762,68 @@
     }finally{for(const actor of actors)actor.dispose();}
   }
 
+  async function measureKeyedStars() {
+    const params=new URLSearchParams(location.search),count=Number(params.get('count')||3000),
+      device=params.get('device')||'desktop',source=params.get('source')||'host-stored',longNoteEvery=250,program='U19MN1';
+    const fixture=H.makeScaleFixture({source,rows:531}),library=await H.makeLibraryFixture({count,fixture,longNoteEvery});
+    fixture.descriptor.program=program;
+    for(const entry of Object.values(library.entries))entry.label.program=program;
+    const librarySha256=await H.hashFixture(library),fixtureSha256=await H.hashFixture(fixture);
+    const reader=H.makeReader({fixtures:[fixture],library,origin:location.origin}),id='u19-'+device,raw=[];
+    const evidence=window.conversationFixtureEvidence={count,device,source,longNoteEvery,librarySha256,fixtureSha256,raw,
+      environment:{userAgent:navigator.userAgent,transport:'C13 inert fixture',threshold:null}};
+    const witness=r=>r&&{id:r.id,path:r.path,method:r.method,status:r.status,at:r.at,deliveredAt:r.deliveredAt,rule:r.rule};
+    const paint=async()=>{for(let n=0;n<2;n++)await new Promise(r=>requestAnimationFrame(r));};
+    reader.plan({id:'cold-stars',tab:id,host:device,path:H.ITEM_FAVORITES,method:'GET',hold:true});
+    const actor=await mountConversationShell({device,id,reader});
+    try{
+      await actor.dispatch({type:'open',source,captureFirstPage:source==='host-replay'});
+      const {api,w,d}=actor,stars=w.opcItemStars,host=d.getElementById(device==='phone'?'m-starred':'stars-list');
+      if(device==='phone'&&api.state.viewing)api.state.viewing.program=program;
+      if(device==='desktop')api.state.session.program=program;
+      const head=scope=>host.querySelector('[data-scope="'+scope+'"]'),rows=()=>[...host.querySelectorAll('.opc-stars-item')];
+      const key=fixture.events[1].star.key, row=()=>host.querySelector('[data-key="'+key+'"]'), now=()=>performance.now();
+      const cold=now();
+      if(device==='phone')api.starred('all');else api.openStars('all');
+      const first=await until(()=>[...reader.pending.values()].find(p=>p.request.rule==='cold-stars')?.request,'held cold list reply');
+      reader.release('cold-stars');
+      await until(()=>host.querySelectorAll('.opc-stars-item').length===count,'first whole list');
+      await paint();
+      raw.push({metric:'first-usable-starred',ms:now()-cold,receipt:witness(first),count:rows().length});
+      for(const scope of ['all','conversation','program']){
+        const before=now(),button=head(scope);
+        check(device+' '+count+' '+scope+': scope is offered',!!button&&!button.hidden);
+        button.click();await paint();
+        const nodes=rows(),keys=new Set(nodes.map(node=>node.dataset.key)),items=host.querySelector('.opc-stars-items');
+        const keySetMatches=keys.size===count&&Object.keys(library.entries).every(k=>keys.has(k));
+        items.scrollTop=items.scrollHeight;await paint();
+        const end=nodes.at(-1)?.getBoundingClientRect(),frame=items.getBoundingClientRect();
+        check(device+' '+count+' '+scope+': every exact key remains mounted and the last row is reachable',
+          nodes.length===count&&keySetMatches&&end.top<frame.bottom&&end.bottom>frame.top);
+        raw.push({metric:'scope-reconcile',scope,ms:now()-before,rows:nodes.length});
+        row().scrollIntoView({block:'nearest'});
+        const beforeEdit=row(),peer=rows().find(node=>node!==beforeEdit),text='Exact MN1 note '+scope;
+        const start=now(),saved=await stars.saveNote(key,text);
+        await until(()=>row()?.querySelector('.opc-stars-note-text')?.textContent===text,'note is visible on the exact row');await paint();
+        const post=reader.requests.findLast(r=>r.method==='POST'&&r.path===H.ITEM_FAVORITES&&r.body?.key===key);
+        raw.push({metric:'note-save-and-repaint',scope,ms:now()-start,receipt:witness(post),sameRow:row()===beforeEdit,samePeer:peer.isConnected});
+        check(device+' '+count+' '+scope+': exact saved note and ACK',saved?.ok!==false&&reader.library.entries[key].note===text&&post?.status===200);
+        const n=reader.requests.length,showStart=now();
+        row().querySelector('.opc-stars-heading > .opc-stars-show').click();
+        await until(()=>actor.snapshot().rows.some(r=>r.itemKey===key&&r.flash),'Show flashes the exact key');await paint();
+        raw.push({metric:'show-by-permanent-key',scope,ms:now()-showStart,receipts:reader.requests.slice(n).filter(r=>r.path==='/api/item-stars/resolve').map(witness)});
+        if(device==='phone')api.starred(null);
+      }
+      evidence.errors=errors;
+    } finally { actor.dispose(); }
+  }
+
   try{
     check('fixture origin is ephemeral loopback, never production',/^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(location.origin)&&!['9911','9899'].includes(location.port));
     const manifest=await(await fetch('fixtures/conversation/manifest.json')).json(),traceFile=await(await fetch('fixtures/conversation/traces.json')).json();
-    if(scenario==='double-tap'){
+    if(scenario==='u19-stars-scale'){
+      await measureKeyedStars();
+    }else if(scenario==='double-tap'){
       window.conversationFixtureEvidence=await checkMessageDoubleTap();
     }else if(scenario==='baseline'){
       const baseline=await measureConversationBaseline(manifest);

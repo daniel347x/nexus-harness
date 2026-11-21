@@ -79,6 +79,7 @@
     if(!init?.method || init.method==='GET'){
       if(q.key&&S.heldBodies?.has(q.key))return S.heldBodies.get(q.key).then(()=>answer(S,url,init));
       if(q.key){S.bodyReads.push(q.key);const e=S.stars[q.key] || S.retained[q.key];return e?ok({schemaVersion:1,key:q.key,starred:!!S.stars[q.key],entry:e,body:S.bodies[q.key]}):err(404,'missing');}
+      if(S.indexFailure)return err(502,'unavailable','fixture pane restart');
       return q.rev===String(S.rev)?ok({schemaVersion:1,revision:String(S.rev),unchanged:true}):ok({schemaVersion:1,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes(),retainedNoted:retainedNoted()});
     }
     const body=JSON.parse(init.body);S.posts.push(body);
@@ -144,6 +145,76 @@
       add('user');return key;};
     return {E,add,star,tool,session};};
   const pin=(S,key,label)=>{S.stars[key]={...S.items[key].entry,session:key.slice(5,key.indexOf('@')),label,pinned_at:1760000500};S.bodies[key]=S.items[key].body;};
+  const reviewKeyed=async(w,host,S)=>{
+    const d=w.document,api=w.opcItemStars,session='opencode:ses_u19',prefix='item:'+session+'@';
+    const oldMarkdown=w.opcMessageMarkdown,renders=[];
+    w.opcMessageMarkdown={render(...args){renders.push(args[1]);return oldMarkdown.render(...args);}};
+    const items=host.querySelector('.opc-stars-items'),filter=host.querySelector('.opc-stars-filter');
+    const search=words=>{filter.value=words;filter.dispatchEvent(new w.Event('input'));};
+    const item=i=>items.querySelector('[data-key="'+prefix+i+'"]'),note=i=>item(i)?.querySelector('.opc-stars-note-text');
+    try{
+      host.querySelector('[data-scope="all"]').click();search('Keyed fixture');
+      const words=i=>'### Keyed note '+i+'\n\n'+(i===0?'needle-only-in-a-long-offscreen-note\n\n'+('Exact stored words. '.repeat(450)):'Kept words '+i);
+      for(let i=0;i<232;i++){
+        const key=prefix+i;
+        S.stars[key]={kind:'message',role:'assistant',session,label:{title:'Keyed fixture',program:'KEYED1'},time:1760000000+i,
+          pinned_at:1760000000+i,excerpt:'Keyed fixture entry '+i,note:words(i),body:{sha256:'newer-capture'}};
+        S.bodies[key]={kind:'message',text:'Newer capture '+i+'\n\n'+('A line of evidence.\n\n'.repeat(35))};
+      }
+      S.rev++;await api.refresh();items.scrollTop=0;await sleep(150);
+      const other=item(231),far=item(0),target=item(230),nearNote=note(231),farRendered=!!note(0)?.querySelector('h3');
+      other.querySelector('.opc-stars-head').click();await until(()=>other.querySelector('.opc-stars-reader')||item(231).querySelector('.opc-stars-reader'),'keyed open');
+      const openRow=item(231),reader=openRow.querySelector('.opc-stars-reader'),topMenu=openRow.querySelector('.opc-stars-entry-menu');
+      reader.scrollTop=95;const oldY=reader.scrollTop;openRow.querySelector('.opc-stars-entry-more').click();
+      const rendersBefore=renders.length;
+      // This write is delivered by a fresh list read, not by A's editor. The entries have the same permanent keys.
+      S.stars[prefix+230].note='### One adopted change';S.rev++;await api.refresh();await sleep(120);
+      record('U19: an external note change retains the actual other rows and inline reader nodes',
+        item(231)===openRow&&item(0)===far&&item(230)===target&&item(231).querySelector('.opc-stars-reader')===reader&&reader.scrollTop===oldY&&oldY>0);
+      const draws=renders.slice(rendersBefore).filter(text=>text?.startsWith('### Keyed note ')||text==='### One adopted change');
+      record('U19: one external note change does not rerender unrelated Markdown even past the old 200 entry cache',
+        draws.length<=1&&draws.every(text=>text==='### One adopted change'));
+      record('U19: an unrelated open native menu survives an external note change',topMenu.matches(':popover-open'));
+      S.indexFailure=true;await api.refresh();await sleep(50);
+      record('U19: a warm pane restart keeps last good rows and menu with an honest unavailable line',
+        item(231)===openRow&&topMenu.matches(':popover-open')&&host.textContent.includes('Starred list unavailable'));
+      S.indexFailure=false;await api.refresh();
+      if(topMenu.matches(':popover-open'))topMenu.hidePopover();
+      const held=note(231)?.querySelector('p') || note(231),range=d.createRange(),selection=d.getSelection();
+      range.selectNodeContents(held);selection.removeAllRanges();selection.addRange(range);
+      S.stars[prefix+230].note='### While selection is held';S.rev++;await api.refresh();await sleep(30);
+      record('U19: held list selection and its exact note node survive the update',
+        held.isConnected&&selection.toString().includes('Kept words 231')&&!note(230)?.textContent.includes('While selection is held'));
+      selection.removeAllRanges();await sleep(60);
+      record('U19: selection release reconciles the held external update only',item(231)===openRow&&note(230)?.textContent.includes('While selection is held')&&(!nearNote||note(231)===nearNote));
+      S.stars[prefix+0].note='### Latest offscreen words\n\n'+S.stars[prefix+0].note.replace('### Keyed note 0','');S.rev++;await api.refresh();await sleep(40);
+      const deferred=!farRendered&&!note(0)?.querySelector('h3');
+      search('needle-only-in-a-long-offscreen-note');await sleep(120);
+      record('U19: scope and full-text filter find an unrendered long note and keep its row node',
+        deferred&&host.querySelectorAll('.opc-stars-item').length===1&&item(0)===far);
+      record('U19: the deferred note renders only its current text when visible',deferred&&note(0)?.querySelector('h3')?.textContent==='Latest offscreen words');
+      search('Keyed fixture');await sleep(80);
+      const shaRow=item(231);
+      if(shaRow.dataset.open!=='true')shaRow.querySelector('.opc-stars-head').click();
+      await until(()=>item(231)?.querySelector('.opc-stars-reader'),'cached newer capture');
+      S.stars[prefix+231].body={sha256:'restored-first-copy'};S.bodies[prefix+231]={kind:'message',text:'Exact restored first copy'};
+      S.rev++;const beforeReads=S.bodyReads.length;await api.refresh();await sleep(150);
+      record('CV-198: after the adopted saved-body SHA changes the open reader reads the restored first copy, not its cache',
+        S.bodyReads.length===beforeReads+1&&item(231)===shaRow&&item(231).querySelector('.opc-stars-reader')?.textContent==='Exact restored first copy');
+      // Restore-only is pending, but the retained note remains readable and actionable before the reply.
+      const key=prefix+231;S.retained[key]=S.stars[key];delete S.stars[key];S.rev++;await api.refresh();await sleep(60);
+      items.scrollTop=items.scrollHeight;await sleep(100);
+      S.order=[];item(231).querySelector('.opc-stars-entry-more').click();item(231).querySelector('.opc-stars-menu-star').click();
+      await until(()=>S.order.length===1,'held Star again reply');await sleep(30);
+      record('CV-195: Star again pending keeps the retained note on its exact item',note(231)?.textContent.includes('Kept words 231'));
+      S.order.shift().send();S.order=null;await sleep(40);
+    }catch(e){record('U19 keyed fixture: '+(e.message||e),false);}
+    finally{
+      S.order?.forEach(op=>op.send());S.order=null;S.indexFailure=false;w.opcMessageMarkdown=oldMarkdown;
+      for(const key of Object.keys(S.bodies).filter(k=>k.startsWith(prefix))){delete S.stars[key];delete S.retained[key];delete S.bodies[key];}
+      S.rev++;search('');await api.refresh();
+    }
+  };
   // Every new check ends with Note → successful Save closing its entry (red on the old code). Cancel/Escape/failure
   // and non-list callers are checked BEFORE that success, so these workflows also pin what must never close an entry.
    const reviewNotes=async(w,host,S,prefix,editorWin=w,resize=null)=>{
@@ -1377,6 +1448,7 @@
     de('history-target').disabled=false;de('history-target').click();await sleep(60);
     check('desktop: Use as Send / Refine target is the deliberate way out: view-only ends and the editor hears hello ['+hellos.length+']',hellos.length===1&&dapi.state.viewOnly===null);
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
+    await reviewKeyed(dw,de('stars-list'),DS);
 
     // Regression: this case fails if a lost reply is shown as Not saved, if Save again mints a new id or drops retry,
     // if a retry overwrites newer words, or if Versions loses either text.
