@@ -1283,7 +1283,7 @@ body.embedded > header { display: none; }
 :is(#item-stars,#stars-pane) .opc-stars-actions > button { flex:none; white-space:nowrap; padding-inline:8px; }
 :is(#item-stars,#stars-pane) .opc-stars-actions > :is(.opc-stars-more,.opc-stars-collapse) { min-width:28px; padding-inline:4px; }
 :is(#item-stars,#stars-pane) .opc-stars-outgoing { font-size:.85em; }
-/* The row's own native popover paints above the scroller, and leaves with the row on a repaint. A conversation entry's or
+/* The row's own native popover paints above the scroller, and leaves only when its row leaves. A conversation entry's or
    rounds row's ⋯ menu (item-stars.js itemMenu, .opc-item-menu) is the same menu, looking the same in the row it mounts in. */
 :is(#item-stars,#stars-pane) .opc-stars-menu,.opc-item-menu { position:fixed; inset:auto; margin:0; min-width:150px; max-width:calc(100vw - 16px); padding:4px;
   border:1px solid var(--line-strong); border-radius:8px; background:var(--surface-3); color:var(--text); box-shadow:0 6px 24px #0009; }

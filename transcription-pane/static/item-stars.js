@@ -584,7 +584,8 @@
   function copyAction(el, doc, label, cls, title, text) {
     const button = el('button', label, 'opc-stars-action ' + cls); button.type = 'button'; button.title = title;
     button.addEventListener('click', async () => {
-      button.textContent = await copyText(text(), doc) ? '✓ Copied' : 'Copy failed';
+      const value = text(), words = typeof value === 'string' ? value : await value;
+      button.textContent = typeof words === 'string' && await copyText(words, doc) ? '✓ Copied' : 'Copy failed';
       setTimeout(() => { button.textContent = label; }, 1500);
     });
     return button;
@@ -673,10 +674,20 @@
   //   id=opc-pane@opcItemStars.savedReader,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One reader for a saved copy or a whole message, read as the tool inspector and the phone's tool view read (tool-reading.js: snapshotViews once per copy, regionView, the selection-safe paint): a call's Input and Output as two regions with size, caption and exact Copy (an archived call its preview); a message's text as Markdown by default. Toggles on top: Readable · Pretty · Raw (call) or Rendered · Source (message; shown only where they change something), Wrap, Copy of the exact copy, and ⤢ Expand (not inside the large view). Choices live by key in list.reading (an opened ★ entry) or wholeReading (got.whole: a message read whole from the rounds list, readWhole); a toggle repaints every box showing that key. Without tool-reading.js the text shows plain.,
+  //   comment=The shared saved-copy and whole-message reader through tool-reading.js. Choices live by key and Copy uses the exact body; if adoption replaces a saved body while paint is held Copy follows that key's current read rather than the superseded bytes. Expand opens the same reader in its large view.,
   // ]
   function savedReader(key, entry, got, doc, expanded) {
     const el = maker(doc), {prose, parts, views} = savedViews(got), state = readingOf(key, prose, got.whole ? wholeReading : list.reading), saved = got.data?.body;
+    const owner = list;
+    const copySaved = project => {
+      if (got.whole || list !== owner || owner.bodies.get(key) === got) return project(saved, entry);
+      // An adopted SHA can invalidate the copy while a press or selection holds the paint. Join the same body read.
+      const slot = loadBody(key);
+      return slot.ready.then(() => {
+        const now = list === owner && owner.bodies.get(key);
+        return now?.data ? project(now.data.body, now.data.entry || entry) : null;
+      });
+    };
     const box = el('div', undefined, 'opc-stars-reading'); box.dataset.key = key; box.dataset.kind = prose ? 'message' : 'call';
     const why = SAVED[got.data?.entry?.availability || entry.availability];
     if (why) box.append(el('p', why, 'opc-stars-saved-note'));
@@ -696,7 +707,7 @@
     wrap.addEventListener('click', () => { state.wrap = !state.wrap; repaintReading(key); });
     const end = el('span', undefined, 'opc-stars-tools-end');
     end.append(copyAction(el, doc, 'Copy', 'opc-stars-copy-saved', prose ? 'Copy the saved message exactly' :
-      'Copy the saved copy exactly: the tool, its input and its output', () => savedText(saved, entry)));
+      'Copy the saved copy exactly: the tool, its input and its output', () => copySaved(savedText)));
     if (!expanded) {
       const grow = el('button', '⤢ Expand', 'opc-stars-action opc-stars-expand'); grow.type = 'button';
       grow.title = 'Read it in a large view over the list; Close or Escape comes back here';
@@ -711,7 +722,8 @@
         const head = el('div', undefined, 'opc-stars-region-head');
         head.append(el('span', part.label, 'opc-stars-region-label'),
           el('span', part.raw === null ? part.missing : globalThis.opcToolText?.size?.(part.bytes ?? bytesOf(part.raw)) || '', 'opc-stars-region-size'));
-        if (part.raw !== null) head.append(copyAction(el, doc, 'Copy', 'opc-stars-region-copy', 'Copy the exact saved ' + part.label.toLowerCase(), () => part.raw));
+        if (part.raw !== null) head.append(copyAction(el, doc, 'Copy', 'opc-stars-region-copy', 'Copy the exact saved ' + part.label.toLowerCase(),
+          () => copySaved(body => savedParts(body).parts.find(candidate => candidate.name === part.name)?.raw)));
         body.append(head);
       }
       io.caption = el('div', '', 'opc-stars-caption');
@@ -951,14 +963,22 @@
     }
     if (!ready.length) return;
     const anchor = listAnchor();
-    for (const row of ready) {
-      renderNote(row.noteText, row.note);
-      open.observer?.unobserve(row.noteText);
-    }
+    for (const row of ready) renderListNote(row);
     restoreListAnchor(anchor);
   }
-  function placeListRows(wanted) {
+  function renderListNote(row) {
+    if (!row?.noteText || !row.note || row.note !== noteOf(row.key, row.entry.note)) return;
+    renderNote(row.noteText, row.note);
+    row.owner.observer?.unobserve(row.noteText);
+  }
+  function placeListRows(wanted, changed) {
     const {items, tail} = list;
+    // The usual reordered note moves its own row, not all the unchanged rows between its old and new positions.
+    const at = changed ? wanted.indexOf(changed) : -1;
+    if (at >= 0 && changed.parentNode === items && items.moveBefore) {
+      const next = wanted[at + 1] || (tail.isConnected ? tail : null);
+      if (changed.nextSibling !== next && (!next || next.parentNode === items)) items.moveBefore(changed, next);
+    }
     let next = tail.isConnected ? tail : null, i = wanted.length - 1;
     while (i >= 0) {
       let node = wanted[i--];
@@ -990,8 +1010,8 @@
     const here = open.here?.() || {};
     const scope = open.shown = (open.scope === 'conversation' && !here.session) || (open.scope === 'program' && !here.program) ? 'all' : open.scope;
     const where = scope + '\n' + (scope === 'all' ? '' : scope === 'program' ? here.program : here.session);
-    const otherScope = where !== open.where, mode = JSON.stringify([open.kinds, open.sort, open.filter]);
-    const reconcile = open.structure || otherScope || mode !== open.mode;
+    const otherScope = where !== open.where, mode = JSON.stringify([open.kinds, open.sort, open.filter]), otherMode = mode !== open.mode;
+    const reconcile = open.structure || otherScope || otherMode;
     if (otherScope) { open.anchor = null; open.tail.remove(); items.scrollTop = 0; }
     const anchor = !otherScope && (reconcile || patches.size) ? listAnchor() : null;
     Object.assign(open, {where, mode, structure: false});
@@ -1021,7 +1041,7 @@
         if (row.noteText) open.observer?.unobserve(row.noteText);
         row.li.remove(); rows.delete(key);
       }
-      placeListRows(wanted);
+      placeListRows(wanted, !otherScope && !otherMode && patches.size === 1 ? rows.get(patches.values().next().value)?.li : null);
       const count = starred.length + noted.length, noting = open.kinds === 'noted';
       textOf(open.count, open.filter.trim() ? count + ' shown' : noting ? noted.length + ' noted' :
         starred.length + ' starred' + (noted.length ? ' · ' + noted.length + ' noted' : ''));
@@ -1254,7 +1274,14 @@
     };
     // Each action once, for the bottom row, its ⋯ and the top row's ⋯ alike.
     const editIt = () => {
-      editNote(key, entryNow(), () => { if (list === owner) { owner.open.delete(key); paintList(true, [key]); } }, {text: kept()});
+      editNote(key, entryNow(), () => {
+        if (list !== owner) return;
+        owner.open.delete(key); paintList(false, [key]);
+        // Saving from this row is an explicit request to read its note, even if Dan scrolled the row away meanwhile.
+        if (!owner.dirty && !holdsList(owner)) {
+          const anchor = listAnchor(); renderListNote(owner.rows.get(key)); restoreListAnchor(anchor);
+        }
+      }, {text: kept()});
     };
     const starIt = (ask = false) => {
       const entry = entryNow();
@@ -1514,7 +1541,7 @@
     group.title = 'Items you unstarred that still carry a note: tap an entry for its saved copy, Note, Delete note, or ☆ Star to restore it exactly';
     tail.setAttribute('aria-hidden', 'true'); tail.style.flex = 'none';
     top.append(el('strong', '★ Starred', 'opc-stars-title'), count, clear, ...(corner ? [corner] : []), scopes, kinds, sort, filter);
-    panel.append(top, items, unavailable, empty);
+    panel.append(top, items, empty, unavailable);
     if (globalThis.opcSeenLatest?.roundNoteFolds) {
       const actions = el('div', undefined, 'round-note-actions');
       actions.setAttribute('role', 'group'); actions.setAttribute('aria-label', 'Starred notes');

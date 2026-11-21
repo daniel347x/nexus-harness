@@ -572,12 +572,18 @@
       const ras=text=>{const box=deditor().querySelector('textarea');box.value=text;box.dispatchEvent(new dw.Event('input',{bubbles:true}));
         deditor().querySelector('.opc-note-ras').click();deditor().querySelector('.opc-note-ras-refine').click();};
       const style=node=>node?dw.getComputedStyle(node).outlineStyle:'';
+      const savedList=dd.createElement('section');
+      savedList.style.cssText='position:fixed;left:-1000px;top:0;width:300px;height:500px';
+      dd.body.append(savedList);
       try{
         const k3=C2.E[3].star.key,k1=C2.E[1].star.key,r3=()=>drow('E message 3'),r1=()=>drow('E message 1');
         const add3=()=>dadd(r3()),line3=()=>r3()?.querySelector(':scope > .opc-item-note'),line1=()=>r1()?.querySelector(':scope > .opc-item-note');
         r3().querySelector('.event-label > .event-star').click();await until(()=>DS.stars[k3]&&dshown(add3()),'E 3 starred');
+        dw.opcItemStars.openList({host:savedList,scope:'all'});
+        const saved=k=>savedList.querySelector('[data-key="'+k+'"]'),listRow=saved(k3);
         add3().click();await until(()=>deditor(),'E 3 window');ras('um a first note on E three');await until(()=>held.length===1,'E 3 refine');
         const pending=!deditor()&&add3().dataset.notePending==='pending'&&style(add3())==='dashed'&&dshown(add3())&&!shownLine(line3());
+        const listPending=saved(k3)===listRow&&listRow?.dataset.notePending==='pending'&&!listRow.querySelector('.opc-stars-note-text');
         const was=add3();
         await dapi.browse(dapi.state.inventory.find(r=>r.uuid===u1));await until(()=>dapi.state.session?.uuid===u1&&!dapi.state.loading&&drow('last answer'),'session 1 again');
         await dapi.browse(dapi.state.inventory.find(r=>r.uuid===u2));await until(()=>dapi.state.session?.uuid===u2&&!dapi.state.loading&&r3(),'session 2 again');await sleep(40);
@@ -585,8 +591,12 @@
         await change(dw,DS,()=>{DS.stars[k1]={kind:'message',role:'assistant',session:C2.session,label:{title:'Manager-Session-2'},pinned_at:1760000700,excerpt:'E message 1',note:'E one, before'};});
         line1().querySelector('.opc-item-note-edit').click();await until(()=>deditor(),'E 1 window');ras('um E one, refined');await until(()=>held.length===2,'E 1 refine');
         const two=line1().dataset.notePending==='pending'&&style(line1())==='dashed'&&add3().dataset.notePending==='pending';
+        const peer=saved(k1);
         held[0].resolve({text:'Note on E three.'});await until(()=>shownLine(line3())&&noteText(line3())==='Note on E three.','E 3 landed');
         const done=line3().dataset.notePending==='done'&&style(line3())==='solid'&&!dshown(add3())&&line1().dataset.notePending==='pending';
+        record('U19 matrix: a background RA&S acknowledgement changes just its keyed saved note, while the other run stays pending',
+          listPending&&saved(k3)===listRow&&saved(k1)===peer&&listRow.querySelector('.opc-stars-note-text')?.textContent.includes('Note on E three.')&&
+          listRow.dataset.notePending==='done'&&peer?.dataset.notePending==='pending');
         await sleep(1700);
         const cleared=!line3().dataset.notePending&&line1().dataset.notePending==='pending';
         held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));await until(()=>line1().dataset.notePending==='failed','red failed row');await sleep(10);
@@ -595,7 +605,7 @@
         record('desktop: RA&S outlines the row\'s 📝 (a first note) or note line while it refines and saves, also once the rows are rebuilt; each row on its own; the brief done cue, then nothing; a failed Refine keeps the row marked failed (red) with the reason on the status line, no toast '+
           JSON.stringify({pending,rebuilt,two,done,cleared,failed}),pending&&rebuilt&&two&&done&&cleared&&failed);
       }catch(e){record('desktop: the pending outline on conversation rows: '+(e.message || e),false);}
-      finally{dw.opcRefineCore=realCore;dw.localStorage.removeItem('refine_anthropic_api_key');if(deditor())dw.opcNoteEditor.close();}
+      finally{dw.opcItemStars.closeList();savedList.remove();dw.opcRefineCore=realCore;dw.localStorage.removeItem('refine_anthropic_api_key');if(deditor())dw.opcNoteEditor.close();}
     }
     // ---- the ↩ on the desktop viewer's rows: reply.js lives in the page AROUND the frame (index.html there), which this
     // fixture has not had; the test page stands in for it, with the real Edit Note engine, loaded after the viewer's own

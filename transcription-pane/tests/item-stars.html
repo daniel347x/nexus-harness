@@ -163,6 +163,10 @@
       }
       S.rev++;await api.refresh();items.scrollTop=0;await sleep(150);
       const other=item(231),far=item(0),target=item(230),nearNote=note(231),farRendered=!!note(0)?.querySelector('h3');
+      const initialDraws=renders.length;
+      api.listShown(true);await sleep(30);
+      record('CV-196: a duplicate ready/show callback leaves the first mounted rows and note draws alone',
+        item(231)===other&&item(0)===far&&renders.length===initialDraws);
       other.querySelector('.opc-stars-head').click();await until(()=>other.querySelector('.opc-stars-reader')||item(231).querySelector('.opc-stars-reader'),'keyed open');
       const openRow=item(231),reader=openRow.querySelector('.opc-stars-reader'),topMenu=openRow.querySelector('.opc-stars-entry-menu');
       reader.scrollTop=95;const oldY=reader.scrollTop;openRow.querySelector('.opc-stars-entry-more').click();
@@ -172,13 +176,16 @@
       record('U19: an external note change retains the actual other rows and inline reader nodes',
         item(231)===openRow&&item(0)===far&&item(230)===target&&item(231).querySelector('.opc-stars-reader')===reader&&reader.scrollTop===oldY&&oldY>0);
       const draws=renders.slice(rendersBefore).filter(text=>text?.startsWith('### Keyed note ')||text==='### One adopted change');
-      record('U19: one external note change does not rerender unrelated Markdown even past the old 200 entry cache',
-        draws.length<=1&&draws.every(text=>text==='### One adopted change'));
+      checks.push({name:'U19: one external note change does not rerender unrelated Markdown even past the old 200 entry cache',
+        passed:draws.length<=1&&draws.every(text=>text==='### One adopted change'),drawCount:draws.length,initialDraws,
+        changedDraws:draws.filter(text=>text==='### One adopted change').length});
       record('U19: an unrelated open native menu survives an external note change',topMenu.matches(':popover-open'));
       S.indexFailure=true;await api.refresh();await sleep(50);
       record('U19: a warm pane restart keeps last good rows and menu with an honest unavailable line',
         item(231)===openRow&&topMenu.matches(':popover-open')&&host.querySelector('.opc-stars-unavailable')?.hidden===false);
       S.indexFailure=false;await api.refresh();
+      record('U19: explicit unchanged-revision refresh clears unavailable without replacing the row or closing its menu',
+        item(231)===openRow&&topMenu.matches(':popover-open')&&host.querySelector('.opc-stars-unavailable')?.hidden===true);
       if(topMenu.matches(':popover-open'))topMenu.hidePopover();
       const held=note(231)?.querySelector('p') || note(231),range=d.createRange(),selection=d.getSelection();
       range.selectNodeContents(held);selection.removeAllRanges();selection.addRange(range);
@@ -206,8 +213,21 @@
       items.scrollTop=items.scrollHeight;await sleep(100);
       S.order=[];item(231).querySelector('.opc-stars-entry-more').click();item(231).querySelector('.opc-stars-menu-star').click();
       await until(()=>S.order.length===1,'held Star again reply');await sleep(30);
-      record('CV-195: Star again pending keeps the retained note on its exact item',note(231)?.textContent.includes('Kept words 231'));
+      record('CV-195: Star again pending keeps the retained note on its exact item',
+        note(231)?.textContent.includes('Kept words 231')&&api.noteOf(key).includes('Kept words 231')&&
+        item(231).querySelector('.opc-stars-menu-note')?.textContent==='Edit note');
       S.order.shift().send();S.order=null;await sleep(40);
+      S.retained[key]=S.stars[key];delete S.stars[key];S.rev++;await api.refresh();await sleep(40);
+      const confirm=w.confirm,questions=[];
+      try {
+        w.confirm=question=>{questions.push(question);return true;};
+        S.order=[];item(231).querySelector('.opc-stars-entry-more').click();item(231).querySelector('.opc-stars-menu-both').click();
+        await until(()=>S.order.length===1,'held combined removal reply');await sleep(30);
+        const beforeAck=note(231)?.textContent.includes('Kept words 231');
+        S.order.shift().send();S.order=null;await sleep(40);
+        record('CV-184: combined removal on an already unstarred row keeps the note until its one confirmed ACK',
+          beforeAck&&!note(231)&&questions.length===1&&questions[0].startsWith('Remove this star and delete its note?'));
+      } finally { w.confirm=confirm; }
     }catch(e){record('U19 keyed fixture: '+(e.message||e),false);}
     finally{
       S.order?.forEach(op=>op.send());S.order=null;S.indexFailure=false;w.opcMessageMarkdown=oldMarkdown;
@@ -300,7 +320,7 @@
       await until(()=>held.length===2,'two RA&S runs');
       const both=!editor()&&mark(call)==='pending'&&mark(message)==='pending'&&mark(peer)==='';
       const was=item(call);S.stars[peer].note='A repaint of the list';S.rev++;await api.refresh();await sleep(20);
-      const repainted=item(call)!==was&&shown(peer)==='A repaint of the list'&&mark(call)==='pending'&&mark(message)==='pending';
+      const repainted=item(call)===was&&shown(peer)==='A repaint of the list'&&mark(call)==='pending'&&mark(message)==='pending';
       held[0].resolve({text:'Outlined call.'});await until(()=>shown(call)==='Outlined call.','the call\'s note landed');
       const done=mark(call)==='done'&&mark(message)==='pending';
       await sleep(1700);
@@ -408,10 +428,15 @@
         }finally{if(descriptor)Object.defineProperty(w.navigator,'clipboard',descriptor);else delete w.navigator.clipboard;}
         item(message).querySelector('.opc-stars-more').click();await sleep(5);const old=menu(message),reader=item(message).querySelector('.opc-stars-reading');
         S.stars[message].note+='\nArrived on the marks cadence';S.rev++;await api.refresh();await sleep(5);
+        const survived=old===menu(message)&&old.isConnected&&old.matches(':popover-open')&&
+          item(message).querySelector('.opc-stars-note-text').textContent.includes('Arrived on the marks cadence');
+        old.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
         record(prefix+': a marks repaint closes/removes the old popover cleanly, keeps the reader mounted, and the new ⋯ opens normally',
-          !old.isConnected&&!old.matches(':popover-open')&&item(message).querySelector('.opc-stars-reading')===reader&&!menu(message).matches(':popover-open'));
+          survived&&!old.matches(':popover-open')&&item(message).querySelector('.opc-stars-reading')===reader&&!menu(message).matches(':popover-open'));
         item(message).querySelector('.opc-stars-more').click();await sleep(5);const fresh=menu(message);item(peer).querySelector('.opc-stars-head').click();await sleep(5);
-        record(prefix+': a forced head-toggle repaint also removes an open popover instead of leaving an orphan',!fresh.isConnected&&!fresh.matches(':popover-open')&&!d.querySelector('.opc-stars-menu:popover-open'));
+        const retained=fresh===old&&fresh.matches(':popover-open')&&fresh.isConnected;
+        fresh.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+        record(prefix+': a forced head-toggle repaint also removes an open popover instead of leaving an orphan',retained&&!fresh.matches(':popover-open')&&!d.querySelector('.opc-stars-menu:popover-open'));
         await open(peer);
        for(const key of [message,call]){
          const before=S.posts.length,copy=S.bodies[key],reader=item(key).querySelector('.opc-stars-reading');confirmed=false;
@@ -645,12 +670,13 @@
          // The pre-existing press and text-selection holds still own asynchronous paints.
         const held=head(keys[24]);held.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
         S.stars[keys[0]].note+='\nChanged while pressed';S.rev++;await api.refresh();
-        const pressed=head(keys[24])===held;d.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch'}));
-        record(prefix+' scroll: '+mode+' never rebuilt under a finger; release catches up',pressed&&head(keys[24])!==held);
+        const updated=words=>item(keys[0]).querySelector('.opc-stars-note-text').textContent.includes(words);
+        const pressed=head(keys[24])===held&&!updated('Changed while pressed');d.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch'}));
+        record(prefix+' scroll: '+mode+' never rebuilt under a finger; release catches up',pressed&&head(keys[24])===held&&updated('Changed while pressed'));
         const selected=head(keys[24]);d.getSelection().selectAllChildren(item(keys[24]).querySelector('.opc-stars-note-text'));await sleep(5);
         S.stars[keys[0]].note+='\nChanged while selected';S.rev++;await api.refresh();
-        const selecting=head(keys[24])===selected;d.getSelection().removeAllRanges();await until(()=>head(keys[24])!==selected,'selection release');
-        record(prefix+' scroll: '+mode+' never rebuilt under a text selection; its end catches up',selecting);
+        const selecting=head(keys[24])===selected&&!updated('Changed while selected');d.getSelection().removeAllRanges();await until(()=>updated('Changed while selected'),'selection release');
+        record(prefix+' scroll: '+mode+' never rebuilt under a text selection; its end catches up',selecting&&head(keys[24])===selected);
       }
       // Leaving the pane and coming back: the same place, the opened entry and its reader's scroll as they were.
       if(leave){
@@ -1142,20 +1168,20 @@
     record('phone: Wrap off keeps each line whole, scrolling inside the reader; on again wraps',item(jsonKey)?.querySelector('.opc-stars-reading')?.dataset.wrap==='off'&&
       w.getComputedStyle(callReader('input')).whiteSpace==='pre'&&item(jsonKey).querySelector('.opc-stars-wrap').getAttribute('aria-pressed')==='false');
     item(jsonKey)?.querySelector('.opc-stars-wrap')?.click();await sleep(10);
-    // A repaint (the index changed) rebuilds the list: the entry keeps its choice and its reader its scroll.
+    // Membership changes around this entry; the entry keeps its identity, choice and reader scroll.
     if(callReader('output'))callReader('output').scrollTop=240;
     const before=item(jsonKey),scrolled=callReader('output')?.scrollTop || 0,readerBefore=callReader('output');
     PS.stars[finalKey]={...PS.items[finalKey].entry,session:CA.session,label:{title:'Manager A'},pinned_at:1760000400};PS.bodies[finalKey]=PS.items[finalKey].body;PS.rev++;
-    await w.opcItemStars.refresh();await settle(()=>item(jsonKey)!==before);await sleep(10);
+    await w.opcItemStars.refresh();await settle(()=>item(finalKey));await sleep(10);
     record('phone: through a repaint the entry stays open on Pretty, its output reader the same node (nothing rendered again) at the same scroll ['+scrolled+' → '+callReader('output')?.scrollTop+']',
-      item(jsonKey)!==before&&!!readerBefore&&callReader('output')===readerBefore&&scrolled>0&&Math.abs(callReader('output').scrollTop-scrolled)<=1&&
+      item(jsonKey)===before&&!!readerBefore&&callReader('output')===readerBefore&&scrolled>0&&Math.abs(callReader('output').scrollTop-scrolled)<=1&&
       item(jsonKey).querySelector('[data-mode="pretty"]')?.getAttribute('aria-pressed')==='true'&&!callReader('input').querySelector('.inspector-document'));
     // A text selection in the list holds the repaint until it ends.
     const heldItem=item(jsonKey);d.getSelection().selectAllChildren(callReader('input') || heldItem);await sleep(10);
     delete PS.stars[finalKey];PS.rev++;await w.opcItemStars.refresh();await sleep(30);
     const kept=item(jsonKey)===heldItem&&d.getSelection().toString().includes('file_path');
-    d.getSelection().removeAllRanges();await settle(()=>item(jsonKey)!==heldItem);
-    record('phone: a text selection in a reader holds the list\'s repaint until it ends',kept&&item(jsonKey)!==heldItem&&!item(finalKey));
+    d.getSelection().removeAllRanges();await settle(()=>!item(finalKey));
+    record('phone: a text selection in a reader holds the list\'s repaint until it ends',kept&&item(jsonKey)===heldItem&&!item(finalKey));
     // ⤢ Expand: the same reader over the whole sheet, the same choices; Escape closes only it.
     item(jsonKey)?.querySelector('.opc-stars-expand')?.click();await sleep(20);
     const layer=bigHost.querySelector('.opc-stars-expanded'),lb=layer?.getBoundingClientRect(),out=layer?.querySelector('.opc-stars-reader[data-region="output"]');
@@ -1520,6 +1546,19 @@
       const ok=independent&&wording&&appliedFirst&&bufferKept&&landedAfter&&sameRetry&&keptCurrent&&bothVersions&&reread&&framesTagged&&bOwnId&&twoDocErrors.length===0;
       const detail=JSON.stringify({independent,wording,status,appliedFirst,bufferKept,landedAfter,sameRetry,keptCurrent,versions,reread,framesTagged,bOwnId,schedule:TS.schedule,errors:twoDocErrors.slice(0,3)});
       record('two documents: a lost note reply keeps the editor wording, Save again retries the same operationId, and Versions holds both'+(ok?'':' '+detail),ok);
+      const peer=key+'_peer';TS.stars[peer]={...TS.stars[key],note:'The other row'};TS.rev++;await A.opcItemStars.refresh();
+      const listHost=A.document.createElement('section');A.document.body.append(listHost);
+      let generation=1;
+      A.opcItemStars.openList({host:listHost,scope:'conversation',here:()=>({session:TS.stars[key].session,title:'The same conversation',generation})});
+      const at=k=>listHost.querySelector('[data-key="'+k+'"]'),own=at(key),other=at(peer);
+      await B.opcItemStars.saveNote(key,'Written from the second tab');await A.opcItemStars.refresh();
+      record('U19 matrix: the second tab saves and the first tab repaints only that saved key',
+        independent&&A.opcItemStars.noteOf(key)==='Written from the second tab'&&at(key)===own&&at(peer)===other&&
+        own?.querySelector('.opc-stars-note-text')?.textContent.includes('Written from the second tab'));
+      generation++;A.opcItemStars.repaintList();
+      record('U19 matrix: a new view generation with identical permanent keys leaves both rows in place',
+        at(key)===own&&at(peer)===other&&at(key)?.textContent.includes('Written from the second tab'));
+      A.opcItemStars.closeList();
       A.frameElement?.remove(); B.frameElement?.remove();
     } catch(e) {
       record('two documents: a lost note reply keeps the editor wording, Save again retries the same operationId, and Versions holds both '+String(e.message||e),false);
