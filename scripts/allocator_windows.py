@@ -193,7 +193,7 @@ def _finish(row, now):
 #   id=allocator-windows@build_windows,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Builds every independent window with sparse explicit unavailability and meter-owned first-use resets; all-available windows keep their bytes and the Claude reserve follows the new-work login.,
+#   comment=Build every independent window, retain annual Claude revision and age, and keep sparse explicit unavailability and meter-owned first-use resets. The Claude reserve follows the new-work login.,
 # ]
 def build_windows(usage: dict, *, now: float | None = None, ledger_settings: dict | None = None,
                   provider_data: dict | None = None, reserve_weights: dict | None = None,
@@ -217,6 +217,13 @@ def build_windows(usage: dict, *, now: float | None = None, ledger_settings: dic
     for account in accounts:
         provider, aid = account.get("provider"), str(account["id"])
         basis = _basis(account)
+        evidence = account.get("provider_data") or {}
+        annual = provider == "claude" and isinstance(evidence.get("monthly"), dict)
+        if annual:
+            from oc_usage import claude_observation_current
+
+            if not claude_observation_current(account.get("observed_at"), now):
+                basis = "stale"
         extra_on = provider == "claude" and any(b.get("enabled") for b in account.get("balances") or [])
         base = {"schema": "allocator-window/1", "account": aid, "provider": provider,
                 "pool": aid.split(":", 1)[-1] if provider == "ledger" else provider,
@@ -225,6 +232,8 @@ def build_windows(usage: dict, *, now: float | None = None, ledger_settings: dic
                 "reserve_per_day": 0, "reserve_basis": None, "aim": defaults["landing_aim"],
                 "subscription_ceiling": 100 if extra_on else None, "counts_as_room": True,
                 "enabled": True, "provider_enabled": None, "notes": []}
+        if annual:
+            base.update(credential_binding=copy.deepcopy(evidence.get("credential_binding")), source=account.get("source"))
         if any(isinstance(fact, dict) and fact.get("available") is False
                for fact in (account.get("models") or {}).values()):
             base["models"] = copy.deepcopy(account["models"])
@@ -258,6 +267,8 @@ def build_windows(usage: dict, *, now: float | None = None, ledger_settings: dic
             if row["reset"] is not None and row["reset"] <= now:
                 row["basis"] = "stale"
                 row["notes"].append("The recorded reset has passed; this reading belongs to the old period.")
+            if annual and row["basis"] == "stale":
+                row.update(used=None, meter_used=None, remaining=None, percent_used=None)
             result.append(_finish(row, now))
         for raw in account.get("balances") or []:
             wallet = provider in {"claude", "kimi"} or raw.get("kind") == "wallet"

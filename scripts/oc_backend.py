@@ -26,9 +26,10 @@ status this code does not know warns and passes. At most 5 seats (roles worker �
 (Dan's ruling), else exit 7. Thresholds: .oc_config.json `claude_quota_seven_day` · `claude_max_seats`, or env
 OC_CLAUDE_QUOTA_SEVEN_DAY · OC_CLAUDE_MAX_SEATS (env wins).
 
-ACCOUNT. The quota belongs to the account the next launch will use, so only rate-limit frames from the selector's
-current account count (`claude_headless.accounts`: label, epoch and a stable identity, never the token). A host record
-names the account its generation ran under; a frame naming another account is ignored. A legacy frame with no account
+ACCOUNT. The quota belongs to the account the next launch will use. Annual work pairs the exact admission with
+same-revision, same-generation native evidence and reads the same monthly-first meter as usage. The stored lane
+keeps its account identity rules (`claude_headless.accounts`: label, epoch and a stable identity, never the token).
+A host record names the account its generation ran under; a frame naming another account is ignored. A legacy frame with no account
 at all counts only for the untouched default login (selector epoch 0, `~/.claude`), and then only when it was recorded
 after that login's credential file was written — the older account-switch cutoff. Nothing left to count means the
 quota is unknown, which warns and never blocks. Every printed quota line names the account it belongs to. An explicit
@@ -638,15 +639,175 @@ def _frame_belongs_to(frame: dict, selected: dict) -> bool:
     return not (frame_label and selected_label) or frame_label == selected_label
 
 
+def _is_annual(binding) -> bool:
+    from claude_headless.accounts import ANNUAL_OAUTH
+
+    return isinstance(binding, dict) and binding.get("mode") == ANNUAL_OAUTH
+
+
+def _annual_binding(label, binding) -> dict | None:
+    """The public stamp only. Never equate native identity with the routing stamp."""
+    from claude_headless.accounts import valid_label
+    from claude_headless.annual_enrollment import _REVISION
+
+    if (not valid_label(label) or not _is_annual(binding) or binding.get("label") != label
+            or not isinstance(binding.get("revision"), str) or not _REVISION.fullmatch(binding["revision"])):
+        return None
+    return {key: binding[key] for key in ("mode", "label", "revision")}
+
+
+def _generation_binding(row: dict, label) -> dict | None:
+    account = row.get("account")
+    generation = row.get("generation")
+    if (not isinstance(account, dict) or account.get("label") != label or type(generation) is not int
+            or generation < 1 or not isinstance(row.get("execution_id"), str) or row.get("archived")):
+        return None
+    return _annual_binding(label, row.get("credential_binding"))
+
+
+def _matches_annual_frame(row: dict, binding: dict) -> bool:
+    return (_generation_binding(row, binding["label"]) == binding
+            and row.get("last_rate_limit_account") == row["account"]
+            and type(row.get("last_rate_limit_generation")) is int
+            and row["last_rate_limit_generation"] == row["generation"])
+
+
+def _annual_failure(candidates) -> bool:
+    from claude_headless.accounts import known_login_expiry
+
+    # Many generations share this revision. Ask the existing failure owner once per
+    # distinct actual binding (the optional native identity may differ or be absent).
+    witnesses = {json.dumps(row["credential_binding"], sort_keys=True) for row in candidates}
+    return any(known_login_expiry(json.loads(witness)) for witness in witnesses)
+
+
+# @beacon[
+#   id=oc-backend@annual_meter_binding,
+#   slice_labels=opc-claude-seats,opc-allocator,
+#   kind=ast,
+#   comment=Read the named annual enrollment metadata and require actual generation evidence for that exact revision. A replaced or positively failed revision cannot supply an observer meter; a mint or estimate alone is not route evidence.,
+# ]
+def annual_meter_binding(label: str, records: Callable[[], list[dict]]) -> dict | None:
+    """Observer binding, not admission; no native process, probe, or direct credential access."""
+    from claude_headless.accounts import ANNUAL_OAUTH, valid_label
+    from claude_headless.annual_enrollment import status
+
+    if not valid_label(label):
+        return None
+    meta = status(label)
+    if meta.get("label") != label or meta.get("phase") not in ("stored", "expired"):
+        return None  # The estimated deadline alone proves neither readiness nor native auth failure.
+    binding = _annual_binding(label, {**meta, "mode": ANNUAL_OAUTH})
+    if binding is None:
+        return None
+    candidates = [row for row in records() if _generation_binding(row, label) == binding]
+    if _annual_failure(candidates):
+        return None
+    if any(row.get("state") == "ready" or _matches_annual_frame(row, binding) for row in candidates):
+        return binding
+    return None
+
+
+def _native_reset(value):
+    """Native numeric epoch seconds or milliseconds, as in the qualification reader."""
+    if type(value) not in (int, float) or value <= 0 or not math.isfinite(value):
+        return None
+    return value / 1000 if value >= 100_000_000_000 else value
+
+
+def _annual_rate_windows(info: dict, now: float, current: bool) -> dict:
+    """Account wide windows from one frame, never Fable, child, or paid allowance."""
+    windows = {}
+    unified = info.get("unifiedWindows")
+    unified = unified if isinstance(unified, dict) else {}
+    for kind in ("seven_day", "five_hour"):
+        flat = info if (info.get("rateLimitType") == kind and info.get("isUsingOverage") is not True
+                        and info.get("scope") in (None, "account") and info.get("model") is None) else None
+        window = unified.get(kind, flat)
+        if not isinstance(window, dict) or window.get("scope") not in (None, "account") or window.get("model") is not None:
+            continue
+        used, reset = window.get("utilization"), _native_reset(window.get("resetsAt"))
+        if flat is not None and window is not flat and (
+            (flat.get("utilization") is not None and flat["utilization"] != used)
+            or (flat.get("resetsAt") is not None and _native_reset(flat["resetsAt"]) != reset)
+        ):
+            continue
+        used = used if type(used) in (int, float) and 0 <= used <= 1 else None
+        passed = reset is not None and reset <= now
+        if used is not None or reset is not None:
+            windows[kind] = {"utilization": used if current and reset is not None and not passed else None,
+                             "resets_at": reset, "reset_passed": passed}
+    return windows
+
+
+def _annual_quota_snapshot(records: list[dict], now: float, account: dict, credential_binding: dict) -> dict:
+    from oc_usage import claude_observation_current
+
+    binding = _annual_binding(account.get("label"), credential_binding)
+    best, best_key = None, None
+    candidates = [row for row in records if _generation_binding(row, binding["label"]) == binding] if binding else []
+    if not _annual_failure(candidates):
+        for row in candidates:
+            if not _matches_annual_frame(row, binding):
+                continue
+            info, at = row.get("last_rate_limit_info"), row.get("last_rate_limit_at")
+            seq = cursor_seq(row.get("last_rate_limit_cursor"))
+            if (not isinstance(info, dict) or not info or type(at) not in (int, float) or not 0 < at <= now
+                    or seq < 0):
+                continue
+            if best is None or (at, seq) > best_key:
+                best, best_key = row, (at, seq)
+    info = best["last_rate_limit_info"] if best is not None else {}
+    as_of = best_key[0] if best is not None else None
+    age = now - as_of if as_of is not None else None
+    stale = as_of is not None and not claude_observation_current(as_of, now)
+    windows = _annual_rate_windows(info, now, not stale)
+    reset = _native_reset(info.get("resetsAt"))
+    kind = info.get("rateLimitType")
+    if not isinstance(kind, str) or not re.fullmatch(r"(?:seven_day(?:_[a-z0-9_]+)?|five_hour|weekly_all|weekly_scoped|overage)", kind):
+        kind = None
+    if reset is None and kind in windows:
+        reset = windows[kind]["resets_at"]
+    status = info.get("status")
+    status = status if status in QUOTA_ALLOWED_STATUSES + QUOTA_EXHAUSTED_STATUSES else None
+    overage_status = info.get("overageStatus")
+    overage_status = overage_status if overage_status in QUOTA_ALLOWED_STATUSES + QUOTA_EXHAUSTED_STATUSES else None
+    overage_reset = _native_reset(info.get("overageResetsAt"))
+    overage_passed = overage_reset is not None and overage_reset <= now
+    overage_state = ("allowed" if overage_status in QUOTA_ALLOWED_STATUSES else
+                     "rejected" if overage_status in QUOTA_EXHAUSTED_STATUSES else "unknown")
+    if stale or overage_passed:
+        overage_state = "unknown"
+    reason = info.get("overageDisabledReason")
+    if reason not in ("out_of_credits", "spend_limit_reached", "monthly_limit_reached",
+                      "org_level_disabled", "user_disabled"):
+        reason = None  # Do not copy unbounded native diagnostics into a public reading.
+    using = info.get("isUsingOverage")
+    overage = {"state": overage_state, "overageStatus": overage_status, "overageDisabledReason": reason,
+               "isUsingOverage": using if type(using) is bool else None, "overageResetsAt": overage_reset,
+               "observed_at": as_of, "age_seconds": age, "stale": stale, "reset_passed": overage_passed}
+    account_status = (kind in ("seven_day", "weekly_all", "five_hour", "overage")
+                      and info.get("scope") in (None, "account") and info.get("model") is None)
+    exhausted = (not stale and account_status and status in QUOTA_EXHAUSTED_STATUSES
+                 and not (reset is not None and reset <= now)
+                 and not (kind == "overage" and overage_passed))
+    return {"known": best is not None, "account": account_summary(account), "credential_binding": binding,
+            "status": status, "type": kind, "resets_at": reset, "exhausted": exhausted,
+            "using_overage": overage["isUsingOverage"] is True and not stale and not overage_passed,
+            "windows": windows, "native_overage": overage, "as_of": as_of, "age_seconds": age, "stale": stale,
+            "source": best["execution_id"] if best else None, "generation": best["generation"] if best else None,
+            "cursor": best["last_rate_limit_cursor"] if best else None}
+
+
 # @beacon[
 #   id=oc-backend@quota_snapshot,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Selected-account native quota, newest by timestamp with cursor tie-break; passed windows reset. Optional shared OAuth usage joins monthly extra-usage entitlement without inventing prepaid balance; current credit exhaustion wins and old pre-purchase frames cannot outrank newer allowed frames.,
+#   comment=Select the newest matching quota frame by observation time and cursor. An exact annual binding requires both projected generation and account witnesses; stale or elapsed native usage is unknown. The stored lane keeps its legacy window and paid entitlement behavior.,
 # ]
 def quota_snapshot(records: list[dict], now: float | None = None, login_at: float | None = None,
                    account: dict | None = None, *, include_extra_usage: bool = False,
-                   usage_reading: dict | None = None) -> dict:
+                   usage_reading: dict | None = None, credential_binding: dict | None = None) -> dict:
     """{"known": False, "account": …} when no record carries a rate-limit frame for the selected account, else the
     freshest one's windows and that account.
 
@@ -656,13 +817,18 @@ def quota_snapshot(records: list[dict], now: float | None = None, login_at: floa
     uses); a frame with no account at all counts only for the untouched default login and only when recorded after
     that login was written (`login_at`, default the selected credential file's time). With none left the quota is
     unknown, which warns and passes. Optional extra usage uses the same pinned account's shared
-    OAuth reader (no renewal); usage_reading injects an offline reading for that join."""
-    selected = selected_account() if account is None else account
+    OAuth reader (no renewal); usage_reading injects an offline reading for that join.
+    An explicit annual binding projects only native evidence; the annual guard joins the shared meter separately."""
     now = time.time() if now is None else now
+    if _is_annual(credential_binding):
+        return _annual_quota_snapshot(records, now, account or {}, credential_binding)
+    selected = selected_account() if account is None else account
     login_at = claude_login_time(selected) if login_at is None else login_at
     legacy_default = _is_unset_default(selected)
     best, best_key = None, None
     for r in records:
+        if _is_annual(r.get("credential_binding")):
+            continue  # An annual record's routing identity is not a stored OAuth grant.
         info = r.get("last_rate_limit_info")
         if not isinstance(info, dict) or not info:
             continue
@@ -817,6 +983,19 @@ def quota_line(snap: dict) -> str:
     """One human line: '🔋 Max quota: seven-day 3% (resets Mon 09:00) · account work (login 1a2b3c4d, epoch 2)'; an
     unknown quota says so, and a known one always names its account. Joined extra usage shows
     monthly cap headroom separately from prepaid balance and names any current refusal."""
+    if "native_overage" in snap:
+        overage = snap["native_overage"]
+        source = snap.get("meter_source") or "annual native frame"
+        week = snap["windows"].get("seven_day") or {}
+        used = week.get("utilization")
+        weekly = ("weekly unknown" if used is None else
+                  f"weekly {used:.1%} (resets {hhmm(week.get('resets_at'))})")
+        age = f" · as of {hhmm(snap['as_of'])}" if snap.get("as_of") is not None else ""
+        native_age = (f" · native as of {hhmm(overage['observed_at'])}"
+                      if overage.get("observed_at") is not None else "")
+        rejected = " · provider rejected this window" if snap.get("exhausted") else ""
+        return (f"🔋 Max quota: {weekly} · account {account_text(snap.get('account'))} · {source}{age}"
+                f" · native overage {overage['state']}{native_age}{rejected}")
     if not snap.get("known"):
         account = snap.get("account") if isinstance(snap.get("account"), dict) else None
         return ("🔋 Max quota: unknown (no rate-limit frame for this account on the host yet)"
@@ -875,24 +1054,70 @@ def start_lock(host: HostConnection, budget: float = 120.0):
         os.close(fd)
 
 
+def _annual_guard_snapshot(rows, account, binding, now) -> dict:
+    from oc_usage import account_usage, current_claude_week
+
+    if _annual_binding(account.get("label"), binding) is None:
+        return quota_snapshot([], now, account=account, credential_binding=binding)
+    reading, _ = account_usage(account["label"], now=now, rows=rows, credential_binding=binding)
+    native = reading["native_quota"]
+    overage = reading["native_overage"]
+    week = current_claude_week(reading)
+    using = overage["isUsingOverage"] is True and not overage["stale"] and not overage["reset_passed"]
+    # Native allowed is positive evidence, not spend. An exact refusal wins even over a
+    # contradictory using flag or fresh monthly dollar figures.
+    rejected = overage["state"] == "rejected" or (native["exhausted"] and native["type"] == "overage")
+    monthly = reading if reading.get("monthly") is None else {}
+    joined = extra_usage_entitlement({"account": reading["account"], "as_of": overage["observed_at"],
+                                      "type": native["type"], "overage_status": "allowed"
+                                      if overage["state"] == "allowed" else None},
+                                     monthly, time.time() if now is None else now)
+    state, reason = joined["extra_usage_state"], joined["extra_usage_reason"]
+    if rejected:
+        state, reason = "exhausted", overage["overageDisabledReason"] or "provider rejected overage"
+    elif state == "available" and overage["state"] != "allowed":
+        extra = reading.get("extra_usage") or {}
+        cap, used = extra.get("monthly_limit"), extra.get("used_credits")
+        if not (type(cap) in (int, float) and type(used) in (int, float) and 0 <= used < cap < math.inf):
+            state = "unknown"  # An enabled billing toggle is not a measured paid allowance.
+    return {**native, "known": week is not None or native["observed_at"] is not None,
+            "account": account_summary(account), "credential_binding": reading["credential_binding"],
+            "windows": {"seven_day": {"utilization": week["percent"] / 100, "resets_at": week["resets_at"]}}
+            if week is not None else {},
+            "native_overage": overage, "as_of": reading.get("observed_at"),
+            "meter_source": reading.get("source"), "using_overage": using,
+            "extra_usage_state": state, "extra_usage_reason": reason,
+            "extra_usage_covers_limit": state == "available" and joined["extra_usage_covers_limit"]
+            and not native["exhausted"]}
+
+
 # @beacon[
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D5 admission on the captured account: shared OAuth extra-usage entitlement admits past weekly limits and during paid overage; current credit/spend exhaustion or disabled extra usage stops paid work. Native weekly-only follow-ups retain warning semantics and the global seat cap remains. Each refusal (exit 6 quota, exit 7 seat cap) is journaled to seat-refusals.jsonl for the usage database's refusals table before it raises.,
+#   comment=D5 admission on the actual captured route. Annual quota uses the shared monthly-first meter and exact native rejection; missing monthly detail is not a veto or paid allowance. Stored OAuth, weekly-only follow-up warnings, the seat cap and refusal journal retain their roles.,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
                 exclude: str | None = None, now: float | None = None, out: Callable = print,
                 follow_up: bool = False,
-                account: dict | None = None) -> dict:
+                account: dict | None = None, credential_binding: dict | None = None) -> dict:
     """Admit on weekly room OR usable subscription extra usage ([ap:6932VR]). Follow-up weekly
     quota only warns; known disabled/exhausted paid entitlement stops overage, never the mere use
-    of overage. The unchanged global cap still applies. Account capture pins both data sources.
+    of overage. The unchanged global cap still applies. Callers without a launch ticket,
+    such as quick preflight, observe a separate default admission and release it without starting work.
     """
     from claude_headless.client import list_all
     settings = load_settings() if settings is None else settings
+    if account is None and (getattr(host, "health", {}) or {}).get("account_admission"):
+        from oc_claude import account_admission, new_execution_id
+
+        with account_admission(host, new_execution_id(), out=out) as admission:
+            account = admission.get("account")
+            credential_binding = admission.get("credential_binding")
     rows = list_all(host.call) if records is None else records
-    snap = quota_snapshot(rows, now, account=account, include_extra_usage=True)
+    annual = _is_annual(credential_binding)
+    snap = (_annual_guard_snapshot(rows, account or {}, credential_binding, now) if annual else
+            quota_snapshot(rows, now, account=account, include_extra_usage=True))
     out(quota_line(snap))
     seven = settings["claude_quota_seven_day"]
     fallback = "use the cast row's fallback (INIT's 429 rule), or wait for the reset"

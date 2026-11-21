@@ -331,6 +331,8 @@ def read_logins(conn, now: float, until: float | None, aim: float,
                 db_path: Path | None = None) -> tuple[list[dict], list[dict]]:
     """Meter and estimated windows retain source age; configured Open Design uses only its real meter,
     never retained or historical ledger rows. Removing the reader restores that ledger source."""
+    from oc_usage import CLAUDE_ANNUAL_SOURCE, claude_observation_current
+
     try:
         rows = quota.pace_report(conn, aim=aim, now=now, until=until)
     except sqlite3.OperationalError:
@@ -372,6 +374,11 @@ def read_logins(conn, now: float, until: float | None, aim: float,
         observed = row.get("observed_at")
         age = None if observed is None else now - observed
         h1, h6 = burns.get("h1"), burns.get("h6")
+        annual = row.get("reading_source") == CLAUDE_ANNUAL_SOURCE
+        stale = (age is None or age > STALE_AFTER or str(row.get("status") or "ok") != "ok"
+                 or (annual and (not claude_observation_current(observed, now) or hours_left is None)))
+        if annual and stale:
+            used, line, refilled, h1, h6 = None, None, False, None, None
         logins.append({
             "family": family, "provider": row["provider"], "account": row["account"], "window": row["window"],
             "used": used, "resets_at": resets, "hours_left": hours_left, "line": line, "refilled": refilled,
@@ -379,7 +386,10 @@ def read_logins(conn, now: float, until: float | None, aim: float,
             "span_h6": None if not h6 else h6["measured_over_hours"],
             "state": pace.get("state"), "estimated": bool(row.get("estimated") or pace.get("estimated")),
             "age_minutes": None if age is None else age / 60.0,
-            "stale": age is None or age > STALE_AFTER or str(row.get("status") or "ok") != "ok",
+            "stale": stale,
+            **({"reading_source": row["reading_source"], "credential_binding": row.get("credential_binding")}
+               if annual else {}),
+            **({"observed_at": observed} if family == "claude" else {}),
             "peak_now": bool((row.get("peak") or {}).get("now"))})
     return logins, balances
 
@@ -615,32 +625,51 @@ def _crossing_hours(login, aim) -> float | None:
 #   id=oc-posture@propose_logins,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=A4's login sort as proposals only: exclude Claude logins proved signed out or at their sign-in cutoff. When the selected login is unusable, show a live alternative even if its meter is unknown. Otherwise keep both families' quota timing rules.,
+#   comment=A4 login proposals keep the stored sign-in rule only for the stored route. A witnessed annual route survives a monthly lapse, and stale or replaced annual observations do not become room or a reason to move the selector.,
 # ]
 def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float, next_wake_h: float,
                    claude_logins=()) -> list[dict]:
+    from oc_usage import CLAUDE_ANNUAL_SOURCE, claude_observation_current
+
     proposals = []
     for family in ("claude", "chatgpt"):
         auth = {item["label"]: item for item in claude_logins} if family == "claude" else {}
+        annual = {label: login["credential_binding"] for label, login in auth.items()
+                  if isinstance(login.get("credential_binding"), dict)}
         members = [l for l in logins if l["family"] == family and l["window"] == PRIMARY_WINDOW[family]]
+        if family == "claude":
+            members = [
+                l for l in members
+                if (l.get("reading_source") != CLAUDE_ANNUAL_SOURCE
+                    or (not l.get("stale") and (not auth or
+                        l.get("credential_binding") == annual.get(l["account"]))))
+                and (l["account"] not in annual
+                     or (not l.get("stale") and l.get("used") is not None
+                         and claude_observation_current(l.get("observed_at"), now)
+                         and l.get("hours_left") is not None
+                         and (l.get("reading_source") == CLAUDE_ANNUAL_SOURCE
+                              or auth[l["account"]].get("state") not in ("signed_out", "expired"))))
+            ]
         if not members and not auth:
             continue
         choice = (selected.get(family) or {}).get("account")
         current = next((l for l in members if l["account"] == choice), None)
-        others = [l for l in members if l is not current]
+        denied = {label for label, login in auth.items() if login.get("provider_rejected") is True}
+        others = [l for l in members if l is not current and l["account"] not in denied]
         proposal = {"family": family, "selected": choice, "selected_source": (selected.get(family) or {}).get("source"),
                     "proposal": "stay", "to": None, "switch_by": None, "why": ""}
-        unusable = {label for label, login in auth.items() if login.get("usable_for_new_work") is False}
+        unusable = {label for label, login in auth.items()
+                    if label not in annual and login.get("usable_for_new_work") is False}
         if choice in unusable:
             meters = {l["account"]: l for l in others}
             ready = []
             for label, login in auth.items():
-                if label in unusable:
+                if label in unusable or label in denied:
                     continue
                 meter = meters.get(label) or {}
                 used = None if meter.get("stale") else meter.get("used")
                 if used is None or used < aim:
-                    ready.append((login.get("usable_for_new_work") is not True, used is None,
+                    ready.append((label not in annual and login.get("usable_for_new_work") is not True, used is None,
                                   meter.get("hours_left") or float("inf"), label))
             proposal["why"] = auth[choice]["warning"]
             proposal["selected_usable_for_new_work"] = False
@@ -655,9 +684,15 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
             proposals.append(proposal)
             continue
         members = [l for l in members if l["account"] not in unusable]
-        others = [l for l in members if l is not current]
+        others = [l for l in members if l is not current and l["account"] not in denied]
         if current is None:
-            ready = sorted((l for l in members if (l["used"] or 0) < 90 and l["hours_left"] is not None),
+            if choice in annual:
+                proposal["why"] = (f"{choice}: current provider rejection" if choice in denied else
+                                   f"{choice} has an observed annual route; current weekly quota unknown")
+                proposals.append(proposal)
+                continue
+            ready = sorted((l for l in members if l["account"] not in denied and (l["used"] or 0) < 90
+                            and l["hours_left"] is not None),
                            key=lambda l: l["hours_left"])
             if ready:
                 proposal.update(proposal="switch", to=ready[0]["account"],
@@ -930,7 +965,7 @@ def render(report: dict) -> str:
 #   id=oc-posture@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=oc.sh posture opens the usage ledger read-only and prints family and program spend, quota proposals and live Claude sign-in windows. --at replays a past moment without applying today's sign-ins or program liveness; the queue page is still today's.,
+#   comment=Read the usage ledger and show login proposals with separate monthly health and exact current annual route evidence. Historical replay does not import today's Claude bindings, sign-ins or program liveness.,
 # ]
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh posture", description=__doc__.split("\n\n")[0])
@@ -961,8 +996,19 @@ def main(argv=None) -> int:
     if not path.exists():
         print(f"oc.sh posture: no usage database at {path}", file=sys.stderr)
         return 2
-    from claude_headless.accounts import login_statuses
-    claude_logins = [] if replay else login_statuses(now=now)
+    from oc_backend import quota_snapshot
+    from oc_usage import ClaudeMeterRead
+
+    claude_logins = []
+    if not replay:
+        meter = ClaudeMeterRead(now=now)
+        for label, login in meter.logins().items():
+            binding = meter.binding(label)
+            if binding is not None:
+                snap = quota_snapshot(meter.rows(), now, account={"label": label}, credential_binding=binding)
+                login = {**login, "credential_binding": binding, "provider_rejected": snap["exhausted"] or
+                         (snap["using_overage"] and snap["native_overage"]["state"] == "rejected")}
+            claude_logins.append(login)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=60)) as conn:
         conn.execute("BEGIN")  # one read snapshot while the ledger keeps filling
         report = build_posture(conn, now=now, replay=replay, queue=queue, queue_source=source,

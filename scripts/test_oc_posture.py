@@ -365,6 +365,50 @@ def test_drift_names_a_quiet_listed_program_a_held_running_one_and_an_unlisted_f
 
 # --------------------------------------------------------------------------- the command
 
+@pytest.mark.parametrize("kind", ["current", "stale", "replaced", "missing"])
+def test_annual_proposal_is_not_a_monthly_sign_in_veto_or_a_claim_of_room(kind):
+    from oc_usage import CLAUDE_ANNUAL_SOURCE
+
+    now = 1_800_000_000
+    binding = {"label": "third", "mode": "annual_oauth", "revision": "a" * 32}
+    auth = [{"label": "third", "usable_for_new_work": False, "state": "signed_out",
+             "warning": "Renew monthly sign-in", "credential_binding": binding},
+            {"label": "personal", "usable_for_new_work": True, "state": "ready"}]
+    third = {"family": "claude", "account": "third", "window": "weekly", "used": 93,
+             "hours_left": 20, "burn_h6": None, "stale": kind == "stale",
+             "observed_at": now - (121 if kind == "stale" else 10),
+             "reading_source": CLAUDE_ANNUAL_SOURCE,
+             "credential_binding": {**binding, "revision": "b" * 32} if kind == "replaced" else binding}
+    personal = {"family": "claude", "account": "personal", "window": "weekly", "used": 20,
+                "hours_left": 40, "burn_h6": None, "stale": False}
+    result = posture.propose_logins([personal] if kind == "missing" else [personal, third],
+                                    {"claude": {"account": "third"}}, now=now, aim=95, next_wake_h=1, claude_logins=auth)
+    [proposal] = result
+    assert proposal["proposal"] == "stay" and proposal["to"] is None
+    assert ("current weekly quota unknown" if kind != "current" else "93.0%") in proposal["why"]
+    assert auth[0]["warning"] == "Renew monthly sign-in"
+
+
+def test_actual_provider_rejection_is_not_a_usable_annual_proposal_target():
+    from oc_usage import CLAUDE_ANNUAL_SOURCE
+
+    now = 1_800_000_000
+    binding = {"label": "third", "mode": "annual_oauth", "revision": "a" * 32}
+    auth = [{"label": "personal", "usable_for_new_work": False, "warning": "Sign-in ended"},
+            {"label": "third", "usable_for_new_work": False, "state": "expired", "warning": "Renew sign-in",
+             "credential_binding": binding, "provider_rejected": True}]
+    annual = {"family": "claude", "account": "third", "window": "weekly", "used": 20,
+              "hours_left": 25, "stale": False, "observed_at": now - 5,
+              "reading_source": CLAUDE_ANNUAL_SOURCE, "credential_binding": binding}
+    [proposal] = posture.propose_logins([annual], {"claude": {"account": "personal"}}, now=now, aim=95,
+                                       next_wake_h=1, claude_logins=auth)
+    assert proposal["proposal"] == "stay" and not proposal["to"]
+    auth[1]["provider_rejected"] = False
+    [proposal] = posture.propose_logins([annual], {"claude": {"account": "personal"}}, now=now, aim=95,
+                                       next_wake_h=1, claude_logins=auth)
+    assert proposal["proposal"] == "switch" and proposal["to"] == "third"
+
+
 def test_the_command_replays_a_moment_as_json(tmp_path, capsys):
     f3_ledger(tmp_path / "usage.sqlite").close()
     queue = tmp_path / "queue.md"

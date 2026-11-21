@@ -141,6 +141,18 @@ def test_claude_five_hour_prefers_measured_listed_window_without_duplication(tmp
     assert any("weekly        unknown" in line for line in oc_usage.render(reading, None))
 
 
+def test_claude_named_account_week_alongside_fable_only_limits(tmp_path):
+    path, _ = _files(tmp_path, NOW + 3600)
+    payload = {**CLAUDE_PAYLOAD, "limits": [CLAUDE_PAYLOAD["limits"][1]]}
+
+    def fetch(url, headers):
+        return payload
+
+    reading = oc_usage.claude_usage(fetch, path, now=NOW)
+    assert {window["label"]: window["percent"] for window in reading["windows"]} == {
+        "Fable weekly": 9, "weekly": 53}
+
+
 def test_fresh_claude_weekly_only_does_not_reuse_a_historical_five_hour(tmp_path, monkeypatch):
     path, _ = _files(tmp_path, NOW + 3600)
     reset = NOW + 40
@@ -747,7 +759,7 @@ def _failed_fetch(*_):
 def test_usage_account_cli_is_claude_only_and_keeps_the_json_keys(monkeypatch, capsys):
     reading = {"ok": True, "plan": "max", "windows": [{"label": "weekly", "percent": 41, "resets_at": NOW}],
                "account": {"label": "work", "epoch": 3, "identity": "w" * 64}}
-    monkeypatch.setattr(oc_usage, "account_usage", lambda label: (reading, None))
+    monkeypatch.setattr(oc_usage, "account_usage", lambda label, **kw: (reading, None))
     monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(oc_usage, "chatgpt_usage", lambda *a, **k: pytest.fail("--account must not read ChatGPT"))
     assert oc_usage.main(["--account", "work", "--json", "--refresh-codex"]) == 0
@@ -759,7 +771,7 @@ def test_usage_account_cli_is_claude_only_and_keeps_the_json_keys(monkeypatch, c
 def test_usage_account_cli_prints_one_claude_line_and_fails_clearly(monkeypatch, capsys):
     reading = {"ok": False, "error": "❌ cannot read the work Claude account: not enrolled",
                "account": {"label": "work", "epoch": None, "identity": None}}
-    monkeypatch.setattr(oc_usage, "account_usage", lambda label: (reading, None))
+    monkeypatch.setattr(oc_usage, "account_usage", lambda label, **kw: (reading, None))
     monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(oc_usage, "chatgpt_usage", lambda *a, **k: pytest.fail("--account must not read ChatGPT"))
     assert oc_usage.main(["--account", "work"]) == 1
@@ -984,7 +996,7 @@ def test_plain_usage_uses_the_account_aware_chatgpt_read(monkeypatch, capsys):
                                                                     "identity": "p" * 64}}
     chatgpt = {"ok": True, "plan": "pro", "windows": [], "models": {}, "source": "stub", "notes": [],
                "account": {"label": "work"}}
-    monkeypatch.setattr(oc_usage, "claude_usage", lambda: claude)
+    monkeypatch.setattr(oc_usage, "claude_usage", lambda **kw: claude)
     monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda **kw: chatgpt)
     monkeypatch.setattr(oc_usage, "chatgpt_usage", lambda *a, **k: pytest.fail("plain usage must resolve the account"))
@@ -997,7 +1009,7 @@ def test_plain_usage_uses_the_account_aware_chatgpt_read(monkeypatch, capsys):
 def test_provider_claude_reads_only_claude(monkeypatch, capsys):
     claude = {"ok": True, "plan": "max", "windows": [], "account": {"label": "personal", "epoch": 0,
                                                                     "identity": "p" * 64}}
-    monkeypatch.setattr(oc_usage, "claude_usage", lambda: claude)
+    monkeypatch.setattr(oc_usage, "claude_usage", lambda **kw: claude)
     monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda *a, **k: pytest.fail("no ChatGPT read"))
     assert oc_usage.main(["--provider", "claude", "--json"]) == 0

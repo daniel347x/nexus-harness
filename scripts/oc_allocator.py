@@ -1998,6 +1998,12 @@ def meter_pools(usage: dict, now: float, families: dict, ledger: dict | None = N
         label = (acc.get("account") or {}).get("label") or pid.split(":", 1)[-1]
         group = label if provider == "ledger" else provider
         caps = acc.get("capabilities") or {}
+        if provider == "claude" and isinstance((acc.get("provider_data") or {}).get("monthly"), dict):
+            from oc_usage import claude_observation_current
+
+            if not acc.get("ok") or not claude_observation_current(acc.get("observed_at"), now):
+                notes.append(f"{pid}: no current annual window for a numeric pool; quota unknown")
+                continue
         stale = None if acc.get("ok") else (f"reading {acc.get('status') or 'not ok'}"
                                             + (f" ({str(acc.get('error'))[:100]})" if acc.get("error") else "")
                                             + ": last values carried forward")

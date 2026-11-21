@@ -500,6 +500,11 @@ def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = No
         "status": status,
         "source_reading_id": reading.get("id"),
     }
+    if provider == "claude":
+        data = reading.get("provider_data") or {}
+        for key in ("credential_binding", "native_quota", "native_overage"):
+            if isinstance(data.get(key), dict):
+                base_raw[key] = data[key]
     if estimated:
         data = reading.get("provider_data") or {}
         base_raw.update(estimated=True, provider_data={
@@ -920,6 +925,9 @@ def _persist(conn: sqlite3.Connection, rows: list[dict], default_sampled_at: flo
         source = str(row.get("source") or "")
         content = {"unit": unit, "used": used, "limit": limit_value, "remaining": remaining,
                    "used_percent": used_percent, "resets_at": resets_at}
+        raw = row.get("raw") or {}
+        if provider == "claude" and (raw.get("account") or {}).get("binding") == "annual OAuth (exact generation revision)":
+            content["credential_binding"] = raw.get("credential_binding")
         reading_id = _reading_id(provider, account, window, observed_at, content)
         cursor = conn.execute(
             "INSERT OR IGNORE INTO quota_readings "
@@ -981,7 +989,7 @@ def _subscription_readings(payload: Any) -> list[dict]:
 #   id=usage-db@sample,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Run the existing launcher's usage JSON with a timeout and persist every normalized account and window; ledger snapshots retain their estimated provenance and source data clock for posture without becoming calibration meters.,
+#   comment=Run the existing launcher and persist its normalized windows. Keep annual Claude revision evidence and the ledger source clock distinct from sample time; neither creates a new meter.,
 # ]
 def sample(db: Any, source: str = "oc.sh usage --json", *, launcher: Any = None,
            timeout: float = 180.0) -> dict:
@@ -1447,7 +1455,7 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
 #   id=usage-db@pace_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads each window and balance with newest value status reset-aware pace and peak clock; ledger snapshots stay estimated with their source data age and provider identity and failed windows stay unknown. Replay until cuts readings and estimate calls at the moment; the data-owned aim and stale Grok extrapolation are unchanged.,
+#   comment=Read newest windows and balances with their original observation, pace and peak clocks. Annual Claude rows retain their credential provenance; ledger snapshots remain estimated. Historical replay keeps its moment cut.,
 # ]
 def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None,
                 until: float | None = None) -> list[dict]:
@@ -1490,7 +1498,7 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
                 continue
             unit, used_percent, limit_value, resets_at, status, observed_at, raw_text = newest
             ledger = provider == "ledger"
-            raw = json.loads(raw_text or "{}") if ledger else {}
+            raw = json.loads(raw_text or "{}") if ledger or provider == "claude" else {}
             data = raw.get("provider_data") or {}
             if ledger:
                 peak = peak_for_reading({"provider": provider, "provider_data": data}, now)
@@ -1522,6 +1530,9 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
                           "status": str(status or ""), "pace": pace, "peak": peak}
             if ledger:
                 row.update(estimated=True, provider_data=data)
+            elif provider == "claude":
+                row.update(reading_source=raw.get("reading_source"), credential_binding=raw.get("credential_binding"),
+                           native_quota=raw.get("native_quota"), native_overage=raw.get("native_overage"))
             rows.append(row)
         return rows
     finally:

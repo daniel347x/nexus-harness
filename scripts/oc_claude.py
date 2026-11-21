@@ -829,12 +829,12 @@ def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, re
 #   id=oc-claude@account_admission,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Capture one account for quota and exact launch or resume; only fork_login-capable hosts receive Manager fork selection parameters. Older hosts retain default admission with one fork fallback line, and release never retries uncertain work.,
+#   comment=Pass the host's exact account and optional credential binding through to quota and the same launch ticket. Show any safe admission warning without a gate. Older hosts retain default admission and release never retries uncertain work.,
 # ]
 @contextmanager
 def account_admission(host, eid, *, fork_from=None, fork_self_binding=None, model=None, login=None,
                       resume=False, out=print):
-    """One quota/launch capture; pass fork-only selection only to hosts advertising fork_login."""
+    """One quota/launch capture, including any host-projected binding, never a selector inference."""
     health = getattr(host, 'health', {}) or {}
     params = {}
     legacy = False
@@ -854,6 +854,9 @@ def account_admission(host, eid, *, fork_from=None, fork_self_binding=None, mode
         out(f'⚠️ fork login: {label} · this host predates fork login selection; using the default for new work '
             '(legacy behavior, override not applied)')
     try:
+        warning = (admission or {}).get("admission_warning")
+        if isinstance(warning, str) and warning:
+            out(f"⚠️ {warning}")
         yield admission or {}
     finally:
         if admission:
@@ -901,7 +904,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start under one quota and account admission and the existing cap; show the chosen fork login and any sign-in warning for a new generation. Only a proved pre-spawn ticket expiry may retry after UUID observation; lost replies stay query-only.,
+#   comment=Start under one exact quota and credential admission and the existing cap; show the fork choice and any login warning. Only a proved pre-spawn ticket expiry may retry after UUID observation; lost replies stay query-only.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -964,7 +967,7 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
                 prechecked = True
             if enforce_quota:
                 quota_guard(host, role=role, settings=settings, out=out,
-                            **({'account': admission['account']} if admission else {}))
+                            account=admission.get("account"), credential_binding=admission.get("credential_binding"))
             return host.call("launch", native_uuid=sid, cwd=cwd, model=model, effort=effort,
                              system_prompt=system_prompt, role=role, agent=agent, program=program,
                              socket_handle=socket, parent=parent, owning_conductor=owning_conductor,
@@ -1107,7 +1110,7 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
     try:
         account = process_account(record) if record is not None else selected_account()
         line = quota_line(quota_snapshot(list_all(lambda method, **params: host.call(method, wait=False, **params)),
-                                        account=account))
+                                        account=account, credential_binding=(record or {}).get("credential_binding")))
         return line if record is not None else 'default for new work (not a process reading): ' + line
     except SeatError:
         return "🔋 Max quota: unavailable"
@@ -1304,7 +1307,7 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Follow-up preserves the live account and exact input/recovery/context policy. An ended Manager fork resumes on its own recorded login with same-model weekly room through quota admission; other resumes keep the default. Only proved expired-ticket refusals may re-admit; ambiguous replies query only. Send once with the caller's stamp and only_if_idle when supported.,
+#   comment=Follow-up guards the live generation's actual credential or the exact resume ticket, preserving fork affinity and the default rules. Weekly-only warnings and exact input, context, recovery and uncertain reply handling stay in place.,
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,
@@ -1407,7 +1410,8 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
                         (record.get('labels') or {}).get('fork_source') == 'manager'), out=out) as admission:
                     if enforce_quota:
                         quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
-                                    follow_up=True, **({'account': admission['account']} if admission else {}))
+                                    follow_up=True, account=admission.get("account"),
+                                    credential_binding=admission.get("credential_binding"))
                     return host.call("resume", execution_id=eid, wait=True,
                                      **({'admission_id': admission['admission_id']} if admission else {}))
             try:
@@ -1428,7 +1432,8 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
             raise SeatError(f"❌ {eid}: state {record.get('state')} (owner {record.get('owner')}); nothing sent")
         elif enforce_quota:
             quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
-                        follow_up=True, account=process_account(record))
+                        follow_up=True, account=process_account(record),
+                        credential_binding=record.get("credential_binding"))
     ready = wait_ready(host, eid, budget=ready_budget, out=out, poll=poll, sleep=sleep, clock=clock)
     if resumed and (line := fork_login_line(ready)):
         out(line)

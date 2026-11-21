@@ -54,7 +54,9 @@ SOURCE = {
     "ledger": "usage ledger estimate · this machine's calls at list prices",
 }
 ALLOWED_PROVIDER_DATA = {
-    "claude": {"opus_separate", "extra_usage", "frame_line", "needs_login", "account_stamp", "login"},
+    "claude": {"opus_separate", "extra_usage", "frame_line", "needs_login", "account_stamp", "login",
+               "credential_binding", "native_quota", "native_overage", "monthly",
+               "reset_credits_observed_at", "reset_credits_age_seconds", "reset_credits_stale"},
     "chatgpt": {"plan_type", "limit_reached", "token_expires_at", "quota_state", "account_stamp"},
     "kimi": {"user_level_name", "windows_ratio", "legacy_window", "parallel_limit"},
     "zai": {"level", "limit_rows", "mcp_monthly"},
@@ -102,6 +104,7 @@ class Context:
     _selector: dict | None = field(default=None, init=False, repr=False, compare=False)
     _selector_error: Exception | None = field(default=None, init=False, repr=False, compare=False)
     _selector_read: bool = field(default=False, init=False, repr=False, compare=False)
+    _claude_meter: Any = field(default=None, init=False, repr=False, compare=False)
     _chatgpt_registry: Any = field(default=None, init=False, repr=False, compare=False)
     _chatgpt_registry_error: Exception | None = field(default=None, init=False, repr=False, compare=False)
     _chatgpt_registry_read: bool = field(default=False, init=False, repr=False, compare=False)
@@ -139,6 +142,14 @@ class Context:
                 self._selector_error = exc
                 raise
             return dict(self._selector)
+
+    def claude_meter(self):
+        import oc_usage
+
+        with self._lock:
+            if self._claude_meter is None:
+                self._claude_meter = oc_usage.ClaudeMeterRead()
+            return self._claude_meter
 
     def chatgpt_registry(self) -> Any:
         import chatgpt_accounts
@@ -939,15 +950,18 @@ def _claude_balances(raw: dict) -> list[dict]:
 #   id=oc-subscriptions@normalize_claude,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Normalize Claude account windows with provider-reported scoped allowance shares and matching banked-reset ids plus separate spend-cap/prepaid balances and honest status; never expose native paths or tokens.,
+#   comment=Normalize the shared monthly-first Claude reading, including scoped shares and separate banked and spend data. An annual fallback retains its own generation clock and overage state; optional monthly history cannot become current balances or veto the meter.,
 # ]
 def normalize_claude(account: Account, raw: dict, ctx: Context) -> dict:
     """Normalize account-bound quota and sign-in facts without joining their different clocks."""
     transformed = dict(raw)
     error_text = str(raw.get("error") or "").lower()
     not_enrolled = "not enrolled" in error_text or "no usable enrolled native login" in error_text
+    annual_fallback = isinstance(raw.get("monthly"), dict)
     if raw.get("status") == "disabled":
         status = "disabled"
+    elif annual_fallback:
+        status = "ok" if raw.get("ok") else "stale" if raw.get("stale") else "unavailable"
     elif (raw.get("needs_login") is True or not_enrolled or
           (raw.get("local_auth_error") is True and raw.get("needs_login") is not False)):
         status = "auth_needed"
@@ -969,8 +983,10 @@ def normalize_claude(account: Account, raw: dict, ctx: Context) -> dict:
     stamp = raw.get("account") if isinstance(raw.get("account"), dict) else {}
     extra = raw.get("extra_usage") if isinstance(raw.get("extra_usage"), dict) else {}
     transformed.update({
-        "status": status, "error": error, "source": SOURCE["claude"],
-        "account": {**stamp, "binding": "enrolled login (email-matched native folder)"},
+        "status": status, "error": error, "source": raw.get("source") or SOURCE["claude"],
+        "account": {**stamp, "identity": None if annual_fallback else stamp.get("identity"),
+                    "binding": "annual OAuth (exact generation revision)" if annual_fallback else
+                    "enrolled login (email-matched native folder)"},
         "windows": [_claude_window(row) for row in raw.get("windows") or []],
         "balances": _claude_balances(raw),
         "banked_resets": raw.get("reset_credits"),
@@ -980,7 +996,10 @@ def normalize_claude(account: Account, raw: dict, ctx: Context) -> dict:
                           "frame_line": (re.sub(r"\b[0-9a-f]{24,64}\b", "<identity>", _clean_text(raw.get("_frame_line")) or "")
                                          if raw.get("_frame_line") is not None else None),
                           "needs_login": raw.get("needs_login"),
-                          **({"login": raw["login"]} if isinstance(raw.get("login"), dict) else {}),
+                           **{k: raw[k] for k in ("login", "credential_binding", "native_quota", "native_overage", "monthly")
+                              if isinstance(raw.get(k), dict)},
+                           **{k: raw[k] for k in ("reset_credits_observed_at", "reset_credits_age_seconds",
+                                                  "reset_credits_stale") if k in raw},
                           "account_stamp": {"label": stamp.get("label"), "epoch": stamp.get("epoch"),
                                             "identity": stamp.get("identity")}},
         "_now": ctx.now,
@@ -1090,35 +1109,17 @@ def normalize_chatgpt(account: Account, raw: dict, ctx: Context) -> dict:
 
 def _read_claude_raw(account: Account, options: ReadOptions, ctx: Context) -> dict:
     import oc_usage
-    raw, frame, resolved = oc_usage.account_usage(account.label, force=options.force,
-                                                  renew=options.renew == "deliberate", return_account=True)
+    meter = ctx.claude_meter()
+    raw, frame, resolved = oc_usage.account_usage(account.label, force=options.force, renew=options.renew == "deliberate",
+                                                  return_account=True, meter=meter)
     raw = dict(raw)
     if frame:
         raw["_frame_line"] = frame
-    if options.renew == "auto" and resolved is not None:
-        renewal = oc_usage.trigger_claude_renewal(resolved, raw)
-        if renewal and renewal.get("status") in {"started", "in_flight"}:
-            raw["refresh_triggered"] = True
-            raw["retry_at"] = renewal["retry_at"]
-            if not raw.get("windows"):
-                raw.update(status="refresh_triggered", error=oc_usage.CLAUDE_RENEWAL_MESSAGE,
-                           message=oc_usage.CLAUDE_RENEWAL_MESSAGE)
-            else:
-                raw["note"] = "Claude login renewal is in flight."
-        elif renewal and renewal.get("status") in {"failed", "cooldown"}:
-            error = renewal.get("error") or "Claude login renewal failed recently"
-            raw["renewal_error"] = error
-            raw["note"] = error
-            if renewal.get("retry_at") is not None:
-                raw["retry_at"] = renewal["retry_at"]
-            raw.pop("refresh_triggered", None)
-            if raw.get("ok") and not raw.get("stale"):
-                pass
-            elif raw.get("stale") or raw.get("windows"):
-                raw["status"] = "stale"
-                raw["stale"] = True
-            else:
-                raw.update(status="auth_needed", needs_login=True, local_auth_error=True, error=error)
+    login = meter.logins().get(account.label)
+    if login is not None:
+        raw["login"] = login
+    if options.renew == "auto":
+        oc_usage._apply_claude_renewal(resolved, raw)
     return raw
 
 
