@@ -75,6 +75,7 @@
         roleSource:recorded('roleSource'),kind:recorded('kind'),ocRole:recorded('ocRole'),
         archivedBackend:session.startsWith('opencode:')?'opencode':'claude'}:null;
       return ok({schemaVersion:1,key:q.key,session,seq:(S.stars[q.key] || S.retained[q.key])?.seq ?? null,live,trimmed:!!S.trimmed[session],history});}
+    if(S.twoDoc&&q.versions==='1'&&q.key) return twoDocVersions(S,q.key);
     if(!init?.method || init.method==='GET'){
       if(q.key&&S.heldBodies?.has(q.key))return S.heldBodies.get(q.key).then(()=>answer(S,url,init));
       if(q.key){S.bodyReads.push(q.key);const e=S.stars[q.key] || S.retained[q.key];return e?ok({schemaVersion:1,key:q.key,starred:!!S.stars[q.key],entry:e,body:S.bodies[q.key]}):err(404,'missing');}
@@ -82,6 +83,7 @@
     }
     const body=JSON.parse(init.body);S.posts.push(body);
     if(S.fail){S.fail--;return err(409,'changed','that message is no longer where it was');}
+    if(S.twoDoc&&('note' in body || 'text' in body)) return twoDocNote(S,body);
     if('note' in body || 'text' in body){const e=S.stars[body.key] || S.retained[body.key];if(!e)return err(404,'missing');const words=body.text ?? body.note;if(words)e.note=words;else delete e.note;S.rev++;
       const saved=ok(reply(body.key));if(S.dropReply){S.dropReply=0;saved.drop=true;}return saved;}
     if(body.starred===false){if(S.stars[body.key]){S.retained[body.key]=S.stars[body.key];delete S.stars[body.key];S.rev++;}return ok(reply(body.key));}
@@ -91,6 +93,45 @@
     const item=S.items[body.key];if(!item)return err(409,'changed');
     S.stars[body.key]={...item.entry,session:of(body.key),label:body.label || {},pinned_at:Date.now()/1000};S.bodies[body.key]=item.body;S.rev++;
     return ok({...reply(body.key),saved:'captured'});
+  };
+  // CV-192 only. Existing cases leave S.twoDoc unset, so answer() never enters these branches.
+  // Reply fields follow ItemFavoritesKind._apply + note_saves.save/attach (RESULT_FIELDS) and K3/N6:
+  // a retry keeps current, returns outcome keptBoth plus keptVersionId and snapshotRevision, and the
+  // versions read (?key=&versions=1) is note_saves.versions' shape. keptVersionId is SHA-256 of the
+  // submitted text, the same digest as note_saves.version_id, supplied by the case on S.versionId.
+  const twoDocReply=(S,key,extra)=>{
+    const entry=S.stars[key] || S.retained[key] || null;
+    const retainedNotes=Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,e.note]));
+    const retainedNoted=Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,JSON.parse(JSON.stringify(e))]));
+    return {schemaVersion:1,key,entry,revision:String(S.rev),stars:S.stars,retainedNotes,retainedNoted,...extra};
+  };
+  const twoDocVersions=(S,key)=>{
+    const current=(S.stars[key]||S.retained[key]||{}).note||'';
+    const texts=[...new Set([current,...(S.versions||[])].filter(text=>typeof text==='string'))];
+    return {status:200,data:{schemaVersion:1,kind:'item',entityKey:key,current,snapshotRevision:String(S.rev),
+      versionCount:texts.length,versions:texts.map(text=>({id:(S.versionId&&S.versionId[text])||text,text})),evidence:S.evidence||[]}};
+  };
+  const twoDocNote=(S,body)=>{
+    const frame=S.actor||'',words=body.text ?? body.note ?? '',e=S.stars[body.key] || S.retained[body.key];
+    if(!e) return err(404,'missing');
+    const current=e.note||'',retry=body.retry===true;
+    (S.framed=S.framed||[]).push({frame,key:body.key,text:words,base:body.base,operationId:body.operationId,retry});
+    (S.schedule=S.schedule||[]).push(null);
+    const at=()=>S.schedule.length;
+    if(retry){
+      if(!S.versions.includes(words)) S.versions.push(words);
+      (S.evidence=S.evidence||[]).push({schemaVersion:1,kind:'item',entityKey:body.key,operationId:body.operationId,
+        attempts:[{submitted:words,...(typeof body.base==='string'?{base:body.base}:{})}]});
+      S.schedule[S.schedule.length-1]={step:'retry',frame,text:words,operationId:body.operationId,current,at:at()};
+      return {status:200,data:twoDocReply(S,body.key,{outcome:'keptBoth',current,keptVersionId:(S.versionId&&S.versionId[words])||words,snapshotRevision:String(S.rev)})};
+    }
+    if(words){e.note=words;e.noted=1;} else delete e.note;
+    S.rev++;
+    S.applied=true;
+    S.schedule[S.schedule.length-1]={step:'apply',frame,text:words,before:current,after:e.note||'',operationId:body.operationId,at:at()};
+    const saved={status:200,data:twoDocReply(S,body.key,{outcome:'applied',current:e.note||'',snapshotRevision:String(S.rev)})};
+    if(S.dropReply){S.dropReply=0;S.schedule.push({step:'drop',frame,applied:true,after:e.note||''});saved.drop=true;}
+    return saved;
   };
   // A conversation's rows with the stars their reader stamps (none on a streaming row); every starrable item registered.
   const conversation=(S,uuid,label)=>{const E=[],session='claude:cc-'+uuid;
@@ -1318,6 +1359,81 @@
     de('history-target').disabled=false;de('history-target').click();await sleep(60);
     check('desktop: Use as Send / Refine target is the deliberate way out: view-only ends and the editor hears hello ['+hellos.length+']',hellos.length===1&&dapi.state.viewOnly===null);
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
+
+    // Regression: this case fails if a lost reply is shown as Not saved, if Save again mints a new id or drops retry,
+    // if a retry overwrites newer words, or if Versions loses either text.
+    // Two independent same-origin frames, one shared fixture store. Not the phone/desktop pages above.
+    try {
+      const W1='phone retry words',W2='later desktop words',OPENING='opening words';
+      const key='item:opencode:ses_twodoc01@msg_lost';
+      const TS=store();
+      TS.twoDoc=true; TS.versions=[]; TS.versionId={}; TS.evidence=[]; TS.framed=[]; TS.schedule=[]; TS.applied=false;
+      const digest=async text=>{const raw=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+        return [...new Uint8Array(raw)].map(b=>b.toString(16).padStart(2,'0')).join('');};
+      for(const text of [W1,W2,OPENING]) TS.versionId[text]=await digest(text);
+      TS.stars[key]={kind:'message',role:'user',excerpt:'opening',availability:'full',session:'opencode:ses_twodoc01',note:OPENING,pinned_at:1};
+      TS.bodies[key]={kind:'message',text:OPENING};
+      window.twoDocErrors=[];
+      window.twoDocRoute=(frame,url,init)=>{TS.actor=frame;try{return route(TS,url,init);}finally{TS.actor=null;}};
+      const frameMock=id=>`
+        window.__frame='${id}';
+        addEventListener('error',e=>parent.twoDocErrors.push('${id}: '+e.message));
+        addEventListener('unhandledrejection',e=>parent.twoDocErrors.push('${id}: '+String(e.reason&&e.reason.stack||e.reason).slice(0,300)));
+        const store=new Map();
+        Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,
+          setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+        window.fetch=async(url,init)=>{const r=await parent.twoDocRoute('${id}',String(url),init);if(r.drop)throw new TypeError('Failed to fetch');
+          return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});};
+      `;
+      const mount=async id=>{
+        const frame=document.createElement('iframe'); frame.id='two-doc-'+id; frame.style.cssText='width:390px;height:640px;border:0';
+        document.body.append(frame);
+        const loaded=new Promise(r=>frame.onload=r);
+        frame.srcdoc='<!doctype html><meta charset="utf-8"><body></body>'.replace('</body>',()=>[frameMock(id),defaults,core,refineSettings,editRecords,noteEditor,marks,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        await loaded;
+        return frame.contentWindow;
+      };
+      const A=await mount('A'),B=await mount('B');
+      const waitFor=async(fn,what)=>{for(let i=0;i<80;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
+      await waitFor(()=>A.opcItemStars&&A.opcItemStars.available&&B.opcItemStars&&B.opcItemStars.available,'two-doc ready');
+      const independent=A!==B && A.opcMarks!==B.opcMarks && A.opcItemStars!==B.opcItemStars;
+      A.opcItemStars.editNote(key);
+      const editor=()=>A.document.querySelector('.opc-note-editor');
+      await waitFor(()=>editor()&&editor().querySelector('textarea'),'frame A editor '+JSON.stringify({errors:twoDocErrors.slice(0,4),hasEditor:!!A.opcNoteEditor,edit:!!A.document.querySelector('.opc-note-editor')}));
+      const box=editor().querySelector('textarea');
+      box.value=W1; box.dispatchEvent(new A.Event('input',{bubbles:true}));
+      const bufferAtSave=box.value;
+      TS.dropReply=1;
+      editor().querySelector('.opc-note-save').click();
+      await waitFor(()=>/The reply did not arrive|Not saved:/.test(editor()?.querySelector('.opc-note-status')?.textContent||''),'lost-reply status');
+      const status=editor().querySelector('.opc-note-status').textContent;
+      const wording=/^The reply did not arrive:/.test(status)&&/your text is kept here\./.test(status)&&/Save again sends the same operation\./.test(status)&&!/Not saved:/.test(status);
+      const appliedFirst=TS.applied&&TS.schedule[0]?.step==='apply'&&TS.schedule[0].frame==='A'&&TS.schedule[0].text===W1&&TS.schedule[1]?.step==='drop'&&TS.schedule[1].applied===true;
+      const bufferKept=editor().querySelector('textarea').value===bufferAtSave&&bufferAtSave===W1;
+      await B.opcItemStars.refresh();
+      await B.opcItemStars.saveNote(key,W2);
+      const bPost=TS.framed.filter(row=>row.frame==='B').at(-1);
+      const landedAfter=TS.schedule.some(row=>row.step==='apply'&&row.frame==='B'&&row.text===W2)&&(TS.stars[key].note===W2)&&bPost?.base===W1;
+      const firstId=TS.framed.find(row=>row.frame==='A')?.operationId;
+      editor().querySelector('.opc-note-save').click();
+      await waitFor(()=>TS.framed.filter(row=>row.frame==='A').length>=2,'frame A retry');
+      const retry=TS.framed.filter(row=>row.frame==='A').at(-1);
+      const sameRetry=!!firstId&&retry.operationId===firstId&&retry.retry===true&&retry.text===W1;
+      const retryStep=TS.schedule.find(row=>row.step==='retry');
+      const keptCurrent=TS.stars[key].note===W2&&retryStep?.current===W2&&retryStep?.text===W1;
+      const versions=twoDocVersions(TS,key).data.versions.map(row=>row.text);
+      const bothVersions=versions.includes(W2)&&versions.includes(W1);
+      await A.opcItemStars.refresh(); await B.opcItemStars.refresh();
+      const reread=A.opcItemStars.noteOf(key)===W2&&B.opcItemStars.noteOf(key)===W2;
+      const framesTagged=TS.framed.length>=3&&TS.framed.every(row=>row.frame==='A'||row.frame==='B')&&TS.framed.some(row=>row.frame==='A')&&TS.framed.some(row=>row.frame==='B');
+      const bOwnId=!!bPost?.operationId&&bPost.operationId!==firstId;
+      const ok=independent&&wording&&appliedFirst&&bufferKept&&landedAfter&&sameRetry&&keptCurrent&&bothVersions&&reread&&framesTagged&&bOwnId&&twoDocErrors.length===0;
+      const detail=JSON.stringify({independent,wording,status,appliedFirst,bufferKept,landedAfter,sameRetry,keptCurrent,versions,reread,framesTagged,bOwnId,schedule:TS.schedule,errors:twoDocErrors.slice(0,3)});
+      record('two documents: a lost note reply keeps the editor wording, Save again retries the same operationId, and Versions holds both'+(ok?'':' '+detail),ok);
+      A.frameElement?.remove(); B.frameElement?.remove();
+    } catch(e) {
+      record('two documents: a lost note reply keeps the editor wording, Save again retries the same operationId, and Versions holds both '+String(e.message||e),false);
+    }
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));

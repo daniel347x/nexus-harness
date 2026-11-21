@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -17,6 +18,8 @@ import unittest
 from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode
+
+import pytest
 
 _SCRATCH = tempfile.mkdtemp(prefix='item-stars-')
 _PREVIOUS_CONFIG = os.environ.get('OC_SESSION_HISTORY_CONFIG')
@@ -1100,6 +1103,281 @@ class Wo1FirstBody(unittest.TestCase):
         self.assertEqual(path.read_bytes(), first)
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), self.FIRST_SHA)
         self.assertEqual(list(store.bodies.glob(path.name + '.unreadable-*')), [])
+
+
+# Regression: this test fails if the GET replaces or republishes the index or body from the live copy,
+# if the extra loses its label or merges into the saved copy, if the unavailable status disappears,
+# or if any recovery GET writes a star or note.
+_CV188_SESSION = 'opencode:ses_cv188live'
+_CV188_DAMAGED = 'item:' + _CV188_SESSION + '@msg_damaged'
+_CV188_HEALTHY = 'item:' + _CV188_SESSION + '@msg_healthy'
+_CV188_FIRST = 'exact words'
+_CV188_NEWER = 'newer live words'
+_CV188_SAVED = 'healthy saved words'
+_CV188_NOTE = 'kept note'
+_CV188_CLIENT = r"""
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const origin = process.env.CV188_ORIGIN;
+const damaged = process.env.CV188_DAMAGED;
+const healthy = process.env.CV188_HEALTHY;
+const newer = process.env.CV188_NEWER;
+const savedWords = process.env.CV188_SAVED;
+const staticDir = process.env.CV188_STATIC;
+const realFetch = globalThis.fetch;
+const seen = {reply: [], note: [], copy: []};
+const gets = [];
+function node(tag, doc) {
+  const attrs = {}, classes = new Set(), children = [];
+  const self = {tagName: tag, style: {}, dataset: {}, hidden: false, textContent: '', title: '', type: '', className: '', id: '',
+    isConnected: true, children, ownerDocument: doc, parentElement: null, attrs, clicks: [],
+    setAttribute(k, v) { attrs[k] = String(v); }, getAttribute(k) { return attrs[k]; }, removeAttribute(k) { delete attrs[k]; },
+    append(...xs) { for (const x of xs) if (x) { x.parentElement = self; children.push(x); } },
+    replaceChildren(...xs) {
+      children.length = 0;
+      for (const x of xs) {
+        if (x && x.tagName === '#fragment') { for (const c of x.children) { c.parentElement = self; children.push(c); } }
+        else if (x) { x.parentElement = self; children.push(x); }
+      }
+    },
+    prepend() {}, remove() { self.isConnected = false; },
+    addEventListener(type, fn) { if (type === 'click') self.clicks.push(fn); }, removeEventListener() {},
+    querySelector(sel) { return self.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const cls = String(sel).replace(/^\./, '').split('.')[0].split('[')[0];
+      const out = [];
+      const walk = n => { if (n !== self && String(n.className || '').split(/\s+/).includes(cls)) out.push(n); for (const c of n.children || []) walk(c); };
+      walk(self); return out;
+    },
+    closest(sel) {
+      const cls = String(sel).replace(/^\./, '').split('.')[0];
+      let n = self;
+      while (n) { if (String(n.className || '').split(/\s+/).includes(cls)) return n; n = n.parentElement; }
+      return null;
+    },
+    contains(other) { let n = other; while (n) { if (n === self) return true; n = n.parentElement; } return false; },
+    matches() { return false; },
+    getClientRects() { return [1]; },
+    getBoundingClientRect() { return {top: 0, bottom: 20, left: 0, right: 20, width: 20, height: 20}; },
+    focus() {}, showPopover() {}, hidePopover() {}, cloneNode() { return node(tag, doc); },
+    classList: {add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c),
+      toggle(c, on) { if (on === undefined ? !classes.has(c) : on) classes.add(c); else classes.delete(c); }}};
+  Object.defineProperty(self, 'clientHeight', {value: 400});
+  Object.defineProperty(self, 'clientWidth', {value: 400});
+  Object.defineProperty(self, 'scrollHeight', {value: 400, writable: true});
+  self.scrollTop = 0; self.scrollLeft = 0;
+  return self;
+}
+function fragment(doc) { return Object.assign(node('#fragment', doc), {tagName: '#fragment'}); }
+const doc = node('document', null);
+doc.ownerDocument = doc; doc.visibilityState = 'visible'; doc.body = node('body', doc); doc.documentElement = node('html', doc);
+doc.createElement = tag => tag === '#fragment' ? fragment(doc) : node(tag, doc);
+doc.createTextNode = t => ({textContent: t, ownerDocument: doc});
+doc.createDocumentFragment = () => fragment(doc);
+doc.addEventListener = () => {}; doc.removeEventListener = () => {};
+doc.querySelector = () => null; doc.querySelectorAll = () => []; doc.getSelection = () => null;
+const context = {
+  console, setTimeout, clearTimeout, Promise, URL, URLSearchParams, JSON, Map, Set, WeakMap, WeakSet, Object, Array,
+  Number, String, Boolean, Math, Date, Error, TypeError, RegExp, Symbol, queueMicrotask, TextEncoder, TextDecoder,
+  requestAnimationFrame: fn => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
+  performance: {now: () => 0}, navigator: {clipboard: {writeText: async text => { seen.copy.push(text); }}},
+  crypto: globalThis.crypto, localStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+  document: doc, setInterval() { return 1; }, clearInterval() {}, addEventListener() {}, removeEventListener() {},
+  fetch: async (url, init = {}) => {
+    const target = new URL(url, origin);
+    const response = await realFetch(target, {method: init.method, headers: init.headers, body: init.body});
+    const text = await response.text();
+    let data = null; try { data = text ? JSON.parse(text) : null; } catch (_) { data = {raw: text}; }
+    gets.push({url: target.pathname + target.search, status: response.status, data});
+    return {ok: response.ok, status: response.status, text: async () => text};
+  },
+};
+context.globalThis = context; context.window = context; context.parent = context; doc.defaultView = context;
+context.opcReply = {open(spec) { seen.reply.push(spec && spec.text); return true; }, waiting() { return false; }};
+context.opcNoteEditor = {open(spec) { seen.note.push(spec && spec.message && spec.message.text); return true; }};
+vm.createContext(context);
+for (const name of ['marks.js', 'item-stars.js']) {
+  vm.runInContext(fs.readFileSync(path.join(staticDir, name), 'utf8'), context, {filename: name});
+}
+function fire(el) { for (const fn of el && el.clicks || []) fn({preventDefault() {}, stopPropagation() {}, detail: 1}); }
+function walk(root, hit) {
+  const out = [];
+  const step = n => { if (hit(n)) out.push(n); for (const c of n.children || []) step(c); };
+  step(root); return out;
+}
+const settle = () => new Promise(resolve => setTimeout(resolve, 30));
+(async () => {
+  const stars = context.opcItemStars;
+  await stars.ready;
+  const host = doc.createElement('div');
+  if (stars.openList({host, scope: 'all'}) !== true) throw new Error('list did not mount');
+  await settle();
+  const row = key => walk(host, n => n.dataset && n.dataset.key === key)[0];
+  async function open(key) {
+    const head = row(key) && row(key).querySelector('.opc-stars-head');
+    if (!head) throw new Error('no row for ' + key);
+    fire(head);
+    for (let i = 0; i < 40; i++) {
+      const notes = walk(row(key) || host, n => String(n.className || '').split(/\s+/).includes('opc-stars-saved-note'));
+      const reader = walk(row(key) || host, n => String(n.className || '').split(/\s+/).includes('opc-stars-reader'));
+      if (notes.some(n => String(n.textContent).includes('saved copy unavailable')) || reader.some(n => n.textContent)) return;
+      await settle();
+    }
+    throw new Error('entry did not paint: ' + key);
+  }
+  await open(damaged);
+  const damagedRow = row(damaged);
+  const noteNodes = walk(damagedRow, n => String(n.className || '').split(/\s+/).includes('opc-stars-saved-note'));
+  const notes = noteNodes.map(n => n.textContent);
+  const excerpt = walk(damagedRow, n => String(n.className || '').split(/\s+/).includes('opc-stars-excerpt')).map(n => n.textContent);
+  fire(walk(damagedRow, n => String(n.className || '').split(/\s+/).includes('opc-stars-note-edit'))[0]);
+  fire(walk(damagedRow, n => String(n.className || '').split(/\s+/).includes('opc-stars-reply'))[0]);
+  fire(walk(damagedRow, n => String(n.className || '').split(/\s+/).includes('opc-stars-copy'))[0]);
+  await settle();
+  fire(row(healthy) && row(healthy).querySelector('.opc-stars-head'));
+  for (let i = 0; i < 40 && !walk(row(healthy) || host, n => String(n.className || '').split(/\s+/).includes('opc-stars-reader')).length; i++) await settle();
+  const healthyReader = walk(row(healthy) || host, n => String(n.className || '').split(/\s+/).includes('opc-stars-reader')).map(n => n.textContent);
+  const healthyNotes = walk(row(healthy) || host, n => String(n.className || '').split(/\s+/).includes('opc-stars-saved-note')).map(n => n.textContent);
+  const result = {notes, distinct: noteNodes.length >= 2 && noteNodes[0] !== noteNodes[1], excerpt, reply: seen.reply, note: seen.note, copy: seen.copy, healthyReader, healthyNotes,
+    gets: gets.filter(row => row.url.startsWith('/api/item-stars'))};
+  process.stdout.write('CV188_RESULT ' + JSON.stringify(result) + '\n');
+})().catch(error => { console.error(error && error.stack || error); process.exit(1); });
+"""
+
+
+def _cv188_capture(key, text):
+    def run():
+        return ({'kind': 'message', 'role': 'user', 'excerpt': text[:200], 'availability': 'full',
+                 'session': _CV188_SESSION},
+                {'schemaVersion': 1, 'key': key, 'kind': 'message', 'text': text})
+    return run
+
+
+def _cv188_fingerprint(store, key):
+    entry, state = store.get(key)
+    return {'entry': entry, 'state': state, 'index': store.index_path.read_bytes(),
+            'listing': sorted(os.listdir(store.bodies))}
+
+
+@pytest.mark.parametrize(
+    'name',
+    ['unavailable first evidence with labelled newer extra'],
+    ids=['unavailable first evidence with labelled newer extra'],
+)
+def test_cv188_real_endpoint_and_client(name):
+    """Real Handler keyed GET of missing first evidence, labelled live extra, into real loadBody/listItem.
+
+    A store-method call or a mocked route does not discharge CV-188. The node half loads the real
+    static/item-stars.js and opens the entry against this same Handler.
+    """
+    assert name == 'unavailable first evidence with labelled newer extra'
+    assert _CV188_NEWER != _CV188_FIRST
+    scratch = Path('/tmp/opencode/u18-owed-tests-210')
+    scratch.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix='cv188-', dir=scratch))
+    config = root / 'history.json'
+    config.write_text(json.dumps({name: str(root / value) for name, value in (
+        ('library_dir', 'library'), ('lock_dir', 'locks'),
+        ('archive_path', 'archive.sqlite3'), ('export_dir', 'exports'))}), encoding='utf-8')
+    store = ItemStars(root / 'library' / 'item-favorites', root / 'locks' / 'items.lock', clock=lambda: 50)
+    store.star(_CV188_DAMAGED, _cv188_capture(_CV188_DAMAGED, _CV188_FIRST))
+    store.star(_CV188_HEALTHY, _cv188_capture(_CV188_HEALTHY, _CV188_SAVED))
+    store.save_note(_CV188_DAMAGED, {'text': _CV188_NOTE, 'base': '', 'operationId': 'seed-note', 'retry': False})
+    entry, state = store.get(_CV188_DAMAGED)
+    assert state == 'active' and entry.get('note') == _CV188_NOTE
+    meta = entry['body']
+    canonical = store.bodies / meta['file']
+    recorded = meta['sha256']
+    assert hashlib.sha256(canonical.read_bytes()).hexdigest() == recorded
+    wrong = canonical.parent / (canonical.name + '.unreadable-not-the-hash')
+    wrong.write_bytes(b'{"text":"not the indexed bytes"}')
+    assert hashlib.sha256(wrong.read_bytes()).hexdigest() != recorded
+    canonical.unlink()
+    assert not canonical.exists()
+    assert not any(hashlib.sha256((store.bodies / candidate).read_bytes()).hexdigest() == recorded
+                   for candidate in os.listdir(store.bodies) if candidate.startswith(meta['file'] + '.unreadable-'))
+    before = _cv188_fingerprint(store, _CV188_DAMAGED)
+    calls = []
+    live = {'schemaVersion': 1, 'backend': 'opencode', 'source': 'opencode', 'fileEpoch': 'cv188-live',
+            'hasMore': False, 'rowsAhead': 0, 'events': [
+                {'kind': 'user', 'uuid': 'row-damaged', 'seq': 0, 'status': 'stored', 'partial': False,
+                 'text': _CV188_NEWER, 'time': 100, 'messageId': 'msg_damaged', 'calls': [],
+                 'star': {'key': _CV188_DAMAGED}},
+                {'kind': 'user', 'uuid': 'row-other', 'seq': 1, 'status': 'stored', 'partial': False,
+                 'text': 'another item, not the subject', 'time': 101, 'messageId': 'msg_other', 'calls': [],
+                 'star': {'key': 'item:' + _CV188_SESSION + '@msg_other'}}]}
+    assert live['events'][0]['text'] != _CV188_FIRST
+
+    class LiveHandler(server.Handler):
+        def _item_read_page(self, backend, address, start=None, *, cursor=None, file_epoch=None):
+            calls.append((backend, list(address), start, cursor))
+            return live
+
+    httpd = ThreadingHTTPServer(('127.0.0.1', 0), LiveHandler)
+    httpd.item_stars = store
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = httpd.server_address[1]
+
+        def request(path):
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=15)
+            conn.request('GET', path)
+            response = conn.getresponse()
+            raw = response.read()
+            conn.close()
+            return response.status, json.loads(raw)
+
+        status, payload = request('/api/item-stars?' + urlencode({'key': _CV188_DAMAGED}))
+        assert calls, 'the injected live reader was not called'
+        assert calls[0][0] == 'opencode' and calls[0][1] == ['ses_cv188live']
+        assert status == 502, payload
+        assert 'saved copy unavailable' in payload.get('error', '')
+        assert payload.get('liveCopy', {}).get('label') == 'Live copy, not the saved one'
+        assert payload['liveCopy']['text'] == _CV188_NEWER
+        assert payload['liveCopy']['text'] != _CV188_FIRST
+        after_get = _cv188_fingerprint(store, _CV188_DAMAGED)
+        assert after_get == before
+        assert after_get['entry']['body']['file'] == meta['file']
+        assert after_get['entry']['body']['sha256'] == recorded
+        assert after_get['entry']['body']['bytes'] == meta['bytes']
+        assert after_get['entry'].get('note') == _CV188_NOTE
+        called = len(calls)
+        healthy_status, healthy = request('/api/item-stars?' + urlencode({'key': _CV188_HEALTHY}))
+        assert healthy_status == 200, healthy
+        assert healthy.get('body', {}).get('text') == _CV188_SAVED
+        assert 'liveCopy' not in healthy
+        assert len(calls) == called, 'a healthy body must not ask the live reader'
+        node = shutil.which('node') or '/home/daniel347x/.local/bin/node'
+        process = subprocess.run(
+            [node, '-'], input=_CV188_CLIENT, text=True, capture_output=True, timeout=30,
+            env={**os.environ, 'CV188_ORIGIN': f'http://127.0.0.1:{port}', 'CV188_DAMAGED': _CV188_DAMAGED,
+                 'CV188_HEALTHY': _CV188_HEALTHY, 'CV188_NEWER': _CV188_NEWER, 'CV188_SAVED': _CV188_SAVED,
+                 'CV188_STATIC': str(Path(__file__).resolve().parents[1] / 'static')})
+        assert process.returncode == 0, process.stderr + process.stdout
+        line = next(row for row in process.stdout.splitlines() if row.startswith('CV188_RESULT '))
+        ui = json.loads(line.removeprefix('CV188_RESULT '))
+        damaged_get = next((row for row in ui['gets'] if 'msg_damaged' in row['url'] and 'versions' not in row['url']), None)
+        assert damaged_get, ui
+        assert damaged_get['status'] == 502
+        assert damaged_get['data']['liveCopy']['text'] == _CV188_NEWER
+        assert ui['distinct'] is True and len(ui['notes']) >= 2
+        assert 'saved copy unavailable' in ui['notes'][0]
+        assert _CV188_NEWER not in ui['notes'][0]
+        assert ui['notes'][1] == 'Live copy, not the saved one — ' + _CV188_NEWER
+        assert ui['excerpt'] == [_CV188_FIRST]
+        assert ui['reply'] == ['']
+        assert ui['note'] == ['']
+        assert all(_CV188_NEWER not in text for text in ui['copy'])
+        assert ui['healthyReader'] == [_CV188_SAVED]
+        assert not any('Live copy, not the saved one' in text for text in ui['healthyNotes'])
+        assert _cv188_fingerprint(store, _CV188_DAMAGED) == before
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(5)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == '__main__':
