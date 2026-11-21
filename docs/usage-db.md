@@ -195,6 +195,91 @@ a refusal the sources cannot classify further is `other`, never a guess. `report
 refusals section by pool, kind and UTC hour (the last 24 hours in Markdown, all in JSON);
 `query` reads the table like any other.
 
+### ChatGPT work login evidence
+
+`bash scripts/oc.sh chatgpt_accounts status --json` adds `login_evidence` beside
+the existing catalog verdict. The catalog still does not probe a login and its
+fields and exit status are unchanged. The new block is passive and local: it
+does not check quota, refresh a grant, make a provider request, or select a login.
+Codex still supplies the meter; even a fresh Codex reading does not prove this
+OpenCode login. The OpenCode grant's usability at the meter was not established.
+
+The block's `state` is `available` after an evidence aware build, or `unavailable`
+if the projection is missing or cannot be read. `through` is the newest
+completed build's exclusive input cutoff, not the clock of a provider observation
+or a guarantee that every source has arrived. `mapping` is `configured`,
+`missing`, or `invalid`. `accounts` contains the configured labels when known.
+`active` is the public selector match, or `null` when unknown; it is not proof.
+An account is `unknown` without a usable build and current exact saved OAuth
+row, `unverified` with that row but no qualifying success, `recent_success`
+within 24 hours of qualifying work, and `stale` at or after 24 hours. A new
+credential ID does not inherit evidence when the operator reuses a label.
+The sources do not expose a grant revision within a single saved row.
+
+Each observation has a UTC `at` timestamp and whole `age_seconds` as of the
+status read, plus its `source`, `category`, and a supported model name or `null`.
+`last_success` is dated to the native assistant completion, with positive native
+usage and a `stop` or `tool-calls` finish without an error. Its source,
+`opencode_completion_with_billing_sample`, means there was one usable OAuth
+sample for the same session and model in the step's billing window, within
+five seconds of its start, with no observed overlap or nearby unsettled earlier
+step in that session. Duplicate samples do not add proof. A competing attempt can invalidate
+a provisional success on a later build. The sample is a read of the active
+connection, not the credential captured by the request. A hidden selection
+change or missing hook record can limit its reliability. Use this as dated
+evidence of work, not a current health guarantee or sign-in deadline.
+
+`unattributed_failures` holds the latest observed OpenAI assistant error per
+recognized category. Its source, `opencode_native`, dates it to the assistant
+failure, not a nearby proxy record. Explicit grant, auth and entitlement
+rejections use known codes from the structured provider response, not a status
+alone. `http_401` and `http_403` mean no stronger recognized evidence. `quota`,
+`cancelled`, and `transport` do not identify a bad login.
+`authorization_without_http` is the native auth type with no HTTP status,
+consistent with a refresh failure but not unique to it.
+`unscoped_authorization` is the latest corresponding failed execution with no
+provider or model on its native record (`opencode_execution`); a refresh can
+fail before any assistant step exists. This record is not necessarily ChatGPT
+and can also reflect the terminal outcome of an already reported step.
+Missing or empty fields mean nothing was observed from that source, not that
+nothing failed. Proxy only errors remain in the separate refusal ledger.
+
+`last_confirmed_auth_failure` and `warning` are reserved for exact saved row
+evidence. A named warning requires a confirmed auth or grant failure bound to
+that exact row, younger than 24 hours, and strictly newer than its last
+qualifying success if there is one. A later success clears it; an older failure
+is history. The current sources cannot supply that binding, so these fields are
+always `null` and `false`. Do not use unattributed errors to flash an account.
+
+Status uses indexed lookups in the existing local ledger; it does not rescan
+calls or change schema. It may be roughly one 15 minute build interval plus
+build time behind durable source data. The cutoff age exposes longer gaps;
+missing, late, or pruned native rows and hook lines can delay or omit evidence.
+Repeated builds do not change the date of a completion or failure. A later pane
+should keep the work login and meter warnings separate. For renewal, the private OpenCode
+browser callback needs the PC; the separate Codex login can use its supported
+phone flow. Neither flow is part of status.
+
+Synthetic `login_evidence` example (only the added field's value):
+
+```json
+{
+  "state": "available",
+  "mapping": "configured",
+  "through": {"at": "2026-11-06T21:20:30.000Z", "age_seconds": 30},
+  "accounts": [
+    {"label": "personal", "active": false, "state": "unverified", "last_success": null,
+     "last_confirmed_auth_failure": null, "warning": false},
+    {"label": "work", "active": true, "state": "recent_success",
+     "last_success": {"at": "2026-11-06T21:20:02.200Z", "age_seconds": 57, "category": "success",
+                      "model": "gpt-6.2-sol", "source": "opencode_completion_with_billing_sample"},
+     "last_confirmed_auth_failure": null, "warning": false}
+  ],
+  "unattributed_failures": [],
+  "unscoped_authorization": null
+}
+```
+
 ## Counting and rates
 
 - **One round trip** is one native OpenCode logical response, or one native

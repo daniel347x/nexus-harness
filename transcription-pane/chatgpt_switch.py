@@ -6,7 +6,7 @@ repeated POSTs never replay it. Native has no CAS: external native changes remai
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import json
 import os
@@ -35,7 +35,7 @@ def _activate(credential_id):
 #   id=opc-pane@ChatGptSwitch,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Journals immutable GPT switch intents around shared catalog/exact-model readiness and verified switch-back; confirmed means OK not selection-only. Lost replies/restarts read receipts without replay; no host restart fleet halt or quota gate and native external races remain non-atomic.,
+#   comment=Journals immutable GPT switch intents with shared readiness and verified switch-back. GET status adds passive login evidence from the same public inventory and registry binding; it never gates Switch. Lost replies read receipts without replay.,
 # ]
 class ChatGptSwitch:
     """Native switch-and-prove adapter; SQLite holds historical receipts, never active truth."""
@@ -123,9 +123,55 @@ class ChatGptSwitch:
             self._unlock(fd)
 
     def status(self, operation_id=None):
-        native = self._inventory()
+        native, evidence = self._status_inventory()
         return {'schemaVersion': 1, 'backend': 'chatgpt-accounts', **native,
-                'operation': self._receipt(operation_id)}
+                'operation': self._receipt(operation_id), 'login_evidence': evidence}
+
+    def _status_inventory(self):
+        if self.inventory:
+            # An inventory override has no raw observation to share with the ledger reader.
+            return self._inventory(), None
+        integrations = None
+
+        def observe(route, timeout):
+            nonlocal integrations
+            integrations = (self.get or chatgpt_accounts._public_integrations)(route, timeout=timeout)
+            return integrations
+
+        def registry_stamp(stat):
+            return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+        with ExitStack() as opened:
+            path = chatgpt_accounts.registry_path()
+            pinned, original = path, None
+            try:
+                fd = opened.enter_context(path.open('rb')).fileno()
+                original = registry_stamp(os.fstat(fd))
+                # Both existing readers open the same inode, even across atomic replacement.
+                pinned = f'/proc/self/fd/{fd}'
+            except OSError:
+                pass  # Inventory still owns missing or unreadable registry behavior.
+            native = chatgpt_accounts.account_inventory(path=pinned, get=observe)
+            try:
+                evidence = chatgpt_accounts.login_evidence(
+                    path=pinned, get=lambda route, timeout: integrations, now=self.clock())
+                public_labels = {row['quota']['label'] for row in native['accounts']
+                                 if row['method'] == 'oauth' and row['quota']['state'] == 'mapped'}
+                # A pinned inode can still be edited in place. If the binding cannot be
+                # witnessed, drop only account attribution, not the independent ledger facts.
+                if original is None or not public_labels:
+                    public_labels.clear()
+                else:
+                    try:
+                        if original != registry_stamp(path.stat()) or original != registry_stamp(os.fstat(fd)):
+                            public_labels.clear()
+                    except OSError:
+                        public_labels.clear()
+                evidence = {**evidence, 'accounts': [row for row in evidence['accounts'] if row['label'] in public_labels]}
+            except Exception:
+                # The optional evidence read must never replace the inventory or expose an error.
+                evidence = None
+            return native, evidence
 
     def switch(self, credential_id, operation_id, expected_active_id=None):
         """Persist immutable intent, then start one attempt. A repeat only returns its receipt."""

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Switch a mapped ChatGPT account and wait for a proved login; status checks catalogs only."""
+"""Switch a mapped ChatGPT account, or read catalogs and passive login evidence without probing."""
 import argparse
 from datetime import datetime
 import json
@@ -36,7 +36,7 @@ def use_account(account, *, directory="/tmp", timeout=CATALOG_TIMEOUT, probe_tim
 #   id=opc@chatgpt_accounts_main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh chatgpt_accounts use LABEL shares its in-process activation/catalog/exact-Sol-Fast-OK/verified-rollback wrapper with the subscriptions registry. Status is catalog-only read-only; list uses existing public mapping/inventory. No restart or quota gate.,
+#   comment=Keeps the shared switch proof and catalog-only status verdict. Adds passive login observations to status JSON without changing list, use, text status or exit behavior.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -53,6 +53,7 @@ def main(argv=None):
     use.add_argument("--probe-timeout", type=positive_seconds, default=PROBE_TIMEOUT,
                      help="seconds for each exact-model probe (default: 180; rollback has its own budget)")
     args = parser.parse_args(argv)
+    indent = 2
     try:
         if args.verb == "list":
             result = accounts.list_accounts()
@@ -70,16 +71,25 @@ def main(argv=None):
             active, proof = result["active"], result["proof"]
             label = checker._label(active["credential_id"], active["credential_label"])
             result["detail"] = f"{label}: catalog ready in {len(proof['locations'])} observed Locations; login not probed (read-only; no switch)."
-        print(json.dumps(result, indent=2) if args.json else result["detail"])
-        return 0 if result["ok"] else 1
-    except (Exception, KeyboardInterrupt) as error:
+    except KeyboardInterrupt:
+        detail = "ChatGPT check interrupted"
+        print(json.dumps({"ok": False, "detail": detail}) if args.json else detail)
+        return 1
+    except Exception as error:
         # Only our errors' text is publishable; native errors may carry request bodies.
         from chatgpt_readiness import ReadinessError
         detail = str(error) if isinstance(error, (ReadinessError, accounts.RegistryError)) else (
-            "ChatGPT check interrupted" if isinstance(error, KeyboardInterrupt) else
             "ChatGPT check failed (" + accounts._error_name(error) + ")")
-        print(json.dumps({"ok": False, "detail": detail}) if args.json else detail)
-        return 1
+        result = {"ok": False, "detail": detail}
+        indent = None
+    if args.verb == "status" and args.json:
+        try:
+            result["login_evidence"] = accounts.login_evidence()
+        except KeyboardInterrupt:
+            result = {"ok": False, "detail": "ChatGPT check interrupted"}
+            indent = None
+    print(json.dumps(result, indent=indent) if args.json else result["detail"])
+    return 0 if result["ok"] else 1
 
 
 if __name__ == "__main__":
