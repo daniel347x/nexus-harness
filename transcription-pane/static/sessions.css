@@ -954,6 +954,10 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
 @container (max-width:180px) {
   #history-rounds .round-note-actions { column-gap:4px; }
   #history-rounds .round-note-actions button { padding:3px 2px; font-size:11px; }
+  /* Mark all read is visible once the marks client is loaded. At a 190 px column the two foot
+     buttons must stay one line, or the list gives up the share the pane check requires. */
+  #history-rounds .rounds-foot { gap:4px; }
+  #history-rounds .rounds-foot button { min-width:0; padding:4px 2px; font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 }
 #history-rounds .rounds-foot { flex:none; display:flex; gap:8px; margin-top:auto; }
 #history-rounds .rounds-foot button { flex:1 1 0; padding:6px 10px; font-weight:650; border-radius:6px; }

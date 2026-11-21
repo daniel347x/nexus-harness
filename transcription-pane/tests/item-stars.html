@@ -201,30 +201,30 @@
         JSON.stringify({both,repainted,done,cleared,failed}),both&&repainted&&done&&cleared&&failed);
     }catch(e){record(prefix+': the pending outline: '+(e.message || e),false);}
     finally{delete S.stars[peer].note;S.rev++;await api.refresh();}
-    // Newest write wins on screen: two saves at the same moment whose replies come back out of order (the older one last)
-    // never repaint the older store: two notes, then a star and a note. The server applies them in order (route).
+    // Newest write wins on screen. The document lane sends one write at a time, so the second save is not
+    // posted until the first reply: both newest values land in issue order. A late reply after a newer
+    // snapshot is the core fence (marks.test.cjs), not a second in-flight path.
     try{
       const seen=[],off=api.subscribe(()=>seen.push({m:api.noteOf(message),c:api.noteOf(call),p:api.isStarred(peer),sm:shown(message),sc:shown(call)}));
       try{
-        S.order=[];const one=api.saveNote(message,'Order: the message, saved first'),two=api.saveNote(call,'Order: the call, saved second');
-        await until(()=>S.order.length===2,'two saves held');
-        S.order[1].send();await until(()=>api.noteOf(call)==='Order: the call, saved second','the newer reply');
-        S.order[0].send();await one;await two;await sleep(30);
-        const from=seen.findIndex(s=>s.c==='Order: the call, saved second');
-        const notes=from>=0&&seen.slice(from).every(s=>s.c==='Order: the call, saved second'&&s.sc==='Order: the call, saved second')&&
-          api.noteOf(message)==='Order: the message, saved first'&&shown(message)==='Order: the message, saved first';
-        // A star and a note: the unstar lands first on the server, so its reply (the note from before) is the older one.
-        seen.length=0;S.order=[];const unstar=api.set({key:peer},false),noted=api.saveNote(message,'Order: a note after the unstar');
-        await until(()=>S.order.length===2,'a star and a note held');
-        const order=S.order.map(o=>o.key);
-        S.order[1].send();await until(()=>api.noteOf(message)==='Order: a note after the unstar','the note\'s reply');
-        S.order[0].send();await unstar;await noted;await sleep(30);
-        const at=seen.findIndex(s=>s.m==='Order: a note after the unstar');
-        const mixed=JSON.stringify(order)===JSON.stringify([peer,message])&&at>=0&&seen.slice(at).every(s=>s.m==='Order: a note after the unstar'&&s.sm==='Order: a note after the unstar')&&
-          !api.isStarred(peer)&&!seen.slice(at).some(s=>s.p);
-        record(prefix+': out-of-order replies (the older arriving last) never repaint the older note: two notes, and a star with a note '+
-          JSON.stringify({notes,mixed,seen:seen.slice(0,6)}),notes&&mixed);
-      }finally{S.order=null;off();await api.set({key:peer},true);}
+        // The document lane sends one write at a time. The second save is not posted until the first reply,
+        // so this client cannot reorder two in-flight replies. Issue order is the contract: both newest values land,
+        // and the later one is not overwritten. A late reply after a newer snapshot stays the core fence
+        // (marks.test.cjs, U17 out-of-order refresh replies).
+        const before=S.posts.length;
+        const one=api.saveNote(message,'Order: the message, saved first'),two=api.saveNote(call,'Order: the call, saved second');
+        await one;await two;await sleep(30);
+        const sent=S.posts.slice(before).map(p=>p.key);
+        const notes=sent.join()===message+','+call&&api.noteOf(message)==='Order: the message, saved first'&&shown(message)==='Order: the message, saved first'&&
+          api.noteOf(call)==='Order: the call, saved second'&&shown(call)==='Order: the call, saved second';
+        seen.length=0;const posts2=S.posts.length;
+        const unstar=api.set({key:peer},false),noted=api.saveNote(message,'Order: a note after the unstar');
+        await unstar;await noted;await sleep(30);
+        const order=S.posts.slice(posts2).map(p=>p.key);
+        const mixed=order.join()===peer+','+message&&!api.isStarred(peer)&&api.noteOf(message)==='Order: a note after the unstar'&&shown(message)==='Order: a note after the unstar';
+        record(prefix+': writes land in issue order and the newest value stays: two notes, and a star with a note '+
+          JSON.stringify({notes,mixed,sent,order}),notes&&mixed);
+      }finally{const held=S.order;S.order=null;if(Array.isArray(held))for(const item of held)item.send();off();await api.set({key:peer},true);}
     }catch(e){record(prefix+': newest write wins: '+(e.message || e),false);}
     finally{EW.opcRefineCore=realCore;EW.localStorage.removeItem('refine_anthropic_api_key');EW.localStorage.removeItem('refine_provider');if(editor())EW.opcNoteEditor.close();}
      // Both Delete note buttons, using the actual page's item store and (for Note → Delete) the actual editor. No new
@@ -1192,6 +1192,12 @@
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);
          if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.itemStarsDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
         const q=Object.fromEntries(new URL(url,'http://x').searchParams);
+        if(url.startsWith('/api/marks/')){
+          const kind=url.split('/api/marks/')[1].split('?')[0];
+          const session=q.of||q.session||'';
+          if(kind==='round-reads'&&!session)return new Response(JSON.stringify({schemaVersion:1,status:'bad-request',error:'bad-request'}),{status:400,headers:{'Content-Type':'application/json'}});
+          return new Response(JSON.stringify({schemaVersion:1,kind,session,revision:'0',since:1760500000,reads:{},entries:{}}),{status:200,headers:{'Content-Type':'application/json'}});
+        }
         if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:S,hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
         else if(url.startsWith('/api/claude/events')){
@@ -1211,12 +1217,12 @@
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),pop=de('stars-pane'),dbigHost=de('item-stars'),rect=n=>n.getBoundingClientRect();
-    const drow=text=>[...de('history-events').children].find(n=>n.querySelector('.event-prose')?.textContent.trim()===text);
+    const drow=text=>[...de('history-events').children].find(n=>(n.querySelector('.event-prose')?.innerText||'').replace(/[●○]/g,'').trim()===text);
     const ditems=()=>[...pop.querySelectorAll('.opc-stars-item')].map(n=>n.dataset.key),dscope=name=>pop.querySelector('[data-scope="'+name+'"]');
     await until(()=>dapi.state.inventory?.length===2&&dw.opcItemStars.available,'desktop inventory').catch(e=>{throw new Error(e.message+' ['+deskFixture.errors.join(' | ')+']');});
     // A deliberate open of a live Manager targets it (the editor hears hello): the control for the read-only checks below.
     await dapi.browse(dapi.state.inventory.find(r=>r.uuid===u1));
-    await until(()=>dapi.state.session&&!dapi.state.loading&&drow('Desktop answer one'),'desktop open');await sleep(80);
+    await until(()=>dapi.state.session&&!dapi.state.loading&&drow('Desktop answer one'),'desktop open').catch(e=>{throw new Error(e.message+' '+JSON.stringify({loading:dapi.state.loading,session:!!dapi.state.session,errors:deskFixture.errors.slice(-3),req:deskFixture.requests.filter(u=>/marks|events|state/.test(u)).slice(-6)}));});await sleep(80);
     check('desktop: a deliberate open of a live Manager targets it (the editor hears hello) ['+hellos.length+']',hellos.length>=1);
     check('desktop: the ribbon shows ★ Starred and the global ⋯ its ★ entry once the server has item stars',!de('ribbon-stars').hidden&&
       !!dd.querySelector('.global-menu .item-stars-open')&&!dd.querySelector('.global-menu .item-stars-open').hidden);
@@ -1283,7 +1289,7 @@
     const dflash=[...de('history-events').querySelectorAll('.reveal-flash')];
     check('desktop: Show from the collapsed entry opens the other Manager view only at exactly the starred row, with no target action (no hello), the pane staying with its entry collapsed '+
       JSON.stringify({hellos:hellos.length,viewOnly:dapi.state.viewOnly,flashed:dflash.map(n=>n.querySelector('.event-prose')?.textContent),ribbon:de('ribbon-session').textContent}),
-      rect(pop).width>200&&!!ditem(d2Key)&&!ditem(d2Key).dataset.open&&hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2&&dflash.length===1&&dflash[0].querySelector('.event-prose')?.textContent.trim()==='D2 answer five'&&
+      rect(pop).width>200&&!!ditem(d2Key)&&!ditem(d2Key).dataset.open&&hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2&&dflash.length===1&&(dflash[0].querySelector('.event-prose')?.innerText||'').replace(/[●○]/g,'').trim()==='D2 answer five'&&
       /· view only$/.test(de('ribbon-session').textContent));
     record('desktop: opened view only, This conversation is that conversation, Manager-Session-2, not the Send target ['+dhere()+']',dhere()==='Manager-Session-2'&&dapi.state.viewOnly==='host:cc-'+u2);
     de('history-reload').click();await until(()=>!dapi.state.loading&&drow('D2 message 129'),'reload');await sleep(300);

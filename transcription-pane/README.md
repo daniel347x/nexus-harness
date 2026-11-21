@@ -2870,7 +2870,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   window's pending outline (below).
 - **Newest write wins on screen.** Item stars are the `item-favorites` kind on the one marks client (`opcMarks.kind`,
   the same cadence as the other marks). `/api/item-stars` is an alias of that same store. A star, then its note, go out
-  in order through that client; a late reply cannot repaint over a newer one. A lost reply is followed by one full read,
+  in order through that client (one write at a time); a late reply cannot repaint over a newer one. A failed save's notice is a fixed toast and does not move the page. A lost reply is followed by one full read,
   so the page ends on what is on disk. The server's `revision` names a state (the index's mtime and size) but does not
   order two; on disk every write is a fresh read-modify-write of the one index under its locks (`item_stars.py` `_change`).
   A missing or hash-bad saved copy is restored only from that file's own `.unreadable-*` copy when the bytes match the

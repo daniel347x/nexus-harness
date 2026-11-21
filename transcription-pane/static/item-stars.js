@@ -1390,5 +1390,6 @@
     setContext(fn) { contextOf = typeof fn === 'function' ? fn : null; }};
   Object.defineProperty(api, 'available', {get: () => writesUsable()});
   globalThis.opcItemStars = api;
-  marksKind().subscribe(() => { const changed = pull(); emit(changed); if (list) paintList(); });
+  // An unchanged marks read must not rebuild the open list: that drops an open ⋯ menu and moves the queue.
+  marksKind().subscribe(() => { const changed = pull(); emit(changed); if (list && changed.size) paintList(); });
 })();

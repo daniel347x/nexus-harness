@@ -104,6 +104,8 @@
     if (typeof document === 'undefined' || !document.body) return;
     if (!noteNode) {
       noteNode = document.createElement('div'); noteNode.className = 'opc-marks-note'; noteNode.setAttribute('role', 'status');
+      // A toast, not a flow child: an in-flow notice changes the pane and the phone queue under Dan.
+      if (noteNode.style) noteNode.style.cssText = 'position:fixed;bottom:8px;right:8px;z-index:40;max-width:28em;font:12px/1.3 system-ui,sans-serif;color:#6b2e2e;background:#fff0ee;border:1px solid #e6b8b0;border-radius:6px;padding:4px 8px;pointer-events:none';
       document.body.append(noteNode);
     }
     noteNode.textContent = text; noteNode.dataset.error = 'true'; noteNode.hidden = false;
