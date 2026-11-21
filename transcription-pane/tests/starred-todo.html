@@ -7,7 +7,7 @@
 (async()=>{
   const checks=[],check=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const read=async name=>(await fetch('../static/'+name)).text();
-  const names=['item-stars.js','manager-order.js','sessions.css','m.css','sessions.html','m.html'];
+  const names=['marks.js','item-stars.js','manager-order.js','sessions.css','m.css','sessions.html','m.html'];
   const assets=Object.fromEntries(await Promise.all(names.map(async n=>[n,await read(n)])));
   const key=n=>'item:opencode:ses_todo@'+n;
   const seed=()=>{
@@ -42,7 +42,13 @@
     w.localStorage.clear();w.confirm=text=>{state.prompts.push(text);return state.accept;};
     w.opcNoteEditor={open:spec=>{state.opened.push(spec);return true;}};
     w.fetch=async(url,init={})=>{
-      const u=new URL(url,location.href);if(u.pathname!=='/api/item-stars')throw new Error('Unexpected fixture request '+url);
+      const u=new URL(url,location.href);if(u.pathname!=='/api/item-stars' && u.pathname!=='/api/marks/item-favorites')throw new Error('Unexpected fixture request '+url);
+      if(u.pathname==='/api/marks/item-favorites' && init.method==='POST' && init.body){
+        const packed=JSON.parse(init.body);
+        if(packed.set){const key=Object.keys(packed.set)[0];init={...init,body:JSON.stringify({schemaVersion:1,key,...packed.set[key]})};}
+      }
+      const marksList=()=>{const entries={};for(const [k,v] of Object.entries(state.S))entries[k]={...v,starred:true};for(const [k,v] of Object.entries(state.R))if(v.note && !entries[k])entries[k]={...v,starred:false};return {schemaVersion:1,kind:'item-favorites',revision:String(state.posts.length),entries,retainedNotes:Object.fromEntries(Object.entries(state.R).filter(([,e])=>e.note).map(([k,e])=>[k,e.note])),retainedNoted:Object.fromEntries(Object.entries(state.R).filter(([,e])=>e.note))};};
+      if(u.pathname==='/api/marks/item-favorites' && init.method!=='POST')return new w.Response(JSON.stringify(marksList()));
       if(init.method==='POST'){
         const b=JSON.parse(init.body);state.posts.push(b);
         if(state.held){const hold=state.held;state.held=null;await new Promise(r=>hold.release=r);}
@@ -51,13 +57,13 @@
         if(b.starred===false){delete state.S[b.key];if(e)state.R[b.key]=e;}
         if(b.starred===true){if(e)state.S[b.key]=e;delete state.R[b.key];}
         if(Object.hasOwn(b,'note')&&e){e={...e};if(b.note){e.note=b.note;e.noted=12000;}else{delete e.note;delete e.noted;}if(state.S[b.key])state.S[b.key]=e;else state.R[b.key]=e;}
-        return new w.Response(JSON.stringify(envelope()));
+        return new w.Response(JSON.stringify(u.pathname==='/api/marks/item-favorites'?marksList():envelope()));
       }
       state.gets.push(u.search);
       const k=u.searchParams.get('key');
       return new w.Response(JSON.stringify(k?{schemaVersion:1,entry:state.S[k]||state.R[k],body:{kind:'message',text:('Saved copy '+k+'\n').repeat(150)}}:envelope()));
     };
-    for(const name of ['manager-order.js','item-stars.js']){const s=d.createElement('script');s.textContent=assets[name];d.body.append(s);}
+    for(const name of ['manager-order.js','marks.js','item-stars.js']){const s=d.createElement('script');s.textContent=assets[name];d.body.append(s);}
     await w.opcItemStars.ready;
     const host=d.getElementById('host');
     // Phone selectors/styles belong on #m-starred; the shared list mounts in that host on the actual page.

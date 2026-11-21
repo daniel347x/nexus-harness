@@ -1345,7 +1345,9 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   **`view-saved`**, View's saved views (`app-marks/view-saved.json`, lock `view-saved.json.lock`): `view:<root key>` →
    `{entries, cursor, note, device, saved, noted}`, with field-only note values also accepted; `whole:true` in a submitted value explicitly requests a whole Save again or Undo and is never stored. The trail is checked as Recent roots checks one, the note ≤ 16,000
   characters, `saved`/`noted` stamped by the server when the trail or the note changes (see *View history* below).
-  **The marks that predate the layer are kinds on it too** (U2: `marks.LegacyKind`), each over its existing store with no
+  **Item favorites** (`item-favorites`, over the one `ItemStars` store the `/api/item-stars` alias uses) are a kind on
+  the same client: capture, restore-only Star again, unstar and the item note. A list read pairs the entries with the
+  revision under both store locks; a malformed index is 502, not an empty list. **The marks that predate the layer are kinds on it too** (U2: `marks.LegacyKind`), each over its existing store with no
   change to its file, format or lock, answering the same envelope (revision = the legacy file's `mtime_ns-size`; an
   unreadable or unparseable file answers a GET 502 instead of reading as empty): **`stars`** (★, `SessionPins`,
   `session-pins.json`: `{}` stars and a program's retained entry comes back whole, `{mark:"keep"|null}` sets or clears Keep
@@ -2866,15 +2868,14 @@ program ★ and trimming: a starred item never keeps its program or conversation
   row's item, and its press-and-hold reader the same with the item's ☆ (both devices, below). While RA&S refines and saves
   a note in the background, its line (or, for a first note, its 📝, shown meanwhile even on an unstarred item) carries the
   window's pending outline (below).
-- **Newest write wins on screen.** Every `/api/item-stars` reply carries the whole store as the server read it after that
-  request, and two saves at once (two notes, a note and a star, two RA&S runs) can have their replies arrive in either
-  order. `item-stars.js` `settle` adopts a reply whole only when it is known to be newer than everything shown (sent after
-  the last whole adoption arrived, with no other write of this page in flight while it travelled); otherwise a write's reply
-  gives only its own key, a read's is dropped, and one fresh read follows once no write is in flight. One key's writes from a
-  page go one after another (a star, then its note: `queues`), so the newest lands last. The server's `revision` names a
-  state (the index's mtime and size) but does not order two; on disk every write is a fresh read-modify-write of the one
-  index under its locks (`item_stars.py` `_change`), so writes to different keys never clobber each other. Session notes
-  keep their own rule (`loadSessionNotes`: a read is adopted only when no save was in flight as it was sent or landed).
+- **Newest write wins on screen.** Item stars are the `item-favorites` kind on the one marks client (`opcMarks.kind`,
+  the same cadence as the other marks). `/api/item-stars` is an alias of that same store. A star, then its note, go out
+  in order through that client; a late reply cannot repaint over a newer one. A lost reply is followed by one full read,
+  so the page ends on what is on disk. The server's `revision` names a state (the index's mtime and size) but does not
+  order two; on disk every write is a fresh read-modify-write of the one index under its locks (`item_stars.py` `_change`).
+  A missing or hash-bad saved copy is restored only from that file's own `.unreadable-*` copy when the bytes match the
+  recorded hash; otherwise the list says the saved copy is unavailable, and a live copy, if one can be read, is labelled
+  as not the saved one. A damaged index is unavailable, never an empty list. Session notes keep their own rule.
 - **★ Starred pane.** The list of what you starred or noted has a place of its own, one renderer on both devices
   (`item-stars.js` `openList`), mounted on first show and left mounted. **Desktop:** the title bar's fifth pane toggle
   **★ Starred** shows a column right of the conversation, left of 📄 View (`#stars-pane`, the list in its `#stars-list` under
@@ -5468,7 +5469,7 @@ change, a refused value writing nothing, locks only under `lock_dir`) and the en
 kinds over the legacy stores (twin servers: every change through the old route on one and the kind on the other leaves
 byte-identical files, a round trip returns the original bytes, a GET writes nothing, Keep never invents a star, keys and
 values refused before any write, `rev`, 502 without copy-aside, Recent roots' ops, `?key=`, `set` and describe, and the
-server registry wrapping the very store instances the old routes use); `marks.test.cjs` both client shapes, the legacy kinds'
+server registry wrapping the very store instances the old routes use); `item-favorites` is that same pattern over `ItemStars` (`test_item_stars.py`, `test_marks_route.py`, `item-favorites.test.cjs`: one injected store for the alias and the kind, a malformed index is 502, a hash-matched `.unreadable-*` body restores, and the facade posts on the marks client); `marks.test.cjs` both client shapes, the legacy kinds'
 prefixes and failure notes, and view-roots' `send`, `lookup` and `meta`; the browser suite `view-history` also proves that View
 reads and changes Recent roots only through `/api/marks/view-roots` and shows the other device's new root at the next tick.
 The Programs fixtures (sidebar, phone Programs, cards, History marks) load the actual `marks.js` and reach their own fakes of

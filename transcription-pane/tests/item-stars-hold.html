@@ -10,15 +10,16 @@
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what)=>{for(let i=0;i<500;i++){if(fn())return;await sleep(20);}throw new Error(what+' did not settle');};
   try{
-    const read=async name=>(await fetch('../static/'+name)).text(),[css,stars]=await Promise.all(['m.css','item-stars.js'].map(read));
+    const read=async name=>(await fetch('../static/'+name)).text(),[css,marks,stars]=await Promise.all(['m.css','marks.js','item-stars.js'].map(read));
     const style=document.createElement('style');style.textContent=css;document.head.append(style);
     const S={},key=n=>'item:opencode:ses_hold@m'+n;
     for(let n=0;n<14;n++)S[key(n)]={kind:'message',role:'assistant',session:'opencode:ses_hold',time:1760000000+n,pinned_at:1760001000-n,availability:'full',
       excerpt:'Hold entry '+n+': '+'a line of its saved text. '.repeat(5),label:{title:'Manager-Session-248',role:'Manager',managerSession:'248'},...(n%3?{}:{note:'Note '+n})};
     const real=window.fetch.bind(window);
-    window.fetch=async(url,init)=>String(url).startsWith('/api/item-stars')?new Response(JSON.stringify({schemaVersion:1,revision:'1',stars:S,retainedNotes:{},retainedNoted:{}})):real(url,init);
+    const listBody=()=>{const entries={};for(const [k,v] of Object.entries(S))entries[k]={...v,starred:true};return {schemaVersion:1,kind:'item-favorites',revision:'1',entries,retainedNotes:{},retainedNoted:{}};};
+    window.fetch=async(url,init)=>String(url).startsWith('/api/marks/item-favorites')?new Response(JSON.stringify(listBody())):String(url).startsWith('/api/item-stars')?new Response(JSON.stringify({schemaVersion:1,revision:'1',stars:S,retainedNotes:{},retainedNoted:{}})):real(url,init);
     const opened=[];window.opcNoteEditor={open(spec){opened.push(spec);return true;}};  // availability, and who asked
-    const script=document.createElement('script');script.textContent=stars;document.body.append(script);
+    for(const code of [marks,stars]){const script=document.createElement('script');script.textContent=code;document.body.append(script);}
     await opcItemStars.ready;const host=document.getElementById('m-starred');opcItemStars.openList({host,scope:'all'});await sleep(80);
     const item=n=>host.querySelector('.opc-stars-item[data-key="'+key(n)+'"]'),menu=n=>item(n)?.querySelector(':scope > .opc-stars-entry-menu');
     const head=n=>item(n).querySelector('.opc-stars-head'),isOpen=n=>!!menu(n)?.matches(':popover-open');

@@ -13,7 +13,7 @@ function load() {
   const listeners={};
   const doc={
     visibilityState:'visible', body:{append(){}},
-    createElement:()=>({style:{}, setAttribute(){}, append(){}, hidden:true}),
+    createElement:()=>({style:{}, dataset:{}, setAttribute(){}, append(){}, hidden:true, classList:{add(){}, remove(){}}}),
     addEventListener(type, fn){ (listeners[type]||(listeners[type]=[])).push(fn); },
     removeEventListener(){},
   };
@@ -27,11 +27,10 @@ function load() {
       const method=init.method || 'GET';
       const body=init.body ? JSON.parse(init.body) : null;
       requests.push({method, url:u.pathname+u.search, body});
-      const listed={schemaVersion:1, kind:'item-favorites', revision:'1-2',
-        entries:{[KEY]:{kind:'message', excerpt:'hi', starred:true, pinned_at:1}},
-        retainedNotes:{}, retainedNoted:{}};
-      if (method==='GET') return {ok:true, status:200, text:async()=>JSON.stringify(listed)};
-      return {ok:true, status:200, text:async()=>JSON.stringify({...listed, outcome:'unchanged', current:'', snapshotRevision:'1-2'})};
+      const empty={schemaVersion:1, kind:'item-favorites', revision:'1-2', entries:{}, retainedNotes:{}, retainedNoted:{}};
+      const listed={...empty, revision:'2-3', entries:{[KEY]:{kind:'message', excerpt:'hi', starred:true, pinned_at:1, note: body?.set?.[KEY]?.text || ''}}};
+      if (method==='GET') return {ok:true, status:200, text:async()=>JSON.stringify(empty)};
+      return {ok:true, status:200, text:async()=>JSON.stringify({...listed, outcome:'unchanged', current: body?.set?.[KEY]?.text || '', snapshotRevision:'2-3'})};
     },
   };
   context.globalThis=context;

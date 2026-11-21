@@ -4,9 +4,9 @@
 // one conversation's document by any stamped item key in it (`of=`), so pages never build or parse a key (a read without
 // watching, peek, names the conversation by the session key the page already holds: `session=`); a single-document kind
 // (view-saved, and the marks that predate the layer: stars, showcase, bookmarks, session-notes, view-roots, model-choices)
-// is one permanent document of valued entries, read whole. One refresh cadence for every kind (every 10 s while the page,
-// and any frame it sits in, is shown, with `rev`; on becoming visible; and each own write's reply). One coalesced refresh
-// per kind adopts only a reply that is still the newest; a late reply cannot repaint over a newer one. A failed read keeps
+// is one permanent document of valued entries, read whole. One refresh cadence for the page (every 10 s while the page,
+// and any frame it sits in, is shown, with `rev`; on becoming visible; and each own write's reply). A read asked during
+// a GET shares that turn's follow-up; a superseded GET stays outstanding and cannot repaint. A late reply cannot repaint over a newer one. A failed read keeps
 // the last good document and sets unavailable, quietly — never an empty success, never a toast on the poll. Only a 404
 // makes a kind gone. recoverRead asks the server to bypass its stat witness. Writes stay usable unless the kind is gone.
 // Operations keep their captured owner through watch changes. A later kind is a declaration in SHAPES, not a new client.
@@ -38,6 +38,28 @@
       return value;
     }},
     'view-roots': {shape: 'document', prefix: 'view:', what: 'Recent roots change'},
+    'item-favorites': {shape: 'document', prefix: 'item:', what: 'Star', project(value, current) {
+      // A command paints the entry the page should show until the reply. starred is client-only.
+      if (!value || typeof value !== 'object') return current || null;
+      if (value.starred === true) {
+        const base = current && current.starred !== false ? current : (current || {});
+        return {...base, starred: true, pending: true};
+      }
+      if (value.starred === false) {
+        if (value.note === '' || !current || !current.note) return null;
+        const next = {...current, starred: false};
+        delete next.pending;
+        return next;
+      }
+      if ('text' in value || 'note' in value) {
+        const note = value.text ?? value.note;
+        const next = {...(current || {})};
+        if (note) next.note = note; else delete next.note;
+        if (next.starred === false && !next.note) return null;
+        return Object.keys(next).length ? next : null;
+      }
+      return current || null;
+    }},
     'model-choices': {shape: 'document', prefix: 'model:', what: 'Model choice', project(value, current) {
       const next = {...(current || {pinned: false})};
       if ('pinned' in value) next.pinned = value.pinned;
@@ -229,7 +251,7 @@
   //   id=opc-pane@opcMarks.openKind,
   //   slice_labels=opc-pane,opc-marks,opc-rounds,
   //   kind=ast,
-  //   comment=The one ordered marks core for both client forms. A read asked while a GET is in flight settles from one follow-up shared by that turn's calls and launched without waiting for the earlier GET; a superseded GET stays outstanding and cannot repaint, clear the newer read, settle its waiters, mark the kind unavailable, or advance the fence. A reply adopts only when it still owns the lane and is still the newest under the order fence and the watched generation; a late reply cannot repaint over a newer one. A failed read keeps the last good document and sets unavailable, quietly; only a 404 makes the kind gone. A keyed reply that carries no list leaves status, entries and the order fence alone, so a list read already in flight is still adopted. recoverRead asks for an uncached read so a same-size restore is visible. Writes stay usable unless the kind is gone. Operations keep their captured owner, chunks and previous values through watch changes.,
+  //   comment=The one ordered marks core for both client forms. A read asked while a GET is in flight settles from one follow-up shared by that turn's calls and launched without waiting for the earlier GET; a superseded GET stays outstanding and cannot repaint, clear the newer read, settle its waiters, mark the kind unavailable, or advance the fence. A reply adopts only when it still owns the lane and is still the newest under the order fence and the watched generation; a late reply cannot repaint over a newer one. A failed read keeps the last good document and sets unavailable, quietly; only a 404 makes the kind gone. A keyed reply that carries no list leaves status, entries and the order fence alone, so a list read already in flight is still adopted. A failed or uncertain write re-reads without rev so a rollback cannot freeze behind unchanged. writesUsable is not gone; listKnown is a read that has succeeded. recoverRead asks for an uncached read so a same-size restore is visible. Operations keep their captured owner, chunks and previous values through watch changes.,
   // ]
   function openKind(name, spec) {
     const sharded = spec.shape === 'sharded';
@@ -389,7 +411,9 @@
             const reason = op.chunks.find(chunk => chunk.error && chunk.state !== 'confirmed')?.error || 'unknown error';
             showNote(spec.what + ': ' + count + ' confirmed; ' + (op.disposition === 'uncertain' ? 'completion uncertain' : 'remaining changes not saved') + ': ' + reason);
           }
-          if (op.session === lane.session && (!op.ok || gen !== lane.generation)) void refresh();
+          // A failed or uncertain write re-reads without rev (CV-161 / CV-173 J1). A watch change still refreshes.
+          if (op.session === lane.session && !op.ok) void recoverRead();
+          else if (op.session === lane.session && gen !== lane.generation) void refresh();
         },
       };
       function post(result) { return deliver(lane, result, strategy); }
@@ -432,7 +456,7 @@
       }
       const api = {available: false, watch, since: () => lane.since, explicit, isRead: (key, time) => readRule(entries, lane.since, key, time),
         set, setMany, undo, reconcile, refresh, recoverRead, peek, status: () => lane.readStatus, session: () => lane.session, name,
-        gone: () => lane.gone,
+        gone: () => lane.gone, writesUsable: () => !lane.gone, listKnown: () => lane.available,
         subscribe(fn) { if (typeof fn !== 'function') return () => {}; listeners.add(fn); return () => { listeners.delete(fn); }; }};
       Object.defineProperty(api, 'available', {get: () => lane.available, set: value => { lane.available = value; }});
       kinds.set(name, api);
@@ -488,7 +512,8 @@
         op.state = op.ok ? 'confirmed' : op.disposition === 'uncertain' ? 'uncertain' : 'partial';
         if (!op.ok) {
           showNote(spec.what + ' not saved: ' + (lane.lastError || 'unknown error'));
-          void refresh();
+          // Full read, no rev: a lost reply must not freeze the rollback behind unchanged (CV-161).
+          void recoverRead();
         }
       },
     };
@@ -559,6 +584,7 @@
       entries: () => Object.fromEntries([...entries].map(([key, value]) => [key, copy(value)])),
       set, remove, undo, refresh, recoverRead, send, lookup, status: () => lane.readStatus,
       noteResult: () => copy(lane.lastNoteSave), meta: () => copy(lane.extras), gone: () => lane.gone,
+      writesUsable: () => !lane.gone, listKnown: () => lane.available,
       error: () => lane.lastError, received: () => lane.lastReceived, receipt: () => lane.lastOp,
       subscribe(fn) { if (typeof fn !== 'function') return () => {}; listeners.add(fn); return () => { listeners.delete(fn); }; }};
     Object.defineProperty(api, 'available', {get: () => lane.available, set: value => { lane.available = value; }});
@@ -571,7 +597,7 @@
   //   id=opc-pane@opcMarks.kind,
   //   slice_labels=opc-pane,opc-rounds,opc-marks,
   //   kind=ast,
-  //   comment=The public marks client. Document kinds forward to documentKind; every kind is the one ordered core. set keeps its boolean result; setMany answers an operation receipt with original setters and previous bool/null values plus confirmed/uncertain chunks. Navigation never cancels accepted chunks. undo(receipt) restores attempted chunks to their captured session from any view; setMany(receipt) is the legacy Undo adapter. A failed read keeps last-good and sets unavailable; only a 404 refuses writes. recoverRead bypasses the stat witness. Existing read rule, peek, availability and cadence remain.,
+  //   comment=The public marks client. Document kinds forward to documentKind; every kind is the one ordered core. set keeps its boolean result; setMany answers an operation receipt with original setters and previous bool/null values plus confirmed/uncertain chunks. Navigation never cancels accepted chunks. undo(receipt) restores attempted chunks to their captured session from any view; setMany(receipt) is the legacy Undo adapter. A failed read keeps last-good and sets unavailable; only a 404 refuses writes. writesUsable and listKnown are separate. recoverRead bypasses the stat witness. Existing read rule, peek, availability and cadence remain.,
   // ]
   function kind(name) {
     if (kinds.has(name)) return kinds.get(name);
