@@ -6,12 +6,18 @@
 (function () {
   const instances = new WeakMap(), STORE = 'pane_chatgpt_account_switch_v1';
   const STATUS = '/api/chatgpt/accounts', SWITCH = '/api/chatgpt/account-switch', USAGE = '/api/chatgpt/usage';
+  const EVIDENCE_DAY = 86400;
   const pending = op => op && ['pending', 'attempting'].includes(op.phase);
   const epoch = value => typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) / 1000 : NaN;
   const duration = seconds => {
     const m = Math.max(0, Math.ceil(seconds / 60)), d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60);
     return d ? d + 'd ' + h + 'h' : h ? h + 'h ' + m % 60 + 'm' : m + 'm';
   };
+  function evidenceClock(item, elapsed) {
+    if (!Number.isFinite(item?.age_seconds) || item.age_seconds < 0 || typeof item.at !== 'string') return null;
+    const at = Date.parse(item.at);
+    return Number.isFinite(at) ? {at, age: item.age_seconds + elapsed} : null;
+  }
   async function json(url, options) {
     const response = await fetch(url, Object.assign({cache: 'no-store'}, options || {}));
     const data = await response.json();
@@ -24,13 +30,13 @@
   //   id=opc-pane@mountChatGptAccounts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop and phone show each saved GPT label with its own public email when present. Quota follows changed native active IDs and retains deliberate orange comparisons and stale notices. Account-bound quota never gates Switch; immutable receipts recover by reads only and historical receipts never set active badges.,
+  //   comment=Desktop and phone show dated GPT work evidence for the viewed native binding and a separate Codex meter. Only current native status owns active badges; view comparisons do not select and neither reading gates Switch. Immutable receipts recover by reads only.,
   // ]
   function mount(root) {
     if (!root) return null;
     if (instances.has(root)) return instances.get(root);
     const doc = root.ownerDocument || document, part = name => root.querySelector('[data-gpt-' + name + ']');
-    const state = {status: null, shown: null, lastActive: null, quota: null, quotaError: null, quotaBusy: false,
+    const state = {status: null, statusReceivedAt: null, shown: null, lastActive: null, quota: null, quotaError: null, quotaBusy: false,
       operation: null, intent: null, submitting: false, statusBusy: false, statusRevision: 0,
       quotaRevision: 0, error: null, timer: null, quotaTimer: null};
     const node = (tag, value, cls) => { const n = doc.createElement(tag); if (value != null) n.textContent = value; if (cls) n.className = cls; return n; };
@@ -55,13 +61,13 @@
         b.type = 'button'; b.setAttribute('data-gpt-account', row.id);
         b.setAttribute('aria-pressed', String(row.id === state.shown));
         b.setAttribute('data-active', String(row.id === selected));
-        b.title = 'View quota only · ' + row.id + (row.method ? ' · ' + row.method : '');
+        b.title = 'View login evidence and quota without switching · ' + row.id + (row.method ? ' · ' + row.method : '');
         b.addEventListener('click', () => viewAccount(row.id));
         return b;
       });
       part('accounts')?.replaceChildren(...buttons);
       root.setAttribute('data-viewing-inactive', String(!!selected && !!state.shown && selected !== state.shown));
-      if (part('viewing')) part('viewing').textContent = state.shown ? 'Viewing ' + viewed + ' quota' +
+      if (part('viewing')) part('viewing').textContent = state.shown ? 'Viewing ' + viewed +
         (selected === state.shown ? ' · active account' : selected ? '\nNOT the active account · ' + name(selected) + ' stays active' : ' · active account unknown') :
         state.status ? 'No saved OpenAI login' : 'Reading saved OpenAI logins…';
       const button = part('switch');
@@ -84,20 +90,65 @@
       paintQuota();
       window.OCAccounts?.fitAccountSheets?.();
     }
+    function paintEvidence() {
+      const evidence = state.status?.login_evidence;
+      const elapsed = Math.max(0, (Date.now() - state.statusReceivedAt) / 1000);
+      const available = evidence?.state === 'available';
+      const viewed = rows().find(row => row.id === state.shown);
+      const binding = viewed?.method === 'oauth' && viewed.quota?.state === 'mapped' ? viewed.quota.label : null;
+      const entry = available && binding && evidence.mapping === 'configured' && Array.isArray(evidence.accounts)
+        ? evidence.accounts.find(account => account?.label === binding) : null;
+      const success = entry?.last_success;
+      const proof = (entry?.state === 'recent_success' || entry?.state === 'stale') &&
+        success?.source === 'opencode_completion_with_billing_sample' && success.category === 'success'
+        ? evidenceClock(success, elapsed) : null;
+      const ageText = age => age < 60 ? 'less than 1 minute ago' : duration(Math.floor(age / 60) * 60) + ' ago';
+      const dateText = clock => new Date(clock.at).toLocaleString();
+      const set = (key, value) => {
+        const el = part(key);
+        if (el && el.textContent !== value) el.textContent = value;
+      };
+      set('evidence', proof
+        ? (entry.state === 'stale' || proof.age >= EVIDENCE_DAY ? 'Stale evidence. ' : '') +
+          'Last observed GPT work: ' + dateText(proof) + ' (' + ageText(proof.age) + '). ' +
+          'Native completion with a billing sample; not proof of current sign-in or of the exact login used by the request.'
+        : !state.status ? 'Reading GPT work evidence…' : !available ? 'GPT work evidence unavailable.'
+          : !viewed ? 'No saved login to verify.' : entry?.state === 'unverified'
+            ? 'Unverified: no qualifying GPT work observed for this saved login.'
+            : 'Unverified: no verified evidence binding for this saved login.');
+      const cutoff = available && evidenceClock(evidence.through, elapsed);
+      set('ledger', cutoff ? 'Ledger cutoff: ' + dateText(cutoff) + ' (' + ageText(cutoff.age) +
+        '). Recent work may not be in the ledger yet.' : 'Ledger cutoff unavailable.');
+
+      // Only native OpenAI assistant authorization/grant evidence, never a generic HTTP
+      // status, entitlement/quota, or the provider-unknown terminal authorization event.
+      let latest = null;
+      if (available && Array.isArray(evidence.unattributed_failures)) {
+        for (const item of evidence.unattributed_failures) {
+          if (item?.source !== 'opencode_native' || !['authentication_rejected', 'grant_rejected',
+            'authorization_without_http'].includes(item.category)) continue;
+          const clock = evidenceClock(item, elapsed);
+          if (clock && clock.age < EVIDENCE_DAY && (!latest || clock.at > latest.at)) latest = clock;
+        }
+      }
+      set('auth-warning', latest ? 'OpenAI authorization problem recorded ' + dateText(latest) +
+        '. The affected login is unknown.' : '');
+    }
     function resetText(value, now) {
       const at = epoch(value);
       return !Number.isFinite(at) ? 'reset time unknown' : (at <= now ? 'recorded reset passed · ' : 'resets ') +
         new Date(at * 1000).toLocaleString() + (at > now ? ' · in ' + duration(at - now) : ' · current quota unknown');
     }
     function paintQuota() {
+      paintEvidence();
       const data = state.quota, reading = data?.chatgpt;
       const now = data ? data.now + Math.max(0, (Date.now() - data.receivedAt) / 1000) : Date.now() / 1000;
       const age = Number.isFinite(data?.ageSeconds) ? data.ageSeconds + Math.max(0, (Date.now() - data.receivedAt) / 1000) : null;
       const stale = !!reading?.stale || age !== null && age > 300 || !!data?.error || !!state.quotaError;
       const out = [], addNote = value => out.push(node('div', value, 'account-quota-note'));
-      const warning = node('div', 'STALE / historical reading · current room is not confirmed.', 'account-quota-note account-quota-stale');
+      const warning = node('div', 'Codex quota is stale. Showing the last reading; current quota is unknown.', 'gpt-meter-warning');
       if (part('plan')) part('plan').textContent = reading?.plan || '';
-      if (!data) addNote(state.quotaError || (state.shown ? 'Reading this login’s quota…' : 'Quota unknown until a saved login is viewed.'));
+      if (!data) addNote(state.quotaError || (state.shown ? 'Reading Codex quota…' : 'Quota unknown until a saved login is viewed.'));
       else if (!reading?.ok && !reading?.stale) addNote('Quota unknown · ' + (reading?.error || data.error || 'no reading yet') + ' · Native switching remains available.');
       else {
         if (stale) out.push(warning);
@@ -176,7 +227,7 @@
       if (data.backend !== 'chatgpt-accounts') throw new Error('Unexpected GPT account status');
       if (exactId && state.intent?.id === exactId && data.operation &&
           (data.operation.id !== exactId || data.operation.credentialId !== state.intent.credentialId)) throw new Error('Different GPT intent receipt rejected');
-      state.status = data; state.error = null;
+      state.status = data; state.statusReceivedAt = Date.now(); state.error = null;
       state.operation = data.operation || null;
       if (exactId && state.intent?.id === exactId) {
         if (!data.operation) {
@@ -211,7 +262,7 @@
         if (revision !== state.statusRevision) return;
         state.error = error.message;
         // An old active badge must not survive a failed current public read.
-        if (state.status) state.status = {...state.status, available: false, active: {known: false, detail: error.message}};
+        if (state.status) state.status = {...state.status, available: false, active: {known: false, detail: error.message}, login_evidence: null};
         paint();
       } finally {
         state.statusBusy = false; schedule();

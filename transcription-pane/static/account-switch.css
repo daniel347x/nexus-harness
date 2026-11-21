@@ -50,6 +50,12 @@
 .gpt-account-buttons button[aria-pressed="true"] { background: #24354c; color: #e3eeff; }
 .gpt-account-buttons button[data-active="true"] { outline: 2px solid #5fd06f; outline-offset: 2px; border-color: #5fd06f; }
 .m-account .gpt-account-buttons button { flex: 1 1 100px; min-height: 42px; font-size: 15px; }
+.gpt-work-evidence { margin: 8px 0 12px; padding: 8px 10px; border-radius: 7px; background: #1c2431;
+  color: #e4eaf5; font-size: 15px; line-height: 1.45; }
+.gpt-work-evidence a { color: #b8d4ff; text-decoration: underline; }
+.gpt-auth-warning:not(:empty) { margin: 6px 0; padding: 6px 8px; border: 2px solid #ff9e91; border-radius: 7px;
+  background: #3e2227; color: #ffe3df; font-size: 17px; font-weight: 700; }
+.gpt-meter-warning { color: var(--account-attention); font-size: 13px; line-height: 1.4; }
 [data-gpt-quotas] { display: grid; gap: 6px; margin-top: 8px; }
 [data-gpt-quotas] .account-quota { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 12px;
   padding: 9px 10px; border-radius: 7px; background: #1c2431; min-width: 0; }

@@ -52,10 +52,18 @@
       const f=window.gptFixture={active:A,claudeSelected:'personal',mappedB:false,claudeStale:false,gptStale:false,operation:null,session:new Map(),local:new Map(),requests:[],posts:[],errors:[],confirmations:0,losePost:false,
         defaultUsage:{schemaVersion:1,backend:'usage',now,ageSeconds:20,refreshing:false,claude:{ok:true,reset_credits:[]},
           chatgpt:{ok:true,plan:'FOREIGN DEFAULT PLAN',windows:[{label:'FOREIGN DEFAULT WINDOW',percent:99,resets_at:now+86400}],reset_credits:[]}}};
-      const status=()=>({schemaVersion:1,backend:'chatgpt-accounts',available:true,mapping:{configured:true},error:null,
+      const evidenceAt=age=>({at:new Date((now-age)*1000).toISOString(),age_seconds:age});
+      const status=()=>({schemaVersion:1,backend:'chatgpt-accounts',available:true,mapping:'configured',error:null,
         active:{known:true,credential_id:f.active,credential_label:labels[f.active],detail:'Inert native public readback'},operation:f.operation,
-        accounts:[{id:A,label:labels[A],email:emails[A],method:'chatgpt-token-sharing',active:f.active===A,quota:{state:'mapped',label:'fixture-family',authPresent:true}},
-          {id:B,label:labels[B],email:emails[B],method:'chatgpt-token-sharing',active:f.active===B,quota:{state:'unmapped',label:null,authPresent:false}}]});
+        login_evidence:f.evidenceMode==='absent'?undefined:{state:'available',mapping:'configured',through:evidenceAt(1380),
+          accounts:[{label:'fixture-studio',state:'unverified',last_success:null},
+            {label:'fixture-family',state:f.evidenceMode==='stale'?'stale':'recent_success',last_success:{...evidenceAt(f.evidenceMode==='stale'?90000:1500),
+              category:'success',source:'opencode_completion_with_billing_sample',model:'gpt-6.2-sol'}}],
+          unattributed_failures:[{...evidenceAt(60),category:'grant_rejected',source:'opencode_native'}],
+          unscoped_authorization:{...evidenceAt(30),category:'authorization_provider_unknown',source:'opencode_execution'}},
+        accounts:[{id:A,label:labels[A],email:emails[A],method:'oauth',active:f.active===A,quota:{state:'mapped',label:'fixture-family',authPresent:true}},
+          {id:B,label:labels[B],email:emails[B],method:'oauth',active:f.active===B,quota:f.mappedB
+            ? {state:'mapped',label:'fixture-studio',authPresent:true} : {state:'unmapped',label:null,authPresent:false}}]});
       const usage=id=>{const base={schemaVersion:1,backend:'chatgpt-usage',credentialId:id,quotaState:id===A||f.mappedB?'mapped':'unmapped',now,observedAt:now-70,
         ageSeconds:f.gptStale&&(id===A||f.mappedB)?900:70,refreshing:false,retryAt:null,error:null,chatgpt:id===A||f.mappedB?{ok:true,account:{label:id===A?'fixture-family':'fixture-studio',opencode_credential_id:id,
           binding:'Operator mapping only; not independent identity verification.'},plan:'Fixture Pro',windows:[{label:'weekly',percent:id===A?39:1,resets_at:now+7200}],
@@ -106,20 +114,48 @@
       check(prefix+'account quota and banked resets are owned by this login, with operator binding disclosed',part('quotas').textContent.includes('39% used')&&
         part('plan').textContent==='Fixture Pro'&&part('quotas').textContent.includes('not independent identity verification')&&
         part('banked').textContent.includes('1 available')&&part('banked').querySelector('[data-urgent="true"]')&&w.getComputedStyle(root.querySelector('.account-quota')).display==='grid');
+      const evidenceGroup=root.querySelector('[aria-label="GPT work login evidence"]');
+      const guide=evidenceGroup?.querySelector('a');
+      check(prefix+'visible work evidence, original date and independent ledger age, with a separate Codex explanation',
+        visible(part('evidence'))&&part('evidence').textContent.includes(new w.Date(evidenceAt(1500).at).toLocaleString())&&
+        part('evidence').textContent.includes('25m ago')&&part('evidence').textContent.includes('not proof of current sign-in')&&
+        part('ledger').textContent.includes('23m ago')&&root.textContent.includes('These readings come from Codex. They do not prove the GPT work login.'));
+      check(prefix+'keyboard-reachable renewal link and visible PC / phone distinction, with no login action',
+        guide?.href==='https://workflowy.com/#/a1b2c3d4e5f6'&&guide.tabIndex===0&&await reachable(guide)&&
+        evidenceGroup.textContent.includes('needs the PC browser callback')&&evidenceGroup.textContent.includes('can use phone approval')&&
+        !evidenceGroup.querySelector('form,button')&&f.posts.length===0);
+      const composer=()=> (kind==='phone'?['m-send','m-refine']:['send-btn','refine-btn']).map(id=>{
+        const button=d.getElementById(id);
+        return [button.disabled,button.getAttribute('aria-disabled'),button.textContent];
+      });
+      const controls=JSON.stringify(composer());
+      f.evidenceMode='stale';await api.refresh();await until(()=>!api.snapshot().quotaBusy);
+      check(prefix+'stale work evidence retains its own date and does not change Send or Refine controls',
+        part('evidence').textContent.includes('Stale evidence')&&
+        part('evidence').textContent.includes(new w.Date(evidenceAt(90000).at).toLocaleString())&&
+        JSON.stringify(composer())===controls&&part('quotas').textContent.includes('39% used'));
+      f.evidenceMode='absent';await api.refresh();await until(()=>!api.snapshot().quotaBusy);
+      check(prefix+'older status envelopes leave quota, Send and Refine in place',
+        part('evidence').textContent==='GPT work evidence unavailable.'&&part('ledger').textContent==='Ledger cutoff unavailable.'&&
+        JSON.stringify(composer())===controls&&part('quotas').textContent.includes('39% used')&&f.posts.length===0);
+      f.evidenceMode=null;await api.refresh();await until(()=>!api.snapshot().quotaBusy);
       const gptStatusReads=()=>f.requests.filter(r=>r.url==='/api/chatgpt/accounts').length;
       const beforeCompare=gptStatusReads();
-      f.mappedB=true;f.gptStale=true;button(B).click();await until(()=>!api.snapshot().quotaBusy&&part('quotas').textContent.includes('STALE'));
+      f.mappedB=true;f.gptStale=true;button(B).click();await until(()=>!api.snapshot().quotaBusy&&part('quotas').textContent.includes('Codex quota is stale'));
       check(prefix+'inactive GPT viewing and Switch name only the viewed row email, with no new status read',
         part('viewing').textContent.includes(emails[B])&&!part('viewing').textContent.includes(emails[A])&&
         part('switch').textContent==='Switch to '+labels[B]+' · '+emails[B]&&gptStatusReads()===beforeCompare&&
         !part('viewing').querySelector('literal-email')&&!part('switch').querySelector('literal-email'));
-      const gptStale=part('quotas').querySelector('.account-quota-stale');
-      check(prefix+'GPT stale reading keeps its number under a boxed orange 18px warning and a stale foot',
+      const gptStale=part('quotas').querySelector('.gpt-meter-warning'), auth=part('auth-warning');
+      check(prefix+'Codex stale numbers remain readable in a quieter treatment than the unbound GPT warning',
         root.dataset.viewingInactive==='true'&&part('viewing').textContent.includes('NOT the active account')&&
-        gptStale&&gptStale.textContent.includes('STALE')&&w.getComputedStyle(gptStale).color==='rgb(255, 180, 84)'&&
-        parseFloat(w.getComputedStyle(gptStale).fontSize)>=18&&parseFloat(w.getComputedStyle(gptStale).borderTopWidth)>=2&&
+        gptStale&&w.getComputedStyle(gptStale).color==='rgb(255, 180, 84)'&&
+        parseFloat(w.getComputedStyle(gptStale).fontSize)<parseFloat(w.getComputedStyle(auth).fontSize)&&
+        auth.getAttribute('role')==='status'&&visible(auth)&&auth.textContent.includes('The affected login is unknown.')&&
+        !auth.textContent.includes(labels[A])&&!auth.textContent.includes(labels[B])&&
+        part('evidence').textContent.includes('Unverified')&&!part('evidence').textContent.includes('Last observed')&&
         part('quotas').textContent.includes('100% used')&&part('quota-status').textContent.includes('stale')&&f.posts.length===0);
-      f.gptStale=false;f.mappedB=false;button(A).click();await until(()=>!api.snapshot().quotaBusy&&!part('quotas').textContent.includes('STALE'));
+      f.gptStale=false;f.mappedB=false;button(A).click();await until(()=>!api.snapshot().quotaBusy&&!part('quotas').textContent.includes('Codex quota is stale'));
       f.mappedB=true;f.active=B;await api.refresh();await until(()=>!api.snapshot().quotaBusy);
       check(prefix+'external active change follows the new account and its 1%, without selecting anything',api.snapshot().shown===B&&
         part('quotas').textContent.includes('1% used')&&!part('quotas').textContent.includes('39% used')&&f.posts.length===0);

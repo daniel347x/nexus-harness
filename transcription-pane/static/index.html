@@ -62,13 +62,23 @@
         <summary>Quota &amp; switching · GPT</summary>
         <div class="account-sheet">
           <div class="gpt-account-buttons" data-gpt-accounts></div>
-          <strong data-gpt-viewing></strong><span class="m-plan" data-gpt-plan></span>
+          <strong data-gpt-viewing></strong>
+          <div class="gpt-work-evidence" role="group" aria-label="GPT work login evidence">
+            <strong>GPT work login</strong>
+            <div data-gpt-evidence></div>
+            <div class="account-quota-note" data-gpt-ledger></div>
+            <div class="gpt-auth-warning" data-gpt-auth-warning role="status"></div>
+            <a href="https://workflowy.com/#/a1b2c3d4e5f6" target="_blank" rel="noopener noreferrer">Login renewal guide</a>
+            <div class="account-quota-note">OpenCode renewal needs the PC browser callback. Separate Codex sign-in can use phone approval.</div>
+          </div>
+          <strong>Codex quota</strong><span class="m-plan" data-gpt-plan></span>
+          <div class="account-quota-note">These readings come from Codex. They do not prove the GPT work login.</div>
           <div data-gpt-quotas></div>
           <div class="account-quota-foot"><span data-gpt-quota-status></span><button type="button" class="mini" data-gpt-refresh>Refresh quota / active</button></div>
           <div class="account-actions"><button type="button" data-gpt-switch disabled>Switch</button></div>
           <div data-gpt-banked></div>
           <div class="account-hint">Names only view quota. Switch selects the native saved login for new OpenCode requests, without restarting anything or stopping Claude. A captured in-flight request, including retries, keeps its old login.</div>
-          <details class="gpt-help" data-gpt-enrollment><summary>Enroll another saved ChatGPT login</summary><p>In WSL run <code>opencode auth login openai --method chatgpt-token-sharing</code> and approve the intended ChatGPT subscription. Keep the first login saved. Inspect labels/IDs with <code>opencode auth list --format json</code>; enrollment can change the active login. Reload these accounts afterwards.</p><p>Quota enrollment is separate and optional: one file-backed Codex home per login plus <code>chatgpt-accounts.json</code>. See the app README, “ChatGPT accounts”. Missing quota never prevents native Switch.</p></details>
+          <details class="gpt-help" data-gpt-enrollment><summary>Enroll another saved ChatGPT login</summary><p>See “ChatGPT accounts” in the app README for private standalone OpenCode enrollment at the PC. Keep the first login saved. Quota enrollment is separate and optional; missing quota does not prevent native Switch.</p></details>
           <div class="account-status" data-gpt-status role="status"></div>
         </div>
       </details>

@@ -25,6 +25,7 @@ from chatgpt_readiness import ReadinessError
 from claude_reader import ReaderError
 import oc_client
 import server
+from usage_db_login import BUILD_KEY, SCHEMA, UNSCOPED_AUTH_CATEGORY
 
 NATIVE_ACTIVATE = cs._activate
 ACCOUNTS = '/api/chatgpt/accounts'
@@ -561,6 +562,115 @@ def intent(**changes):
 
 def guarded_operations():
     return [(ACCOUNTS, 'GET', None), (SWITCH, 'GET', None), (SWITCH, 'POST', intent())]
+
+
+@pytest.fixture
+def login_projection(http, rig, tmp_path, monkeypatch):
+    ledger = tmp_path / 'fixture-ledger.sqlite3'
+    monkeypatch.setenv('OC_USAGE_DB', str(ledger))
+    monkeypatch.setenv(ca.REGISTRY_ENV, str(rig.registry))
+    rig.registry.write_text(json.dumps({
+        'house': {'codex_home': str(tmp_path / 'codex-house'), 'opencode_credential_id': 'cred_a'},
+        'studio': {'codex_home': str(tmp_path / 'codex-studio'), 'opencode_credential_id': 'cred_b'},
+    }))
+    with sqlite3.connect(ledger) as db:
+        for sql in SCHEMA:
+            db.execute(sql)
+        db.execute('CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT)')
+        db.execute('INSERT INTO state VALUES (?, ?)', (BUILD_KEY, '990'))
+        db.executemany('INSERT INTO chatgpt_login_observations VALUES (?, ?, ?, ?, ?)', [
+            ('private-assistant-success', 'cred_a', 'success', 900, 'gpt-6.2-sol'),
+            ('private-assistant-rejection', None, 'grant_rejected', 920, 'gpt-6.2-sol'),
+            ('private-terminal-auth', None, UNSCOPED_AUTH_CATEGORY, 930, None),
+        ])
+    http.httpd.chatgpt_switch = rig.new(inventory=None)
+    return ledger
+
+
+def test_http_login_evidence_shares_one_public_read_and_keeps_original_clocks(http, rig, login_projection):
+    def switch_after_observation(route, timeout):
+        snapshot = rig.native.get(route, timeout)
+        rig.native.selected = 'cred_b'
+        return snapshot
+
+    http.httpd.chatgpt_switch.get = switch_after_observation
+    status, _, body = http.request(ACCOUNTS)
+    assert status == 200
+    block = body['login_evidence']
+    assert block['state'] == 'available' and block['mapping'] == 'configured'
+    assert body['active']['credential_id'] == 'cred_a'
+    assert rig.native.reads == [('/api/integration', 10)]
+    assert block['through'] == {'at': '1970-01-01T00:16:30.000Z', 'age_seconds': 10}
+    by_label = {row['label']: row for row in block['accounts']}
+    success = by_label['house']['last_success']
+    assert success == {'at': '1970-01-01T00:15:00.000Z', 'age_seconds': 100, 'category': 'success',
+                       'source': 'opencode_completion_with_billing_sample', 'model': 'gpt-6.2-sol'}
+    assert by_label['house']['active'] is True and by_label['house']['state'] == 'recent_success'
+    assert by_label['studio']['active'] is False and by_label['studio']['state'] == 'unverified'
+    assert by_label['studio']['last_success'] is None
+    assert all(not row['warning'] and row['last_confirmed_auth_failure'] is None for row in by_label.values())
+    assert block['unattributed_failures'][0]['category'] == 'grant_rejected'
+    assert block['unscoped_authorization']['model'] is None
+    assert not any(forbidden in json.dumps(block) for forbidden in ('private-', 'cred_', 'SECRET', str(rig.registry)))
+    rig.native.selected, rig.now = None, 87300
+    status, _, body = http.request(SWITCH + '?operationId=unused')
+    assert status == 200
+    assert body['active']['known'] is False
+    row = next(row for row in body['login_evidence']['accounts'] if row['label'] == 'house')
+    assert row['active'] is None and row['state'] == 'stale'
+    assert row['last_success']['at'] == success['at'] and row['last_success']['age_seconds'] == 86400
+    assert len(rig.native.reads) == 2 and not rig.native.activations and not rig.proofs and not rig.jobs
+
+
+@pytest.mark.parametrize('replace', [False, True], ids=['in-place', 'atomic'])
+def test_http_login_evidence_drops_attribution_during_registry_remap(http, rig, login_projection, monkeypatch, replace):
+    original_read = ca.login_evidence
+
+    def read_after_remap(**kwargs):
+        registry = json.loads(rig.registry.read_text())
+        # Same labels and both rows remain saved; a label-only rejoin would be wrong.
+        registry['house']['opencode_credential_id'] = 'cred_b'
+        registry['studio']['opencode_credential_id'] = 'cred_a'
+        if replace:
+            next_registry = rig.registry.with_suffix('.next')
+            next_registry.write_text(json.dumps(registry))
+            next_registry.replace(rig.registry)
+        else:
+            rig.registry.write_text(json.dumps(registry))
+        return original_read(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ca, 'login_evidence', read_after_remap)
+        status, _, body = http.request(ACCOUNTS)
+    assert status == 200
+    assert body['accounts'][0]['quota']['label'] == 'house'
+    assert body['login_evidence']['accounts'] == []
+    assert body['login_evidence']['through']['at'] == '1970-01-01T00:16:30.000Z'
+    assert body['login_evidence']['unattributed_failures'][0]['category'] == 'grant_rejected'
+    status, _, body = http.request(ACCOUNTS)
+    assert status == 200
+    assert body['accounts'][0]['quota']['label'] == 'studio'
+    by_label = {row['label']: row for row in body['login_evidence']['accounts']}
+    assert by_label['house']['last_success'] is None
+    assert by_label['studio']['last_success']['at'] == '1970-01-01T00:15:00.000Z'
+    assert len(rig.native.reads) == 2 and not rig.native.activations
+
+
+def test_http_login_evidence_is_optional_and_does_not_publish_private_errors(http, rig, login_projection, monkeypatch):
+    login_projection.unlink()
+    status, _, body = http.request(ACCOUNTS)
+    assert status == 200 and body['available'] is True and len(body['accounts']) == 3
+    assert body['login_evidence']['state'] == 'unavailable'
+    assert body['login_evidence']['through'] is None and not login_projection.exists()
+
+    def broken(**kwargs):
+        raise RuntimeError('PRIVATE /path/to/ledger')
+
+    monkeypatch.setattr(ca, 'login_evidence', broken)
+    status, _, body = http.request(ACCOUNTS)
+    assert status == 200 and body['available'] is True and len(body['accounts']) == 3
+    assert body['login_evidence'] is None and 'PRIVATE' not in json.dumps(body)
+    assert len(rig.native.reads) == 2 and not rig.native.activations
 
 
 def test_http_inventory_and_switch_receipt_survive_lost_reply_reload_and_external_change(http, rig):

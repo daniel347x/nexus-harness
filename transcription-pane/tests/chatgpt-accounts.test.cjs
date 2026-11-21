@@ -23,7 +23,8 @@ function element(attrs = {}) {
     get text() { return this.textContent+this.children.map(n=>n.text).join('\n'); }};
 }
 function panel() {
-  const parts = Object.fromEntries(['current','accounts','viewing','switch','details','status','enrollment','plan','quotas','quota-status','refresh','banked'].map(k=>[k,element()]));
+  const parts = Object.fromEntries(['current','accounts','viewing','switch','details','status','enrollment','plan','quotas','quota-status','refresh','banked',
+    'evidence','ledger','auth-warning'].map(k=>[k,element()]));
   const root = {...element(),querySelector:selector=>parts[selector.slice(10,-1)] || null};
   return {root,...parts,button:id=>parts.accounts.children.find(n=>n.getAttribute('data-gpt-account')===id)};
 }
@@ -43,6 +44,17 @@ function quota(id=A, overrides={}) {
       active:id===A,binding:'Operator mapping only; not independent identity verification.'},plan:id===A?'Fixture Pro':'Fixture Plus',
       windows:[{label:'weekly',percent:id===A?39:72,resets_at:NOW/1000+7200}],models:{Astra:{available:true,available_at:null}},
       reset_credits:[{expires_at:NOW/1000+3600,granted_at:NOW/1000-10,title:'Fixture grant'}]},...overrides};
+}
+const observation = (age, category = 'success', source = 'opencode_completion_with_billing_sample') =>
+  ({at:new Date(NOW - age * 1000).toISOString(), age_seconds:age, category, source, model:'gpt-6.2-sol'});
+function withEvidence(body, {success = observation(180), failures = [], terminal = null} = {}) {
+  body.accounts[0].method = body.accounts[1].method = 'oauth';
+  body.accounts[1].quota = {state:'mapped',label:'fixture-b',authPresent:true};
+  body.login_evidence = {state:'available',mapping:'configured',through:observation(1270),
+    accounts:[{label:'fixture-b',state:'unverified',last_success:null,active:null},
+      {label:'fixture-a',state:'recent_success',last_success:success,active:null}],
+    unattributed_failures:failures,unscoped_authorization:terminal};
+  return body;
 }
 function boot({body=status(),storage=new Map(),route,quotaRoute}={}) {
   const ui=panel(), requests=[],events=[],timers=new Map(); let clock=NOW,seq=0;
@@ -154,24 +166,108 @@ test('stale/unknown quota and exhausted percentages disclose history but never g
   const q=quota(B,{ageSeconds:900,error:'Last provider read failed',retryAt:NOW/1000+600});
   q.chatgpt={...q.chatgpt,ok:false,stale:true,windows:[{label:'weekly',percent:100,resets_at:NOW/1000+3600}]};
   const p=boot({quotaRoute:id=>id===B?q:quota(id)});await tick();p.api.viewAccount(B);await tick();
-  assert.equal(p.ui.quotas.getAttribute('data-stale'),'true');assert.match(p.ui.quotas.text,/STALE \/ historical/);
+  assert.equal(p.ui.quotas.getAttribute('data-stale'),'true');assert.match(p.ui.quotas.text,/Codex quota is stale/);
   assert.match(p.ui.quotas.text,/100% used/);assert.match(p.ui.quotas.text,/historical availability/);
   assert.match(p.ui.banked.text,/as of the historical reading/);assert.match(p.ui['quota-status'].textContent,/next read in 10m/);
   assert.equal(p.ui.switch.disabled,false);
 });
 
-test('a stale GPT reading is a prominent orange warning with a stale foot, while its numbers stay readable',async()=>{
+test('a stale Codex reading is a quiet warning with a stale foot, while its numbers stay readable',async()=>{
   const q=quota(B,{ageSeconds:900,error:'Last provider read failed',retryAt:NOW/1000+600});
   q.chatgpt={...q.chatgpt,ok:false,stale:true,windows:[{label:'weekly',percent:100,resets_at:NOW/1000+3600}]};
   const p=boot({quotaRoute:id=>id===B?q:quota(id)});await tick();p.api.viewAccount(B);await tick();
   const notice=p.ui.quotas.children[0];
   assert.ok(notice,'the stale warning is the first quota row');
-  assert.ok(String(notice.className).split(' ').includes('account-quota-stale'),'stale uses the shared prominent notice class');
-  assert.ok(String(notice.className).split(' ').includes('account-quota-note'));
-  assert.match(p.ui.quotas.text,/STALE \/ historical reading/);
+  assert.equal(notice.className,'gpt-meter-warning');
+  assert.match(p.ui.quotas.text,/Codex quota is stale/);
   assert.match(p.ui.quotas.text,/100% used/, 'the historical percentage stays readable');
   assert.match(p.ui['quota-status'].textContent,/read 15m ago · stale/);
   assert.equal(p.ui.switch.disabled,false,'stale quota never gates the native Switch');
+});
+
+test('evidence follows the viewed binding, keeps its own clock and ages even when the selector is unknown',async()=>{
+  const body=withEvidence(status({known:false}), {success:observation(86340)});
+  const p=boot({body});await tick();
+  const date=new Date(NOW-86340000).toLocaleString();
+  assert.ok(p.ui.evidence.text.includes(date));
+  assert.match(p.ui.evidence.text,/23h 59m ago.*Native completion with a billing sample/);
+  assert.doesNotMatch(p.ui.evidence.text,/Stale/);
+  assert.match(p.ui.ledger.text,/Ledger cutoff:.*21m ago/);
+  assert.equal(p.ui.current.textContent,'Active unknown');
+  p.ui.button(B).listeners.click();await tick();
+  assert.match(p.ui.evidence.text,/Unverified: no qualifying GPT work observed/);
+  assert.doesNotMatch(p.ui.evidence.text,/Last observed/);
+  assert.equal(p.ui.switch.disabled,false);
+  p.advance(60);p.ui.button(A).listeners.click();await tick();
+  assert.match(p.ui.evidence.text,/Stale evidence.*1d 0h ago/);
+  assert.ok(p.ui.evidence.text.includes(date),'the original work clock did not move');
+  assert.equal(p.requests.filter(r=>r.url==='/api/chatgpt/accounts').length,1);
+  assert.ok(p.requests.every(r=>r.method==='GET'&&!r.url.includes('refresh=1')));
+});
+
+test('absent or remapped evidence stays unavailable or unverified while quota and Switch still work',async()=>{
+  let body=withEvidence(status());
+  const p=boot({body:()=>body});await tick();
+  assert.match(p.ui.evidence.text,/Last observed GPT work/);
+  body=withEvidence(status());
+  body.accounts[0].quota.label='replacement';
+  await p.api.refresh();await tick();
+  assert.match(p.ui.evidence.text,/no verified evidence binding/);
+  assert.match(p.ui.ledger.text,/Ledger cutoff:/);
+  assert.match(p.ui.quotas.text,/39% used/);
+  body=status();await p.api.refresh();await tick();
+  assert.match(p.ui.evidence.text,/GPT work evidence unavailable/);
+  assert.match(p.ui.ledger.text,/Ledger cutoff unavailable/);
+  p.api.viewAccount(B);await tick();assert.equal(p.ui.switch.disabled,false);
+  assert.equal(posts(p).length,0);
+});
+
+test('only a recent typed OpenAI authorization issue gets a single unbound notice alongside Codex history',async()=>{
+  const nonAuth=['http_403','http_401','transport','quota','cancelled','entitlement_rejected']
+    .map(category=>observation(1,category,'opencode_native'));
+  const terminal=observation(1,'authorization_provider_unknown','opencode_execution');
+  const stale=observation(86400,'authentication_rejected','opencode_native');
+  const grant=observation(3660,'grant_rejected','opencode_native');
+  const latest=observation(240,'authorization_without_http','opencode_native');
+  let body=withEvidence(status(),{failures:[...nonAuth,stale],terminal});
+  const p=boot({body:()=>body,quotaRoute:id=>quota(id,{ageSeconds:900})});await tick();
+  assert.equal(p.ui['auth-warning'].text,'');
+  body=withEvidence(status(),{failures:[...nonAuth,latest,grant],terminal});
+  await p.api.refresh();await tick();p.api.viewAccount(B);await tick();
+  const warning=p.ui['auth-warning'].text;
+  assert.equal(warning,`OpenAI authorization problem recorded ${new Date(latest.at).toLocaleString()}. The affected login is unknown.`);
+  assert.doesNotMatch(warning,/Family|Studio|403|terminal/);
+  assert.match(p.ui.quotas.text,/Codex quota is stale/);
+  assert.match(p.ui.quotas.text,/72% used/);
+  assert.equal(p.ui.switch.disabled,false);
+  p.advance(86400);p.api.paintQuota();
+  assert.equal(p.ui['auth-warning'].text,'');
+  assert.equal(posts(p).length,0);
+});
+
+test('superseded GET and late Switch ACK cannot move the current view or erase its evidence clock',async()=>{
+  const oldGet=deferred(), latePost=deferred();
+  let ordinaryReads=0;
+  const p=boot({route:r=>{
+    if(r.method==='POST')return latePost.promise;
+    if(r.url.includes('operationId='))return withEvidence(status({active:B,operation:receipt('confirmed')}));
+    return ++ordinaryReads===2?oldGet.promise:withEvidence(status({active:ordinaryReads>2?B:A}));
+  }});await tick();
+  const statusInFlight=p.api.refresh();await tick();
+  p.api.viewAccount(B);await tick();
+  const switchInFlight=p.api.switchAccount();await tick();
+  oldGet.resolve(withEvidence(status(),{success:observation(7)}));await statusInFlight;
+  assert.equal(p.api.snapshot().shown,B);
+  assert.match(p.ui.evidence.text,/Unverified/);
+  await p.api.refresh();await tick(); // Exact receipt GET wins while the POST is still held.
+  p.api.viewAccount(A);await tick();
+  const originalClock=new Date(observation(180).at).toLocaleString();
+  assert.ok(p.ui.evidence.text.includes(originalClock));
+  latePost.resolve(status({active:A,operation:receipt('pending')}));await switchInFlight;await tick();
+  assert.equal(p.api.snapshot().shown,A);
+  assert.equal(p.api.snapshot().status.active.credential_id,B);
+  assert.ok(p.ui.evidence.text.includes(originalClock));
+  assert.equal(posts(p).length,1);
 });
 
 test('passed resets remove old percentages and model availability, and expired banked grants disappear',async()=>{
