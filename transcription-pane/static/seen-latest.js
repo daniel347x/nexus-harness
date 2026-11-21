@@ -460,26 +460,30 @@
       [s.total ? say(s.total) : 'Nothing unread'];
     return {text, label: [...where, s.streaming && 'a round under way'].filter(Boolean).join(', ')};
   }
-  // Mark all read's Undo: a short toast ("Marked N read · Undo") for about UNDO_MS; Undo calls undo() once and closes it.
-  // One at a time per page; the page's CSS styles .rounds-toast.
-  function undoToast(doc, text, undo) {
-    doc.querySelector('.rounds-toast')?.remove();
-    const toast = doc.createElement('div'), label = doc.createElement('span'), button = doc.createElement('button');
-    toast.className = 'rounds-toast'; toast.setAttribute('role', 'status'); label.textContent = text;
-    button.type = 'button'; button.textContent = 'Undo'; button.className = 'rounds-toast-undo';
-    const close = () => { clearTimeout(timer); toast.remove(); };
+  // Mark all read's Undo (Dan, 2026-11-21: no floating rounds toast — it sat over the phone's view buttons and the
+  // desktop's conversation): a small inline Undo control right beside the command's own button, inside the rounds
+  // surface the press happened in, for about UNDO_MS. One offer at a time; a later press replaces it.
+  function armUndoRow(doc, button, text, undo) {
+    if (!button || !button.isConnected) return;
+    try { button._opcRoundsUndo?.(); } catch (_) { /* a replaced page */ }
+    const row = doc.createElement('span');
+    row.className = 'rounds-undo-row'; row.setAttribute('role', 'status');
+    const label = doc.createElement('span'); label.textContent = text;
+    const act = doc.createElement('button'); act.type = 'button'; act.textContent = 'Undo'; act.className = 'rounds-undo-act';
+    const close = () => { clearTimeout(timer); row.remove(); button._opcRoundsUndo = null; };
     const timer = setTimeout(close, UNDO_MS);
-    button.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); close(); void undo(); });
-    toast.append(label, button); doc.body.append(toast);
-    return toast;
+    act.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); close(); void undo(); });
+    row.append(label, act);
+    button.after(row);
+    button._opcRoundsUndo = close;
   }
   // @beacon[
   //   id=opc-rounds@markAllRead,
   //   slice_labels=opc-pane,opc-rounds,opc-marks,
   //   kind=ast,
-  //   comment=The shared desktop/phone Mark all read command captures currently known unread keys in the one marks client. Its ten-second Undo closes over the owner-bound receipt, restoring previous bool/null values even from another conversation. Partial and uncertain completions retain Undo and are labelled honestly; this is not outline-through-boundary discovery.,
+  //   comment=The shared desktop/phone Mark all read command captures currently known unread keys in the one marks client. Its Undo is an inline control beside the command's own button in the rounds surface for ten seconds (armUndoRow; no floating toast), closing over the owner-bound receipt and restoring previous bool/null values even from another conversation; the surface stays open so it is in reach. Partial and uncertain completions retain Undo and are labelled honestly; this is not outline-through-boundary discovery.,
   // ]
-  async function markAllRead(doc, rounds, reads, tracker) {
+  async function markAllRead(doc, rounds, reads, tracker, button = null) {
     const keys = (rounds?.rounds || []).filter(entry => entry.read === false && entry.info.readKey).map(entry => entry.info.readKey);
     tracker?.quiet?.();
     if (!reads || reads.gone?.() || !(reads.available || reads.status?.() === 'unavailable') || !keys.length) return 0;
@@ -487,7 +491,7 @@
     if (!receipt) return 0;
     const confirmed = receipt.chunks.filter(chunk => chunk.state === 'confirmed').reduce((n, chunk) => n + chunk.keys.length, 0);
     const uncertain = receipt.disposition === 'uncertain';
-    if (confirmed || uncertain) undoToast(doc, receipt.ok ? 'Marked ' + confirmed + ' read' :
+    if (confirmed || uncertain) armUndoRow(doc, button, receipt.ok ? 'Marked ' + confirmed + ' read' :
       'Marked ' + confirmed + ' read; ' + (uncertain ? 'completion uncertain' : 'remaining changes not saved'), () => reads.undo(receipt));
     return confirmed;
   }
@@ -951,6 +955,6 @@
     on(scroller, 'contextmenu', clear);
     return () => listeners.abort();
   }
-  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, unread, paintBadge, paintNotes, pulseBadge, paintRounds, placeRounds, placeOpening, summary, listSummary, markAllRead, undoToast, firstLine,
+  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, unread, paintBadge, paintNotes, pulseBadge, paintRounds, placeRounds, placeOpening, summary, listSummary, markAllRead, firstLine,
     readReplies, roundOf, nextUnread, unreadBelow, wireMessageDoubleTap, roundNoteFolds, noteDisclosure, PULSE_MS, UNDO_MS});
 })();

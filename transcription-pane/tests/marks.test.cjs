@@ -129,11 +129,14 @@ const postRequests=reader=>reader.requests.filter(request=>request.method==='POS
 const shardOf=(reader,session=SESSION)=>reader.marks.get('round-reads:'+session)?.entries || {};
 const setters=(n,start=0)=>Object.fromEntries(Array.from({length:n},(_,i)=>[key('u10_'+(i+start)),true]));
 function toastDocument() {
+  // Dan, 2026-11-21: Mark all read's Undo is an inline control beside the command's button (armUndoRow), no floating toast.
   const body={children:[],append(node){this.children.push(node);node.parent=this;}};
+  const button={children:[],isConnected:true,after(node){node.parent=this;this.children.push(node);},_opcRoundsUndo:null};
   function createElement() {return {children:[],events:{},setAttribute(){},append(...nodes){this.children.push(...nodes);},
     addEventListener(type,fn){this.events[type]=fn;},remove(){if(this.parent)this.parent.children=this.parent.children.filter(node=>node!==this);},
     click(){this.events.click?.({preventDefault(){},stopPropagation(){}});}};}
-  return {body,createElement,querySelector:selector=>selector==='.rounds-toast'?body.children.find(node=>node.className==='rounds-toast') || null:null};
+  const doc={body,button,createElement,querySelector:selector=>selector==='.rounds-undo-row'?button.children.find(node=>node.className==='rounds-undo-row') || null:null};
+  return doc;
 }
 function sharedCommand(page) {
   const timers=[];
@@ -163,14 +166,14 @@ test('CV-06: Mark all read in A, switch to B, Undo restores false and absence wi
   const page=capturedFixture(),{reader,reads}=page;reads.watch(key('u10_0'));await settle();
   await reads.set(key('u10_0'),false);const start=postRequests(reader).length,doc=toastDocument(),{command,timers}=sharedCommand(page);
   const rounds={rounds:Object.keys(setters(2002)).map(readKey=>({read:false,info:{readKey}}))};
-  let quiet=0;assert.equal(await command(doc,rounds,reads,{quiet(){quiet++;}}),2002);
+  let quiet=0;assert.equal(await command(doc,rounds,reads,{quiet(){quiet++;}},doc.button),2002);
   assert.equal(quiet,1);assert.equal(timers.at(-1).ms,10000,'the existing offered interval stays ten seconds');
-  const toast=doc.querySelector('.rounds-toast');assert.ok(toast);assert.equal(toast.children[0].textContent,'Marked 2002 read');
+  const toast=doc.querySelector('.rounds-undo-row');assert.ok(toast);assert.equal(toast.children[0].textContent,'Marked 2002 read');
   reads.watch(key('b',OTHER));await settle();toast.children[1].click();await settle(15);
   assert.equal(shardOf(reader)[key('u10_0')]?.read,false,'captured explicit false restored in A from B');
   assert.equal(Object.hasOwn(shardOf(reader),key('u10_1')),false,'CV-06 restores no-entry/null, not explicit false');
   assert.equal(Object.keys(shardOf(reader)).length,1);assert.equal(postRequests(reader).slice(start).every(r=>r.body.session===SESSION),true,'zero B writes');
-  assert.equal(reads.session(),OTHER);assert.equal(reads.explicit(key('u10_0')),null);assert.equal(doc.querySelector('.rounds-toast'),null);
+  assert.equal(reads.session(),OTHER);assert.equal(reads.explicit(key('u10_0')),null);assert.equal(doc.querySelector('.rounds-undo-row'),null,'the Undo offer is taken down');
 });
 
 test('U10 captured Undo restores true, false and absence and the legacy receipt adapter is not watcher-filtered',async()=>{
@@ -275,8 +278,8 @@ test('U10 partial Mark all read toast is honest and Undo includes an uncertain c
   const page=capturedFixture(),{reader,reads}=page;reads.watch(key('u10_0'));await settle();
   reader.plan({lane:'ack',fail:'lost after commit'});reader.plan({lane:'auxiliary',path:'/api/marks/round-reads',fail:'read unavailable'});
   const doc=toastDocument(),{command}=sharedCommand(page),rounds={rounds:[{read:false,info:{readKey:key('u10_0')}}]};
-  assert.equal(await command(doc,rounds,reads),0,'unknown completion is not counted as confirmed');
-  const toast=doc.querySelector('.rounds-toast');assert.ok(toast);assert.match(toast.children[0].textContent,/completion uncertain/);
+  assert.equal(await command(doc,rounds,reads,null,doc.button),0,'unknown completion is not counted as confirmed');
+  const toast=doc.querySelector('.rounds-undo-row');assert.ok(toast);assert.match(toast.children[0].textContent,/completion uncertain/);
   reads.watch(key('b',OTHER));await settle();toast.children[1].click();await settle();
   assert.equal(Object.hasOwn(shardOf(reader),key('u10_0')),false,'possibly committed value restores absence');assert.equal(postRequests(reader).some(r=>r.body.session===OTHER),false);
 });
@@ -489,7 +492,7 @@ test('set and remove are optimistic, post {schemaVersion, set}, adopt the reply;
 
 test('a failed write restores the previous value and says so once; writes stay in order; pending stays on top of a refresh',async()=>{
   const fake=documentServer(),{marks,ctx}=load(fake),saved=marks.kind('view-saved');await settle();
-  const notes=[];ctx.document.body.append=node=>{notes.push(node);};
+  const notes=[];ctx.opcMarksNote=(text,error)=>{notes.push({textContent:text,error});};ctx.opcMarksNote=(text,error)=>{notes.push({textContent:text,error});};ctx.document.body.append=node=>{notes.push(node);};
   await saved.set(VIEW,{entries:trailOf(),cursor:0,note:'first'});
   fake.fail=502;
   assert.equal(await saved.remove(VIEW),false);
@@ -550,7 +553,7 @@ const PROGRAM='program:ABC123',SKEY='session:'+SESSION;
 
 test('U2: stars, showcase, bookmarks and session notes are single-document kinds keyed by their own prefixes',async()=>{
   const fake=legacyServer('stars',{entries:{[PROGRAM]:{pinned_at:1,mark:'keep'}}}),{marks,ctx}=load(fake),stars=marks.kind('stars');await settle();
-  const notes=[];ctx.document.body.append=node=>{notes.push(node);};
+  const notes=[];ctx.opcMarksNote=(text,error)=>{notes.push({textContent:text,error});};ctx.opcMarksNote=(text,error)=>{notes.push({textContent:text,error});};ctx.document.body.append=node=>{notes.push(node);};
   assert.equal(stars.shape,'document');assert.equal(stars.available,true);
   assert.deepEqual(fake.requests.map(r=>r.url),['/api/marks/stars']);
   assert.equal(stars.get(PROGRAM).mark,'keep');
@@ -562,7 +565,7 @@ test('U2: stars, showcase, bookmarks and session notes are single-document kinds
   assert.match(notes.at(-1).textContent,/^Star not saved: store write failed/);
   for(const [name,good,bad,what] of [['showcase',SKEY,'view:node:ap:ROOT01','Pin'],['bookmarks',PROGRAM,SKEY,'Bookmark'],['session-notes',SKEY,PROGRAM,'Session note']]){
     const f=legacyServer(name),{marks:m,ctx:c}=load(f),kind=m.kind(name);await settle();
-    const said=[];c.document.body.append=node=>{said.push(node);};
+    const said=[];c.opcMarksNote=(text,error)=>{said.push({textContent:text,error});};c.document.body.append=node=>{said.push(node);};
     assert.equal(await kind.set(good,name==='session-notes'?{note:'why'}:{}),true,name);
     assert.equal(await kind.set(bad,{}),false,name+' refuses another form');
     f.fail=502;assert.equal(await kind.remove(good),false);assert.match(said.at(-1).textContent,new RegExp('^'+what+' not saved: '));
@@ -591,7 +594,7 @@ test('U16: a 502 unconfirmed publication rolls the star back and says it was not
       return reply(502,failure);
     }
     const {marks,ctx,timers}=load({fetch,requests}),notes=[];
-    ctx.document.body.append=node=>{notes.push(node);};
+    ctx.opcMarksNote=(text,error)=>{notes.push({textContent:text,error});};ctx.document.body.append=node=>{notes.push(node);};
     const stars=marks.kind('stars');await settle();
     assert.equal(await stars.set(SKEY,{}),false);
     assert.equal(stars.has(SKEY),false,'rolled back, even when the 502 body has no entries');
@@ -620,7 +623,7 @@ test('U16: a 502 read-failure on a damaged stars file keeps the last-good list a
     return reply(502,failure);
   }
   const {marks,ctx,timers}=load({fetch,requests}),notes=[];
-  ctx.document.body.append=node=>{notes.push(node);};
+  ctx.opcMarksNote=(text,error)=>{notes.push({textContent:text,error});};ctx.document.body.append=node=>{notes.push(node);};
   const stars=marks.kind('stars');await settle();
   assert.equal(await stars.remove(PROGRAM),false);
   assert.equal(stars.has(PROGRAM),true,'the unstar rolled back');
@@ -815,7 +818,7 @@ test('U17 a held GET cannot freeze a later refresh or recoverRead',async()=>{
 
 test('U17 an unavailable first read and a warm read keep last-good, distinct from a confirmed empty, and writes still post',async()=>{
   const fake=orderedServer('stars'),{marks,ctx}=load(fake);
-  const notes=[];ctx.document.body.append=node=>{notes.push(node);};
+  const notes=[];ctx.opcMarksNote=(text,error)=>{notes.push({textContent:text,error});};ctx.opcMarksNote=(text,error)=>{notes.push({textContent:text,error});};ctx.document.body.append=node=>{notes.push(node);};
   fake.failGets=1;fake.hold=false;
   const stars=marks.kind('stars');await settle();
   assert.equal(stars.status(),'unavailable');assert.equal(stars.available,false);
@@ -989,7 +992,7 @@ async function versionsLookup(name,entity){
   };
   const {marks,ctx}=load({fetch});
   const notes=[];
-  ctx.document.body.append=node=>{notes.push(node);};
+  ctx.opcMarksNote=(text,error)=>{notes.push({textContent:text,error});};ctx.document.body.append=node=>{notes.push(node);};
   ctx.document.createElement=()=>({dataset:{},setAttribute(){},hidden:true,style:{},className:'',textContent:''});
   const api=marks.kind(name);
   await settle();

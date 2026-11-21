@@ -277,7 +277,10 @@ function editorPage(sharedStore) {
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' + read('refine-settings.js') + '\n' + read('edit-records.js') + '\n' + read('note-editor.js'), ctx);
-  return {ctx, document, store, body, window, listeners};
+  // Dan, 2026-11-21: a run's outcome away from its window goes to the host's status line (captured here), never a floating toast.
+  const said = [];
+  ctx.opcNoteEditor.configure({notify: (text, error) => said.push({text, error})});
+  return {ctx, document, store, body, window, listeners, said};
 }
 
 function noteRecords(store, key) {
@@ -782,7 +785,7 @@ test('T5 lost reply then Cancel: no false notice, the leftover ends, and a later
   }), true);
   assert.equal(page2.document.querySelector('textarea').value, 'submitted S');
   page2.document.querySelector('.opc-note-cancel').click();
-  const toasts = page2.document.querySelectorAll('.opc-note-toast-text').map(node => node.textContent);
+  const toasts = page2.said.map(entry => entry.text);
   assert.equal(toasts.some(text => text.includes('not kept locally')), false, 'Cancel showed a false notice: ' + toasts.join(' | '));
   assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false,
     'Cancel left the discarded page leftover');
@@ -817,7 +820,7 @@ test('T6 lost reply, type, Escape and reopen: the Save posts the base that windo
 });
 
 function falseNotice(page) {
-  return [...page.document.querySelectorAll('.opc-note-toast-text')].map(node => node.textContent).filter(text => text.includes('not kept locally'));
+  return page.said.map(entry => entry.text).filter(text => text.includes('not kept locally'));
 }
 
 // T7/T8: the same leftover, finished by a Save that types nothing and by Delete. The leftover is read

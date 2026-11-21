@@ -199,15 +199,16 @@
     // Mark all read: every unread round in one write, the sheet closed, an Undo that writes back what there was.
     pill.click();await sleep(20);
     check('phone: with a store and the outline settled, the sheet offers Mark all read',!el('rounds-seen').hidden&&!el('rounds-seen').disabled&&el('rounds-seen').textContent==='Mark all read');
-    let writes=RR.posts.length;el('rounds-seen').click();await until(()=>RR.posts.length===writes+1,'Mark all read');await sleep(20);
-    const toast=()=>d.querySelector('.rounds-toast');
-    check('phone: Mark all read writes the three unread rounds read in one write, closes the sheet, the pill grey, and offers Undo ['+toast()?.textContent+'] '+say(),
-      sheet.hidden&&rounds().total===0&&!pill.dataset.unseen&&pill.textContent==='Rounds'&&
+let writes=RR.posts.length;el('rounds-seen').click();await until(()=>RR.posts.length===writes+1,'Mark all read');await sleep(20);
+    // Dan, 2026-11-21: no floating toast — the sheet stays open and the Undo is the inline control beside the button.
+    const toast=()=>d.querySelector('.rounds-undo-row');
+    check('phone: Mark all read writes the three unread rounds read in one write, keeps the sheet open (the pill grey) with its inline Undo, no toast ['+toast()?.textContent+'] '+say(),
+      !sheet.hidden&&rounds().total===0&&!pill.dataset.unseen&&pill.textContent==='Rounds'&&
       JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Fifth')]:true,[P.keyOf('Sixth')]:true,[P.keyOf('Seventh')]:true})&&
-      toast()?.textContent==='Marked 3 readUndo'&&toast().querySelector('.rounds-toast-undo')?.textContent==='Undo');
-    toast().querySelector('.rounds-toast-undo').click();await until(()=>RR.posts.length===writes+2,'Undo');await sleep(20);
-    check('phone: Undo writes back exactly what there was (no mark: null; Seventh\'s own unread mark: false), the three unread again, the toast gone '+say(),!toast()&&rounds().total===3&&pill.textContent==='↑2 ●1'&&
-      JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Fifth')]:null,[P.keyOf('Sixth')]:null,[P.keyOf('Seventh')]:false}));
+      toast()?.textContent==='Marked 3 readUndo'&&toast().querySelector('.rounds-undo-act')?.textContent==='Undo'&&!d.querySelector('.rounds-toast'));
+    toast().querySelector('.rounds-undo-act').click();await until(()=>RR.posts.length===writes+2,'Undo');await sleep(20);
+    check('phone: Undo writes back exactly what there was (no mark: null; Seventh\'s own unread mark: false), the three unread again, the offer gone '+say(),!toast()&&rounds().total===3&&pill.textContent==='↑2 ●1'&&
+      JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Fifth')]:null,,[P.keyOf('Sixth')]:null,[P.keyOf('Seventh')]:false}));
     // Same-view receipt/legacy controls complement the real A -> B CV-06 walks in round-reads.html.
     const phoneReads=w.opcMarks.kind('round-reads'),phoneReceipt=await phoneReads.setMany({[P.keyOf('Seventh')]:true});
     record('phone U10: the shared client returns captured owner and exact previous false in its receipt',phoneReceipt?.session==='claude:cc-'+uuid&&
@@ -527,11 +528,11 @@
     check('desktop: with a store and the outline settled, the panel offers Mark all read',!de('history-rounds-seen').hidden&&!de('history-rounds-seen').disabled&&
       de('history-rounds-seen').textContent==='Mark all read');
     let dwrites=RR.posts.length;de('history-rounds-seen').click();await until(()=>RR.posts.length===dwrites+1,'desktop Mark all read');await sleep(20);
-    const dtoast=()=>dd.querySelector('.rounds-toast');
-    check('desktop: Mark all read writes the three unread rounds read in one write, closes the panel, and offers Undo ['+dtoast()?.textContent+'] '+dsay(),
-      dpanel.hidden&&drounds().total===0&&!badge.dataset.unseen&&dtoast()?.textContent==='Marked 3 readUndo'&&
+    const dtoast=()=>dd.querySelector('.rounds-undo-row');
+    check('desktop: Mark all read writes the three unread rounds read in one write, keeps the panel open with its inline Undo, no toast ['+dtoast()?.textContent+'] '+dsay(),
+      !dpanel.hidden&&drounds().total===0&&!badge.dataset.unseen&&dtoast()?.textContent==='Marked 3 readUndo'&&!dd.querySelector('.rounds-toast')&&
       JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[D.keyOf('Delta')]:true,[D.keyOf('Eta')]:true,[D.keyOf('Theta')]:true}));
-    dtoast().querySelector('.rounds-toast-undo').click();await until(()=>RR.posts.length===dwrites+2,'desktop Undo');await sleep(20);
+    dtoast().querySelector('.rounds-undo-act').click();await until(()=>RR.posts.length===dwrites+2,'desktop Undo');await sleep(20);
     check('desktop: Undo writes back what there was (null), the three unread again: "↑2 ↓1" '+dsay(),!dtoast()&&drounds().total===3&&badge.textContent==='↑2 ↓1'&&
       JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[D.keyOf('Delta')]:null,[D.keyOf('Eta')]:null,[D.keyOf('Theta')]:null}));
     const deskReads=dw.opcMarks.kind('round-reads'),deskReceipt=await deskReads.setMany({[D.keyOf('Delta')]:true});

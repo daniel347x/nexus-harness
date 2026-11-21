@@ -1192,6 +1192,7 @@
       }
       const readOnly=popup.readOnly || !!state.archive,groups=popup.core?[{key:'single',programs:[cards.byCore.get(popup.core)].filter(Boolean)}]:cards.data?.groups || [];
       const seals=state.seals.data,shown=JSON.stringify([groups,[...popup.expanded],[...cards.pending],popup.error,readOnly,
+        cards.undo.map(u=>u.length),cards.undoBusy,
         seals?[seals.sealed,seals.reopened,seals.queue?.paused,seals.queue?.entries,[...state.seals.pending]]:null]); // not the queue's as_of
       const body=overlay.querySelector('.program-cards-body'),top=overlay.querySelector('.program-cards-top');
       if(shown===popup.shown){const stamp=top.querySelector('.program-cards-asof');if(stamp)stamp.textContent='as of '+(clock(cards.data?.as_of) || 'now');return;}popup.shown=shown;
@@ -1203,6 +1204,15 @@
       const title=element('strong',popup.core?'📇 Program card'+(readOnly?' · read-only':''):'📇 Cards · Favorite programs','program-cards-title');
       const close=cardButton('✕','program-cards-close',closeProgramCards);close.setAttribute('aria-label','Close program cards');
       top.replaceChildren(title,close);
+      // The clear's Undo (Dan, 2026-11-21: no bottom toast — it sat there until dismissed): one inline row in this
+      // overlay's own top, beside Clear all, while an undo exists. Closing the overlay keeps it; reopening shows it.
+      const undoable=cards.undo.at(-1);
+      if(!state.archive && undoable){
+        const row=element('div',undefined,'program-cards-undo');
+        const undo=cardButton('Undo','program-card-undo-button',()=>{if(state.archive || cards.undoBusy)return;cards.undoBusy=true;undo.disabled=true;void changeProgramCards('restore',undoable.map(p=>p.core),undoable);});
+        undo.id='program-card-undo';undo.disabled=cards.undoBusy;
+        row.append(element('span','Cleared '+undoable.length+' star'+(undoable.length===1?'':'s')),undo);top.append(row);
+      }
       if(!popup.core) {
         top.append(element('div',groups.map(g=>CARD_GROUP_NAMES[g.key]+' '+g.programs.length).join(' · '),'program-cards-counts'));
         // Capture the rendered cores, NOT a group to be re-evaluated when the request arrives.
@@ -1284,21 +1294,9 @@
       } catch(e) {notice('Card action was not saved: '+e.message,true);}
       finally {
         for(const core of cores)cards.pending.delete(core);
-        if(cardUndo)cards.undoBusy=false;paintCardUndo();paintProgramCards(true);inventory();
+        if(cardUndo)cards.undoBusy=false;paintProgramCards(true);inventory();
         await loadProgramCards(true);void list();void ocList();
       }
-    }
-    function paintCardUndo() {
-      $('program-card-undo')?.remove();const cards=state.cards,cleared=cards.undo.at(-1);if(state.archive || !cleared)return;
-      const toast=element('div',undefined,'program-card-undo');toast.id='program-card-undo';toast.setAttribute('role','status');
-      const undo=cardButton('Undo','program-card-undo-button',()=>{if(state.archive || cards.undoBusy)return;cards.undoBusy=true;undo.disabled=true;void changeProgramCards('restore',cleared.map(p=>p.core),cleared);});
-      undo.disabled=cards.undoBusy;toast.append(element('span','Cleared '+cleared.length+' star'+(cleared.length===1?'':'s')),undo);toastStack().append(toast);
-    }
-    // The one bottom-centre stack for the card Undo (seals never toast).
-    function toastStack() {
-      let stack=$('program-toasts');
-      if(!stack){stack=element('div',undefined,'program-toasts');stack.id='program-toasts';doc.body.append(stack);}
-      return stack;
     }
     // ------------------------------------------------------------- sealing from the app
     // The seal facts (the index's sealed and reopened programs) and the one server queue ride the ten-second cards answer
@@ -2511,8 +2509,8 @@
       starsChanged();
       return opcItemStars.aimList({scope,kind});
     }
-    // What a ★ list jump could not do, said where it is seen with Programs hidden, not only under the list's controls.
-    function starNotice(text) { notice(text,true);globalThis.opcItemStars?.showNote?.(text,true); }
+    // What a ★ list jump could not do, said under the list's controls (with Programs hidden, the status line sees it too).
+    function starNotice(text) { notice(text,true); }
     // @beacon[
     //   id=opc-pane@desktopShowStar,
     //   slice_labels=opc-pane,
@@ -4382,6 +4380,11 @@
       clearTimeout(state.noticeTimer);node.hidden=!text;message('sessions-notice',text,error);
       if(text && !/…$/.test(text))state.noticeTimer=setTimeout(()=>{node.hidden=true;},error?15000:6000);
     }
+    // Shared-module failures land on this page's own line (Dan, 2026-11-21: no floating toast anywhere): item-star and
+    // note saves, marks writes, the marks-unavailable condition, background RA&S outcomes.
+    globalThis.opcItemStars?.setNotifier?.((text,error)=>notice(text,error));
+    globalThis.opcMarksNote=(text,error)=>notice(text,error);
+    if (globalThis.opcNoteEditor?.configure) globalThis.opcNoteEditor.configure({notify:(text,error)=>notice(text,error)});
     function readoutField(value) {
       if(!value || typeof value!=='object' || typeof value.state!=='string')return null;
       return value;
@@ -4657,7 +4660,7 @@
       // 📦 History hides live-only filters and keeps the read-only 🔒 Sealed choice.
       for(const value of ['showcase',RUNNING_FILTER,'seal:unfinished','seal:finished']){const option=$('sessions-role').querySelector('option[value="'+value+'"]');if(option){option.hidden=!!history;option.disabled=!!history;}}
       state.seals.preview=null;
-      paintCardUndo();paintSealPaused();favoritesLabel();
+      paintProgramCards(true);paintSealPaused();favoritesLabel();
       paintHostLoad(null);
       const native=$('sessions-native-history');if(native)native.hidden=!!history; // unmanaged transcripts of the live stores only
       inventory();sidebarFreshness();
@@ -7114,8 +7117,10 @@
       if($('history-rounds')){
         $('history-rounds-close').onclick=()=>roundsPanel(false,true);
         $('history-rounds-latest').onclick=()=>{roundsPanel(false);if(state.session && (state.blocked || state.resyncWarn))void reconnect();else setFollow(true);};
-        $('history-rounds-seen').onclick=()=>{const reads=roundReads(),s=state.rounds;roundsPanel(false,true);
-          if(state.session)void globalThis.opcSeenLatest?.markAllRead?.(document,s,reads,seen());};
+        // Mark all read keeps the panel open (Dan, 2026-11-21): its Undo is the inline control beside this button for
+        // ten seconds — no floating toast over the conversation.
+        $('history-rounds-seen').onclick=()=>{const reads=roundReads(),s=state.rounds;
+          if(state.session)void globalThis.opcSeenLatest?.markAllRead?.(document,s,reads,seen(),$('history-rounds-seen'));};
         // The ★-only filter (shown only with an item-stars store): the open list starts over with the starred rounds (and
         // every unseen round, which the filter never hides), or all, placed again as it opened: at the earliest unread
         // round while any is unread, else at your place (seen-latest.js placeOpening).

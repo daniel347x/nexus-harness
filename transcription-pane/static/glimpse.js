@@ -23,6 +23,9 @@ const glimpseView = (() => {
   const clock = iso => { const t = new Date(iso); return Number.isNaN(t.getTime()) ? String(iso) : t.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'}); };
   const pause = () => new Promise(resolve => setTimeout(resolve, 0));
   function note(text, error = false, writer = false) { const n = $('note'); n.textContent = text || ''; n.dataset.error = String(!!error); n.dataset.writer = String(!!writer); }
+  // Marks failures (a saved-view write, the unavailable condition) land on View's own inline note line — the marks
+  // layer's client shares this page (Dan, 2026-11-21: no floating toast over the pane buttons).
+  globalThis.opcMarksNote = (text, error) => note(text, error);
   // A phone (narrow screen) or the /m frame: broad scopes open compact. The desktop View pane is a frame too, but wide.
   const embed = document.documentElement?.dataset?.viewEmbed || (window.parent !== window ? 'framed' : 'page');
   function narrowPage() { return (window.parent !== window && embed !== 'desktop') || !!window.matchMedia?.('(max-width: 700px)').matches; }

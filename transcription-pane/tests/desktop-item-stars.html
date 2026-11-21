@@ -190,13 +190,21 @@
     el('inspector-clear').click();await sleep(60);
     check('✕ clear takes the head-row ☆ away with the call',el('inspector-star').hidden);
 
-    // A failed save rolls back and says so; the note is a toast, never in the way.
+    // A failed save rolls back and says so on the frame's own notice line (Dan, 2026-11-21: no toast).
     inert.fail='disk full';s0.click();await sleep(60);
-    const note=hd.querySelector('.opc-star-note');
-    check('a failed save rolls the ☆ back and says why, in a toast that takes no taps',
-      s0.textContent==='☆'&&s0.getAttribute('aria-pressed')==='false'&&note&&!note.hidden&&/Star not saved: disk full/.test(note.textContent)&&
-      note.dataset.error==='true'&&hw.getComputedStyle(note).position==='fixed'&&hw.getComputedStyle(note).pointerEvents==='none');
+    const notice=he('sessions-notice');
+    check('a failed save rolls the ☆ back and says why, on the inline line under the list (no floating toast)',
+      s0.textContent==='☆'&&s0.getAttribute('aria-pressed')==='false'&&notice&&!notice.hidden&&/Star not saved: disk full/.test(notice.textContent)&&
+      !hd.querySelector('.opc-star-note'));
     inert.fail=null;
+
+    // Dan, 2026-11-21 (regression): the desktop star path raises no floating overlay anywhere, and the header's
+    // pane-switching buttons stay hit-testable at the moment the old star toast used to appear.
+    const togglesHit=()=>[...d.querySelectorAll('#pane-toggles button')].every(b=>{const r=b.getBoundingClientRect();
+      return r.width>0&&b.contains(d.elementFromPoint(r.x+r.width/2,r.y+r.height/2));});
+    s0.click();await sleep(60);
+    check('desktop: star/unstar raises no floating overlay and the header pane toggles stay hit-testable',
+      !hd.querySelector('.opc-star-note')&&!d.querySelector('.opc-note-toast,.rounds-toast,.program-toasts,.opc-marks-quiet')&&togglesHit()&&t1.textContent==='★');
 
     // A row that settles gains its ☆ in place (same node, no rebuild).
     inert.page=page(events.map(e=>e.recordRef==='r3'?{...e,uuid:'uuid-3',status:'stored',partial:false,text:'finished writing',star:star('msg_3')}:e));

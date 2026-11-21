@@ -18,7 +18,7 @@
   const retainedNoted = new Map();  // unstarred entries that carry a note, whole (the reply's retainedNoted): the ★ list's 📝 group
   const lineOf = new WeakMap(), noteRenders = new Map();  // noteRenders: a note's text → its rendered nodes (renderNote)
   const menuOf = new WeakSet();  // the ⋯ of a conversation entry or rounds row (itemMenu), painted by paint as its ☆ is
-  let revision = null, loaded = false, gone = false, timer = null, contextOf = null, noteNode = null, noteTimer = null, ready = null, guard = null;
+  let revision = null, loaded = false, gone = false, timer = null, contextOf = null, notifier = null, ready = null, guard = null;
   // Reply ordering (settle): a logical clock of sends and arrivals, the last whole adoption's arrival, writes in flight,
   // writes sent so far, and whether a reply was held back since the last whole adoption.
   let ticks = 0, adoptedAt = 0, writing = 0, writeEpoch = 0, behind = false;
@@ -136,7 +136,7 @@
   //   id=opc-pane@opcItemStars.set,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The shared optimistic ☆ setter and per-key queue with note saves; settle orders replies. Optional deleteNote on unstar sends one combined request and rolls back both projections on failure; ordinary unstar retains the note. A row ref captures saved display hints; Star again restores retained evidence without rereading. Failures notify and resolve false; confirmation belongs to the caller.,
+  //   comment=The shared optimistic ☆ setter and per-key queue with note saves; settle orders replies. Optional deleteNote on unstar sends one combined request and rolls back both projections on failure; ordinary unstar retains the note. A row ref captures saved display hints; Star again restores retained evidence without rereading. Success is silent (the ☆ is the feedback); a failure rolls back and goes to the host's status line (setNotifier).,
   // ]
   function set(star, on, {deleteNote = false} = {}) {
     if (!validStar(star) || typeof on !== 'boolean' || !api.available) return Promise.resolve(false);
@@ -156,14 +156,14 @@
         const label = fresh && contextOf ? safeLabel(contextOf()) : null;
         if (label) body.label = label;
         emit(await write(key, body));
-        showNote(clearNote ? 'Star removed and note deleted · saved copy kept' : on ? 'Starred · saved' : 'Unstarred · kept in the ★ list’s history', false);
+        // Success is silent (Dan, 2026-11-21): the ☆/★ itself and the note's presence are the feedback.
         return true;
       } catch (e) {
         if (previous) stars.set(key, previous); else stars.delete(key);
         if (keptNote === undefined) retainedNotes.delete(key); else retainedNotes.set(key, keptNote);
         if (keptEntry === undefined) retainedNoted.delete(key); else retainedNoted.set(key, keptEntry);
         emit(new Set([key]));
-        showNote((clearNote ? 'Remove star and delete note not confirmed: ' : on ? 'Star not saved: ' : 'Unstar not saved: ') + (e.message || 'unknown error'), true);
+        report((clearNote ? 'Remove star and delete note not confirmed: ' : on ? 'Star not saved: ' : 'Unstar not saved: ') + (e.message || 'unknown error'));
         return false;
       }
     });
@@ -415,15 +415,14 @@
     buttons.add(entry); paint(node, star());
     return node;
   }
-  function showNote(text, error) {
-    if (typeof document === 'undefined' || !document.body) return;
-    if (!noteNode) {
-      noteNode = document.createElement('div'); noteNode.className = 'opc-star-note'; noteNode.setAttribute('role', 'status');
-      document.body.append(noteNode);
-    }
-    noteNode.textContent = text; noteNode.dataset.error = String(!!error); noteNode.hidden = false;
-    clearTimeout(noteTimer); noteTimer = setTimeout(() => { noteNode.hidden = true; }, error ? 6000 : 2200);
+  // A failure line for the host page's own status surface (Dan, 2026-11-21: no floating star toast anywhere). The host
+  // wires setNotifier to its status line — /m's notice() into Status messages and the red ⋯, the sessions frame's
+  // notice() under the list — so an error is kept where it covers nothing. Without a notifier the console keeps it.
+  function report(text) {
+    if (typeof notifier === 'function') { try { notifier(text, true); return; } catch (_) { /* the host's line, never ours */ } }
+    try { console.warn('item-stars: ' + text); } catch (_) { /* no console */ }
   }
+  function setNotifier(fn) { notifier = typeof fn === 'function' ? fn : null; }
   // Saves a starred or an unstarred (retained) item's note, multi-line ('' clears it), after every earlier write of that
   // key from this page (a star still being saved, an earlier note: queues, as set), so the newest lands last on disk and
   // its reply is that key's newest on screen (settle); rejects with the server's reason.
@@ -461,7 +460,7 @@
     return run;
   }
   async function note(key, text) {
-    try { return await saveNote(key, text); } catch (e) { showNote('Note not saved: ' + e.message, true); return false; }
+    try { return await saveNote(key, text); } catch (e) { report('Note not saved: ' + e.message); return false; }
   }
   // The Edit Note window (note-editor.js): the page around this frame's first, because it has the whole window to lay out in (the desktop's
   // sessions frame, as the reply view; the phone's Programs frame), else this page's own.
@@ -979,13 +978,15 @@
       : 'Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn',
     remove: 'Delete this note after confirmation; its star and saved copy stay as they are', both: 'Remove the star and delete its note with one confirmation; the saved copy is kept', again: 'Star it again: its saved copy and note come back exactly',
     star: 'Star this: one tap saves it whole in the ★ Starred list', unstar: 'Remove the star: the saved copy stays in the ★ list’s history, and ☆ Star brings it back'};
-  async function copyItem(key, entry, doc) { const ok = await copyText(forManager(key, entry), doc); showNote(ok ? '✓ Copied for a Manager' : 'Copy failed', !ok); }
+  // Copy for a Manager (Dan, 2026-11-21): success is silent — the clipboard holds it and the menu has closed; only a
+  // failed copy says why, through the host's status line.
+  async function copyItem(key, entry, doc) { const ok = await copyText(forManager(key, entry), doc); if (!ok) report('Copy failed'); }
   // Delete note: always asked (Delete this note?), then the note's own empty-text save; a failure keeps the note and says why.
   async function deleteItemNote(key, event) {
     if (!globalThis.confirm('Delete this note?')) return;
     const button = event?.currentTarget; if (button) button.disabled = true;
     try { await saveNote(key, {text: '', base: noteOf(key), operationId: noteId(), retry: false}); }
-    catch (e) { showNote('Note not deleted: ' + (e.message || 'unknown error'), true); }
+    catch (e) { report('Note not deleted: ' + (e.message || 'unknown error')); }
     finally { if (button) button.disabled = false; }
   }
   // The combined list action asks once, then uses the same setter/queue as ☆ and the same store transaction as unstar.
@@ -1406,7 +1407,7 @@
   const api = {available: false, isStarred, set, subscribe, refresh,
     // A's own members (not the A ↔ B interface): the painter, the ★ list and its reads. ready settles with `available`
     // once the store first answers (true) or an older server's 404 (false).
-    button, paint, entries, entry: key => stars.get(key) || null, body, note, saveNote, noteOf, noted, editNote, renderNote, resolve, showNote, ready: readyOnce,
+    button, paint, entries, entry: key => stars.get(key) || null, body, note, saveNote, noteOf, noted, editNote, renderNote, resolve, report, setNotifier, ready: readyOnce,
     noteLine, noteButton, itemMenu, paintNote, holdReading, noteLines: () => [...lines].filter(entry => !entry.add).map(entry => entry.node),
     noteButtons: () => [...lines].filter(entry => entry.add).map(entry => entry.node),
     openList, closeList, aimList, listShown, repaintList: () => { if (list) paintList(); }, listOpen: () => !!list, readWhole, readerOpen: () => !!bigView, closeReader: () => closeExpanded(),

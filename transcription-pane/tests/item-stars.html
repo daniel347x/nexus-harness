@@ -181,11 +181,12 @@
       await sleep(1700);
       const cleared=mark(call)===''&&mark(message)==='pending';
       held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));
-      await until(()=>ed.querySelector('.opc-note-toast[data-error="true"]'),'red notice');await sleep(10);
-      const toast=ed.querySelector('.opc-note-toast[data-error="true"]');
-      const failed=mark(message)===''&&/Refine failed: HTTP 529/.test(toast?.textContent || '')&&!!toast?.querySelector('.opc-note-toast-open');
-      toast?.querySelector('.opc-note-toast-dismiss')?.click();
-      record(prefix+': RA&S outlines each entry while its note refines and saves, through a repaint of the list; then the brief done cue, then nothing; a failed Refine clears it, its red notice kept '+
+      const statusText=()=>(ed.getElementById('m-status')||ed.getElementById('sessions-notice'))?.textContent || '';
+      await until(()=>mark(message)==='failed'&&/Refine failed: HTTP 529/.test(statusText()),'red row and status line');await sleep(10);
+      // Dan, 2026-11-21: no floating toast — the failure keeps a red outline on the note's row and says why on the page's
+      // own status surface (the phone's Status node, the sessions frame's line under the list).
+      const failed=mark(message)==='failed'&&!ed.querySelector('.opc-note-toast')&&/Refine & Save stopped/.test(statusText())&&!!ed.querySelector('[data-note-pending="failed"]');
+      record(prefix+': RA&S outlines each entry while its note refines and saves, through a repaint of the list; then the brief done cue, then nothing; a failed Refine keeps the row marked failed (red) with the reason on the status line, no toast '+
         JSON.stringify({both,repainted,done,cleared,failed}),both&&repainted&&done&&cleared&&failed);
     }catch(e){record(prefix+': the pending outline: '+(e.message || e),false);}
     finally{delete S.stars[peer].note;S.rev++;await api.refresh();}
@@ -276,9 +277,9 @@
         const descriptor=Object.getOwnPropertyDescriptor(w.navigator,'clipboard');let copied='';
         Object.defineProperty(w.navigator,'clipboard',{configurable:true,value:{writeText:async text=>{copied=text;}}});
         try{
-          const posts=S.posts.length;choose(message,'.opc-stars-copy');await until(()=>/Copied for a Manager/.test(d.querySelector('.opc-star-note')?.textContent||''),'copy feedback');
-          record(prefix+': Copy closes the menu, copies the Markdown context (not just the saved text) and toasts, with no write or confirmation',
-            !menu(message).matches(':popover-open')&&copied.includes('- Note: Delete the starred note')&&copied.includes('`'+message+'`')&&copied.includes('> Review queue')&&S.posts.length===posts&&questions.length===0&&isOpen(message));
+          const posts=S.posts.length;choose(message,'.opc-stars-copy');await sleep(40);
+          record(prefix+': Copy closes the menu, copies the Markdown context (not just the saved text) silently, with no write, confirmation or toast',
+            !menu(message).matches(':popover-open')&&copied.includes('- Note: Delete the starred note')&&copied.includes('`'+message+'`')&&copied.includes('> Review queue')&&S.posts.length===posts&&questions.length===0&&isOpen(message)&&!d.querySelector('.opc-star-note'));
         }finally{if(descriptor)Object.defineProperty(w.navigator,'clipboard',descriptor);else delete w.navigator.clipboard;}
         item(message).querySelector('.opc-stars-more').click();await sleep(5);const old=menu(message),reader=item(message).querySelector('.opc-stars-reading');
         S.stars[message].note+='\nArrived on the marks cadence';S.rev++;await api.refresh();await sleep(5);
@@ -295,9 +296,9 @@
          confirmed=true;
          if(key===message){
             S.fail=1;choose(key,'.opc-stars-note-delete');
-           await until(()=>d.querySelector('.opc-star-note')?.textContent.startsWith('Note not deleted:'),'failed delete');
-           check(prefix+': failed list delete says why and keeps the note and star',!!api.noteOf(key)&&api.isStarred(key)&&
-             /no longer where/.test(d.querySelector('.opc-star-note').textContent));
+           await until(()=>((d.getElementById('m-status')||d.getElementById('sessions-notice'))?.textContent || '').startsWith('Note not deleted:'),'failed delete');
+           check(prefix+': failed list delete says why (the status line, no toast) and keeps the note and star',!!api.noteOf(key)&&api.isStarred(key)&&!d.querySelector('.opc-star-note')&&
+             /no longer where/.test((d.getElementById('m-status')||d.getElementById('sessions-notice')).textContent));
          }
           const posts=S.posts.length,n=questions.length;choose(key,'.opc-stars-note-delete');await until(()=>!api.noteOf(key),'deleted note');
          check(prefix+': '+(key===message?'starred entry keeps its star, note and Delete button gone':'noted, unstarred entry leaves the 📝 group')+' after one confirm and empty write',
@@ -749,14 +750,25 @@
     bar().querySelector('summary .m-star').click();await until(()=>w.opcItemStars.isStarred(callKey),'call star');await sleep(30);
     check('phone: the tool bar\'s ☆ stars that call (its own key) and never opens the bar',PS.posts.at(-1).key===callKey&&!bar().open&&
       bar().querySelector('summary .m-star').textContent==='★');
+
+    // Dan, 2026-11-21 (regression): a successful unstar/star creates no floating overlay anywhere, and the
+    // view-switching buttons stay hit-testable at the moment the old star toast used to appear over them.
+    const overlayNodes=()=>[...d.querySelectorAll('.opc-star-note,.rounds-toast,.opc-note-toast,.program-toasts,.opc-marks-quiet')];
+    const navHit=()=>[...d.querySelectorAll('#m-views button')].every(b=>{const r=b.getBoundingClientRect();
+      return r.width>0&&b.contains(d.elementFromPoint(r.left+r.width/2,r.top+r.height/2));});
+    starOf('Please check the build').click();await until(()=>!w.opcItemStars.isStarred(userKey),'unstarred');await sleep(60);
+    check('phone: star/unstar raises no floating overlay and the view buttons stay hit-testable (no toast any more)',
+      overlayNodes().length===0&&navHit()&&starOf('Please check the build').textContent==='☆');
+    starOf('Please check the build').click();await until(()=>w.opcItemStars.isStarred(userKey),'restarred');await sleep(40);
     bar().querySelector('summary').click();await until(()=>bar().open&&bar().querySelector('.m-tool-top .m-star'),'bar opened');await sleep(60);
     check('phone: the opened tool\'s top row carries the same ★ (one call, one star)',bar().querySelector('.m-tool-top .m-star').textContent==='★'&&!bar().querySelector('.m-tool-top .m-star').hidden);
     bar().querySelector('summary').click();await sleep(20);
 
     // A failed save rolls the ★ back and says why.
     PS.fail=1;starOf('The build is green.').click();await sleep(80);
-    check('phone: a failed save rolls the ★ back to ☆ and says why',!w.opcItemStars.isStarred(finalKey)&&starOf('The build is green.').textContent==='☆'&&
-      d.querySelector('.opc-star-note')?.dataset.error==='true'&&/Star not saved/.test(d.querySelector('.opc-star-note').textContent));
+    check('phone: a failed save rolls the ★ back to ☆ and says why on the status line (the red ⋯), with no toast',
+      !w.opcItemStars.isStarred(finalKey)&&starOf('The build is green.').textContent==='☆'&&
+      d.getElementById('m-status').textContent.startsWith('Star not saved:')&&d.getElementById('m-more').dataset.error==='true'&&!d.querySelector('.opc-star-note'));
 
     // The keyboard and the bell's press hold: with the text box's keyboard up, a ☆ press keeps the keyboard (its pointerdown
     // is held) and holds the shell until its click, like the composer's buttons.

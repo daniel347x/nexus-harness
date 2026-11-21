@@ -293,6 +293,9 @@
     const landed=[],afterSaves=[];let saveAnswer=()=>true,awake=0,released=0;
     const keyedSaver=key=>text=>{landed.push({key,text});return Promise.resolve().then(()=>saveAnswer(key,text));};
     const toasts=()=>[...document.querySelectorAll('.opc-note-toast')],clearToasts=()=>toasts().forEach(t=>t.remove());
+    // Dan, 2026-11-21: a run's outcome away from its window goes to the host's status line (captured here) and the
+    // note's row mark; no floating toast exists. The way back is opening the note again (its words are offered back).
+    const said=[];E.configure({notify:(text,error)=>said.push({text,error})});const lastSaid=()=>said.at(-1)?.text||'';
     const openNote=(key,text='',extra={})=>{clearNote(key);
       return E.open({title:'📝 Note · '+(key || 'no key'),subtitle:'Where it is',text,key,context:{item:key},save:keyedSaver(key),afterSave:()=>afterSaves.push(key),...extra});};
     const ras=(choice='refine')=>{tap($('.opc-note-ras'));tap($('.opc-note-ras-'+choice));};
@@ -394,21 +397,19 @@
       landed.length=0;clearToasts();
       let n=calls.length;openNote('item:ras-fail','saved before');type('um failing note');ras('refine');await callsReach(n+1);
       calls.at(-1).reject(Object.assign(new Error('HTTP 529'),{status:529}));await sleep(10);
-      const t=toasts()[0];
-      check('a failed Refine is never silent: an error note over the page names the note and says nothing was saved; the text stays on this device '+(t?.textContent || ''),
-        toasts().length===1&&t.dataset.error==='true'&&t.getAttribute('role')==='alert'&&
-        /Refine & Save stopped · 📝 Note · item:ras-fail \(Where it is\): Refine failed: HTTP 529\. Nothing was saved; your text is kept on this device\./.test(t.textContent)&&
+      check('a failed Refine is never silent: the host status line names the note and says nothing was saved, the row keeps its failed mark, the text stays on this device '+(lastSaid() || ''),
+        !toasts().length&&said.at(-1)?.error===true&&E.status('item:ras-fail')==='failed'&&
+        /Refine & Save stopped · 📝 Note · item:ras-fail \(Where it is\): Refine failed: HTTP 529\. Nothing was saved; your text is kept on this device\./.test(lastSaid())&&
         landed.length===0&&draftOf('item:ras-fail')?.text==='um failing note'&&!E.pending().length);
-      tap(t.querySelector('.opc-note-toast-open'));
-      check('its Open brings the note\'s window back with the text offered back from this device',!toasts().length&&box()?.value==='um failing note'&&
+      E.open({title:'📝 Note · item:ras-fail',subtitle:'Where it is',key:'item:ras-fail',context:{item:'item:ras-fail'},save:keyedSaver('item:ras-fail')});
+      check('opening the note again brings its window back with the text offered back from this device (and clears the failed mark)',!toasts().length&&E.status('item:ras-fail')===''&&box()?.value==='um failing note'&&
         /Unsaved text from .* on this device · Cancel drops it\./.test($('.opc-note-restored')?.textContent || ''));
       saveAnswer=()=>Promise.reject(new Error('disk full'));n=calls.length;ras('refine');await callsReach(n+1);calls.at(-1).resolve({text:'Failing note.'});await sleep(10);
-      const s=toasts()[0];
-      check('a failed save after an applied Refine: an error note naming the note, the refined text kept on this device '+(s?.textContent || ''),
-        !editor()&&toasts().length===1&&s.dataset.error==='true'&&JSON.stringify(landed)==='[{"key":"item:ras-fail","text":"Failing note."}]'&&
-        /Refine & Save · 📝 Note · item:ras-fail \(Where it is\): refined, but not saved: disk full\. The refined text is kept on this device\./.test(s.textContent)&&
+      check('a failed save after an applied Refine: the host status line names the note, the row marked failed, the refined text kept on this device '+(lastSaid() || ''),
+        !editor()&&!toasts().length&&said.at(-1)?.error===true&&E.status('item:ras-fail')==='failed'&&JSON.stringify(landed)==='[{"key":"item:ras-fail","text":"Failing note."}]'&&
+        /Refine & Save · 📝 Note · item:ras-fail \(Where it is\): refined, but not saved: disk full\. The refined text is kept on this device\./.test(lastSaid())&&
         draftOf('item:ras-fail')?.text==='Failing note.'&&draftOf('item:ras-fail').base==='saved before');
-      saveAnswer=()=>true;tap(s.querySelector('.opc-note-toast-dismiss'));
+      saveAnswer=()=>true;
       E.open({title:'t',text:'saved before',key:'item:ras-fail',save:keyedSaver('item:ras-fail')});
       check('…the note reopens with the refined text offered back',!toasts().length&&box().value==='Failing note.'&&!!$('.opc-note-restored'));
       tap($('.opc-note-cancel'));

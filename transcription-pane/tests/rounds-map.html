@@ -351,7 +351,7 @@
       rgb(w,mine('Fifth').querySelector('.round-wake'),'color')==='rgb(166, 245, 196)'&&w.getComputedStyle(li('Fifth').querySelector('.round-meta')).fontSize==='14px'&&
       bg('Bellthree')==='rgba(255, 107, 97, 0.24)'&&ring(li('Fifth'))==='rgb(255, 143, 135) 0px 0px 0px 3px inset'&&w.getComputedStyle(dot(li('Fifth'))).fontSize==='20px'&&
       rgb(w,el('rounds-summary'),'color')==='rgb(255, 194, 188)'&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
-    const writes=RR.posts.length;el('rounds-seen').click();await until(()=>RR.posts.length===writes+1,'Mark all read');await sleep(40);d.querySelector('.rounds-toast')?.remove();
+    const writes=RR.posts.length;el('rounds-seen').click();await until(()=>RR.posts.length===writes+1,'Mark all read');await sleep(40);d.querySelector('.rounds-undo-row')?.remove();el('rounds-close')?.click();await sleep(30);
     check('phone ☀: Mark all read leaves the pill on screen in grey with bright print '+say()+' '+rgb(w,pill,'color'),
       !pill.hidden&&!pill.dataset.unseen&&rgb(w,pill,'backgroundColor')===GREY&&rgb(w,pill,'color')==='rgb(255, 255, 255)'&&rounds().total===0);
     delete d.documentElement.dataset.glare;
@@ -476,7 +476,7 @@
     await api.selectManager(B.executionId);
     await until(()=>api.state.chat?.executionId===B.executionId&&chat().loaded&&settled()&&has('R31 answer'),'long Manager again');await sleep(60);
     // R31 read first (Mark all read), so the ★ filter below lists starred rows alone (it always keeps an unread round).
-    {const n=RR.posts.length;pill.click();await sleep(40);el('rounds-seen').click();await until(()=>RR.posts.length===n+1,'Mark all read');await sleep(40);d.querySelector('.rounds-toast')?.remove();}
+    {const n=RR.posts.length;pill.click();await sleep(40);el('rounds-seen').click();await until(()=>RR.posts.length===n+1,'Mark all read');await sleep(40);d.querySelector('.rounds-undo-row')?.remove();el('rounds-close')?.click();await sleep(30);}
     check('phone: Mark all read in the long Manager: nothing unread '+say(),rounds().total===0);
     window.itemStarsStub=stub;w.opcItemStars=stub(false);
     pill.click();await until(()=>replies().length===31,'every round');await sleep(40);

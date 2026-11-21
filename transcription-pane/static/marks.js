@@ -48,7 +48,7 @@
       return next;
     }},
   });
-  let timer = null, noteNode = null, noteTimer = null, quietNode = null;
+  let timer = null;
   const REJECTED = [400, 403, 404, 405, 413];
 
   async function call(url, init) {
@@ -59,28 +59,24 @@
     if (!response.ok) { const e = new Error(data.error || 'HTTP ' + response.status); e.status = response.status; e.code = data.status; e.data = data; throw e; }
     return data;
   }
+  // Marks-unavailable is a condition the host's status line carries (Dan, 2026-11-21: no floating marks banner):
+  // said once when a kind first drops to unavailable-but-not-gone, through the same host hook as write failures.
+  let wasQuiet = false;
   function paintQuiet() {
-    if (typeof document === 'undefined' || !document.body) return;
+    if (typeof document === 'undefined') return;
     const quiet = [...kinds.values()].some(api => api.status?.() === 'unavailable' && !api.gone?.());
-    if (!quietNode && !quiet) return;
-    if (!quietNode) {
-      quietNode = document.createElement('div');
-      quietNode.className = 'opc-marks-quiet';
-      quietNode.setAttribute('role', 'status');
-      if (quietNode.style) quietNode.style.cssText = 'position:fixed;bottom:8px;left:8px;z-index:30;max-width:28em;font:12px/1.3 system-ui,sans-serif;color:#6b5a2e;background:#fff8e6;border:1px solid #e6d7a8;border-radius:6px;padding:4px 8px;pointer-events:none';
-      document.body.append(quietNode);
-    }
-    quietNode.hidden = !quiet;
-    quietNode.textContent = quiet ? 'Marks unavailable — showing the last list' : '';
+    if (quiet === wasQuiet) return;
+    wasQuiet = quiet;
+    if (quiet) hostNote('Marks unavailable — showing the last list', false);
   }
-  function showNote(text) {
-    if (typeof document === 'undefined' || !document.body) return;
-    if (!noteNode) {
-      noteNode = document.createElement('div'); noteNode.className = 'opc-star-note opc-marks-note'; noteNode.setAttribute('role', 'status');
-      document.body.append(noteNode);
-    }
-    noteNode.textContent = text; noteNode.dataset.error = 'true'; noteNode.hidden = false;
-    clearTimeout(noteTimer); noteTimer = setTimeout(() => { noteNode.hidden = true; }, 6000);
+  // A write failure line for the host page's own status surface: /m's notice() (Status messages, the red ⋯), the
+  // sessions frame's notice() under the list, View's own note line. Set globalThis.opcMarksNote = fn after load;
+  // without it the console keeps the reason. No floating toast anywhere.
+  function showNote(text) { hostNote(text, true); }
+  function hostNote(text, error) {
+    const fn = globalThis.opcMarksNote;
+    if (typeof fn === 'function') { try { fn(text, error); return; } catch (_) { /* the host's line, never ours */ } }
+    try { console.warn('marks: ' + text); } catch (_) { /* no console */ }
   }
   const valid = value => value && typeof value === 'object' && typeof value.read === 'boolean' && Number.isFinite(value.at);
   // The read rule of one conversation's round-reads, watched or peeked alike: an explicit entry wins, else unread from

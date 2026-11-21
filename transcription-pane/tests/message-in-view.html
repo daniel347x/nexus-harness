@@ -183,7 +183,9 @@
       // With a block lacking its draft it stops at the pills, saying so in a note over the page (the view is closed); reopened, the box is on
       // that block with the focus, so the next words land there, and the note is gone: on a phone it lay over the pills row, ? and ✕ for
       // its 5 s, so a real tap on a pill landed on the note (the box lost its focus) and one on ? hit its Open, which swapped the view (303).
-      const notesUp=()=>[...document.querySelectorAll('.opc-note-toast')];
+      // Dan, 2026-11-21: no note over the page any more — a chain's outcome with the view closed goes to the
+      // phone's status line (⚡ Status messages, the red ⋯ on an error) and the ↩ chip keeps its mark.
+      const notesUp=()=>[...document.querySelectorAll('.opc-note-toast')];const statusSays=t=>(document.getElementById('m-status')?.textContent||'').includes(t);
       const startSend=async height=>{keyboard(height);const K='item:opencode:ses_touch@send'+holdSerial++;R.open({star:{key:K,ref:'r'},text:MSG});const b=box();b.value='retry and pricing';b.dispatchEvent(new Event('input',{bubbles:true}));b.focus();await sleep(30);
         const n=calls.length,before=sent.length;await tap($('.opc-note-ras'));const s=$('.opc-reply-rab-whole-short-send');
         check('→ Send '+height+': at the end of its row, on screen and thumb-sized '+JSON.stringify([rect(s).left,rect(s).top,rect(s).width,rect(s).height].map(Math.round)),rect(s).left>=0&&rect(s).right<=innerWidth&&rect(s).top>=0&&rect(s).height>=44&&rect(s).width>=44&&Math.abs(rect(s).top-rect($('.opc-reply-rab-whole-short')).top)<=1);
@@ -196,7 +198,7 @@
       check('→ Send 430: with no view, both drafted blocks go as one message, nothing left behind',sent[0].includes('**User says:**\n\nCan it ship Friday?')&&sent[0].includes('**User says:**\n\nTen percent, please.')&&!R.waiting(sendRun.K));
       writerText=[M,'### Retry fix','You said the retry bug is fixed.',REPLY_DRAFT_MARK,'Can it ship Friday?',M,'### Pricing','Pricing is open.'].join('\n');
       sendRun=await startSend(360);calls[sendRun.n].resolve({text:'Retry and pricing.'});await until(()=>R.reply(sendRun.K)?.pills.length===2,'→ Send pills');
-      check('→ Send 360, a block without a draft, the view closed: a note over the page with Open says it did not send',notesUp().some(n=>/did not send/.test(n.textContent)&&!!n.querySelector('.opc-note-toast-open')));
+      check('→ Send 360, a block without a draft, the view closed: the status line says it did not send, no floating toast',statusSays('did not send')&&!notesUp().length);
       R.open({star:{key:sendRun.K,ref:'r'},text:MSG});await sleep(30);
       check('→ Send 360, a block without a draft: nothing sent; reopened, the box on that block with the focus, the drafted pill ✎, why on the status line (its note over the page gone), everything on screen',sent.length===1&&pills()[1].getAttribute('aria-pressed')==='true'&&box().value===''&&
         document.activeElement===box()&&pills()[0].querySelector('.dr-mark').textContent==='✎'&&/did not send/.test($('.opc-note-status').textContent)&&!notesUp().length&&fits());

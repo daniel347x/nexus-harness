@@ -644,7 +644,11 @@
       // ---- RA&B all the way: closing the view stops nothing (its Refine, its writer), the blocks land in the stored reply, and → Send goes
       // on through Send when every block has a draft of his words and he said nothing meanwhile; otherwise it stops at the pills, saying why.
       context=()=>json(200,{...ctx,key:HK});target={session:'opencode:'+SID,name:'Manager-Session-244'};
-      const chip=()=>document.querySelector('.opc-reply-chip'),lastToast=()=>[...document.querySelectorAll('.opc-note-toast')].at(-1),clearToasts=()=>document.querySelectorAll('.opc-note-toast').forEach(t=>t.remove());
+      const chip=()=>document.querySelector('.opc-reply-chip');
+      // Dan, 2026-11-21: a chain's outcome with the view closed is said on the host's status line (captured here), never a floating toast.
+      const said=[];opcNoteEditor.configure({notify:(text,error)=>said.push({text,error})});
+      const lastToast=()=>({textContent:said.at(-1)?.text||'',dataset:{error:String(!!said.at(-1)?.error)},querySelector:()=>null,isConnected:true});
+      const clearToasts=()=>said.length=0;
       // → Send closes the view at once once its Refine starts; these scenarios watch the chain from the view as they always did, so it is
       // reopened the way a closed view is (later scenarios close it again deliberately, at the Refine or the writer).
       const startSend=async(text,passage='whole',mode='short',reopen=true)=>{R.open(turnK);type(text);const n=models.length;tap($('.opc-note-ras'));tap($('.opc-reply-rab-'+passage+'-'+mode+'-send'));if(reopen&&!R.isOpen())R.open(turnK);await reach(models,n+1);return n;};
@@ -743,9 +747,9 @@
       R.close();wipe();clearToasts();
       s1=sent.length;n=await startSend('two topics, one answer');R.close();w=await toWriter(n,'Two topics.');
       blocks(M+'\n### One\nFirst.\n'+DM+'\nFirst words.\n'+M+'\n### Two\nSecond.');await sleep(15);
-      check('→ Send closed, a block with no draft: nothing sent; the pills stored with the box on the gap; the chip ✎ and a note with Open say why',sent.length===s1&&storedH().pills.length===2&&storedH().active===storedH().pills[1].id&&storedH().pills[0].unread===true&&
-        chip().dataset.mark==='waiting'&&/did not send: “Two” has no draft/.test(chip().title)&&/did not send/.test(lastToast()?.textContent||'')&&!!lastToast()?.querySelector('.opc-note-toast-open'));
-      lastToast().querySelector('.opc-note-toast-open').click();
+      check('→ Send closed, a block with no draft: nothing sent; the pills stored with the box on the gap; the chip ✎ and the status line say why',sent.length===s1&&storedH().pills.length===2&&storedH().active===storedH().pills[1].id&&storedH().pills[0].unread===true&&
+        chip().dataset.mark==='waiting'&&/did not send: “Two” has no draft/.test(chip().title)&&/did not send/.test(lastToast()?.textContent||'')&&!document.querySelector('.opc-note-toast'));
+      chip().click();await sleep(20);
       check('… Open brings it back on the block that needs his words, the status saying why',!!layer()&&box().value===''&&$$('.opc-reply-pill')[1].getAttribute('aria-pressed')==='true'&&/did not send: “Two” has no draft/.test(status()));
       R.close();wipe();
       // → Send with words said into the holding box meanwhile: a gap he is still filling, so it does not send.
@@ -756,8 +760,8 @@
       check('→ Send closed with words said meanwhile, several blocks: not sent; the pills wait for the tap, his words held',sent.length===s1&&storedH().pills.length===2&&storedH().holding?.text==='these words'&&storedH().holding.pick.length===2&&chip().dataset.mark==='waiting'&&
         /you spoke while it ran/.test(lastToast()?.textContent||''));
       chip().click();
-      check('… reopened by its ↩ chip: the pills pulse for his tap, his words in the box, the status saying why, and its note over the page gone (it lay over the pills on the phone)',$$('.opc-reply-pill').every(c=>c.dataset.pick==='true')&&box().value==='these words'&&/you spoke while it ran/.test(status())&&
-        ![...document.querySelectorAll('.opc-note-toast')].some(t=>/you spoke while it ran/.test(t.textContent)));
+      check('… reopened by its ↩ chip: the pills pulse for his tap, his words in the box, the status saying why, and no toast over the page (Dan, 2026-11-21: none exists)',$$('.opc-reply-pill').every(c=>c.dataset.pick==='true')&&box().value==='these words'&&/you spoke while it ran/.test(status())&&
+        !document.querySelector('.opc-note-toast')&&said.some(t=>/you spoke while it ran/.test(t.text)));
       R.close();wipe();
       // A stop or a failure with the view closed: nothing sent, his words back in the instruction, said over the page.
       for(const how of ['Refine fails','writer fails']){
@@ -765,7 +769,7 @@
         if(how==='Refine fails')models[n].resolve(json(400,{error:{message:'refine failed'}}));else{w=await toWriter(n,'The instruction.');writes[w].resolve(json(409,{schemaVersion:1,error:'writer failed'}));}
         await sleep(15);
         check('→ Send closed, '+how+': nothing sent, his words back in the stored instruction after a --- line, an error note over the page'+(how==='writer fails'?', the chip !':''),sent.length===s1&&
-          storedH().instruction.text===(how==='Refine fails'?'the instruction':'The instruction.')+'\n\n---\n\nSPOKEN'&&!storedH().holding&&lastToast()?.dataset.error==='true'&&(how!=='writer fails'||chip().dataset.mark==='failed'));
+          storedH().instruction.text===(how==='Refine fails'?'the instruction':'The instruction.')+'\n\n---\n\nSPOKEN'&&!storedH().holding&&said.at(-1)?.error===true&&(how!=='writer fails'||chip().dataset.mark==='failed'));
         wipe();
       }
       s1=sent.length;n=await startSend('the instruction');type('SPOKEN');w=await toWriter(n,'The instruction.');R.close();R.open(turnK);tap(stop());await sleep(15);

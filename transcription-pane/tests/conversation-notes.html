@@ -328,10 +328,10 @@
         const done=line3().dataset.notePending==='done'&&style(line3())==='solid'&&!shownAdd(add3())&&line1().dataset.notePending==='pending';
         await sleep(1700);
         const cleared=!line3().dataset.notePending&&style(line3())==='none'&&line1().dataset.notePending==='pending';
-        held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));await until(()=>d.querySelector('.opc-note-toast[data-error="true"]'),'red notice');await sleep(10);
-        const failed=!line1().dataset.notePending&&noteText(line1())==='B one, before'&&!!d.querySelector('.opc-note-toast[data-error="true"] .opc-note-toast-open');
-        d.querySelector('.opc-note-toast-dismiss')?.click();
-        record('phone: RA&S outlines the row\'s 📝 (a first note) or note line while it refines and saves, also once the row is rebuilt; each row on its own; the brief done cue, then nothing; a failed Refine clears it, its red notice kept '+
+        held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));await until(()=>line1().dataset.notePending==='failed','red failed row');await sleep(10);
+        const phoneStatus=(d.getElementById('m-status')||d.getElementById('status')||d.getElementById('sessions-notice'))?.textContent||'';
+        const failed=line1().dataset.notePending==='failed'&&noteText(line1())==='B one, before'&&!d.querySelector('.opc-note-toast')&&/HTTP 529/.test(phoneStatus);
+        record('phone: RA&S outlines the row\'s 📝 (a first note) or note line while it refines and saves, also once the row is rebuilt; each row on its own; the brief done cue, then nothing; a failed Refine keeps the row marked failed (red) with the reason on the status line, no toast '+
           JSON.stringify({pending,rebuilt,two,done,cleared,failed}),pending&&rebuilt&&two&&done&&cleared&&failed);
       }catch(e){record('phone: the pending outline on conversation rows: '+(e.message || e),false);}
       finally{w.opcRefineCore=realCore;w.localStorage.removeItem('refine_anthropic_api_key');if(editor())w.opcNoteEditor.close();}
@@ -577,10 +577,10 @@
         const done=line3().dataset.notePending==='done'&&style(line3())==='solid'&&!dshown(add3())&&line1().dataset.notePending==='pending';
         await sleep(1700);
         const cleared=!line3().dataset.notePending&&line1().dataset.notePending==='pending';
-        held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));await until(()=>dd.querySelector('.opc-note-toast[data-error="true"]'),'red notice');await sleep(10);
-        const failed=!line1().dataset.notePending&&noteText(line1())==='E one, before'&&!!dd.querySelector('.opc-note-toast[data-error="true"] .opc-note-toast-open');
-        dd.querySelector('.opc-note-toast-dismiss')?.click();
-        record('desktop: RA&S outlines the row\'s 📝 (a first note) or note line while it refines and saves, also once the rows are rebuilt; each row on its own; the brief done cue, then nothing; a failed Refine clears it, its red notice kept '+
+        held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));await until(()=>line1().dataset.notePending==='failed','red failed row');await sleep(10);
+        const deskStatus=(dd.getElementById('m-status')||dd.getElementById('status')||dd.getElementById('sessions-notice'))?.textContent||'';
+        const failed=line1().dataset.notePending==='failed'&&noteText(line1())==='E one, before'&&!dd.querySelector('.opc-note-toast')&&/HTTP 529/.test(deskStatus);
+        record('desktop: RA&S outlines the row\'s 📝 (a first note) or note line while it refines and saves, also once the rows are rebuilt; each row on its own; the brief done cue, then nothing; a failed Refine keeps the row marked failed (red) with the reason on the status line, no toast '+
           JSON.stringify({pending,rebuilt,two,done,cleared,failed}),pending&&rebuilt&&two&&done&&cleared&&failed);
       }catch(e){record('desktop: the pending outline on conversation rows: '+(e.message || e),false);}
       finally{dw.opcRefineCore=realCore;dw.localStorage.removeItem('refine_anthropic_api_key');if(deditor())dw.opcNoteEditor.close();}

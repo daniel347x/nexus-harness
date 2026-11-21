@@ -180,8 +180,8 @@
     check('hold/context-menu reads whole message over the pane',he('item-stars').querySelector('.opc-stars-reader')&&shown(panel));
     hd.dispatchEvent(new hw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await frames();check('Escape returns from whole reader to pane',he('item-stars').hidden&&shown(panel));
     const beforeAll=inert.posts.length;he('history-rounds-seen').click();await until(()=>inert.posts.length>beforeAll&&api.state.rounds.total===0,'mark all');
-    check('Mark all read leaves pane open and offers existing Undo',shown(panel)&&!!hd.querySelector('.rounds-toast-undo'));
-    hd.querySelector('.rounds-toast-undo').click();await until(()=>api.state.rounds.total===59,'Undo');check('Undo restores prior read values',shown(panel)&&api.state.rounds.total===59);
+    check('Mark all read leaves pane open and offers its inline Undo beside the button (no floating toast)',shown(panel)&&!!hd.querySelector('.rounds-undo-row .rounds-undo-act')&&!hd.querySelector('.rounds-toast'));
+    hd.querySelector('.rounds-undo-act').click();await until(()=>api.state.rounds.total===59,'Undo');check('Undo restores prior read values',shown(panel)&&api.state.rounds.total===59);
     // Clear unread state explicitly, then K3/K4 use the conversation reading place rather than ↩ as a landing rule.
     await hw.opcMarks.kind('round-reads').setMany(Object.fromEntries(C.E.filter(e=>e.kind==='assistant'&&e.star).map(e=>[e.star.key,true])));await frames();
     li(55).querySelector('.round-jump').click();await frames();list.scrollTop=0;pill.click();await frames();check('K4 nothing unread re-places by readingPlace, not newest or ↩ policy',nearTop(li(55)));

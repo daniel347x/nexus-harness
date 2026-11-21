@@ -206,10 +206,10 @@
         if(phase==='held ACK')reader.plan({id:'cv06-'+device,lane:'ack',path:'/api/marks/round-reads',hold:true});
         const start=posts().length;await tapMark();await until(()=>posts().length===start+1,'CV-06 accepted POST');
         check(device+' CV-06 '+phase+': A commits the original known keys before navigation',values()[A.keyOf('Fourth')]?.read===true&&values()[A.keyOf('Fifth')]?.read===true&&posts().at(-1).body.session===A.session);
-        if(phase==='acknowledged Undo')await until(()=>d.querySelector('.rounds-toast'),'CV-06 toast offered in A');
+        if(phase==='acknowledged Undo')await until(()=>d.querySelector('.rounds-undo-row'),'CV-06 Undo offered in A');
         await openB();const before=paint();if(phase==='held ACK'){reader.release('cv06-'+device);await sleep(80);}
-        const toast=d.querySelector('.rounds-toast');record(device+' CV-06 '+phase+': accepted A completion offers Undo from B',toast?.textContent==='Marked 2 readUndo');
-        const undoStart=posts().length;if(toast){toast.querySelector('.rounds-toast-undo').click();await sleep(80);}
+        const toast=d.querySelector('.rounds-undo-row');record(device+' CV-06 '+phase+': accepted A completion offers its inline Undo from B',toast?.textContent==='Marked 2 readUndo');
+        const undoStart=posts().length;if(toast){toast.querySelector('.rounds-undo-act').click();await sleep(80);}
         record(device+' CV-06 '+phase+': Undo from B restores A false and absence, preserving explicit true',
           values()[A.keyOf('Fourth')]?.read===false&&!Object.hasOwn(values(),A.keyOf('Fifth'))&&values()[A.keyOf('Opening')]?.read===true);
         record(device+' CV-06 '+phase+': one captured A Undo, zero B writes',posts().length===undoStart+1&&posts().at(-1).body.session===A.session&&

@@ -105,6 +105,10 @@ function status(msg, kind = '', subject = null, quiet = false) {
 }
 // `keep` leaves the line tied to its subject when the evidence is partial (accepted, not yet acknowledged).
 function resolveStatus(subject, msg, kind = 'ok', keep = false, quiet = false) { if (subject && statusSubject === subject) status(msg, kind, keep ? subject : null, quiet); }
+// Shared-module failures land on the page's own status surface (Dan, 2026-11-21: no floating toast anywhere): a marks
+// write failure or the marks-unavailable condition here; note-editor's background RA&S outcomes configure themselves.
+globalThis.opcMarksNote = (text, error) => status(text, error ? 'err' : '');
+if (globalThis.opcNoteEditor?.configure) globalThis.opcNoteEditor.configure({ notify: (text, error) => status(text, error ? 'err' : '') });
 function kb(bytes) { return (bytes / 1024).toFixed(1) + ' KB'; }
 function utf8len(s) { return new TextEncoder().encode(s).length; }
 function utf8Tail(s, maxBytes) {

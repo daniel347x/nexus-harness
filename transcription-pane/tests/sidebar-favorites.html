@@ -169,7 +169,7 @@
       // The Edit Note window: the note's ✎ and ⋯ → 📝 Edit note open it, on the desktop in the editor page itself, on the
       // phone in the page around the Programs frame (here, this test page, standing in for /m) over its whole screen.
       const pencil=()=>freeNote()?.querySelector('.session-note-pencil'),host=mobile?document:d,hostWin=mobile?window:w,editorEl=()=>host.querySelector('body > .opc-note-editor');
-      if(mobile){opcNoteEditor.configure({sheet:true});document.documentElement.style.setProperty('--m-viewport-top','12px');document.documentElement.style.setProperty('--m-viewport-height','480px');}
+      const mobileSaid=[];if(mobile){opcNoteEditor.configure({sheet:true,notify:(text,error)=>mobileSaid.push({text,error})});document.documentElement.style.setProperty('--m-viewport-top','12px');document.documentElement.style.setProperty('--m-viewport-height','480px');}
       check(prefix+': the note carries its ✎, outside the tap target, and the note\'s text still reads exactly (the ✎ is drawn, not text)',
         !!pencil()&&!freeOpen().contains(pencil())&&freeNote().textContent===noteText&&w.getComputedStyle(pencil(),'::before').content==='"✎"');
       freeItem().querySelector('.sidebar-menu-toggle').click();await sleep(10);
@@ -231,10 +231,11 @@
           await sleep(1700);check(prefix+': …then nothing',mark()===''&&style()==='none'&&freeNote()?.textContent==='A first session note.');
           pencil().click();await sleep(10);ras('um a failing session note');await wait(()=>held.length===2);
           const outlined=mark()==='pending'&&freeNote()?.textContent==='A first session note.';held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));
-          await wait(()=>host.querySelector('.opc-note-toast[data-error="true"]'));
-          const toast=host.querySelector('.opc-note-toast[data-error="true"]');
-          check(prefix+': a failed Refine clears the outline, the note as it was, its red notice kept',outlined&&mark()===''&&freeNote()?.textContent==='A first session note.'&&!!toast?.querySelector('.opc-note-toast-open'));
-          toast.querySelector('.opc-note-toast-dismiss').click();
+          // Dan, 2026-11-21: no floating toast — the row keeps a red failed outline and the reason is on the host's line.
+          await wait(()=>mark()==='failed');
+          const line=mobile?null:hostWin.document.getElementById('sessions-notice');
+          const saidIt=mobile?mobileSaid.some(x=>/HTTP 529/.test(x.text)):/HTTP 529/.test(line?.textContent||'');
+          check(prefix+': a failed Refine keeps the row marked failed (red), the note as it was, the reason on the host status line',outlined&&mark()==='failed'&&freeNote()?.textContent==='A first session note.'&&!host.querySelector('.opc-note-toast')&&saidIt);
         }finally{hostWin.opcRefineCore=realCore;keys.setItem('refine_anthropic_api_key','');}
       }
       // A read sent while a save is still on its way (the server reads the store before it applies the save) and answered

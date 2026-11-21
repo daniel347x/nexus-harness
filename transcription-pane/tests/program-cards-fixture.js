@@ -168,8 +168,11 @@
     api.openProgramCards('CARD01');await until(()=>api.state.cards.byCore.get('CARD01')?.starred===false,'unstarred single card');
     press(action('CARD01','keep'));await until(()=>!api.state.cards.pending.size,'unstarred Keep');
     check('an unstarred card stays readable and Keep never invents a star',!fx.pins['program:CARD01']&&card('CARD01').textContent.includes('Not starred'));
-    api.closeProgramCards();check('Undo survives closing the popup',!!d.querySelector('.program-card-undo-button'));
-    press(d.querySelector('.program-card-undo-button'));await until(()=>!!fx.pins['program:CARD01']&&!api.state.cards.pending.size,'closed-popup Undo');
+    // Dan, 2026-11-21: the Undo is one inline row in the Cards overlay's top, no bottom toast; closing the overlay
+    // keeps the undo itself, and reopening shows the row again.
+    api.closeProgramCards();check('the Undo survives closing the popup in state (its row lives in the overlay)',api.state.cards.undo.length>0&&!d.querySelector('#program-card-undo')&&!d.querySelector('#program-toasts'));
+    api.openProgramCards('CARD01');await sleep(20);check('reopening the overlay shows the Undo row again',!!d.querySelector('.program-card-undo-button'));
+    press(d.querySelector('.program-card-undo-button'));await until(()=>!!fx.pins['program:CARD01']&&!api.state.cards.pending.size,'reopened-overlay Undo');
     api.openProgramCards('CARD01');await sleep(20);fx.failWrite=true;press(action('CARD01','keep'));await until(()=>!api.state.cards.pending.size,'failed Keep');
     check('failed action leaves the card visible and buttons available',!!card('CARD01')&&!action('CARD01','keep').disabled&&!action('CARD01','clear').disabled);fx.failWrite=false;
     if(!phone){overlay().click();check('a desktop click outside closes the pop-over',!overlay());}else{api.closeProgramCards();check('closing the phone sheet restores its parent hook',fx.max.at(-1)===false);}
@@ -184,8 +187,9 @@
     // What a ⋯ item visibly says: its own text, then the menu's ::after (its data-menu-label).
     const seen=n=>n?[n.textContent,w.getComputedStyle(n,'::after').content.replace(/^"(.*)"$/u,'$1')].filter(s=>s && s!=='none' && s!=='normal').join(' '):null;
     const rowLine=core=>head(core)?.parentElement.querySelector(':scope > .program-seal-line'),cardLine=core=>card(core)?.querySelector('.program-seal-line');
-    // No seal ever toasts (Dan, 2026-11-18): anything in the bottom stack but the card Undo would be one.
-    const toasts=()=>[...d.querySelectorAll('#program-toasts > :not(.program-card-undo), .program-seal-toast')];
+    // No seal ever toasts (Dan, 2026-11-18), and no bottom stack exists any more (Dan, 2026-11-21): any toast-shaped
+    // node at all — seal or card — is a failure.
+    const toasts=()=>[...d.querySelectorAll('.program-seal-toast, #program-toasts > *, .program-card-undo:not(button), .rounds-toast, .opc-star-note')];
     // A program whose seal cleared its ★ leaves the ★ list; its row, and ⋯ Unseal, are under Show → 🔒 Sealed.
     const sealedView=async on=>{const show=d.getElementById('sessions-role');if(on)sealedView.was=show.value;show.value=on?'seal:sealed':sealedView.was;
       show.dispatchEvent(new w.Event('change'));await until(()=>!api.state.seals.scanBusy,'scan read');api.inventory(true);await sleep(phone?300:20);};

@@ -65,6 +65,8 @@
     w.opcItemStars.openList({host,overlay:d.getElementById('overlay'),scope:'all',here:()=>({session:'opencode:ses_256',program:'ABC123',title:'Manager-Session-256'})});
     await sleep(15);
     const api=w.opcItemStars,rows=()=>[...host.querySelectorAll('.opc-stars-item')],ids=()=>rows().map(n=>n.dataset.key.split('@')[1]);
+    // Dan, 2026-11-21: no floating star toast — the host's notifier gets a failure; success is silent (the ☆ is the feedback).
+    const said=[];api.setNotifier((text,error)=>said.push({text,error}));
     const item=id=>rows().find(n=>n.dataset.key===key(id)),sort=host.querySelector('.opc-stars-sort');
     const choose=value=>{if(sort){sort.value=value;sort.dispatchEvent(new w.Event('change'));}};
     return {w,d,host,state,api,rows,ids,item,sort,choose,phone};
@@ -119,7 +121,7 @@
       check(p+'combined action cancel: exactly one confirmation and no write',state.prompts.length===questions+1&&state.posts.length===posts&&api.isStarred(key('early'))&&api.noteOf(key('early'))==='Work through this');
       state.accept=true;state.fail=true;posts=state.posts.length;questions=state.prompts.length;
       await chooseTop('early','.opc-stars-menu-both');
-      check(p+'combined failure restores both projections and says not confirmed',state.prompts.length===questions+1&&state.posts.length===posts+1&&api.isStarred(key('early'))&&api.noteOf(key('early'))==='Work through this'&&d.querySelector('.opc-star-note[data-error="true"]')?.textContent.includes('not confirmed'));
+      check(p+'combined failure restores both projections and says not confirmed on the host status line (no toast)',state.prompts.length===questions+1&&state.posts.length===posts+1&&api.isStarred(key('early'))&&api.noteOf(key('early'))==='Work through this'&&said.some(x=>x.error&&x.text.includes('not confirmed'))&&!d.querySelector('.opc-star-note'));
       state.fail=false;
       // Earlier saves and the combined action share the existing per-key queue; no two-request partial result.
       const hold={};state.held=hold;const saving=api.saveNote(key('early'),'An earlier queued save');await sleep(5);

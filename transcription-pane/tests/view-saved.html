@@ -268,6 +268,12 @@
     act(cardOf(P,A),'star').click();
     await until(()=>!fx.saved.entries[VA]&&!cardOf(P,A),'unstarred');
     check('★ on a saved card unstars it at once: gone from the list and the server, with Unstarred · Undo above the list',!g('roots-undo').hidden&&g('roots-undo').textContent.includes('Unstarred: [ap:ROOTAA]'));
+    // Dan, 2026-11-21 (regression): the saved-view unstar creates no floating overlay anywhere (the Undo line is
+    // in-flow inside the panel), and the page's view-switching controls stay hit-testable through it.
+    const overlayNodes=()=>[...P.d.querySelectorAll('.opc-star-note,.rounds-toast,.opc-note-toast,.program-toasts,.opc-marks-quiet,.opc-marks-note')];
+    const viewControlsHit=()=>[...P.d.querySelectorAll('button')].filter(b=>b.closest('#g-head,#g-roots,#roots-panel,#g-menu-host')).every(b=>{const r=b.getBoundingClientRect();
+      return r.width===0||b.contains(P.d.elementFromPoint(r.x+r.width/2,r.y+r.height/2));});
+    check('saved-view unstar/star raises no floating overlay and the panel\'s controls stay hit-testable',overlayNodes().length===0&&viewControlsHit()&&P.d.defaultView.getComputedStyle(g('roots-undo')).position!=='fixed');
     g('roots-undo').querySelector('button').click();
     await until(()=>fx.saved.entries[VA]&&cardOf(P,A),'undone');
     check('Undo writes it back whole: its trail, cursor, note and times; the Undo line goes',same(fx.saved.entries[VA],before)&&g('roots-undo').hidden);

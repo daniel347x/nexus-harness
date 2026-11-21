@@ -286,10 +286,7 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 .opc-item-note-edit::before { content: '✎'; }
 .m-note { margin: 2px 0 3px; }
 .m-tool > summary > .m-tool-note { grid-column: 1 / -1; margin-top: 3px; }
-/* The module's short note (Starred · saved, or why not), over the top of the screen; never under a finger. */
-.opc-star-note { position: fixed; z-index: 60; left: 50%; top: calc(var(--m-viewport-top, 0px) + 54px); transform: translateX(-50%); max-width: 92vw;
-  padding: 7px 14px; border: 1px solid #91baff; border-radius: 999px; background: #283d5b; color: #fff; font-size: 14px; pointer-events: none; box-shadow: 0 2px 10px rgba(0,0,0,.45); }
-.opc-star-note[data-error="true"] { border-color: #ff8080; background: #4a1c1c; color: #ffd6d0; }
+/* The ☆ module reports failures to the host's status line (Dan, 2026-11-21); no star toast exists any more. */
 
 /* Message Markdown: the desktop's prose rules at phone size; tool Markdown blocks share them */
 .m-prose { min-width: 0; margin-top: 2px; font-size: 15.5px; white-space: normal; }
@@ -768,11 +765,9 @@ body.m-tune-open { overflow: hidden; }
 .m-rounds-foot { flex: none; display: flex; gap: 8px; }
 .m-rounds-foot button { flex: 1 1 0; min-width: 0; height: 46px; font-size: 15.5px; font-weight: 650; border-radius: 12px; }
 .m-rounds-foot button[hidden] { display: none; }
-/* Mark all read's Undo (seen-latest.js undoToast), about 10 s, under the top of the visible screen, thumb-sized. */
-.rounds-toast { position: fixed; z-index: 61; left: 50%; top: calc(var(--m-viewport-top, 0px) + 54px); transform: translateX(-50%); max-width: 92vw;
-  display: flex; align-items: center; gap: 12px; padding: 4px 4px 4px 14px; border: 1px solid #3a4558; border-radius: 12px; background: #1b212c;
-  color: #e8ecf3; font-size: 15px; box-shadow: 0 6px 18px rgba(0,0,0,.5); }
-.rounds-toast-undo { min-width: 76px; height: 44px; font-size: 15.5px; font-weight: 650; border-radius: 10px; border-color: #91baff; background: #283d5b; }
+/* Mark all read's Undo (seen-latest.js armUndoRow): an inline control beside the button in the sheet's own foot, about 10 s; the sheet stays open for it. */
+.m-rounds-foot .rounds-undo-row { flex: none; display: inline-flex; align-items: center; gap: 10px; padding: 3px 6px 3px 14px; border: 1px solid #3a4558; border-radius: 12px; background: #1b212c; color: #e8ecf3; font-size: 15px; }
+.m-rounds-foot .rounds-undo-row button { flex: none; min-width: 76px; height: 38px; font-size: 15.5px; font-weight: 650; border-radius: 10px; border-color: #91baff; background: #283d5b; }
 #m-rounds-latest { border-color: #91baff; background: #283d5b; }
 /* A turn jumped to (phoneShowTurn: the rounds sheet, View's conversation-turn root, the ★ list): a short flash that keeps the
    row's own colour. A role row brightens in its own hue (more of the same colour: an answer stays red, Dan's message green)

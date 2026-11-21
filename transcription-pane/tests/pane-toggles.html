@@ -325,8 +325,8 @@
     // A failed Show with Programs hidden is still said, where it is seen.
     inert.gone.add(starKey(6));
     entry(6).querySelector('.opc-stars-head').click();await until(()=>entry(6)?.querySelector('.opc-stars-show'),'the entry that is gone');
-    entry(6).querySelector('.opc-stars-show').click();await until(()=>/not in this conversation any more/.test(hd.querySelector('.opc-star-note')?.textContent||''),'the failed Show\'s note');
-    check('a Show that cannot land says so in the page\'s toast, with Programs hidden',!hd.querySelector('.opc-star-note').hidden&&hd.querySelector('.opc-star-note').dataset.error==='true'&&!shown(he('sessions-notice')));
+    entry(6).querySelector('.opc-stars-show').click();await until(()=>/not in this conversation any more/.test(he('sessions-notice')?.textContent||''),'the failed Show\'s line');
+    check('a Show that cannot land says so on the frame\'s own line under the list (no floating toast; Dan, 2026-11-21), with Programs hidden',shown(he('sessions-notice'))&&!hd.querySelector('.opc-star-note'));
     inert.gone.clear();
 
     // The large reader sits over the whole sessions page, not squeezed into the column.

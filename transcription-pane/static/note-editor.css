@@ -164,23 +164,18 @@ body.opc-note-open { overflow: hidden; }
 /* A ★ entry's ↩, lit while that turn has a reply waiting. */
 .opc-stars-reply[data-waiting="true"] { color: #ffd75e; }
 
-/* A note over the page from the window's background Refine & Save (note-editor.js notify): at the top of the visible screen
-   (the phone's --m-viewport-top), over an open window too. An error stays until its ×; Open brings that note back. */
-.opc-note-toasts { position: fixed; z-index: 96; top: calc(var(--m-viewport-top, 0px) + max(8px, env(safe-area-inset-top))); left: 50%; transform: translateX(-50%);
-  width: min(560px, calc(100% - 16px)); display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
-.opc-note-toast { pointer-events: auto; display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--line-strong, #627083); border-radius: 8px;
-  background: #1b2230; color: #e4e8ef; font: 14px/1.4 system-ui, -apple-system, sans-serif; box-shadow: 0 8px 30px #000a; }
-.opc-note-toast[data-error="true"] { border-color: #b4574f; background: #3a1d1d; color: #ffd9d4; }
-.opc-note-toast-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.opc-note-toast button { flex: none; min-height: 30px; padding: 3px 10px; border: 1px solid var(--control-border, #59667d); border-radius: 6px; background: var(--control, #202837);
-  color: inherit; font: inherit; cursor: pointer; touch-action: manipulation; }
+/* A run's outcome away from its window (note-editor.js notify) goes to the host page's status line and that note's
+   row mark below (Dan, 2026-11-21): the old floating note toast sat over the header's pane buttons on the desktop
+   and the phone's view row. No toast element exists any more. */
 
 /* A note on its way (note-editor.js status, an RA&S refining and saving it in the background): a quiet dashed blue outline
    on that note's row wherever it is shown (its note line or 📝, its ★ list entry, its session note), painted from that
-   state by each row painter; then, once saved, a brief solid green one. Outline only: nothing moves, and the note's own
+   state by each row painter; then, once saved, a brief solid green one; a failure a red one, kept until the note is
+   opened (its reason went to the host's status line). Outline only: nothing moves, and the note's own
    look, the read dot and the ★ are untouched. */
 [data-note-pending="pending"] { outline: 2px dashed #8fb8ff; outline-offset: 1px; }
 [data-note-pending="done"] { outline: 2px solid #7fd18b; outline-offset: 1px; }
+[data-note-pending="failed"] { outline: 2px solid #e06c60; outline-offset: 1px; }
 /* A session with no note yet: its row's place for the note, dim, saying what is on its way. */
 .opc-note-coming { color: var(--text-dim, #8b93a1); font-style: italic; }
 
