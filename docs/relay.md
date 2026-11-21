@@ -45,6 +45,8 @@ slots before starting, then detaches one owner. Exactly one of `--audit` and
 `--legs` is 1–4. The ordered `--agent` list is only for step-down fallback.
 Step-up legs try their own ordered list of GPT agents; neither they nor
 auditors fall back to the step-down list.
+A ladder name such as `opus55-max` may be used when its exact `quick-` twin is
+registered and agrees with any bare agent's model, effort and backend pin.
 
 Arm `wait` in the background. Exit 2 means re-arm the same command. `seats`
 changes the next start, not a running seat. `cancel` lets a running leg land and

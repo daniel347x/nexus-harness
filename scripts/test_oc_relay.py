@@ -980,6 +980,56 @@ def test_start_validates_hash_piece_run_frontier_agent_and_known_agents(process_
         R.validate_start(start_args("--agent", "unknown-agent"), FakeRuntime())
 
 
+def test_rsm01_start_c1_and_resume_hash_the_exact_export_bytes(process_fixture, monkeypatch, capsys):
+    import oc_common
+
+    runtime = FakeRuntime()
+    handle = "[ap:SPROMP]"
+    note = ("\n\n" + runtime.prompt.replace("the API", "the café API") + "\n \t").replace("\n", "\r\n")
+    digest = hashlib.sha256(note.encode("utf-8")).hexdigest()
+    runtime.notes[handle] = note
+    first = R.parse_leg_header(runtime.notes["[ap:FIRSTL]"])["series_leg"]
+    first["standing_prompt"]["sha256"] = digest
+    runtime.notes["[ap:FIRSTL]"] = R.leg_note(first, [])
+    advisory = ""
+
+    class FormattedRead(oc_common.WorkflowyHTTP):
+        def __init__(self):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def call(self, family, verb, params):
+            assert (family, verb, params["max_lines"]) == ("node", "read", 0)
+            key = params["node_handle"]
+            name = runtime.names.get(key, "Fixture node")
+            return f"{advisory}[name: not editable] {name}\n\n{runtime.notes[key]}"
+
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", FormattedRead)
+    runtime.read = R.Runtime().read
+    state = R.validate_start(start_args(), runtime)
+    assert state["standing_prompt"]["sha256"] == digest
+    advisory = "⚠️ Workflowy advisory\n"
+    ctx = landing(prompt_digest=digest)
+    ctx.prompt = R.known(runtime.read(handle)[1])
+    assert R.row_c1(ctx).status == "pass"
+    runtime.notes[handle] += " "
+    ctx.prompt = R.known(runtime.read(handle)[1])
+    assert R.row_c1(ctx).reason == "check_failed: prompt_changed"
+    changed = hashlib.sha256((note + " ").encode("utf-8")).hexdigest()
+    assert R.resume_admission(state, resume_args(), runtime)["digest"] == changed
+    with pytest.raises(R.FormError, match="sha256 differs"):
+        R.validate_start(start_args(), runtime)
+    captured = capsys.readouterr()
+    assert f"Standing prompt sha256: {changed}" in captured.out
+    assert f"First header sha256: {digest}" in captured.out
+    assert advisory in captured.err
+
+
 def test_runtime_delegates_start_and_wait_in_process_and_preserves_the_launch_stamp(monkeypatch):
     import oc_seat
     seen = []
@@ -1509,6 +1559,32 @@ def test_r2_back_once_uses_scoped_wait_and_rewrites_the_same_result(process_fixt
     assert "## Relay · BACK L2" in runtime.notes["[ap:FIRSTL]"]
     assert state["legs"][0]["back_counts"] == {"L2": 1}
     assert state["legs"][0]["leg"] == 1 and state["done"] == ["P1", "P2", "P3"]
+
+
+def test_rsm03_back_ignores_facts_telemetry_but_keeps_worker_receipts(process_fixture):
+    runtime = BackRuntime()
+    runtime.landings = [addendum(landing="done", pieces_done=["P1", "P2", "P3"])]
+    native_ledger = runtime.ledger
+
+    def ledger(*args, **kwargs):
+        evidence = native_ledger(*args, **kwargs)
+        evidence.value["refresh"] = {"unchanged_sources": {"receipt:chatgpt-personal-2.json": 1}}
+        if not runtime.back_waits:
+            evidence.value["tools"] = []
+        return evidence
+
+    runtime.ledger = ledger
+    assert R.start(start_args(), runtime=runtime) == 0
+    first, second = R.SeriesStore("[ap:SERIES]").read()["legs"][0]["evaluations"]
+    assert next(row for row in first["checks"] if row["id"] == "C7")["status"] == "back"
+    assert next(row for row in second["checks"] if row["id"] == "C7")["status"] == "pass"
+    assert second["facts"]["receipts"]["status"] == "n/a"
+    note = runtime.notes["[ap:FIRSTL]"]
+    assert note.count("receipt:chatgpt-personal-2.json") == 2
+    receipt = process_fixture / "worker-receipt.json"
+    receipt.write_text(json.dumps({"tree_hash": "tree"}), encoding="utf-8")
+    evidence = R.receipt_evidence(R.known(note + f"\nReceipt file → `{receipt}`\n"), "bash scripts/run_tests.sh")
+    assert (evidence.status, evidence.value) == ("available", ["tree"])
 
 
 @pytest.mark.parametrize("guard", [False, True])
@@ -2755,6 +2831,39 @@ def audit_args(*flags):
     return R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
         "--agent", "cheap-one,cheap-two", "--audit", "[ap:AUDIT]", "--finder-agent", "finder",
         "--adjudicator-agent", "ruler", "--foreground", *flags])
+
+
+def test_rsm02_cli_accepts_exact_quick_twin_and_reports_cast_refusal(resume_store, process_fixture, monkeypatch, capsys):
+    import oc_backend
+    import oc_seat
+
+    agents = process_fixture / "agents" / "agent"
+    agents.mkdir(parents=True)
+    for name, level in (("opus55-max", "max"), ("quick-opus55-max", "max"),
+                        ("opus55-other", "max"), ("quick-opus55-other", "xhigh")):
+        (agents / f"{name}.md").write_text(
+            f"---\nmodel: anthropic/claude-opus-5-5#{level}\nbackend: claude-code\n---\n", encoding="utf-8")
+    monkeypatch.setattr(oc_backend, "AGENT_DIR", agents)
+    monkeypatch.setattr(oc_seat, "REPO", process_fixture)
+    monkeypatch.setenv("OC_CLAUDE_BACKEND", "claude")
+    monkeypatch.setattr(oc_seat, "compose_quick_prompt", lambda agent: None)
+    monkeypatch.setattr(oc_seat.oc_claude, "connect", lambda: None)
+    monkeypatch.setattr(oc_backend, "quota_guard", lambda *args, **kwargs: None)
+    runtime = AuditRuntime()
+    validate = R.Runtime().validate_agent
+    runtime.validate_agent = lambda agent: validate(agent) if agent not in {"cheap", "finder"} else None
+    monkeypatch.setattr(R, "Runtime", lambda: runtime)
+    options = ["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]", "--agent", "cheap",
+               "--audit", "[ap:AUDIT]", "--finder-agent", "finder", "--adjudicator-agent"]
+    assert R.main([*options, "opus55-other"]) == 1
+    assert not resume_store.path.exists()
+    error = capsys.readouterr().err
+    assert "opus55-other" in error and "require a quick-* agent" in error
+    assert R.main([*options, "opus55-max"]) == 0
+    assert resume_store.read()["cast"]["adjudicator"] == "quick-opus55-max"
+    for command in ("seats", "resume"):
+        assert R.main([command, "--series", "[ap:SERIES]", "--adjudicator-agent", "opus55-max"]) == 0
+        assert resume_store.read()["cast"]["adjudicator"] == "quick-opus55-max"
 
 
 def test_r3_audit_replaces_only_all_three_tokens_then_finder_and_adjudicator_without_socket_landed(process_fixture, monkeypatch):

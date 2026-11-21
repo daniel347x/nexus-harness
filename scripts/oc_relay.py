@@ -1562,7 +1562,16 @@ class Runtime:
     async def _read(self, handle):
         from oc_common import WorkflowyHTTP
         async with WorkflowyHTTP() as wf:
-            return await wf.read_note(handle)
+            name, note = await wf.read_note(handle)
+        if name.startswith("[name: not editable] "):
+            # read_note consumes the banner line but not its blank separator.
+            # The rest is the same decoded text as node.read's exact export.
+            return name, note.removeprefix("\n")
+        # A system advisory can precede the banner. Report it separately.
+        if banner := re.search(r"(?m)^(\[name: not editable\] .*)\n\n", note):
+            print((name + "\n" + note[:banner.start()]).rstrip("\n"), file=sys.stderr)
+            return banner[1], note[banner.end():]
+        return name, note
 
     def read(self, handle) -> tuple[str, str]:
         return asyncio.run(self._read(handle))
@@ -1958,10 +1967,25 @@ def claude_first_error(result: dict | None, messages: list[dict]) -> Evidence:
     return Evidence("available", True, f"{result['category']}: {result.get('terminal_reason') or result.get('subtype')}")
 
 
+def quick_cast_agent(agent: str | None) -> str | None:
+    """Use an exact quick twin without changing a registered rung's model or backend pin."""
+    from oc_backend import AGENT_DIR, agent_front_matter
+    if agent is None or agent.startswith("quick-") or not re.fullmatch(r"[A-Za-z0-9-]+", agent):
+        return agent
+    quick = f"quick-{agent}"
+    if not (AGENT_DIR / f"{quick}.md").is_file():
+        return agent
+    if (AGENT_DIR / f"{agent}.md").is_file():
+        rung = agent_front_matter(agent)
+        if not rung["model"] or rung != agent_front_matter(quick):
+            return agent
+    return quick
+
+
 def agent_list(value: str, flag="--agent") -> list[str]:
     agents = [entry.strip() for entry in value.split(",") if entry.strip()]
     require(bool(agents), f"{flag} must name an ordered list")
-    return agents
+    return [quick_cast_agent(agent) for agent in agents]
 
 
 def step_up_agents(value: str | None) -> list[str]:
@@ -1970,13 +1994,20 @@ def step_up_agents(value: str | None) -> list[str]:
 
 def cast_from_args(args) -> dict:
     return {"step_down": agent_list(args.agent), "step_up": step_up_agents(args.step_up_agent),
-            "implementer": args.implementer_agent, "finder": args.finder_agent, "adjudicator": args.adjudicator_agent}
+            "implementer": quick_cast_agent(args.implementer_agent), "finder": quick_cast_agent(args.finder_agent),
+            "adjudicator": quick_cast_agent(args.adjudicator_agent)}
 
 
 def validate_cast(cast: dict, runtime: Runtime) -> None:
+    from oc_backend import SeatError
     singles = [cast[key] for key in ("implementer", "finder", "adjudicator") if cast[key] is not None]
     for agent in dict.fromkeys(cast["step_down"] + cast["step_up"] + singles):
-        runtime.validate_agent(agent)
+        try:
+            runtime.validate_agent(agent)
+        except (SystemExit, SeatError) as exc:
+            detail = str(exc) if isinstance(exc, SeatError) or isinstance(exc.code, str) else (
+                f"quick-seat validation exited with code {exc.code}")
+            raise FormError(f"Relay cast refused {agent!r}: {detail}; use a registered quick-* agent") from None
 
 
 def validate_start(args, runtime: Runtime) -> dict:
@@ -2010,8 +2041,9 @@ def validate_start(args, runtime: Runtime) -> dict:
                     f"{pid}: check: after needs a dependant in this series")
     standing_lines(prompt)
     digest = prompt_sha256(prompt)
-    if digest != h["standing_prompt"]["sha256"]:
-        print(f"Standing prompt sha256: {digest}", flush=True)
+    expected = h["standing_prompt"]["sha256"]
+    if digest != expected:
+        print(f"Standing prompt sha256: {digest}\nFirst header sha256: {expected}", flush=True)
         raise FormError("The first header's standing prompt sha256 differs")
     selected = next_seat(pieces, set())
     require(h["pieces"] == selected["pieces"] and h["role"] == selected["role"],
@@ -2072,7 +2104,13 @@ def validate_start(args, runtime: Runtime) -> dict:
 def receipt_evidence(note: Evidence, runner: str) -> Evidence:
     if note.status != "available":
         return Evidence("unknown", detail="The socket's receipt citations could not be read")
-    paths = re.findall(r"(?im)^\s*(?:[-*]\s*)?receipt(?: file)?\s*[:→]\s*[`'\"]?([^`'\"\n]+\.json)", note.value)
+    # Earlier evaluations can contain receipt-like telemetry keys. Exclude
+    # only the relay's complete facts fences, not the worker's receipt lines.
+    lines = note.value.splitlines(keepends=True)
+    for fence in reversed(yaml_fences(note.value)):
+        if fence.body.partition("\n")[0].rstrip() == "facts:":
+            lines[fence.start:fence.end + 1] = ["\n"]
+    paths = re.findall(r"(?im)^\s*(?:[-*]\s*)?receipt(?: file)?\s*[:→]\s*[`'\"]?([^`'\"\n]+\.json)", "".join(lines))
     if not paths:
         return Evidence("n/a", detail="The companion runner writes no tree receipt") if "scripts/run_tests.sh" in runner else Evidence(
             "unknown", detail="No tree receipt can be read for the configured runner")
@@ -3181,7 +3219,7 @@ def apply_seats(state: dict, args) -> None:
                       ("adjudicator_agent", "adjudicator")):
         value = getattr(args, flag, None)
         if value is not None:
-            state["cast"][key] = None if value == "none" else value
+            state["cast"][key] = None if value == "none" else quick_cast_agent(value)
 
 
 def seats(args, *, runtime: Runtime | None = None) -> int:
