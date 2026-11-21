@@ -2305,8 +2305,8 @@ rest of the pane (`_claude_origin`), so the phone through the Tailscale Serve or
 loopback behave the same, and no login-folder path or secret ever reaches a browser. The phases are also
 dispatched as a `oc-account-switch` document event for a page that wants to refresh its Claude rows.
 
-`GET /api/usage?account=‹label›[&refresh=1]` reads any enrolled label's own native login without selecting
-it or reading/renewing GPT credentials. Only the account panel's deliberate **Refresh** adds `&renew=1`:
+`GET /api/usage?account=‹label›[&refresh=1]` reads any enrolled label's own quota without selecting it
+or reading/renewing GPT credentials. Only the account panel's deliberate **Refresh** adds `&renew=1`:
 when the token is expired or within five minutes of expiry, `oc_usage.py` runs that account's native
 Claude Code `-p /context` with sanitized account-local auth, safe mode, no MCP/tools and no saved session.
 It uses Claude Code's own renewal lock/CAS, not our own credential writer or OAuth POST. This local command
@@ -2323,6 +2323,16 @@ browser preloads every enrolled label without forcing, labels the age and reject
 response. Missing windows/reset times stay unknown; a passed reset does not show an old percentage as
 current. Phone banked Claude resets are explicitly labelled **active account**, independent of the
 quota view toggle.
+
+When the shared usage reader supplies an annual fallback for that label and enrolled revision, desktop
+**Quota & switching** and phone **Context → Claude Max** identify the Claude Code rate-limit frame and its
+actual observation time. A valid frame shows weekly use and reset, and a short window only if supplied.
+After 120 seconds or the window's reset, that figure is unknown. Fable, spend, caps and banked resets
+are monthly details: retained figures are labelled stale with their own observation times, or shown as
+unknown if absent. Native overage is provider state, not a dollar balance. The monthly sign-in warning
+and its private action still apply. This changes neither the default for new work nor the measured
+session context gauge.
+
 `scripts/oc_usage.py` also shares that endpoint snapshot/backoff with CLI readers under an identity-keyed
 interprocess lock (`$XDG_STATE_HOME/opencode-companion/claude-usage/`, default `~/.local/state/…`). Ordinary
 quota TTL is 120 s, banked resets 1 h (their own age is shown); deliberate Refresh / `oc.sh usage --account LABEL --refresh`
@@ -5392,7 +5402,9 @@ stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_
 than a `file://` opaque origin for their direct parent handshake.
 `claude-login-renewal` checks the distinct amber and violet warning palettes, daily annual glow,
 final flashing or still treatment, and named private actions in the actual desktop and phone markup
-(390 and 375 px) with inert transport. Run the focused Node check
+(390 and 375 px) with inert transport. The same fixture checks the named annual quota fallback,
+separate monthly observation times, elapsed and missing evidence, and unchanged warning and Send
+controls. Run the focused Node check
 with `node --test transcription-pane/tests/account-switch.test.cjs`; `test_pane_accounts.py` covers the
 public warning dates, guarded writes and the real annual callable against a synthetic native
 executable. None of these observes an actual phone or provider approval.

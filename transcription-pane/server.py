@@ -340,7 +340,7 @@ _standing = standing_agents.StandingAgents()  # 🎛️ 📥 the Standing agents
 #   id=opc-pane@ReadingCache,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One provider read cache with real provider-plus-pane age and shared retry_at. Ordinary/forced reads retain MIN_GAP; only an explicit Claude renewal check may start sooner, coalescing with an in-flight read. No read or renewal bypasses provider backoff; failures keep historical figures.,
+#   comment=One provider read cache with real age and shared retry_at. Preserve the view of a queued explicit Claude renewal. Bound all ordinary reads by the same minimum gap and backoff while allowing a caller to omit a reading from an older view.,
 # ]
 class ReadingCache:
     FRESH_SECONDS = 120  # an ordinary poll refreshes a reading older than this
@@ -388,16 +388,17 @@ class ReadingCache:
             self.reading, self.observed_at, self.error = reading, self.clock(), None
             self.retry_at = self._retry_time(reading)
 
-    def _body(self, force=False, renew=False):
+    def _body(self, force=False, renew=False, *, refresh=None, visible=None):
+        work = refresh if refresh is not None else self._refresh
         now = self.clock()
         with self.lock:
             age = None if self.observed_at is None else max(0.0, now - self.observed_at)
-            sampled = self._sampled_age(age, self.reading)
+            sampled = self._sampled_age(age, self.reading) if visible is None or visible() else None
             retry_due = self.retry_at is not None and now >= self.retry_at
             due = renew or retry_due or sampled is None or sampled >= (self.FORCE_SECONDS if force else self.FRESH_SECONDS)
             backoff = self.retry_at is not None and now < self.retry_at
             if renew and self.refreshing and not self.renewing and not backoff:
-                self.renew_pending = True  # Dan's click during an ordinary read is not lost or replayed by polling.
+                self.renew_pending = lambda: work(True, renew=True)  # Preserve the click's own view, not the running job's.
             begin = due and not backoff and not self.refreshing and (
                 renew or self.attempted_at is None or now - self.attempted_at >= self.MIN_GAP)
             if begin:
@@ -406,15 +407,17 @@ class ReadingCache:
         if begin:
             # A renewal check must reach the CLI even just after a local expiry failure. The CLI
             # still enforces the real request gap and provider backoff; healthy tokens spawn nothing.
-            self.start(lambda: self._refresh(force, renew=True) if renew else self._refresh(force))
+            self.start(lambda: work(force, renew=True) if renew else work(force))
         with self.lock:
-            age = None if self.observed_at is None else max(0.0, now - self.observed_at)
+            show = visible is None or visible()
+            observed = self.observed_at if show else None
+            age = None if observed is None else max(0.0, now - observed)
             sampled = self._sampled_age(age, self.reading)
             waiting = self.retry_at is not None and now < self.retry_at
-            return {"now": now, "ageSeconds": sampled, "observedAt": self.observed_at,
+            return {"now": now, "ageSeconds": sampled, "observedAt": observed,
                     "error": self.error, "refreshing": self.refreshing,
                     "retryAt": self.retry_at if waiting else None,
-                    "reading": copy.deepcopy(self.reading)}
+                    "reading": copy.deepcopy(self.reading) if show else None}
 
 
 def _usage_script(*args, timeout=ReadingCache.TIMEOUT):
@@ -521,95 +524,270 @@ class ChatGptUsage(ReadingCache):
 #   id=opc-pane@AccountUsage,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One Claude login's shared active/named reading: passive force uses --refresh-only, explicit renew alone uses native --refresh without selection/GPT. A deliberate click survives an ordinary in-flight read but not backoff. Foreign answers never publish; needs-login failure retains this account's historical windows and true age even when native auth disappears.,
+#   comment=One Claude label's shared meter cache: verify stored identity or the public annual revision around the existing CLI read. Bind selector reads to their original epoch and keep annual and monthly clocks distinct. Explicit renew still uses the named monthly route and honors backoff.,
 # ]
 class AccountUsage(ReadingCache):
-    def __init__(self, run=None, account_reader=None, view_account=None, clock=time.time, start=None):
+    ANNUAL_SOURCE = 'native rate-limit frame · Claude Code annual OAuth'
+    MONTHLY_SOURCE = 'api/oauth/usage · Claude Code login'
+    ANNUAL_MODE = 'annual_oauth'
+
+    def __init__(self, run=None, account_reader=None, view_account=None, clock=time.time, start=None, *,
+                 selector_reader=None, annual_reader=None):
         super().__init__(clock=clock, start=start)
         self.run, self.account_reader, self.view_account = run, account_reader, view_account
-        self.account_key, self.frame = None, None
+        self.selector_reader, self.annual_reader = selector_reader, annual_reader
+        self.account_key, self.selection_key = None, None
 
-    def _key(self, selected):
-        # A named label is bound to its native login; the selected login also follows the switch epoch.
-        return (selected.get('identity'), None if self.view_account else selected.get('epoch'))
+    def _key(self, selected, revision=None):
+        label = self.view_account or selected.get('label')
+        return (label, self.ANNUAL_MODE, revision) if revision else (label, 'stored_oauth', selected.get('identity'))
+
+    @staticmethod
+    def selector_key(selected):
+        # Legacy integrations can lack a public label; in that case the monthly identity still binds.
+        label = selected.get('label')
+        return label, selected.get('epoch'), None if label else selected.get('identity')
+
+    def _clear(self):
+        """Under the cache lock; the existing minimum attempt gap still applies."""
+        self.reading, self.observed_at, self.error, self.retry_at = None, None, None, None
+        self.account_key, self.selection_key = None, None
 
     def check_selected(self, selected):
-        """Drop a cached reading whose login no longer matches; never asks native auth."""
-        selected = selected if isinstance(selected, dict) else {}
+        """Invalidate a changed monthly identity from the existing selector projection."""
         if self.view_account is not None and selected.get('label') != self.view_account:
-            return  # the selector moved elsewhere; this cache's own refresh checks its label's login
-        key = self._key(selected)
+            return
         with self.lock:
-            if self.account_key != key:
-                self.reading, self.observed_at, self.error, self.retry_at = None, None, None, None
-                self.frame = None
-                self.account_key = key
+            if self.account_key and self.account_key[1] == 'stored_oauth' and self.account_key != self._key(selected):
+                self._clear()
 
-    def _refresh(self, force=False, renew=False):
+    def _revision(self, label):
+        if self.annual_reader is None or not claude_accounts.valid_label(label):
+            return None
         try:
-            selected = self.account_reader()
-            key = self._key(selected)
-            if self.view_account:
-                with self.lock:
-                    if self.account_key != key:
-                        self.reading, self.observed_at, self.error, self.retry_at, self.frame = None, None, None, None, None
-                        self.account_key = key
+            return self.annual_reader(label)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None  # Unavailable public evidence is not an annual binding.
+
+    @staticmethod
+    def _number(value, low=0, high=math.inf):
+        return value if type(value) in (int, float) and low <= value <= high and math.isfinite(value) else None
+
+    # @beacon[
+    #   id=opc-pane@AccountUsage._annual_projection,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Project the shared CLI's verified annual meter into browser facts without host witnesses or private identity. Keep native overage weekly usage and monthly detail clocks separate.,
+    # ]
+    @classmethod
+    def _annual_projection(cls, raw, marker, binding):
+        """The CLI already matched the frame. Keep only meter facts, not host witnesses or paths."""
+        number = cls._number
+
+        def clock(value, prefix=''):
+            return {prefix + key: number(value.get(prefix + key)) for key in ('observed_at', 'age_seconds')}
+
+        def window(value, name):
+            reset = value.get('resets_at')
+            if isinstance(reset, str) and value['kind'] == 'weekly_scoped':
+                try:
+                    date = datetime.datetime.fromisoformat(reset.replace('Z', '+00:00'))
+                    reset = date.timestamp() if date.tzinfo else None
+                except (ValueError, OverflowError, OSError):
+                    reset = None
+            return {'label': name, 'kind': value['kind'], 'percent': number(value.get('percent'), 0, 100),
+                    'resets_at': number(reset),
+                    **{k: number(value.get(k), 0, 100) for k in ('allowance_percent_of_weekly', 'used_percent_of_weekly')
+                       if k in value and value['kind'] == 'weekly_scoped'}}
+
+        native = raw.get('native_quota') or {}
+        overage = raw.get('native_overage') or {}
+        month = raw.get('monthly') or {}
+        monthly_marker = month.get('account')
+        if (month.get('source') != cls.MONTHLY_SOURCE
+                or (monthly_marker is not None and (not isinstance(monthly_marker, dict)
+                    or monthly_marker.get('label') != marker['label']
+                    or (marker.get('identity') is not None and monthly_marker.get('identity') not in
+                        (None, marker['identity']))))):
+            month = {}
+        retained = month.get('status') == 'stale' and month.get('stale') is True
+        fable = [window(w, 'Fable weekly') for w in month.get('windows') or [] if isinstance(w, dict)
+                 and w.get('kind') == 'weekly_scoped' and str(w.get('label')).lower() == 'fable weekly']
+        extra = month.get('extra_usage') or {}
+        currency, places = extra.get('currency'), extra.get('decimal_places')
+        money = {'currency': currency if isinstance(currency, str) and re.fullmatch(r'[A-Z]{3}', currency) else None,
+                 'decimal_places': places if type(places) is int and 0 <= places <= 6 else None,
+                 **{key: number(extra.get(key)) for key in ('used_credits', 'monthly_limit')}}
+        credits = month.get('reset_credits')
+        if isinstance(credits, list):
+            # These are public reset allotments, not OAuth grants. No provider text enters the pane.
+            credits = [{**{k: number(c.get(k)) for k in ('count', 'expires_at', 'granted_at')},
+                        'clears': [k for k in c.get('clears') or [] if k in ('seven_day', 'five_hour')],
+                        **{k: c[k] for k in ('paused', 'usable_now') if type(c.get(k)) is bool}}
+                       for c in credits if isinstance(c, dict)]
+            if any(type(c['count']) is not int or c['count'] <= 0 for c in credits) or len(credits) != len(month['reset_credits']):
+                credits = None
+        else:
+            credits = None
+        kinds = {'seven_day': 'weekly', 'five_hour': 'five-hour'}
+        state = overage.get('state')
+        return {'ok': raw['ok'], 'source': cls.ANNUAL_SOURCE, **clock(raw), 'stale': raw.get('stale') is True,
+                'credential_binding': binding, 'needs_login': raw.get('needs_login') is True,
+                'login': claude_accounts.public_login(raw.get('login'), marker['label']),
+                'windows': [window(w, kinds[w['kind']]) for w in raw.get('windows') or []
+                            if isinstance(w, dict) and w.get('kind') in kinds],
+                'native_quota': {**clock(native), 'stale': native.get('stale') is True},
+                'native_overage': {**clock(overage), 'stale': overage.get('stale') is True,
+                                   'state': state if state in ('allowed', 'rejected') else 'unknown',
+                                   'overageResetsAt': number(overage.get('overageResetsAt')),
+                                   'reset_passed': overage.get('reset_passed') is True},
+                'monthly': {'source': cls.MONTHLY_SOURCE, 'status': 'stale' if retained else 'unknown',
+                            'stale': retained, **clock(month), **clock(month, 'reset_credits_'),
+                            'windows': fable if retained else [], 'extra_usage': money if retained else None,
+                            'reset_credits': credits if retained else None, 'reset_credits_stale': retained and credits is not None},
+                'extra_usage': None, 'reset_credits': None}
+
+    @classmethod
+    def _annual_now(cls, reading, now):
+        """A pane cache hit can age a frame, never give it a new observation or extend a reset."""
+        def age(value):
+            at = value.get('observed_at')
+            return max(now - at, value.get('age_seconds') or 0) if at is not None and 0 < at <= now else None
+
+        def current(value):
+            seconds = value.get('age_seconds')
+            return seconds is not None and seconds < cls.FRESH_SECONDS and not value.get('stale')
+
+        reading['age_seconds'] = age(reading)
+        native = reading['native_quota']
+        native['age_seconds'] = age(native)
+        fresh = current(reading) and current(native) and native['observed_at'] == reading['observed_at']
+        for w in reading['windows']:
+            if (not fresh or not reading['ok'] or w['resets_at'] is None or w['resets_at'] <= now):
+                w['percent'] = None
+        reading['ok'] = any(w['percent'] is not None for w in reading['windows'])
+        if not reading['ok']:
+            reading['error'] = 'No current account-wide annual quota reading'
+        if reading['age_seconds'] is not None and reading['age_seconds'] >= cls.FRESH_SECONDS:
+            reading['stale'] = True
+        overage = reading['native_overage']
+        overage['age_seconds'] = age(overage)
+        reset = overage['overageResetsAt']
+        if not current(overage) or overage['reset_passed'] or (reset is not None and reset <= now):
+            overage['state'] = 'unknown'
+        month = reading['monthly']
+        month['age_seconds'] = age(month)
+        month['reset_credits_age_seconds'] = age({'observed_at': month['reset_credits_observed_at'],
+                                                 'age_seconds': month['reset_credits_age_seconds']})
+
+    def _refresh(self, force=False, renew=False, *, selector=None):
+        stamp = self.selector_key(selector) if selector is not None else None
+        try:
+            if stamp is not None and stamp != self.selector_key(self.selector_reader()):
+                return  # Selection changed before this queued read even started.
+            label = self.view_account or (selector or {}).get('label')
+            revision = self._revision(label)
+            try:
+                selected = selector if selector is not None else self.account_reader()
+            except Exception:
+                if not revision:
+                    raise
+                # The existing CLI can still return annual evidence for an enrolled label.
+                selected = None
+            monthly_key = self._key(selected) if selected is not None else None
+            with self.lock:
+                if (self.account_key and self.account_key[1] == 'stored_oauth'
+                        and monthly_key is not None and self.account_key != monthly_key):
+                    self._clear()
             if self.run is not None:
                 data = self.run()
             else:
-                # The active label reads the selector directly (`--provider claude`), exactly the login
-                # the default view means; an inactive label resolves its own login (`--account LABEL`).
-                args = (['--provider', 'claude'] if self.view_account is None or (selected.get('_selected_login') and not renew)
+                # Only the unqualified view uses the selector. Named reads, including renewals, never depend on it.
+                args = (['--provider', 'claude'] if self.view_account is None or (stamp is not None and not renew)
                         else ['--account', self.view_account])
                 options = ['--refresh'] if renew else ['--refresh-only'] if force else []
                 data = _usage_script(*args, *options, **({'timeout': self.TIMEOUT + 45} if renew else {}))
             if (not isinstance(data, dict) or not isinstance(data.get('claude'), dict)
                     or not isinstance(data['claude'].get('ok'), bool)):
                 raise RuntimeError("usage tool returned an unexpected reading")
-            claude = copy.deepcopy(data['claude'])
-            marker = claude.get('account')
-            try:
-                current = self.account_reader()
-            except Exception:
-                # A rejected native renewal can clear its unusable login. Its failed reading is
-                # still about the captured account, not a reason to lose the plain needs-login state.
-                if (claude.get('ok') is False and claude.get('needs_login') and isinstance(marker, dict)
-                        and marker.get('label') == selected.get('label')
-                        and marker.get('identity') in (None, selected.get('identity'))):
-                    current = selected
-                else:
-                    raise
-            if key != self._key(current):
-                if self.view_account:
-                    with self.lock:
-                        self.reading, self.observed_at, self.error, self.retry_at, self.frame = None, None, None, None, None
-                        self.account_key = self._key(current)
-                return  # a completed reading from the account just left is not current quota
+            raw = data['claude']
+            marker = raw.get('account')
+            if stamp is not None and stamp != self.selector_key(self.selector_reader()) and self.view_account is None:
+                return  # No named cache can retain this answer.
             if isinstance(marker, dict):
-                if self.view_account is not None and marker.get('label') != self.view_account:
+                if label is not None and marker.get('label') != label:
                     raise RuntimeError('usage tool returned another account; reading not published')
-                if marker.get('identity') is not None and marker.get('identity') != current.get('identity'):
+                if stamp is not None and stamp[1] is not None and marker.get('epoch') not in (None, stamp[1]):
                     return
-                claude['account'] = {k: v for k, v in marker.items() if k in ('label', 'epoch')}
-            elif self.view_account is not None:
-                # A failed lookup has no marker and stays a labelled failed reading, never zero.
-                if claude.get('ok'):
-                    raise RuntimeError('usage tool did not identify the reading account')
-                claude['account'] = {'label': self.view_account}
-            if claude.get('needs_login') and not claude.get('ok') and not claude.get('windows'):
-                with self.lock:
-                    previous = self.reading
-                    if self.account_key == key and isinstance(previous, dict) and previous.get('windows'):
-                        age = None if self.observed_at is None else max(0.0, self.clock() - self.observed_at)
-                        claude = {**copy.deepcopy(previous), **claude, 'stale': True,
-                                  'age_seconds': self._sampled_age(age, previous)}
-            frame = data.get("claude_frame_line")
-            if isinstance(frame, str):
-                frame = re.sub(r'login [a-fA-F0-9]+,?\s*', '', frame)
+            elif label is not None and raw['ok']:
+                raise RuntimeError('usage tool did not identify the reading account')
+            annual = raw.get('source') == self.ANNUAL_SOURCE
+            if annual:
+                binding = raw.get('credential_binding')
+                exact = {'mode': self.ANNUAL_MODE, 'label': label, 'revision': revision}
+                if (not revision or not isinstance(marker, dict) or not isinstance(binding, dict)
+                        or any(binding.get(k) != v for k, v in exact.items())):
+                    raise RuntimeError('annual quota did not match the enrolled account revision')
+                if revision != self._revision(label):
+                    with self.lock:
+                        if self.account_key == self._key({'label': label}, revision):
+                            self._clear()
+                    return
+                key = self._key({'label': label}, revision)
+                claude = self._annual_projection(raw, marker, exact)
+                frame = None
+            else:
+                # A monthly success can carry separate native metadata from the new producer.
+                # Only the exact fallback source may put native windows or historical detail on screen.
+                if 'monthly' in raw or ('credential_binding' in raw and raw.get('source') != self.MONTHLY_SOURCE):
+                    raise RuntimeError('usage tool returned an unknown Claude meter source')
+                try:
+                    current = self.account_reader() if monthly_key is not None else None
+                except Exception:
+                    # A rejected monthly renewal can clear its unusable login. Preserve the named failure
+                    # and that login's dated history as before, never a numeric success from a lost login.
+                    if (raw.get('ok') is False and raw.get('needs_login') and isinstance(marker, dict)
+                            and marker.get('label') == label
+                            and marker.get('identity') in (None, selected.get('identity'))):
+                        current = selected
+                    else:
+                        raise
+                if (raw['ok'] or raw.get('windows')) and (current is None or current.get('label', label) != label
+                        or (selected is not None and selected.get('label', label) != label)):
+                    raise RuntimeError('monthly quota could not be matched to the named login')
+                key = self._key(current or {'label': label})
+                if monthly_key is not None and monthly_key != key:
+                    with self.lock:
+                        if self.account_key == monthly_key:
+                            self._clear()
+                    return
+                if isinstance(marker, dict) and marker.get('identity') not in (None, key[2]):
+                    return
+                claude = {k: copy.deepcopy(v) for k, v in raw.items()
+                          if k not in ('account', 'credential_binding', 'native_quota', 'native_overage')}
+                frame = data.get('claude_frame_line')
+            if isinstance(marker, dict):
+                claude['account'] = {k: marker[k] for k in ('label', 'epoch') if k in marker}
+                if annual and type(marker.get('epoch')) is not int:
+                    claude['account'].pop('epoch', None)
+            elif label is not None:
+                claude['account'] = {'label': label}
             with self.lock:
-                self.account_key = key
-                self.frame = frame if isinstance(frame, str) else None
-            self._publish(claude)
+                previous = self.reading
+                if (not annual and claude.get('needs_login') and not claude['ok'] and not claude.get('windows')
+                        and self.account_key == key and previous and previous.get('windows')):
+                    age = None if self.observed_at is None else max(0.0, self.clock() - self.observed_at)
+                    claude = {**copy.deepcopy(previous), **claude, 'stale': True,
+                              'age_seconds': self._sampled_age(age, previous)}
+                claude['_pane_frame'] = re.sub(r'login [a-fA-F0-9]+,?\s*', '', frame) if isinstance(frame, str) else None
+                now = self.clock()
+                if annual:
+                    self._annual_now(claude, now)
+                # An exact label can retain its answer for named viewing after a switch, but its
+                # former selector epoch can never make that answer a current default reading.
+                self.account_key, self.selection_key = key, stamp
+                self.reading, self.observed_at, self.error = claude, now, None
+                self.retry_at = self._retry_time(claude)
         except Exception as error:  # noqa: BLE001 — the last good reading stays, with the failure beside it
             with self.lock:
                 detail = str(error) or type(error).__name__
@@ -618,19 +796,35 @@ class AccountUsage(ReadingCache):
                 self.error = detail[:300]
         finally:
             with self.lock:
-                follow = self.renew_pending and not (self.retry_at is not None and self.clock() < self.retry_at)
+                backoff = self.retry_at is not None and self.clock() < self.retry_at
+                follow = self.renew_pending if not backoff else None
                 self.renew_pending = False
                 self.refreshing, self.renewing = bool(follow), bool(follow)
                 if follow:
                     self.attempted_at = self.clock()
             if follow:
-                self.start(lambda: self._refresh(True, renew=True))
+                self.start(follow)
 
-    def snapshot_body(self, force=False, renew=False):
-        body = self._body(force, renew=renew)
-        reading = body.pop("reading")
+    def snapshot_body(self, force=False, renew=False, *, selector=None):
         with self.lock:
-            frame = self.frame
+            cached = self.account_key
+        if cached and cached[1] == self.ANNUAL_MODE and cached[2] != self._revision(cached[0]):
+            with self.lock:
+                if self.account_key == cached:
+                    self._clear()
+        stamp = self.selector_key(selector) if selector is not None else None
+
+        def visible():
+            return stamp is None or self.selection_key in (None, stamp)
+
+        body = self._body(force, renew=renew, visible=visible,
+                          refresh=lambda force, renew=False: self._refresh(force, renew, selector=selector))
+        reading = body.pop("reading")
+        frame = reading.pop('_pane_frame', None) if reading else None
+        if reading and reading.get('source') == self.ANNUAL_SOURCE:
+            body['now'] = self.clock()
+            self._annual_now(reading, body['now'])
+            body.update(observedAt=reading['observed_at'], ageSeconds=reading['age_seconds'])
         body.update({"status": "ready" if reading else "loading" if body["refreshing"] else "unavailable",
                      "claudeFrameLine": frame})
         if reading is not None:
@@ -642,7 +836,7 @@ class AccountUsage(ReadingCache):
 #   id=opc-pane@UsageReadings,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Share active/named caches per Claude login and native GPT binding; forward explicit renewal only to the requested Claude account, never GPT. Passive reads remain non-renewing, foreign active-GPT answers are rechecked, and missing mapping/legacy Codex reads retain honest unknown/UNVERIFIED provenance.,
+#   comment=Share one cache per Claude label across named and selected views, rechecking the selector only for the unqualified response. An enrolled label can consume the CLI's exact annual fallback even when its monthly login is unavailable. GPT binding and explicit renewal remain independent.,
 # ]
 class UsageReadings:
     FRESH_SECONDS = ReadingCache.FRESH_SECONDS
@@ -652,14 +846,17 @@ class UsageReadings:
 
     def __init__(self, run=None, clock=time.time, start=None, account_reader=None, run_account=None,
                   label_reader=None, run_chatgpt=None, chatgpt_registry_reader=None, chatgpt_native_reader=None,
-                  run_chatgpt_account=None):
+                  run_chatgpt_account=None, annual_reader=None):
         from claude_headless.accounts import selected_account
         self.clock, self.start = clock, start
         self.account_reader = account_reader or selected_account
         self.label_reader = label_reader or self._resolve_label
+        self.annual_reader = (annual_reader if annual_reader is not None else
+                              self._annual_revision if account_reader is None and label_reader is None else None)
         self.run_account = run_account  # an injected named reader (tests); production runs the CLI below
         self.named, self.lock = {}, threading.Lock()
-        self.selected = AccountUsage(run, self.account_reader, clock=clock, start=start)
+        self.selected = AccountUsage(run, self.account_reader, clock=clock, start=start,
+                                     selector_reader=self._selector, annual_reader=self.annual_reader)
         self.chatgpt = ChatGptUsage(run_chatgpt, clock=clock, start=start)
         self.gpt_registry = chatgpt_registry_reader or chatgpt_accounts.load_registry
         self.gpt_native = chatgpt_native_reader or chatgpt_accounts.native_inventory
@@ -737,41 +934,59 @@ class UsageReadings:
         from claude_headless.accounts import resolve_account
         return resolve_account(label)
 
+    @staticmethod
+    def _annual_revision(label):
+        """Reuse enrollment and membership metadata only, never a capture or a host record."""
+        from claude_headless import annual_enrollment
+
+        meta = claude_accounts.public_annual(annual_enrollment.status(label), label)
+        if meta['phase'] in ('stored', 'expired') and label in claude_accounts.account_labels():
+            return meta['revision']
+        return None
+
+    def _selector(self):
+        try:
+            selected = self.account_reader()
+        except Exception:
+            return {}
+        return dict(selected) if isinstance(selected, dict) else {}
+
     def _account(self, label):
         with self.lock:
             cache = self.named.get(label)
             if cache is None:
                 def reader(label=label):
-                    # The active label IS the selected login: no native-auth subprocess is needed for it,
-                    # and the cache object is shared with the default view of that account.
-                    try:
-                        selected = self.account_reader()
-                    except Exception:
-                        selected = None
-                    if isinstance(selected, dict) and selected.get('label') == label:
-                        return {**selected, '_selected_login': True}
+                    # No additional native status command for the label already on the selector.
+                    selected = self._selector()
+                    if selected.get('label') == label:
+                        return selected
                     return self.label_reader(label)
                 cache = AccountUsage((lambda label=label: self.run_account(label)) if self.run_account else None,
-                                     reader, view_account=label, clock=self.clock, start=self.start)
+                                     reader, view_account=label, clock=self.clock, start=self.start,
+                                     selector_reader=self._selector, annual_reader=self.annual_reader)
                 self.named[label] = cache
             return cache
 
     def snapshot(self, force=False, account=None, renew=False):
+        selected = self._selector()
         if account is not None:
             if not claude_accounts.valid_label(account):
                 raise ReaderError(400, 'schema', 'usage account must be an enrolled lowercase label')
+            cache = self._account(account)
+            cache.check_selected(selected)
             return {"schemaVersion": 1, "backend": "usage", "account": account,
-                    **self._account(account).snapshot_body(force=force, renew=renew)}
-        try:
-            selected = self.account_reader()
-        except Exception:
-            selected = None
-        label = selected.get('label') if isinstance(selected, dict) else None
+                    **cache.snapshot_body(force=force, renew=renew)}
+        label = selected.get('label')
         cache = self._account(label) if claude_accounts.valid_label(label) else self.selected
-        cache.check_selected(selected)  # a login change drops its reading before anything is shown
-        claude_body = cache.snapshot_body(force=force, renew=renew)
+        cache.check_selected(selected)
+        claude_body = cache.snapshot_body(force=force, renew=renew, selector=selected)
         gpt_body = self.chatgpt_snapshot(force=force)
         claude = claude_body.pop('claude', None)
+        current = self._selector()
+        if (cache.selector_key(selected) != cache.selector_key(current)
+                or (claude and claude.get('source') != cache.ANNUAL_SOURCE and cache._key(selected) != cache._key(current))):
+            claude = None
+            claude_body.update(observedAt=None, ageSeconds=None, claudeFrameLine=None, error=None, retryAt=None)
         gpt = gpt_body.pop('chatgpt', None)
         status = ('ready' if claude is not None or gpt is not None else
                   'loading' if claude_body['refreshing'] or gpt_body['refreshing'] else 'unavailable')
@@ -3797,7 +4012,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._usage_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Cached usage under the same origin policy: named Claude views never select or read GPT; refresh=1 alone never renews. Only explicit renew=1 with refresh=1 asks that login's native zero-turn /context, and provider backoff still wins. Default/active views retain the same per-login caches and independent GPT composition.,
+    #   comment=Cached usage under the same origin policy: a named Claude view can show verified annual fallback without switching or reading GPT. The unqualified view rechecks selection. Only explicit renew=1 with refresh=1 asks for the monthly renewal; existing provider backoff still wins.,
     # ]
     def _usage_route(self, query):
         try:

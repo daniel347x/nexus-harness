@@ -9,6 +9,7 @@
 (() => {
   'use strict';
   const POLL_MS = 60000, PENDING_MS = 5000, RETRY_MS = 20000, TIMEOUT_MS = 12000, STALE_SECONDS = 300;
+  const ANNUAL_SOURCE = 'native rate-limit frame · Claude Code annual OAuth', ANNUAL_MAX_AGE = 120;
   // Shown as grey "?" in place while a provider has no reading, so the row keeps its shape.
   const EXPECTED = {claude: ['weekly', 'Fable weekly'], chatgpt: ['weekly']};
   const PROVIDERS = {claude: 'Claude', chatgpt: 'GPT'};
@@ -51,7 +52,7 @@
   //   id=opc-pane@quotaGauges,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Sidebar quota gauges use weekly Claude placeholders and retain provider age stale/reset-passed unknown and backoff semantics; GPT tooltips name the current native/mapped login and distinguish the legacy UNVERIFIED Codex reading from active-subscription proof. Viewing or refresh never selects.,
+  //   comment=Sidebar quota gauges expire an annual Claude frame at its native lifetime or window reset. Monthly stale readings and GPT provenance keep their existing presentation. Viewing or refresh never selects.,
   // ]
   function quotaGauges(u, now, fetchError = null) {
     const age = u && finite(u.ageSeconds) ? u.ageSeconds : null;
@@ -87,6 +88,18 @@
       const why = String(claude.note || claude.error || 'unknown').slice(0, 200);
       out.push(...placeholders('claude', 'Claude allotments unavailable: ' + why +
         (claudeRetry !== null ? ' · next read in ' + span(claudeRetry) : '') + failed));
+    } else if (claude.source === ANNUAL_SOURCE) {
+      const at = claude.observed_at;
+      const current = claude.ok && !claude.stale && !claude.native_quota?.stale && finite(at) && at > 0 &&
+        at <= now && now - at < ANNUAL_MAX_AGE && age !== null && age < ANNUAL_MAX_AGE;
+      const why = ['Annual fallback · Claude Code rate-limit frame' + (finite(at) ? ' · as of ' + new Date(at * 1000).toLocaleString() : '')];
+      const weekly = (claude.windows || []).find(w => w.kind === 'seven_day') || {label: 'weekly'};
+      const short = (claude.windows || []).find(w => w.kind === 'five_hour');
+      for (const w of [weekly, ...(short ? [short] : [])]) {
+        const resets = epoch(w.resets_at);
+        out.push(gauge('claude', {...w, percent: current && finite(resets) ? w.percent : null},
+          {readAge: age, stale: false, extra: why}));
+      }
     } else {
       const extra = [...(claude.stale && claudeNote ? ['stale: last good reading · ' + claudeNote] : claudeNote && !claude.ok ? [claudeNote] : []),
         ...(claudeRetry !== null ? ['rate limited: next read in ' + span(claudeRetry)] : [])];

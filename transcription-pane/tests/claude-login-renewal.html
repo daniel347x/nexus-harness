@@ -19,6 +19,8 @@
   const emails = { personal: 'personal@example.test', work: 'work@example.test',
     third: 'selected-third-with-a-long-address@example.test' };
   const dayMs = 86400000, annualEnd = '2027-06-12T12:35:00Z', laterAnnualEnd = '2028-05-29T12:30:00Z';
+  const meterWire = await (await fetch(new URL('fixtures/claude-annual-meter.json', location.href))).json();
+  const meterNow = meterWire.claude.observed_at + meterWire.claude.age_seconds;
   function enrollment(deadline, digit) {
     const time = Date.parse(deadline);
     return { phase: 'stored', deadline, minted_at: new Date(time - 365 * dayMs).toISOString(),
@@ -50,7 +52,7 @@
       const annuals = {};
       const secret = crypto.randomUUID() + '#' + crypto.randomUUID();
       let observed = startAt, selected = 'personal', outcome = 'failed', available = true;
-      let changed = false, stale = false, hold = false, release;
+      let changed = false, stale = false, hold = false, release, meterMode = null;
       const login = (healthy, signedOut) => ({
         state: healthy ? 'ready' : signedOut ? 'signed_out' : observed * 1000 >= Date.parse(initialFinal) ? 'expired' :
           observed * 1000 >= Date.parse(initialEarly) ? 'end_window' : 'expiring', verified: !signedOut,
@@ -80,8 +82,20 @@
           reply = status();
           if (hold) await new Promise(resolve => { release = resolve; });
         } else if (path.pathname === '/api/usage' && verb === 'GET') {
+          const label = path.searchParams.get('account');
           reply = { schemaVersion: 1, backend: 'usage', now: observed,
-            claude: { ok: true, account: { label: path.searchParams.get('account') }, windows: [] } };
+            claude: { ok: true, account: { label }, windows: [] } };
+          if (meterMode && label === 'third') {
+            const clause = structuredClone(meterWire.claude);
+            clause.credential_binding.revision = annuals.third.revision;
+            reply = { ...reply, claude: clause, now: meterNow, ageSeconds: clause.age_seconds };
+            if (meterMode === 'aged') Object.assign(reply, {now: meterNow + 114, ageSeconds: 120});
+            if (meterMode === 'unknown') {
+              clause.windows = [{ ...clause.windows[0], resets_at: meterNow }];
+              clause.monthly = { status: 'unknown', stale: false };
+              clause.native_overage.state = 'unknown';
+            }
+          }
         } else if (url === endpoint && verb === 'POST') {
           reply = { label: body.account, mode: body.mode, flowId: body.flowId, phase: 'cancelled' };
           if (body.action === 'start') Object.assign(reply, { phase: 'awaiting_code', authorization_url: authLink });
@@ -359,6 +373,60 @@
         !d.documentElement.outerHTML.includes(secret) && !JSON.stringify([...session, ...local]).includes(secret) &&
         !authorize().hasAttribute('href') && flashing() && annualFlashes());
       close();
+      meterMode = 'current';
+      if (kind === 'desktop') {
+        folded.hidden = false;
+        root.querySelector('[data-account-details]').open = true;
+      } else {
+        d.body.dataset.view = 'context';
+        folded.hidden = false;
+      }
+      const quota = root.querySelector('[data-account-quotas]');
+      const meterText = name => Array.from(quota.querySelectorAll('.account-quota')).find(
+        row => row.querySelector('.account-quota-label').textContent === name)?.textContent || '';
+      const asOf = value => new w.Date(value * 1000).toLocaleString([],
+        {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short'});
+      const postBefore = requests.filter(r => r.verb === 'POST').length;
+      root.querySelector('[data-account="third"]').click();
+      await until(() => !controller.state.quotaBusy.has('third'));
+      check('an inactive label with a lapsed sign-in shows its own annual weekly and supplied short window',
+        quota.checkVisibility() && quota.textContent.includes('Annual fallback') &&
+        meterText('Weekly').includes('41% used') && meterText('Weekly').includes('Resets in') &&
+        meterText('Five-hour').includes('20% used') && root.dataset.viewingInactive === 'true' &&
+        root.querySelector('[data-account="work"]').dataset.active === 'true', {fatal: false});
+      check('native quota, Fable and credit history retain separate clock labels',
+        quota.textContent.includes('rate-limit frame · as of ' + asOf(meterWire.claude.observed_at)) &&
+        quota.textContent.includes('Monthly details stale · as of ' + asOf(meterWire.claude.monthly.observed_at)) &&
+        meterText('Fable weekly').includes('13% used') && meterText('Fable weekly').includes('Recorded reset') &&
+        quota.textContent.includes('Banked resets: 1 at last reading · stale · as of ' +
+          asOf(meterWire.claude.monthly.reset_credits_observed_at)) &&
+        quota.textContent.includes('Monthly spend: USD 4.50') && quota.textContent.includes('Monthly cap: USD 10.00') &&
+        quota.textContent.includes('Native overage: allowed') && quota.textContent.includes('provider state, not spend'),
+        {fatal: false});
+      meterMode = 'aged';
+      await controller.refresh(false);
+      await until(() => !controller.state.quotaBusy.has('third'));
+      check('an aged frame cannot leave a weekly or short percentage while monthly history stays stale',
+        quota.textContent.includes('No current annual quota reading') && meterText('Weekly').includes('— used') &&
+        !quota.textContent.includes('20% used') && meterText('Fable weekly').includes('13% used'), {fatal: false});
+      meterMode = 'unknown';
+      await controller.refresh(false);
+      await until(() => !controller.state.quotaBusy.has('third'));
+      check('elapsed quota and missing monthly detail stay unknown without restoring the short window',
+        meterText('Weekly').includes('Reset passed') && meterText('Weekly').includes('— used') &&
+        !meterText('Five-hour') && meterText('Fable weekly').includes('— used') &&
+        quota.textContent.includes('Monthly spend: unknown') && quota.textContent.includes('Monthly cap: unknown') &&
+        quota.textContent.includes('Banked resets: unknown') && quota.textContent.includes('Native overage: unknown'),
+        {fatal: false});
+      check('the annual fallback is read only and does not hide either named private action or block Send',
+        warning()?.querySelector('button').textContent === 'Renew third' &&
+        yearly()?.querySelector('button').getAttribute('aria-label') === 'Renew annual token for third' &&
+        !send.disabled && draft.value === 'Ordinary draft left in place.' && !errors.length &&
+        requests.filter(r => r.verb === 'POST').length === postBefore && !requests.some(r => r.url.includes('renew=1')),
+        {fatal: false});
+      meterMode = null;
+      folded.hidden = true;
+      if (kind === 'phone') d.body.dataset.view = 'chat';
       changed = true;
       annuals.work = enrollment(laterAnnualEnd, 'c');
       await controller.refresh(false);

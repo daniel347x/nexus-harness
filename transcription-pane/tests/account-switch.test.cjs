@@ -135,6 +135,12 @@ function quota(label, percent = label === 'work' ? 12 : 76) {
       {label:'Fable weekly',percent:56,resets_at:Date.now()/1000+172800}] } };
 }
 
+const meterNow = 1800000000;
+function annualQuota() {
+  const wire = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/claude-annual-meter.json'), 'utf8'));
+  return { schemaVersion: 1, backend: 'usage', now: meterNow, ageSeconds: wire.claude.age_seconds, claude: wire.claude };
+}
+
 function quotaLimited(label) {
   const now = Date.now()/1000;
   return { schemaVersion: 1, backend: 'usage', now, ageSeconds: 700, refreshing: false, retryAt: now + 600,
@@ -791,6 +797,70 @@ test('weekly-only readings show both weekly windows; either missing weekly stays
   await tick();
   assert.match(scopedOnly.ui.quotas.outerHTML,/Weekly.*— used.*Reset time unknown.*Fable weekly.*56% used/);
   assert.doesNotMatch(scopedOnly.ui.quotas.outerHTML,/5-hour/);
+});
+
+test('annual fallback shows the inactive label, native clocks and separately stale monthly detail', async () => {
+  const clock = { now: meterNow * 1000 }, body = accounts({third: true}), data = annualQuota();
+  const row = body.accounts.find(row => row.label === 'third');
+  row.enrolled = false;
+  row.annual_enrollment = { phase: 'stored', revision: data.claude.credential_binding.revision };
+  const page = boot({body, clock, quotaRoute: label => ({status: 200, body: label === 'third' ? data : quota(label)})});
+  await tick();
+  const control = page.api.get(page.ui.root);
+  control.select('third'); await tick();
+  const text = () => page.ui.quotas.outerHTML;
+  const at = seconds => new Date(seconds * 1000).toLocaleString([],
+    {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short'});
+  const monthly = data.claude.monthly;
+  assert.match(text(), /Annual fallback.*Weekly.*41% used.*Resets in.*Five-hour.*20% used/);
+  assert.match(text(), /Monthly details stale.*Fable weekly.*13% used.*Recorded reset/);
+  assert.match(text(), /Native overage: allowed.*provider state, not spend/);
+  assert.match(text(), /Third needs monthly sign-in/);
+  assert.ok(text().includes('Monthly spend: USD 4.50 at last reading · stale · as of ' + at(monthly.observed_at)));
+  assert.ok(text().includes('Monthly cap: USD 10.00 at last reading · stale · as of ' + at(monthly.observed_at)));
+  assert.ok(text().includes('Banked resets: 1 at last reading · stale · as of ' + at(monthly.reset_credits_observed_at)));
+  assert.ok(text().includes('rate-limit frame · as of ' + at(data.claude.observed_at)));
+  assert.equal(page.ui.personal.getAttribute('data-active'), 'true');
+  assert.equal(page.ui.root.getAttribute('data-viewing-inactive'), 'true');
+
+  const reads = page.requests.length;
+  clock.now += 114000;  // Exactly 120 seconds after the native observation, before either reset.
+  control.paintQuota();
+  assert.doesNotMatch(text(), /41% used|20% used|Native overage: allowed/);
+  assert.match(text(), /No current annual quota reading/);
+  assert.match(text(), /Fable weekly.*13% used/);
+  assert.equal(page.requests.length, reads, 'using the current paint clock does not add a poll');
+  assert.ok(page.requests.every(r => r.method === 'GET' && !r.url.includes('renew=1')));
+});
+
+test('annual quota held across a revision change cannot paint the old response', async () => {
+  const data = annualQuota(), body = accounts({third: true});
+  const row = body.accounts.find(row => row.label === 'third');
+  row.annual_enrollment = {phase: 'stored', revision: data.claude.credential_binding.revision};
+  let release;
+  const page = boot({body, clock: {now: meterNow * 1000}, quotaRoute: label => {
+    if (label !== 'third') return {status: 200, body: quota(label)};
+    if (!release) return new Promise(resolve => { release = () => resolve({status: 200, body: data}); });
+    const next = annualQuota();
+    next.claude.credential_binding.revision = row.annual_enrollment.revision;
+    next.claude.windows = [{...next.claude.windows[0], percent: 72}];
+    next.claude.monthly = {status: 'unknown', stale: false};
+    return {status: 200, body: next};
+  }});
+  await tick();
+  assert.ok(release);
+  const control = page.api.get(page.ui.root);
+  control.select('third');
+  row.annual_enrollment.revision = 'b'.repeat(32);
+  await control.refresh(false);
+  release(); await tick();
+  assert.match(page.ui.quotas.outerHTML, /annual revision mismatch/);
+  assert.doesNotMatch(page.ui.quotas.outerHTML, /41%|20%/);
+  control.select('third'); await tick();
+  assert.match(page.ui.quotas.outerHTML, /72% used.*Monthly details unknown/);
+  assert.match(page.ui.quotas.outerHTML, /Banked resets: unknown.*Monthly spend: unknown.*Monthly cap: unknown/);
+  assert.doesNotMatch(page.ui.quotas.outerHTML, /Five-hour|0% used|USD 0/);
+  assert.ok(page.requests.every(r => r.method === 'GET' && !r.url.includes('renew=1')));
 });
 
 test('Cancel while waiting is terminal, leaves Personal ringed and immediately re-enables Switch', async () => {

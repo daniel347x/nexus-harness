@@ -14,6 +14,8 @@
   const STORE_KEY = 'pane_claude_account_switch_v1';
   const POLL_MS = 2000;
   const IDLE_MS = 60000;
+  const ANNUAL_SOURCE = 'native rate-limit frame · Claude Code annual OAuth';
+  const ANNUAL_MAX_AGE = 120; // The shared meter's frame lifetime, not the monthly display's stale threshold.
   const NAMES = { personal: 'Personal', work: 'Work' };
   const mounted = new WeakSet();
   const instances = new WeakMap();
@@ -60,11 +62,27 @@
     return { ok: response.ok, status: response.status, body: body };
   }
 
+  function annualQuotaMatches(reading, label, status) {
+    const binding = reading.credential_binding;
+    if (reading.account?.label !== label || binding?.label !== label || binding?.mode !== 'annual_oauth' ||
+        !/^[0-9a-f]{32}$/.test(binding.revision || '')) return false;
+    const meta = status?.available && status.accounts?.find(row => row.label === label)?.annual_enrollment;
+    if (meta?.phase === 'not_enrolled') return false;
+    // A later ordered status read can invalidate a response that was already on the wire.
+    return !meta?.revision || meta.revision === binding.revision;
+  }
+
+  function annualQuotaCurrent(reading, now, age) {
+    const at = reading?.observed_at;
+    return !reading?.stale && !reading?.native_quota?.stale && Number.isFinite(at) && at > 0 &&
+      now >= at && now - at < ANNUAL_MAX_AGE && Number.isFinite(age) && age < ANNUAL_MAX_AGE;
+  }
+
   // @beacon[
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,
   //   kind=ast,
-  //   comment=One ordered account status reader feeds the login warning and supplies each displayed label's own email to viewing and renewal. Quota follows changed defaults and keeps separate comparison and stale notices. Only explicit quota Refresh carries renew=1. Use never waits on restart receipts; restart and Cancel keep same-ID read-only recovery.,
+  //   comment=One ordered status reader feeds both private login warnings and named account controls. The shared quota view checks an annual fallback against the displayed label and revision, shows expiring native evidence beside separately dated monthly details, and never selects or renews on a passive read.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -240,6 +258,54 @@
       try { return new Date(seconds * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
       catch (error) { return ''; }
     }
+    function asOf(seconds) {
+      return Number.isFinite(seconds) && seconds > 0 ? 'as of ' + new Date(seconds * 1000).toLocaleString([],
+        { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short' }) :
+        'observation time unknown';
+    }
+    // @beacon[
+    //   id=opc-pane@paintAnnualQuota,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Show only current native quota windows while keeping Fable spend and banked reset history on their separate monthly observations. A provider overage state is not a dollar reading.,
+    // ]
+    function paintAnnualQuota(reading, now, age, exact, rows, add) {
+      const monthly = exact ? reading.monthly : null;
+      const fresh = exact && reading.ok && annualQuotaCurrent(reading, now, age);
+      const windows = exact && Array.isArray(reading.windows) ? reading.windows : [];
+      add('Annual fallback · Claude Code rate-limit frame · ' + (exact ? asOf(reading.observed_at) : 'revision changed'));
+      if (!fresh) add('No current annual quota reading.');
+      if (exact && (reading.needs_login || ['signed_out', 'expired'].includes(reading.login?.state)))
+        add(say(reading.account.label) + ' needs monthly sign-in for full meter detail.');
+      for (const [kind, name] of [['seven_day', 'Weekly'], ['five_hour', 'Five-hour']]) {
+        const w = windows.find(row => row.kind === kind);
+        if (!w && kind === 'five_hour') continue; // No old short window comes back on fallback.
+        const reset = w?.resets_at;
+        const usable = fresh && Number.isFinite(reset) && reset > now;
+        quotaRow(name, usable ? w : {resets_at: Number.isFinite(reset) && reset <= now ? reset : null}, now, rows);
+      }
+      const o = exact ? reading.native_overage : null;
+      const state = Number.isFinite(o?.observed_at) && o.observed_at > 0 && now >= o.observed_at &&
+        now - o.observed_at < ANNUAL_MAX_AGE && Number.isFinite(o.age_seconds) && o.age_seconds < ANNUAL_MAX_AGE &&
+        !o.stale && !o.reset_passed && !(Number.isFinite(o.overageResetsAt) && o.overageResetsAt <= now) &&
+        ['allowed', 'rejected'].includes(o.state) ? o.state : 'unknown';
+      add('Native overage: ' + state + (state === 'unknown' ? '' : ' · ' + asOf(o.observed_at) + ' · provider state, not spend'));
+
+      const historical = monthly?.status === 'stale' && monthly.stale === true;
+      add(historical ? 'Monthly details stale · ' + asOf(monthly.observed_at) : 'Monthly details unknown.',
+        historical ? 'account-quota-note account-quota-stale' : 'account-quota-note');
+      const fable = historical && monthly.windows?.find(row => row.kind === 'weekly_scoped');
+      quotaRow('Fable weekly', fable || {}, now, rows, Boolean(fable));
+      const grants = historical && monthly.reset_credits;
+      add(Array.isArray(grants) ? 'Banked resets: ' + grants.reduce((n, grant) => n + grant.count, 0) +
+        ' at last reading · stale · ' + asOf(monthly.reset_credits_observed_at) : 'Banked resets: unknown');
+      const extra = historical && monthly.extra_usage;
+      const amount = value => Number.isFinite(value) && extra?.currency && Number.isInteger(extra.decimal_places) ?
+        extra.currency + ' ' + (value / (10 ** extra.decimal_places)).toFixed(extra.decimal_places) +
+          ' at last reading · stale · ' + asOf(monthly.observed_at) : 'unknown';
+      add('Monthly spend: ' + amount(extra?.used_credits));
+      add('Monthly cap: ' + amount(extra?.monthly_limit));
+    }
     function paintQuota() {
       if (!quotaEl) return;
       const label = view.shown, data = view.quotas.get(label), reading = data?.claude;
@@ -248,11 +314,15 @@
       const now = Number.isFinite(data?.now) ? data.now + Math.max(0, (Date.now() - data.receivedAt) / 1000) : Date.now() / 1000;
       const rows = [], add = (text, cls = 'account-quota-note') => { const n = document.createElement('div'); n.className = cls; n.textContent = text; rows.push(n); };
       const failed = data?.error || view.quotaErrors.get(label);
-      const stale = (age !== null && age > 300) || Boolean(reading?.stale) || Boolean(reading && failed);
+      const annual = reading?.source === ANNUAL_SOURCE;
+      const exact = annual && annualQuotaMatches(reading, label, view.status);
+      const stale = (annual ? exact && age !== null && !annualQuotaCurrent(reading, now, age) : age !== null && age > 300) ||
+        Boolean(reading?.stale) || Boolean(reading && failed);
       const known = view.status?.accounts?.find(row => row.label === label);
       if (!label) add('Choose an account to view its quota.');
       else if (view.status?.available && (!known || known.enrolled === false) && !reading) add(say(label) + ' needs login.');
       else if (!reading) add(view.quotaErrors.get(label) ? 'Quota unavailable: ' + view.quotaErrors.get(label) : 'Reading ' + say(label) + ' quota…');
+      else if (annual) paintAnnualQuota(reading, now, age, exact, rows, add);
       else if (!reading.ok && !reading.stale) add('Quota unavailable: ' + (reading.note || reading.error || data.error || 'no reading') +
         (retryAt ? ' · next read in ' + untilText(retryAt - Date.now()) : ''));
       else {
@@ -286,7 +356,7 @@
       if (quotaEl.renderKey !== key) { quotaEl.replaceChildren(...rows); quotaEl.renderKey = key; }
       quotaEl.setAttribute('data-stale', stale ? 'true' : 'false');
       if (quotaStatus) quotaStatus.textContent = label ? say(label) + ' quota · ' +
-        (age === null ? 'not read yet' : 'read ' + agoText(age)) +
+        (age === null || (annual && !exact) ? 'not read yet' : 'read ' + agoText(age)) +
         (reading?.plan ? ' · ' + String(reading.plan).replace(/^max_(\d+)x$/i, 'Max $1×') : '') +
         (stale ? ' · stale' : '') + (view.quotaBusy.has(label) || data?.refreshing ? ' · updating…' : '') +
         (retryAt ? ' · rate limited · next read in ' + untilText(retryAt - Date.now()) : '') +
@@ -311,6 +381,8 @@
         const data = result.body;
         if (!result.ok || data?.schemaVersion !== 1 || data.backend !== 'usage') throw new Error(data?.error || 'HTTP ' + result.status);
         if (data.claude && data.claude.account?.label !== label) throw new Error('account label mismatch; quota not shown');
+        if (data.claude?.source === ANNUAL_SOURCE && !annualQuotaMatches(data.claude, label, view.status))
+          throw new Error('annual revision mismatch; quota not shown');
         view.quotas.set(label, { ...data, receivedAt: Date.now() }); view.quotaErrors.delete(label);
         clearTimeout(view.quotaTimers.get(label));
         const retry = quotaRetryAt(label);
@@ -428,7 +500,7 @@
       paint();
       if (view.pendingId) beginLoop();
       if (quotaEl) for (const row of view.status?.accounts || []) {
-        if (row.enrolled !== false && view.labels.includes(row.label)) void readQuota(row.label);
+        if (view.labels.includes(row.label) && (row.enrolled !== false || row.annual_enrollment?.revision)) void readQuota(row.label);
       }
     }
 
@@ -538,20 +610,21 @@
     return api;
   }
 
-  function quotaRow(name, w, now, rows) {
+  function quotaRow(name, w, now, rows, historical = false) {
     const node = document.createElement('div'); node.className = 'account-quota m-meter';
     const at = typeof w.resets_at === 'number' ? w.resets_at : Date.parse(w.resets_at) / 1000;
     const expired = Number.isFinite(at) && at <= now;
-    const percent = Number.isFinite(w.percent) && !expired ? Math.max(0, Math.min(100, w.percent)) : null;
+    const percent = Number.isFinite(w.percent) && (historical || !expired) ? Math.max(0, Math.min(100, w.percent)) : null;
     const label = document.createElement('span'); label.className = 'account-quota-label m-meter-label'; label.textContent = name;
     const figure = document.createElement('strong'); figure.className = 'account-quota-percent m-meter-percent';
     figure.textContent = percent === null ? '— used' : Math.round(percent) + '% used';
     const reset = document.createElement('span');
-    reset.className = 'account-quota-reset m-meter-sub' + (expired ? ' account-quota-reset-passed' : '');
+    reset.className = 'account-quota-reset m-meter-sub' + (expired && !historical ? ' account-quota-reset-passed' : '');
     const minutes = Number.isFinite(at) ? Math.max(1, Math.ceil((at - now) / 60)) : null;
     const duration = minutes >= 1440 ? Math.floor(minutes / 1440) + 'd ' + Math.floor(minutes % 1440 / 60) + 'h' :
       minutes >= 60 ? Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm' : minutes + 'm';
-    reset.textContent = !Number.isFinite(at) ? 'Reset time unknown' : expired ? 'Reset passed · new reading needed' :
+    reset.textContent = !Number.isFinite(at) ? 'Reset time unknown' : historical ?
+      'Recorded reset · ' + new Date(at * 1000).toLocaleString() : expired ? 'Reset passed · new reading needed' :
       'Resets in ' + duration + ' · ' + new Date(at * 1000).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
     node.append(label, figure, reset);
     node.title = name + ': ' + figure.textContent + ' · ' + reset.textContent;
@@ -563,7 +636,8 @@
     rows.push(node);
   }
 
-  window.OCAccounts = { mount, get: root => instances.get(root), labelsOf, caption: accountCaption, fitAccountSheets };
+  window.OCAccounts = { mount, get: root => instances.get(root), labelsOf, caption: accountCaption, fitAccountSheets,
+    ANNUAL_SOURCE, annualQuotaMatches, annualQuotaCurrent };
   document.addEventListener('toggle', event => {
     if (event.target.matches?.('.account-details')) fitAccountSheets();
   }, true);
