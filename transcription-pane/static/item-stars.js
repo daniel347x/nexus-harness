@@ -35,7 +35,11 @@
   function validStar(star) { return !!star && typeof star.key === 'string' && star.key.startsWith('item:'); }
   function emit(keys) {
     if (!keys.size) return;
-    paintAll(); if (list) paintList();
+    paintAll();
+    if (list) {
+      invalidateBodies(keys);
+      paintList(false, keys, true);
+    }
     for (const fn of [...listeners]) { try { fn(new Set(keys)); } catch (e) { console.error('item stars listener', e); } }
   }
   async function call(url, init) {
@@ -78,7 +82,7 @@
       } else if (entry) nextStars.set(key, viewOf(entry));
     }
     for (const [key, note] of Object.entries(extraNotes)) {
-      if (nextStars.has(key) || typeof note !== 'string' || !note) continue;
+      if ((nextStars.has(key) && !nextStars.get(key).pending) || typeof note !== 'string' || !note) continue;
       nextNotes.set(key, note);
       if (extraNoted[key] && !nextNoted.has(key)) nextNoted.set(key, viewOf(extraNoted[key]));
     }
@@ -94,12 +98,13 @@
   // retained notes.
   function noteOf(key, fallback = '') {
     const entry = stars.get(key);
-    if (entry && !entry.pending) return typeof entry.note === 'string' ? entry.note : '';
+    // Restore-only carries the retained note in its optimistic projection. A fresh capture has no note yet.
+    if (entry && (!entry.pending || typeof entry.note === 'string')) return typeof entry.note === 'string' ? entry.note : '';
     if (retainedNotes.has(key)) return retainedNotes.get(key);
     return retainedKnown ? '' : (typeof fallback === 'string' ? fallback : '');
   }
   function refresh() {
-    return marksKind().refresh();
+    return marksKind().refresh().then(result => { paintListStatus(); return result; });
   }
   function isStarred(key) { return typeof key === 'string' && stars.has(key); }
   // Every item that carries a note, starred or not, as {key, time} (the item's own time where its entry has one): the
@@ -178,7 +183,7 @@
   //   id=opc-pane@opcItemStars.renderNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Every note shown whole renders as Markdown here (the conversation's note lines, the ★ list, and sessions.js's session-note block): opcMessageMarkdown.render with breaks (a dictated line break stays a line break), sanitized, links in a new tab, class opc-note-md for the note's own scaled headings and tight margins; without the renderer, the exact text. Rendered once per note text and cloned for each drawing (the Programs tree redraws often); a node already showing that text is left alone, so a selection in it survives. Display only: the stored note and the Edit Note window keep the source.,
+  //   comment=Renders Markdown with dictated line breaks and safe links for conversation notes, session notes and visible ★ list notes. A small clone cache evicts one older template at a time and never invalidates a mounted note. A node already drawing that source stays untouched; without the renderer it shows exact text. The ★ list offers exact text before the viewport asks for Markdown.,
   // ]
   function renderNote(node, text) {
     const source = String(text ?? ''), doc = node.ownerDocument, md = globalThis.opcMessageMarkdown;
@@ -189,7 +194,7 @@
     let made = noteRenders.get(source);
     if (!made || made.ownerDocument !== doc) {
       made = doc.createElement('div'); md.render(made, source, true, {breaks: true});
-      if (noteRenders.size >= 200) noteRenders.clear();
+      if (noteRenders.size >= 200) noteRenders.delete(noteRenders.keys().next().value);
       noteRenders.set(source, made);
     }
     node.replaceChildren(...[...made.childNodes].map(child => child.cloneNode(true)));
@@ -244,7 +249,7 @@
   function watchEditor(editor) {
     if (!editor?.subscribe || editor === watched) return;
     try { unwatch?.(); } catch (_) { /* the previous window's page is gone */ }
-    watched = editor; unwatch = editor.subscribe(() => { paintLines(); if (list) paintList(); });
+    watched = editor; unwatch = editor.subscribe(key => { paintLines(); if (list && typeof key === 'string') paintList(false, [key]); });
     if (editor.subscribeVersions && editor !== versionsWatched) {
       try { unwatchVersions?.(); } catch (_) { /* the previous window's page is gone */ }
       versionsWatched = editor; unwatchVersions = editor.subscribeVersions(() => paintLines());
@@ -480,11 +485,18 @@
   // readWhole); wholeReading: a whole read's reader choices by key, kept while the page lives (the list keeps its own).
   let list = null, bigView = null;
   const wholeReading = new Map();
+  // Reuse the same locale formats across a cold list instead of constructing them for each timestamp.
+  const clockFormats = new Map();
+  function formatClock(date, options) {
+    const key = JSON.stringify(options);
+    if (!clockFormats.has(key)) clockFormats.set(key, new Intl.DateTimeFormat(undefined, options));
+    return clockFormats.get(key).format(date);
+  }
   function clock(seconds, withDate = false) {
     if (!Number.isFinite(seconds)) return '';
     const date = new Date(seconds * 1000), today = new Date().toDateString() === date.toDateString();
     if (!Number.isFinite(date.getTime())) return '';
-    return date.toLocaleString([], today && !withDate ? {hour: 'numeric', minute: '2-digit'} :
+    return formatClock(date, today && !withDate ? {hour: 'numeric', minute: '2-digit'} :
       {month: 'short', day: 'numeric', ...(withDate && date.getFullYear() !== new Date().getFullYear() ? {year: 'numeric'} : {}), hour: 'numeric', minute: '2-digit'});
   }
   // The list always identifies the item's conversation time, even in Noted-only. Missing there: the known star time,
@@ -494,10 +506,12 @@
     const when = el('span', undefined, 'opc-stars-when'), basis = conversation ? (entry.kind === 'call' ? 'called' : 'sent') : starred ? 'starred' : 'time unknown';
     // The phone needs the conversation's identity as well: numeric date + 24-hour time keeps every part on one line.
     const seconds = conversation ? entry.time : entry.pinned_at, date = new Date(seconds * 1000);
-    const compact = conversation || starred ? date.toLocaleDateString([], {month: 'numeric', day: 'numeric',
-      ...(date.getFullYear() !== new Date().getFullYear() ? {year: '2-digit'} : {})}) + ' ' + date.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'}) : '—';
+    const compact = conversation || starred ? formatClock(date, {month: 'numeric', day: 'numeric',
+      ...(date.getFullYear() !== new Date().getFullYear() ? {year: '2-digit'} : {})}) + ' ' +
+      formatClock(date, {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'}) : '—';
     when.append(el('span', conversation || starred || '—', 'opc-stars-date'), el('span', compact, 'opc-stars-date-short'), el('span', ' (' + basis + ')', 'opc-stars-basis'));
-    const full = seconds => Number.isFinite(seconds) && Number.isFinite(new Date(seconds * 1000).getTime()) ? new Date(seconds * 1000).toLocaleString() : 'not recorded';
+    const full = seconds => Number.isFinite(seconds) && Number.isFinite(new Date(seconds * 1000).getTime()) ?
+      formatClock(new Date(seconds * 1000), {year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric'}) : 'not recorded';
     when.title = 'In conversation: ' + full(entry.time) + '\nStarred: ' + full(entry.pinned_at) +
       (entry.note ? '\nNote last changed: ' + full(entry.noted) : '');
     return when;
@@ -686,7 +700,7 @@
     if (!expanded) {
       const grow = el('button', '⤢ Expand', 'opc-stars-action opc-stars-expand'); grow.type = 'button';
       grow.title = 'Read it in a large view over the list; Close or Escape comes back here';
-      grow.addEventListener('click', event => expandSaved(key, entry, event.detail === 0)); end.append(grow);
+      grow.addEventListener('click', () => expandSaved(key, entry)); end.append(grow);
     }
     tools.append(wrap, end);
     const body = el('div', undefined, 'opc-stars-regions');
@@ -715,22 +729,19 @@
   //   id=opc-pane@opcItemStars.expandSaved,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=⤢ Expand: the entry's saved copy (savedReader, the same toggles and choices as the entry) in the large reader (openBig, in the page's overlay host: full screen in the phone's #m-stars sheet, a large panel in the desktop's #item-stars, over the whole sessions page), from an opened entry's ⤢ Expand or, as ⤢ Large view, from any entry's ⋯ (a closed entry's copy is read first: loadBody, a placeholder meanwhile, a failure said in place; the entry stays closed). Close, a press outside the panel or Escape remove it and leave the list as it was, the page's other Escape handlers not hearing it; list repaints never rebuild it. Nothing is ever left in the page hidden.,
+  //   comment=Opens the saved copy in the shared large reader from ⤢ Expand or ⋯ → Large view. The body is keyed and loaded through loadBody; a waiting or failed read is said in place. Its content takes scroll focus on all opens, and unrelated list updates do not touch the overlay.,
   // ]
-  function expandSaved(key, entry, keyboard = false) {
+  function expandSaved(key, entry) {
     if (!list) return;
-    const got = list.bodies.get(key), open = list, spec = {host: list.overlay || list.host, key, entry, keyboard, fromList: true, back: 'Back to the ★ list (Escape)', label: 'The saved copy, expanded'};
+    const got = list.bodies.get(key), spec = {host: list.overlay || list.host, key, entry, fromList: true, back: 'Back to the ★ list (Escape)', label: 'The saved copy, expanded'};
     if (got?.data) return void openBig({...spec, got});
-    openBig({...spec, got: null, waiting: 'Reading the saved copy…'});
-    loadBody(key).then(() => {
-      const now = list === open ? open.bodies.get(key) : null;
-      fillBig(key, entry, now?.data ? now : null, now?.error || 'the list was closed', 'The saved copy could not be read: ');
-    });
+    const view = openBig({...spec, got: null, waiting: 'Reading the saved copy…'});
+    fillSaved(view, entry);
   }
   // The large reader's layer in a host (the page's overlay host, lent to an Expand or a whole read): its top line (what, when;
   // with an item star its ☆ and 📝, the note line under the place), the reader (savedReader; got null: a placeholder that
   // fillBig replaces), Close. Escape is heard first (before the page's own) unless the Edit Note window is open over it.
-  function openBig({host, key, entry, got, keyboard = false, star = null, back, label, onClose = null, fromList = false, waiting = 'Reading the whole message…'}) {
+  function openBig({host, key, entry, got, star = null, back, label, onClose = null, fromList = false, waiting = 'Reading the whole message…'}) {
     closeExpanded({repaint: false});
     const doc = host.ownerDocument, el = maker(doc), win = doc.defaultView;
     const layer = el('div', undefined, 'opc-stars-expanded'), panel = el('div', undefined, 'opc-stars-expanded-panel');
@@ -738,7 +749,7 @@
     const top = el('div', undefined, 'opc-stars-expanded-top'), line = el('span', undefined, 'opc-stars-line'), close = el('button', 'Close', 'opc-stars-action opc-stars-expanded-close');
     line.append(el('span', what(entry), 'opc-stars-what'), el('span', clock(entry.time), 'opc-stars-when'));
     close.type = 'button'; close.title = back;
-    close.addEventListener('click', () => closeExpanded());
+    close.addEventListener('click', () => closeExpanded({refocus: fromList}));
     top.append(line);
     // A whole read of a starrable item: its ☆ and 📝 (noteButton) in the top line, its note line (noteLine, ✎) under the
     // place, all repainting from the store by its key as the conversation's do. Only these controls close this exact
@@ -759,19 +770,19 @@
     };
     win?.addEventListener('keydown', onKey, true);
     const lent = host.hidden; if (lent) host.hidden = false;  // a host shown for this reader alone is hidden again on close
-    const view = {key, layer, box, onKey, win, host, lent, onClose, keyboard, fromList}; bigView = view;
+    const view = {key, layer, box, onKey, win, host, lent, onClose, fromList}; bigView = view;
     host.append(layer);
-    if (keyboard && got) box.querySelector('.opc-stars-regions')?.focus({preventScroll: true});
+    box.querySelector('.opc-stars-regions')?.focus({preventScroll: true});
+    return view;
   }
   // A whole read's text, or a closed entry's saved copy, arrived (or could not be read): its reader takes the placeholder's
   // place, if that read is still open.
-  function fillBig(key, entry, got, error = '', failed = 'The whole message could not be read: ') {
-    const open = bigView;
-    if (!open || open.key !== key || !open.box.isConnected) return;
-    const doc = open.host.ownerDocument, box = got ? savedReader(key, entry, got, doc, true) : maker(doc)('div', undefined, 'opc-stars-reading');
+  function fillBig(open, entry, got, error = '', failed = 'The whole message could not be read: ') {
+    if (bigView !== open || !open.box.isConnected) return;
+    const doc = open.host.ownerDocument, box = got ? savedReader(open.key, entry, got, doc, true) : maker(doc)('div', undefined, 'opc-stars-reading');
     if (!got) box.append(maker(doc)('p', failed + error, 'opc-stars-saved-note'));
     open.box.replaceWith(box); open.box = box;
-    if (open.keyboard && got) box.querySelector('.opc-stars-regions')?.focus({preventScroll: true});
+    box.querySelector('.opc-stars-regions')?.focus({preventScroll: true});
   }
   function closeExpanded({refocus = false, repaint = true} = {}) {
     const open = bigView;
@@ -786,16 +797,16 @@
   //   id=opc-pane@opcItemStars.readWhole,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=A whole message read on its own (the rounds list's press-and-hold, phone and desktop) in the ★ list's large reader (openBig, the same layer as ⤢ Expand, lent the page's ★ host: full screen in the phone's #m-stars sheet, a large panel in the desktop's #item-stars pop-over, shown for it alone and hidden again on close): its text (a string, or a promise while the page reads it by position; a placeholder until it lands, a failure said in place) through savedReader with Rendered · Source, Wrap and Copy, choices kept per key while the page lives (wholeReading). With the item's stamped star {key, ref}: its ☆ (one tap stars it with its ref, as the conversation's ☆), its 📝 while starred with no note, and its note line with ✎ (noteLine), all to the one Edit Note window and repainted from the store. Successful Save from this reader's own 📝/✎ closes this full view exactly as Close does (closeExpanded, onClose runs; the rounds row's new note shows); Cancel, Escape in the window and a failed Save leave it open, and a late Save cannot close a replacement view. Close, a press outside the panel or Escape (not while the Edit Note window is open over it) also remove it and leave the page as it was; onClose then runs.,
+  //   comment=The rounds list's whole-message read on either device uses the same large reader as ⤢ Expand. It focuses the content on every open or when the promised text lands, without scrolling the page. The reader keeps the item star and note controls, its own per-key reading choices, and the existing close callback. A late read or note Save cannot take over a replacement view.,
   // ]
-  function readWhole({host, text, entry = {}, star = null, keyboard = false, back = 'Back (Escape)', onClose = null} = {}) {
+  function readWhole({host, text, entry = {}, star = null, back = 'Back (Escape)', onClose = null} = {}) {
     if (!host) return false;
     const item = validStar(star) ? star : null, key = item ? item.key : 'whole:' + (entry.seq ?? '') + ':' + (entry.uuid || '');
     const e = {kind: 'message', ...entry};
     if (!e.label && contextOf) { const label = safeLabel(contextOf()); if (label) e.label = label; }
     const got = body => ({data: {body: {kind: 'message', text: String(body ?? '')}, entry: e}, whole: true});
-    openBig({host, key, entry: e, got: typeof text === 'string' ? got(text) : null, keyboard, star: item, back, label: 'The whole message', onClose});
-    if (typeof text !== 'string') Promise.resolve(text).then(value => fillBig(key, e, got(value)), error => fillBig(key, e, null, error?.message || 'unknown error'));
+    const view = openBig({host, key, entry: e, got: typeof text === 'string' ? got(text) : null, star: item, back, label: 'The whole message', onClose});
+    if (typeof text !== 'string') Promise.resolve(text).then(value => fillBig(view, e, got(value)), error => fillBig(view, e, null, error?.message || 'unknown error'));
     return true;
   }
   // The list's rows under its scope, kinds and filter. Both: the starred entries (with any unstarred while this pane is
@@ -828,98 +839,204 @@
     const fits = ([key, e]) => !!e && (scope === 'all' || (scope === 'conversation' ? e.session === here.session :
       !!here.program && e.label?.program === here.program)) && (!filter || [what(e), e.excerpt, noteOf(key, e.note), e.label?.title, e.label?.role,
       e.label?.program, e.session].filter(Boolean).join(' ').toLowerCase().includes(filter));
-    const kept = [...retainedNoted].filter(([key]) => !rows.has(key) && !isStarred(key) && !!noteOf(key)).filter(fits);
+    const kept = [...retainedNoted].filter(([key]) => !rows.has(key) && (!isStarred(key) || stars.get(key)?.pending) && !!noteOf(key)).filter(fits);
     if (list.kinds === 'noted') return {starred: [], noted: [...[...rows].filter(([key, e]) => !!e && !!noteOf(key, e.note)).filter(fits), ...kept].sort((a, b) => itemOrder(a, b, true))};
     const starred = [...rows].filter(fits).sort(itemOrder);
     return {starred, noted: list.kinds === 'both' ? kept.sort((a, b) => itemOrder(a, b, true)) : []};
   }
   // An entry's saved copy, read once per mounted list (an opened entry, or ⤢ Large view from a closed one's ⋯); answers
   // when it is in list.bodies (data or error).
+  const bodySHA = entry => entry?.body?.sha256;
+  const adoptedEntry = key => stars.get(key) || retainedNoted.get(key);
   function loadBody(key) {
-    const had = list.bodies.get(key);
-    if (had && !had.error) return had.ready || Promise.resolve();
-    const open = list, ready = body(key).then(data => { open.bodies.set(key, {data}); }, e => {
+    const open = list, had = open.bodies.get(key);
+    if (had && !had.error) return had;
+    const slot = {sha: bodySHA(adoptedEntry(key) || open.gone.get(key))};
+    open.bodies.set(key, slot);
+    slot.ready = body(key).then(data => {
+      slot.data = data; slot.sha = bodySHA(data.entry) || slot.sha;
+    }, e => {
       const reason = e.message || 'unknown error';
-      open.bodies.set(key, {error: reason.includes('saved copy unavailable') ? reason : 'saved copy unavailable: ' + reason, live: e.data?.liveCopy || null});
-    })
-      .finally(() => { if (list === open) paintList(); });
-    open.bodies.set(key, {loading: true, ready});
-    return ready;
+      slot.error = reason.includes('saved copy unavailable') ? reason : 'saved copy unavailable: ' + reason;
+      slot.live = e.data?.liveCopy || null;
+    }).finally(() => {
+      if (list === open && open.bodies.get(key) === slot) paintList(false, [key]);
+    });
+    return slot;
   }
-  function paintList(force = false) {
+  function fillSaved(view, entry) {
+    const open = list, slot = loadBody(view.key);
+    void slot.ready.then(() => {
+      if (list === open && open.bodies.get(view.key) === slot)
+        fillBig(view, entry, slot.data ? slot : null, slot.error || '', 'The saved copy could not be read: ');
+    });
+  }
+  function invalidateBodies(keys) {
+    for (const key of keys) {
+      const entry = adoptedEntry(key), sha = bodySHA(entry), got = list.bodies.get(key);
+      if (!sha || !got || got.sha === sha) continue;
+      list.bodies.delete(key);
+      // A closed row simply forgets its old body. An open reader uses the same keyed read as an ordinary open.
+      if (bigView?.fromList && bigView.key === key) fillSaved(bigView, entry);
+      else if (list.rows.get(key)?.li.dataset.open === 'true') loadBody(key);
+    }
+  }
+  const textOf = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+  const attrOf = (node, name, value) => { if (node.getAttribute(name) !== value) node.setAttribute(name, value); };
+  function holdsList(open) {
+    return open.pressed || selecting(open.items) || !open.host.getClientRects().length;
+  }
+  // Rows are in vertical order, with real DOM geometry even offscreen. Find the earliest visible row without walking
+  // thousands of heights; the group heading and tail are ordinary siblings, skipped by the caller.
+  function firstVisible(items, edge) {
+    const nodes = items.children;
+    let lo = 0, hi = nodes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (nodes[mid].getBoundingClientRect().bottom > edge) hi = mid; else lo = mid + 1;
+    }
+    return lo;
+  }
+  function listAnchor() {
+    const {items, rows, anchor} = list, edge = items.getBoundingClientRect().top, bottom = edge + items.clientHeight;
+    const tapped = rows.get(anchor), rect = tapped?.li.getBoundingClientRect();
+    let at = rect && rect.bottom > edge && rect.top < bottom ? tapped : null;
+    if (!at) for (let i = firstVisible(items, edge); i < items.children.length; i++) {
+      const li = items.children[i];
+      if (li.getBoundingClientRect().top >= bottom) break;
+      if (li.dataset.key) { at = rows.get(li.dataset.key); break; }
+    }
+    return at && {row: at, y: at.head.getBoundingClientRect().top - edge};
+  }
+  function restoreListAnchor(anchor) {
+    const {items, tail} = list;
+    if (!anchor?.row.li.isConnected) { tail.remove(); return; }
+    const goal = Math.max(0, items.scrollTop + Math.round(anchor.row.head.getBoundingClientRect().top -
+      items.getBoundingClientRect().top - anchor.y));
+    // A short close at the end still has just enough blank tail to keep the head where it was. Never add to an old tail.
+    const missing = Math.ceil(goal - Math.max(0, items.scrollHeight - items.clientHeight - (tail.isConnected ? tail.offsetHeight : 0)));
+    if (missing > 0) {
+      tail.style.height = missing + 'px';
+      if (!tail.isConnected) items.append(tail);
+    } else tail.remove();
+    if (items.scrollTop !== goal) items.scrollTop = goal;
+  }
+  function paintListStatus() {
     if (!list) return;
-    const host = list.host, doc = host.ownerDocument;
-    // Never rebuilt under a finger: the press's lift repaints. Nor under a text selection in the list, which the rebuild
-    // would drop: its end (selectionchange) repaints. Nor while the pane is hidden: showing it repaints (listShown). A
-    // deliberate tap (open an entry, a scope) forces it. A note is edited in the Edit Note window on the page's body, outside
-    // the list, so no repaint can touch it.
-    if (!force && (list.pressed || selecting(list.items) || !host.getClientRects().length)) { list.dirty = true; return; }
-    list.dirty = false;
-    const here = list.here?.() || {}, el = maker(doc);
-    // A scope with nothing to follow (no conversation on screen yet) shows All; list.scope stays, and comes back with one.
-    const scope = list.shown = (list.scope === 'conversation' && !here.session) || (list.scope === 'program' && !here.program) ? 'all' : list.scope;
-    // Another scope, or another conversation under a scope that follows it, is another list: it starts at its top.
+    if (holdsList(list)) { list.dirty = true; return; }
+    let unavailable = false;
+    try { unavailable = !marksKind().gone() && marksKind().status() === 'unavailable'; } catch (_) { unavailable = true; }
+    list.unavailable.hidden = !unavailable;
+    list.empty.hidden = unavailable || !!list.rows.size;
+  }
+  function paintVisibleNotes(open, targets) {
+    if (list !== open || open.dirty || holdsList(open)) return;
+    const {items, rows} = open, edge = items.getBoundingClientRect().top, bottom = edge + items.clientHeight;
+    const visible = row => {
+      if (!row?.noteText || !row.note || row.noteText._noteSource === row.note ||
+          row.note !== noteOf(row.key, row.entry.note) || row.li.parentNode !== items) return false;
+      const note = row.noteText.getBoundingClientRect();
+      return note.height > 0 && note.bottom > edge && note.top < bottom;
+    };
+    const ready = [];
+    if (targets) {
+      for (const target of targets) {
+        const row = rows.get(target.closest('.opc-stars-item')?.dataset.key);
+        if (row?.noteText === target && visible(row)) ready.push(row);
+      }
+    } else for (let i = firstVisible(items, edge); i < items.children.length; i++) {
+      const child = items.children[i], row = rows.get(child.dataset.key);
+      if (child.getBoundingClientRect().top >= bottom) break;
+      if (visible(row)) ready.push(row);
+    }
+    if (!ready.length) return;
+    const anchor = listAnchor();
+    for (const row of ready) {
+      renderNote(row.noteText, row.note);
+      open.observer?.unobserve(row.noteText);
+    }
+    restoreListAnchor(anchor);
+  }
+  function placeListRows(wanted) {
+    const {items, tail} = list;
+    let next = tail.isConnected ? tail : null, i = wanted.length - 1;
+    while (i >= 0) {
+      let node = wanted[i--];
+      if (node.parentNode !== items) {
+        const fragment = items.ownerDocument.createDocumentFragment();
+        fragment.prepend(node);
+        while (i >= 0 && wanted[i].parentNode !== items) fragment.prepend(node = wanted[i--]);
+        items.insertBefore(fragment, next);
+      } else if (node.nextSibling !== next) {
+        // State-preserving moves keep native popovers and focused descendants when sort changes.
+        if (items.moveBefore) items.moveBefore(node, next); else items.insertBefore(node, next);
+      }
+      next = node;
+    }
+  }
+  // @beacon[
+  //   id=opc-pane@opcItemStars.paintList,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Reconciles the shared mounted ★ list by item key. Changed entries patch their own rows; scope and order reconcile actual membership in place. Press selection and pane visibility hold queued changes. Reads keep the current head and blank tail; an unchanged callback touches no rows.,
+  // ]
+  function paintList(force = false, keys = [], structure = false) {
+    if (!list) return;
+    const open = list, {items, rows, patches} = open;
+    for (const key of keys) patches.add(key);
+    open.structure ||= structure;
+    if ((!force && holdsList(open)) || !open.host.getClientRects().length) { open.dirty = true; return; }
+    open.dirty = false;
+    const here = open.here?.() || {};
+    const scope = open.shown = (open.scope === 'conversation' && !here.session) || (open.scope === 'program' && !here.program) ? 'all' : open.scope;
     const where = scope + '\n' + (scope === 'all' ? '' : scope === 'program' ? here.program : here.session);
-    if (where !== list.where) { list.where = where; list.anchor = null; list.items.scrollTop = 0; }
-    // Capture BEFORE listItem moves cached readers out of the mounted rows. That temporarily shortens the live list:
-    // native anchoring can move it, and even without anchoring a scrollTop read can clamp to that shorter height.
-    const top = list.items.scrollTop, edge = list.items.getBoundingClientRect().top;
-    const rowsBefore = [...list.items.children], tapped = rowsBefore.find(row => row.dataset.key === list.anchor);
-    const visible = row => { const r = row.getBoundingClientRect(); return r.bottom > edge && r.top < edge + list.items.clientHeight; };
-    // The tapped entry wins through every repaint, including loadBody's. Measure its CURRENT place each time, not the
-    // old tap's offset: Dan may have scrolled while the copy loaded. Off screen, keep the row he is reading instead.
-    const at = list.anchor && (tapped && visible(tapped) ? tapped : rowsBefore.find(row => row.dataset.key && visible(row)));
-    const anchor = at && {key: at.dataset.key, y: at.querySelector('.opc-stars-head').getBoundingClientRect().top - edge};
-    for (const button of list.scopes.children) {
+    const otherScope = where !== open.where, mode = JSON.stringify([open.kinds, open.sort, open.filter]);
+    const reconcile = open.structure || otherScope || mode !== open.mode;
+    if (otherScope) { open.anchor = null; open.tail.remove(); items.scrollTop = 0; }
+    const anchor = !otherScope && (reconcile || patches.size) ? listAnchor() : null;
+    Object.assign(open, {where, mode, structure: false});
+    for (const button of open.scopes.children) {
       const name = button.dataset.scope;
       button.hidden = name === 'conversation' ? !here.session : name === 'program' ? !here.program : false;
-      button.setAttribute('aria-checked', String(name === scope));
+      attrOf(button, 'aria-checked', String(name === scope));
     }
     paintHere(here.title);
-    for (const button of list.kindBox.children) button.setAttribute('aria-pressed', String(list.kinds === 'both' || list.kinds === button.dataset.kind));
-    // An opened entry's reader keeps its scroll through the rebuild (read before listItem moves it; its choices are in
-    // list.reading).
-    const spot = reader => reader.closest('.opc-stars-reading')?.dataset.key + '\n' + reader.dataset.region;
-    const places = [...list.items.querySelectorAll('.opc-stars-reader')].map(reader => [spot(reader), reader.scrollTop, reader.scrollLeft]);
-    const {starred, noted} = scoped(here, scope), fragment = doc.createDocumentFragment();
-    let known = false, readStatus = 'loading';
-    try { known = listKnown(); readStatus = marksKind().status(); } catch (_) { readStatus = 'unavailable'; }
-    const unavailable = !starred.length && !noted.length && !known && readStatus === 'unavailable';
-    if (unavailable) {
-      fragment.append(el('li', 'Starred list unavailable', 'opc-stars-group'));
-    }
-    for (const [key, entry] of starred) fragment.append(listItem(key, entry, el, doc));
-    // 📝 Noted, not starred: unstarred items whose note lives on, under their own heading after the stars.
-    if (noted.length && list.kinds === 'both') {
-      const head = el('li', '📝 Noted, not starred · ' + noted.length, 'opc-stars-group');
-      head.title = 'Items you unstarred that still carry a note: tap an entry for its saved copy, Note, Delete note, or ☆ Star to restore it exactly';
-      fragment.append(head);
-    }
-    for (const [key, entry] of noted) fragment.append(listItem(key, entry, el, doc, !isStarred(key)));
-    list.items.replaceChildren(fragment); list.items.scrollTop = top;
-    const readers = new Map([...list.items.querySelectorAll('.opc-stars-reader')].map(reader => [spot(reader), reader]));
-    for (const [at, y, x] of places) { const reader = readers.get(at); if (reader) { reader.scrollTop = y; reader.scrollLeft = x; } }
-    const rows = starred.length + noted.length;
-    const noting = list.kinds === 'noted';
-    list.count.textContent = list.filter.trim() ? rows + ' shown' : noting ? noted.length + ' noted' : starred.length + ' starred' + (noted.length ? ' · ' + noted.length + ' noted' : '');
-    list.empty.hidden = rows > 0 || unavailable;
-    list.empty.textContent = list.kinds === 'none' ? 'Both filters are off. Choose ★ Starred or 📝 Noted to show items.' : list.filter.trim() ? 'Nothing here matches the filter.' : (noting ? 'No notes' : 'Nothing starred') +
-      {conversation: ' in this conversation', program: ' in this program', all: ''}[scope] + ' yet.' +
-      (scope === 'program' ? '' : noting ? ' Star a message or tool bar, then tap its 📝.' : ' Tap ☆ on a message or tool bar to star it.');
-    if (anchor) {
-      const row = [...list.items.children].find(row => row.dataset.key === anchor.key), head = row?.querySelector('.opc-stars-head');
-      if (head) {
-        const move = Math.round(head.getBoundingClientRect().top - list.items.getBoundingClientRect().top - anchor.y);
-        const goal = list.items.scrollTop + move, missing = goal - (list.items.scrollHeight - list.items.clientHeight);
-        // Closing the last tall entry can remove the height that made its position possible. Just enough blank tail
-        // lets it close in place rather than clamping down to the new end. Recomputed on each paint, never accumulated.
-        if (missing > 0) {
-          const tail = el('li'); tail.setAttribute('aria-hidden', 'true'); tail.style.flex = 'none'; tail.style.height = Math.ceil(missing) + 'px';
-          list.items.append(tail);
-        }
-        if (move) list.items.scrollTop = goal;  // whole pixels, as keepReading; never a delayed scroll over Dan's own
+    for (const button of open.kindBox.children) attrOf(button, 'aria-pressed', String(open.kinds === 'both' || open.kinds === button.dataset.kind));
+    if (reconcile) {
+      const {starred, noted} = scoped(here, scope), wanted = [], keysHere = new Set();
+      const visit = ([key, entry], retained) => {
+        keysHere.add(key);
+        let row = rows.get(key);
+        if (!row) rows.set(key, row = listItem(key, open));
+        if (row.entry !== entry || row.noted !== retained || patches.has(key)) paintListRow(row, entry, retained);
+        wanted.push(row.li);
+      };
+      for (const entry of starred) visit(entry, false);
+      if (noted.length && open.kinds === 'both') {
+        textOf(open.group, '📝 Noted, not starred · ' + noted.length);
+        wanted.push(open.group);
+      } else open.group.remove();
+      for (const entry of noted) visit(entry, !isStarred(entry[0]) || !!stars.get(entry[0])?.pending);
+      for (const [key, row] of rows) if (!keysHere.has(key)) {
+        if (row.noteText) open.observer?.unobserve(row.noteText);
+        row.li.remove(); rows.delete(key);
       }
+      placeListRows(wanted);
+      const count = starred.length + noted.length, noting = open.kinds === 'noted';
+      textOf(open.count, open.filter.trim() ? count + ' shown' : noting ? noted.length + ' noted' :
+        starred.length + ' starred' + (noted.length ? ' · ' + noted.length + ' noted' : ''));
+      textOf(open.empty, open.kinds === 'none' ? 'Both filters are off. Choose ★ Starred or 📝 Noted to show items.' :
+        open.filter.trim() ? 'Nothing here matches the filter.' : (noting ? 'No notes' : 'Nothing starred') +
+        {conversation: ' in this conversation', program: ' in this program', all: ''}[scope] + ' yet.' +
+        (scope === 'program' ? '' : noting ? ' Star a message or tool bar, then tap its 📝.' : ' Tap ☆ on a message or tool bar to star it.'));
+    } else for (const key of patches) {
+      const row = rows.get(key);
+      if (row) paintListRow(row, row.entry, row.noted);
     }
+    if (reconcile || patches.size) restoreListAnchor(anchor);
+    patches.clear();
+    paintListStatus();
+    paintVisibleNotes(open);
   }
   // This conversation's second line: which conversation it is (the page's here().title, display only), elided in the
   // middle so its start and its end always show (Manager-Session-248 is never mistaken for 251): the start gives way
@@ -970,7 +1087,7 @@
     const ok = await set({key}, false, {deleteNote: true});
     if (list !== opened || !opened) return;
     if (!ok) { if (had) opened.gone.set(key, previous); else opened.gone.delete(key); }
-    paintList();
+    paintList(false, [key], true);
   }
   // ↩ Reply from an item's record (reply.js, the page's or the page around it): star {key[, ref]}; text, when the caller
   // holds the message whole, else reply.js reads it.
@@ -1003,7 +1120,7 @@
   //   id=opc-pane@opcItemStars.entryMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one native top-layer ⋯ popover for list top/bottom menus and conversation/rounds itemMenu. The caller supplies its action buttons (the list includes combined removal) or rebuilds them at opening. Row-owned mounting retires it with its row; native outside dismissal and first-heard Escape close only the menu. Synchronous placement fits the button or phone hold anchor before paint; arrow keys navigate.,
+  //   comment=The native ⋯ popover for ★ list and conversation or rounds rows. Stable list handlers let it patch changed action labels without closing or replacing the focused button. Row retirement still removes its menu; native dismissal, Escape, arrow keys and placement stay shared.,
   // ]
   function entryMenu(button, controls, doc, {mount = null} = {}) {
     const panel = maker(doc)('div', undefined, 'opc-stars-menu'), win = doc.defaultView;
@@ -1013,6 +1130,21 @@
     button.setAttribute('aria-haspopup', 'menu'); button.setAttribute('aria-expanded', 'false'); button.setAttribute('aria-label', 'More entry actions');
     let items = [];
     const fill = list => { items = list; for (const control of items) control.setAttribute('role', 'menuitem'); panel.replaceChildren(...items); };
+    // The keyed list supplies handlers that read its current row. Update the existing menu buttons (and their focus)
+    // rather than closing a native popover to change the label or the set of actions.
+    panel.paintControls = controls => {
+      const old = new Map(items.map(button => [button.className, button]));
+      items = controls.map(control => {
+        const button = old.get(control.className);
+        if (!button) { control.setAttribute('role', 'menuitem'); return control; }
+        old.delete(control.className);
+        textOf(button, control.textContent); attrOf(button, 'title', control.title);
+        if (control.dataset.waiting !== undefined) attrOf(button, 'data-waiting', control.dataset.waiting);
+        return button;
+      });
+      for (const button of old.values()) button.remove();
+      for (let i = 0; i < items.length; i++) if (panel.children[i] !== items[i]) panel.insertBefore(items[i], panel.children[i] || null);
+    };
     if (typeof controls !== 'function') fill(controls);
     // Escape while it is open closes just the menu, before any of the page's own Escape handlers hears it (window
     // capture); the listener goes once the menu is closed or gone with its row.
@@ -1088,110 +1220,177 @@
   //   id=opc-pane@opcItemStars.listItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One starred or retained-note row: saved identity and time with sibling Show and top menu (phone head hold), a shared note disclosure and a cached reader. The note keeps its own fold state independently of the saved copy; links and text selection stay native. The head still opens the saved copy and preserves its reading anchor. Both menus share one confirmed combined removal and retain separate note/star actions.,
+  //   comment=Builds the stable shell and action handlers of one keyed ★ row. Actions read the row's current entry and body by key. Its head, Show, note disclosure, reader and native menus stay mounted on unrelated changes; paintListRow patches the affected parts only.,
   // ]
-  function listItem(key, entry, el, doc, noted = false) {
-    const li = el('li', undefined, 'opc-stars-item'), off = (noted || list.gone.has(key)) && !isStarred(key), open = list.open.has(key), pending = noteStatus(key);
-    li.dataset.key = key; li.dataset.kind = entry.kind || 'message'; if (off) li.dataset.unstarred = 'true'; if (open) li.dataset.open = 'true';
-    if (noted) li.dataset.noted = 'true';
-    if (pending) li.dataset.notePending = pending;  // its note on its way (RA&S in the background), then just saved
-    const head = el('button', undefined, 'opc-stars-head'); head.type = 'button'; head.setAttribute('aria-expanded', String(open));
-    head.title = open ? 'Close this entry' : 'Open it: the saved copy, kept whole when you starred it, and its buttons';
-    const line = el('span', undefined, 'opc-stars-line'); line.append(entryWhat(entry, el), entryWhen(entry, el));
-    head.append(line, el('span', entry.excerpt || '(no text)', 'opc-stars-excerpt'), el('span', place(entry) + (off ? ' · unstarred' : ''), 'opc-stars-where'));
+  function listItem(key, owner) {
+    const doc = owner.host.ownerDocument, el = maker(doc), li = el('li', undefined, 'opc-stars-item');
+    li.dataset.key = key;
+    const head = el('button', undefined, 'opc-stars-head'); head.type = 'button';
+    const line = el('span', undefined, 'opc-stars-line'), excerpt = el('span', undefined, 'opc-stars-excerpt'), where = el('span', undefined, 'opc-stars-where');
+    head.append(line, excerpt, where);
+    const row = {key, owner, li, head, line, excerpt, where, el};
     const toggle = () => {
-      list.anchor = key;  // the entry's top stays put, opening or closing from its head
-      if (list.open.has(key)) list.open.delete(key); else { list.open.add(key); loadBody(key); }
-      paintList(true);
+      owner.anchor = key;
+      if (owner.open.has(key)) owner.open.delete(key); else { owner.open.add(key); loadBody(key); }
+      paintList(true, [key]);
     };
     head.addEventListener('click', toggle);
     const heading = el('div', undefined, 'opc-stars-heading'); heading.append(head); li.append(heading);
     // Both Shows are the same action. The top one is head's SIBLING: a button inside head would be invalid HTML and
     // would also toggle the entry. The shared grid lends only its top-right cells to Show and ⋯, keeping the excerpt full width.
-    const actions = el('div', undefined, 'opc-stars-actions');
-    const act = (label, cls, fn, title, parent = actions) => { const b = el('button', label, 'opc-stars-action ' + cls); b.type = 'button'; b.title = title; if (fn) b.addEventListener('click', fn); parent?.append(b); return b; };
+    const act = (label, cls, fn, title, parent) => { const b = el('button', label, 'opc-stars-action ' + cls); b.type = 'button'; b.title = title; if (fn) b.addEventListener('click', fn); parent?.append(b); return b; };
     const show = parent => {
-      const button = act('Show ', 'opc-stars-show', () => void list.show?.(key, entry),
+      const button = act('Show ', 'opc-stars-show', () => void owner.show?.(key, adoptedEntry(key) || row.entry),
         'Show in conversation: open its conversation read-only at exactly this item; Send and your draft stay as they are', parent);
       const outgoing = el('span', '↗', 'opc-stars-outgoing'); outgoing.setAttribute('aria-hidden', 'true'); button.append(outgoing); button.setAttribute('aria-label', 'Show in conversation');
       return button;
     };
     const topShow = show(heading);
-    const note = noteOf(key, entry.note), got = list.bodies.get(key), editor = !!noteEditor(), replies = replyView(), call = entry.kind === 'call';
-    // The saved copy, when it is the message whole (read once the entry was opened): both windows show it without another read.
-    const held = got?.data, kept = held?.body?.kind !== 'call' && (held?.entry?.availability || entry.availability) !== 'oversize' && typeof held?.body?.text === 'string' ? held.body.text : '';
+    const entryNow = () => adoptedEntry(key) || row.entry;
+    const kept = () => {
+      const held = owner.bodies.get(key)?.data;
+      return held?.body?.kind !== 'call' && (held?.entry?.availability || entryNow().availability) !== 'oversize' &&
+        typeof held?.body?.text === 'string' ? held.body.text : '';
+    };
     // Each action once, for the bottom row, its ⋯ and the top row's ⋯ alike.
     const editIt = () => {
-      const opened = list;  // only this list's Note folds its entry after Save succeeds, never a newer list or another note caller
-      editNote(key, entry, () => { if (list === opened) { opened.open.delete(key); paintList(true); } }, {text: kept});
+      editNote(key, entryNow(), () => { if (list === owner) { owner.open.delete(key); paintList(true, [key]); } }, {text: kept()});
     };
     const starIt = (ask = false) => {
-      if (off) return void set({key}, true).then(ok => { if (ok && list) { list.gone.delete(key); paintList(); } });
-      if (ask && !unstarAsked(entry)) return;
-      list.gone.set(key, entry); void set({key}, false);
-    };
-    // Copy, ↩ Reply and Delete note are every ⋯'s own (copyItem, replyTo, deleteItemNote).
-    const copyIt = () => void copyItem(key, entry, doc), replyIt = () => replyTo({key}, entry, kept), deleteIt = event => void deleteItemNote(key, event), removeBoth = () => void removeStarAndNote(key, entry);
-    // ↩ Reply in the bottom row's ⋯, gold while it has a reply waiting.
-    const reply = cls => { const b = act('↩ Reply', cls, replyIt, MENU_TITLES.reply(call), null); b.dataset.waiting = String(!!replies.waiting(key)); return b; };
-    // The top row's ⋯ (desktop; the phone opens it by press-and-hold): every action valid without opening the entry.
-    const top = menuControls(el, {note, starred: !off, again: true, call, edit: editor ? editIt : null, star: () => starIt(true),
-      reply: replies ? replyIt : null, waiting: !!replies?.waiting(key), copy: copyIt, large: event => expandSaved(key, entry, event.detail === 0), remove: deleteIt, removeBoth,
-      titles: {star: off ? MENU_TITLES.again : 'Remove the star (asked first unless the list shows This conversation): it stays here, dimmed, until you leave ★ Starred, and ☆ Star again restores it',
-        large: 'Read its saved copy in a large view over the list; Close or Escape comes back here'}});
-    const topMore = act('⋯', 'opc-stars-entry-more', null, 'This entry\'s actions: ' + top.map(b => b.textContent).join(', '), heading);
-    const topMenu = entryMenu(topMore, top, doc); topMenu.classList.add('opc-stars-entry-menu');
-    // Opened at the top row's right end: its ⋯, or Show where the ⋯ is hidden (the phone's press-and-hold).
-    li.openMenu = () => topMenu.showFrom(topMore.getClientRects().length ? topMore : topShow);
-    // A note folds independently of the saved copy. The entry head still opens the copy.
-    if (note) {
-      const folds = list.noteFolds, shown = el('div', undefined, 'opc-stars-note');
-      shown.append(renderNote(el('div', undefined, 'opc-stars-note-text'), note));
-      shown.addEventListener('click', event => {
-        if (openNoteLink(event)) { event.preventDefault(); return; }
-        if (!folds && !selecting(shown)) toggle();
+      const entry = entryNow();
+      if (!isStarred(key)) return void set({key}, true).then(ok => {
+        if (ok && list === owner && owner.gone.delete(key)) paintList(false, [key], true);
       });
-      if (folds) {
-        const fold = li.noteFold = globalThis.opcSeenLatest.noteDisclosure(folds, shown, () => key, 'opc-stars-note-fold');
-        fold.open = folds.overrides.get(key) ?? folds.open;
-        fold.paintNoteFold(note);
-        li.append(fold);
-      } else li.append(shown);
+      if (ask && !unstarAsked(entry)) return;
+      owner.gone.set(key, entry); void set({key}, false);
+    };
+    const copy = () => void copyItem(key, entryNow(), doc), reply = () => replyTo({key}, entryNow(), kept()),
+      remove = event => void deleteItemNote(key, event), removeBoth = () => void removeStarAndNote(key, entryNow());
+    const topMore = act('⋯', 'opc-stars-entry-more', null, '', heading), topMenu = entryMenu(topMore, [], doc);
+    topMenu.classList.add('opc-stars-entry-menu'); li.append(topMenu);
+    li.openMenu = () => topMenu.showFrom(topMore.getClientRects().length ? topMore : topShow);
+    row.noteTap = event => {
+      if (openNoteLink(event)) { event.preventDefault(); return; }
+      if (!owner.noteFolds && !selecting(event.currentTarget)) toggle();
+    };
+    row.paintMenu = (note, off, call, editor, replies, waiting) => {
+      const top = menuControls(el, {note, starred: !off, again: true, call, edit: editor ? editIt : null, star: () => starIt(true),
+        reply: replies ? reply : null, waiting, copy, large: () => expandSaved(key, entryNow()), remove, removeBoth,
+        titles: {star: off ? MENU_TITLES.again : 'Remove the star (asked first unless the list shows This conversation): it stays here, dimmed, until you leave ★ Starred, and ☆ Star again restores it',
+          large: 'Read its saved copy in a large view over the list; Close or Escape comes back here'}});
+      topMenu.paintControls(top);
+      attrOf(topMore, 'title', "This entry's actions: " + top.map(b => b.textContent).join(', '));
+      if (!row.actions) return;
+      const {bottomMenu, more, editButton, starButton} = row;
+      const controls = [
+        ...(replies ? [act('↩ Reply', 'opc-stars-reply', reply, MENU_TITLES.reply(call))] : []),
+        act('Copy', 'opc-stars-copy', copy, MENU_TITLES.copy),
+        ...(note ? [act('Delete note', 'opc-stars-note-delete', remove, MENU_TITLES.remove)] : []),
+        act('Remove star and delete note', 'opc-stars-menu-both', removeBoth, MENU_TITLES.both)];
+      if (replies) controls[0].dataset.waiting = String(waiting);
+      bottomMenu.paintControls(controls);
+      attrOf(more, 'title', 'More entry actions: ' + (replies ? 'Reply, ' : '') + 'Copy' + (note ? ', Delete note' : '') + ', Remove star and delete note');
+      if (editButton) attrOf(editButton, 'title', (note ? 'Edit your note' : 'Add a note') +
+        ': as many lines as you like, shown on this entry' + (off ? '; it is kept while unstarred' : ''));
+      textOf(starButton, off ? '☆ Star' : '★ Unstar');
+      attrOf(starButton, 'title', off ? MENU_TITLES.again : 'Unstar: it stays here until you leave this pane, and its saved copy is kept');
+    };
+    row.buildActions = editor => {
+      const actions = el('div', undefined, 'opc-stars-actions');
+      show(actions);
+      const editButton = editor ? act('Note', 'opc-stars-note-edit', editIt, '', actions) : null;
+      const starButton = act('', 'opc-stars-toggle', () => starIt(), '', actions);
+      const more = act('⋯', 'opc-stars-more', null, '', actions), bottomMenu = entryMenu(more, [], doc);
+      actions.append(bottomMenu);
+      const collapse = act('▴', 'opc-stars-collapse', event => {
+        const items = owner.items;
+        items.scrollTop += Math.round(head.getBoundingClientRect().top - items.getBoundingClientRect().top - 8);
+        toggle();
+        if (event.detail === 0) head.focus({preventScroll: true});
+      }, 'Collapse this entry and bring its heading into view to carry on down the list', actions);
+      collapse.setAttribute('aria-label', 'Collapse entry');
+      Object.assign(row, {actions, bottomMenu, more, editButton, starButton});
+    };
+    return row;
+  }
+  function paintListRow(row, entry, noted) {
+    const {key, owner, li, head, line, excerpt, where, el} = row, doc = li.ownerDocument;
+    const off = (noted || owner.gone.has(key)) && !isStarred(key), opened = owner.open.has(key);
+    const note = noteOf(key, entry.note), pending = noteStatus(key);
+    const flag = (name, on) => { if (on) attrOf(li, 'data-' + name, on); else li.removeAttribute('data-' + name); };
+    flag('unstarred', off && 'true'); flag('noted', noted && 'true'); flag('open', opened && 'true'); flag('note-pending', pending);
+    attrOf(li, 'data-kind', entry.kind || 'message');
+    attrOf(head, 'aria-expanded', String(opened));
+    attrOf(head, 'title', opened ? 'Close this entry' : 'Open it: the saved copy, kept whole when you starred it, and its buttons');
+    if (row.entry !== entry) {
+      const old = row.entry;
+      if (!old || old.kind !== entry.kind || old.role !== entry.role || old.tool !== entry.tool || old.status !== entry.status ||
+          JSON.stringify(old.label) !== JSON.stringify(entry.label)) {
+        if (line.firstChild) line.firstChild.replaceWith(entryWhat(entry, el)); else line.append(entryWhat(entry, el));
+      }
+      if (!old || old.kind !== entry.kind || old.time !== entry.time || old.pinned_at !== entry.pinned_at || old.noted !== entry.noted || !!old.note !== !!entry.note) {
+        const when = entryWhen(entry, el);
+        if (line.children.length > 1) line.lastChild.replaceWith(when); else line.append(when);
+      }
+      textOf(excerpt, entry.excerpt || '(no text)');
     }
-    // Collapsed: its head, Show, ⋯ and note; opened: its saved copy's reader, then its own bottom buttons as well.
-    if (!open) { li.append(topMenu); return li; }
-    if (got?.data) {
-      // Built once per entry and moved through repaints: nothing is rendered again, its choices repaint in place.
-      let box = list.boxes.get(key);
-      if (box) paintReading(box); else list.boxes.set(key, box = savedReader(key, entry, got, doc, false));
-      li.append(box);
+    textOf(where, place(entry) + (off ? ' · unstarred' : ''));
+    Object.assign(row, {entry, noted});
+    if (row.note !== note) {
+      if (note) {
+        if (!row.noteText) {
+          const shown = el('div', undefined, 'opc-stars-note'), text = el('div', undefined, 'opc-stars-note-text opc-note-md');
+          shown.append(text); shown.addEventListener('click', row.noteTap);
+          const folds = owner.noteFolds;
+          if (folds) {
+            const fold = li.noteFold = globalThis.opcSeenLatest.noteDisclosure(folds, shown, () => key, 'opc-stars-note-fold');
+            fold.open = folds.overrides.get(key) ?? folds.open;
+          }
+          row.noteBox = li.noteFold || shown;
+          row.noteText = text;
+        }
+        if (!row.noteBox.parentNode) li.insertBefore(row.noteBox, li.children[1]);
+        row.noteText._noteSource = undefined;
+        row.noteText.dataset.rendering = 'text';
+        row.noteText.removeAttribute('title');
+        textOf(row.noteText, note); li.noteFold?.paintNoteFold(note);
+        owner.observer?.observe(row.noteText);
+      } else if (row.noteText) {
+        owner.observer?.unobserve(row.noteText);
+        row.noteBox.remove();
+      }
+      row.note = note;
+    }
+    const editor = !!noteEditor(), replies = replyView(), waiting = !!replies?.waiting(key);
+    const got = owner.bodies.get(key) || (opened ? loadBody(key) : null);
+    const oldActions = row.actions;
+    if (opened) {
+      if (!row.actions) row.buildActions(editor);
+      if (row.actions.parentNode !== li) li.insertBefore(row.actions, li.lastChild);
+      if (!row.reader || row.got !== got || row.hadData !== !!got?.data || row.error !== got?.error) {
+        row.reader?.remove();
+        row.reader = null;
+        if (got?.data) row.reader = got.box ||= savedReader(key, entry, got, doc, false);
+        else {
+          const reader = row.reader = el('div', undefined, 'opc-stars-reading');
+          reader.append(el('p', got?.error || 'Reading the saved copy…', 'opc-stars-saved-note'));
+          if (got?.live?.label) reader.append(el('p', got.live.label + (got.live.text ? ' — ' + got.live.text : ''), 'opc-stars-saved-note'));
+        }
+        Object.assign(row, {got, hadData: !!got?.data, error: got?.error});
+      }
+      if (row.reader.parentNode !== li) {
+        if (got?.data) paintReading(row.reader);
+        li.insertBefore(row.reader, row.actions);
+      }
     } else {
-      const box = el('div', undefined, 'opc-stars-reading');
-      box.append(el('p', got?.error ? got.error : 'Reading the saved copy…', 'opc-stars-saved-note'));
-      if (got?.live?.label) box.append(el('p', got.live.label + (got.live.text ? ' — ' + got.live.text : ''), 'opc-stars-saved-note'));
-      li.append(box);
+      row.reader?.remove();
+      row.actions?.remove();
     }
-    show(actions);
-    if (editor) act('Note', 'opc-stars-note-edit', editIt,
-      (note ? 'Edit your note' : 'Add a note') + ': as many lines as you like, shown on this entry' + (off ? '; it is kept while unstarred' : ''));
-    act(off ? '☆ Star' : '★ Unstar', 'opc-stars-toggle', () => starIt(), off ? MENU_TITLES.again : 'Unstar: it stays here until you leave this pane, and its saved copy is kept');
-    // ↩ Reply on a saved message or tool call, as on the conversation's heads and tool bars, in ⋯ so the phone's row stays one line.
-    const more = act('⋯', 'opc-stars-more', null, 'More entry actions: ' + (replies ? 'Reply, ' : '') + 'Copy' + (note ? ', Delete note' : '') + ', Remove star and delete note');
-    const controls = [...(replies ? [reply('opc-stars-reply')] : []), act('Copy', 'opc-stars-copy', copyIt, MENU_TITLES.copy, null),
-      ...(note ? [act('Delete note', 'opc-stars-note-delete', deleteIt, MENU_TITLES.remove, null)] : []),
-      act('Remove star and delete note', 'opc-stars-menu-both', removeBoth, MENU_TITLES.both, null)];
-    actions.append(entryMenu(more, controls, doc));
-    const collapse = act('▴', 'opc-stars-collapse', event => {
-      // From a long entry's bottom its head is off screen. Bring it to the top BEFORE the existing toggle takes its
-      // anchor, in this same task: paintList then keeps it there (including the last entry's necessary blank tail).
-      const items = list.items;
-      items.scrollTop += Math.round(head.getBoundingClientRect().top - items.getBoundingClientRect().top - 8);
-      toggle();
-      if (event.detail === 0) [...items.children].find(row => row.dataset.key === key)?.querySelector('.opc-stars-head')?.focus({preventScroll: true});
-    }, 'Collapse this entry and bring its heading into view to carry on down the list');
-    collapse.setAttribute('aria-label', 'Collapse entry');
-    li.append(actions, topMenu);
-    return li;
+    const menu = JSON.stringify([!!note, off, entry.kind, editor, !!replies, waiting]);
+    if (row.menu !== menu || oldActions !== row.actions) {
+      row.menu = menu;
+      row.paintMenu(note, off, entry.kind === 'call', editor, replies, waiting);
+    }
   }
   // handle-links.js's hold, finger slop and swallowed click (seen-latest.js wireHold's too), and how long a lift waits for
   // the click it may still end in before the menu opens anyway.
@@ -1200,9 +1399,9 @@
   //   id=opc-pane@opcItemStars.holdEntries,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Press-and-hold on a ★ list entry's head (a finger or pen, never a mouse: the desktop has the top row's ⋯) opens that entry's ⋯ menu (listItem's li.openMenu: the same popover, at the top row's right end), wired once per mounted list on its items. The gesture is the rounds list's (wireHold): HOLD_MS, finger still; for that press only the head's text selection and iOS callout are off (data-stars-press); movement past HOLD_SLOP, pointercancel (a scroll), or the list itself scrolling cancels. Fired, the entry is marked (data-held) and the menu opens on the LIFT, in the click that ends the press (swallowed, so the entry never also opens or closes), or LIFT_MS after the lift when no click comes: a popover shown while the finger is down is closed again by the browser's own light dismiss as it lifts. A press on a clickable handle is handle-links.js's own hold; the note (its text selection and links), Show ↗ and the ⋯ are never armed. Answers its unwiring.,
+  //   comment=Press and hold on an entry head opens the permanent key's current mounted menu at lift. The list keeps its existing hold timing, movement and scroll cancellation, swallowed ending click, and note or handle exclusions; only the row lookup now uses the keyed owner.,
   // ]
-  function holdEntries(items, doc) {
+  function holdEntries({items, rows}, doc) {
     const win = doc.defaultView, h = {press: null, until: 0, key: null, timer: null};
     const release = () => {
       const p = h.press; if (!p) return;
@@ -1212,7 +1411,7 @@
     const cancel = () => { release(); clearTimeout(h.timer); h.key = h.timer = null; };
     const open = () => {
       const key = h.key; clearTimeout(h.timer); h.key = h.timer = null;
-      [...items.children].find(row => row.dataset.key === key)?.openMenu?.();  // the row as it is now, repainted or not
+      rows.get(key)?.li.openMenu?.();
     };
     const down = event => {
       cancel();
@@ -1263,14 +1462,15 @@
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts the shared ★ list with remembered filters, scope and sort, transient grey rows, saved-copy readers and independent note folds. The pinned note controls share the Rounds disclosure owner. Repaints defer during a press or selection or while hidden; the conversation scope follows and names the viewed conversation.,
+  //   comment=Mounts one keyed list on either host, with one map of mounted rows and a scroller observer for visible note Markdown. Retains scope sort grey rows saved readers and shared note folds. Press selection and pane visibility hold both row and Markdown updates.,
   // ]
   function openList({host, overlay = null, corner = null, scope = null, here = null, show = null} = {}) {
     if (!host) return false;
     closeList();
     const doc = host.ownerDocument, el = maker(doc), kept = rememberedList();
     list = {host, overlay, corner, scope: scope || (SCOPES.some(([value]) => value === kept.scope) ? kept.scope : 'all'), kinds: ['starred', 'noted', 'none'].includes(kept.kinds) ? kept.kinds : 'both', sort: kept.sort === 'date' ? 'date' : 'manager',
-      filter: '', here, show, open: new Set(), bodies: new Map(), reading: new Map(), boxes: new Map(), gone: new Map(), dirty: false, pressed: false, anchor: null, where: null};
+      filter: '', here, show, open: new Set(), bodies: new Map(), reading: new Map(), gone: new Map(), rows: new Map(),
+      patches: new Set(), dirty: false, pressed: false, anchor: null, where: null};
     const panel = el('div', undefined, 'opc-stars-panel'), top = el('div', undefined, 'opc-stars-top');
     const scopes = el('div', undefined, 'opc-stars-scopes'), kinds = el('div', undefined, 'opc-stars-kinds'), filter = el('input', undefined, 'opc-stars-filter');
     scopes.setAttribute('role', 'radiogroup'); scopes.setAttribute('aria-label', 'Which stars');
@@ -1306,11 +1506,15 @@
     clear.title = 'Clear greyed-out entries from this view now; no stars, notes or saved copies change'; clear.setAttribute('aria-label', 'Clear greyed-out entries');
     clear.addEventListener('click', () => {
       for (const row of list.items.querySelectorAll('.opc-stars-item[data-unstarred="true"]')) list.gone.set(row.dataset.key, null);
-      paintList(true);
+      paintList(true, [], true);
     });
     const items = el('ol', undefined, 'opc-stars-items'), empty = el('p', '', 'opc-stars-empty'), count = el('span', '', 'opc-stars-count');
+    const unavailable = el('p', 'Starred list unavailable', 'opc-stars-empty opc-stars-unavailable'), group = el('li', '', 'opc-stars-group'), tail = el('li');
+    unavailable.hidden = true; unavailable.setAttribute('role', 'status');
+    group.title = 'Items you unstarred that still carry a note: tap an entry for its saved copy, Note, Delete note, or ☆ Star to restore it exactly';
+    tail.setAttribute('aria-hidden', 'true'); tail.style.flex = 'none';
     top.append(el('strong', '★ Starred', 'opc-stars-title'), count, clear, ...(corner ? [corner] : []), scopes, kinds, sort, filter);
-    panel.append(top, items, empty);
+    panel.append(top, items, unavailable, empty);
     if (globalThis.opcSeenLatest?.roundNoteFolds) {
       const actions = el('div', undefined, 'round-note-actions');
       actions.setAttribute('role', 'group'); actions.setAttribute('aria-label', 'Starred notes');
@@ -1321,20 +1525,30 @@
       panel.insertBefore(actions, items);
       list.noteFolds = globalThis.opcSeenLatest.roundNoteFolds(items);
     }
-    Object.assign(list, {count, scopes, kindBox: kinds, filterBox: filter, items, empty});
+    const owner = list, Observer = doc.defaultView?.IntersectionObserver;
+    Object.assign(list, {count, scopes, kindBox: kinds, filterBox: filter, items, empty, unavailable, group, tail});
+    if (Observer) list.observer = new Observer(entries => {
+      paintVisibleNotes(owner, entries.filter(item => item.isIntersecting).map(item => item.target));
+    }, {root: items});
+    else items.addEventListener('scroll', () => paintVisibleNotes(owner), {passive: true});
+    if (list.noteFolds) list.noteFolds.onLayout = () => paintVisibleNotes(owner);
     host.replaceChildren(panel);
     // A press inside holds repaints until it ends, wherever the finger lifts (the document hears every lift).
     host.onpointerdown = () => { if (list) list.pressed = true; };
-    list.release = () => { if (list) { list.pressed = false; if (list.dirty) paintList(); } };
+    list.release = () => {
+      if (list !== owner || !owner.pressed) return;
+      owner.pressed = false;
+      if (owner.dirty) paintList(); else paintVisibleNotes(owner);
+    };
     for (const type of ['pointerup', 'pointercancel']) doc.addEventListener(type, list.release, true);
     // A selection's end lets a held reader, then a held list, catch up.
     list.selection = () => {
       if (!list) return;
       for (const box of host.querySelectorAll('.opc-stars-reading')) if (readerBoxes.get(box)?.deferred) paintReading(box);
-      if (list.dirty) paintList();
+      if (list.dirty) paintList(); else paintVisibleNotes(owner);
     };
     doc.addEventListener('selectionchange', list.selection);
-    list.unhold = holdEntries(items, doc);
+    list.unhold = holdEntries(list, doc);
     paintList(); void refresh();
     return true;
   }
@@ -1342,7 +1556,7 @@
   //   id=opc-pane@opcItemStars.aimList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A Starred entry point points the mounted list at its scope and lights the requested kind without turning off the other. It clears any text filter. If nothing changes the list keeps its place.,
+  //   comment=An entry point selects scope and lights its requested kind without turning off the other. Clears the text filter and reconciles the same keyed rows in place; an unchanged aim does not initiate a row update.,
   // ]
   function aimList({scope = null, kind = null} = {}) {
     if (!list) return false;
@@ -1357,17 +1571,18 @@
   //   id=opc-pane@opcItemStars.listShown,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The shared pane visibility boundary: leaving clears list.gone (transient unstars and view-only cleared-row tombstones) without a store write. On return repaint the mounted list from current marks and viewed conversation and refresh once; the page retains pane scroll as before.,
+  //   comment=Leaving clears transient unstars and view-only tombstones without a store write. On show the same keyed rows catch up with queued changes and the current scope; an unchanged ready callback does not repaint rows. The existing refresh is delegated to marks.,
   // ]
   function listShown(on) {
     if (!list) return;
-    if (!on) { list.gone.clear(); return; }
+    if (!on) { if (list.gone.size) { list.gone.clear(); list.structure = true; } return; }
     paintList(); void refresh();
   }
   function closeList() {
     if (!list) return;
     closeExpanded({repaint: false});
-    const {host, corner, release, selection, unhold, noteFolds} = list; list = null;
+    const {host, corner, release, selection, unhold, noteFolds, observer} = list; list = null;
+    observer?.disconnect();
     unhold?.();
     noteFolds?.unwire();
     for (const type of ['pointerup', 'pointercancel']) host.ownerDocument.removeEventListener(type, release, true);
@@ -1397,8 +1612,7 @@
   Object.defineProperty(api, 'available', {get: () => writesUsable()});
   globalThis.opcItemStars = api;
   // Whoever pulls first emits that projection change, so a ☆ drawn before the first read paints when it answers.
-  // A status-only change (loading → unavailable) still repaints a mounted list. An unchanged read, with no
-  // projection change and no status change, does not rebuild the open list: that drops an open ⋯ menu and moves the queue.
+  // Status-only answers do not even enter the row reconciler.
   let seenStatus = null;
   function adopt() {
     const changed = pull();
@@ -1407,7 +1621,7 @@
     const statusChanged = status !== seenStatus;
     seenStatus = status;
     if (changed.size) emit(changed);
-    else if (statusChanged && list) paintList();
+    else if (statusChanged) paintListStatus();
     return changed;
   }
   marksKind().subscribe(() => { adopt(); });

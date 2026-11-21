@@ -897,8 +897,8 @@ body.m-tune-open { overflow: hidden; }
 #m-stars .opc-stars-expanded-top .opc-stars-line { flex: 1; }
 #m-stars .opc-stars-expanded .opc-stars-reading { flex: 1 1 auto; min-height: 0; margin-top: 0; }
 #m-stars .opc-stars-expanded .opc-stars-regions { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; outline: none; padding-bottom: 24px; }
-/* Full-height regions have no vertical range: let wheel/touch chain to .opc-stars-regions, keeping sideways containment. */
-#m-stars .opc-stars-expanded .opc-stars-reader { flex: none; max-height: none; overscroll-behavior-y: auto; }
+/* Chain angled wheel/touch to .opc-stars-regions; that outer scroller contains motion on both axes. */
+#m-stars .opc-stars-expanded .opc-stars-reader { flex: none; max-height: none; overscroll-behavior: auto; }
 /* A whole message read from the rounds list (item-stars.js readWhole, in this sheet): its ☆ and 📝 in the top line, its
    note (✎) under the place. */
 #m-stars :is(.opc-whole-star, .opc-whole-note-add) { flex: none; min-width: 44px; min-height: 40px; padding: 0 6px; font-size: 21px; border: 0; border-radius: 8px; background: #1b212c; color: var(--dim); }

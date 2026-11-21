@@ -804,7 +804,7 @@
         row().scrollIntoView({block:'nearest'});
         const beforeEdit=row(),peer=rows().find(node=>node!==beforeEdit),text='Exact MN1 note '+scope;
         const start=now(),saved=await stars.saveNote(key,text);
-        await until(()=>row()?.querySelector('.opc-stars-note-text')?.textContent===text,'note is visible on the exact row');await paint();
+        await until(()=>row()?.querySelector('.opc-stars-note-text')?.textContent.trim()===text,'note is visible on the exact row');await paint();
         const post=reader.requests.findLast(r=>r.method==='POST'&&r.path===H.ITEM_FAVORITES&&r.body?.key===key);
         raw.push({metric:'note-save-and-repaint',scope,ms:now()-start,receipt:witness(post),sameRow:row()===beforeEdit,samePeer:peer.isConnected});
         check(device+' '+count+' '+scope+': exact saved note and ACK',saved?.ok!==false&&reader.library.entries[key].note===text&&post?.status===200);

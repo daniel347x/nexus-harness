@@ -177,7 +177,7 @@
       record('U19: an unrelated open native menu survives an external note change',topMenu.matches(':popover-open'));
       S.indexFailure=true;await api.refresh();await sleep(50);
       record('U19: a warm pane restart keeps last good rows and menu with an honest unavailable line',
-        item(231)===openRow&&topMenu.matches(':popover-open')&&host.textContent.includes('Starred list unavailable'));
+        item(231)===openRow&&topMenu.matches(':popover-open')&&host.querySelector('.opc-stars-unavailable')?.hidden===false);
       S.indexFailure=false;await api.refresh();
       if(topMenu.matches(':popover-open'))topMenu.hidePopover();
       const held=note(231)?.querySelector('p') || note(231),range=d.createRange(),selection=d.getSelection();
