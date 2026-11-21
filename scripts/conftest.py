@@ -50,10 +50,11 @@ def _no_live_doorbell_registry(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _private_inbox_agent_state(tmp_path, monkeypatch):
-    """No test may read or write the live inbox agent's state (oc_inbox_agent): routing, reply routes and the
-    `Inbox:` line would otherwise change with whether Dan's inbox agent covers."""
+def _private_standing_agent_state(tmp_path, monkeypatch):
+    """Steering and status tests read and write only private inbox and allocator registrations."""
+    import oc_allocator_agent
     import oc_inbox_agent
+    monkeypatch.setattr(oc_allocator_agent, "STATE_DIR", tmp_path / "allocator-agent")
     monkeypatch.setattr(oc_inbox_agent, "STATE_DIR", tmp_path / "inbox-agent")
 
 
