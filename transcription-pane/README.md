@@ -3150,14 +3150,18 @@ error.
 never a session in the Claude host, Programs, 📦 History, trimming or `oc.sh` views; `oc.sh claude_usage`, which reads
 transcripts, does not count it either), `--safe-mode`, no setting sources, hooks off, no MCP servers, no tools and no slash
 commands, in its own process group in `~/.local/state/opencode-companion/transcription-pane/note-writer/`. It runs on the
-account selected for new work (`accounts.capture_selection`, under the account-switch gate: during a switch it answers *try
-again once it settles*), in an environment with every API key, token and provider override removed (`sanitize_environment`);
-the CLI's first frame must explicitly report the literal string `apiKeySource: 'none'` with no tools or MCP servers.
-A missing, null, key-based or unknown witness is a route failure, including when a reply already arrived; it is never
-filled in as `none` in the result. The existing note and accepted blocks stay recoverable on failure; there is no
-API-key fallback. It stops after 300 s, when the page goes away (its connection closes), or on any failure,
-killing its whole process group, and a running call holds `start.sh restart` like a Send. Activation: the guarded pane
-restart (the route is new), then reload the desktop pane and `/m`.
+account captured for new work (`accounts.capture_selection(for_launch=True)`, under the account-switch gate). The selected
+annual credential goes only into the sanitized native status and print environments. A monthly lapse does not stop
+annual work. If the annual credential cannot be captured, the writer verifies the same account's monthly Max login
+and logs a fallback warning before using it. An unregistered default keeps its stored route. There is no switch of
+account, retry of a failed call or API-key fallback.
+
+Annual status must identify first-party token auth; status alone does not prove the print call. Print init must
+explicitly report `apiKeySource: 'none'` with no tools or MCP servers. The call must succeed without contradictory route
+evidence. Missing native identity or plan is not a contradiction. Failures return a safe status, not native diagnostics;
+the existing note and accepted blocks stay recoverable. It stops after 300 s, when the page goes away (its connection
+closes), or on any failure, killing its process group. A running call holds `start.sh restart` like a Send. Activation
+requires the approved quiet pane restart, then reload of the desktop pane and `/m`.
 
 **The message in view** (`messageView` in `note-editor.js`, `.opc-msg` in `note-editor.css`, shared by this window and the reply view): a window on a
 starred or retained item, and every reply, shows the message it answers while he answers it, rendered as the conversation renders it (`opcMessageMarkdown`, GFM as

@@ -8,17 +8,20 @@ posts it here; this module runs the installed Claude Code CLI once and answers t
   Programs, 📦 History, trimming or oc.sh views, and ``oc.sh claude_usage`` does not count it), ``--safe-mode``, no
   setting sources, hooks off, no MCP servers, no tools, no slash commands, no Chrome, nothing that can prompt; one fixed
   private scratch working directory (WORKDIR), so the login's own config gains at most one project entry;
-- the login is the account selected for new work (``accounts.capture_selection``, under the account-switch gate: a
-  switch in progress refuses with 409 instead of racing it), applied to a sanitized environment
-  (``launch.sanitize_environment`` drops every API key, auth token, provider switch and base URL, so there is no API-key
-  route to fall back to); the CLI's init frame must report the literal ``apiKeySource: 'none'``, no tools and no MCP
-  servers, else the process is stopped and the call refused;
+- capture the account selected for new work once under the existing switch gate. Keep its exact annual enrollment in
+  memory, or use a verified monthly login for that same account if the annual capture is unavailable. An unregistered
+  legacy account keeps its stored route. The print child starts under the shared gate, in a sanitized environment;
+- the annual route checks first-party token auth in the same environment before print mode. All print calls need the
+  literal ``apiKeySource: 'none'`` init witness, no tools or MCP servers, and a successful result. Contradictory native
+  evidence is not accepted; raw diagnostics are never published;
 - a time limit (TIME_LIMIT): the process group is killed when it passes, when the page goes away (``gone``: its Cancel or
   a closed window ends the request's connection), or on any failure; nothing outlives the request.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -26,16 +29,17 @@ import signal
 import subprocess
 import threading
 import time
+from types import MappingProxyType
 
-from claude_headless.accounts import account_environment, capture_selection, transition_lock
-from claude_headless.launch import CLI, sanitize_environment
+from claude_headless.accounts import account_environment, capture_selection, login_health, transition_lock
+from claude_headless.annual_enrollment import AnnualCredentialUnavailable, capture_launch_credential
+from claude_headless.launch import CLI, _with_annual_token, _without_annual_overrides, sanitize_environment
 
 MODEL = re.compile(r'claude-(?:opus|sonnet|haiku|fable)-[0-9]+(?:-[0-9]+)*')
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 TIME_LIMIT = 300            # seconds for the whole call
 SYSTEM_LIMIT = 64 * 1024    # UTF-8 bytes; the system prompt is one argv string (Linux caps one at 128 KiB)
 BODY_LIMIT = 8 * 1024 * 1024
-ERROR_LIMIT = 400           # characters of a CLI error shown to the page
 WORKDIR = Path.home() / '.local/state/opencode-companion/transcription-pane/note-writer'
 
 
@@ -45,6 +49,62 @@ class WriterError(Exception):
     def __init__(self, code, status, message):
         super().__init__(message)
         self.code, self.status = code, status
+
+
+@dataclass(frozen=True, slots=True)
+class WriterRoute:
+    """An in-memory writer choice, not a host ticket or a serializable run field."""
+
+    account: MappingProxyType = field(repr=False)
+    annual: object = field(default=None, repr=False)
+    monthly_identity: str | None = field(default=None, repr=False)
+
+    @property
+    def binding(self):
+        """Give quota only the route facts it can match, never the capture or comparison input."""
+        return {'mode': 'annual_oauth' if self.annual is not None else 'stored_oauth',
+                'label': self.account['label'],
+                'revision': self.annual.revision if self.annual is not None else None}
+
+
+# @beacon[
+#   id=opc-pane@capture_route,
+#   slice_labels=opc-pane,opc-boom,opc-claude-seats,
+#   kind=ast,
+#   comment=Capture one selected account and owner-only annual revision for the sealed writer. If local capture is unavailable, verify the same selected folder's monthly Max route and warn. The Boom can carry this object from early quota admission to the one print spawn without saving it.,
+# ]
+def capture_route(*, select=None, cli=None, base_env=None, gate=None, gone=None, deadline=None, clock=time.monotonic):
+    """Keep one launch selection; only a failed local annual capture can select the verified monthly fallback."""
+    try:
+        account = capture_selection(for_launch=True) if select is None else select()
+    except RuntimeError:
+        raise WriterError(409, 'switching', 'a Claude account switch is in progress; try again once it settles') from None
+    except (OSError, ValueError, TypeError, AttributeError):
+        raise WriterError(503, 'account', 'the Claude account selected for new work could not be read') from None
+    try:
+        captured = MappingProxyType({key: account.get(key) for key in ('label', 'config_dir', 'identity',
+                                                                       'login_at', 'epoch')})
+        annual = capture_launch_credential(captured['label'])
+    except AnnualCredentialUnavailable as unavailable:
+        from claude_headless.host import _annual_native_identity, safe_auth, subscription_problems
+
+        raw, code = _native_status(environment(captured, base_env), cli or CLI, gate or transition_lock, gone,
+                                   deadline if deadline is not None else clock() + TIME_LIMIT, clock)
+        email = raw.get('email')
+        auth = safe_auth(raw)
+        auth['apiKey'] = bool(raw.get('apiKey')) or raw.get('apiKeySource') not in (None, 'none')
+        if (code != 0 or auth.get('authMethod') != 'claude.ai' or raw.get('auth_conflict')
+                or not isinstance(email, str) or email.casefold() != unavailable.expected_email
+                or subscription_problems(auth)
+                or login_health(captured, raw)['usable_for_new_work'] is False):
+            raise WriterError(502, 'route', 'Claude Code did not verify the same account on the monthly fallback') from None
+        logging.getLogger(__name__).warning(
+            'Claude %s: annual credential could not be captured; using the verified monthly login for this call.',
+            captured['label'])
+        return WriterRoute(captured, monthly_identity=_annual_native_identity(email))
+    except (OSError, ValueError, TypeError, AttributeError):
+        raise WriterError(503, 'account', 'the selected Claude credential could not be read') from None
+    return WriterRoute(captured, annual)
 
 
 def argv(model, effort, system, cli=CLI):
@@ -57,8 +117,8 @@ def argv(model, effort, system, cli=CLI):
 
 
 def environment(account, base=None):
-    """The selected login's environment, after sanitization (no API key, token, provider or base-URL override)."""
-    env = account_environment(sanitize_environment(os.environ if base is None else base)[0], account)
+    """Build the captured folder's environment without inherited auth, provider or billing overrides."""
+    env = account_environment(_without_annual_overrides(sanitize_environment(base)[0]), account)
     env.update(DISABLE_AUTOUPDATER='1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
     return env
 
@@ -80,29 +140,72 @@ def stop(process, grace=2.0):
             continue
 
 
-def _plain(text):
-    text = ' '.join(str(text or '').split())
-    return text if len(text) <= ERROR_LIMIT else text[:ERROR_LIMIT - 1] + '…'
+def _native_status(env, cli, gate, gone, deadline, clock):
+    """Read the native route status without provider work, diagnostics, or a held transition lock."""
+    try:
+        with gate(shared=True):
+            process = subprocess.Popen([cli, '--debug-to-stderr', 'auth', 'status', '--json'], env=env,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       start_new_session=True)
+    except RuntimeError:
+        raise WriterError(409, 'switching', 'a Claude account switch is in progress; try again once it settles') from None
+    except (OSError, ValueError):
+        raise WriterError(503, 'cli', 'Claude Code could not check the selected authentication route') from None
+    try:
+        while True:
+            try:
+                out, _ = process.communicate(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if gone is not None and gone():
+                    raise WriterError(499, 'gone', 'the page went away; stopped') from None
+                if clock() > deadline:
+                    raise WriterError(504, 'timeout', 'Claude did not finish checking the selected route; stopped') from None
+        try:
+            raw = json.loads(out)
+        except (ValueError, UnicodeError):
+            raw = None
+        if not isinstance(raw, dict):
+            raise WriterError(502, 'route', 'Claude Code did not provide usable authentication route evidence')
+        return raw, process.returncode
+    finally:
+        stop(process)
+        process.stdout.close()
 
 
-def _unsealed(init):
-    """Why an init frame lacks the literal subscription witness or the existing no-tools/MCP seal, or None."""
+def _unsealed(init, *, annual_auth=None, monthly_identity=None):
+    """Check the print seal and any facts the print process actually supplies about the verified route."""
     if init.get('apiKeySource') != 'none':
         return 'Claude Code did not prove the subscription login (apiKeySource must be none, never an API key); nothing was sent back'
     if init.get('tools') or init.get('mcp_servers'):
         return 'Claude Code started with tools or MCP servers; refused'
+    # Print mode is not SDK initialize. Use the same contradiction checks for facts that are actually
+    # present, without requiring an SDK-only account block or treating absence as route evidence.
+    if annual_auth is not None:
+        from claude_headless.host import _annual_initialize
+        if not (_annual_initialize(init, annual_auth)['accepted']
+                and _annual_initialize({'account': init}, annual_auth)['accepted']):
+            return 'Claude Code contradicted the verified annual subscription route'
+    elif monthly_identity is not None:
+        from claude_headless.host import _annual_account_evidence
+        account = init.get('account')
+        for facts in (init, account if isinstance(account, dict) else {}):
+            if (facts.get('apiProvider') not in (None, 'firstParty') or facts.get('authMethod') not in (None, 'claude.ai')
+                    or facts.get('apiKeySource') not in (None, 'none') or facts.get('apiKey') or facts.get('tokenSource')
+                    or facts.get('auth_conflict') or 'mismatch' in _annual_account_evidence(facts, monthly_identity).values()):
+                return 'Claude Code contradicted the verified monthly subscription route'
     return None
 
 
 # @beacon[
 #   id=opc-pane@note_writer.write,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Claude writes the note: ONE sealed, one-shot Claude Code call on Dan's Max subscription for the Edit Note window. Validates the model (claude-opus/sonnet/haiku/fable-N…) and effort (low…max) and the prompt sizes; captures the account selected for new work under the account-switch gate (capture_selection; a switch in progress is 409, never raced) and spawns the pinned CLI under the gate's shared side in print mode with the prompt on stdin, --no-session-persistence (never a session anywhere, never in claude_usage), --safe-mode, no setting sources, hooks off, no MCP, no tools, no slash commands, no Chrome, dontAsk with no prompts, in its own process group in a fixed private scratch folder, the environment sanitized (no API key or token) then given the selected login. Requires an explicit literal apiKeySource none in the init frame (missing, null and other values fail), no tool or MCP server, both while waiting and after exit; the route reports that actual witness without an absence fallback. Kills the group past TIME_LIMIT, when gone() says the page went away, or on any failure. Answers {text, model, effort, account, seconds, usage, route} or raises WriterError with a plain message (a CLI error's own words, bounded; never stderr).,
+#   comment=One sealed print call for Edit Note and the Boom. Use one captured route for annual native status and print, requiring the literal subscription seal and a successful result without affirmative route contradictions. Spawn under the shared transition gate, with stdin and no tools or persistence; cancellation and timeout stop the process group. Return useful text and safe provenance, never raw diagnostics.,
 # ]
-def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=CLI, workdir=None, select=capture_selection,
-          gate=transition_lock, base_env=None, clock=time.monotonic):
-    """Runs the one call; answers text and the actual literal subscription witness, or raises WriterError."""
+def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None, workdir=None, select=None,
+          gate=None, base_env=None, clock=time.monotonic, route=None):
+    """Run one call on the captured route; return text and the actual seal witness or a safe WriterError."""
     if not isinstance(model, str) or not MODEL.fullmatch(model):
         raise WriterError(400, 'schema', 'model must be a Claude model id (claude-opus-5-5, claude-sonnet-5-5, …)')
     if effort not in EFFORTS:
@@ -111,27 +214,51 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=CLI, 
         raise WriterError(400, 'schema', 'the system prompt must be text up to 64 KiB')
     if not isinstance(user, str) or not user.strip():
         raise WriterError(400, 'schema', 'the prompt is empty')
-    try:
-        account = select()
-    except RuntimeError:
-        raise WriterError(409, 'switching', 'a Claude account switch is in progress; try again once it settles') from None
-    except (OSError, ValueError):
-        raise WriterError(503, 'account', 'the Claude account selected for new work could not be read') from None
+    cli, gate = cli or CLI, gate or transition_lock
+    started = clock()
+    if route is None:
+        route = capture_route(select=select, cli=cli, base_env=base_env, gate=gate, gone=gone,
+                              deadline=started + limit, clock=clock)
+    account = route.account
     folder = Path(workdir) if workdir is not None else WORKDIR
     try:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError:
         raise WriterError(503, 'cli', 'the note writer has no scratch folder') from None
-    started = clock()
+    try:
+        env = environment(account, base_env)
+    except (TypeError, ValueError):
+        raise WriterError(503, 'cli', 'Claude Code could not prepare the selected route') from None
+    command = argv(model, effort, system, cli)
+    annual_auth = None
+    if route.annual is not None:
+        from claude_headless.host import _annual_auth
+
+        env = _with_annual_token(env, route.annual)
+        raw, code = _native_status(env, cli, gate, gone, started + limit, clock)
+        try:
+            annual_auth = _annual_auth(raw, code, route.annual)
+        except RuntimeError:
+            raise WriterError(502, 'route', 'Claude Code did not verify the enrolled first-party annual route') from None
+        finally:
+            del raw
+    if annual_auth is not None or route.monthly_identity is not None:
+        command.insert(1, '--debug-to-stderr')
+        if gone is not None and gone():
+            raise WriterError(499, 'gone', 'the page went away; stopped')
+        if clock() - started > limit:
+            raise WriterError(504, 'timeout', f'Claude did not finish within {limit} s; stopped')
     try:
         with gate(shared=True):
-            process = subprocess.Popen(argv(model, effort, system, cli), cwd=str(folder), env=environment(account, base_env),
+            process = subprocess.Popen(command, cwd=str(folder), env=env,
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                        start_new_session=True)
     except RuntimeError:
         raise WriterError(409, 'switching', 'a Claude account switch is in progress; try again once it settles') from None
-    except OSError:
+    except (OSError, ValueError):
         raise WriterError(503, 'cli', 'Claude Code could not be started') from None
+    finally:
+        del env
     seen = {'init': None, 'result': None, 'text': []}
 
     def feed():
@@ -157,8 +284,9 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=CLI, 
                 seen['init'] = frame
             elif frame.get('type') == 'result':
                 seen['result'] = frame
-            elif frame.get('type') == 'assistant':
-                for block in (frame.get('message') or {}).get('content') or []:
+            elif frame.get('type') == 'assistant' and isinstance(message := frame.get('message'), dict):
+                blocks = message.get('content')
+                for block in blocks if isinstance(blocks, list) else ():
                     if isinstance(block, dict) and block.get('type') == 'text' and isinstance(block.get('text'), str):
                         seen['text'].append(block['text'])
 
@@ -173,7 +301,8 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=CLI, 
                 break
             except subprocess.TimeoutExpired:
                 pass
-            why = _unsealed(seen['init']) if seen['init'] is not None else None
+            why = (_unsealed(seen['init'], annual_auth=annual_auth, monthly_identity=route.monthly_identity)
+                   if seen['init'] is not None else None)
             if why:
                 stopped = WriterError(502, 'route', why)
             elif clock() - started > limit:
@@ -196,21 +325,26 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=CLI, 
     init, result = seen['init'], seen['result']
     if init is None:
         raise WriterError(502, 'cli', f'Claude Code ended (exit {process.returncode}) without starting the call')
-    why = _unsealed(init)
+    why = _unsealed(init, annual_auth=annual_auth, monthly_identity=route.monthly_identity)
     if why:
         raise WriterError(502, 'route', why)
     if result is None:
         raise WriterError(502, 'cli', f'Claude Code ended (exit {process.returncode}) without a reply')
-    if result.get('is_error') or result.get('subtype') != 'success':
-        said = result.get('result') if isinstance(result.get('result'), str) and result['result'].strip() else result.get('subtype')
-        raise WriterError(502, 'claude', 'Claude Code: ' + _plain(said or 'the call failed'))
+    if process.returncode != 0 or result.get('is_error') or result.get('subtype') != 'success':
+        raise WriterError(502, 'claude', 'Claude Code did not complete the call')
     text = result.get('result') if isinstance(result.get('result'), str) else ''.join(seen['text'])
+    if route.annual is not None and route.annual.token in text:
+        raise WriterError(502, 'claude', 'Claude Code did not return a usable reply')
     if not text.strip():
         raise WriterError(502, 'claude', 'Claude answered with no text')
     usage = result.get('usage') if isinstance(result.get('usage'), dict) else {}
-    return {'text': text, 'model': init.get('model') or model, 'effort': effort, 'account': account.get('label'),
-            'seconds': round(clock() - started, 1), 'durationMs': result.get('duration_ms'),
-            'usage': {key: usage.get(key) for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens',
-                                                      'cache_creation_input_tokens')},
+    actual_model = init.get('model')
+    return {'text': text, 'model': actual_model if isinstance(actual_model, str) and MODEL.fullmatch(actual_model) else model,
+            'effort': effort, 'account': account.get('label'),
+            'seconds': round(clock() - started, 1),
+            'durationMs': result['duration_ms'] if type(result.get('duration_ms')) is int else None,
+            'usage': {key: usage[key] if type(usage.get(key)) is int else None
+                      for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens',
+                                  'cache_creation_input_tokens')},
             'route': {'apiKeySource': init['apiKeySource'], 'tools': len(init.get('tools') or []),
                       'mcpServers': len(init.get('mcp_servers') or [])}}

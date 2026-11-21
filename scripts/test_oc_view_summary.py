@@ -122,7 +122,7 @@ def test_writer_failure_is_explicit_not_a_core_failure(monkeypatch):
     def fail(*a, **k):
         raise RuntimeError("Fixture transport unavailable")
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=fail))
-    assert "Fixture transport" in S.summarize_one("Evidence", "claude-opus-5-5", "high")["error"]
+    assert S.summarize_one("Evidence", "claude-opus-5-5", "high")["error"] == "The summary writer failed"
 
 
 def test_wire_additions_keep_original_types_and_actual_fallback_clocks():

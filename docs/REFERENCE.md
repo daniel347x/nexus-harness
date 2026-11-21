@@ -487,10 +487,14 @@ budget. Explicit full work can upgrade unstarted work or remain owed behind a us
 account/cut/time/counters but starts a one-hour automatic retry wait. The terminal error and next eligibility stay
 visible; even a changed question's configuration/purpose exception does not bypass its own failed-attempt wait.
 Explicit `--refresh` retries immediately. Reading a cached account precedes Max quota admission; unknown quota
-retains the existing warning/attempt behavior, with no account switching or silent provider fallback. One sealed
-tool-free `note_writer.write` call produces a standing account; the existing six writer slots are shared across owners
-and checkouts, not six per process. Preparation and gathering never consume a writer slot. Own account hits avoid
-model/agent work. Native gatherer usage and sealed usage are separate.
+retains the existing warning/attempt behavior. A fresh standing account takes one in-memory writer route before the
+early Max quota check and optional gatherer. The writer uses that exact account and annual revision, even if the default
+or enrollment changes before spawn. Unavailable annual capture can use the verified monthly login for that same
+account, with a warning; a rejection never triggers another call. The annual check keeps the existing weekly threshold
+on current evidence without a host seat cap. The foreground question combiner takes its own route only when it runs
+and does not gain a quota check. Cache hits and retained results take no new credential. One sealed tool-free
+`note_writer.write` call produces the standing account. The six writer slots are shared across owners and checkouts;
+preparation and gathering never take one. Native gatherer usage and sealed usage are separate.
 
 **Evidence and storage.** `oc_view_story` walks the complete numeric registry, whole report notes including dated
 continuations, historical/current Briefs, recursive decisions, actual plan/scope names, the whole Ledger and

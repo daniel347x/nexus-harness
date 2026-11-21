@@ -793,13 +793,13 @@ def _entry_after(run, previous, account, bundle, base=None):
 #   id=oc-view-run@owner,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The recoverable detached owner uses the existing fresh-socket large-response HTTP client across gathering and writer waits (in tool mode the other-sources index, the gatherer and the answering agent's wait); freshness ownership and local publication remain unchanged; a failed build records its one-hour retry and completes the text caller's wait marker.,
+#   comment=The recoverable detached owner supplies the sealed standing writer and its bound quota check only for actual new work. A question keeps the host-routed answerer. The fresh-socket client, failed-attempt hour, local publication and wait markers are unchanged.,
 # ]
 async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=None, quota=None, clock=time.time,
                 answerer=None, sources=None):
     """The same lifecycle in both phases, with uncapped source-response transport.
-    Tool mode's answering agent (`answerer`, default oc_view_answer.answer) and other-sources index (`sources`,
-    default oc_view_sources.other_sources) are the owner's too; the sealed `writer` is never called for a tool run.
+    The default standing writer takes its route at early admission, only when a new generation is needed.
+    A tool run calls its host-routed answering agent (`answerer`), never the standing writer.
 
     The SDK's SSE event limit rejects large complete program inventories and
     disguises that local parse failure as a lost reply. The existing stdlib
@@ -810,7 +810,7 @@ async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=
     """
     from oc_view_cache import SCRATCH, choose_action, cache_sweep
     from oc_view_story import gather_program, current_material
-    from oc_view_summary import build_prompt, summarize_one, quota_check
+    from oc_view_summary import build_prompt, quota_check
     run = cache.load_run(run_id)
     if not run or run.get("state") in TERMINAL:
         return run
@@ -825,12 +825,12 @@ async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=
                 if wf is None:
                     from oc_seal import SealClient
                     async with SealClient() as client:
-                        return await _execute(cache, run, client, gather or gather_program, researcher, writer or summarize_one,
+                        return await _execute(cache, run, client, gather or gather_program, researcher, writer,
                                               quota or quota_check, current_material, build_prompt, clock,
-                                              answerer=answerer, sources=sources)
-                return await _execute(cache, run, wf, gather or gather_program, researcher, writer or summarize_one,
+                                              answerer=answerer, sources=sources, bind_quota=quota is None)
+                return await _execute(cache, run, wf, gather or gather_program, researcher, writer,
                                       quota or quota_check, current_material, build_prompt, clock,
-                                      answerer=answerer, sources=sources)
+                                      answerer=answerer, sources=sources, bind_quota=quota is None)
     except BlockingIOError:
         return cache.load_run(run_id)  # Another incarnation already owns this same receipt.
     except Exception as error:
@@ -1404,14 +1404,15 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
 #   id=oc-view-run@execute,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One build. The standing account on the sealed writer: metadata probe, the deterministic packet with its earlier-record Docks (Dan's ruling 1) and the changes since the delta base (its frame, the card whole with the SkyView and current Briefs, fitted to half the 700K ceiling by §4's fallback, _fit_frame), the measured direct prompt routed by plan_build (whole packet under the 300K budget; gatherer selection over it, a delta when its update is due, its gatherer alone given the references block, _standing_references), the ceiling guard, the sealed writer, and publication with the deterministic packet as the shared gathering. A question is always a tool run, built through _tool_generation (the packet with its earlier records, the other-sources index, a follow-up's earlier questions whole, the gatherer on its route, the ceiling C, the answering agent; the sealed writer never called) and sharing the publication tail; a sealed question run left from before (no tools) is never generated, only an answer it already generated is published.,
+#   comment=One build: settle cache and probes before admitting new standing work. Keep one private writer route from quota before the optional gatherer through the one sealed call under a shared writer slot. Publish the generation once; a lost owner with no retained sealed result is not license to replay. Tool mode shares publication but keeps its own gatherer and host-routed answerer.,
 # ]
 async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock, *,
-                   answerer=None, sources=None):
+                   answerer=None, sources=None, bind_quota=False):
     """Measure, route and build one account. The standing account: the whole packet under the budget, a gatherer's
     selection over it (a delta on its previous account when one is due), never a writer prompt over the ceiling.
     A question is a tool run (run["tools"]), generated by _tool_generation (`answerer`, `sources`) and published
-    by the same tail; a question never reaches the sealed writer."""
+    by the same tail. Only fresh standing work captures a local writer route, shared by its early quota read
+    and its actual sealed call after any gatherer; a question never reaches the standing writer."""
     from oc_view_cache import CEILING_TOKENS, account_key, choose_action, effective_hint, opus_tokens, plan_build, _usable
     scratch = Path(run["scratch"])
     tool = isinstance(run.get("tools"), dict)
@@ -1497,7 +1498,11 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                           baseKey=(standing_key if plan["kind"] == "delta" else None))
             _save_run(cache, run, observedCut=packet.get("cut"), gatheringAction=run.get("route"))
             await _generation_marker(cache, run, wf)
-            refusal, quota_line = await asyncio.to_thread(quota)
+            route = None
+            if writer is None:
+                from oc_view_summary import _writer, summarize_one
+                route = await asyncio.to_thread(_writer().capture_route)
+            refusal, quota_line = await asyncio.to_thread(quota, **({"route": route} if bind_quota and route else {}))
             _save_run(cache, run, quota=quota_line)
             if refusal:
                 with cache.lock():
@@ -1573,7 +1578,8 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                       estimatedTokens=opus_tokens(prompt))
             def call():
                 with writer_slot(cache.directory.parent):
-                    return writer(prompt, run["configuration"]["model"], run["configuration"]["effort"])
+                    args = (prompt, run["configuration"]["model"], run["configuration"]["effort"])
+                    return writer(*args) if writer is not None else summarize_one(*args, route=route)
             account = await asyncio.to_thread(call)
             if account.get("status") != "ready" or not str(account.get("text") or "").strip():
                 raise RuntimeError(account.get("error") or "The account writer returned no useful text.")

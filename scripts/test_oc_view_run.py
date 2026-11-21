@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -101,6 +102,217 @@ class WF:
 
 async def gather(*a, **kw):
     return bundle()
+
+
+@pytest.fixture
+def sealed_native(tmp_path, monkeypatch):
+    """Real capture and Popen with fixture auth and print frames; record only non-secret predicates."""
+    import oc_backend
+    import oc_usage
+    from claude_headless import accounts, annual_enrollment
+
+    native = S._writer()
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    work = home / ".claude-work"
+    private_input = "fixture-" + "boom-grant"
+    accounts._write(accounts.registry_path(), {"emails": {"personal": "a@example.invalid", "work": "b@example.invalid"},
+                                               "directories": [str(work)]})
+    accounts._write(accounts.selector_path(), {"label": "personal", "config_dir": None, "epoch": 1})
+    enrolled = annual_enrollment._store("personal", private_input)
+    cli = tmp_path / "claude"
+    calls = tmp_path / "observations.jsonl"
+    cli.write_text("#!" + sys.executable + "\n" + r'''
+import json, os, sys
+from pathlib import Path
+
+is_auth = 'auth' in sys.argv and 'status' in sys.argv
+token = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')
+expected = 'fixture-' + 'boom-grant'
+folder = os.environ.get('CLAUDE_CONFIG_DIR')
+contaminated = any(k in os.environ for k in ('ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USER_EMAIL',
+                                             'CLAUDE_CODE_OAUTH_REFRESH_TOKEN'))
+if is_auth:
+    if os.environ.get('WRITER_MONTHLY') and token is None:
+        print(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai', 'apiProvider': 'firstParty',
+                          'email': 'a@example.invalid', 'subscriptionType': 'max'}))
+    else:
+        print(json.dumps({'loggedIn': bool(token), 'authMethod': 'oauth_token', 'apiProvider': 'firstParty'}))
+else:
+    prompt = sys.stdin.read()
+    print(json.dumps({'type': 'system', 'subtype': 'init', 'apiKeySource': 'none', 'tools': [], 'mcp_servers': []}))
+    failed = bool(os.environ.get('WRITER_REFUSAL'))
+    text = ('Raw refusal ' + expected if failed else
+            '{"related":[1]}' if '### New question' in prompt else 'FOR: Built.\n\nTHE STORY SO FAR: Stable.\n\nSTATUS: Ready.')
+    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': failed, 'result': text}))
+with Path(os.environ['FIXTURE_OBSERVATIONS']).open('a') as out:
+    out.write(json.dumps({'auth': is_auth, 'exact': token == expected, 'stored': token is None,
+                          'canonical': folder is None, 'clean': not contaminated,
+                          'argv_clean': all(expected not in arg for arg in sys.argv)}) + '\n')
+''')
+    cli.chmod(0o700)
+    monkeypatch.setattr(native, "CLI", str(cli))
+    monkeypatch.setattr(native, "WORKDIR", tmp_path / "writer")
+    monkeypatch.setenv("FIXTURE_OBSERVATIONS", str(calls))
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "ambient-not-the-capture")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/not-a-native-folder")
+    for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USER_EMAIL", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN"):
+        monkeypatch.setenv(key, "ambient-not-the-capture")
+    rows, observations = [], []
+    def monthly_unavailable(label):
+        raise oc_backend.SeatError("no enrolled native Max login currently holds " + label)
+    def no_provider(*a, **kw):
+        pytest.fail("the lapsed meter should not use a provider or renewal transport")
+    account_usage = oc_usage.account_usage
+    def read_meter(label, **kwargs):
+        observations.append((label, kwargs.get("credential_binding")))
+        return account_usage(label, fetch=no_provider, **kwargs)
+    monkeypatch.setattr(oc_usage, "account_usage", read_meter)
+    monkeypatch.setattr(oc_usage, "claude_usage", no_provider)
+    monkeypatch.setattr(oc_usage, "CLAUDE_CACHE_DIR", tmp_path / "meter")
+    monkeypatch.setattr(oc_backend, "account_for_label", monthly_unavailable)
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: SimpleNamespace(call=lambda *a, **kw: list(rows)))
+    monkeypatch.setattr(oc_backend, "load_settings", lambda: {"claude_quota_seven_day": .97})
+    monkeypatch.setattr(accounts, "login_rows", lambda: [{"label": "personal", "login": {"state": "expired"}}])
+    monkeypatch.setattr(oc_backend, "selected_account", lambda: pytest.fail("no selection read at quota"))
+    def selected_rows():
+        return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+    return SimpleNamespace(accounts=accounts, annual_enrollment=annual_enrollment, backend=oc_backend, native=native,
+                           rows=rows, observations=observations, calls=selected_rows, work=work, canary=private_input,
+                           binding={"mode": "annual_oauth", "label": "personal", "revision": enrolled["revision"]})
+
+
+def test_standing_writer_keeps_admitted_enrollment_across_real_replacement(cache, sealed_native, monkeypatch):
+    fixture = sealed_native
+    wait = []
+    real_slot = R.writer_slot
+    @contextmanager
+    def replace_in_slot(root, **kwargs):
+        # This is after the early quota read and before the actual Popen. The lock is free for a real switch.
+        assert fixture.observations == [("personal", fixture.binding)]
+        with fixture.accounts.transition_lock(), fixture.accounts.selector_lock():
+            fixture.annual_enrollment._store("personal", "replacement-fixture")
+            fixture.accounts._write(fixture.accounts.selector_path(),
+                                    {"label": "work", "config_dir": str(fixture.work), "epoch": 2})
+        wait.append(True)
+        with real_slot(root, **kwargs):
+            yield
+    monkeypatch.setattr(R, "writer_slot", replace_in_slot)
+    run = requested(cache, json_mode=True)
+    answer = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, clock=lambda: 11000))
+    assert answer["state"] == "ready" and wait == [True]
+    stored = cache.load_entry(run["key"])
+    assert stored["account"]["account"] == "personal"
+    assert "weekly unknown" in answer["quota"]
+    assert fixture.calls() == [{"auth": auth, "exact": True, "stored": False, "canonical": True, "clean": True,
+                                "argv_clean": True} for auth in (True, False)]
+    assert os.environ["CLAUDE_CODE_OAUTH_TOKEN"] == "ambient-not-the-capture"
+    unrelated = subprocess.run([sys.executable, "-c", "import os; print(os.environ['CLAUDE_CODE_OAUTH_TOKEN'])"],
+                               check=True, capture_output=True, text=True)
+    assert unrelated.stdout.strip() == "ambient-not-the-capture"
+    for public in (answer, stored):
+        published = json.dumps(public)
+        assert fixture.canary not in published and fixture.binding["revision"] not in published
+
+
+@pytest.mark.parametrize("shape", ["fresh_week", "fresh_provider_refusal", "paid_allowed", "foreign_revision",
+                                   "foreign_generation", "foreign_account", "stale"])
+def test_standing_quota_uses_only_current_bound_frames(cache, sealed_native, shape):
+    fixture = sealed_native
+    now = time.time()
+    account = {"label": "personal", "epoch": 1, "identity": "routing-fixture"}
+    info = {"status": "rejected" if shape == "fresh_provider_refusal" else "allowed_warning",
+            "rateLimitType": "seven_day", "resetsAt": now + 40000,
+            "unifiedWindows": {"seven_day": {"utilization": .97, "resetsAt": now + 40000}},
+            "overageStatus": "allowed"}  # A paid flag must not erase an explicit current rejection.
+    if shape != "paid_allowed" and shape != "fresh_provider_refusal":
+        info.pop("overageStatus")
+    fixture.rows.append({"execution_id": "cc-fixture", "generation": 2, "account": account,
+                         "credential_binding": {**fixture.binding, **({"revision": "f" * 32}
+                                                if shape == "foreign_revision" else {})},
+                         "last_rate_limit_account": {**account, **({"epoch": 2} if shape == "foreign_account" else {})},
+                         "last_rate_limit_generation": 1 if shape == "foreign_generation" else 2,
+                         "last_rate_limit_info": info, "last_rate_limit_at": now - (420 if shape == "stale" else 1),
+                         "last_rate_limit_cursor": "fixture:1"})
+    run = requested(cache, json_mode=True)
+    answer = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, clock=lambda: 11000))
+    assert fixture.observations == [("personal", fixture.binding)]
+    if shape in ("fresh_week", "fresh_provider_refusal"):
+        assert answer["state"] == "failed" and answer["quotaRefused"]
+        assert cache.load_entry(run["key"])["attempt"]["quotaRefused"]
+        assert fixture.calls() == []
+    else:
+        assert answer["state"] == "ready"
+        assert len(fixture.calls()) == 2
+        assert ("weekly unknown" in answer["quota"]) is (shape != "paid_allowed")
+
+
+def test_standing_monthly_fallback_checks_and_spawns_the_verified_stored_route(cache, sealed_native, monkeypatch):
+    fixture = sealed_native
+    fixture.annual_enrollment._record_path("personal").unlink()
+    monkeypatch.setenv("WRITER_MONTHLY", "1")
+    metered = []
+    def stored_meter(records, *, account, credential_binding, include_extra_usage):
+        assert fixture.calls() and fixture.calls()[0]["stored"], "native verification precedes quota"
+        metered.append((account["label"], account["config_dir"], credential_binding))
+        return {"windows": {}}
+    monkeypatch.setattr(fixture.backend, "quota_snapshot", stored_meter)
+    run = requested(cache, json_mode=True)
+    answer = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, clock=lambda: 11000))
+    assert answer["state"] == "ready"
+    assert metered == [("personal", None, {"mode": "stored_oauth", "label": "personal", "revision": None})]
+    assert all(event["stored"] and event["canonical"] for event in fixture.calls())
+
+
+def test_foreground_combiner_uses_fresh_capture_only_for_eligible_comparison(cache, sealed_native, monkeypatch):
+    fixture = sealed_native
+    key, _ = seed(cache, hint="Which test failed?", mode="tools")
+    hint = "What fixed it?"
+    chosen = R.follow_up(cache, hint)
+    assert chosen["related"] == [key]
+    assert [r["auth"] for r in fixture.calls()] == [True, False]
+    assert all(r["exact"] for r in fixture.calls())
+    assert R.follow_up(cache, hint)["related"] == [key]
+    assert len(fixture.calls()) == 2
+    monkeypatch.setenv("WRITER_REFUSAL", "1")
+    other = "And what broke it?"
+    failed = R.follow_up(cache, other)
+    assert failed["related"] == [] and failed["error"] == "Claude Code did not complete the call"
+    assert cache.load_thread(C.account_key(PROGRAM, other) + "|tools") is None
+    assert len(fixture.calls()) == 4 and fixture.observations == []
+
+
+def test_standing_owner_loss_and_retained_generation_do_not_capture_again(cache, sealed_native):
+    fixture = sealed_native
+    run = requested(cache, json_mode=True)
+    R._save_run(cache, run, state="summarizing")
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, clock=lambda: 11000))
+    assert result["state"] == "failed" and "not replayed" in result["error"]
+    run = requested(cache, refresh=True, json_mode=True)
+    path = cache.scratch / run["runId"]
+    path.mkdir(parents=True, exist_ok=True)
+    R._save_run(cache, run, state="summarizing", scratch=str(path))
+    R.write_json(path / "generation.json", {"account": account(11001), "bundle": bundle(), "packet": None,
+                                             "base": None})
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, clock=lambda: 11001))
+    assert result["state"] == "ready" and result["localPublished"]
+    assert fixture.calls() == [] and fixture.observations == []
+
+
+def test_standing_no_op_probe_does_not_capture_a_route(cache, monkeypatch):
+    seed(cache, at=9800)
+    def unexpected():
+        pytest.fail("a no-op packet must not capture or meter a writer route")
+    monkeypatch.setattr(S._writer(), "capture_route", unexpected)
+    run = R.request(cache, key=C.account_key(PROGRAM, None), configuration=CONFIG, row=row_data(), now=11000,
+                    check_unknown=True, json_mode=True,
+                    start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert run["kind"] == "probe"
+    async def unchanged(*a, **kw):
+        return bundle(changed=False)
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=unchanged, clock=lambda: 11000))
+    assert result["state"] == "ready" and result["noGeneration"]
 
 
 def run_owner(cache, run, *, wf=None, **kw):

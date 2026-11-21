@@ -1,10 +1,7 @@
-"""Claude writes the note (note_writer.py, POST /api/note-writer): the one sealed Claude Code call, with a FAKE CLI.
+"""Claude writes the note (note_writer.py, POST /api/note-writer): the sealed call with an inert CLI.
 
-The fake CLI is a small script in a scratch folder that records its argument vector, working folder, environment and
-stdin, then plays one scenario (a reply, an API-key route, a missing or nonliteral subscription witness, tools, a CLI
-error, silence, a hang with a child process).
-The selected account, the switch gate and the base environment are injected: the real CLI, Dan's login, the Library
-and the real WSL state are never touched.
+The fixture records the sealed arguments, working folder, environment checks and stdin, then plays a reply or failure.
+Fixture native auth status and print mode are separate. Annual custody is recorded only as predicates, never a value.
 """
 import scratch_settings  # noqa: F401
 import functools
@@ -21,20 +18,41 @@ import time
 import unittest
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import server  # noqa: E402
 import note_writer  # noqa: E402
+from claude_headless import accounts, annual_enrollment  # noqa: E402
 
 FAKE = r'''
 import json, os, subprocess, sys, time
 record = os.environ['FAKE_RECORD']
 mode = os.environ.get('FAKE_MODE', 'ok')
+annual = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')
+expected = 'fixture-' + 'writer-grant'
+if 'auth' in sys.argv and 'status' in sys.argv:
+    with open(record + '.auth', 'a') as out:
+        out.write(json.dumps({'annual': annual == expected, 'stored': annual is None,
+                              'config': os.environ.get('CLAUDE_CONFIG_DIR')}) + '\n')
+    auth = {'loggedIn': True, 'authMethod': 'oauth_token' if annual else 'claude.ai', 'apiProvider': 'firstParty'}
+    if not annual:
+        auth.update(email='fixture@example.invalid', subscriptionType='max')
+    if mode == 'status_wrong':
+        auth.update(email='other@example.invalid')
+    if mode == 'status_absent':
+        auth.pop('email', None); auth.pop('authMethod', None)
+    if mode == 'status_bad_source':
+        auth.update(authMethod='claude.ai')
+    print(json.dumps(auth))
+    sys.exit(0)
 data = sys.stdin.buffer.read().decode('utf-8')
-keep = ('CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDECODE',
+keep = ('CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDECODE',
         'CLAUDE_CODE_SESSION_ID', 'DISABLE_AUTOUPDATER', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'KEEP_ME')
 facts = {'argv': sys.argv, 'cwd': os.getcwd(), 'env': {k: os.environ.get(k) for k in keep}, 'stdin': data,
+         'annual': annual == expected, 'stored': annual is None,
+         'override': any(k in os.environ for k in ('CLAUDE_CODE_USER_EMAIL', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN')),
          'pid': os.getpid(), 'pgid': os.getpgid(0)}
 def save():
     with open(record, 'w') as out:
@@ -59,6 +77,10 @@ if mode == 'tools':
     init['tools'] = ['Read']
 if mode == 'mcp':
     init['mcp_servers'] = [{'name': 'fixture'}]
+if mode == 'wrong_plan':
+    init['account'] = {'subscriptionType': 'pro', 'email': 'other@example.invalid'}
+if mode == 'wrong_source':
+    init['authMethod'] = 'claude.ai'
 if timing == 'hold' or mode in ('hang', 'gone', 'apikey', 'tools', 'mcp'):
     child = subprocess.Popen(['sleep', '60'])
     facts['child'] = child.pid
@@ -68,14 +90,34 @@ save(); say(init)
 if mode == 'noresult':
     sys.exit(0)
 if mode == 'error':
-    say({'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'Not logged in · Please run /login'})
+    say({'type': 'result', 'subtype': 'success', 'is_error': True,
+         'result': 'Raw diagnostic: ' + expected + ' fixture@example.invalid'})
     sys.exit(1)
 reply = '<<<NOTE-BLOCK>>>\nFirst topic.\n<<<NOTE-BLOCK>>>\nSecond topic, from ' + str(len(data)) + ' characters.'
+if mode == 'echo':
+    reply = expected
 say({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': reply}]}})
 say({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': reply, 'duration_ms': 1234,
      'usage': {'input_tokens': 10, 'output_tokens': 20, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 5}})
 '''
 ACCOUNT = {'label': 'work', 'config_dir': '/home/someone/.claude-work', 'identity': 'x', 'epoch': 3}
+FIXTURE_TOKEN = 'fixture-' + 'writer-grant'
+FIXTURE_EMAIL = 'fixture@example.invalid'
+
+
+def enroll_fixture(root, label, *, annual):
+    """Use the real enrollment record format in a test home with no monthly login."""
+    stack = patch.dict(os.environ, {'HOME': str(root)})
+    stack.start()
+    try:
+        accounts._write(accounts.registry_path(), {'emails': {label: FIXTURE_EMAIL}})
+        accounts._write(accounts.selector_path(), {'label': label, 'config_dir': None, 'epoch': 1})
+        if annual:
+            annual_enrollment._store(label, FIXTURE_TOKEN)
+    except BaseException:
+        stack.stop()
+        raise
+    return stack.stop
 
 
 def dead(pid, within=3.0):
@@ -144,8 +186,9 @@ class Writer(unittest.TestCase):
         self.assertEqual(facts['cwd'], str(self.root / 'scratch'))
         env = facts['env']
         self.assertEqual(env['CLAUDE_CONFIG_DIR'], ACCOUNT['config_dir'], 'the login selected for new work')
-        for gone in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID'):
+        for gone in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID'):
             self.assertIsNone(env[gone], gone + ' must never reach the CLI')
+        self.assertTrue(facts['stored'])
         self.assertEqual((env['KEEP_ME'], env['DISABLE_AUTOUPDATER'], env['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC']), ('yes', '1', '1'))
         self.assertEqual(facts['pgid'], facts['pid'], 'its own process group, so the whole group can be stopped')
         self.assertEqual((self.selects, self.gates), (1, [True]), 'one account capture, the switch gate held shared for the spawn')
@@ -242,7 +285,7 @@ class Writer(unittest.TestCase):
         with self.assertRaises(note_writer.WriterError) as caught:
             self.run_writer('error')
         self.assertEqual((caught.exception.code, caught.exception.status), (502, 'claude'))
-        self.assertEqual(str(caught.exception), 'Claude Code: Not logged in · Please run /login')
+        self.assertEqual(str(caught.exception), 'Claude Code did not complete the call')
         with self.assertRaises(note_writer.WriterError) as caught:
             self.run_writer('silent')
         self.assertIn('without starting the call', str(caught.exception))
@@ -278,6 +321,34 @@ class Writer(unittest.TestCase):
                 note_writer.write(system, user, model, effort, cli=str(self.cli), select=self.select, gate=self.gate)
             self.assertEqual(caught.exception.code, 400)
         self.assertEqual(self.selects, 0)
+
+    def test_fallback_needs_positive_same_account_monthly_max_evidence(self):
+        self.addCleanup(enroll_fixture(self.root, 'work', annual=False))
+        for mode in ('status_wrong', 'status_absent'):
+            with self.subTest(mode=mode):
+                with self.assertRaises(note_writer.WriterError) as caught:
+                    self.run_writer(mode)
+                self.assertEqual(caught.exception.status, 'route')
+                self.assertNotIn(FIXTURE_EMAIL, str(caught.exception))
+                self.assertFalse(self.record.exists(), 'an unverified fallback must not reach print mode')
+        with self.assertLogs('note_writer', level='WARNING') as warning:
+            reply = self.run_writer()
+        self.assertIn('using the verified monthly login', warning.output[0])
+        self.assertNotIn(FIXTURE_EMAIL, warning.output[0])
+        self.assertEqual(reply['account'], 'work')
+        facts = self.facts()
+        self.assertTrue(facts['stored'])
+        self.assertEqual(facts['env']['CLAUDE_CONFIG_DIR'], ACCOUNT['config_dir'])
+        status_facts = [json.loads(line) for line in self.record.with_suffix('.json.auth').read_text().splitlines()]
+        self.assertTrue(all(r['stored'] and r['config'] == ACCOUNT['config_dir'] for r in status_facts))
+
+    def test_exclusive_switch_refuses_actual_admission(self):
+        self.addCleanup(enroll_fixture(self.root, 'work', annual=True))
+        with accounts.transition_lock():
+            with self.assertRaises(note_writer.WriterError) as caught:
+                note_writer.capture_route()
+        self.assertEqual(caught.exception.status, 'switching')
+        self.assertFalse(self.record.exists())
 
 
 class Route(unittest.TestCase):
@@ -422,11 +493,12 @@ class RouteThroughWriter(unittest.TestCase):
         return {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(self.root), 'FAKE_RECORD': str(self.record),
                 'FAKE_MODE': mode, 'KEEP_ME': 'yes'}
 
-    def serve(self, mode, limit=10):
+    def serve(self, mode, limit=10, *, production_selection=False):
         """The pane's own ephemeral server; its note_writer injection calls the actual write with the fake CLI."""
         httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         httpd.note_writer = functools.partial(note_writer.write, cli=str(self.cli), workdir=self.root / 'scratch',
-                                              select=self.select, gate=self.gate, base_env=self.base(mode), limit=limit)
+                                              gate=self.gate, base_env=self.base(mode), limit=limit,
+                                              **({} if production_selection else {'select': self.select}))
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
@@ -483,6 +555,57 @@ class RouteThroughWriter(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10, 'refused at the held init, not when the fake wait ends')
         facts = json.loads(self.record.read_text())
         self.assertTrue(dead(facts['pid']) and dead(facts['child']), 'the CLI and its child are gone')
+
+
+    def test_edit_note_uses_the_annual_enrollment_with_no_monthly_login(self):
+        self.addCleanup(enroll_fixture(self.root, 'personal', annual=True))
+        status, reply = self.post(self.serve('ok', production_selection=True), self.good())
+        self.assertEqual(status, 200)
+        self.assertEqual(reply['account'], 'personal')
+        self.assertEqual(reply['route'], {'apiKeySource': 'none', 'tools': 0, 'mcpServers': 0})
+        self.assertIn('First topic.', reply['text'])
+        status_record = json.loads(self.record.with_suffix('.json.auth').read_text())
+        print_record = json.loads(self.record.read_text())
+        self.assertEqual(status_record, {'annual': True, 'stored': False, 'config': None})
+        self.assertTrue(print_record['annual'], 'the actual print child receives the captured grant')
+        self.assertIsNone(print_record['env']['CLAUDE_CONFIG_DIR'])
+        self.assertNotIn('CLAUDE_CODE_OAUTH_TOKEN', os.environ, 'the parent never takes the grant')
+        for payload in (reply, print_record, status_record):
+            self.assertNotIn(FIXTURE_TOKEN, json.dumps(payload))
+            self.assertNotIn(FIXTURE_EMAIL, json.dumps(payload))
+
+    def test_annual_print_and_status_contradictions_never_return_a_note(self):
+        self.addCleanup(enroll_fixture(self.root, 'personal', annual=True))
+        for mode, expected in (('status_bad_source', 'route'), ('status_wrong', 'route'),
+                               ('status_absent', 'route'), ('keymissing', 'route'), ('keyoauth', 'route'),
+                               ('wrong_plan', 'route'), ('wrong_source', 'route'), ('error', 'claude'), ('echo', 'claude')):
+            with self.subTest(mode=mode):
+                self.record.unlink(missing_ok=True)
+                status, reply = self.post(self.serve(mode, production_selection=True), self.good())
+                self.assertEqual((status, reply.get('status')), (502, expected))
+                self.assertNotIn('text', reply)
+                self.assertNotIn(FIXTURE_TOKEN, json.dumps(reply))
+                self.assertNotIn(FIXTURE_EMAIL, json.dumps(reply))
+                self.assertEqual(self.record.exists(), not mode.startswith('status_'))
+
+    def test_disconnect_cancels_the_actual_annual_print_process(self):
+        self.addCleanup(enroll_fixture(self.root, 'personal', annual=True))
+        httpd = self.serve('gone', production_selection=True)
+        data = json.dumps(self.good()).encode('utf-8')
+        with socket.create_connection(httpd.server_address, timeout=5) as raw:
+            raw.sendall(b'POST /api/note-writer HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\n'
+                        b'Content-Length: %d\r\n\r\n' % (httpd.server_address[1], len(data)) + data)
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                try:
+                    facts = json.loads(self.record.read_text())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.02)
+            else:
+                self.fail('the fixture print process did not start')
+            self.assertTrue(facts['annual'])
+        self.assertTrue(dead(facts['pid']) and dead(facts['child']))
 
 
 if __name__ == '__main__':

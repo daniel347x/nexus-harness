@@ -119,25 +119,55 @@ def _writer():
     return note_writer
 
 
-def quota_check() -> tuple[str | None, str]:
-    """Guard the sealed note writer's stored login, not the host's annual new-work admission.
-
-    Unknown warns and attempts. Any credential change here must travel with note_writer.write,
-    which owns the actual process and still takes the selected stored folder.
-    """
+# @beacon[
+#   id=oc-view-summary@quota_check,
+#   slice_labels=opc-boom,opc-claude-seats,
+#   kind=ast,
+#   comment=Standing account admission reads the shared quota for the writer's exact captured route without a host seat cap. The tool answering agent keeps its existing unbound precheck; unknown is not a refusal.,
+# ]
+def quota_check(*, route=None) -> tuple[str | None, str]:
+    """Check the bound standing writer, or keep the existing unbound precheck for a tool answering agent."""
+    annual = route is not None and route.annual is not None
     try:
         import oc_backend
         from claude_headless.client import list_all
         host = oc_backend.connect(require_seats=False, wait=False)
-        snap = oc_backend.quota_snapshot(list_all(lambda method, **params: host.call(method, wait=False, **params)),
-                                         include_extra_usage=True)
-        line = oc_backend.quota_line(snap)
+        rows = list_all(lambda method, **params: host.call(method, wait=False, **params))
+        if annual:
+            snap = oc_backend._annual_guard_snapshot(rows, route.account, route.binding, None)
+            line = oc_backend.quota_line(snap)
+            used = (snap["windows"].get("seven_day") or {}).get("utilization")
+            seven = oc_backend.load_settings()["claude_quota_seven_day"]
+            high_week = isinstance(used, (int, float)) and used >= seven
+            if snap["exhausted"] or ((high_week or snap["using_overage"])
+                                     and snap["native_overage"]["state"] == "rejected"):
+                return "the provider rejected the applicable Max quota; no summary sent", line
+            if not snap["extra_usage_covers_limit"]:
+                if (high_week or snap["using_overage"]) and snap["extra_usage_state"] in ("disabled", "exhausted"):
+                    return "extra usage unavailable; no summary sent", line
+                if high_week:
+                    return f"Max quota high: seven-day utilization {used:.0%} ≥ {seven:.0%}; no summary sent", line
+            return None, line
+        captured = {"account": route.account, "credential_binding": route.binding} if route is not None else {}
+        snap = oc_backend.quota_snapshot(rows, include_extra_usage=True, **captured)
+        if route is None:
+            line = oc_backend.quota_line(snap)
+        else:
+            # The legacy renderer can include unrecognized strings from a native frame or usage response.
+            # The bound writer records only fixed statuses and numerical weekly usage from that snapshot.
+            window = snap["windows"].get("seven_day") or {}
+            used = window.get("utilization")
+            weekly = f"weekly {used:.0%}" if type(used) in (int, float) and math.isfinite(used) else "weekly unknown"
+            line = f"🔋 Max quota: {weekly} · account {route.account['label']} · stored login"
     except Exception as error:
-        return None, f"Max quota unreadable ({brief(error, 80)})"
+        return None, "Max quota unreadable" if route is not None else f"Max quota unreadable ({brief(error, 80)})"
+    if route is not None and route.monthly_identity is not None and snap.get("exhausted"):
+        return "the Max quota is exhausted; no summary sent", line
     if snap.get("extra_usage_covers_limit"):
         return None, line
     if snap.get("using_overage") and snap.get("extra_usage_state") in ("disabled", "exhausted"):
-        return "extra usage unavailable (" + str(snap.get("extra_usage_reason")) + "); no summary sent", line
+        why = "" if route is not None else " (" + str(snap.get("extra_usage_reason")) + ")"
+        return "extra usage unavailable" + why + "; no summary sent", line
     if snap.get("exhausted"):
         return "the Max quota is exhausted; no summary sent", line
     return None, line
@@ -215,13 +245,14 @@ def combiner_choice(value=None) -> tuple[str, str]:
 #   id=oc-view-summary@combine_questions,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The question combiner's one small sealed call on Max: the new question plus the earlier questions with their answer times and each answer whole, on its own model and level (default claude-opus-5-5:xhigh, --combiner-model), within a limit scaled with the prompt and level by call_limit; it selects the related ones by number under the bar (misunderstood or answered worse without it; explicit references always count; topical overlap never, nor a fact the new question names and explains itself that an earlier answer also mentions) and never rewrites; returns their keys, oldest first; an unreadable reply raises.,
+#   comment=The foreground question combiner's one sealed Max call captures its own writer route without standing quota admission. It reads whole earlier answers at its own model and level, selects related questions by number rather than rewriting them, and returns their keys oldest first.,
 # ]
 def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", write=None) -> list:
     """Which of `candidates` (oc_view_cache.earlier_questions rows, oldest first) the new question follows up on.
 
     Every answer is shown whole, within a limit that grows with the prompt and the level as the writer's does
-    (call_limit); `model` and `effort` are the combiner's own (combiner_choice)."""
+    (call_limit); `model` and `effort` are the combiner's own (combiner_choice). The real writer
+    captures its route only here, with no early standing quota check."""
     numbers = {row["key"]: number for number, row in enumerate(candidates, 1)}
     parts = [f"Dan asks questions about one program{f' ({title})' if title else ''}. Below are his {len(candidates)} most "
              "recent earlier questions about it, oldest first, each with the time it was answered and "
@@ -234,7 +265,17 @@ def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", wr
                      + "\nQuestion: " + json.dumps(row["hint"], ensure_ascii=False) + "\nAnswer:\n" + answer)
     parts.append("### New question\n" + json.dumps(hint, ensure_ascii=False))
     prompt = "\n\n".join(parts)
-    reply = (write or _writer().write)(COMBINER_SYSTEM, prompt, model, effort, limit=call_limit(prompt, effort))
+    args = (COMBINER_SYSTEM, prompt, model, effort)
+    if write is not None:
+        reply = write(*args, limit=call_limit(prompt, effort))
+    else:
+        native = _writer()
+        try:
+            reply = native.write(*args, limit=call_limit(prompt, effort))
+        except Exception as error:
+            if isinstance(error, getattr(native, "WriterError", ())):
+                raise
+            raise RuntimeError("The question combiner could not complete its sealed call") from None
     match = re.search(r"\{.*\}", str((reply or {}).get("text") or ""), re.S)
     try:
         chosen = json.loads(match.group(0))["related"] if match else None
@@ -393,15 +434,17 @@ def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None
 #   id=oc-view-summary@summarize_one,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One sealed generation of the standing account (SYSTEM only: a question is answered in tool mode, never here) with real model effort account time and usage, its time limit growing with the prompt past 200K estimated tokens and with the level at xhigh and max (call_limit); account reuse quota admission and the shared six-call stage belong to the common run owner rather than a prompt-hash cache.,
+#   comment=One sealed generation of the standing account with the run owner's exact in-memory writer route from early quota admission. The owner controls cache reuse and writer slots; the call keeps its prompt and effort scaled timeout and returns useful text and safe provenance.,
 # ]
-def summarize_one(prompt: str, model: str, effort: str) -> dict:
-    """The standing account's one sealed call. Only useful nonempty output can replace a base account; no old
-    prompt-hash entry is promoted."""
+def summarize_one(prompt: str, model: str, effort: str, *, route=None) -> dict:
+    """The standing account's one sealed call on the owner-admitted route, with no prompt-hash reuse."""
+    native = _writer()
     try:
-        answer = _writer().write(SYSTEM, prompt, model, effort, limit=call_limit(prompt, effort))
+        answer = native.write(SYSTEM, prompt, model, effort, limit=call_limit(prompt, effort),
+                              **({"route": route} if route is not None else {}))
     except Exception as error:
-        return summary_result("unavailable", model=model, effort=effort, error=brief(error, 300))
+        message = str(error) if isinstance(error, getattr(native, "WriterError", ())) else "The summary writer failed"
+        return summary_result("unavailable", model=model, effort=effort, error=message)
     text = str(answer.get("text") or "").strip()
     if not text:
         return summary_result("unavailable", model=model, effort=effort, error="The summary writer returned no text")
