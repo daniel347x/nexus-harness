@@ -26,9 +26,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
+import time
+from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+from usage_db_login import BUILD_KEY, FAILURE_CATEGORIES, PUBLIC_MODELS, UNSCOPED_AUTH_CATEGORY
 
 REGISTRY_ENV = "OC_CHATGPT_ACCOUNTS"    # tests (and a private registry elsewhere) point this at another file
 INTEGRATION_ROUTE = "/api/integration"  # public, secret-free: Integration.Info[] with connections
@@ -264,6 +270,85 @@ def account_inventory(path=None, get: Get | None = None, timeout: int = 10) -> d
                         'authPresent': binding.auth_path.is_file() if binding else False}
         row['active'] = row['id'] == result['active']['credential_id'] if result['active']['known'] else None
     return {**result, 'mapping': mapping}
+
+
+def _evidence_clock(at, now):
+    if type(at) not in (int, float) or not 0 < at <= now:
+        raise ValueError("invalid evidence clock")
+    return {"at": datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "age_seconds": int(now - at)}
+
+
+def _latest_login_observation(db, category, credential_id, through, now):
+    row = db.execute("""SELECT observed_at, model FROM chatgpt_login_observations
+                      WHERE category=? AND credential_id IS ? AND observed_at<?
+                      ORDER BY observed_at DESC, call_id DESC LIMIT 1""", (category, credential_id, through)).fetchone()
+    if row is None:
+        return None
+    at, model = row
+    source = {
+        "success": "opencode_completion_with_billing_sample",
+        UNSCOPED_AUTH_CATEGORY: "opencode_execution",
+    }.get(category, "opencode_native")
+    return {**_evidence_clock(at, now), "category": category,
+            "source": source, "model": model if model in PUBLIC_MODELS else None}
+
+
+# @beacon[
+#   id=chatgpt-accounts@login_evidence,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Reads passive GPT evidence by exact saved OAuth row through indexed read-only ledger lookups. Publishes dates and qualified outcomes without join IDs, credential values, probes or selector changes.,
+# ]
+def login_evidence(path=None, get: Get | None = None, *, db_path=None, now=None) -> dict[str, Any]:
+    """Read the evidence projection and join only currently mapped saved OAuth rows."""
+    from usage_db_store import DEFAULT_DB
+
+    now = time.time() if now is None else now
+    try:
+        registry = load_registry(path)
+        mapping = "missing" if registry is None else "configured"
+    except (RegistryError, UnicodeError):
+        registry, mapping = None, "invalid"
+    rows = {label: {"label": label, "active": None, "state": "unknown", "last_success": None,
+                    "last_confirmed_auth_failure": None, "warning": False} for label in registry or {}}
+    unavailable = {"state": "unavailable", "mapping": mapping, "through": None,
+                   "accounts": list(rows.values()), "unattributed_failures": [], "unscoped_authorization": None}
+    ledger = Path(db_path if db_path is not None else os.environ.get("OC_USAGE_DB", DEFAULT_DB))
+    try:
+        # Check for a published projection first; do not fetch an inventory for a missing or old build.
+        uri = ledger.expanduser().absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+            db.execute("BEGIN")
+            build = db.execute("SELECT value FROM state WHERE key=?", (BUILD_KEY,)).fetchone()
+            if build is None:
+                return unavailable
+            through = json.loads(build[0])
+            cutoff = _evidence_clock(through, now)
+            failures = [item for category in FAILURE_CATEGORIES if
+                        (item := _latest_login_observation(db, category, None, through, now)) is not None]
+            unscoped = _latest_login_observation(db, UNSCOPED_AUTH_CATEGORY, None, through, now)
+            # Close the SQLite snapshot before the public local inventory call. These are only
+            # exact-ID reads for configured labels; never read the main calls or refusals tables.
+            successes = {label: _latest_login_observation(db, "success", account.credential_id, through, now)
+                         for label, account in (registry or {}).items() if account.credential_id}
+    except (OSError, sqlite3.Error, ValueError, OverflowError, TypeError, RecursionError):
+        return unavailable
+    if successes:
+        native = native_inventory(get, timeout=2)
+        saved = {entry["id"] for entry in native["accounts"] if entry["method"] == "oauth"}
+        active = native["active"]
+        for label, newest in successes.items():
+            cid = registry[label].credential_id
+            if cid in saved:
+                rows[label].update(
+                    active=cid == active["credential_id"] if active["known"] else None,
+                    last_success=newest,
+                    state=("unverified" if newest is None else
+                           "stale" if newest["age_seconds"] >= 86400 else "recent_success"),
+                )
+    return {**unavailable, "state": "available", "through": cutoff,
+            "unattributed_failures": failures, "unscoped_authorization": unscoped}
 
 
 def active_binding(registry: dict[str, Account], active: dict[str, Any]) -> dict[str, Any]:

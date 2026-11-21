@@ -16,6 +16,7 @@ from oc_claude_view import session_of
 from oc_running import program_handle
 from oc_telemetry import role_of_label, role_of_title
 from oc_view_entries import ViewEntries
+from usage_db_login import record_native_login_failure, record_sampled_login_success, record_unscoped_authorizations
 from usage_db_store import state_get, state_put, upsert_call, upsert_session
 
 OC_DB = Path.home() / ".local/share/opencode/opencode.db"
@@ -222,10 +223,10 @@ def _stamp_columns(stamp):
 #   id=usage-db-sources@ingest_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Uses the indexed creation-time cursor continuously across build gaps and revisits unsettled calls regardless of age; excludes exact fork copies and preserves one logical response with request output stream and completion clocks.,
+#   comment=Continues the creation-time cursor across gaps and revisits unsettled calls. Excludes fork copies and projects native failure clocks and unscoped execution authorization without assigning a saved login.,
 # ]
 def ingest_opencode(db, source, since, until):
-    """Continue the retained source cursor, including gaps and old pending settlements."""
+    """Continue the source cursor and observe native, unattributed ChatGPT failures."""
     key = "opencode:" + str(source.execute("PRAGMA database_list").fetchone()[2])
     previous = state_get(db, key, {})
     # The index is on creation, not update. Revisit recent starts plus every
@@ -300,11 +301,13 @@ def ingest_opencode(db, source, since, until):
             if call["service_tier"] is None:
                 call.pop("service_tier")
             diagnostics["changed_calls"] += upsert_call(db, call)
+            record_native_login_failure(db, call, error, completed)
             diagnostics["rows_selected"] += 1
     consume(source.execute(query.format(where="time_created>=? AND time_created<?"), (int(low * 1000), int(until * 1000))))
     for offset in range(0, len(pending), 400):
         ids = pending[offset:offset + 400]
         consume(source.execute(query.format(where="id IN (" + ",".join("?" for _ in ids) + ")"), ids), lower=None)
+    record_unscoped_authorizations(db, source, low, until)
     state_put(db, key, {"since": min(since, previous.get("since", since)), "until": max(until, previous.get("until", until))})
     return dict(diagnostics)
 
@@ -444,36 +447,68 @@ def _billing_records(root, since, until, sessions):
 #   id=usage-db-sources@ingest_billing,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Binds each still-unattributed openai/xai/opencode-go/openrouter call to the billing-identity hook's record of its own step (same session; the latest request at or before the step start and after the session's previous step) and writes the credential's registry label, or the credential ID when no account names it, with evidence. Only NULL accounts are written: no record, no account; never today's account backwards.,
+#   comment=Keeps legacy last-attempt billing attribution and separately projects qualified GPT success from an unambiguous OAuth sample. Never treats a sample as ownership of a failed request.,
 # ]
 def ingest_billing(db, root, since, until):
+    """Join billing as before; use stricter, separate evidence for passive login status."""
     diagnostics = Counter()
     marks = ",".join("?" for _ in BILLED_PROVIDERS)
-    calls = db.execute(f"""SELECT id, session_id, timestamp, provider FROM calls WHERE source='opencode'
-        AND billing_account IS NULL AND provider IN ({marks}) AND timestamp>=? AND timestamp<?""",
+    calls = db.execute(f"""WITH candidates AS (
+        SELECT id, session_id, timestamp, provider, model, model_end, duration_ms, billing_account,
+               provider='openai' AND finish IN ('stop','tool-calls') AND error_code IS NULL
+               AND usage_known=1 AND (output>0 OR reasoning>0) AND duration_ms IS NOT NULL
+               AND model_end IS NOT NULL AS login_success
+        FROM calls WHERE source='opencode' AND provider IN ({marks}) AND timestamp>=? AND timestamp<?
+        ) SELECT * FROM candidates WHERE billing_account IS NULL OR login_success""",
                        (*BILLED_PROVIDERS, since, until)).fetchall()
     if not calls:
         return dict(diagnostics)
     sessions = sorted({c["session_id"] for c in calls})
-    records, diagnostics["incomplete_lines"] = (_billing_records(root, since, until, set(sessions))
-                                                if root.is_dir() else ({}, 0))
+    try:
+        records, diagnostics["incomplete_lines"] = (_billing_records(root, since, until, set(sessions))
+                                                     if root.is_dir() else ({}, 0))
+    except OSError:
+        if any(call["billing_account"] is None for call in calls):
+            raise  # Preserve the legacy billing failure when it too needed this input.
+        return {}  # Optional evidence alone did not make this an input to a legacy build.
     times = {sid: [r["observed_at_ms"] for r in rows] for sid, rows in records.items()}
     # Every native step of a session, whatever its provider, closes the window of the step after it.
     # OpenCode stamps a step's start after its model.request hook, and again on each retry.
     starts = defaultdict(list)
+    ends = defaultdict(dict)
     for offset in range(0, len(sessions), 400):
         chunk = sessions[offset:offset + 400]
-        for sid, at in db.execute("SELECT session_id, timestamp FROM calls WHERE source='opencode' AND session_id IN ("
-                                  + ",".join("?" for _ in chunk) + ")", chunk):
-            starts[sid].append(round(at * 1000))
+        for sid, at, end in db.execute("SELECT session_id, timestamp, coalesce(model_end, timestamp + duration_ms/1000) FROM calls "
+                                       "WHERE source='opencode' AND session_id IN ("
+                                       + ",".join("?" for _ in chunk) + ") ORDER BY session_id,timestamp", chunk):
+            stamp = round(at * 1000)
+            starts[sid].append(stamp)
+            # Keep the latest preceding stream end, including a long call spanning several starts.
+            this_end = round(end * 1000) if end is not None else (float("inf") if at >= since else 0)
+            ends[sid][stamp] = max(ends[sid].get(stamp, 0), this_end)
     for values in starts.values():
         values.sort()
+    for sid, by_start in ends.items():
+        end = 0
+        for stamp, this_end in by_start.items():
+            by_start[stamp] = end
+            end = max(end, this_end)
     accounts = {}
     for call in calls:
         sid, provider, at = call["session_id"], call["provider"], round(call["timestamp"] * 1000)
         earlier = bisect_left(starts[sid], at)
         low = bisect_right(times.get(sid, []), starts[sid][earlier - 1]) if earlier else 0
         window = records.get(sid, [])[low:bisect_right(times.get(sid, []), at)]
+        if call["login_success"]:
+            next_start = earlier + 1
+            overlaps = (
+                (window and ends[sid][at] > window[0]["observed_at_ms"])
+                or (next_start < len(starts[sid])
+                    and starts[sid][next_start] <= round(call["model_end"] * 1000))
+            )
+            record_sampled_login_success(db, call, window, overlaps)
+        if call["billing_account"] is not None:
+            continue
         account = None
         if not window:
             evidence = "No billing-identity record for this step (the hook was not active, or its line was not written)"

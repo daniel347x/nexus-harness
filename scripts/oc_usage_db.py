@@ -33,7 +33,8 @@ import sqlite3
 import sys
 import time
 
-from usage_db_store import DEFAULT_DB, connect, update_session_bounds
+from usage_db_store import DEFAULT_DB, connect, state_get, state_put, update_session_bounds
+from usage_db_login import BUILD_KEY
 from usage_db_sources import (OC_DB, HOST_DB, TAP, BILLING, NOT_PERSISTED, open_source, classify_sessions,
                               ingest_opencode, ingest_tap, ingest_billing)
 from usage_db_refusals import GUARD_JOURNAL, PROXY_LOG, ingest_refusals
@@ -55,10 +56,10 @@ def stamp(value, now):
 #   id=usage-db@build,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Loads calls turns attribution refusals phases and prices over one shared interval that includes any gap after the last successful build; preserves launch stamps and native clocks and samples every quota without changing source stores or inferring past accounts from today's login.,
+#   comment=Loads telemetry over a shared interval including gaps. Commits passive ChatGPT login observations with their input cutoff beside the existing calls, refusals, prices and quota samples.,
 # ]
 def build(db, args, since, until):
-    """Build every telemetry link over the same interval, including an intervening timer gap."""
+    """Build telemetry and publish the passive login evidence cutoff in the same commit."""
     from claude_headless.call_timing import TIMING_DIR
     from oc_claude_usage import read_host
     from usage_db_claude import ingest_claude
@@ -109,6 +110,7 @@ def build(db, args, since, until):
     receipt["seconds"] = time.time() - started
     db.execute("INSERT INTO builds(started_at,completed_at,since,until,program,receipt) VALUES (?,?,?,?,?,?)",
                (started, time.time(), since, until, args.program, json.dumps(receipt)))
+    state_put(db, BUILD_KEY, max(until, state_get(db, BUILD_KEY, 0)))
     db.commit()
     return receipt
 

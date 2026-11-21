@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import sqlite3
 
+from usage_db_login import SCHEMA as CHATGPT_LOGIN_SCHEMA
+
 DEFAULT_DB = Path.home() / ".local/state/opencode-companion/usage.sqlite"
 CALL_COLUMNS = {
     "id": "TEXT PRIMARY KEY", "session_id": "TEXT NOT NULL", "timestamp": "REAL NOT NULL",
@@ -91,7 +93,7 @@ TURN_TABLE_SQL = (
 #   id=usage-db-store@connect,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Opens only the independent usage ledger, adds any missing call, session and refusal columns (phase and activity, model start and end, the launch stamp) the turns and tool_calls tables and the taxonomy's read rows, and rebuilds the query views (call_details, session_rows: stamped row else read row) without touching source databases.,
+#   comment=Opens and maintains only the independent ledger. Adds missing columns and tables for calls, launch stamps, turns, refusal and ChatGPT login observations and rebuilds the query views without touching source databases.,
 # ]
 def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     path = path.expanduser().resolve()
@@ -132,7 +134,7 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS refusals_session_time ON refusals(session_id, timestamp);
         CREATE INDEX IF NOT EXISTS refusals_pool_time ON refusals(provider, account, timestamp);
     """)
-    for statement in TURN_TABLE_SQL + (READ_TABLE_SQL,):
+    for statement in TURN_TABLE_SQL + (READ_TABLE_SQL,) + CHATGPT_LOGIN_SCHEMA:
         db.execute(statement)
     have = {row[1] for row in db.execute("PRAGMA table_info(tool_calls)")}
     for name in ("waits_on_kind", "waits_on"):   # added after the table (launch-stamp Leg 2)
