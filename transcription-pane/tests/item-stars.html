@@ -36,6 +36,18 @@
   // S.order (a list): each POST is applied at once, its reply frozen as the store stood right after it, and handed over
   // only when the check calls its send(), so replies can arrive in any order (two saves landing at the same moment).
   const route=(S,url,init)=>{
+    if(String(url).includes('/api/marks/item-favorites')){
+      let next=init;
+      if(init?.method==='POST' && init.body){const packed=JSON.parse(init.body);if(packed.set){const key=Object.keys(packed.set)[0];next={...init,body:JSON.stringify({schemaVersion:1,key,...packed.set[key]})};}}
+      const out=route(S,'/api/item-stars',next);
+      const wrap=data=>{
+        if(!data || data.unchanged)return data;
+        const entries={};for(const [k,v] of Object.entries(data.stars||{}))entries[k]={...v,starred:true};
+        for(const [k,v] of Object.entries(data.retainedNoted||{}))if(!entries[k])entries[k]={...v,starred:false};
+        return {...data,kind:'item-favorites',entries,retainedNotes:data.retainedNotes||{},retainedNoted:data.retainedNoted||{}};
+      };
+      return out && typeof out.then==='function'?out.then(answer=>({...answer,data:wrap(answer.data)})):{...out,data:wrap(out.data)};
+    }
     if(!S.order||init?.method!=='POST')return answer(S,url,init);
     const out=answer(S,url,init),frozen={status:out.status,data:JSON.parse(JSON.stringify(out.data))};
     return new Promise(resolve=>S.order.push({key:JSON.parse(init.body).key,send:()=>resolve(frozen)}));
@@ -63,6 +75,7 @@
         roleSource:recorded('roleSource'),kind:recorded('kind'),ocRole:recorded('ocRole'),
         archivedBackend:session.startsWith('opencode:')?'opencode':'claude'}:null;
       return ok({schemaVersion:1,key:q.key,session,seq:(S.stars[q.key] || S.retained[q.key])?.seq ?? null,live,trimmed:!!S.trimmed[session],history});}
+    if(S.twoDoc&&q.versions==='1'&&q.key) return twoDocVersions(S,q.key);
     if(!init?.method || init.method==='GET'){
       if(q.key&&S.heldBodies?.has(q.key))return S.heldBodies.get(q.key).then(()=>answer(S,url,init));
       if(q.key){S.bodyReads.push(q.key);const e=S.stars[q.key] || S.retained[q.key];return e?ok({schemaVersion:1,key:q.key,starred:!!S.stars[q.key],entry:e,body:S.bodies[q.key]}):err(404,'missing');}
@@ -70,7 +83,9 @@
     }
     const body=JSON.parse(init.body);S.posts.push(body);
     if(S.fail){S.fail--;return err(409,'changed','that message is no longer where it was');}
-    if('note' in body || 'text' in body){const e=S.stars[body.key] || S.retained[body.key];if(!e)return err(404,'missing');const words=body.text ?? body.note;if(words)e.note=words;else delete e.note;S.rev++;return ok(reply(body.key));}
+    if(S.twoDoc&&('note' in body || 'text' in body)) return twoDocNote(S,body);
+    if('note' in body || 'text' in body){const e=S.stars[body.key] || S.retained[body.key];if(!e)return err(404,'missing');const words=body.text ?? body.note;if(words)e.note=words;else delete e.note;S.rev++;
+      const saved=ok(reply(body.key));if(S.dropReply){S.dropReply=0;saved.drop=true;}return saved;}
     if(body.starred===false){if(S.stars[body.key]){S.retained[body.key]=S.stars[body.key];delete S.stars[body.key];S.rev++;}return ok(reply(body.key));}
     if(S.stars[body.key])return ok({...reply(body.key),saved:'existing'});
     if(S.retained[body.key]){S.stars[body.key]=S.retained[body.key];delete S.retained[body.key];S.rev++;return ok({...reply(body.key),saved:'restored'});}
@@ -78,6 +93,45 @@
     const item=S.items[body.key];if(!item)return err(409,'changed');
     S.stars[body.key]={...item.entry,session:of(body.key),label:body.label || {},pinned_at:Date.now()/1000};S.bodies[body.key]=item.body;S.rev++;
     return ok({...reply(body.key),saved:'captured'});
+  };
+  // CV-192 only. Existing cases leave S.twoDoc unset, so answer() never enters these branches.
+  // Reply fields follow ItemFavoritesKind._apply + note_saves.save/attach (RESULT_FIELDS) and K3/N6:
+  // a retry keeps current, returns outcome keptBoth plus keptVersionId and snapshotRevision, and the
+  // versions read (?key=&versions=1) is note_saves.versions' shape. keptVersionId is SHA-256 of the
+  // submitted text, the same digest as note_saves.version_id, supplied by the case on S.versionId.
+  const twoDocReply=(S,key,extra)=>{
+    const entry=S.stars[key] || S.retained[key] || null;
+    const retainedNotes=Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,e.note]));
+    const retainedNoted=Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,JSON.parse(JSON.stringify(e))]));
+    return {schemaVersion:1,key,entry,revision:String(S.rev),stars:S.stars,retainedNotes,retainedNoted,...extra};
+  };
+  const twoDocVersions=(S,key)=>{
+    const current=(S.stars[key]||S.retained[key]||{}).note||'';
+    const texts=[...new Set([current,...(S.versions||[])].filter(text=>typeof text==='string'))];
+    return {status:200,data:{schemaVersion:1,kind:'item',entityKey:key,current,snapshotRevision:String(S.rev),
+      versionCount:texts.length,versions:texts.map(text=>({id:(S.versionId&&S.versionId[text])||text,text})),evidence:S.evidence||[]}};
+  };
+  const twoDocNote=(S,body)=>{
+    const frame=S.actor||'',words=body.text ?? body.note ?? '',e=S.stars[body.key] || S.retained[body.key];
+    if(!e) return err(404,'missing');
+    const current=e.note||'',retry=body.retry===true;
+    (S.framed=S.framed||[]).push({frame,key:body.key,text:words,base:body.base,operationId:body.operationId,retry});
+    (S.schedule=S.schedule||[]).push(null);
+    const at=()=>S.schedule.length;
+    if(retry){
+      if(!S.versions.includes(words)) S.versions.push(words);
+      (S.evidence=S.evidence||[]).push({schemaVersion:1,kind:'item',entityKey:body.key,operationId:body.operationId,
+        attempts:[{submitted:words,...(typeof body.base==='string'?{base:body.base}:{})}]});
+      S.schedule[S.schedule.length-1]={step:'retry',frame,text:words,operationId:body.operationId,current,at:at()};
+      return {status:200,data:twoDocReply(S,body.key,{outcome:'keptBoth',current,keptVersionId:(S.versionId&&S.versionId[words])||words,snapshotRevision:String(S.rev)})};
+    }
+    if(words){e.note=words;e.noted=1;} else delete e.note;
+    S.rev++;
+    S.applied=true;
+    S.schedule[S.schedule.length-1]={step:'apply',frame,text:words,before:current,after:e.note||'',operationId:body.operationId,at:at()};
+    const saved={status:200,data:twoDocReply(S,body.key,{outcome:'applied',current:e.note||'',snapshotRevision:String(S.rev)})};
+    if(S.dropReply){S.dropReply=0;S.schedule.push({step:'drop',frame,applied:true,after:e.note||''});saved.drop=true;}
+    return saved;
   };
   // A conversation's rows with the stars their reader stamps (none on a streaming row); every starrable item registered.
   const conversation=(S,uuid,label)=>{const E=[],session='claude:cc-'+uuid;
@@ -190,30 +244,30 @@
         JSON.stringify({both,repainted,done,cleared,failed}),both&&repainted&&done&&cleared&&failed);
     }catch(e){record(prefix+': the pending outline: '+(e.message || e),false);}
     finally{delete S.stars[peer].note;S.rev++;await api.refresh();}
-    // Newest write wins on screen: two saves at the same moment whose replies come back out of order (the older one last)
-    // never repaint the older store: two notes, then a star and a note. The server applies them in order (route).
+    // Newest write wins on screen. The document lane sends one write at a time, so the second save is not
+    // posted until the first reply: both newest values land in issue order. A late reply after a newer
+    // snapshot is the core fence (marks.test.cjs), not a second in-flight path.
     try{
       const seen=[],off=api.subscribe(()=>seen.push({m:api.noteOf(message),c:api.noteOf(call),p:api.isStarred(peer),sm:shown(message),sc:shown(call)}));
       try{
-        S.order=[];const one=api.saveNote(message,'Order: the message, saved first'),two=api.saveNote(call,'Order: the call, saved second');
-        await until(()=>S.order.length===2,'two saves held');
-        S.order[1].send();await until(()=>api.noteOf(call)==='Order: the call, saved second','the newer reply');
-        S.order[0].send();await one;await two;await sleep(30);
-        const from=seen.findIndex(s=>s.c==='Order: the call, saved second');
-        const notes=from>=0&&seen.slice(from).every(s=>s.c==='Order: the call, saved second'&&s.sc==='Order: the call, saved second')&&
-          api.noteOf(message)==='Order: the message, saved first'&&shown(message)==='Order: the message, saved first';
-        // A star and a note: the unstar lands first on the server, so its reply (the note from before) is the older one.
-        seen.length=0;S.order=[];const unstar=api.set({key:peer},false),noted=api.saveNote(message,'Order: a note after the unstar');
-        await until(()=>S.order.length===2,'a star and a note held');
-        const order=S.order.map(o=>o.key);
-        S.order[1].send();await until(()=>api.noteOf(message)==='Order: a note after the unstar','the note\'s reply');
-        S.order[0].send();await unstar;await noted;await sleep(30);
-        const at=seen.findIndex(s=>s.m==='Order: a note after the unstar');
-        const mixed=JSON.stringify(order)===JSON.stringify([peer,message])&&at>=0&&seen.slice(at).every(s=>s.m==='Order: a note after the unstar'&&s.sm==='Order: a note after the unstar')&&
-          !api.isStarred(peer)&&!seen.slice(at).some(s=>s.p);
-        record(prefix+': out-of-order replies (the older arriving last) never repaint the older note: two notes, and a star with a note '+
-          JSON.stringify({notes,mixed,seen:seen.slice(0,6)}),notes&&mixed);
-      }finally{S.order=null;off();await api.set({key:peer},true);}
+        // The document lane sends one write at a time. The second save is not posted until the first reply,
+        // so this client cannot reorder two in-flight replies. Issue order is the contract: both newest values land,
+        // and the later one is not overwritten. A late reply after a newer snapshot stays the core fence
+        // (marks.test.cjs, U17 out-of-order refresh replies).
+        const before=S.posts.length;
+        const one=api.saveNote(message,'Order: the message, saved first'),two=api.saveNote(call,'Order: the call, saved second');
+        await one;await two;await sleep(30);
+        const sent=S.posts.slice(before).map(p=>p.key);
+        const notes=sent.join()===message+','+call&&api.noteOf(message)==='Order: the message, saved first'&&shown(message)==='Order: the message, saved first'&&
+          api.noteOf(call)==='Order: the call, saved second'&&shown(call)==='Order: the call, saved second';
+        seen.length=0;const posts2=S.posts.length;
+        const unstar=api.set({key:peer},false),noted=api.saveNote(message,'Order: a note after the unstar');
+        await unstar;await noted;await sleep(30);
+        const order=S.posts.slice(posts2).map(p=>p.key);
+        const mixed=order.join()===peer+','+message&&!api.isStarred(peer)&&api.noteOf(message)==='Order: a note after the unstar'&&shown(message)==='Order: a note after the unstar';
+        record(prefix+': writes land in issue order and the newest value stays: two notes, and a star with a note '+
+          JSON.stringify({notes,mixed,sent,order}),notes&&mixed);
+      }finally{const held=S.order;S.order=null;if(Array.isArray(held))for(const item of held)item.send();off();await api.set({key:peer},true);}
     }catch(e){record(prefix+': newest write wins: '+(e.message || e),false);}
     finally{EW.opcRefineCore=realCore;EW.localStorage.removeItem('refine_anthropic_api_key');EW.localStorage.removeItem('refine_provider');if(editor())EW.opcNoteEditor.close();}
      // Both Delete note buttons, using the actual page's item store and (for Note → Delete) the actual editor. No new
@@ -321,6 +375,26 @@
          ownedWords.length>0&&ownedWords.every(key=>EW.localStorage.getItem(key)===null)&&
          originals.every(text=>retained.some(record=>[record.text,record.original,record.parked].includes(text))));
      }finally{w.confirm=realConfirm;EW.confirm=realEditorConfirm;if(editor())EW.opcNoteEditor.close();}
+     if(prefix==='phone'){
+       let wording=false,same=false,detail='';
+       try{
+         const lostKey=make('lost-reply','message');S.rev++;await api.refresh();await sleep(20);
+         await open(lostKey);edit(lostKey);type('phone retry words');
+         const before=S.posts.length;S.dropReply=1;
+         editor().querySelector('.opc-note-save').click();
+         await until(()=>/The reply did not arrive|Not saved:/.test(editor()?.querySelector('.opc-note-status')?.textContent||''),'lost-reply status');
+         const status=editor().querySelector('.opc-note-status').textContent;
+         const first=S.posts.at(-1);
+         editor().querySelector('.opc-note-save').click();
+         await until(()=>S.posts.length>=before+2,'retry posted');
+         const second=S.posts.at(-1);
+         wording=/The reply did not arrive/.test(status)&&!/Not saved:/.test(status);
+         same=!!first?.operationId&&first.operationId===second.operationId&&second.retry===true;
+         detail=JSON.stringify({status,wording,id:first?.operationId,retry:second?.retry,sameId:first?.operationId===second?.operationId});
+         if(editor())editor().querySelector('.opc-note-cancel').click();
+       }catch(e){detail=String(e.message||e);}
+       record(prefix+': a lost note reply says The reply did not arrive, and Save again resends the same operationId with retry',wording&&same);
+     }
      for(const key of keys){delete S.stars[key];delete S.retained[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
     const restoredFilter=host.querySelector('.opc-stars-filter');restoredFilter.value=oldFilter;restoredFilter.dispatchEvent(new w.Event('input'));host.querySelector('[data-scope="'+oldScope+'"]').click();
   };
@@ -684,7 +758,7 @@
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       window.fetch=async(url,init)=>{
         url=String(url);fixture.requests.push(url);
-         if(url.startsWith('/api/item-stars')){const r=await parent.itemStarsPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
+         if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.itemStarsPhone(url,init);if(r.drop)throw new TypeError('Failed to fetch');return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
         if(url.startsWith('/api/history/events'))return new Response(JSON.stringify(parent.historyPhone(url)));
         const q=Object.fromEntries(new URL(url,parent.location.href).searchParams),who=m=>({source:'host',role:m.role||'Manager',executionId:m.executionId,generation:1,targetRef:m.targetRef,uuid:m.uuid,sessionRef:m.sessionRef,scopeRef:m.scopes?.[0]?.scopeRef});
         const pack=fixture.packs?.[q.sessionRef],m=pack?null:(q.sessionRef===fixture.B.sessionRef || q.executionId===fixture.B.executionId?fixture.B:fixture.A),E=pack?pack.events:(m===fixture.B?fixture.EB:fixture.EA);
@@ -1166,7 +1240,7 @@
     const loaded=new Promise(r=>programs.onload=r);
     programs.srcdoc=programsHTML.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</head>',()=>'<style>'+sidebarCSS+programsCSS+'</style></head>')
-      .replace('</body>',()=>'<div id="stars-pane" style="display:flex;height:600px"></div>'+[frameMock,records,reading,marked,purify,markdown,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace('</body>',()=>'<div id="stars-pane" style="display:flex;height:600px"></div>'+[frameMock,records,reading,marked,purify,markdown,marks,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await loaded;const fw=programs.contentWindow,fh=fw.document.getElementById('stars-pane');await fw.opcItemStars.ready;
     // This harness frame loads no sessions.js; the real m-programs frame's sessions.js wires the notifier to its
     // #sessions-notice line. Wire it the same way here (Dan, 2026-11-21: failures go to the host's line, no toast).
@@ -1196,8 +1270,14 @@
         executionId:'cc-'+uuid,generation:1,createdAt:created,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-'+n,label:'main'}]});
       const S=[session(1,'${u1}',1002),session(2,'${u2}',1001)];
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);
-         if(url.startsWith('/api/item-stars')){const r=await parent.itemStarsDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+         if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.itemStarsDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
         const q=Object.fromEntries(new URL(url,'http://x').searchParams);
+        if(url.startsWith('/api/marks/')){
+          const kind=url.split('/api/marks/')[1].split('?')[0];
+          const session=q.of||q.session||'';
+          if(kind==='round-reads'&&!session)return new Response(JSON.stringify({schemaVersion:1,status:'bad-request',error:'bad-request'}),{status:400,headers:{'Content-Type':'application/json'}});
+          return new Response(JSON.stringify({schemaVersion:1,kind,session,revision:'0',since:1760500000,reads:{},entries:{}}),{status:200,headers:{'Content-Type':'application/json'}});
+        }
         if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:S,hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
         else if(url.startsWith('/api/claude/events')){
@@ -1213,16 +1293,16 @@
     `;
     const desk=document.getElementById('claude-sessions-frame');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,refineSettings,editRecords,noteEditor,itemStars,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,refineSettings,editRecords,noteEditor,marks,itemStars,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),pop=de('stars-pane'),dbigHost=de('item-stars'),rect=n=>n.getBoundingClientRect();
-    const drow=text=>[...de('history-events').children].find(n=>n.querySelector('.event-prose')?.textContent.trim()===text);
+    const drow=text=>[...de('history-events').children].find(n=>(n.querySelector('.event-prose')?.innerText||'').replace(/[●○]/g,'').trim()===text);
     const ditems=()=>[...pop.querySelectorAll('.opc-stars-item')].map(n=>n.dataset.key),dscope=name=>pop.querySelector('[data-scope="'+name+'"]');
     await until(()=>dapi.state.inventory?.length===2&&dw.opcItemStars.available,'desktop inventory').catch(e=>{throw new Error(e.message+' ['+deskFixture.errors.join(' | ')+']');});
     // A deliberate open of a live Manager targets it (the editor hears hello): the control for the read-only checks below.
     await dapi.browse(dapi.state.inventory.find(r=>r.uuid===u1));
-    await until(()=>dapi.state.session&&!dapi.state.loading&&drow('Desktop answer one'),'desktop open');await sleep(80);
+    await until(()=>dapi.state.session&&!dapi.state.loading&&drow('Desktop answer one'),'desktop open').catch(e=>{throw new Error(e.message+' '+JSON.stringify({loading:dapi.state.loading,session:!!dapi.state.session,errors:deskFixture.errors.slice(-3),req:deskFixture.requests.filter(u=>/marks|events|state/.test(u)).slice(-6)}));});await sleep(80);
     check('desktop: a deliberate open of a live Manager targets it (the editor hears hello) ['+hellos.length+']',hellos.length>=1);
     check('desktop: the ribbon shows ★ Starred and the global ⋯ its ★ entry once the server has item stars',!de('ribbon-stars').hidden&&
       !!dd.querySelector('.global-menu .item-stars-open')&&!dd.querySelector('.global-menu .item-stars-open').hidden);
@@ -1289,7 +1369,7 @@
     const dflash=[...de('history-events').querySelectorAll('.reveal-flash')];
     check('desktop: Show from the collapsed entry opens the other Manager view only at exactly the starred row, with no target action (no hello), the pane staying with its entry collapsed '+
       JSON.stringify({hellos:hellos.length,viewOnly:dapi.state.viewOnly,flashed:dflash.map(n=>n.querySelector('.event-prose')?.textContent),ribbon:de('ribbon-session').textContent}),
-      rect(pop).width>200&&!!ditem(d2Key)&&!ditem(d2Key).dataset.open&&hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2&&dflash.length===1&&dflash[0].querySelector('.event-prose')?.textContent.trim()==='D2 answer five'&&
+      rect(pop).width>200&&!!ditem(d2Key)&&!ditem(d2Key).dataset.open&&hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2&&dflash.length===1&&(dflash[0].querySelector('.event-prose')?.innerText||'').replace(/[●○]/g,'').trim()==='D2 answer five'&&
       /· view only$/.test(de('ribbon-session').textContent));
     record('desktop: opened view only, This conversation is that conversation, Manager-Session-2, not the Send target ['+dhere()+']',dhere()==='Manager-Session-2'&&dapi.state.viewOnly==='host:cc-'+u2);
     de('history-reload').click();await until(()=>!dapi.state.loading&&drow('D2 message 129'),'reload');await sleep(300);
@@ -1297,6 +1377,81 @@
     de('history-target').disabled=false;de('history-target').click();await sleep(60);
     check('desktop: Use as Send / Refine target is the deliberate way out: view-only ends and the editor hears hello ['+hellos.length+']',hellos.length===1&&dapi.state.viewOnly===null);
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
+
+    // Regression: this case fails if a lost reply is shown as Not saved, if Save again mints a new id or drops retry,
+    // if a retry overwrites newer words, or if Versions loses either text.
+    // Two independent same-origin frames, one shared fixture store. Not the phone/desktop pages above.
+    try {
+      const W1='phone retry words',W2='later desktop words',OPENING='opening words';
+      const key='item:opencode:ses_twodoc01@msg_lost';
+      const TS=store();
+      TS.twoDoc=true; TS.versions=[]; TS.versionId={}; TS.evidence=[]; TS.framed=[]; TS.schedule=[]; TS.applied=false;
+      const digest=async text=>{const raw=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+        return [...new Uint8Array(raw)].map(b=>b.toString(16).padStart(2,'0')).join('');};
+      for(const text of [W1,W2,OPENING]) TS.versionId[text]=await digest(text);
+      TS.stars[key]={kind:'message',role:'user',excerpt:'opening',availability:'full',session:'opencode:ses_twodoc01',note:OPENING,pinned_at:1};
+      TS.bodies[key]={kind:'message',text:OPENING};
+      window.twoDocErrors=[];
+      window.twoDocRoute=(frame,url,init)=>{TS.actor=frame;try{return route(TS,url,init);}finally{TS.actor=null;}};
+      const frameMock=id=>`
+        window.__frame='${id}';
+        addEventListener('error',e=>parent.twoDocErrors.push('${id}: '+e.message));
+        addEventListener('unhandledrejection',e=>parent.twoDocErrors.push('${id}: '+String(e.reason&&e.reason.stack||e.reason).slice(0,300)));
+        const store=new Map();
+        Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,
+          setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+        window.fetch=async(url,init)=>{const r=await parent.twoDocRoute('${id}',String(url),init);if(r.drop)throw new TypeError('Failed to fetch');
+          return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});};
+      `;
+      const mount=async id=>{
+        const frame=document.createElement('iframe'); frame.id='two-doc-'+id; frame.style.cssText='width:390px;height:640px;border:0';
+        document.body.append(frame);
+        const loaded=new Promise(r=>frame.onload=r);
+        frame.srcdoc='<!doctype html><meta charset="utf-8"><body></body>'.replace('</body>',()=>[frameMock(id),defaults,core,refineSettings,editRecords,noteEditor,marks,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        await loaded;
+        return frame.contentWindow;
+      };
+      const A=await mount('A'),B=await mount('B');
+      const waitFor=async(fn,what)=>{for(let i=0;i<80;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
+      await waitFor(()=>A.opcItemStars&&A.opcItemStars.available&&B.opcItemStars&&B.opcItemStars.available,'two-doc ready');
+      const independent=A!==B && A.opcMarks!==B.opcMarks && A.opcItemStars!==B.opcItemStars;
+      A.opcItemStars.editNote(key);
+      const editor=()=>A.document.querySelector('.opc-note-editor');
+      await waitFor(()=>editor()&&editor().querySelector('textarea'),'frame A editor '+JSON.stringify({errors:twoDocErrors.slice(0,4),hasEditor:!!A.opcNoteEditor,edit:!!A.document.querySelector('.opc-note-editor')}));
+      const box=editor().querySelector('textarea');
+      box.value=W1; box.dispatchEvent(new A.Event('input',{bubbles:true}));
+      const bufferAtSave=box.value;
+      TS.dropReply=1;
+      editor().querySelector('.opc-note-save').click();
+      await waitFor(()=>/The reply did not arrive|Not saved:/.test(editor()?.querySelector('.opc-note-status')?.textContent||''),'lost-reply status');
+      const status=editor().querySelector('.opc-note-status').textContent;
+      const wording=/^The reply did not arrive:/.test(status)&&/your text is kept here\./.test(status)&&/Save again sends the same operation\./.test(status)&&!/Not saved:/.test(status);
+      const appliedFirst=TS.applied&&TS.schedule[0]?.step==='apply'&&TS.schedule[0].frame==='A'&&TS.schedule[0].text===W1&&TS.schedule[1]?.step==='drop'&&TS.schedule[1].applied===true;
+      const bufferKept=editor().querySelector('textarea').value===bufferAtSave&&bufferAtSave===W1;
+      await B.opcItemStars.refresh();
+      await B.opcItemStars.saveNote(key,W2);
+      const bPost=TS.framed.filter(row=>row.frame==='B').at(-1);
+      const landedAfter=TS.schedule.some(row=>row.step==='apply'&&row.frame==='B'&&row.text===W2)&&(TS.stars[key].note===W2)&&bPost?.base===W1;
+      const firstId=TS.framed.find(row=>row.frame==='A')?.operationId;
+      editor().querySelector('.opc-note-save').click();
+      await waitFor(()=>TS.framed.filter(row=>row.frame==='A').length>=2,'frame A retry');
+      const retry=TS.framed.filter(row=>row.frame==='A').at(-1);
+      const sameRetry=!!firstId&&retry.operationId===firstId&&retry.retry===true&&retry.text===W1;
+      const retryStep=TS.schedule.find(row=>row.step==='retry');
+      const keptCurrent=TS.stars[key].note===W2&&retryStep?.current===W2&&retryStep?.text===W1;
+      const versions=twoDocVersions(TS,key).data.versions.map(row=>row.text);
+      const bothVersions=versions.includes(W2)&&versions.includes(W1);
+      await A.opcItemStars.refresh(); await B.opcItemStars.refresh();
+      const reread=A.opcItemStars.noteOf(key)===W2&&B.opcItemStars.noteOf(key)===W2;
+      const framesTagged=TS.framed.length>=3&&TS.framed.every(row=>row.frame==='A'||row.frame==='B')&&TS.framed.some(row=>row.frame==='A')&&TS.framed.some(row=>row.frame==='B');
+      const bOwnId=!!bPost?.operationId&&bPost.operationId!==firstId;
+      const ok=independent&&wording&&appliedFirst&&bufferKept&&landedAfter&&sameRetry&&keptCurrent&&bothVersions&&reread&&framesTagged&&bOwnId&&twoDocErrors.length===0;
+      const detail=JSON.stringify({independent,wording,status,appliedFirst,bufferKept,landedAfter,sameRetry,keptCurrent,versions,reread,framesTagged,bOwnId,schedule:TS.schedule,errors:twoDocErrors.slice(0,3)});
+      record('two documents: a lost note reply keeps the editor wording, Save again retries the same operationId, and Versions holds both'+(ok?'':' '+detail),ok);
+      A.frameElement?.remove(); B.frameElement?.remove();
+    } catch(e) {
+      record('two documents: a lost note reply keeps the editor wording, Save again retries the same operationId, and Versions holds both '+String(e.message||e),false);
+    }
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));

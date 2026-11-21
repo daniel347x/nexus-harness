@@ -6,7 +6,7 @@
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html, inspector, reading, historyHTML, conversationReader, historyJS, historyCSS, stars]=await Promise.all(['index.html', 'tool-inspector.js', 'tool-reading.js', 'sessions.html', 'conversation-reader.js', 'sessions.js', 'sessions.css', 'item-stars.js'].map(read));
+    const [html, inspector, reading, historyHTML, conversationReader, historyJS, historyCSS, marksJs, stars]=await Promise.all(['index.html', 'tool-inspector.js', 'tool-reading.js', 'sessions.html', 'conversation-reader.js', 'sessions.js', 'sessions.css', 'marks.js', 'item-stars.js'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32);
@@ -71,16 +71,20 @@
         fileEpoch:t.fileEpoch,provenance:'host-durable-feed',input,output,inputBytes:new TextEncoder().encode(input).length,outputBytes:new TextEncoder().encode(output).length,
         inputAvailability:'stored',outputAvailability:'stored',inputFinal:true,live:true,terminal:true,status:'stored',artifactRef:null})});
       else if(url==='/api/tool-selection/clear'){inert.mail={epoch:'mail',revision:inert.mail.revision+1,selection:null};d=inert.mail;}
-      else if(url==='/api/item-stars' || url.startsWith('/api/item-stars?')) {
+      else if(url==='/api/item-stars' || url.startsWith('/api/item-stars?') || url.startsWith('/api/marks/item-favorites')) {
         if(method==='GET'){const rev=new URL(url,'http://inert').searchParams.get('rev');
-          d=rev===String(inert.revision)?{schemaVersion:1,revision:String(inert.revision),unchanged:true}:{schemaVersion:1,revision:String(inert.revision),stars:inert.stars};}
+          const entries={};for(const [k,v] of Object.entries(inert.stars))entries[k]={...v,starred:true};
+          d=rev===String(inert.revision)?{schemaVersion:1,kind:'item-favorites',revision:String(inert.revision),unchanged:true}:url.startsWith('/api/marks/')?{schemaVersion:1,kind:'item-favorites',revision:String(inert.revision),entries,retainedNotes:{},retainedNoted:{}}:{schemaVersion:1,revision:String(inert.revision),stars:inert.stars};}
         else {
           const q=JSON.parse(opts.body);inert.posts.push(q);
           if(inert.fail){status=502;d={error:inert.fail,status:'read-failure'};}
           else {
+            if(q.set){const key=Object.keys(q.set)[0];q={schemaVersion:1,key,...q.set[key]};}
             if(q.starred===true)inert.stars[q.key]=inert.stars[q.key] || {pinned_at:1761868900,kind:q.key.split('@')[1].includes('/')?'call':'message',excerpt:'fixture'};
             else if(q.starred===false)delete inert.stars[q.key];
-            inert.revision++;d={schemaVersion:1,key:q.key,entry:inert.stars[q.key] || null,revision:String(inert.revision),stars:inert.stars};
+            inert.revision++;
+            const entries={};for(const [k,v] of Object.entries(inert.stars))entries[k]={...v,starred:true};
+            d=url.startsWith('/api/marks/')?{schemaVersion:1,kind:'item-favorites',key:q.key,entry:inert.stars[q.key] || null,revision:String(inert.revision),entries,retainedNotes:{},retainedNoted:{}}:{schemaVersion:1,key:q.key,entry:inert.stars[q.key] || null,revision:String(inert.revision),stars:inert.stars};
           }
         }
       }
@@ -109,7 +113,7 @@
     d.body.classList.add('claude-mode');el('claude-viewer').hidden=false;
     const inner=el('claude-sessions-frame');
     inner.srcdoc=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(reading)}<\/script><script>${safe(stars)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(reading)}<\/script><script>${safe(marksJs)}<\/script><script>${safe(stars)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     await new Promise(r=>inner.onload=r);await sleep(150);
     const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id),api=hw.fixture.api;
     // Open the Manager's conversation as the sidebar does (browse its listed row; the row sits inside its program there).

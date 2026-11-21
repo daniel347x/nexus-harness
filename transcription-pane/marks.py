@@ -743,15 +743,136 @@ class ViewRootsKind(LegacyKind):
         return note_saves.attach(reply, results, revision)
 
 
+_item_capture = threading.local()
+
+
+def bind_item_capture(fn):
+    """The request's item reader, for a star that must capture. None clears it."""
+    _item_capture.fn = fn
+
+
+# @beacon[
+#   id=opc-marks@ItemFavoritesKind,
+#   slice_labels=opc-marks,opc-pane,
+#   kind=ast,
+#   comment=item-favorites over the one injected ItemStars store: list reads pair entries and revision under both locks, and a malformed index is unavailable rather than empty. POST set carries the existing item grammar (capture, restore-only Star again, unstar, C8 note) and answers the document envelope plus retained notes. The kind never builds a second ItemStars.,
+# ]
+class ItemFavoritesKind:
+    """`item-favorites`: ☆ on messages and tool calls, over the pane's one ItemStars instance."""
+
+    name = 'item-favorites'
+    forms = frozenset({'item'})
+    body_limit = 128 * 1024
+    query_fields = frozenset({'rev', 'uncached', 'key', 'versions'})
+    write_promise = 'per-key'
+
+    def __init__(self, store=None):
+        if store is None:
+            raise MarkError(500, 'missing', 'item-favorites requires the shared ItemStars instance')
+        self.store = store
+
+    def shard_of(self, args):
+        if isinstance(args, Query):
+            if set(args) - self.query_fields:
+                raise MarkError(400, 'schema', 'item-favorites takes an optional rev=, uncached=1, key= or versions=1')
+            return args.get('key')
+        if not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1:
+            raise MarkError(400, 'schema', 'item-favorites takes schemaVersion 1')
+        if 'set' in args:
+            if not isinstance(args['set'], dict) or not args['set']:
+                raise MarkError(400, 'schema', 'item-favorites set needs one item key')
+            return None
+        if not isinstance(args.get('key'), str):
+            raise MarkError(400, 'schema', 'an item star needs schemaVersion 1 and key')
+        return None
+
+    def envelope(self, revision, stars, notes, noted):
+        entries = {key: {**entry, 'starred': True} for key, entry in stars.items()}
+        for key, entry in noted.items():
+            if key not in entries:
+                entries[key] = {**entry, 'starred': False}
+        return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'entries': entries,
+                'retainedNotes': notes, 'retainedNoted': noted}
+
+    def read(self, shard, rev, *, uncached=False):
+        try:
+            revision, stars, notes, noted = self.store.snapshot(uncached=uncached)
+        except OSError as error:
+            raise MarkError(502, 'read-failure', str(error)) from None
+        if not uncached and shard is None and rev is not None and rev == revision:
+            return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
+        return self.envelope(revision, stars, notes, noted)
+
+    def note_versions(self, key):
+        return self.store.note_versions(key)
+
+    def write(self, shard, body):
+        """One item command, as a document set or the legacy item body. Same store either way."""
+        if 'set' in body:
+            if len(body['set']) != 1:
+                raise MarkError(400, 'schema', 'item-favorites writes one key at a time')
+            key, value = next(iter(body['set'].items()))
+            if not isinstance(value, dict):
+                raise MarkError(400, 'schema', 'an item command is an object')
+            return self._apply(key, value)
+        return self._apply(body['key'], {k: v for k, v in body.items() if k not in ('schemaVersion', 'key')})
+
+    def _apply(self, key, value):
+        from item_stars import CaptureError
+        fields = set(value)
+        try:
+            saved = entry = None
+            note_reply = None
+            if fields <= {'starred', 'ref', 'label'} and value.get('starred') is True and isinstance(value.get('ref'), str):
+                capture = getattr(_item_capture, 'fn', None)
+                if capture is None:
+                    raise CaptureError(404, 'missing', 'that item is not in the ★ history; star it in its conversation')
+                entry, saved = self.store.star(key, lambda: capture(key, value['ref'], value.get('label')))
+            elif fields == {'starred'} and value.get('starred') is True:
+                def never_saved():
+                    raise CaptureError(404, 'missing', 'that item is not in the ★ history; star it in its conversation')
+                entry, saved = self.store.star(key, never_saved)
+            elif value.get('starred') is False and fields <= {'starred', 'ref', 'note'}:
+                if 'note' in fields and value['note'] != '':
+                    raise ValueError('combined unstar only takes an empty note')
+                if 'note' in fields:
+                    note_reply = self.store.unstar(key, delete_note=True, snapshot=True)
+                else:
+                    self.store.unstar(key)
+            elif fields & {'note', 'text'} and fields <= note_saves.FIELDS:
+                note_reply = self.store.save_note(key, {name: value[name] for name in fields})
+            else:
+                raise ValueError('an item star is {key, ref, starred: true[, label]}, {key, starred: true} (restore), '
+                                 '{key, starred: false[, note: ""]} or {key, note}')
+        except CaptureError as error:
+            raise MarkError(error.code, error.status, str(error)) from None
+        except ValueError as error:
+            raise MarkError(400, 'schema', str(error)) from None
+        try:
+            revision, stars, notes, noted = self.store.snapshot()
+        except OSError as error:
+            raise MarkError(502, 'read-failure', str(error)) from None
+        reply = self.envelope(revision, stars, notes, noted)
+        reply['key'] = key
+        reply['entry'] = entry
+        if saved is not None:
+            reply['saved'] = saved
+        if isinstance(note_reply, dict):
+            reply.update({name: note_reply[name] for name in note_saves.RESULT_FIELDS if name in note_reply})
+            if 'noteSaves' in note_reply:
+                reply['noteSaves'] = note_reply['noteSaves']
+        return reply
+
+
 KINDS = {kind.name: kind for kind in (RoundReadsKind, ViewSavedKind, ModelChoicesKind, StarsKind, ShowcaseKind,
-                                      BookmarksKind, SessionNotesKind, ViewRootsKind)}
+                                      BookmarksKind, SessionNotesKind, ViewRootsKind, ItemFavoritesKind)}
 
 
 # @beacon[
 #   id=opc-marks@Registry,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The marks layer's kind registry: one instance of each kind KINDS declares (round-reads, view-saved, model-choices, and U2's stars, showcase, bookmarks, session-notes and view-roots over their legacy stores), made on its first request unless the server handed it in with its shared store, so every route and tab of one pane server writes through one store instance per file. Promised-batch kinds answer their writes with the one operation receipt shape (marks.operation_receipt: operation id, captured kind, confirmed|uncertain, per-key prior and result values).,
+#   comment=The marks layer's kind registry: one instance of each kind KINDS declares (round-reads, view-saved, model-choices, U2's stars, showcase, bookmarks, session-notes and view-roots, and item-favorites over the pane's ItemStars), made on its first request unless the server handed it in with its shared store, so every route and tab of one pane server writes through one store instance per file. item-favorites must be handed in: constructing it with no store is refused, never a second ItemStars. Promised-batch kinds answer their writes with the one operation receipt shape (marks.operation_receipt: operation id, captured kind, confirmed|uncertain, per-key prior and result values).,
 # ]
 class Registry:
     """One instance of each declared kind, made on its first request, so a kind's store (locks, caches) is shared."""

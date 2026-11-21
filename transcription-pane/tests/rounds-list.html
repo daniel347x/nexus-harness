@@ -18,6 +18,20 @@
   // ---- the item store, as /api/item-stars answers: the active index, retained entries' notes, a note on either.
   const store=()=>({stars:{},retained:{},posts:[],gets:[],rev:1,meta:{}});
   const route=(S,url,init)=>{
+    if(String(url).includes('/api/marks/item-favorites')){
+      let next=init;
+      if(init?.method==='POST' && init.body){const packed=JSON.parse(init.body);if(packed.set){const key=Object.keys(packed.set)[0];next={...init,body:JSON.stringify({schemaVersion:1,key,...packed.set[key]})};}}
+      const out=route(S,'/api/item-stars',next);
+      const wrap=data=>{
+        if(!data || data.unchanged || data.entries)return data;
+        const entries={};for(const [k,v] of Object.entries(data.stars||{}))if(v && typeof v==='object')entries[k]={...v,starred:true};
+        for(const [k,v] of Object.entries(data.retainedNoted||{}))if(v && typeof v==='object' && !entries[k])entries[k]={...v,starred:false};
+        return {...data,kind:'item-favorites',entries,retainedNotes:data.retainedNotes||{},retainedNoted:data.retainedNoted||{}};
+      };
+      const finish=answer=>answer && answer.data?{...answer,data:wrap(answer.data)}:answer;
+      return out && typeof out.then==='function'?out.then(finish):finish(out);
+    }
+
     if(S.holdNote&&init?.method==='POST'){const held=JSON.parse(init.body);if(Object.hasOwn(held,'text')||Object.hasOwn(held,'note'))return S.holdNote.then(()=>route(S,url,init));}
     const u=new URL(url,location.href),q=Object.fromEntries(u.searchParams),ok=data=>({status:200,data});
     const retainedNotes=()=>Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,e.note]));
@@ -384,7 +398,7 @@
   };
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, itemStars, editRecords, noteEditor, noteCSS, handleLinks, glareCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'handle-links.js', 'glare.css'].map(read));
+    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marksJs, itemStars, editRecords, noteEditor, noteCSS, handleLinks, glareCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'handle-links.js', 'glare.css'].map(read));
     // ================================================================ the phone (/m)
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     const A={source:'host',role:'Manager',uuid:ua,executionId:'cc-'+ua,generation:1,targetRef:'target-'+ua,sessionRef:'session-'+ua,
@@ -405,7 +419,7 @@
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       window.fetch=async(url,init)=>{
         url=String(url);fixture.requests.push(url);
-        if(url.startsWith('/api/item-stars')){const r=await parent.notesPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
+        if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.notesPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
         const q=Object.fromEntries(new URL(url,parent.location.href).searchParams),m=fixture.A,E=fixture.E;
         const who={source:'host',role:'Manager',executionId:m.executionId,generation:1,targetRef:m.targetRef,uuid:m.uuid};
         let data;
@@ -426,7 +440,7 @@
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+glareCSS+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,editRecords,noteEditor,itemStars,seenLatest,conversationReader,app+'\nfixture.api=phoneManager;',handleLinks].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,editRecords,noteEditor,marksJs,itemStars,seenLatest,conversationReader,app+'\nfixture.api=phoneManager;',handleLinks].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation'),pill=el('latest'),sheet=el('rounds'),list=el('rounds-list');
     const chat=()=>api.state.viewing?api.state.viewing.chat:api.state.chat,settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
@@ -656,6 +670,24 @@
       await reviewRowMenus({w,frameEl:frame,S:PS,R:PR,list,panel:sheet,host:el('stars'),filter:el('rounds-starred'),reply:n=>li('P'+pad(n)),mine:n=>mine('P'+pad(n)),
         copied:phoneFixture.copied,prefix:'phone',tap,fire,flashes});
     });
+    // The document's classic scrollbar (headless Chrome, 15 px) widens the list when Edit Note sets overflow:hidden.
+    // Row heights and the queue's place must not move. Overlay scrollbars (a real iPhone) never take that width.
+    await piece('phone scrollbar',async()=>{
+      if(sheet.hidden){pill.click();await until(()=>!sheet.hidden&&li('P34')&&replies().length===40,'the sheet for the scrollbar');await sleep(40);}
+      show(list,li('P34'));await sleep(20);
+      const room=list.scrollHeight-list.clientHeight;if(room>40)list.scrollTop=Math.min(room,Math.max(400,list.scrollTop));
+      await sleep(20);
+      const heights=()=>[...list.children].map(n=>n.offsetHeight);
+      const lines=()=>[...list.querySelectorAll('.round-line')].map(n=>Math.round(n.getBoundingClientRect().width));
+      const before={top:list.scrollTop,sh:list.scrollHeight,lw:list.clientWidth,h:heights(),line:lines()};
+      d.body.classList.add('opc-note-open');await sleep(30);
+      const after={top:list.scrollTop,sh:list.scrollHeight,lw:list.clientWidth,h:heights(),line:lines()};
+      d.body.classList.remove('opc-note-open');await sleep(20);
+      const same=(a,b)=>a.length===b.length&&a.every((v,i)=>v===b[i]);
+      const sample=o=>({top:o.top,sh:o.sh,lw:o.lw,h:o.h.slice(0,3),line:o.line.slice(0,3),rows:o.h.length});
+      record('phone: hiding the document scrollbar keeps every rounds row height and the queue place '+JSON.stringify({before:sample(before),after:sample(after)}),
+        before.lw+15===after.lw&&same(before.h,after.h)&&before.sh===after.sh&&before.top===after.top&&before.top>0&&same(before.line,after.line));
+    });
     await piece('phone D',()=>reviewWholeNotes({w,S:PS,R:PR,list,panel:sheet,host:el('stars'),filter:el('rounds-starred'),row:()=>li('P34'),conversationRow:()=>rowOf('P34 answer'),prefix:'phone'}));
     if(!sheet.hidden)el('rounds-close').click();await sleep(30);
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
@@ -675,7 +707,7 @@
       const S=[{sessionRef:'s1',uuid:'${u1}',title:'Manager-Session-1',sessionLabel:'Manager-Session-1',cwd:'/work',source:'host',role:'Manager',state:'ready',lifecycle:'live',
         executionId:'cc-${u1}',generation:1,createdAt:1002,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-1',label:'main'}]}];
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);
-        if(url.startsWith('/api/item-stars')){const r=await parent.notesDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+        if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.notesDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
         const q=Object.fromEntries(new URL(url,'http://x').searchParams);
         if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:S,hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
@@ -697,7 +729,7 @@
     `;
     const desk=document.getElementById('desk');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,defaults,core,refineSettings,editRecords,noteEditor,itemStars,seenLatest,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'),handleLinks]
+      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,defaults,core,refineSettings,editRecords,noteEditor,marksJs,itemStars,seenLatest,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'),handleLinks]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),badge=de('history-latest-badge'),dpanel=de('history-rounds'),dlist=de('history-rounds-list');

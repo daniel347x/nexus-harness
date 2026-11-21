@@ -266,6 +266,8 @@ _marks = marks.Registry({
     'bookmarks': marks.BookmarksKind(_bookmarks),
     'session-notes': marks.SessionNotesKind(_session_notes),
     'view-roots': marks.ViewRootsKind(_view_roots, metadata=lambda: _view_root_metadata(GlimpseClient)),
+    # The same ItemStars the /api/item-stars alias uses. Registry must not construct another.
+    'item-favorites': marks.ItemFavoritesKind(_item_stars),
 })
 FOCUS_BODY_LIMIT = 8 * 1024
 FOCUS_PATHS = ("/api/focus-request", "/api/focus-request/claim", "/api/focus-request/report")
@@ -3067,15 +3069,52 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, UnicodeError):
             return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'session note store write failed'})
 
+    def _item_favorites(self):
+        """The one item-favorites kind this server writes through. Never constructs a second ItemStars."""
+        injected = getattr(self.server, 'item_stars', None)
+        registry = getattr(self.server, 'marks', None) or _marks
+        kind = None
+        try:
+            kind = registry.kind('item-favorites')
+        except marks.MarkError:
+            kind = None
+        if injected is not None and (kind is None or kind.store is not injected):
+            bound = getattr(self.server, '_item_favorites_bound', None)
+            if bound is None or bound.store is not injected:
+                bound = marks.ItemFavoritesKind(injected)
+                self.server._item_favorites_bound = bound
+            return bound
+        if kind is not None:
+            return kind
+        return marks.ItemFavoritesKind(_item_stars)
+
+    def _labelled_live(self, key):
+        """A read-only live copy for a missing saved body, or None. Never written as the saved copy."""
+        try:
+            import item_reader
+            live = self._item_live_reader(key)
+            if not live:
+                return None
+            ref = item_keys.make_ref(live[0], live[1], 0)
+            item = item_reader.read_item(key, self._item_read_page, hint=ref)
+        except Exception:
+            return None
+        if not isinstance(item, dict):
+            return None
+        text = item.get('text') if isinstance(item.get('text'), str) else ''
+        call = item.get('call') if isinstance(item.get('call'), dict) else {}
+        return {'label': 'Live copy, not the saved one', 'kind': item.get('kind'),
+                'text': text[:2000], 'tool': call.get('name')}
+
     # @beacon[
     #   id=opc-pane@Handler._item_stars_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The guarded item-star route keeps star restore bodies resolve and context behavior; field-only and legacy notes delegate to C8 under ItemStars locks. Combined unstar plus empty note preserves displaced words in the same canonical mutation; note ACKs are locked snapshots and GET key with versions=1 queries exact recovery on demand.,
+    #   comment=Alias of the one item-favorites kind and its ItemStars instance. List reads pair entries and revision under both locks; a malformed index is 502, never an empty list. Star, restore, unstar and C8 notes stay the existing grammar. A missing saved body says so, and a live copy is only a labelled extra, never a replacement.,
     # ]
     def _item_stars_route(self, path, query):
         """☆ items: one saved copy and star/unstar/note (including atomic unstar + empty note), plus read-only lookup."""
-        store = getattr(self.server, 'item_stars', None) or _item_stars
+        store = self._item_favorites().store
         try:
             self._claude_origin()
             if self.command == 'GET' and path.endswith('/note-context'):
@@ -3083,7 +3122,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'GET':
                 try:
                     q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True)
-                    allowed = ({'key'}, {'key', 'reader'}) if path.endswith('/resolve') else ({'key'}, {'key', 'versions'}, {'rev'}, set())
+                    allowed = ({'key'}, {'key', 'reader'}) if path.endswith('/resolve') else (
+                        {'key'}, {'key', 'versions'}, {'rev'}, {'uncached'}, {'rev', 'uncached'}, set())
                     if set(q) not in allowed or any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
                         raise ValueError()
                     if 'key' in q:
@@ -3110,13 +3150,24 @@ class Handler(BaseHTTPRequestHandler):
                     entry, state = store.get(q['key'][0])
                     if entry is None:
                         raise ReaderError(404, 'missing', 'no saved item for that key')
+                    try:
+                        saved = store.body(q['key'][0])
+                    except CaptureError as error:
+                        payload = {'schemaVersion': 1, 'status': error.status, 'error': str(error)}
+                        live = self._labelled_live(q['key'][0])
+                        if live:
+                            payload['liveCopy'] = live
+                        return self._json(error.code, payload)
                     return self._json(200, {'schemaVersion': 1, 'key': q['key'][0], 'starred': state == 'active',
-                                            'entry': entry, 'body': store.body(q['key'][0])})
-                revision = store.revision()
-                if q.get('rev') == [revision]:
+                                            'entry': entry, 'body': saved})
+                try:
+                    revision, stars, notes, noted = store.snapshot(uncached=q.get('uncached') == ['1'])
+                except OSError as error:
+                    raise ReaderError(502, 'read-failure', str(error)) from None
+                if q.get('uncached') != ['1'] and q.get('rev') == [revision]:
                     return self._json(200, {'schemaVersion': 1, 'revision': revision, 'unchanged': True})
-                return self._json(200, {'schemaVersion': 1, 'revision': revision, 'stars': store.all(),
-                                        'retainedNotes': store.retained_notes(), 'retainedNoted': store.retained_noted()})
+                return self._json(200, {'schemaVersion': 1, 'revision': revision, 'stars': stars,
+                                        'retainedNotes': notes, 'retainedNoted': noted})
             if self.command != 'POST' or path.endswith(('/resolve', '/note-context')):
                 raise ReaderError(405, 'method', 'item stars is GET or POST only; resolve and note-context are GET only')
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
@@ -3171,14 +3222,14 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._marks_route,
     #   slice_labels=opc-pane,opc-marks,
     #   kind=ast,
-    #   comment=The one guarded marks route retains kind schemas aliases body limits and failure envelopes; a promised-batch kind's POST may carry an operationId, and its reply carries the kind's operation receipt (confirmed|uncertain, per-key prior/result values) additively. GET uncached=1 asks the kind to re-read past a matching stamp. A MarkError payload is merged into the failure envelope, so a failed promised-batch publication answers 502 with that receipt and the fresh entries when the read works; a MarkError with no payload answers the same bytes as before. Note-capable kinds extend their existing writes with C8 and expose only the on-demand key plus versions=1 query; stores still own every fresh read lock and canonical publication. No bespoke note route or replay authority.,
+    #   comment=The one guarded marks route retains kind schemas aliases body limits and failure envelopes; a promised-batch kind's POST may carry an operationId, and its reply carries the kind's operation receipt (confirmed|uncertain, per-key prior/result values) additively. GET uncached=1 asks the kind to re-read past a matching stamp. item-favorites is the same ItemStars instance the item-stars alias uses, including when a test injects server.item_stars. A MarkError payload is merged into the failure envelope, so a failed promised-batch publication answers 502 with that receipt and the fresh entries when the read works; a MarkError with no payload answers the same bytes as before. Note-capable kinds extend their existing writes with C8 and expose only the on-demand key plus versions=1 query; stores still own every fresh read lock and canonical publication. No bespoke note route or replay authority.,
     # ]
     def _marks_route(self, kind, query):
         """One route for every mark kind; the kind (marks.py) addresses, reads, validates and writes its documents."""
         registry = getattr(self.server, 'marks', None) or _marks
         try:
             self._claude_origin()
-            handler = registry.kind(kind)
+            handler = self._item_favorites() if kind == 'item-favorites' else registry.kind(kind)
             if self.command == 'GET':
                 try:
                     q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True)
@@ -3199,7 +3250,13 @@ class Handler(BaseHTTPRequestHandler):
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
                 raise ReaderError(403, 'origin', 'same-origin JSON mark request only')
             body = self._bounded_json(handler.body_limit)
-            return self._json(200, handler.write(handler.shard_of(body), body))
+            if kind == 'item-favorites':
+                marks.bind_item_capture(lambda key, ref, label: self._item_capture(key, ref, label))
+            try:
+                return self._json(200, handler.write(handler.shard_of(body), body))
+            finally:
+                if kind == 'item-favorites':
+                    marks.bind_item_capture(None)
         except (marks.MarkError, ReaderError) as error:
             body = {'schemaVersion': 1, 'status': error.status, 'error': str(error)}
             extra = getattr(error, 'payload', None)

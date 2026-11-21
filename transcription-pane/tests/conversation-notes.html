@@ -20,6 +20,18 @@
   // ---- the item store, as /api/item-stars answers: the active index, retained entries' notes, a note on either.
   const store=()=>({stars:{},retained:{},posts:[],gets:[],rev:1,archives:{},meta:{},gate:null});
   const route=(S,url,init)=>{
+    if(String(url).includes('/api/marks/item-favorites')){
+      let next=init;
+      if(init?.method==='POST' && init.body){const packed=JSON.parse(init.body);if(packed.set){const key=Object.keys(packed.set)[0];next={...init,body:JSON.stringify({schemaVersion:1,key,...packed.set[key]})};}}
+      const answer=route(S,'/api/item-stars',next);
+      if(answer?.data?.stars || answer?.data?.unchanged){
+        const entries={};for(const [k,v] of Object.entries(answer.data.stars||{}))entries[k]={...v,starred:true};
+        for(const [k,v] of Object.entries(answer.data.retainedNoted||{}))if(!entries[k])entries[k]={...v,starred:false};
+        answer.data={...answer.data,kind:'item-favorites',entries,retainedNotes:answer.data.retainedNotes||{},retainedNoted:answer.data.retainedNoted||{}};
+      }
+      return answer;
+    }
+
     const u=new URL(url,location.href),q=Object.fromEntries(u.searchParams),ok=data=>({status:200,data});
     const retainedNotes=()=>Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,e.note]));
     const reply=key=>({schemaVersion:1,key,entry:S.stars[key] || S.retained[key] || null,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes()});
@@ -81,7 +93,7 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
-    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, itemStars, editRecords, noteEditor, noteCSS, draftsJs, replyJs, replyCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'drafts.js', 'reply.js', 'reply.css'].map(read));
+    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marksJs, itemStars, editRecords, noteEditor, noteCSS, draftsJs, replyJs, replyCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'drafts.js', 'reply.js', 'reply.css'].map(read));
     // ================================================================ the phone (/m): Manager A (noted rows), Manager B
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',ub='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const manager=(uuid,title,created)=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
@@ -107,7 +119,7 @@
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       window.fetch=async(url,init)=>{
         url=String(url);fixture.requests.push(url);
-        if(url.startsWith('/api/item-stars')){const r=await parent.notesPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
+        if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.notesPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
         if(url.startsWith('/api/note-writer'))return new Response(JSON.stringify({schemaVersion:1,text:fixture.writerText || 'One block.'}),{headers:{'Content-Type':'application/json'}});
         if(url.startsWith('/api/history/events'))return new Response(JSON.stringify(parent.historyPhone(url)));
         const q=Object.fromEntries(new URL(url,parent.location.href).searchParams),who=m=>({source:'host',role:'Manager',executionId:m.executionId,generation:1,targetRef:m.targetRef,uuid:m.uuid});
@@ -127,7 +139,7 @@
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+replyCSS+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,editRecords,noteEditor,replyJs,itemStars,draftsJs,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,editRecords,noteEditor,replyJs,marksJs,itemStars,draftsJs,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
     const chat=()=>api.shown?.() || (api.state.viewing?api.state.viewing.chat:api.state.chat),settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
@@ -417,7 +429,7 @@
       fixture.historyRow={...S[0],storeRef:'history',sessionRef:fixture.archive.sessionRef,scopes:[{scopeRef:fixture.archive.scopeRef,label:'main'}],targetRef:null,
         archived:{key:fixture.archive.key,prunedAt:null},lifecycle:'ended',title:fixture.archive.title,capabilities:{history:true}};
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);
-        if(url.startsWith('/api/item-stars')){const r=await parent.notesDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+        if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.notesDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
         const q=Object.fromEntries(new URL(url,'http://x').searchParams);
         if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:S,hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
@@ -439,7 +451,7 @@
     `;
     const desk=document.getElementById('desk');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,seenLatest,defaults,core,refineSettings,editRecords,noteEditor,itemStars,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,seenLatest,defaults,core,refineSettings,editRecords,noteEditor,marksJs,itemStars,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),vp=de('history-viewport');

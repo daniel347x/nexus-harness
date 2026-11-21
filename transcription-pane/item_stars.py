@@ -6,9 +6,13 @@
 The folder comes from the one settings loader (`library_dir`); its item_favorites_lock
 stays in WSL lock_dir (only WSL processes write, and E: is DrvFs). Mutations fail on
 unreadable index bytes and preserve unparseable ones aside before starting empty.
-Every write takes the lock, reads fresh, writes temp + fsync +
+A list read pairs entries with the index revision under both locks: an absent index is
+empty, and an unreadable, unparseable, non-object, or non-object stars/retained index
+raises rather than reading as empty. Every write takes the lock, reads fresh, writes temp + fsync +
 atomic replace and reads the bytes back. Star is idempotent (an active key keeps its first evidence); unstar moves
-the entry to `retained` with its body, and starring again restores it exactly. No cap, expiry or confirmation; the
+the entry to `retained` with its body, and starring again restores it exactly. A missing or
+hash-bad body is restored only from that file's own `.unreadable-*` copy when the copy's
+sha256 is the recorded one; otherwise it stays unavailable. No cap, expiry or confirmation; the
 store grows with the stars, never with the sessions. Unknown files in bodies/ (Syncthing) are never enumerated.
 """
 from __future__ import annotations
@@ -125,7 +129,7 @@ def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.t
 #   id=opc-pane@ItemStars,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The one ☆ Library store under thread and WSL locks: strict fresh mutations preserve damaged indexes and first saved bodies. Active retained and combined-unstar note changes use C8 exact recovery before canonical publication; locked note replies pair text with its revision. Ordinary unstar retains the note and no recovery record authorizes replay.,
+#   comment=The one ☆ Library store under thread and WSL locks: strict fresh mutations preserve damaged indexes and first saved bodies. A list read pairs entries with the revision under both locks and raises on a malformed index instead of reading it as empty. A missing or hash-bad body is restored only from that file's hash-matched .unreadable copy. Active retained and combined-unstar note changes use C8 exact recovery before canonical publication; locked note replies pair text with its revision. Ordinary unstar retains the note and no recovery record authorizes replay.,
 # ]
 class ItemStars:
     """☆ stars -> {pinned_at, kind, session, role, tool, status, time, excerpt, availability, seq, backend, label,
@@ -167,6 +171,50 @@ class ItemStars:
         except OSError:
             return '0'
 
+    def snapshot(self, *, uncached=False):
+        """(revision, stars, retained notes, retained noted entries) under both locks.
+
+        An absent index is honestly empty. Unreadable bytes, unparseable JSON, a non-object
+        root, or a non-object stars or retained section raise OSError and leave the last
+        cache untouched. Individually invalid entries keep today's filter. uncached drops
+        the stat cache before the read. A read never publishes.
+        """
+        with self.lock:
+            with self._sidecar():
+                if uncached:
+                    self._stamp = None
+                revision = self.revision()
+                index = self._classify_index()
+                again = self.revision()
+                if again != revision:
+                    revision, index = again, self._classify_index()
+                try:
+                    stat = self.index_path.stat()
+                    self._cache, self._stamp = index, (stat.st_mtime_ns, stat.st_size)
+                except OSError:
+                    self._cache, self._stamp = index, None
+                stars = {key: dict(entry) for key, entry in index['stars'].items()}
+                notes = {key: entry['note'] for key, entry in index['retained'].items()
+                         if isinstance(entry.get('note'), str) and entry['note']}
+                noted = {key: dict(entry) for key, entry in index['retained'].items()
+                         if isinstance(entry.get('note'), str) and entry['note']}
+                return revision, stars, notes, noted
+
+    def _classify_index(self):
+        """The filtered index, or OSError. Does not replace the cache."""
+        state, data, error = mark_files.read_document(self.index_path)
+        if state == 'absent':
+            return {'stars': {}, 'retained': {}}
+        if state != 'ok' or not isinstance(data, dict):
+            detail = str(error) if error else 'not a JSON object'
+            raise OSError(f'item favorites cannot be read: {detail}')
+        if not isinstance(data.get('stars', {}), dict) or not isinstance(data.get('retained', {}), dict):
+            raise OSError('item favorites cannot be read: stars or retained is not an object')
+        return {name: {key: dict(entry) for key, entry in (data.get(name) or {}).items()
+                       if item_keys.valid(key) and isinstance(entry, dict)
+                       and type(entry.get('pinned_at')) in (int, float)}
+                for name in ('stars', 'retained')}
+
     def all(self):
         with self.lock:
             return {key: dict(entry) for key, entry in self._read()['stars'].items()}
@@ -194,18 +242,71 @@ class ItemStars:
         return None, None
 
     def body(self, key):
-        """The saved copy of an active or retained star, checked against its recorded hash; None when absent."""
+        """The saved copy of an active or retained star, checked against its recorded hash.
+
+        A missing or hash-mismatched file is restored from that file's own verified
+        preservation when one copy hashes to the recorded sha256. Otherwise the saved
+        copy is unavailable. None only when the key was never saved.
+        """
         entry, _ = self.get(key)
         if entry is None:
             return None
-        meta = entry.get('body') or {}
+        meta = entry.get('body') if isinstance(entry.get('body'), dict) else {}
+        recorded = meta.get('sha256')
+        name = meta.get('file')
+        if not isinstance(name, str) or '/' in name or '\\' in name or name.startswith('.'):
+            raise CaptureError(502, 'read-failure', 'saved copy unavailable: the saved copy has no file')
+        path = self.bodies / name
         try:
-            raw = (self.bodies / meta['file']).read_bytes()
-        except (OSError, KeyError, TypeError):
-            raise CaptureError(502, 'read-failure', 'the saved copy cannot be read') from None
-        if hashlib.sha256(raw).hexdigest() != meta.get('sha256'):
-            raise CaptureError(502, 'read-failure', 'the saved copy does not match its recorded hash')
-        return json.loads(raw)
+            raw = path.read_bytes()
+        except OSError:
+            raw, reason = None, 'saved copy unavailable: the file is missing'
+        else:
+            if isinstance(recorded, str) and hashlib.sha256(raw).hexdigest() == recorded:
+                return json.loads(raw)
+            raw, reason = None, 'saved copy unavailable: the file does not match its recorded hash'
+        if isinstance(recorded, str):
+            preserved = self._preserved_body(name, recorded)
+            if preserved is not None:
+                self.recover_body(path, preserved)
+                return json.loads(preserved)
+        raise CaptureError(502, 'read-failure', reason)
+
+    def _preserved_body(self, filename, recorded):
+        """Bytes of this body file's own .unreadable-* copy, only when they hash to recorded.
+
+        The prefix is preserve_unreadable's name for this file. Other names in bodies/
+        (Syncthing and the rest) are not candidates.
+        """
+        prefix = filename + '.unreadable-'
+        try:
+            names = os.listdir(self.bodies)
+        except FileNotFoundError:
+            return None
+        for name in names:
+            if not name.startswith(prefix):
+                continue
+            try:
+                data = (self.bodies / name).read_bytes()
+            except OSError:
+                continue
+            if hashlib.sha256(data).hexdigest() == recorded:
+                return data
+        return None
+
+    # @beacon[
+    #   id=opc-marks@ItemStars.recover_body,
+    #   slice_labels=opc-marks,opc-pane,
+    #   kind=ast,
+    #   comment=Restores one saved body from bytes that already match the entry's recorded sha256. Preserves a damaged canonical file first with the existing helper, then publishes those exact bytes under both locks. Does not change the index, the star, the note or pinned_at, and does not recapture.,
+    # ]
+    def recover_body(self, path, data):
+        """Publish hash-matched preserved bytes in place of a missing or damaged body file."""
+        with self.lock:
+            with self._sidecar():
+                if path.exists():
+                    mark_files.preserve_unreadable(path)
+                self._publish(path, data)
 
     # ---- writing
     @contextmanager
@@ -266,9 +367,24 @@ class ItemStars:
                     self._stamp = None
                 return reply(result, index) if reply is not None else result
 
+    def _preserve_different_body(self, path, data):
+        """Copy an existing body before replacement when its bytes differ.
+
+        Absent or identical: no copy. The caller holds both locks. A failed read or
+        copy raises and writes nothing, so the press publishes neither body nor index.
+        """
+        try:
+            existing = path.read_bytes()
+        except FileNotFoundError:
+            return
+        if existing != data:
+            mark_files.preserve_unreadable(path)
+
     def star(self, key, capture):
         """Star `key`: (entry, how) with how 'existing', 'restored' or 'captured'. `capture()` -> (fields, body) runs
-        only for a key never starred, outside the lock; its body is published and read back before the entry."""
+        only for a key the index does not hold, outside the lock. An existing body file with different bytes is
+        copied first; a failed copy fails the press without writing. The new body is published and read back
+        before the entry."""
         item_keys.parse(key)
         entry, state = self.get(key)
         if state == 'active':
@@ -286,7 +402,9 @@ class ItemStars:
             fields, body = captured
             name = hashlib.sha256(key.encode('utf-8')).hexdigest() + '.json'
             data = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-            self._publish(self.bodies / name, data)
+            path = self.bodies / name
+            self._preserve_different_body(path, data)
+            self._publish(path, data)
             index['stars'][key] = {**fields, 'pinned_at': self.clock(),
                                    'body': {'file': name, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}}
             return (dict(index['stars'][key]), 'captured'), True

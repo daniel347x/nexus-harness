@@ -1,8 +1,9 @@
-// ☆ item favorites in the browser: the one client of /api/item-stars, shared by the phone (/m), the desktop viewer and
-// the rounds pop-up. Interface (stage 3, A ↔ B): opcItemStars.available, isStarred(key), set(star, on), subscribe(fn),
-// refresh(). Pages pass a row's or call's server-stamped star {key, ref} and never build or parse a key. The module owns
-// its refresh cadence (every 10 s while the page is visible, and on becoming visible) and its own short note; a 404
-// (an older pane server) hides every ☆ for good. One tap, no confirmation; a failed save rolls the ★ back and says why.
+// ☆ item favorites in the browser: the painter, the ★ list, the menus, notes and the reader. State, order and the
+// refresh cadence come from opcMarks.kind('item-favorites') — the one marks client. /api/item-stars stays the alias
+// for a saved body, Show and note-context. Interface: opcItemStars.available (writes usable: not an older server),
+// isStarred(key), set(star, on), subscribe(fn), refresh(). Pages pass a row's or call's server-stamped star {key, ref}
+// and never build or parse a key. A 404 (an older pane server) hides every ☆ for good. One tap, no confirmation; a
+// failed save rolls the ★ back and says why. The list is known only after a read succeeds; a cold failure says unavailable.
 // It also draws the ★ Starred list (openList) in both pages' ★ Starred pane, an unstarred item that still carries a note
 // included (its 📝 group), every entry with its ⋯ menu (the phone: press and hold); each page supplies its own read-only
 // reveal and says which conversation is on screen. The same ⋯ menu (entryMenu, menuControls, the actions' one handler
@@ -13,17 +14,23 @@
 // as Markdown (renderNote); the window's Refine reads the item's own conversation (its context: the note-context route).
 (function () {
   'use strict';
-  const ROUTE = '/api/item-stars', CADENCE_MS = 10000, NOTE_LINE = 'opc-item-note';
-  const stars = new Map(), retainedNotes = new Map(), listeners = new Set(), buttons = new Set(), lines = new Set(), queues = new Map();
+  const ROUTE = '/api/item-stars', NOTE_LINE = 'opc-item-note';
+  const stars = new Map(), retainedNotes = new Map(), listeners = new Set(), buttons = new Set(), lines = new Set();
   const retainedNoted = new Map();  // unstarred entries that carry a note, whole (the reply's retainedNoted): the ★ list's 📝 group
   const lineOf = new WeakMap(), noteRenders = new Map();  // noteRenders: a note's text → its rendered nodes (renderNote)
   const menuOf = new WeakSet();  // the ⋯ of a conversation entry or rounds row (itemMenu), painted by paint as its ☆ is
-  let revision = null, loaded = false, gone = false, timer = null, contextOf = null, notifier = null, ready = null, guard = null;
-  // Reply ordering (settle): a logical clock of sends and arrivals, the last whole adoption's arrival, writes in flight,
-  // writes sent so far, and whether a reply was held back since the last whole adoption.
-  let ticks = 0, adoptedAt = 0, writing = 0, writeEpoch = 0, behind = false;
+  let contextOf = null, guard = null, notifier = null;
   let retainedKnown = false;  // an older pane server sends no retainedNotes: an unstarred entry then keeps the note it had
-  const readyOnce = new Promise(resolve => { ready = resolve; });
+  function marksKind() {
+    if (!globalThis.opcMarks?.kind) throw new Error('marks client missing');
+    return globalThis.opcMarks.kind('item-favorites');
+  }
+  function writesUsable() {
+    try { return marksKind().writesUsable(); } catch (_) { return false; }
+  }
+  function listKnown() {
+    try { return marksKind().listKnown(); } catch (_) { return false; }
+  }
 
   function validStar(star) { return !!star && typeof star.key === 'string' && star.key.startsWith('item:'); }
   function emit(keys) {
@@ -36,66 +43,52 @@
     const text = await response.text();
     let data = {};
     try { data = text ? JSON.parse(text) : {}; } catch (_) { data = {error: 'unreadable reply'}; }
-    if (!response.ok) { const e = new Error(data.error || 'HTTP ' + response.status); e.status = response.status; e.code = data.status; throw e; }
+    if (!response.ok) { const e = new Error(data.error || 'HTTP ' + response.status); e.status = response.status; e.code = data.status; e.data = data; throw e; }
     return data;
   }
-  // Adopt the server's active index, its retained entries' notes and (a newer server) those noted retained entries whole
-  // (data.stars, data.retainedNotes, data.retainedNoted), or (only) one key's from them; answers the keys whose starred
-  // state, entry or note changed.
-  function adopt(data, only = null) {
-    const next = data?.stars && typeof data.stars === 'object' ? data.stars : {}, changed = new Set();
-    const notes = data?.retainedNotes && typeof data.retainedNotes === 'object' ? data.retainedNotes : null;
-    const noted = data?.retainedNoted && typeof data.retainedNoted === 'object' ? data.retainedNoted : null;
-    if (notes) retainedKnown = true;
-    const keys = only !== null ? [only] : new Set([...stars.keys(), ...Object.keys(next), ...(notes ? [...retainedNotes.keys(), ...Object.keys(notes)] : []),
-      ...(noted ? [...retainedNoted.keys(), ...Object.keys(noted)] : [])]);
-    for (const key of keys) {
-      if (!Object.hasOwn(next, key)) { if (stars.delete(key)) changed.add(key); }
-      else if (JSON.stringify(stars.get(key)) !== JSON.stringify(next[key])) { stars.set(key, next[key]); changed.add(key); }
-      if (noted) {
-        const entry = noted[key] && typeof noted[key] === 'object' ? noted[key] : null;
-        if (!entry) { if (retainedNoted.delete(key)) changed.add(key); }
-        else if (JSON.stringify(retainedNoted.get(key)) !== JSON.stringify(entry)) { retainedNoted.set(key, entry); changed.add(key); }
-      }
-      if (!notes) continue;
-      const note = typeof notes[key] === 'string' ? notes[key] : null;
-      if (note === null) { if (retainedNotes.delete(key)) changed.add(key); }
-      else if (retainedNotes.get(key) !== note) { retainedNotes.set(key, note); changed.add(key); }
+  function viewOf(entry) {
+    if (!entry || typeof entry !== 'object') return null;
+    const copy = {...entry};
+    delete copy.starred;
+    return copy;
+  }
+  // The painter's maps, copied from the marks kind. The kind owns order; this only paints.
+  function pull() {
+    let kind;
+    try { kind = marksKind(); } catch (_) { return new Set(); }
+    const changed = new Set();
+    if (kind.gone()) {
+      for (const key of [...stars.keys(), ...retainedNotes.keys(), ...retainedNoted.keys()]) changed.add(key);
+      stars.clear(); retainedNotes.clear(); retainedNoted.clear();
+      paintAll();
+      return changed;
+    }
+    retainedKnown = true;
+    const entries = kind.entries() || {};
+    const meta = kind.meta() || {};
+    const extraNotes = meta.retainedNotes && typeof meta.retainedNotes === 'object' ? meta.retainedNotes : {};
+    const extraNoted = meta.retainedNoted && typeof meta.retainedNoted === 'object' ? meta.retainedNoted : {};
+    const nextStars = new Map(), nextNotes = new Map(), nextNoted = new Map();
+    for (const [key, entry] of Object.entries(entries)) {
+      if (entry && entry.starred === false) {
+        if (typeof entry.note === 'string' && entry.note) {
+          nextNotes.set(key, entry.note);
+          nextNoted.set(key, viewOf(entry));
+        }
+      } else if (entry) nextStars.set(key, viewOf(entry));
+    }
+    for (const [key, note] of Object.entries(extraNotes)) {
+      if (nextStars.has(key) || typeof note !== 'string' || !note) continue;
+      nextNotes.set(key, note);
+      if (extraNoted[key] && !nextNoted.has(key)) nextNoted.set(key, viewOf(extraNoted[key]));
+    }
+    for (const key of new Set([...stars.keys(), ...nextStars.keys(), ...retainedNotes.keys(), ...nextNotes.keys(), ...retainedNoted.keys(), ...nextNoted.keys()])) {
+      const star = nextStars.get(key), noted = nextNoted.get(key), note = nextNotes.has(key) ? nextNotes.get(key) : null;
+      if (JSON.stringify(stars.get(key) ?? null) !== JSON.stringify(star ?? null)) { if (star) stars.set(key, star); else stars.delete(key); changed.add(key); }
+      if ((retainedNotes.get(key) ?? null) !== note) { if (note) retainedNotes.set(key, note); else retainedNotes.delete(key); changed.add(key); }
+      if (JSON.stringify(retainedNoted.get(key) ?? null) !== JSON.stringify(noted ?? null)) { if (noted) retainedNoted.set(key, noted); else retainedNoted.delete(key); changed.add(key); }
     }
     return changed;
-  }
-  // @beacon[
-  //   id=opc-pane@opcItemStars.settle,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Newest write wins on screen: every /api/item-stars reply carries the whole store as the server read it after that request, but replies can arrive out of order (two saves at once: two notes, a note and a star, two RA&S runs), and the server's revision only names a state (index mtime-size), it does not order two. A reply is adopted whole only when it is known to be newer than everything shown: sent after the last whole adoption arrived, with no other write of this page in flight at any moment while it travelled (asking stamps each request). Otherwise a write's reply gives only its own key (this page's writes of one key go one after another through queues, so its reply holds that key's newest), a read's reply is dropped, and once no write is in flight one fresh read (catchUp) takes the whole store again. revision follows whole adoptions only. On disk nothing can clobber: every write is a fresh read-modify-write of the one index under the store's two locks (item_stars.py _change).,
-  // ]
-  function settle(ask, data, key = null) {
-    const arrived = ++ticks;
-    if (ask.alone && ask.epoch === writeEpoch && ask.sent > adoptedAt) {
-      adoptedAt = arrived; revision = typeof data.revision === 'string' ? data.revision : null;
-      return adopt(data);
-    }
-    behind = true;
-    return key !== null ? adopt(data, key) : new Set();
-  }
-  // A request's stamp: when it was sent, the writes sent so far, and whether no other write was in flight then.
-  function asking(write) {
-    if (write) { writing++; writeEpoch++; }
-    return {sent: ++ticks, epoch: writeEpoch, alone: writing === (write ? 1 : 0)};
-  }
-  // A held-back reply is made good by one fresh read once no write is in flight (sent after every arrival, so whole).
-  function catchUp() { if (behind && !writing) { behind = false; void refresh(); } }
-  // One POST of a star, an unstar or a note; resolves the keys its reply changed (settle), rejects with why.
-  async function write(key, body) {
-    const ask = asking(true);
-    try {
-      const data = await call(ROUTE, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-      lastNoteSave = data?.outcome ? {outcome: data.outcome, current: data.current, snapshotRevision: data.snapshotRevision,
-        ...(data.keptVersionId ? {keptVersionId: data.keptVersionId} : {})} : null;
-      return settle(ask, data, key);
-    } catch (e) { behind = true; if (e.received === undefined) e.received = typeof e.status === 'number' && e.status > 0; throw e; }  // a replyless fetch may have landed all the same
-    finally { writing--; catchUp(); }
   }
   // An item's note, starred or not ('' for none); fallback is what an unstarred entry had when an older server sends no
   // retained notes.
@@ -105,20 +98,8 @@
     if (retainedNotes.has(key)) return retainedNotes.get(key);
     return retainedKnown ? '' : (typeof fallback === 'string' ? fallback : '');
   }
-  async function refresh() {
-    if (gone) return;
-    const ask = asking(false);
-    try {
-      const data = await call(ROUTE + (revision ? '?' + new URLSearchParams({rev: revision}) : ''));
-      const first = !loaded; loaded = true; api.available = true;
-      if (data.unchanged) { ++ticks; if (first) paintAll(); ready(true); return; }
-      const changed = settle(ask, data);  // a read overtaken by a write or a newer reply changes nothing
-      if (first) paintAll();
-      emit(changed); ready(true); catchUp();
-    } catch (e) {
-      // An older pane server: no ☆ anywhere, for good (available stays false; nothing was ever shown).
-      if (e.status === 404) { gone = true; api.available = false; stars.clear(); retainedNoted.clear(); stopCadence(); paintAll(); ready(false); }
-    }
+  function refresh() {
+    return marksKind().refresh();
   }
   function isStarred(key) { return typeof key === 'string' && stars.has(key); }
   // Every item that carries a note, starred or not, as {key, time} (the item's own time where its entry has one): the
@@ -136,39 +117,22 @@
   //   id=opc-pane@opcItemStars.set,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The shared optimistic ☆ setter and per-key queue with note saves; settle orders replies. Optional deleteNote on unstar sends one combined request and rolls back both projections on failure; ordinary unstar retains the note. A row ref captures saved display hints; Star again restores retained evidence without rereading. Success is silent (the ☆ is the feedback); a failure rolls back and goes to the host's status line (setNotifier).,
+  //   comment=Thin delegate of the ☆ press to opcMarks.kind('item-favorites').set. The marks client orders the write and paints the optimistic entry; this only builds the item command (capture, restore-only Star again, unstar, combined note deletion) and the short note. A press is refused only when the kind is gone. No queue of its own. Success is silent; a failure goes to the host's status line (setNotifier).,
   // ]
   function set(star, on, {deleteNote = false} = {}) {
-    if (!validStar(star) || typeof on !== 'boolean' || !api.available) return Promise.resolve(false);
-    const key = star.key, clearNote = !on && deleteNote, before = queues.get(key) || Promise.resolve();
-    const run = before.then(async () => {
-      if (isStarred(key) === on && (!clearNote || !noteOf(key))) return true;
-      const previous = stars.get(key), keptNote = retainedNotes.get(key), keptEntry = retainedNoted.get(key);
-      if (on) { stars.set(key, {pending: true, kind: key.includes('/', key.indexOf('@')) ? 'call' : 'message'}); retainedNoted.delete(key); }
-      // An unstarred item's note stays on screen, and a noted one stays in the ★ list (its 📝 group).
-      else { stars.delete(key); if (previous?.note) { retainedNotes.set(key, previous.note); if (!previous.pending) retainedNoted.set(key, previous); } }
-      if (clearNote) { retainedNotes.set(key, ''); retainedNoted.delete(key); }
-      emit(new Set([key]));
-      try {
-        // A row's star carries its ref (read again and saved); the ★ list's Star again has none (a retained star restored).
-        const fresh = on && typeof star.ref === 'string';
-        const body = on ? {schemaVersion: 1, key, ...(fresh ? {ref: star.ref} : {}), starred: true} : {schemaVersion: 1, key, starred: false, ...(clearNote ? {note: ''} : {})};
-        const label = fresh && contextOf ? safeLabel(contextOf()) : null;
-        if (label) body.label = label;
-        emit(await write(key, body));
-        // Success is silent (Dan, 2026-11-21): the ☆/★ itself and the note's presence are the feedback.
-        return true;
-      } catch (e) {
-        if (previous) stars.set(key, previous); else stars.delete(key);
-        if (keptNote === undefined) retainedNotes.delete(key); else retainedNotes.set(key, keptNote);
-        if (keptEntry === undefined) retainedNoted.delete(key); else retainedNoted.set(key, keptEntry);
-        emit(new Set([key]));
-        report((clearNote ? 'Remove star and delete note not confirmed: ' : on ? 'Star not saved: ' : 'Unstar not saved: ') + (e.message || 'unknown error'));
-        return false;
-      }
+    if (!validStar(star) || typeof on !== 'boolean' || !writesUsable()) return Promise.resolve(false);
+    const key = star.key, clearNote = !on && deleteNote;
+    if (isStarred(key) === on && (!clearNote || !noteOf(key))) return Promise.resolve(true);
+    const fresh = on && typeof star.ref === 'string';
+    const label = fresh && contextOf ? safeLabel(contextOf()) : null;
+    const value = on
+      ? {starred: true, ...(fresh ? {ref: star.ref} : {}), ...(label ? {label} : {})}
+      : {starred: false, ...(clearNote ? {note: ''} : {})};
+    return marksKind().set(key, value).then(ok => {
+      // Success is silent (Dan, 2026-11-21): the ☆/★ itself and the note's presence are the feedback.
+      if (!ok) report((clearNote ? 'Remove star and delete note not confirmed: ' : on ? 'Star not saved: ' : 'Unstar not saved: ') + (marksKind().error() || 'unknown error'));
+      return !!ok;
     });
-    queues.set(key, run.catch(() => false));
-    return run;
   }
   function subscribe(fn) {
     if (typeof fn !== 'function') return () => {};
@@ -424,8 +388,7 @@
   }
   function setNotifier(fn) { notifier = typeof fn === 'function' ? fn : null; }
   // Saves a starred or an unstarred (retained) item's note, multi-line ('' clears it), after every earlier write of that
-  // key from this page (a star still being saved, an earlier note: queues, as set), so the newest lands last on disk and
-  // its reply is that key's newest on screen (settle); rejects with the server's reason.
+  // key from this page (a star still being saved, an earlier note: the marks client's chain), so the newest lands last.
   function noteId() {
     try { if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID(); } catch (_) { /* no UUID */ }
     return 'op-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
@@ -443,21 +406,22 @@
     if (capture.retry === true) body.retry = true;
     return body;
   }
-  let lastNoteSave = null;
   function saveNote(key, textOrCapture) {
+    if (typeof key !== 'string' || !key.startsWith('item:') || !writesUsable()) return Promise.resolve(false);
     const capture = noteCapture(key, textOrCapture);
-    const run = (queues.get(key) || Promise.resolve()).then(async () => {
-      const changed = await write(key, {schemaVersion: 1, key, ...noteBody(capture)});
-      const result = lastNoteSave;
-      emit(changed);
+    return marksKind().set(key, noteBody(capture)).then(ok => {
+      const result = marksKind().noteResult()?.[key] || null;
       if (result?.keptVersionId || result?.outcome === 'keptBoth' || result?.outcome === 'merged') {
         globalThis.opcNoteEditor?.noteAvailability?.(key);
         void globalThis.opcNoteEditor?.loadVersions?.(key);
       }
+      if (!ok) {
+        const error = new Error(marksKind().error() || 'not saved');
+        error.received = marksKind().received();
+        throw error;
+      }
       return result || true;
     });
-    queues.set(key, run.catch(() => false));
-    return run;
   }
   async function note(key, text) {
     try { return await saveNote(key, text); } catch (e) { report('Note not saved: ' + e.message); return false; }
@@ -874,7 +838,10 @@
   function loadBody(key) {
     const had = list.bodies.get(key);
     if (had && !had.error) return had.ready || Promise.resolve();
-    const open = list, ready = body(key).then(data => { open.bodies.set(key, {data}); }, e => { open.bodies.set(key, {error: e.message || 'unknown error'}); })
+    const open = list, ready = body(key).then(data => { open.bodies.set(key, {data}); }, e => {
+      const reason = e.message || 'unknown error';
+      open.bodies.set(key, {error: reason.includes('saved copy unavailable') ? reason : 'saved copy unavailable: ' + reason, live: e.data?.liveCopy || null});
+    })
       .finally(() => { if (list === open) paintList(); });
     open.bodies.set(key, {loading: true, ready});
     return ready;
@@ -915,6 +882,12 @@
     const spot = reader => reader.closest('.opc-stars-reading')?.dataset.key + '\n' + reader.dataset.region;
     const places = [...list.items.querySelectorAll('.opc-stars-reader')].map(reader => [spot(reader), reader.scrollTop, reader.scrollLeft]);
     const {starred, noted} = scoped(here, scope), fragment = doc.createDocumentFragment();
+    let known = false, readStatus = 'loading';
+    try { known = listKnown(); readStatus = marksKind().status(); } catch (_) { readStatus = 'unavailable'; }
+    const unavailable = !starred.length && !noted.length && !known && readStatus === 'unavailable';
+    if (unavailable) {
+      fragment.append(el('li', 'Starred list unavailable', 'opc-stars-group'));
+    }
     for (const [key, entry] of starred) fragment.append(listItem(key, entry, el, doc));
     // 📝 Noted, not starred: unstarred items whose note lives on, under their own heading after the stars.
     if (noted.length && list.kinds === 'both') {
@@ -929,7 +902,7 @@
     const rows = starred.length + noted.length;
     const noting = list.kinds === 'noted';
     list.count.textContent = list.filter.trim() ? rows + ' shown' : noting ? noted.length + ' noted' : starred.length + ' starred' + (noted.length ? ' · ' + noted.length + ' noted' : '');
-    list.empty.hidden = rows > 0;
+    list.empty.hidden = rows > 0 || unavailable;
     list.empty.textContent = list.kinds === 'none' ? 'Both filters are off. Choose ★ Starred or 📝 Noted to show items.' : list.filter.trim() ? 'Nothing here matches the filter.' : (noting ? 'No notes' : 'Nothing starred') +
       {conversation: ' in this conversation', program: ' in this program', all: ''}[scope] + ' yet.' +
       (scope === 'program' ? '' : noting ? ' Star a message or tool bar, then tap its 📝.' : ' Tap ☆ on a message or tool bar to star it.');
@@ -1194,7 +1167,9 @@
       li.append(box);
     } else {
       const box = el('div', undefined, 'opc-stars-reading');
-      box.append(el('p', got?.error ? 'The saved copy could not be read: ' + got.error : 'Reading the saved copy…', 'opc-stars-saved-note')); li.append(box);
+      box.append(el('p', got?.error ? got.error : 'Reading the saved copy…', 'opc-stars-saved-note'));
+      if (got?.live?.label) box.append(el('p', got.live.label + (got.live.text ? ' — ' + got.live.text : ''), 'opc-stars-saved-note'));
+      li.append(box);
     }
     show(actions);
     if (editor) act('Note', 'opc-stars-note-edit', editIt,
@@ -1399,23 +1374,41 @@
     host.ownerDocument.removeEventListener('selectionchange', selection);
     host.replaceChildren(...(corner ? [corner] : [])); host.onpointerdown = null;
   }
-  function stopCadence() { clearInterval(timer); timer = null; }
-  function startCadence() {
-    if (gone || timer || typeof setInterval === 'undefined') return;
-    timer = setInterval(() => { if (typeof document === 'undefined' || document.visibilityState !== 'hidden') void refresh(); }, CADENCE_MS);
-  }
-  const api = {available: false, isStarred, set, subscribe, refresh,
-    // A's own members (not the A ↔ B interface): the painter, the ★ list and its reads. ready settles with `available`
-    // once the store first answers (true) or an older server's 404 (false).
+  const readyOnce = new Promise(resolve => {
+    const finish = () => {
+      let kind;
+      try { kind = marksKind(); } catch (_) { resolve(false); return true; }
+      if (kind.gone()) { adopt(); resolve(false); return true; }
+      if (kind.listKnown() || kind.status() === 'unavailable') { adopt(); resolve(true); return true; }
+      return false;
+    };
+    if (!finish()) {
+      const stop = marksKind().subscribe(() => { if (finish()) stop(); });
+    }
+  });
+  const api = {isStarred, set, subscribe, refresh,
+    // available is writes usable (not an older server). The list is a separate question: listKnown().
+    // ready settles true unless the kind is gone, so a cold failure can still say unavailable.
     button, paint, entries, entry: key => stars.get(key) || null, body, note, saveNote, noteOf, noted, editNote, renderNote, resolve, report, setNotifier, ready: readyOnce,
     noteLine, noteButton, itemMenu, paintNote, holdReading, noteLines: () => [...lines].filter(entry => !entry.add).map(entry => entry.node),
     noteButtons: () => [...lines].filter(entry => entry.add).map(entry => entry.node),
     openList, closeList, aimList, listShown, repaintList: () => { if (list) paintList(); }, listOpen: () => !!list, readWhole, readerOpen: () => !!bigView, closeReader: () => closeExpanded(),
     setContext(fn) { contextOf = typeof fn === 'function' ? fn : null; }};
+  Object.defineProperty(api, 'available', {get: () => writesUsable()});
   globalThis.opcItemStars = api;
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') void refresh(); });
+  // Whoever pulls first emits that projection change, so a ☆ drawn before the first read paints when it answers.
+  // A status-only change (loading → unavailable) still repaints a mounted list. An unchanged read, with no
+  // projection change and no status change, does not rebuild the open list: that drops an open ⋯ menu and moves the queue.
+  let seenStatus = null;
+  function adopt() {
+    const changed = pull();
+    let status = 'loading';
+    try { status = marksKind().gone() ? 'gone' : marksKind().status(); } catch (_) { status = 'unavailable'; }
+    const statusChanged = status !== seenStatus;
+    seenStatus = status;
+    if (changed.size) emit(changed);
+    else if (statusChanged && list) paintList();
+    return changed;
   }
-  startCadence();
-  void refresh();
+  marksKind().subscribe(() => { adopt(); });
 })();

@@ -24,7 +24,12 @@
   };
   const realFetch=window.fetch.bind(window);let revision=1;
   window.fetch=async(url,init)=>{
-    if(!String(url).startsWith('/api/item-stars'))return realFetch(url,init);
+    const path=String(url);
+    if(path.startsWith('/api/marks/item-favorites')){
+      const entries={};for(const [k,v] of Object.entries(stars))entries[k]={...v,starred:true};
+      return new Response(JSON.stringify({schemaVersion:1,kind:'item-favorites',revision:String(revision),entries,retainedNotes:{},retainedNoted:{}}));
+    }
+    if(!path.startsWith('/api/item-stars'))return realFetch(url,init);
     const q=new URL(url,location.href).searchParams,k=q.get('key');
     if(init?.method==='POST'){const b=JSON.parse(init.body);if(b.starred===false)delete stars[b.key];else if(b.starred)stars[b.key]={...entry};revision++;}
     return new Response(JSON.stringify(k?{schemaVersion:1,key:k,entry:stars[k],body:bodies[k]}:
@@ -92,7 +97,7 @@
   try{
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(n=>fetch('../../chrome-extension/codenomad-session-watcher/'+n).then(r=>r.text())));
     for(const code of [shared,preview]){const s=document.createElement('script');s.textContent=code;document.body.append(s);}
-    for(const src of ['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','tool-reading.js','item-stars.js'])await load('../static/'+src);
+    for(const src of ['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','tool-reading.js','marks.js','item-stars.js'])await load('../static/'+src);
     await opcItemStars.ready;
     await device(1400,1000,false);record('desktop layout is 1400 × 1000',innerWidth===1400&&innerHeight===1000,{width:innerWidth,height:innerHeight});
     const desktop=await setup(false);await open(desktop);

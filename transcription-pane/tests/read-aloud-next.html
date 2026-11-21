@@ -160,6 +160,7 @@
       const reply=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
       window.fetch=async(url,init)=>{
         url=String(url);fixture.requests.push(url);
+        if(url.startsWith('/api/marks/item-favorites')){const raw=parent.itemStars(url,init)||{};return reply({schemaVersion:1,kind:'item-favorites',revision:raw.revision||'1',entries:{},retainedNotes:raw.retainedNotes||{},retainedNoted:raw.retainedNoted||{}});}
         if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return reply(r.data,r.status);}
         if(url.startsWith('/api/item-stars'))return reply(parent.itemStars(url,init));
          if(url.startsWith('/api/read-aloud/')||url.startsWith('https://openrouter.ai/')||url==='/api/note-writer')return readAloudReply(url,init);
@@ -213,7 +214,8 @@
       const row=(c,ref,title)=>({sessionRef:ref,uuid:c.uuid,title,sessionLabel:title,cwd:'/work',source:'host',role:c.role,state:'ready',lifecycle:'live',
         executionId:c.executionId,generation:1,createdAt:1001,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-'+ref,label:'main'}]});
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
-        if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+        if(url.startsWith('/api/marks/item-favorites')){const raw=parent.itemStars(url,init)||{};data={schemaVersion:1,kind:'item-favorites',revision:raw.revision||'1',entries:{},retainedNotes:raw.retainedNotes||{},retainedNoted:raw.retainedNoted||{}};return new Response(JSON.stringify(data));}
+         else if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
          if(url.startsWith('/api/read-aloud/')||url.startsWith('https://openrouter.ai/')||url==='/api/note-writer')return readAloudReply(url,init);
         if(url.startsWith('/api/item-stars'))data=parent.itemStars(url,init);
         else if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[row(fixture.M,'s1','Manager-Session-1'),row(fixture.W,'s2','Conductor-1')],hasMore:false,status:'complete'});
