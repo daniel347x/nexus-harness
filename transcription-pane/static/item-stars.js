@@ -416,7 +416,11 @@
         globalThis.opcNoteEditor?.noteAvailability?.(key);
         void globalThis.opcNoteEditor?.loadVersions?.(key);
       }
-      if (!ok) throw new Error(marksKind().error() || 'not saved');
+      if (!ok) {
+        const error = new Error(marksKind().error() || 'not saved');
+        error.received = marksKind().received();
+        throw error;
+      }
       return result || true;
     });
   }
@@ -881,7 +885,8 @@
     const {starred, noted} = scoped(here, scope), fragment = doc.createDocumentFragment();
     let known = false, readStatus = 'loading';
     try { known = listKnown(); readStatus = marksKind().status(); } catch (_) { readStatus = 'unavailable'; }
-    if (!starred.length && !noted.length && !known && readStatus === 'unavailable') {
+    const unavailable = !starred.length && !noted.length && !known && readStatus === 'unavailable';
+    if (unavailable) {
       fragment.append(el('li', 'Starred list unavailable', 'opc-stars-group'));
     }
     for (const [key, entry] of starred) fragment.append(listItem(key, entry, el, doc));
@@ -898,7 +903,7 @@
     const rows = starred.length + noted.length;
     const noting = list.kinds === 'noted';
     list.count.textContent = list.filter.trim() ? rows + ' shown' : noting ? noted.length + ' noted' : starred.length + ' starred' + (noted.length ? ' · ' + noted.length + ' noted' : '');
-    list.empty.hidden = rows > 0;
+    list.empty.hidden = rows > 0 || unavailable;
     list.empty.textContent = list.kinds === 'none' ? 'Both filters are off. Choose ★ Starred or 📝 Noted to show items.' : list.filter.trim() ? 'Nothing here matches the filter.' : (noting ? 'No notes' : 'Nothing starred') +
       {conversation: ' in this conversation', program: ' in this program', all: ''}[scope] + ' yet.' +
       (scope === 'program' ? '' : noting ? ' Star a message or tool bar, then tap its 📝.' : ' Tap ☆ on a message or tool bar to star it.');
@@ -1372,8 +1377,8 @@
     const finish = () => {
       let kind;
       try { kind = marksKind(); } catch (_) { resolve(false); return true; }
-      if (kind.gone()) { pull(); resolve(false); return true; }
-      if (kind.listKnown() || kind.status() === 'unavailable') { pull(); resolve(true); return true; }
+      if (kind.gone()) { adopt(); resolve(false); return true; }
+      if (kind.listKnown() || kind.status() === 'unavailable') { adopt(); resolve(true); return true; }
       return false;
     };
     if (!finish()) {
@@ -1390,6 +1395,19 @@
     setContext(fn) { contextOf = typeof fn === 'function' ? fn : null; }};
   Object.defineProperty(api, 'available', {get: () => writesUsable()});
   globalThis.opcItemStars = api;
-  // An unchanged marks read must not rebuild the open list: that drops an open ⋯ menu and moves the queue.
-  marksKind().subscribe(() => { const changed = pull(); emit(changed); if (list && changed.size) paintList(); });
+  // Whoever pulls first emits that projection change, so a ☆ drawn before the first read paints when it answers.
+  // A status-only change (loading → unavailable) still repaints a mounted list. An unchanged read, with no
+  // projection change and no status change, does not rebuild the open list: that drops an open ⋯ menu and moves the queue.
+  let seenStatus = null;
+  function adopt() {
+    const changed = pull();
+    let status = 'loading';
+    try { status = marksKind().gone() ? 'gone' : marksKind().status(); } catch (_) { status = 'unavailable'; }
+    const statusChanged = status !== seenStatus;
+    seenStatus = status;
+    if (changed.size) emit(changed);
+    else if (statusChanged && list) paintList();
+    return changed;
+  }
+  marksKind().subscribe(() => { adopt(); });
 })();
