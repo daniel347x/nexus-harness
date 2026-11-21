@@ -1130,18 +1130,37 @@ const seen = {reply: [], note: [], copy: []};
 const gets = [];
 function node(tag, doc) {
   const attrs = {}, classes = new Set(), children = [];
+  const detach = x => {
+    if (x.parentElement) { const siblings = x.parentElement.children; siblings.splice(siblings.indexOf(x), 1); }
+    x.parentElement = null;
+    x.isConnected = false;
+  };
   const self = {tagName: tag, style: {}, dataset: {}, hidden: false, textContent: '', title: '', type: '', className: '', id: '',
     isConnected: true, children, ownerDocument: doc, parentElement: null, attrs, clicks: [],
+    get parentNode() { return self.parentElement; },
+    get firstChild() { return children[0] ?? null; },
+    get lastChild() { return children.at(-1) ?? null; },
+    get nextSibling() { const siblings = self.parentNode?.children; return siblings?.[siblings.indexOf(self) + 1] ?? null; },
     setAttribute(k, v) { attrs[k] = String(v); }, getAttribute(k) { return attrs[k]; }, removeAttribute(k) { delete attrs[k]; },
-    append(...xs) { for (const x of xs) if (x) { x.parentElement = self; children.push(x); } },
-    replaceChildren(...xs) {
-      children.length = 0;
-      for (const x of xs) {
-        if (x && x.tagName === '#fragment') { for (const c of x.children) { c.parentElement = self; children.push(c); } }
-        else if (x) { x.parentElement = self; children.push(x); }
+    insertBefore(x, ref) {
+      if (ref != null && !children.includes(ref)) throw new Error('Reference is not a child');
+      if (x === ref) return x;
+      for (const child of x.tagName === '#fragment' ? [...x.children] : [x]) {
+        detach(child);
+        children.splice(ref == null ? children.length : children.indexOf(ref), 0, child);
+        child.parentElement = self;
+        child.isConnected = self.tagName !== '#fragment' && self.isConnected;
       }
+      return x;
     },
-    prepend() {}, remove() { self.isConnected = false; },
+    append(...xs) { for (const x of xs) if (x) self.insertBefore(x, null); },
+    prepend(...xs) { const ref = self.firstChild; for (const x of xs) if (x) self.insertBefore(x, ref); },
+    replaceChildren(...xs) {
+      while (children.length) detach(children.at(-1));
+      self.append(...xs);
+    },
+    replaceWith(x) { const parent = self.parentNode; if (parent && x !== self) { parent.insertBefore(x, self); detach(self); } },
+    remove() { detach(self); },
     addEventListener(type, fn) { if (type === 'click') self.clicks.push(fn); }, removeEventListener() {},
     querySelector(sel) { return self.querySelectorAll(sel)[0] || null; },
     querySelectorAll(sel) {

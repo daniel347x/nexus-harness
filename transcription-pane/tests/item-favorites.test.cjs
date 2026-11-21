@@ -13,19 +13,48 @@ const ENTRY={kind:'message', excerpt:'hi', pinned_at:1, time:1, session:'opencod
 
 function node(tag, doc) {
   const attrs={}, classes=new Set(), children=[];
+  const listWrite=(parent, operation, xs=[])=>{
+    if(parent?.className.split(/\s+/).includes('opc-stars-items'))
+      parent.ownerDocument._listWrites.push([operation,...xs.map(x=>x.dataset?.key)]);
+  };
+  const detach=x=>{
+    if(x.parentElement){
+      listWrite(x.parentElement,'remove',[x]);
+      const siblings=x.parentElement.children;
+      siblings.splice(siblings.indexOf(x),1);
+    }
+    x.parentElement=null;
+    x.isConnected=false;
+  };
   const self={tagName:tag, style:{}, dataset:{}, hidden:false, textContent:'', title:'', type:'', className:'', id:'',
     isConnected:true, children, ownerDocument:doc, parentElement:null, attrs, clicks:[],
+    get parentNode(){return self.parentElement;},
+    get firstChild(){return children[0]??null;},
+    get lastChild(){return children.at(-1)??null;},
+    get nextSibling(){const siblings=self.parentNode?.children;return siblings?.[siblings.indexOf(self)+1]??null;},
     setAttribute(k,v){attrs[k]=String(v);}, getAttribute(k){return attrs[k];}, removeAttribute(k){delete attrs[k];},
-    append(...xs){for(const x of xs){if(x){x.parentElement=self;children.push(x);}}},
-    replaceChildren(...xs){
-      if(String(self.className).includes('opc-stars-items')) self.ownerDocument._rebuilds=(self.ownerDocument._rebuilds||0)+1;
-      children.length=0;
-      for(const x of xs){
-        if(x && x.tagName==='#fragment'){for(const c of x.children){c.parentElement=self;children.push(c);}}
-        else if(x){x.parentElement=self;children.push(x);}
+    insertBefore(x,ref){
+      if(ref!=null && !children.includes(ref)) throw new Error('Reference is not a child');
+      if(x===ref) return x;
+      const inserted=x.tagName==='#fragment'?[...x.children]:[x];
+      listWrite(self,'insertBefore',inserted);
+      for(const child of inserted){
+        detach(child);
+        children.splice(ref==null?children.length:children.indexOf(ref),0,child);
+        child.parentElement=self;
+        child.isConnected=self.tagName!=='#fragment' && self.isConnected;
       }
+      return x;
     },
-    prepend(){}, remove(){self.isConnected=false;},
+    append(...xs){for(const x of xs) if(x) self.insertBefore(x,null);},
+    prepend(...xs){const ref=self.firstChild;for(const x of xs) if(x) self.insertBefore(x,ref);},
+    replaceChildren(...xs){
+      listWrite(self,'replaceChildren');
+      while(children.length) detach(children.at(-1));
+      self.append(...xs);
+    },
+    replaceWith(x){const parent=self.parentNode;if(parent && x!==self){parent.insertBefore(x,self);detach(self);}},
+    remove(){detach(self);},
     addEventListener(type, fn){if(type==='click') self.clicks.push(fn);}, removeEventListener(){},
     querySelector(sel){return self.querySelectorAll(sel)[0]||null;},
     querySelectorAll(sel){
@@ -55,7 +84,7 @@ function load(options={}) {
   let mode=options.reads||'empty';
   const doc=node('document', null);
   doc.ownerDocument=doc;
-  doc._rebuilds=0;
+  doc._listWrites=[];
   doc.visibilityState='visible';
   doc.body=node('body', doc);
   doc.documentElement=node('html', doc);
@@ -161,7 +190,7 @@ test('WO-1 held first read paints the star, the note and the mounted list once, 
   const host=doc.createElement('div');
   assert.equal(stars.openList({host, scope:'all'}), true);
   await settle();
-  const before=doc._rebuilds;
+  const before=doc._listWrites.length;
   assert.equal(button.textContent, '☆');
   loaded.release('starred');
   await settle();
@@ -174,20 +203,20 @@ test('WO-1 held first read paints the star, the note and the mounted list once, 
   assert.deepEqual(heard[0], [KEY]);
   const items=find(host, 'opc-stars-items');
   assert.ok(items && [...items.children].some(row=>row.dataset.key===KEY), 'mounted list shows the row');
-  assert.ok(doc._rebuilds>before, 'the answering read rebuilds the mounted list');
+  assert.deepEqual(doc._listWrites.slice(before), [['insertBefore', KEY]], 'the answering read inserts exactly one keyed row');
   const empty=find(host, 'opc-stars-empty');
   assert.equal(empty.hidden, true, 'empty hint is not shown after a non-empty first read');
-  const painted=doc._rebuilds;
+  const painted=doc._listWrites.length;
   const heardAt=heard.length;
   await stars.refresh();
   await settle();
   assert.equal(heard.length, heardAt, 'an unchanged poll does not notify again');
-  assert.equal(doc._rebuilds, painted, 'an unchanged poll does not rebuild the open list');
+  assert.equal(doc._listWrites.length, painted, 'an unchanged poll does not write to the open row list');
   loaded.repeatFull();
   await stars.refresh();
   await settle();
   assert.equal(heard.length, heardAt, 'a same-content read does not notify subscribers');
-  assert.equal(doc._rebuilds, painted, 'a same-content read does not rebuild the open list');
+  assert.equal(doc._listWrites.length, painted, 'a same-content read does not write to the open row list');
   const posted=requests.length;
   assert.equal(button.textContent, '★', 'the press is sent because the button shows ★');
   for(const fn of button.clicks) fn({preventDefault(){}, stopPropagation(){}});
@@ -204,9 +233,10 @@ test('WO-1 a cold 502 shows Starred list unavailable without the empty hint, and
   await settle();
   cold.release('fail');
   await settle();
-  const items=find(host, 'opc-stars-items');
+  const unavailable=find(host, 'opc-stars-unavailable');
   const empty=find(host, 'opc-stars-empty');
-  assert.ok(items && [...items.children].some(row=>row.textContent==='Starred list unavailable'), 'cold 502 shows Starred list unavailable');
+  assert.ok(unavailable && !unavailable.hidden && unavailable.getAttribute('role')==='status' &&
+    unavailable.textContent==='Starred list unavailable', 'cold 502 shows Starred list unavailable');
   assert.equal(empty.hidden, true, 'the empty hint is not shown beside Starred list unavailable');
   assert.equal(await cold.context.opcItemStars.ready, true, 'ready stays true on a cold failure');
 
