@@ -21,13 +21,15 @@
     if(String(url).includes('/api/marks/item-favorites')){
       let next=init;
       if(init?.method==='POST' && init.body){const packed=JSON.parse(init.body);if(packed.set){const key=Object.keys(packed.set)[0];next={...init,body:JSON.stringify({schemaVersion:1,key,...packed.set[key]})};}}
-      const answer=route(S,'/api/item-stars',next);
-      if(answer?.data?.stars || answer?.data?.unchanged){
-        const entries={};for(const [k,v] of Object.entries(answer.data.stars||{}))entries[k]={...v,starred:true};
-        for(const [k,v] of Object.entries(answer.data.retainedNoted||{}))if(!entries[k])entries[k]={...v,starred:false};
-        answer.data={...answer.data,kind:'item-favorites',entries,retainedNotes:answer.data.retainedNotes||{},retainedNoted:answer.data.retainedNoted||{}};
-      }
-      return answer;
+      const out=route(S,'/api/item-stars',next);
+      const wrap=data=>{
+        if(!data || data.unchanged || data.entries)return data;
+        const entries={};for(const [k,v] of Object.entries(data.stars||{}))if(v && typeof v==='object')entries[k]={...v,starred:true};
+        for(const [k,v] of Object.entries(data.retainedNoted||{}))if(v && typeof v==='object' && !entries[k])entries[k]={...v,starred:false};
+        return {...data,kind:'item-favorites',entries,retainedNotes:data.retainedNotes||{},retainedNoted:data.retainedNoted||{}};
+      };
+      const finish=answer=>answer && answer.data?{...answer,data:wrap(answer.data)}:answer;
+      return out && typeof out.then==='function'?out.then(finish):finish(out);
     }
 
     if(S.holdNote&&init?.method==='POST'){const held=JSON.parse(init.body);if(Object.hasOwn(held,'text')||Object.hasOwn(held,'note'))return S.holdNote.then(()=>route(S,url,init));}

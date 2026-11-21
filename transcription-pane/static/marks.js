@@ -51,13 +51,9 @@
         delete next.pending;
         return next;
       }
-      if ('text' in value || 'note' in value) {
-        const note = value.text ?? value.note;
-        const next = {...(current || {})};
-        if (note) next.note = note; else delete next.note;
-        if (next.starred === false && !next.note) return null;
-        return Object.keys(next).length ? next : null;
-      }
+      // A note command does not change the row until the reply. An in-flight save must leave the
+      // rounds queue where it was; the editor's Saving line is the pending signal.
+      if ('text' in value || 'note' in value) return current || null;
       return current || null;
     }, writeBody(_op, chunk) {
       const key = chunk.keys[0];
@@ -107,7 +103,7 @@
   function showNote(text) {
     if (typeof document === 'undefined' || !document.body) return;
     if (!noteNode) {
-      noteNode = document.createElement('div'); noteNode.className = 'opc-star-note opc-marks-note'; noteNode.setAttribute('role', 'status');
+      noteNode = document.createElement('div'); noteNode.className = 'opc-marks-note'; noteNode.setAttribute('role', 'status');
       document.body.append(noteNode);
     }
     noteNode.textContent = text; noteNode.dataset.error = 'true'; noteNode.hidden = false;
@@ -483,11 +479,17 @@
         const commands = new Map(Object.keys(changes).map(key => [key, {value: changes[key]}]));
         op._commands = commands;
         op._before = new Map(Object.keys(changes).map(key => [key, entries.has(key) ? copy(entries.get(key)) : null]));
+        let changed = false;
         for (const key of Object.keys(changes)) {
+          const before = entries.has(key) ? JSON.stringify(entries.get(key)) : null;
           pending.set(key, [...(pending.get(key) || []), commands.get(key)]);
           applyDocument(key, changes[key]);
+          const after = entries.has(key) ? JSON.stringify(entries.get(key)) : null;
+          if (before !== after) changed = true;
         }
-        emit();
+        // A note command projects to the current entry: no row change until the reply, so a held
+        // save does not move the rounds queue. A star still paints at once.
+        if (changed) emit();
       },
       body: (op, chunk) => spec.writeBody ? spec.writeBody(op, chunk) : ({schemaVersion: 1, set: chunk.set}),
       accept: data => object((spec.normalize ? spec.normalize(data) : data)?.entries),
