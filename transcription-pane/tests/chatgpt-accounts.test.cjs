@@ -24,7 +24,8 @@ function element(attrs = {}) {
 }
 function panel() {
   const parts = Object.fromEntries(['current','accounts','viewing','switch','details','status','enrollment','plan','quotas','quota-status','refresh','banked',
-    'evidence','ledger','auth-warning'].map(k=>[k,element()]));
+    'evidence','ledger','auth-warning','guide'].map(k=>[k,element()]));
+  parts.guide.search = '?handle=%5Bap%3AMKM0TW%5D';
   const root = {...element(),querySelector:selector=>parts[selector.slice(10,-1)] || null};
   return {root,...parts,button:id=>parts.accounts.children.find(n=>n.getAttribute('data-gpt-account')===id)};
 }
@@ -56,13 +57,13 @@ function withEvidence(body, {success = observation(180), failures = [], terminal
     unattributed_failures:failures,unscoped_authorization:terminal};
   return body;
 }
-function boot({body=status(),storage=new Map(),route,quotaRoute}={}) {
+function boot({body=status(),storage=new Map(),route,quotaRoute,openInView}={}) {
   const ui=panel(), requests=[],events=[],timers=new Map(); let clock=NOW,seq=0;
   const document={readyState:'complete',hidden:false,querySelectorAll:selector=>selector==='[data-chatgpt-accounts]'?[ui.root]:[],
     createElement:()=>element(),addEventListener(){},dispatchEvent:e=>events.push(e)};
   ui.root.ownerDocument=document;
   class Clock extends Date { static now() { return clock; } }
-  const context={window:{crypto:{randomUUID:()=> 'gpt-operation-1'}},document,Date:Clock,
+  const context={window:{crypto:{randomUUID:()=> 'gpt-operation-1'}},document,Date:Clock,URLSearchParams,opcOpenInView:openInView,
     sessionStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)},
     CustomEvent:function(type,init) { this.type=type;this.detail=init.detail; },
     setTimeout:(fn,ms)=>{const id=++seq;timers.set(id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id),
@@ -81,6 +82,27 @@ function boot({body=status(),storage=new Map(),route,quotaRoute}={}) {
     advance:seconds=>clock+=seconds*1000,fire:async(maxMs=5000)=>{const entry=[...timers].find(([,t])=>t.ms<=maxMs);if(entry){timers.delete(entry[0]);await entry[1].fn();}await tick();}};
 }
 const posts = page => page.requests.filter(r=>r.method==='POST');
+
+test('renewal guide opens the Anchor Point in View without an account request or Switch state change',async()=>{
+  const opens=[],p=boot({openInView:(handle,{node})=>opens.push([handle,node])});await tick();
+  p.ui.button(B).listeners.click();await tick();
+  const before=p.requests.length, switchWasDisabled=p.ui.switch.disabled;
+  const click = (options={}) => {
+    const event={button:0,defaultPrevented:false,...options,preventDefault(){this.defaultPrevented=true;}};
+    p.ui.guide.listeners.click(event);
+    return event.defaultPrevented;
+  };
+  assert.equal(switchWasDisabled,false);
+  assert.equal(click({ctrlKey:true}),false,'modified activation keeps native link behavior');
+  assert.equal(opens.length,0);
+  assert.equal(click(),true,'ordinary activation prevents top-level navigation');
+  assert.equal(opens.length,1);
+  assert.equal(opens[0][0],'[ap:MKM0TW]');
+  assert.equal(opens[0][1],p.ui.guide);
+  assert.equal(p.requests.length,before);
+  assert.equal(p.api.snapshot().shown,B);
+  assert.equal(p.ui.switch.disabled,switchWasDisabled);
+});
 
 test('active-change: the quota view follows an external switch, not the old 92% reading',async()=>{
   let active=A;const work=deferred();

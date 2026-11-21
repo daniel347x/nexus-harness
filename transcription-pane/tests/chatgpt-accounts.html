@@ -115,13 +115,14 @@
         part('plan').textContent==='Fixture Pro'&&part('quotas').textContent.includes('not independent identity verification')&&
         part('banked').textContent.includes('1 available')&&part('banked').querySelector('[data-urgent="true"]')&&w.getComputedStyle(root.querySelector('.account-quota')).display==='grid');
       const evidenceGroup=root.querySelector('[aria-label="GPT work login evidence"]');
-      const guide=evidenceGroup?.querySelector('a');
+      const guide=part('guide');
       check(prefix+'visible work evidence, original date and independent ledger age, with a separate Codex explanation',
         visible(part('evidence'))&&part('evidence').textContent.includes(new w.Date(evidenceAt(1500).at).toLocaleString())&&
         part('evidence').textContent.includes('25m ago')&&part('evidence').textContent.includes('not proof of current sign-in')&&
         part('ledger').textContent.includes('23m ago')&&root.textContent.includes('These readings come from Codex. They do not prove the GPT work login.'));
       check(prefix+'keyboard-reachable renewal link and visible PC / phone distinction, with no login action',
-        guide?.href==='https://workflowy.com/#/a1b2c3d4e5f6'&&guide.tabIndex===0&&await reachable(guide)&&
+        guide?.matches('a[href]:not([target])')&&evidenceGroup.contains(guide)&&guide.origin===location.origin&&
+        new URL(guide.href).searchParams.get('handle')==='[ap:MKM0TW]'&&guide.tabIndex===0&&await reachable(guide)&&
         evidenceGroup.textContent.includes('needs the PC browser callback')&&evidenceGroup.textContent.includes('can use phone approval')&&
         !evidenceGroup.querySelector('form,button')&&f.posts.length===0);
       const composer=()=> (kind==='phone'?['m-send','m-refine']:['send-btn','refine-btn']).map(id=>{
@@ -129,6 +130,27 @@
         return [button.disabled,button.getAttribute('aria-disabled'),button.textContent];
       });
       const controls=JSON.stringify(composer());
+      const draft=d.getElementById(kind==='phone'?'m-draft':'transcript');
+      const viewFrame=kind==='phone'?d.getElementById('m-glimpse-frame'):null;
+      const open=w.opcOpenInView, opens=[];
+      if(viewFrame)viewFrame.srcdoc='<!doctype html><title>Inert View document</title>';
+      w.opcOpenInView=(handle,context)=>{opens.push([handle,context.node]);open?.(handle,context);};
+      draft.value='Half-written fixture draft';
+      guide.focus();const focused=d.activeElement===guide;
+      const click=new w.MouseEvent('click',{bubbles:true,cancelable:true});
+      const handled=!guide.dispatchEvent(click);
+      check(prefix+'guide activation uses View and leaves the editor, draft, Send, Refine and Switch alone',
+        focused&&handled&&opens.length===1&&opens[0][0]==='[ap:MKM0TW]'&&opens[0][1]===guide&&
+        (!viewFrame||(w.fixturePhone.state.view==='glimpse'&&
+          new URL(viewFrame.getAttribute('src'),location.href).searchParams.get('handle')==='[ap:MKM0TW]'))&&
+        frame.contentDocument===d&&draft.value==='Half-written fixture draft'&&JSON.stringify(composer())===controls&&
+        api.snapshot().shown===A&&f.posts.length===0);
+      w.opcOpenInView=open;
+      if(viewFrame){
+        w.fixturePhone.showView('context');
+        await until(()=>!w.fixturePhone.state.pollBusy&&!w.fixturePhone.state.usageBusy&&
+          !api.snapshot().statusBusy&&!api.snapshot().quotaBusy);
+      }
       f.evidenceMode='stale';await api.refresh();await until(()=>!api.snapshot().quotaBusy);
       check(prefix+'stale work evidence retains its own date and does not change Send or Refine controls',
         part('evidence').textContent.includes('Stale evidence')&&

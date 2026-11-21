@@ -30,7 +30,7 @@
   //   id=opc-pane@mountChatGptAccounts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop and phone show dated GPT work evidence for the viewed native binding and a separate Codex meter. Only current native status owns active badges; view comparisons do not select and neither reading gates Switch. Immutable receipts recover by reads only.,
+  //   comment=Desktop and phone show dated GPT work evidence for the viewed native binding and a separate Codex meter. The renewal guide uses the page's existing View opener. Only current native status owns active badges; view comparisons do not select and neither reading gates Switch. Immutable receipts recover by reads only.,
   // ]
   function mount(root) {
     if (!root) return null;
@@ -293,6 +293,16 @@
         paint(); void refresh();
       }
     }
+    const guide = part('guide');
+    guide?.addEventListener('click', event => {
+      const open = globalThis.opcOpenInView;
+      if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+          typeof open !== 'function') return;
+      const handle = new URLSearchParams(guide.search).get('handle');
+      if (!handle) return;
+      event.preventDefault();
+      open(handle, {node: guide});
+    });
     part('switch')?.addEventListener('click', () => void switchAccount());
     part('refresh')?.addEventListener('click', () => void refresh(true));
     part('details')?.addEventListener('toggle', () => { if (part('details').open) void refresh(); });

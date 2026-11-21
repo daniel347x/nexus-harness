@@ -4345,9 +4345,10 @@ ledger cutoff and its age are separate from the completion clock, and the ledger
 explicit native OpenAI authorization or grant problem can appear with **affected login unknown**.
 Generic HTTP errors, transport, quota and provider-unknown events do not trigger this notice.
 **Codex quota** is separate and does not prove the work login. Its stale warning is quieter and
-keeps historical numbers readable. Neither reading gates Switch, Send or Refine. The renewal guide
-[ap:MKM0TW] is a link, not a sign-in action: OpenCode's supported browser callback needs the PC,
-whereas the separate Codex flow may use phone approval.
+keeps historical numbers readable. Neither reading gates Switch, Send or Refine. **Login renewal guide**
+opens [ap:MKM0TW] in the desktop View pane or sheet, or the phone's View tab, without replacing
+the editor or clearing a draft. It does not start sign-in: OpenCode's supported browser callback needs
+the PC, whereas the separate Codex flow may use phone approval.
 
 Only the separate **Switch to ‹saved label›** selects that login. No additional confirmation,
 OpenCode/Claude/proxy restart, quiet-fleet wait, Manager resume or unrelated-work halt is involved.
