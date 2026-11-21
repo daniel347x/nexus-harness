@@ -82,7 +82,8 @@
     }
     const body=JSON.parse(init.body);S.posts.push(body);
     if(S.fail){S.fail--;return err(409,'changed','that message is no longer where it was');}
-    if('note' in body || 'text' in body){const e=S.stars[body.key] || S.retained[body.key];if(!e)return err(404,'missing');const words=body.text ?? body.note;if(words)e.note=words;else delete e.note;S.rev++;return ok(reply(body.key));}
+    if('note' in body || 'text' in body){const e=S.stars[body.key] || S.retained[body.key];if(!e)return err(404,'missing');const words=body.text ?? body.note;if(words)e.note=words;else delete e.note;S.rev++;
+      const saved=ok(reply(body.key));if(S.dropReply){S.dropReply=0;saved.drop=true;}return saved;}
     if(body.starred===false){if(S.stars[body.key]){S.retained[body.key]=S.stars[body.key];delete S.stars[body.key];S.rev++;}return ok(reply(body.key));}
     if(S.stars[body.key])return ok({...reply(body.key),saved:'existing'});
     if(S.retained[body.key]){S.stars[body.key]=S.retained[body.key];delete S.retained[body.key];S.rev++;return ok({...reply(body.key),saved:'restored'});}
@@ -331,6 +332,26 @@
          ownedWords.length>0&&ownedWords.every(key=>EW.localStorage.getItem(key)===null)&&
          originals.every(text=>retained.some(record=>[record.text,record.original,record.parked].includes(text))));
      }finally{w.confirm=realConfirm;EW.confirm=realEditorConfirm;if(editor())EW.opcNoteEditor.close();}
+     if(prefix==='phone'){
+       let wording=false,same=false,detail='';
+       try{
+         const lostKey=make('lost-reply','message');S.rev++;await api.refresh();await sleep(20);
+         await open(lostKey);edit(lostKey);type('phone retry words');
+         const before=S.posts.length;S.dropReply=1;
+         editor().querySelector('.opc-note-save').click();
+         await until(()=>/The reply did not arrive|Not saved:/.test(editor()?.querySelector('.opc-note-status')?.textContent||''),'lost-reply status');
+         const status=editor().querySelector('.opc-note-status').textContent;
+         const first=S.posts.at(-1);
+         editor().querySelector('.opc-note-save').click();
+         await until(()=>S.posts.length>=before+2,'retry posted');
+         const second=S.posts.at(-1);
+         wording=/The reply did not arrive/.test(status)&&!/Not saved:/.test(status);
+         same=!!first?.operationId&&first.operationId===second.operationId&&second.retry===true;
+         detail=JSON.stringify({status,wording,id:first?.operationId,retry:second?.retry,sameId:first?.operationId===second?.operationId});
+         if(editor())editor().querySelector('.opc-note-cancel').click();
+       }catch(e){detail=String(e.message||e);}
+       record(prefix+': a lost note reply says The reply did not arrive, and Save again resends the same operationId with retry '+detail,wording&&same);
+     }
      for(const key of keys){delete S.stars[key];delete S.retained[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
     const restoredFilter=host.querySelector('.opc-stars-filter');restoredFilter.value=oldFilter;restoredFilter.dispatchEvent(new w.Event('input'));host.querySelector('[data-scope="'+oldScope+'"]').click();
   };
@@ -694,7 +715,7 @@
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       window.fetch=async(url,init)=>{
         url=String(url);fixture.requests.push(url);
-         if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.itemStarsPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
+         if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.itemStarsPhone(url,init);if(r.drop)throw new TypeError('Failed to fetch');return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
         if(url.startsWith('/api/history/events'))return new Response(JSON.stringify(parent.historyPhone(url)));
         const q=Object.fromEntries(new URL(url,parent.location.href).searchParams),who=m=>({source:'host',role:m.role||'Manager',executionId:m.executionId,generation:1,targetRef:m.targetRef,uuid:m.uuid,sessionRef:m.sessionRef,scopeRef:m.scopes?.[0]?.scopeRef});
         const pack=fixture.packs?.[q.sessionRef],m=pack?null:(q.sessionRef===fixture.B.sessionRef || q.executionId===fixture.B.executionId?fixture.B:fixture.A),E=pack?pack.events:(m===fixture.B?fixture.EB:fixture.EA);
