@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -246,11 +247,16 @@ def nine_account_document():
 
 
 def install_cli_fakes(tmp_path, monkeypatch):
-    """Nine configured accounts, every transport fake; return call records and raw readings."""
+    """Nine configured accounts, with real CLI routing, Claude census and snapshot reuse."""
     path = write_registry(tmp_path, nine_account_document())
     monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
-    selected = {"label": "third", "identity": "login-third", "epoch": 3}
+    labels = ("personal", "work", "third")
+    accounts = {label: {"label": label, "identity": f"login-{label}", "epoch": 3} for label in labels}
+    selected = accounts["third"]
+    monkeypatch.setattr(oc_usage.oc_backend, "selected_account", lambda: selected)
+    monkeypatch.setattr(oc_usage.oc_backend, "account_for_label", accounts.__getitem__)
     monkeypatch.setattr(claude_native, "selected_account", lambda: selected)
+    monkeypatch.setattr(claude_native, "account_labels", lambda: list(labels))
     bindings = {label: chatgpt_accounts.Account(label, Path(f"/native/{label}"), f"cred_chatgpt_{label}")
                 for label in ("personal", "work")}
     monkeypatch.setattr(chatgpt_accounts, "load_registry", lambda: bindings)
@@ -265,24 +271,28 @@ def install_cli_fakes(tmp_path, monkeypatch):
                             ("chatgpt", "personal"), ("chatgpt", "work"), ("kimi", "main"),
                             ("zai", "main"), ("grok", "main"), ("openrouter", "main")]:
         raws[f"{provider}:{label}"] = ok_raw(provider, label)
+    for label, account in accounts.items():
+        raws[f"claude:{label}"]["account"].update(account)
     raws["claude:third"]["windows"] = [{"label": "weekly", "kind": "weekly_all", "percent": 33,
                                         "resets_at": NOW + 1000}]
+    logins = {label: {"label": label, "state": "ready", "message": f"Fixture {label} is signed in"}
+              for label in labels}
     rows = [{"label": label, "selected": label == "third", "status": "ok", "retry_at": None,
-             "reading": raws[f"claude:{label}"], "frame_line": None}
-            for label in ("personal", "work", "third")]
-    calls = {"claude": 0, "census": 0, "account": [], "chatgpt": [], "api": 0, "new": [], "read_provider": []}
+             "reading": {**raws[f"claude:{label}"], "login": logins[label]}, "frame_line": None}
+            for label in labels]
+    census = Mock(wraps=oc_usage.claude_account_census)
+    calls = {"claude": [], "census": census, "chatgpt": [], "api": 0, "new": [], "read_provider": []}
 
-    def primary(**kwargs):
-        calls["claude"] += 1
-        return raws["claude:third"]
+    def monthly(*, fetch, now, cli_version, account, force, renew):
+        assert fetch is oc_usage.http_json and now is None and cli_version is None
+        label = account["label"]
+        assert account == accounts[label]
+        calls["claude"].append((label, force, renew))
+        return raws[f"claude:{label}"]
 
-    def named(label, **kwargs):
-        calls["account"].append((label, kwargs))
-        return raws[f"claude:{label}"], None
-
-    def census(*args, **kwargs):
-        calls["census"] += 1
-        return rows
+    def login_rows(*, now):
+        assert now is None
+        return [{"label": label, "login": logins[label]} for label in labels]
 
     def chatgpt(label=None, **kwargs):
         calls["chatgpt"].append((label, kwargs))
@@ -302,9 +312,11 @@ def install_cli_fakes(tmp_path, monkeypatch):
         calls["read_provider"].append((provider, kwargs))
         return raws.get(f"{provider}:main") or ok_raw(provider, "main")
 
-    monkeypatch.setattr(oc_usage, "claude_usage", primary)
-    monkeypatch.setattr(oc_usage, "account_usage", named)
+    monkeypatch.setattr(oc_usage, "claude_usage", monthly)
     monkeypatch.setattr(oc_usage, "claude_account_census", census)
+    monkeypatch.setattr(claude_native, "login_rows", login_rows)
+    monkeypatch.setattr(oc_usage, "_claude_host_rows", lambda: [])
+    monkeypatch.setattr(oc_usage, "trigger_claude_renewal", lambda account, reading, now=None: None)
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", chatgpt)
     monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", read_all)
     monkeypatch.setattr(oc_usage.oc_usage_api, "read_provider", read_provider)
@@ -319,10 +331,11 @@ def test_default_cli_has_all_nine_in_order_and_reads_each_claude_once(tmp_path, 
     expected = ["claude:personal", "claude:work", "claude:third", "chatgpt:personal", "chatgpt:work",
                 "kimi:main", "zai:main", "grok:main", "openrouter:main"]
     assert [reading["id"] for reading in output["subscriptions"]["accounts"]] == expected
-    assert output["claude"] == raws["claude:third"] and output["claude_accounts"] == rows
+    assert output["claude"] == rows[2]["reading"] and output["claude_accounts"] == rows
     assert output["chatgpt"] == raws["chatgpt:work"]
     assert all(output[provider] == raws[f"{provider}:main"] for provider in ("kimi", "zai", "grok", "openrouter"))
-    assert calls["claude"] == 1 and calls["census"] == 1 and calls["account"] == []
+    assert calls["claude"] == [("third", False, False), ("personal", False, False), ("work", False, False)]
+    assert calls["census"].call_count == 1
     assert calls["api"] == 1 and calls["new"] == []  # active raw readings are reused, not repeated through the registry
     assert [label for label, _ in calls["chatgpt"]] == [None, "personal"]
 
@@ -355,7 +368,8 @@ def test_provider_claude_reuses_census_for_snapshot_and_touches_no_other_provide
     output = json.loads(capsys.readouterr().out)
     assert [row["id"] for row in output["subscriptions"]["accounts"]] == [
         "claude:personal", "claude:work", "claude:third"]
-    assert calls["claude"] == 1 and calls["census"] == 1 and calls["account"] == []
+    assert calls["claude"] == [("third", False, False), ("personal", False, False), ("work", False, False)]
+    assert calls["census"].call_count == 1
     assert calls["api"] == 0 and calls["new"] == [] and calls["chatgpt"] == []
 
 
@@ -365,8 +379,9 @@ def test_named_claude_keeps_census_but_subscription_is_only_named(tmp_path, monk
     output = json.loads(capsys.readouterr().out)
     assert output["account_requested"] == "work" and output["claude_accounts"] == rows
     assert output["subscription"]["id"] == "claude:work" and "subscriptions" not in output
-    assert [label for label, _ in calls["account"]] == ["work"]
-    assert calls["census"] == 1 and calls["api"] == 0 and calls["chatgpt"] == []
+    assert output["claude"] == rows[1]["reading"] and rows[2]["selected"] is True
+    assert calls["claude"] == [("work", False, False), ("personal", False, False), ("third", False, False)]
+    assert calls["census"].call_count == 1 and calls["api"] == 0 and calls["chatgpt"] == []
 
 
 def test_detached_worker_does_not_read_or_renew_other_registry_accounts(tmp_path, monkeypatch, capsys):
@@ -377,8 +392,9 @@ def test_detached_worker_does_not_read_or_renew_other_registry_accounts(tmp_path
     assert oc_usage.main(["--account", "personal", "--refresh", "--json"]) == 0
     output = json.loads(capsys.readouterr().out)
     assert output["subscription"]["id"] == "claude:personal" and "claude_accounts" not in output
-    assert [label for label, _ in calls["account"]] == ["personal"]
-    assert calls["census"] == 0 and calls["new"] == []
+    assert calls["claude"] == [("personal", True, True)]
+    calls["census"].assert_not_called()
+    assert calls["new"] == []
 
 
 def test_chatgpt_focused_read_adds_only_normalized_subscription(tmp_path, monkeypatch, capsys):
@@ -387,7 +403,7 @@ def test_chatgpt_focused_read_adds_only_normalized_subscription(tmp_path, monkey
     output = json.loads(capsys.readouterr().out)
     assert output["subscription"]["id"] == "chatgpt:personal"
     assert [label for label, _ in calls["chatgpt"]] == ["personal"]
-    assert calls["claude"] == 0 and calls["api"] == 0
+    assert calls["claude"] == [] and calls["api"] == 0
 
 
 @pytest.mark.parametrize("argv", [
@@ -400,7 +416,7 @@ def test_new_provider_named_forms_read_only_that_credential(tmp_path, monkeypatc
     output = json.loads(capsys.readouterr().out)
     assert output["subscription"]["id"] == "kimi:main" and output["kimi"]["account"]["identity"] == "cred_kimi_main"
     assert "subscriptions" not in output and calls["new"][-1][0] == "kimi"
-    assert calls["api"] == 0 and calls["claude"] == 0 and calls["chatgpt"] == []
+    assert calls["api"] == 0 and calls["claude"] == [] and calls["chatgpt"] == []
     if "--refresh-only" in argv:
         assert calls["new"][-1][2:] == (True, "never")
 
@@ -436,9 +452,16 @@ def test_provider_openrouter_applies_registry_warning_to_raw_and_snapshot(tmp_pa
 def test_default_refresh_only_forces_primary_and_new_providers_without_recursing(tmp_path, monkeypatch, capsys):
     calls, _, _ = install_cli_fakes(tmp_path, monkeypatch)
     monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", lambda: pytest.fail("refresh-only uses forced individual reads"))
+
+    def unexpected_renewal(account, reading, now=None):
+        pytest.fail("refresh-only must not schedule Claude renewal")
+
+    monkeypatch.setattr(oc_usage, "trigger_claude_renewal", unexpected_renewal)
     assert oc_usage.main(["--refresh-only", "--json"]) == 0
     output = json.loads(capsys.readouterr().out)
     assert len(output["subscriptions"]["accounts"]) == 9
+    assert calls["claude"] == [("third", True, False), ("personal", False, False), ("work", False, False)]
+    assert calls["census"].call_count == 1
     assert [(provider, kwargs.get("force")) for provider, kwargs in calls["read_provider"]] == [
         ("kimi", True), ("zai", True), ("grok", True), ("openrouter", True), ("ollama", True)]
     assert calls["new"] == []
@@ -450,7 +473,7 @@ def test_malformed_registry_is_reported_without_changing_success_exit(tmp_path, 
     monkeypatch.setattr(oc_usage, "claude_usage", lambda **kw: {"ok": False, "error": "offline"})
     monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda **kw: {"ok": False, "error": "offline", "notes": []})
-    monkeypatch.setattr(oc_usage, "claude_frame_line", lambda: None)
+    monkeypatch.setattr(oc_usage, "_claude_host_rows", lambda: [])
     monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", lambda: {"kimi": ok_raw("kimi")})
     assert oc_usage.main(["--json"]) == 0
     output = json.loads(capsys.readouterr().out)

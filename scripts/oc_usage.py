@@ -918,13 +918,14 @@ def _claude_host_rows():
 #   id=oc-usage@ClaudeMeterRead,
 #   slice_labels=opc-claude-seats,opc-allocator,
 #   kind=ast,
-#   comment=Share one command's monthly health and lazily read one projected host inventory. Observer bindings use the exact enrolled revision and no process probe; this retains no state between calls.,
+#   comment=Share one command's monthly health and lazily read one projected host inventory. An unreachable host is no annual evidence and is distinct from a reachable host with no legacy frame. Observer bindings use the exact enrolled revision and no process probe.,
 # ]
 class ClaudeMeterRead:
-    """One command's shared monthly health and projected host inventory, never a persistent cache."""
+    """One command's monthly health and host inventory, retaining host unavailability for legacy output."""
 
     def __init__(self, rows: list[dict] | None = None, now: float | None = None):
         self._rows = rows
+        self._host_unavailable = False
         self._logins = None
         self._monthly_accounts = {}
         self.now = now
@@ -954,6 +955,7 @@ class ClaudeMeterRead:
                 self._rows = _claude_host_rows()
             except Exception:  # an absent host is no evidence, never a reason to launch a probe
                 self._rows = []
+                self._host_unavailable = True
         return self._rows
 
     def binding(self, label):
@@ -1061,7 +1063,7 @@ def _with_annual_meter(monthly: dict, binding: dict, rows: list[dict], now: floa
 #   id=oc-usage@account_usage,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read one named or selected Claude account through the existing stored meter with the supplied transport. Fall back only to matching annual evidence, preserving the monthly history and sign-in state without an annual provider call.,
+#   comment=Read one named or selected Claude account through the existing stored meter with the supplied transport. Match annual fallback evidence exactly and retain monthly history and sign-in state. Preserve a null legacy frame line when the shared host read fails.,
 # ]
 def account_usage(label: str | None, fetch: Fetch = http_json, now: float | None = None,
                   cli_version: str | None = None, rows: list[dict] | None = None, *,
@@ -1069,12 +1071,13 @@ def account_usage(label: str | None, fetch: Fetch = http_json, now: float | None
                   return_account: bool = False, meter: ClaudeMeterRead | None = None,
                   credential_binding: dict | None = None, stored_only: bool = False
                   ) -> tuple[dict, str | None] | tuple[dict, str | None, dict | None]:
-    """(reading, frame_line) for ONE named Claude account, whether or not it is selected.
+    """(reading, frame_line) for one selected or named Claude account.
 
     With no label read the existing selected folder; a named read never moves the selector. Forward
     the supplied transport intact so the stored reader owns both cache admission and the request. A guard
     supplies the exact ticket or process binding; observers use the named enrollment and actual host rows.
     The existing renewal worker reads the stored lane only so a fallback cannot misreport its outcome.
+    A failed host read has no legacy frame line; a reachable host may report that it has no frame.
     ``return_account`` is additive for the all-account census: return a third item, the resolved account or None."""
     meter = meter or ClaudeMeterRead(rows=rows, now=now)
     account, reading = None, None
@@ -1129,7 +1132,9 @@ def account_usage(label: str | None, fetch: Fetch = http_json, now: float | None
         reading = _with_annual_meter({**reading, "login": login}, binding, records, observed)
         # An earlier pane should not mistake an annual frame string for a monthly one.
     elif not reading.get("ok") and account is not None and not stored_only:
-        frame = claude_frame_line(rows=meter.rows(), account=account, now=now)
+        records = meter.rows()
+        if not meter._host_unavailable:
+            frame = claude_frame_line(rows=records, account=account, now=now)
     return (reading, frame, account) if return_account else (reading, frame)
 
 

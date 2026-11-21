@@ -301,7 +301,7 @@ def test_missing_control_login_does_not_fail_other_usage_blocks(tmp_path, monkey
     monkeypatch.setattr(oc_usage, "claude_usage", lambda **kwargs: {"ok": False, "error": "offline"})
     monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda **kwargs: {"ok": False, "error": "offline"})
-    monkeypatch.setattr(oc_usage, "claude_frame_line", lambda: None)
+    monkeypatch.setattr(oc_usage, "_claude_host_rows", lambda: [])
     kimi = api._success(api.PROVIDERS["kimi"], api._account(), {"windows": [], "balances": []}, NOW)
     monkeypatch.setattr(oc_usage.oc_usage_kimi, "kimi_usage", lambda **kwargs: kimi)
     assert oc_usage.main([]) == 0

@@ -320,11 +320,12 @@ def _normalized(name="kimi", ok=True):
 
 
 def test_default_json_is_additive_and_text_keeps_existing_prefix(monkeypatch, capsys):
-    claude = {"ok": False, "error": "old Claude failure", "account": {"label": "work"}}
+    account = {"label": "work", "epoch": 3, "identity": "fixture-login"}
+    claude = {"ok": False, "error": "old Claude failure", "account": account}
     chatgpt = {"ok": False, "error": "old ChatGPT failure", "notes": []}
+    monkeypatch.setattr(oc_usage.oc_backend, "selected_account", lambda: account)
     monkeypatch.setattr(oc_usage, "claude_usage", lambda **kw: claude)
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda **kw: chatgpt)
-    monkeypatch.setattr(oc_usage, "claude_frame_line", lambda: None)
     monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(api, "read_all", lambda: {"kimi": _normalized("kimi"), "zai": _normalized("zai")})
     baseline = oc_usage.render(claude, chatgpt, None)
@@ -333,13 +334,19 @@ def test_default_json_is_additive_and_text_keeps_existing_prefix(monkeypatch, ca
     assert oc_usage.main(["--json"]) == 0  # the new provider answered even though both legacy readings failed
     data = json.loads(capsys.readouterr().out)
     assert {"claude", "chatgpt", "claude_frame_line", "claude_accounts", "kimi", "zai", "subscriptions"} == set(data)
+    # The suite's private host socket has no listener. No host is different from an empty host.
     assert data["claude"] == claude and data["chatgpt"] == chatgpt and data["claude_frame_line"] is None
+
+    monkeypatch.setattr(oc_usage, "_claude_host_rows", lambda: [])
+    assert oc_usage.main(["--json"]) == 0
+    line = json.loads(capsys.readouterr().out)["claude_frame_line"]
+    assert "no rate-limit frame for this account on the host yet" in line and "account work" in line
 
 
 def test_legacy_focused_modes_never_touch_api_provider_registry(monkeypatch, capsys):
     monkeypatch.setattr(api, "read_all", lambda: pytest.fail("Claude-only must not read API providers"))
     monkeypatch.setattr(oc_usage, "claude_usage", lambda **kw: {"ok": False, "error": "x"})
-    monkeypatch.setattr(oc_usage, "claude_frame_line", lambda: None)
+    monkeypatch.setattr(oc_usage, "_claude_host_rows", lambda: [])
     monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     assert oc_usage.main(["--provider", "claude", "--json"]) == 1
     data = json.loads(capsys.readouterr().out)

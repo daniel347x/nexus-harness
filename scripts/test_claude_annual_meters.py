@@ -52,7 +52,7 @@ def offline(monkeypatch, tmp_path):
 def frame(monkeypatch):
     """Project a native event on a matching, initialized annual generation."""
     def project(*, label="third", revision=REVISION, at=NOW - 6, cursor=1, percent=97, reset=RESET,
-                event_overrides=None, **extra):
+                event_fields=None, **extra):
         sid = f"01234567-89ab-cdef-0123-{cursor:012x}"
         routed = {**ACCOUNT, "label": label}
         row = {"generation": 2, "execution_id": "cc-" + sid, "native_uuid": sid, "account": routed, "state": "ready",
@@ -63,7 +63,7 @@ def frame(monkeypatch):
                 "unifiedWindows": {"seven_day": {"utilization": percent / 100, "resetsAt": reset}},
                 "unprojected": "DO-NOT-EMIT", **extra}
         owner = SimpleNamespace(sid=row["native_uuid"], generation=row["generation"], record=row, update=row.update)
-        event = {"type": "rate_limit_event", "session_id": sid, "rate_limit_info": info, **(event_overrides or {})}
+        event = {"type": "rate_limit_event", "session_id": sid, "rate_limit_info": info, **(event_fields or {})}
         with monkeypatch.context() as patch:
             patch.setattr(host, "time", SimpleNamespace(time=lambda: at))
             host.NativeSession.project(owner, event, "", f"fixture:{cursor}")
@@ -109,13 +109,13 @@ def test_exact_generation_account_and_revision_match_precedes_clock_order(offlin
     assert snap["windows"]["seven_day"]["utilization"] == .42 and snap["cursor"] == "fixture:3"
 
 
-@pytest.mark.parametrize("event_overrides", [
+@pytest.mark.parametrize("event_fields", [
     {"session_id": "fedcba98-7654-3210-fedc-0123456789ab"},
     {"parent_tool_use_id": "fixture-agent"},
     {"isSidechain": True},
 ])
-def test_annual_projection_ignores_foreign_and_child_rate_frames(offline, frame, event_overrides):
-    excluded = frame(at=NOW - 1, cursor=2, percent=99, event_overrides=event_overrides)
+def test_annual_projection_ignores_foreign_and_child_rate_frames(offline, frame, event_fields):
+    excluded = frame(at=NOW - 1, cursor=2, percent=99, event_fields=event_fields)
     assert not any(key.startswith("last_rate_limit_") for key in excluded)
     snap = backend.quota_snapshot([frame(percent=42), excluded], NOW, account=ACCOUNT, credential_binding=BINDING)
     assert snap["windows"]["seven_day"]["utilization"] == .42

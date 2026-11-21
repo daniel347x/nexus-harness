@@ -339,7 +339,7 @@ def test_default_cli_includes_openrouter_text_and_json_additively(tmp_path, monk
     monkeypatch.setattr(oc_usage, "http_json", successful_fetch([]))
     monkeypatch.setattr(oc_usage, "claude_usage", lambda **kw: {"ok": False, "error": "fixture Claude unavailable"})
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda **kw: {"ok": False, "error": "fixture GPT unavailable", "notes": []})
-    monkeypatch.setattr(oc_usage, "claude_frame_line", lambda: None)
+    monkeypatch.setattr(oc_usage, "_claude_host_rows", lambda: [])
     assert oc_usage.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert set(data) == {"claude", "claude_accounts", "chatgpt", "claude_frame_line", "openrouter", "subscriptions"}

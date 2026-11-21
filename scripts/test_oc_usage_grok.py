@@ -354,17 +354,23 @@ def test_credentials_and_extra_body_fields_never_reach_output_cache_or_logs(tmp_
 
 
 def test_default_cli_adds_grok_without_changing_legacy_readings(monkeypatch, capsys):
-    claude = {"ok": False, "error": "fixture Claude unavailable"}
+    from claude_headless import accounts
+
+    claude = {"ok": False, "error": "fixture Claude unavailable",
+              "account": {"label": "default", "epoch": 0, "identity": None}}
+    login = {"label": "default", "state": "signed_out", "message": "Fixture Claude is signed out"}
     chatgpt = {"ok": False, "error": "fixture ChatGPT unavailable", "notes": []}
+    monkeypatch.setattr(accounts, "account_labels", lambda: ["default"])
+    monkeypatch.setattr(accounts, "login_rows", lambda *, now: [{"label": "default", "login": login}])
     monkeypatch.setattr(oc_usage, "claude_usage", lambda **kw: claude)
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda **kw: chatgpt)
-    monkeypatch.setattr(oc_usage, "claude_frame_line", lambda: None)
     monkeypatch.setattr(oc_usage, "http_json", lambda *a, **kw: BILLING)
     assert oc_usage.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert ({"claude", "chatgpt", "claude_frame_line", "claude_accounts", "kimi", "zai", "grok", "subscriptions"}
             | set(api.active_providers())) == set(data)
-    assert data["claude"] == claude and data["chatgpt"] == chatgpt and data["claude_frame_line"] is None
+    assert data["claude"] == {**claude, "login": login}
+    assert data["chatgpt"] == chatgpt and data["claude_frame_line"] is None
     assert data["grok"]["ok"] and data["grok"]["capabilities"]["at_limit"] == "stop"
     assert oc_usage.main([]) == 0
     text = capsys.readouterr().out

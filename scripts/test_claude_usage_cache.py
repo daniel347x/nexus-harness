@@ -7,6 +7,7 @@ import os
 import stat
 import time
 import urllib.error
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -214,13 +215,18 @@ def test_changed_provider_shape_keeps_good_and_persists_the_failure(tmp_path, ba
 
 
 def test_manual_cli_forwards_force_and_never_reads_chatgpt_for_a_named_claude(monkeypatch, capsys):
-    seen = []
-    monkeypatch.setattr(usage, "account_usage", lambda label, **kw: seen.append((label, kw)) or
-                        ({"ok": False, "rate_limited": True, "retry_at": NOW + 500}, None))
-    monkeypatch.setattr(usage, "claude_account_census", lambda *a, **k: [])
+    raw = {"ok": False, "rate_limited": True, "retry_at": NOW + 500}
+    read = create_autospec(usage.account_usage, return_value=(raw, None))
+    census = create_autospec(usage.claude_account_census, return_value=[])
+    monkeypatch.setattr(usage, "account_usage", read)
+    monkeypatch.setattr(usage, "claude_account_census", census)
     monkeypatch.setattr(usage, "chatgpt_account_usage", lambda **kw: pytest.fail("Claude-only"))
     assert usage.main(["--account", "work", "--refresh", "--json"]) == 1
-    assert seen == [("work", {"force": True, "renew": True})]
+    meter = read.call_args.kwargs["meter"]
+    assert isinstance(meter, usage.ClaudeMeterRead)
+    read.assert_called_once_with("work", force=True, renew=True, meter=meter)
+    census.assert_called_once_with(raw, None, "work", {"renew": True}, allow_renewal=True,
+                                   skip_renewal_label="work", meter=meter)
     assert json.loads(capsys.readouterr().out)["claude"]["retry_at"] == NOW + 500
 
 
@@ -489,8 +495,14 @@ def test_provider_backoff_prevents_even_a_deliberate_native_renewal(tmp_path, mo
 
 
 def test_refresh_only_cli_is_a_nonrenewing_force_read(monkeypatch, capsys):
-    seen = []
-    monkeypatch.setattr(usage, 'account_usage', lambda label, **kw: seen.append((label, kw)) or ({'ok': True}, None))
-    monkeypatch.setattr(usage, 'claude_account_census', lambda *a, **k: [])
+    raw = {"ok": True}
+    read = create_autospec(usage.account_usage, return_value=(raw, None))
+    census = create_autospec(usage.claude_account_census, return_value=[])
+    monkeypatch.setattr(usage, "account_usage", read)
+    monkeypatch.setattr(usage, "claude_account_census", census)
     assert usage.main(['--account', 'work', '--refresh-only', '--json']) == 0
-    assert seen == [('work', {'force': True})]
+    meter = read.call_args.kwargs["meter"]
+    assert isinstance(meter, usage.ClaudeMeterRead)
+    read.assert_called_once_with("work", force=True, meter=meter)
+    census.assert_called_once_with(raw, None, "work", {}, allow_renewal=False, skip_renewal_label=None, meter=meter)
+    assert json.loads(capsys.readouterr().out)["claude_accounts"] == []

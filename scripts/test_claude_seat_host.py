@@ -78,14 +78,11 @@ def test_labels_are_immutable_across_resume_and_the_newest_input_is_recorded(tmp
 
 def test_rate_limit_frames_are_timestamped(tmp_path):
     """The quota guard orders frames by durable cursor; the timestamp is for the human line."""
+    from contextlib import closing
     from claude_headless.host import NativeSession
-
-    class Store:
-        def put(self, *a, **k):
-            pass
+    from claude_headless.store import Store
 
     class FakeHost:
-        store = Store()
         changed = asyncio.Event()
         monotonic = staticmethod(lambda: 0)
 
@@ -94,12 +91,19 @@ def test_rate_limit_frames_are_timestamped(tmp_path):
             def incident(*a, **k):
                 raise AssertionError('no incident for an allowed frame')
 
-    record = {'native_uuid': str(uuid.uuid4()), 'generation': 1}
-    session = NativeSession.__new__(NativeSession)
-    session.host, session.store, session.record = FakeHost(), FakeHost.store, record
-    session.sid, session.settlement_probe, session.settled_since = record['native_uuid'], None, None
-    frame = {'type': 'rate_limit_event', 'rate_limit_info': {'status': 'allowed', 'unifiedWindows': {
+    account = {'label': 'personal', 'epoch': 2, 'identity': 'fixture-login'}
+    record = {'native_uuid': str(uuid.uuid4()), 'generation': 1, 'account': account,
+              'credential_binding': {'mode': 'stored_oauth', 'label': 'personal', 'revision': None}}
+    frame = {'type': 'rate_limit_event', 'session_id': record['native_uuid'],
+             'rate_limit_info': {'status': 'allowed', 'unifiedWindows': {
         'seven_day': {'utilization': .2, 'resetsAt': 1}}}}
-    NativeSession.project(session, frame, '', 'store:7')
-    assert record['last_rate_limit_cursor'] == 'store:7' and isinstance(record['last_rate_limit_at'], float)
-    assert record['last_rate_limit_info']['unifiedWindows']['seven_day']['utilization'] == .2
+    host = FakeHost()
+    host.store = Store(tmp_path / 'state')
+    with closing(host.store.db):
+        session = NativeSession(host, record, process=None, lock_fd=None)
+        session.project(frame, '', 'store:7')
+        saved = host.store.get('sessions', session.sid)
+    assert saved['last_rate_limit_cursor'] == 'store:7' and isinstance(saved['last_rate_limit_at'], float)
+    assert saved['last_rate_limit_info']['unifiedWindows']['seven_day']['utilization'] == .2
+    assert saved['last_rate_limit_generation'] == saved['generation'] == 1
+    assert saved['last_rate_limit_account'] == saved['account'] == account

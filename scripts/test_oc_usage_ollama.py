@@ -209,7 +209,7 @@ def test_missing_ollama_key_does_not_break_the_whole_usage_command(tmp_path, mon
     monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda **kw: {"ok": False, "error": "offline",
                                                                        "notes": []})
-    monkeypatch.setattr(oc_usage, "claude_frame_line", lambda: None)
+    monkeypatch.setattr(oc_usage, "_claude_host_rows", lambda: [])
 
     def ok_kimi(**kwargs):
         return {"schemaVersion": 1, "id": "kimi:main", "provider": "kimi",

@@ -146,15 +146,30 @@ def test_argv_carries_no_forbidden_flags_or_extra_arguments(tmp_path):
 
 
 def test_build_launch_accepts_no_extra_argv_or_flags(tmp_path):
+    from claude_headless.annual_enrollment import _LaunchCredential
+
     parameters = inspect.signature(launch.build_launch).parameters
     assert list(parameters) == [
         "run_dir", "native_uuid", "cwd", "model", "effort", "system_prompt",
         "resume", "environ", "workflowy_url", "snapshot_source", "role", "fork_from", "account",
+        "annual_credential", "verified_monthly",
     ]
+    assert parameters["run_dir"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
     assert parameters["run_dir"].default is inspect.Parameter.empty
-    for name, parameter in parameters.items():
-        if name != "run_dir":
-            assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in list(parameters.values())[1:])
+    assert parameters["annual_credential"].default is None
+    assert parameters["verified_monthly"].default is False
+    with pytest.raises(TypeError, match="unexpected keyword argument 'extra_argv'"):
+        build(tmp_path, extra_argv=["--max-turns", "1"])
+
+    fixed = expected_argv(tmp_path / "settings.json", tmp_path / "mcp.json", tmp_path / "prompt.md")
+    capture = _LaunchCredential("default", "a" * 32, "fixture@example.invalid", "inert-annual-token")
+    annual = build(tmp_path, annual_credential=capture)
+    monthly = build(tmp_path, verified_monthly=True)
+    assert annual["argv"] == annual["safe"]["argv"] == monthly["argv"] == monthly["safe"]["argv"] == fixed
+    assert annual["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == capture.token
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in monthly["env"]
+    assert capture.token not in json.dumps(annual["safe"])
 
 
 def test_resume_switches_the_session_flag_and_keeps_the_uuid(tmp_path):
