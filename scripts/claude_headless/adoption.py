@@ -13,7 +13,7 @@ import os
 import sqlite3
 
 from . import channels
-from .controls import _mark_uncertain, restore_setting_gate
+from .controls import _mark_uncertain, initialize_route_ready, restore_setting_gate
 from .settlement import owner_proved_gone
 from .supervision import quota_halt_active
 from .wire import PARSE_LIMIT
@@ -96,13 +96,13 @@ def leave_uncertain(host, record, code, reason):
 
 
 def restored_state(record, closing):
-    """The state a generation had, from durable facts, since a failed adoption overwrites `state`."""
+    """Restore readiness from this generation's durable route fact, never from new admission."""
     if record.get('infrastructure_error'):
         return 'infrastructure_error'
     if closing:
         return 'input_closing'
     initialized = record.get('initialized')
-    if record.get('financial_route_attention') or (initialized and not record.get('initialize_max_confirmed')):
+    if record.get('financial_route_attention') or (initialized and not initialize_route_ready(record)):
         return 'launch_blocked'
     if not initialized or (record.get('workflowy_readiness_required') and not record.get('workflowy_ready')):
         return 'initializing'

@@ -22,6 +22,9 @@ LOGIN_EXPIRY_TEXT = ('CLAUDE LOGIN RECOVERY — automated notice, not a new inst
     'This conversation resumed on a different authorized login after its previous login expired. '
     'Do not replay the prior request or repeat uncertain actions. Check current worker Results, PARTIALs, '
     'receipts and actual effects; reconcile lost work and re-arm only the waits still needed.')
+ANNUAL_AUTH_RECOVERY_TEXT = LOGIN_EXPIRY_TEXT.replace(
+    'on a different authorized login after its previous login expired',
+    'on verified monthly OAuth after its annual credential failed authentication')
 LOGIN_TIME_LIMIT = 'this login reached its time limit and cannot be renewed'
 
 
@@ -301,20 +304,56 @@ class Supervisor:
                           detail={'onset': onset, 'duration_seconds': max(0, now-onset), 'execution_action': 'none'})
         session.update(last_activity_at=now, silence_onset=None, silence_cursor=None)
 
+    def observe_annual_auth(self, session, event, cursor, turn_start):
+        """Retain only the SDK assistant error discriminant and its own primary turn witness."""
+        record = session.record
+        binding = record.get('credential_binding') or {}
+        if (turn_start is not None and event.get('error') == 'authentication_failed'
+                and (record.get('annual_initialize') or {}).get('accepted') is True
+                and not record.get('financial_route_attention')):
+            session.update(annual_auth_candidate={'generation': session.generation, 'binding': dict(binding),
+                                                   'turn_start': turn_start, 'assistant_cursor': cursor})
+        elif record.get('annual_auth_candidate'):
+            session.update(annual_auth_candidate=None)  # The most recent primary assistant evidence wins.
+
     # @beacon[
     #   id=opc@Supervisor.result,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Classifies one native result and clears its retry. Bound sign-in expiry retains only its typed fact before scheduling an exact handoff. Weekly limits still halt and ordinary capacity keeps its own continuation.,
+    #   comment=Classifies the terminal result. Stored sign-in expiry and a confirmed primary annual auth failure can enter exact recovery. An auth hint alone is not a failure; weekly lockout and ordinary capacity keep their own paths.,
     # ]
-    def result(self, session, event, cursor, mids, summary):
+    def result(self, session, event, cursor, mids, summary, *, turn_start=None):
+        from .accounts import ANNUAL_AUTH_FAILED, ANNUAL_OAUTH
+
+        record = session.record
+        binding = record.get('credential_binding') or {}
+        annual = binding.get('mode') == ANNUAL_OAUTH
         interrupted = bool(session.record.get('interrupt_authorized'))
         classification = classify_result(event, interrupted)
-        category = classification['category']
+        candidate = record.get('annual_auth_candidate') if annual else None
+        if candidate:
+            session.update(annual_auth_candidate=None)
+        if annual and classification.get('expiry_basis') == 'native_time_limit':
+            # A monthly hint is not an annual credential failure.
+            classification.update(category='auth')
+            classification.pop('expiry_basis')
         # The result itself can carry an explicit rejected usage window. Do not treat that
         # outcome as a failed login, even if its prose also mentions authentication.
-        lockout = usage_lockout(event.get('rate_limit_info'), self.clock())
-        if category in ('auth', 'login_expiry') and lockout:
+        result_rate = event.get('rate_limit_info')
+        lockout = usage_lockout(result_rate, self.clock())
+        rate_cursor = record.get('last_rate_limit_cursor')
+        rate = record.get('last_rate_limit_info') if annual and rate_cursor and turn_start and (
+            self.store.parse_cursor(rate_cursor) > self.store.parse_cursor(turn_start)) else None
+        quota = (lockout or (annual and (event.get('error_status') in (429, 529) or any(
+            isinstance(info, dict) and info.get('status') == 'rejected' for info in (result_rate, rate)))))
+        if (candidate and self.host.sessions.get(session.sid) is session
+                and candidate['generation'] == session.generation and candidate['binding'] == binding
+                and candidate['turn_start'] == turn_start and classification['terminal_error']
+                and not quota and not quota_halt_active(record) and not interrupted
+                and not record.get('financial_route_attention')
+                and classification['category'] == 'auth'):
+            classification.update(category='auth', handler='alert_no_retry', expiry_basis=ANNUAL_AUTH_FAILED)
+        if classification['category'] in ('auth', 'login_expiry') and lockout:
             classification = {**classification, 'category': 'capacity_quota', 'handler': 'wait_continue_once'}
             classification.pop('expiry_basis', None)
         if classification['category'] in ('auth', 'login_expiry'):
@@ -328,13 +367,14 @@ class Supervisor:
                 summary.update(classification, handler='record_only', result='Earlier generation auth result.',
                                errors=None, permission_denials=None)
                 return
-            expiry = self.login_expiry(session.record, cursor, mids, native_basis,
-                                      terminal=True, interrupted=interrupted)
+            expiry = self.login_expiry(record, cursor, mids, native_basis, terminal=True, interrupted=interrupted,
+                                      annual_proof=candidate if native_basis == ANNUAL_AUTH_FAILED else None)
             if expiry or native_basis:
                 basis = (expiry or {}).get('detail', {}).get('basis') or native_basis
                 classification.update(category='login_expiry', expiry_basis=basis,
                                       handler=expiry['handler'] if expiry else 'alert_no_retry')
-                summary.update(result='Claude login expired.', errors=None, permission_denials=None)
+                summary.update(result=('The annual Claude credential failed authentication.' if annual
+                                       else 'Claude login expired.'), errors=None, permission_denials=None)
                 summary.update(classification)
                 # A background-origin terminal result also binds this exact frame and process.
                 session.update(native_retry_active=False,
@@ -343,6 +383,9 @@ class Supervisor:
                     self.incident(session.record, 'login_expiry', 'alert_no_retry', cursor, mids,
                                   {'basis': basis, 'reason': 'no matching current login witness'}, True)
                 return
+            if annual:
+                summary.update(result='Native annual authentication was not verified.', errors=None,
+                               permission_denials=None)
         summary.update(classification)
         if user_origin(event.get('origin')):
             session.update(native_retry_active=False, interrupt_authorized=None)
@@ -386,10 +429,11 @@ class Supervisor:
     #   id=opc@Supervisor.login_expiry,
     #   slice_labels=opc-claude-restart,opc-claude-seats,
     #   kind=ast,
-    #   comment=Bind terminal auth or proved exit to its generation and matching current login grant. Retain the health fact and one recovery together; an unrelated folder, unknown grant, manual close or quota halt is not expiry recovery authority.,
+    #   comment=Bind stored expiry or typed annual auth failure to the exact generation and credential revision. Retain one factual handoff with its terminal cursor. Unknown evidence, manual close and quota are not recovery authority.,
     # ]
-    def login_expiry(self, record, cursor, mids, native_basis=None, *, terminal=False, interrupted=False):
-        from .accounts import EXPIRY_BASES, login_expiry_key, STORED_OAUTH
+    def login_expiry(self, record, cursor, mids, native_basis=None, *, terminal=False, interrupted=False,
+                     annual_proof=None):
+        from .accounts import ANNUAL_AUTH_FAILED, ANNUAL_OAUTH, EXPIRY_BASES, login_expiry_key, STORED_OAUTH
 
         sid, generation = record['native_uuid'], record['generation']
         if (not record.get('credential_binding') or not record.get('process_witness') or record.get('archived')
@@ -397,13 +441,23 @@ class Supervisor:
                 or record.get('interrupt_authorized') or record.get('retention_gap')):
             return None
         binding = record['credential_binding']
-        current, structured, _ = self.host.login_observer(record['account'], binding['mode'])
-        basis = (native_basis or structured) if binding['mode'] == STORED_OAUTH else structured
+        typed_annual = (binding['mode'] == ANNUAL_OAUTH and terminal and native_basis == ANNUAL_AUTH_FAILED
+                        and annual_proof and annual_proof['generation'] == generation
+                        and annual_proof['binding'] == binding
+                        and all(binding.get(key) == record['account'].get(key) for key in ('label', 'config_dir')))
+        if typed_annual:
+            current, basis = binding, ANNUAL_AUTH_FAILED
+        else:
+            current, structured, _ = self.host.login_observer(record['account'], binding['mode'])
+            basis = (native_basis or structured) if binding['mode'] == STORED_OAUTH else structured
         if current != binding or basis not in EXPIRY_BASES.get(binding['mode'], ()):
             return None
         # The key carries no provider bytes, email or token hash. This fact and the
         # generation's incident/recovery commit with the same read batch where possible.
         with self.store.batch():
+            if typed_annual:
+                record['annual_auth_failure'] = {**annual_proof, 'result_cursor': cursor}
+                self.store.put('sessions', sid, record)
             self.store.db.execute('INSERT OR IGNORE INTO meta VALUES (?, ?)', (login_expiry_key(binding), basis))
             incident = self.incident(record, 'login_expiry', 'resume_same_uuid', cursor, mids, {
                 'basis': basis, 'binding': binding, 'terminal': terminal, 'input_replayed': False},
@@ -417,6 +471,19 @@ class Supervisor:
             # while that row is scheduled, but cannot rearm a cancelled or claimed action.
             self.schedule(record, incident, 'login_expiry', mids, self.clock(), basis)
         return incident
+
+    def expiry_binding_matches(self, record, expected):
+        """The annual proof is about the running revision, not about whatever is enrolled now."""
+        from .accounts import ANNUAL_OAUTH
+
+        proof = record.get('annual_auth_failure') if expected['mode'] == ANNUAL_OAUTH else None
+        if proof:
+            return (proof['binding'] == expected == record.get('credential_binding')
+                    and proof['generation'] == record['generation']
+                    and proof['result_cursor'] == record.get('last_result_cursor')
+                    and all(expected.get(key) == record['account'].get(key) for key in ('label', 'config_dir')))
+        current, _, _ = self.host.login_observer(record['account'], expected['mode'])
+        return current == expected
 
     # @beacon[
     #   id=opc@Supervisor.quota_halt,
@@ -621,6 +688,10 @@ class Supervisor:
             recovery['expiry'] = {'generation': record['generation'], 'binding': incident['detail']['binding'],
                                   'last_input_uuid': record.get('last_input_uuid'),
                                   'result_cursor': incident['source_cursor'] if incident['detail']['terminal'] else None}
+            from .accounts import ANNUAL_OAUTH
+
+            if recovery['expiry']['binding']['mode'] == ANNUAL_OAUTH:
+                recovery['submitted'] = ANNUAL_AUTH_RECOVERY_TEXT
         self.store.put('recoveries', sid, recovery, rid)
         record['pending_recovery'] = rid
         self.store.put('sessions', sid, record)
@@ -644,7 +715,7 @@ class Supervisor:
     #   id=opc@Supervisor.proved_loss,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=The one proved-loss classifier: retain watch coverage loss and exact login expiry before the distinct quota, interruption and crash cases. Unknown exit details do not prove expiry or success.,
+    #   comment=The one proved-loss classifier: retain watch coverage loss and exact login expiry before the distinct quota, interruption and crash cases. An unconfirmed annual auth hint is retained rather than treated as either a login failure or a generic resume.,
     # ]
     def proved_loss(self, record, cursor, pending, stale, basis, save=None):
         """What a proved loss of this generation's process owes. ``pending`` is its unanswered input, ``stale`` the
@@ -691,6 +762,10 @@ class Supervisor:
             return
         if expiry and expiry['expiry']['last_input_uuid'] == record.get('last_input_uuid'):
             return  # This loss was already handled or cancelled; never rearm it as a generic crash.
+        if record.get('annual_auth_candidate') and not expiry and not halt:
+            self.incident(record, 'auth', 'alert_no_retry', cursor, pending,
+                {'reason': 'native annual auth hint had no confirming terminal result'}, True)
+            return
         if (not expiry and not halt and basis == 'proved_exit' and not record.get('exit_code_unknown')
                 and record.get('initialized') and (pending or stale or record.get('primary_turn_open'))
                 and self.login_expiry(record, cursor, pending)):
@@ -935,7 +1010,7 @@ class Supervisor:
     #   id=opc@Supervisor.execute,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=Claims the existing receipt before resume or Send. Login expiry binds one peer to the proved-gone generation and never retries a failed handoff. Generic recovery retains its pre-effect transition behavior. No original input is replayed.,
+    #   comment=Claims the existing receipt before resume or Send. Annual auth failure pins one verified stored route for the proved-gone owner; stored expiry still chooses a peer. Failed handoffs never retry or replay the original input.,
     # ]
     async def execute(self, recovery):
         """Run one claimed continuation; a transition-gate refusal before resume is still scheduled work."""
@@ -961,8 +1036,7 @@ class Supervisor:
                         if not self.expiry_matches(current, recovery):
                             self.cancel_expiry(current, recovery, 'another action replaced the failed generation')
                             return
-                        seen, _, _ = self.host.login_observer(current['account'], binding['mode'])
-                        if seen != binding:
+                        if not self.expiry_binding_matches(current, binding):
                             self.cancel_expiry(current, recovery, 'the observed login no longer matches the failed grant')
                             return
                         if peer is None:
@@ -987,6 +1061,8 @@ class Supervisor:
                     self.actions.pop((recovery['execution_id'], rid), None)
                     return
                 recovery['resumed_generation'] = resumed['generation']
+                if expiry:
+                    recovery['destination_mode'] = (resumed.get('credential_binding') or {}).get('mode')
                 self.store.put('recoveries', sid, recovery, rid)
             session = self.host.sessions[sid]
             while not session.record.get('initialized') or session.record.get('setting_control_pending'):

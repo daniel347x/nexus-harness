@@ -1,8 +1,11 @@
-"""Capture native setup-token enrollment without changing a login or selecting a credential."""
+"""Own native setup-token enrollment and its private read for one launch."""
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 from threading import Lock
@@ -47,11 +50,66 @@ def _store(label, token):
     return _view(label, 'stored', deadline=deadline, revision=revision)
 
 
+def _record_fields(record, label):
+    minted = accounts._expiry(record.get('minted_at'))
+    deadline = accounts._expiry(record.get('deadline'))
+    revision, token = record.get('revision'), record.get('token')
+    if (record.get('schema') == _SCHEMA and record.get('label') == label
+            and minted is not None and deadline == minted + _LIFETIME
+            and isinstance(revision, str) and _REVISION.fullmatch(revision)
+            and isinstance(token, str) and token and '\0' not in token):
+        return minted, deadline, revision, token
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _LaunchCredential:
+    label: str
+    revision: str
+    expected_email: str = field(repr=False)
+    token: str = field(repr=False)
+
+
+class AnnualCredentialUnavailable(ValueError):
+    """The local capture failed; nothing was learned about auth at the provider."""
+
+    def __init__(self, label, expected_email):
+        self.expected_email = expected_email
+        super().__init__(f'Claude {label}: the registered annual credential is not available in its private store.')
+
+
+# @beacon[
+#   id=opc@capture_launch_credential,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Capture one registered label's owner-only annual revision and private value from the same open file. A later replace cannot change the capture; the local end estimate is not an auth verdict.,
+# ]
+def capture_launch_credential(label, revision=None):
+    """Take the current revision, or match an exact revision, without a status-then-secret read."""
+    path = _record_path(label)
+    expected_email = accounts._read(accounts.registry_path()).get('emails', {}).get(label)
+    if not isinstance(expected_email, str) or not expected_email:
+        if revision is None:
+            return None  # Not a registered annual account; retain the legacy native route.
+        raise ValueError('The requested annual revision has no registered account.')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'r', encoding='utf-8') as stream:
+            mode = os.fstat(stream.fileno())
+            if stat.S_ISREG(mode.st_mode) and mode.st_uid == os.getuid() and not mode.st_mode & 0o077:
+                fields = _record_fields(json.load(stream), label)
+                if fields and (revision is None or fields[2] == revision):
+                    return _LaunchCredential(label, fields[2], expected_email.casefold(), fields[3])
+    except (OSError, ValueError, AttributeError, OverflowError):
+        pass
+    raise AnnualCredentialUnavailable(label, expected_email.casefold())
+
+
 # @beacon[
 #   id=opc@claude_annual_enrollment_status,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Read only the annual enrollment metadata for one label. The 365 day estimate becoming expired is an observation, not a launch rule. A stored revision proves neither account identity nor live model access.,
+#   comment=Project the annual enrollment metadata only. The private launch read owns its separate capture. The 365 day estimate is not a launch rule and a stored revision proves neither native identity nor access.,
 # ]
 def status(label):
     """Read just the persisted enrollment metadata; never echo a record or a read error."""
@@ -61,13 +119,9 @@ def status(label):
         record = accounts._read(path, default=missing)
         if record is missing:
             return {**_view(label, 'not_enrolled'), 'minted_at': None}
-        minted = accounts._expiry(record.get('minted_at'))
-        deadline = accounts._expiry(record.get('deadline'))
-        revision = record.get('revision')
-        if (record.get('schema') == _SCHEMA and record.get('label') == label
-                and minted is not None and deadline == minted + _LIFETIME
-                and isinstance(revision, str) and _REVISION.fullmatch(revision)
-                and isinstance(record.get('token'), str) and record['token']):
+        fields = _record_fields(record, label)
+        if fields:
+            minted, deadline, revision, _ = fields
             phase = 'expired' if _utc_now() >= deadline else 'stored'
             return {**_view(label, phase, deadline=accounts._iso(deadline), revision=revision),
                     'minted_at': accounts._iso(minted)}

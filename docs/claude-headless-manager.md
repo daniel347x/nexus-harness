@@ -15,7 +15,8 @@ code while a Manager on channels and its tools, subagents and doorbells keep run
 operation and returns its ID; there is no Manager end-turn or fleet-quiet requirement. Adoption
 runs at every host start, including after a crash: FIFO input and append-file output belong to
 the operating system, so the replacement resumes reading the same process at committed offsets.
-The Manager keeps its UUID, generation, account and context binding and receives **no automatic
+The Manager keeps its UUID, generation, account, actual credential and context bindings, and
+current turn. It receives **no automatic
 continue, resume or notice turn** because the host changed.
 
 Required launch/Send/steer calls wait through a host connection gap. Pane polls and an old
@@ -221,6 +222,10 @@ short reconciliation message, never a copy of the input that failed. If no healt
 found or the resume fails, check that conversation's recovery receipt; it is not retried.
 The Manager on duty or inbox receives one labelled outcome for the failed login grant.
 Unknown readings do not trigger handoff, and quota exhaustion is a separate, manual path.
+When a particular annual generation instead proves an authentication failure, that same
+recovery path first tries verified monthly OAuth for its own account, then an authorized peer
+if its monthly login is unusable. The duty notice tells Dan which happened or why the
+conversation did not resume.
 
 **Capture an annual setup token for an existing registered label.**
 
@@ -234,7 +239,9 @@ The token is stored owner-only and is never displayed. `claude_accounts status -
 reports `annual_enrollment` separately from the monthly sign-in: local mint time, an
 estimated deadline 365 days later, and an opaque revision. `stored` confirms capture,
 not account identity or successful model access. This command does not renew the monthly
-sign-in, change the default for new work, or activate the token for any process.
+sign-in, change the default for new work, or change the credential of any running process.
+With the annual host code loaded, the next native generation for this account captures its
+then-current annual revision. Monthly meter availability does not determine annual model auth.
 
 Starting fourteen days before that estimate, the existing Windows popup and Manager notice
 identify the named annual token separately from its monthly sign-in. Both app headers show a
@@ -259,7 +266,9 @@ Fresh workers/seats/new Managers, ordinary seat forks and same-UUID resumes of E
 new-work default account/revision for both guard and launch. A Manager self-fork instead follows its
 recorded login with same-model weekly room (`--login`, below); its ended resumes follow the fork's own
 recorded login under the same rule. This does not switch the default. An already-admitted launch keeps its capture across
-a concurrent selector change. LIVE follow-ups, idle Send and native internal subagents stay on
+a concurrent selector change or annual enrollment replacement. A launch that cannot capture
+the annual credential reports a same-account monthly fallback and verifies it before spawn.
+LIVE follow-ups, idle Send and native internal subagents stay on
 their process's account. The global cap is unchanged. A default change is not a restart receipt
 or session migration. Continue observing every account still in use.
 

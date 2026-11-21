@@ -725,6 +725,15 @@ handoff is retained for inspection, not retried. The Manager on duty or inbox ge
 outcome per failed grant without reopening an unrelated Claude recipient. Read individual
 recovery receipts for other affected UUIDs.
 
+For annual OAuth, the native primary `authentication_failed` assistant error must agree with
+the same turn's terminal auth result on the exact annual generation and revision. Monthly
+sign-out, the annual end estimate, a generic 401, a lost transport, or a quota rejection do
+not establish that fact. The existing recovery receipt prefers usable monthly OAuth for that
+same account, then a usable authorized stored OAuth peer. It admits that route once after
+settlement and proved exit. The duty notice distinguishes a same-account fallback, recovery on
+another account, and an unsuccessful handoff. Enrollment replacement never relabels the old
+process or changes which revision its failure belongs to.
+
 ### Watch coverage coordination
 
 `watch_coordination.WatchCoordination` attaches to `Supervisor.tick`: one throttled,
@@ -873,9 +882,17 @@ process's account. Global cap unchanged; quota guards/reports are account-specif
 Notices stay at most 4,096 UTF-8 bytes, without per-session lists. Selecting adds no confirmation
 or quota-check gate; a default change is not a restart receipt or session migration.
 
-The Max launch preflight uses the captured folder's `claude auth status --json` and any exact
-expiry fact for that stored grant.
-For a stored subscription login, the JSON expiry is the late edge of Claude Code's
+For an enrolled annual route, admission captures the selected label and one private annual
+revision. Native preflight and spawn use that same value; the capture never enters settings,
+argv or the session record. First-party annual route evidence does not assert an optional
+native email or Max plan that was not reported, and a contradiction is not accepted. A
+working annual route does not depend on monthly sign-in or meter health. If the annual
+credential cannot be captured, admission explicitly chooses same-account monthly OAuth,
+which must pass native verification before spawn. It does not infer revocation or
+select a different label.
+
+Stored OAuth preflight still uses the captured folder's `claude auth status --json` and any exact
+expiry fact for that stored grant. Its JSON expiry is the late edge of Claude Code's
 three-day sign-in window. A native sign-out or arrival at the early edge refuses
 **only a new process generation**. Unknown expiry warns and does not refuse.
 The live allocator excludes known unusable logins from proposals. Existing live
@@ -889,11 +906,18 @@ through `fork_base`, captures the chosen account and returns its exact UUID-boun
 plus `fork_login: {requested, source, reason, label}`. `launch` consumes that ticket; without one it
 uses the same admission owner before waiting on the launch lock. Records retain the decision.
 `resume_snapshot` goes through that same path, retaining the exact stored launch snapshot.
+`credential_binding` in the admission reply carries only `mode`, `label`, and `revision`. An
+explicit monthly fallback has `revision: null` and a separate `admission_warning`; this is a
+route choice, not a successful launch. A generation's own binding may also carry its native
+folder and observed identity. That optional native identity is not the routing account identity.
+For annual meter evidence, join `generation` to `last_rate_limit_generation` and `account` to
+`last_rate_limit_account` on the same row, match the bound label and revision, and use the original
+`last_rate_limit_at` and `last_rate_limit_cursor`. A resumed generation does not inherit an old frame.
 
 Parent affinity reads only the latest identity-matched `quota_readings` weekly meter from the usage
 database, read-only: below 90%, at most 2 hours old and the reset still ahead. Missing/stale/unknown
-room or a different model chooses the captured default. Explicit labels use native enrolled-login
-resolution and the existing quota guard, not the parent heuristic. The margin is admission only,
+room or a different model chooses the captured default. Explicit labels use the enrolled account
+resolver and the existing quota guard, not the parent heuristic. The margin is admission only,
 not a runtime spending limit. `oc_claude.account_admission` sends these fields only to a capable host;
 an older host keeps legacy default behavior with one line. The CLI flag is
 `oc.sh seat quick --fork-self --login parent|default|LABEL`; OpenCode forks refuse it.
@@ -918,7 +942,9 @@ starts the replacement on the same root and socket. A dark socket alone is not e
 Ordinary health and one list page prove the new service; native-absence checks are deliberately
 skipped. No native process is closed, signalled, interrupted or sent user input by warm mode.
 
-Channel sessions keep their process, UUID, generation, account and launch snapshot. Tools and
+Channel sessions keep their process, UUID, generation, current turn, account, actual credential
+binding and launch snapshot. A stored OAuth owner is not relabelled as annual; the annual
+capture applies when it next launches a process. Tools and
 model calls can keep running during the gap; their next host-dependent call may wait. Adoption
 is not a new turn: a Manager receives no automatic continue, resume or restart notice. Pipe
 sessions (pre-installation, or a failed/pending binary probe) are **pipe, interrupted**, not

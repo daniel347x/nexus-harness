@@ -146,7 +146,8 @@ def test_selector_change_does_not_wait_for_auth_or_redirect_queued_admissions(tm
     async def scenario():
         entered, release = asyncio.Event(), asyncio.Event()
         checked = []
-        async def slow_auth(account):
+        async def slow_auth(account, *, monthly_expected=None):
+            assert monthly_expected == account['email']
             checked.append(dict(account))
             if len(checked) == 1:
                 entered.set()

@@ -223,12 +223,22 @@ _PARENT_SESSION_ENV_NAMES = _CLAUDE_PARENT_ENV_NAMES + _OPENCODE_PARENT_ENV_NAME
 OpenCode: removed by :func:`sanitize_environment` and recorded by name only (``removed_env_names``).
 """
 
+_ANNUAL_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+_ANNUAL_MCP_ENV = "CLAUDE_CODE_MCP_ALLOWLIST_ENV"
+_ANNUAL_ROUTE_OVERRIDES = frozenset({
+    'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR', 'CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR',
+    'CLAUDE_CODE_API_BASE_URL', 'CLAUDE_CODE_SESSION_ACCESS_TOKEN', 'CLAUDE_BG_AUTH_SNAPSHOT_PATH',
+    'CLAUDE_CODE_SUBSCRIPTION_TYPE', 'CLAUDE_CODE_ACCOUNT_UUID', 'CLAUDE_CODE_ORGANIZATION_UUID',
+    'CLAUDE_CODE_USER_EMAIL',
+})
+
+
 _REMOVED_ENV_NAMES = (
     'CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_BINDING', 'CC_CONTEXT_HOST_SOCKET',
     # auth: each of these outranks (or replaces) the verified subscription login
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
+    _ANNUAL_TOKEN_ENV,
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_SECURESTORAGE_CONFIG_DIR",  # must not redirect credentials away from the admitted login folder
     "CLAUDE_CODE_API_KEY_HELPER",
@@ -304,6 +314,19 @@ def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], l
         else:
             sanitized[name] = value
     return sanitized, sorted(removed)
+
+
+def _annual_route_override(name):
+    return name in _ANNUAL_ROUTE_OVERRIDES or name.startswith('CLAUDE_CODE_OAUTH_')
+
+
+def _without_annual_overrides(env):
+    return {name: value for name, value in env.items() if not _annual_route_override(name)}
+
+
+def _with_annual_token(env, credential):
+    """Set the worker's sole override after sanitization, in preflight and native spawn."""
+    return {**_without_annual_overrides(env), _ANNUAL_TOKEN_ENV: credential.token, _ANNUAL_MCP_ENV: '1'}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -402,8 +425,8 @@ reason it is inert.
 """
 
 ENVELOPE_REVIEWED_PROFILE_ENV = frozenset({
-    # Selected native login/storage only, injected after sanitization; no hidden work.
-    "CLAUDE_CONFIG_DIR",
+    # Selected login/storage and MCP child custody only; none starts hidden work.
+    "CLAUDE_CONFIG_DIR", _ANNUAL_TOKEN_ENV, _ANNUAL_MCP_ENV,
     "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "ENABLE_TOOL_SEARCH", "API_TIMEOUT_MS",
     "API_FORCE_IDLE_TIMEOUT", "CLAUDE_ENABLE_BYTE_WATCHDOG", "CLAUDE_ENABLE_STREAM_WATCHDOG",
     "CLAUDE_STREAM_IDLE_TIMEOUT_MS", "CLAUDE_CODE_RETRY_WATCHDOG", "CLAUDE_CODE_MAX_RETRIES",
@@ -947,7 +970,7 @@ def _sha256(data: bytes) -> str:
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds repository role tools and snapshots independently of cwd/account; injects the deliberately selected native login folder after sanitization and records its identity/epoch; resumes and forks preserve snapshot bytes with URL-only MCP migration. Every launch carries UNRECOGNIZED_MODEL_ENV (the 1M window of a model Claude Code does not know yet) where the profile is silent. A Manager gets MANAGER_REQUEST_ENV; a fork of a Manager (and its resumes) carries the base's stored agents.json and recorded request env byte-identically.,
+#   comment=Builds the existing role tools and byte-preserved resume and fork snapshots. Applies the captured folder after sanitization and places the captured annual credential only in the final native environment. The role and Manager fork request policy is unchanged.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -964,6 +987,8 @@ def build_launch(
     role: str = 'worker',
     fork_from: str | None = None,
     account: dict | None = None,
+    annual_credential=None,
+    verified_monthly: bool = False,
 ) -> dict:
     """Build the fixed launch of one persistent headless Claude Code session.
 
@@ -971,7 +996,8 @@ def build_launch(
     ``prompt.md``, ``settings.json`` and ``mcp.json`` snapshots are written into it with
     owner-only permissions and are the only configuration the child reads. ``native_uuid`` is the
     preallocated session UUID (``--session-id``, or ``--resume`` when ``resume`` is true).
-    ``environ`` defaults to ``os.environ`` and is the *only* source of the child environment.
+    ``environ`` defaults to ``os.environ``. The native login folder and, when present, the
+    captured annual credential are applied separately, never serialized with the settings.
 
     ``fork_from`` (a base session's UUID) builds a **fork**: ``--resume BASE --fork-session
     --session-id NEW``, a new session that starts with the base's whole conversation and leaves
@@ -1052,6 +1078,12 @@ def build_launch(
     profile_warnings = [] if source else None
     profile = _load_profile(raw_profile, where=str(source / 'settings.json') if source else None,
                             warnings=profile_warnings)
+    if ((annual_credential is not None or verified_monthly)
+            and any(_annual_route_override(name) or name == 'HOME' for name in profile['env'])) or (
+            annual_credential is not None and profile['env'].get(_ANNUAL_MCP_ENV, '1') != '1'):
+        # Native settings env outranks the process env. Never write different snapshot
+        # bytes or knowingly spawn on a substituted source or with exposed MCP credentials.
+        raise ValueError('The settings environment conflicts with the captured authentication route or MCP custody.')
     for name, value in profile["env"].items():
         child_env[name] = value
     for name, value in {**FORCED_LAUNCH_ENV, **UNRECOGNIZED_MODEL_ENV}.items():
@@ -1088,6 +1120,10 @@ def build_launch(
         mcp_bytes = migrate_mcp_endpoint(saved_mcp, resolution['url'])['bytes']
     endpoint = resolution['url']
     child_env[BEARER_ENV] = _resolve_bearer(base_environ)
+    if annual_credential is not None:
+        child_env = _with_annual_token(child_env, annual_credential)
+    elif verified_monthly:
+        child_env = _without_annual_overrides(child_env)
 
     prompt_path = run_dir / "prompt.md"
     settings_path = run_dir / "settings.json"
