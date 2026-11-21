@@ -807,6 +807,52 @@ def test_c4_start_refuses_a_check_without_a_dependant(process_fixture):
         R.validate_start(start_args(), runtime)
 
 
+def test_rtm_prose_changes_nothing_parsed(process_fixture):
+    """Dan's rows ([ap:R5P3MF] section 9, lane C) are prose outside the piece block: the same pieces, the same
+    standing lines and the same arming, each prompt on its own exact digest. Rows are D<n>, because S<n> is the
+    relay's own standing-line id, which standing_lines reads at arming, at resume and in C3 ([ap:M0GRGI])."""
+    block = fenced(FakeRuntime().plan)
+    standing = "S1: [binding] Keep the API\nS2: Ordinary guidance for every leg\n"
+    paragraphs = {"P1": ("Add the helper in scripts/x.py", "Why: D1, D2 · enables D3", " (per D1)"),
+                  "P2": ("Call it from the command", "Why: D3 · guards D4", " (per D1×D3 · by: series author)"),
+                  "P3": ("Keep the fixture runnable", "Why: engineering · keeps the test fixture runnable", "")}
+    rows = ("## Dan's rows these pieces serve\n\n"
+            'D1 · goal · quoted · "It should feel good to use, not `chaotic`." · [ap:SOURCE] l.44 (2026-11-21)\n'
+            'D2 · bar · summarized · "a few hours, and done very solidly"\n'
+            'D3 · condition · filled · series author · "Only once the series is armed."\n'
+            'D4 · never · filled · Manager · "Never halt a leg for nothing."\n\n'
+            "Each piece's `Why:` line names the rows it serves. They explain the piece and never override its "
+            "paragraph. If a paragraph cannot satisfy a row it cites, do not choose between them: land `blocked` "
+            "with `flag: contract`, naming both.\n\n")
+    legacy = standing + "".join(f"\n### {pid}\n\n{text}.\n" for pid, (text, _, _) in paragraphs.items()) + "\n" + block
+    rtm = standing + "".join(f"\n### {pid}\n\n{why}\n{text}{per}.\n" for pid, (text, why, per) in paragraphs.items())
+    rtm += "\n" + rows + block
+    assert R.parse_piece_block(rtm) == R.parse_piece_block(legacy) == FakeRuntime().plan
+    assert R.standing_lines(rtm) == R.standing_lines(legacy)
+    assert {sid: line["binding"] for sid, line in R.standing_lines(rtm).items()} == {"S1": True, "S2": False}
+    digests = {"legacy": R.prompt_sha256(legacy), "rtm": R.prompt_sha256(rtm)}
+    assert digests["legacy"] != digests["rtm"]
+
+    def arm(prompt, digest):
+        runtime = FakeRuntime()
+        runtime.prompt = runtime.notes["[ap:SPROMP]"] = prompt
+        first = header(**R.next_seat(runtime.plan["pieces"], set()))
+        first["standing_prompt"]["sha256"] = digest
+        runtime.notes["[ap:FIRSTL]"] = R.leg_note(first, [])
+        return R.validate_start(start_args(), runtime)
+
+    states = {}
+    for name, prompt in (("legacy", legacy), ("rtm", rtm)):
+        state = arm(prompt, digests[name])
+        assert state["standing_prompt"]["sha256"] == digests[name]
+        state.pop("created")
+        states[name] = json.loads(json.dumps(state).replace(digests[name], "<its own digest>"))
+    assert states["rtm"] == states["legacy"]
+    for prompt, other in ((rtm, digests["legacy"]), (legacy, digests["rtm"])):
+        with pytest.raises(R.FormError, match="standing prompt sha256 differs"):
+            arm(prompt, other)
+
+
 def test_owner_two_legs_one_at_a_time_and_report_has_no_invented_measurements(process_fixture):
     runtime = FakeRuntime()
     assert R.start(start_args("--then", "Run the series audit"), runtime=runtime) == 0
