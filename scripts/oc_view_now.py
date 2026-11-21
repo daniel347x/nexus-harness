@@ -1315,7 +1315,7 @@ def wait_on_line(pending, seconds, manager: dict | None = None) -> str:
 #   id=oc-view-now@run_now,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Collect and project the same text or machine snapshot; --wait includes a cached standing account's active check or replacement, and the final observation collects those receipts without starting them again. Unfinished waits lead with the exact re-arm; only proven Manager text can end cleanly while pending, and its foreground wait stops at 30 s. JSON keeps stderr diagnostics and never checks Manager identity.,
+#   comment=Collect and project the same text or machine snapshot; --wait includes a cached standing account's active check or replacement, and the final observation collects completed receipts without starting them again. Still active runs retain the normal observation and owner recovery path. Unfinished waits lead with the exact re-arm; only proven Manager text can end cleanly while pending, and its foreground wait stops at 30 s. JSON keeps stderr diagnostics and never checks Manager identity.,
 # ]
 async def run_now(args) -> int:
     """Use one observation path for both projections, also when collecting finished waits."""
@@ -1331,7 +1331,7 @@ async def run_now(args) -> int:
                 if wait is not None:
                     pending = pending_builds(snapshot, refresh=getattr(args, "refresh", False))
             if pending:
-                from oc_view_run import find_run, wait_runs
+                from oc_view_run import TERMINAL, find_run, wait_runs
                 if not machine:   # a Manager waits in the background; its own foreground wait stops early
                     manager = await asyncio.to_thread(manager_call, wait)
                     if manager and manager["foreground"]:
@@ -1344,10 +1344,10 @@ async def run_now(args) -> int:
                     if not machine:
                         failed = [run for run in receipts if run.get("state") == "failed"]
                 if collect:
-                    # For standing accounts, project this work's result (or its still-pending
-                    # receipt on a timed-out --wait-on). Do not open a second probe on collection.
+                    # Do not open a second probe on collection of a finished standing receipt.
+                    # A still-active run uses the ordinary observation path, which can recover its owner.
                     args.collected_standing = {run["program"]: run["runId"] for run in receipts
-                                               if run.get("mode") == "summary" and run.get("hint") is None}
+                                               if run.get("mode") == "summary" and run.get("state") in TERMINAL}
                     args.refresh = False
                     snapshot = await build_now(args)
     except Exception as error:  # noqa: BLE001 — a valid machine request still has one explicit failure envelope

@@ -999,6 +999,20 @@ def test_wait_includes_a_cached_standing_accounts_probe(world, capsys, monkeypat
     assert ("Old standing account." in out) is (outcome != "ready")
 
 
+def test_timed_out_standing_wait_on_can_still_recover_an_active_owner(world, capsys, monkeypatch):
+    populated(world)
+    calls = []
+    receipt = {"runId": "run-1", "program": "program-uuid", "target": "AAAAAA", "mode": "summary",
+               "hint": None, "kind": "probe", "state": "gathering"}
+    monkeypatch.setattr(R, "find_run", lambda *a, **kw: receipt)
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds: pending)
+    monkeypatch.setattr(R, "observe", lambda *a, **kw: calls.append(kw) or S.summary_result("skipped"))
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--wait-on", "run-1", "--wait", "0"])
+    assert raised.value.code == 2 and "--wait-on run-1" in capsys.readouterr().out
+    assert len(calls) == 1 and "collected" not in calls[0]
+
+
 def _transcript(directory, *entries):
     path = directory / "manager.jsonl"
     path.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
