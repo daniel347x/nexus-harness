@@ -160,6 +160,34 @@ def spawn_owner(cache, run, *, popen=None):
     return process.pid, process_start(process.pid)
 
 
+def _caller_now():
+    """(runtime, session id) of the calling conversation: its runtime by nearest ancestor (oc_doorbell.nearest_runtime)
+    and that runtime's own id from its environment, the receipt's callerRuntime and callerSession; (None, None) at a
+    terminal. Never read from the question or a flag."""
+    from oc_doorbell import nearest_runtime
+    runtime = nearest_runtime(os.environ)
+    return runtime, os.environ.get("CC_CONTEXT_EXECUTION_ID" if runtime == "claude" else "OPENCODE_SESSION_ID") or None
+
+
+def _join(run, *, prompt_author=False, standalone=False):
+    """Record a caller joining an active run for its key (request): a session other than the starter is kept in
+    "joined" ({"session", "runtime", "promptAuthor"}, each once), so the briefs prepared after it name it as waiting
+    (oc_view_answer.waiting_seats); an ask by Dan (neither --prompt-author nor --standalone) sets "humanJoined", so the
+    answer is never stored as a prompt author's alone (_entry_after). True when the receipt changed."""
+    runtime, session = _caller_now()
+    author = bool(prompt_author)
+    changed = False
+    if not author and not standalone and run.get("promptAuthor") and not run.get("humanJoined"):
+        run["humanJoined"] = changed = True
+    starter = (run.get("callerSession") or None, bool(run.get("promptAuthor")))
+    joined = [row for row in run.get("joined") or [] if isinstance(row, dict)]
+    if (session or author) and (session, author) != starter and \
+            (session, author) not in {(row.get("session"), bool(row.get("promptAuthor"))) for row in joined}:
+        run["joined"] = [*joined, {"session": session, "runtime": runtime, "promptAuthor": author}]
+        changed = True
+    return changed
+
+
 def _failed_entry(cache, run, error, *, quota=False, now=None):
     now = time.time() if now is None else now
     entry = cache.load_entry(run["key"]) or {"program": run["program"], "hint": run.get("hint"), "mode": run["mode"]}
@@ -174,16 +202,19 @@ def _failed_entry(cache, run, error, *, quota=False, now=None):
 #   id=oc-view-run@request,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Claims or joins one local detached run per requested account and writer configuration; the gatherer (the research agent) is stored on the run and does not split that configuration; a no-Chinese request is stored on the run and never joins a build started without the rule; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work. A question is always a tool run (one asked without tool mode is refused, never a sealed build). A tool run (configuration {mode: tools, policy}) also carries its size's numbers, the answering agent, the helper agent, the check model and the combiner model outside the configuration, so none splits a key; a usable stored tool answer starts no build at all (no hourly probe or update, whatever changed) unless --refresh.,
+#   comment=Claims or joins one local detached run per requested account and writer configuration; the gatherer (the research agent) is stored on the run and does not split that configuration; a no-Chinese request is stored on the run and never joins a build started without the rule; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work. A question is always a tool run (one asked without tool mode is refused, never a sealed build). A tool run (configuration {mode: tools, policy}) also carries its size's numbers, the answering agent, the helper agent, the check model and the combiner model outside the configuration, so none splits a key; a usable stored tool answer starts no build at all (no hourly probe or update, whatever changed) unless --refresh. The caller (its runtime by nearest ancestor and that runtime's session id from its own environment) is the receipt's callerSession, a --prompt-author question also carries promptAuthor, and a caller joining an active question run is recorded on it (joined, humanJoined), so neither its wait nor its provenance is lost.,
 # ]
 def request(cache, *, key, configuration, row, hint=None, mode="summary", refresh=False, probe=None,
             json_mode=False, now=None, start=None, check_unknown=False, research_agent=None, thread=None,
             standalone=False, no_chinese=False, tools=None, answer_agent=None, helper_agent=None, check_model=None,
-            combiner_model=None):
+            combiner_model=None, prompt_author=False):
     """Only claims and small receipts here; expensive observation and admission belong to the owner.
     `thread` is a follow-up's selection (follow_up), carried on the receipt for the owner to attach;
     `standalone` (an agent's --standalone question) is carried for the stored entry and --wait-on;
-    `no_chinese` (the no-Chinese rule) is carried for the owner's gatherer and --wait-on.
+    `no_chinese` (the no-Chinese rule) is carried for the owner's gatherer and --wait-on;
+    `prompt_author` (--prompt-author) is carried as "promptAuthor" for the stored entry, the briefs and --wait-on.
+    The caller, from its own environment (_caller_now), is the receipt's callerRuntime and callerSession; a caller
+    joining an active run is recorded on it (_join), so its provenance and its wait are never lost.
 
     Tool mode (`tools`: the size's tool_numbers; mode "tools"): the run also carries "tools", "answerAgent",
     "helperAgent", "checkModel" and "combinerModel" (each as requested, None for its default), none of them in
@@ -198,6 +229,8 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
         active = _active(cache, key, configuration, no_chinese=no_chinese)
         if active:
             run = active[0]
+            if hint is not None and _join(run, prompt_author=prompt_author, standalone=standalone):
+                cache.save_run(run["runId"], run)
             if refresh:
                 if run.get("kind") != "full" or not run.get("regather"):
                     if run.get("state") == "launching":
@@ -257,14 +290,13 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
                "researchAgent": research_agent,
                "previousAt": ((entry or {}).get("account") or {}).get("at"),
                **({"thread": thread} if thread else {}), **({"standalone": True} if standalone else {}),
-               **({"noChinese": True} if no_chinese else {})}
+               **({"noChinese": True} if no_chinese else {}),
+               **({"promptAuthor": True} if prompt_author and hint is not None else {})}
         if tool:
             from oc_view_cache import tool_numbers
             run.update(mode="tools", tools=tools if isinstance(tools, dict) else tool_numbers(None), answerAgent=answer_agent,
                        helperAgent=helper_agent, checkModel=check_model, combinerModel=combiner_model)
-        from oc_doorbell import nearest_runtime
-        run["callerRuntime"] = nearest_runtime(os.environ)
-        run["callerSession"] = os.environ.get("CC_CONTEXT_EXECUTION_ID" if run["callerRuntime"] == "claude" else "OPENCODE_SESSION_ID")
+        run["callerRuntime"], run["callerSession"] = _caller_now()
         cache.save_run(identifier, run)
         try:
             pid, witness = (start or spawn_owner)(cache, run)
@@ -304,11 +336,16 @@ def _packet_metadata(cache):
 #   id=oc-view-run@follow_up,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The question combiner's entry point, run in the foreground before the key (every question is a tool question): the program's last ten stored questions (one per distinct words, never these same words) go to one sealed selector call (combine_questions) only when they changed since these words were last matched; it sees whole answers on its combiner model (default claude-opus-5-5:xhigh) while the ten questions and answers stay within THREAD_GUARD_TOKENS, and past it no call is made and the gatherer chooses from all ten (offer_thread writes them); the decision is kept per words (threads.json, words|tools) and follow_up_key turns it into the answer's key; a failed call answers the question on its own.,
+#   comment=The question combiner's entry point, run in the foreground before the key (every question is a tool question): the program's last ten stored questions (one per distinct words, never these same words; plus Dan's own newest three when a prompt author's questions pushed them out, and who asked each when an author's is among them or asks now) go to one sealed selector call (combine_questions) only when they changed since these words were last matched; it sees whole answers on its combiner model (default claude-opus-5-5:xhigh) while the ten questions and answers stay within THREAD_GUARD_TOKENS, and past it no call is made and the gatherer chooses from all ten (offer_thread writes them); the decision is kept per words (threads.json, words|tools) and follow_up_key turns it into the answer's key; a failed call answers the question on its own.,
 # ]
-def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_model=None):
+def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_model=None, prompt_author=False):
     """Which earlier questions this question follows up on: the tool decision, or None (no question, or no
     earlier question with a usable answer).
+
+    The candidates are earlier_questions' rows (the newest ten, plus Dan's own newest three when a prompt author's
+    questions pushed them out); an offered row only a prompt author asked carries "promptAuthor", and
+    `prompt_author` (--prompt-author) tells the combiner the new question is the author's. The decision stays per
+    words: the same words share it whoever asks them.
 
     The decision is kept per question's words with the candidates it saw (Cache.save_thread, key `words|tools`),
     so a re-ask, a --wait's second look or a --wait-on reuses it without a call until another question is
@@ -338,7 +375,8 @@ def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_mode
     offer = {"tools": True, "guardTokens": opus_tokens(sum(len(row["hint"]) + len(text)
                                                            for row, text in zip(candidates, answers))),
              "offered": [{"n": number, "key": row["key"], "question": row["hint"], "at": row["at"],
-                          "characters": len(text), "path": None}
+                          "characters": len(text), "path": None,
+                          **({"promptAuthor": True} if row.get("promptAuthor") else {})}
                          for number, (row, text) in enumerate(zip(candidates, answers), 1)], "block": None}
     if offer["guardTokens"] > THREAD_GUARD_TOKENS:
         # Too long for one combiner call: the gatherer chooses from all of them, under the same bar.
@@ -349,7 +387,8 @@ def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_mode
             from oc_view_summary import combiner_choice
             name, effort = combiner_choice(combiner_model)
             with writer_slot(cache.directory.parent):
-                chosen = set(combiner(hint, candidates, name, title=title, effort=effort) or [])
+                chosen = set(combiner(hint, candidates, name, title=title, effort=effort,
+                                      **({"author": True} if prompt_author else {})) or [])
         except Exception as error:
             return {"candidates": seen, "related": [], "error": (str(error) or type(error).__name__)[:300], "tools": True}
         related = [row for row in candidates if row["key"] in chosen]  # oldest first, candidates only
@@ -409,7 +448,8 @@ def offer_thread(cache, run):
             offered.append({**row, "path": None})
             continue
         text, path = entry["account"]["text"], folder / f"{row['n']:02d}.md"
-        path.write_text(_earlier_section(row["n"], row["question"], row["at"], text) + "\n", encoding="utf-8", newline="\n")
+        path.write_text(_earlier_section(row["n"], row["question"], row["at"], text, author=bool(row.get("promptAuthor")))
+                        + "\n", encoding="utf-8", newline="\n")
         offered.append({**row, "characters": len(text), "path": str(path)})
         rows.append({**offered[-1], "text": text})
     selected = set(thread.get("selected") or [])
@@ -432,17 +472,20 @@ def _same_words(entries, hint):
 #   id=oc-view-run@observe,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Serves the requested account or a labelled stand-in and response-time native messages before quota. A standing account labels a check or replacement and shows a short metadata delta when the hour holds changes; collecting its receipt does not start a second check. Every question is a tool question, keyed by follow_up's picks or bypass (standalone skips it), and a stored answer is not automatically rebuilt. Its fallback is an older answer to those words, then the standing account, never another question's answer. Stored build, investigator and thread provenance stay with the displayed account; the no-Chinese rule rides on every applicable run.,
+#   comment=Serves the requested account or a labelled stand-in and response-time native messages before quota. A standing account labels a check or replacement and shows a short metadata delta when the hour holds changes; collecting its receipt does not start a second check. Every question is a tool question, keyed by follow_up's picks or bypass (standalone skips it), and a stored answer is not automatically rebuilt. A --prompt-author question is an ordinary one in the same thread and key: the combiner is told who asks, the run is marked, and only Dan's own look at the same words makes its stored answer his. Its fallback is an older answer to those words, then the standing account, never another question's answer. Stored build, investigator and thread provenance stay with the displayed account; the no-Chinese rule rides on every applicable run.,
 # ]
 def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
             cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None,
             combiner=None, standalone=False, no_chinese=False, tools=None, answer_agent=None, helper_agent=None,
-            check_model=None, combiner_model=None, collected=None):
+            check_model=None, combiner_model=None, collected=None, prompt_author=False):
     """Foreground account observation. No gathering, research agent or account writer is called here; a
     question may make one small follow-up selector call (follow_up) when earlier questions changed.
     `mode` is the request, "summary" or "tools" (anything else reads as "summary"); it is recorded, never keyed.
     `standalone` (an agent's question, --standalone) makes no selector call and is stored apart from
-    Dan's thread: earlier_questions never offers it. `no_chinese` (--no-chinese), or a company-facing
+    Dan's thread: earlier_questions never offers it. `prompt_author` (--prompt-author) is an ordinary question in
+    the same thread and key, marked as the program's prompt author's: the combiner is told so, the run carries it
+    (request), and its look never claims an answer for Dan; Dan's own look at the same words does (Cache.touch
+    `human`). `no_chinese` (--no-chinese), or a company-facing
     program (oc_view_research.NO_CHINESE_PROGRAMS), puts the build under the no-Chinese rule, which every
     agent choice on the run (the gatherer; in tool mode the answering agent and the helpers) is checked against.
 
@@ -463,6 +506,8 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     now = time.time() if now is None else now
     hint = effective_hint(hint)
     standalone = bool(standalone) and hint is not None  # without a question the flag does nothing
+    prompt_author = bool(prompt_author) and hint is not None  # nor this one
+    authored = {"prompt_author": True} if prompt_author else {}
     cache = cache or Cache(canonical_program(row.handle))
     no_chinese = bool(no_chinese) or company_facing(cache.directory.name, row.handle)
     tool = bool(tools) or mode == "tools" or hint is not None  # a question is a tool question ([ap:UZA2ED] §4)
@@ -478,7 +523,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
             helper_agent = helper_agent_choice(helper_agent, no_chinese=True)
     if tool:
         thread = (follow_up(cache, hint, title=getattr(row, "title", None), now=now, combiner=combiner,
-                            combiner_model=combiner_model)
+                            combiner_model=combiner_model, **authored)
                   if hint is not None and not standalone else None)
         related = list((thread or {}).get("related") or [])
         key = follow_up_key(cache.directory.name, hint, thread, tools=True)
@@ -511,7 +556,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
         run = request(cache, key=key, configuration=configuration, row=_row_data(row, window), hint=hint, mode=mode,
                       refresh=refresh, probe=probe, json_mode=json_mode, now=now, start=start,
                       check_unknown=probe.get("changed") is None, research_agent=research_agent,
-                      thread=carried, standalone=standalone, no_chinese=no_chinese,
+                      thread=carried, standalone=standalone, no_chinese=no_chinese, **authored,
                       **({"tools": tools, "answer_agent": answer_agent, "helper_agent": helper_agent,
                           "check_model": check_model, "combiner_model": combiner_model} if tool else {}))
     # Start ordinary work first. Optional text notification is never its dependency.
@@ -579,6 +624,9 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
         notes.append(run["warning"])
     if run and run.get("error"):
         notes.append("The requested update failed; the displayed account, if any, retains its original provenance.")
+    if prompt_author and not _caller_now()[1]:
+        notes.append("--prompt-author: this session's id could not be read from its own environment, so the boom's "
+                     "agents are told only that the program's prompt author is waiting, not which session it is.")
     packet = _packet_metadata(cache)
     at = (account or {}).get("at")
     if account and isinstance((displayed or {}).get("thread"), dict):
@@ -596,7 +644,8 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
                          "freshness": "observed" if probe.get("changed") is not None else "unknown",
                          "pendingChanges": None if probe.get("changed") is None else bool(probe["changed"]),
                          "gatheringAt": packet.get("gatheredAt"), "gatheringAction": (run or {}).get("gatheringAction")})
-    cache.touch(displayed_key, now=now, claim=own and hint is not None and not standalone)
+    cache.touch(displayed_key, now=now, claim=own and hint is not None and not standalone,
+                human=own and hint is not None and not standalone and not prompt_author)
     return result
 
 
@@ -807,6 +856,12 @@ def _entry_after(run, previous, account, bundle, base=None):
         entry["standalone"] = True
     else:
         entry.pop("standalone", None)
+    # A prompt author's only while every ask was the author's: an answer Dan asked for or already holds is his.
+    if run.get("promptAuthor") and not run.get("humanJoined") and (
+            previous.get("promptAuthor") or not isinstance(previous.get("account"), dict)):
+        entry["promptAuthor"] = True
+    else:
+        entry.pop("promptAuthor", None)
     return entry
 
 
@@ -1423,7 +1478,8 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
         record = {"attached": [], "dropped": [], "missing": [], **material["threadRecord"], "related": material["chosen"]}
         record["dropped"] = [*(record.get("dropped") or []), *dropped]
         if thread.get("offered"):
-            record.update(offered=[{name: row.get(name) for name in ("n", "key", "question", "at", "characters")}
+            record.update(offered=[{**{name: row.get(name) for name in ("n", "key", "question", "at", "characters")},
+                                    **({"promptAuthor": True} if row.get("promptAuthor") else {})}
                                    for row in thread["offered"]],
                           selectedBy=thread.get("selectedBy"), selected=list(thread.get("selected") or []),
                           bypass=bool(thread.get("bypass")), earlier=list(rendered.get("earlier") or []))

@@ -272,6 +272,59 @@ def test_the_chained_ask_resumes_the_paused_agent_with_force_and_pauses_it_witho
                              "*Continue your task exactly where you stopped*")
 
 
+AUTHOR = "cc-aaaaaaaa-1111-2222-3333-444444444444"
+
+
+def test_the_waiting_prompt_author_is_named_never_to_be_asked_or_paused(tmp_path):
+    """K2 ([ap:IFKFO0] §5): the run's caller, a --prompt-author question's own session, is named in the brief and in
+    the chained-ask request, and asking every other agent stays open; a caller outside the program (a Manager) is not
+    within the agents' reach, so its brief is exactly as before."""
+    run = run_record(tmp_path, callerSession=AUTHOR, callerRuntime="claude", promptAuthor=True,
+                     row={"members": [{"id": "ses_worker"}], "conductors": [{"id": "cc-conductor"}]})
+    brief = answering.prepare_answer(run, PROMPT, clauses=clauses())["brief"]
+    paragraph = answering.waiting_paragraph(run)
+    assert paragraph and brief.index(paragraph) < brief.index("**Work.**")
+    assert paragraph.startswith(f"**Who is waiting on this answer.** `{AUTHOR}` (the program's prompt author) asked "
+                                "this question and is waiting on your answer. Never ask it (`oc.sh ask`), and never ask "
+                                "anyone, the Conductor included, to pause it or to ask it for you")
+    assert '"the Conductor first" included. Ask the program\'s other agents as usual.' in paragraph
+    assert "This question is the prompt author's" in paragraph and "Where this brief says Dan's question" in paragraph
+    assert (f"> {AUTHOR} asked this question and is waiting on its answer: if ‹id› is that session, decline, and never "
+            "pause it.") in brief
+    assert "Ask the Conductor first" in brief  # everyone else stays askable
+    plain = answering.prepare_answer(run_record(tmp_path / "plain"), PROMPT, clauses=clauses())["brief"]
+    manager = run_record(tmp_path / "plain", callerSession="cc-manager", callerRuntime="claude",
+                         row={"members": [{"id": "ses_worker"}]})
+    assert answering.waiting_seats(manager) == [] and answering.waiting_paragraph(manager) == ""
+    assert answering.prepare_answer(manager, PROMPT, clauses=clauses())["brief"] == plain
+    assert "Who is waiting" not in plain and "waiting on its answer" not in plain
+
+
+def test_a_program_session_that_asks_and_an_author_that_joins_are_both_waiting(tmp_path):
+    run = run_record(tmp_path, callerSession="ses_conductor", callerRuntime="opencode",
+                     row={"members": [{"id": "ses_conductor"}], "conductors": []},
+                     joined=[{"session": "cc-author", "runtime": "claude", "promptAuthor": True},
+                             {"session": "cc-manager", "runtime": "claude", "promptAuthor": False},
+                             {"session": "cc-author", "runtime": "claude", "promptAuthor": True}])
+    assert answering.waiting_seats(run) == [{"session": "ses_conductor", "promptAuthor": False},
+                                            {"session": "cc-author", "promptAuthor": True}]
+    paragraph = answering.waiting_paragraph(run)
+    assert ("`ses_conductor` (one of the program's own sessions); and `cc-author` (the program's prompt author) asked "
+            "this question and are waiting on your answer. Never ask them") in paragraph
+    assert "This question is the prompt author's" not in paragraph  # the asker is the Conductor, not the author
+    brief = answering.prepare_answer(run, PROMPT, clauses=clauses())["brief"]
+    assert ("> ses_conductor, cc-author asked this question and are waiting on its answer: if ‹id› is one of them, "
+            "decline") in brief
+    # An author whose session could not be read is named by its role; the request has no id to give.
+    unknown = run_record(tmp_path, promptAuthor=True)
+    assert answering.waiting_seats(unknown) == [{"session": None, "promptAuthor": True}]
+    assert "whose session id could not be read" in answering.waiting_paragraph(unknown)
+    assert "decline, and never pause it" not in answering.prepare_answer(unknown, PROMPT, clauses=clauses())["brief"]
+    # Dan joined the author's question: the author is still waiting, but the question is his now.
+    assert "This question is the prompt author's" not in answering.waiting_paragraph(
+        run_record(tmp_path, callerSession=AUTHOR, promptAuthor=True, humanJoined=True))
+
+
 def test_an_unreadable_clause_keeps_a_line_saying_so(tmp_path):
     read = asyncio.run(answering.read_clauses(FakeWF(unreadable={"[ap:70F9IK]"})))
     assert [handle for handle, _ in read] == list(answering.CLAUSES)

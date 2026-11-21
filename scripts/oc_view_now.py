@@ -1050,7 +1050,8 @@ async def build_now(args) -> NowSnapshot:
                                            helper_agent=getattr(args, "helper_agent", None),
                                            check_model=getattr(args, "check_model", None),
                                            combiner_model=getattr(args, "combiner_model", None),
-                                           **({"collected": args.collected_standing} if getattr(args, "collected_standing", None) else {}))
+                                           **({"collected": args.collected_standing} if getattr(args, "collected_standing", None) else {}),
+                                           **({"prompt_author": True} if getattr(args, "prompt_author", False) else {}))
     elif targets:
         from oc_view_summary import model_choice, summary_result
         model, effort = model_choice(getattr(args, "summary_model", None))

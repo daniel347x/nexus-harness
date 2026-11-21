@@ -41,8 +41,11 @@ SELECTION_TOKENS = 450_000
 CEILING_TOKENS = 700_000
 MAX_DELTAS = 3
 # A follow-up: the combiner sees the newest stored questions (one per distinct words) with their whole answers;
-# the related ones it picks are attached verbatim.
+# the related ones it picks are attached verbatim. Dan's own newest THREAD_HUMAN_RESERVE questions are offered too
+# when a prompt author's questions (--prompt-author) have pushed them out of that window, so a run of an author's
+# questions never hides his antecedent.
 THREAD_WINDOW = 10
+THREAD_HUMAN_RESERVE = 3
 # Tool mode (every question; --tools SIZE sets its size): the size is the direct budget D; the gatherer's selection aim is 0.8·D and the
 # answering agent's first message never exceeds the ceiling 1.5·D. The answering seat's context target is the
 # ceiling plus about 150K of working room (some 18 lookups), over its window. A cost knob, never part of a key.
@@ -143,23 +146,45 @@ def account_key(program_uuid, hint, thread=None, tools=False):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def earlier_questions(entries, hint, limit=THREAD_WINDOW):
+# @beacon[
+#   id=oc-view-cache@earlier_questions,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The follow-up combiner's candidates: the program's newest stored questions with a usable answer, one per distinct words (the newest answer, either mode), never these words or a standalone question, oldest first by (answered, key); the window is the newest ten, plus Dan's own newest three when a prompt author's questions pushed them out (legacy, unmarked history is Dan's, so it is unchanged); each row says whether only a prompt author asked those words (promptAuthor).,
+# ]
+def earlier_questions(entries, hint, limit=THREAD_WINDOW, reserve=THREAD_HUMAN_RESERVE):
     """The program's newest stored questions with a usable answer, oldest first, one per distinct words: the
     newest usable answer to them, whichever mode wrote it (an ordinary answer, a tool answer, the same words in
     another thread). Never this question's own words (the same words asked again are the same question, not an
     earlier one in its thread) and never a standalone question (an agent's `--standalone`, kept out of Dan's
-    thread); the limit counts distinct words."""
+    thread); the limit counts distinct words.
+
+    Each row's "promptAuthor" is True when only the program's prompt author asked those words (every usable entry
+    for them is marked `promptAuthor`); an unmarked entry, every entry from before the marker included, is Dan's.
+    Beside the newest `limit`, Dan's own newest `reserve` words are kept, so more than `limit` recent author
+    questions never crowd his antecedents out; with no author question the reserve is inside the window and the
+    rows are exactly the window. The order, (answered at, key), is deterministic, so the same entries always give
+    the same candidates (the follow-up decision kept per words depends on it)."""
     hint = effective_hint(hint)
-    newest = {}
+    newest, dans = {}, set()
     for key, entry in entries.items():
         words = effective_hint(entry.get("hint"))
         if not _usable(entry) or entry.get("standalone") or words in (None, hint):
             continue
+        if not entry.get("promptAuthor"):
+            dans.add(words)
         row = {"key": key, "hint": words, "at": _generation(entry), "entry": entry}
         if words not in newest or (row["at"], row["key"]) > (newest[words]["at"], newest[words]["key"]):
             newest[words] = row
     rows = sorted(newest.values(), key=lambda row: (row["at"], row["key"]))
-    return rows[-limit:] if limit else []
+    if not limit:
+        return []
+    for row in rows:
+        row["promptAuthor"] = row["hint"] not in dans
+    kept = {row["key"] for row in rows[-limit:]}
+    if reserve:
+        kept |= {row["key"] for row in [row for row in rows if not row["promptAuthor"]][-reserve:]}
+    return [row for row in rows if row["key"] in kept]
 
 
 def _number(value):
@@ -349,9 +374,11 @@ class Cache:
             threads[key] = {**decision, "at": now}
             _publish_json(self.directory / "threads.json", threads)
 
-    def touch(self, key=None, now=None, claim=False):
+    def touch(self, key=None, now=None, claim=False, human=False):
         """Record program/packet/display use, then offer one global idle sweep. `claim` (the same words
-        asked without --standalone) makes a standalone question's account an ordinary one in Dan's thread."""
+        asked without --standalone) makes a standalone question's account an ordinary one in Dan's thread;
+        `human` (the same words asked by Dan, neither --prompt-author nor --standalone) makes a prompt author's
+        answer his: an answer Dan holds is never the author's alone."""
         now = time.time() if now is None else now
         with self._storage():
             program = _json(self.directory / "program.json") or {}
@@ -364,6 +391,8 @@ class Cache:
                 entry = {**entry, "lastUseAt": now}
                 if claim:
                     entry.pop("standalone", None)
+                if human:
+                    entry.pop("promptAuthor", None)
                 _publish_json(self.account_path(key), entry)
         cache_sweep(self.root, self.scratch, now=now)
 

@@ -237,6 +237,60 @@ def test_the_bar_counts_no_shared_fact_and_reaches_the_combiner_and_the_gatherer
     assert S.COMBINER_BAR in S.elided_block([row]) and S.COMBINER_BAR in S.safety_net_lines([row])
 
 
+def test_who_asked_reaches_the_combiner_only_when_a_prompt_author_is_involved():
+    """K2 ([ap:IFKFO0] §2, §5): a history of Dan's alone gets the combiner prompt it always had; with a prompt author's
+    question among the candidates, or asking now, every question says who asked it and the askers' rule follows the
+    bar, so Dan's bare follow-up prefers his own antecedent while a clearly relevant author question stays selectable."""
+    dans = {"key": "k1", "hint": "What happened in leg 2?", "at": 1.8e9, "entry": stored("x", 0, "Leg 2 failed."),
+            "promptAuthor": False}
+    authors = {"key": "k2", "hint": "For the Leg 5 prompt: which tests cover the lock?", "at": 1.8e9 + 60,
+               "entry": {**stored("y", 0, "Two tests."), "promptAuthor": True}, "promptAuthor": True}
+    prompts = []
+
+    def write(system, prompt, model, effort, limit):
+        prompts.append(prompt)
+        return {"text": '{"related": [1]}'}
+    legacy = {name: value for name, value in dans.items() if name != "promptAuthor"}  # a row from before the marker
+    S.combine_questions("Following up on that, why?", [legacy], "m", write=write)
+    S.combine_questions("Following up on that, why?", [dans], "m", write=write)
+    assert prompts[0] == prompts[1] and prompts[0].startswith("Dan asks questions about one program.")
+    assert "asked by" not in prompts[0] and S.COMBINER_ASKERS not in prompts[0]
+    assert S.combine_questions("Following up on that, why?", [dans, authors], "m", write=write) == ["k1"]
+    mixed = prompts[-1]
+    assert mixed.startswith("Dan, and the program's prompt author, ask questions about one program.")
+    assert mixed.index(S.COMBINER_BAR) < mixed.index(S.COMBINER_ASKERS) < mixed.index("### Earlier question 1")
+    assert "· asked by Dan\nQuestion: " + json.dumps("What happened in leg 2?") in mixed
+    assert "· asked by the program's prompt author\nQuestion: " + json.dumps(authors["hint"]) in mixed
+    assert "### New question · asked by Dan\n" + json.dumps("Following up on that, why?") in mixed
+    rule = " ".join(S.COMBINER_ASKERS.split())
+    assert "it means Dan's most recent question it fits, not a prompt author's question asked in between" in rule
+    assert "A question that clearly follows up on an author's question selects it, whoever asks" in rule
+    # The author asks now, with only Dan's questions to offer: the new question is marked, and his are too.
+    S.combine_questions("For the Leg 6 prompt: what is still owed?", [dans], "m", write=write, author=True)
+    assert "### New question · asked by the program's prompt author\n" in prompts[-1]
+    assert "· asked by Dan\nQuestion: " in prompts[-1] and S.COMBINER_ASKERS in prompts[-1]
+
+
+def test_the_gatherer_and_the_answering_agent_see_who_asked_each_earlier_question():
+    row = offered_row(1, "What happened in leg 2?", "Leg 2 failed.", "/x/earlier/01.md")
+    author = {**offered_row(2, "For the Leg 5 prompt: which tests?", "Two tests.", "/x/earlier/02.md"),
+              "promptAuthor": True}
+    for block in (S.elided_block([row]), S.safety_net_lines([row])):
+        assert S.COMBINER_ASKERS not in block and "asked by" not in block  # Dan's alone: as before
+    for block in (S.elided_block([row, author]), S.safety_net_lines([row, author])):
+        assert S.COMBINER_ASKERS in block and block.count("asked by the program's prompt author") == 1
+        assert block.index(S.COMBINER_BAR) < block.index(S.COMBINER_ASKERS)
+    entries = {"k1": stored("What happened in leg 2?", 1.8e9, "Leg 2 failed."),
+               "k2": {**stored("For the Leg 5 prompt: which tests?", 1.8e9 + 60, "Two tests."), "promptAuthor": True}}
+    plain = S.thread_block(entries, ["k1"])["text"]
+    assert S.THREAD_ASKERS not in plain and "asked by" not in plain
+    both = S.thread_block(entries, ["k1", "k2"])
+    assert both["text"].startswith(S.THREAD_HEAD + "\n\n" + S.THREAD_ASKERS + "\n\n### Earlier question 1")
+    assert both["text"].count("· asked by the program's prompt author") == 1
+    assert both["attached"] == [{"key": "k1", "hint": "What happened in leg 2?", "at": 1.8e9},
+                                {"key": "k2", "hint": "For the Leg 5 prompt: which tests?", "at": 1.8e9 + 60}]
+
+
 def three_big_answers():
     big = lambda tag: f"{tag} " + "z" * 50_000  # about 23K estimated tokens each
     return big, {"k1": stored("First?", 1.8e9, big("ONE")), "k2": stored("Second? é", 1.8e9 + 60, big("TWO")),

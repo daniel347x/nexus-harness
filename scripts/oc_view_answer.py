@@ -159,16 +159,79 @@ def _quoted(target: str) -> str:
     return f'"{target}"' if _HANDLE.fullmatch(target) else shlex.quote(target)
 
 
-def chained_ask_request(role: str, *, launcher: str, target: str) -> str:
+def waiting_seats(run: dict) -> list[dict]:
+    """The sessions waiting on this run's answer that the boom's agents could otherwise ask, or have paused: the run's
+    caller (callerSession, from its own environment) and every caller that joined it (oc_view_run._join), each when
+    it is the program's prompt author (--prompt-author) or one of the program's own sessions (the request row's
+    members and Conductors). [{"session", "promptAuthor"}], the caller first, each once; a prompt author whose
+    session could not be read is {"session": None, "promptAuthor": True}. A caller outside the program (a Manager,
+    the App, a terminal) is not within the agents' reach, so it is not named and their briefs are as they were."""
+    row = run.get("row") if isinstance(run.get("row"), dict) else {}
+    program = {str(member.get("id")) for name in ("members", "conductors") for member in row.get(name) or []
+               if isinstance(member, dict) and member.get("id")}
+    callers = [{"session": run.get("callerSession"), "promptAuthor": bool(run.get("promptAuthor"))},
+               *(caller for caller in run.get("joined") or [] if isinstance(caller, dict))]
+    seats, seen = [], {}
+    for caller in callers:
+        session, author = str(caller.get("session") or "") or None, bool(caller.get("promptAuthor"))
+        if not (author or (session and session in program)):
+            continue
+        if session in seen:
+            seen[session]["promptAuthor"] = seen[session]["promptAuthor"] or author
+            continue
+        seen[session] = {"session": session, "promptAuthor": author}
+        seats.append(seen[session])
+    return seats
+
+
+def _seat_name(seat: dict) -> str:
+    if not seat["session"]:
+        return ("the program's prompt author, whose session id could not be read (never ask, or have paused, a session "
+                "you take to be this program's prompt author)")
+    kind = "the program's prompt author" if seat["promptAuthor"] else "one of the program's own sessions"
+    return f"`{seat['session']}` ({kind})"
+
+
+def waiting_paragraph(run: dict) -> str:
+    """K2's paragraph for the gatherer's and the answering agent's briefs, "" when no one is waiting within reach
+    (waiting_seats): who asked and is waiting, never to be asked or paused, and asking every other agent still open. A
+    question the program's prompt author asked (and Dan did not join) adds what that author is and does with the answer.
+    Prompt-only: nothing in `oc.sh ask` or `oc.sh steer` refuses a boom seat's ask or a Conductor's pause of it."""
+    seats = waiting_seats(run)
+    if not seats:
+        return ""
+    names = [_seat_name(seat) for seat in seats]
+    who = names[0] if len(names) == 1 else "; ".join(names[:-1]) + "; and " + names[-1]
+    one = len(seats) == 1
+    text = (f"**Who is waiting on this answer.** {who} asked this question and {'is' if one else 'are'} waiting on "
+            f"your answer. Never ask {'it' if one else 'them'} (`oc.sh ask`), and never ask anyone, the Conductor "
+            f"included, to pause {'it' if one else 'them'} or to ask {'it' if one else 'them'} for you: no chained ask "
+            f"names {'it' if one else 'them'}. This holds over every line about asking here, \"the Conductor first\" "
+            "included. Ask the program's other agents as usual.")
+    if run.get("promptAuthor") and not run.get("humanJoined"):
+        text += (" This question is the prompt author's: it writes the complete prompt for the program's next worker "
+                 "from your answer. Where this brief says Dan's question, it means this one; answer it as fully as you "
+                 "would answer Dan, since it stays in the program's question history beside his.")
+    return text
+
+
+def chained_ask_request(role: str, *, launcher: str, target: str, waiting=()) -> str:
     """Appendix C.2 of the specification: a boom agent's request that the Conductor pause a running agent, ask it and
     resume it, in its own foreground; `role` is "gatherer" or "answering agent". ‹id›, its row and title, why it is
     best placed and the question are the asking agent's to fill in. The resume steer carries --force, which C.2's
-    text lacks: after the pause and the ask the agent is idle, and a steer to an idle worker is refused without it."""
+    text lacks: after the pause and the ask the agent is idle, and a steer to an idle worker is refused without it.
+    `waiting` (the session ids waiting_seats names) adds one line telling the Conductor to decline a pause of any of
+    them, a second guard beside the brief's own."""
     program = _quoted(target)
+    held = [str(session) for session in waiting if session]
+    many = len(held) > 1
+    guard = (f"> {', '.join(held)} asked this question and {'are' if many else 'is'} waiting on its answer: if ‹id› is "
+             f"{'one of them' if many else 'that session'}, decline, and never pause it.")
     return "\n".join([
         f"> I am the boom's {role} for Dan's question about this program; I only read. I would like to ask ‹id› (‹its "
         "row and title›), which is running, the question below, because ‹why it is best placed›. Is it all right to "
         "pause it and ask? You decide.",
+        *([">", guard] if held else []),
         ">",
         f"> If yes, in your foreground: pause it with `bash {launcher} steer {program} --sid ‹id› --rules --file -` "
         "saying *Pause: finish the tool call in hand, then end your turn with one line saying where you stopped; a "
@@ -187,7 +250,7 @@ def chained_ask_request(role: str, *, launcher: str, target: str) -> str:
 #   id=oc-view-answer@prepare_answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The answering agent's brief and first-message attachment (spec Appendix A): its material named by route (the whole packet, or the gatherer's selection with the packet's path for rg -n), the work and the never lines, Dan's words on asking with the exact ask line (--when-idle 300 --check-answer and the run's --check-model), the web line by the no-Chinese rule, what Dan reads with the sealed writer's SYSTEM and FOCUS_SYSTEM pasted verbatim from oc_view_summary at build time, and the chained-ask request; the attachment is the brief, the three clauses read live, then # The material and build_prompt's output, the question last; the brief and attachment are also written to the run's scratch.,
+#   comment=The answering agent's brief and first-message attachment (spec Appendix A): its material named by route (the whole packet, or the gatherer's selection with the packet's path for rg -n), who is waiting on the answer (waiting_paragraph: the asking prompt author or program session, never to be asked or paused; also in the chained-ask request), the work and the never lines, Dan's words on asking with the exact ask line (--when-idle 300 --check-answer and the run's --check-model), the web line by the no-Chinese rule, what Dan reads with the sealed writer's SYSTEM and FOCUS_SYSTEM pasted verbatim from oc_view_summary at build time, and the chained-ask request; the attachment is the brief, the three clauses read live, then # The material and build_prompt's output, the question last; the brief and attachment are also written to the run's scratch.,
 # ]
 def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     """→ {"brief", "attachment", "paths"}. `prompt` is build_prompt's output for this build (the question last);
@@ -226,10 +289,12 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     if gathered and run.get("packetPath"):
         material += (f" The whole packet is at {run['packetPath']}; search it with `rg -n` before reaching for "
                      "Workflowy.")
+    waiting = waiting_paragraph(run)
     brief = "\n\n".join([
         f"You are a QUICK WORKER answering one question about one program for the boom, with tools. Program: {title} "
         f"({target}). Run {run.get('runId')}. This is a question, not a task: research, then answer in chat.",
         material,
+        *([waiting] if waiting else []),
         "**Work.** Start from what you hold and what the gatherer found. Look something up only when the answer turns "
         "on it: a record the material cites, a term it does not define, what the code does now, what a session said. "
         "Stop when the next lookup would not change the answer.\n"
@@ -268,7 +333,8 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
         "directly, as their last paragraph says.\n\n" + SYSTEM + FOCUS_SYSTEM,
         f"**A running agent, through its Conductor.** Ask the Conductor (`bash {launcher} ask {_quoted(target)} "
         f"{ask_flags}`, the request in the heredoc) with this request, the ‹…› filled in:\n\n"
-        + chained_ask_request("answering agent", launcher=launcher, target=target)])
+        + chained_ask_request("answering agent", launcher=launcher, target=target,
+                              waiting=[seat["session"] for seat in waiting_seats(run)])])
     guidance = "\n\n".join(["## Tool guidance: three worker clauses, verbatim", CLAUSES_LINE,
                             *(f"### {handle}\n\n{text}" for handle, text in clauses)])
     attachment = "\n\n".join([brief, guidance, "# The material", prompt])

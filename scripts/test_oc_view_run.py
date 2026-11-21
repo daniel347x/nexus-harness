@@ -891,6 +891,200 @@ def test_the_same_words_asked_without_standalone_claim_the_account_for_dans_thre
     assert [row["key"] for row in C.earlier_questions(cache.entries(), "Another question?")] == [key]
 
 
+AUTHOR_SID = "cc-aaaaaaaa-1111-2222-3333-444444444444"
+
+
+def as_caller(monkeypatch, runtime, session):
+    """The calling conversation as request reads it (oc_doorbell.nearest_runtime, then that runtime's own variable)."""
+    import oc_doorbell
+    monkeypatch.setattr(oc_doorbell, "nearest_runtime", lambda env, pid=None: runtime)
+    for name in ("CC_CONTEXT_EXECUTION_ID", "OPENCODE_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    if session:
+        monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID" if runtime == "claude" else "OPENCODE_SESSION_ID", session)
+
+
+class Seen:
+    """A ToolBuild whose gatherer and answering agent keep the whole run each was handed."""
+
+    def __init__(self, build):
+        self.build, self.runs = build, []
+        original = build.research
+
+        async def research(run, packet, **kw):
+            self.runs.append(copy.deepcopy(run))
+            return await original(run, packet, **kw)
+        build.research = research
+
+
+@pytest.mark.parametrize("runtime, session", [("claude", AUTHOR_SID), ("opencode", "ses_author")])
+def test_a_prompt_author_question_is_an_ordinary_one_marked_on_its_receipt_its_briefs_and_its_entry(
+        tools_env, monkeypatch, runtime, session):
+    """K2 ([ap:IFKFO0] §2, §5): the author's question takes the ordinary key in the same thread (no --standalone);
+    the caller comes from its own environment on either runtime; both agents' runs name it as waiting; the entry is
+    marked; a later question of Dan's sees it marked; Dan asking the same words makes it his."""
+    from oc_view_answer import waiting_paragraph
+    cache = tools_env.cache
+    as_caller(monkeypatch, runtime, session)
+    seed(cache)
+    dans, _ = seed(cache, hint="What happened in leg 2?", at=9000)
+    told = []
+    hint = "For Leg 5's prompt: which rulings since [ap:LEG004] still bind?"
+    observed = tool_observe(cache, hint, combiner=lambda h, rows, model, **kw: told.append(kw) or [], prompt_author=True)
+    run = observed["update"]
+    assert told == [{"title": "Meaningful program", "effort": "xhigh", "author": True}]
+    assert run["promptAuthor"] is True and (run["callerRuntime"], run["callerSession"]) == (runtime, session)
+    assert run["key"] == C.account_key(PROGRAM, hint, tools=True) and "standalone" not in run
+    assert not any("could not be read" in note for note in observed["notes"])
+    seen = Seen(ToolBuild(tool_packet(500), handoff_render(())))
+    assert seen.build.owner(cache, run)["state"] == "ready"
+    for handed in (seen.runs[0], seen.build.answer_runs[0]):  # the gatherer's run, then the answering agent's
+        assert f"`{session}` (the program's prompt author) asked this question" in waiting_paragraph(handed)
+    entry = cache.load_entry(run["key"])
+    assert entry["promptAuthor"] is True and "standalone" not in entry
+    # Dan's next question: the author's is offered beside his own, marked, and the combiner is told he asks.
+    as_caller(monkeypatch, "claude", "cc-manager")
+    later = []
+    tool_observe(cache, "Following up on that: why?", now=11001,
+                 combiner=lambda h, rows, model, **kw: later.append(([(r["key"], r["promptAuthor"]) for r in rows], kw)) or [])
+    assert later == [([(dans, False), (run["key"], True)], {"title": "Meaningful program", "effort": "xhigh"})]
+    # The author's own second look keeps it the author's; Dan asking the very same words makes it his.
+    as_caller(monkeypatch, runtime, session)
+    assert tool_observe(cache, hint, now=11002, prompt_author=True)["cache"]["focusMatched"]
+    assert cache.load_entry(run["key"])["promptAuthor"] is True
+    as_caller(monkeypatch, "claude", "cc-manager")
+    assert tool_observe(cache, hint, now=11003)["cache"]["focusMatched"]
+    assert "promptAuthor" not in cache.load_entry(run["key"])
+
+
+def test_an_author_whose_session_cannot_be_read_still_asks_with_a_note(tools_env, monkeypatch):
+    cache = tools_env.cache
+    as_caller(monkeypatch, None, None)  # a terminal: no runtime, no session id
+    observed = tool_observe(cache, "For Leg 3's prompt: what is owed?", prompt_author=True)
+    assert observed["update"]["promptAuthor"] is True and observed["update"]["callerSession"] is None
+    assert any("--prompt-author: this session's id could not be read" in note for note in observed["notes"])
+
+
+def test_a_caller_joining_a_build_keeps_its_wait_and_its_provenance(tools_env, monkeypatch):
+    """Receipt reuse across origins: Dan joining an author's build makes the answer his; an author joining Dan's build
+    is named as waiting (once, however often it polls) and leaves the question his."""
+    from oc_view_answer import waiting_paragraph, waiting_seats
+    cache = tools_env.cache
+    as_caller(monkeypatch, "claude", AUTHOR_SID)
+    authors = tool_observe(cache, "Which tests cover the lock?", prompt_author=True)["update"]
+    as_caller(monkeypatch, None, None)  # Dan, from the App or a terminal
+    joined = tool_observe(cache, "Which tests cover the lock?", now=10001)["update"]
+    assert joined["runId"] == authors["runId"] and joined["humanJoined"] is True and "joined" not in joined
+    ToolBuild(tool_packet(500), handoff_render(())).owner(cache, joined)
+    assert "promptAuthor" not in cache.load_entry(authors["key"])
+    as_caller(monkeypatch, "claude", "cc-manager")
+    dans = tool_observe(cache, "What is still owed?", now=11001)["update"]
+    as_caller(monkeypatch, "claude", AUTHOR_SID)
+    for now in (11002, 11003):  # the author joins, then polls
+        polled = tool_observe(cache, "What is still owed?", now=now, prompt_author=True)["update"]
+    assert polled["runId"] == dans["runId"] and "humanJoined" not in polled
+    assert polled["joined"] == [{"session": AUTHOR_SID, "runtime": "claude", "promptAuthor": True}]
+    assert waiting_seats(polled) == [{"session": AUTHOR_SID, "promptAuthor": True}]  # the Manager is outside it
+    build = ToolBuild(tool_packet(500), handoff_render(()))
+    assert build.owner(cache, polled)["state"] == "ready"
+    assert f"`{AUTHOR_SID}` (the program's prompt author)" in waiting_paragraph(build.answer_runs[0])
+    assert "This question is the prompt author's" not in waiting_paragraph(build.answer_runs[0])
+    assert "promptAuthor" not in cache.load_entry(dans["key"])
+
+
+def test_more_than_ten_author_questions_never_crowd_out_dans_antecedent_and_the_decision_is_kept(cache, monkeypatch):
+    """K2's mitigation, measured: twelve recent author questions after Dan's would fill the newest-ten window alone; his
+    question is still offered, marked as his, the real combiner prompt says who asked each, and the decision is kept."""
+    seed(cache)
+    dans, _ = seed(cache, hint="Why did the audit fail?", at=8000)
+    authors = [seed_tool(cache, hint=f"For Leg {n}'s prompt: what binds?", at=9000 + n, promptAuthor=True)[0]
+               for n in range(12)]
+    offered = []
+
+    def combiner(hint, candidates, model, **kw):
+        offered.append([(row["key"], row["promptAuthor"]) for row in candidates])
+        return [dans]
+    words = "Following up on that: who fixed the lock?"
+    thread = tool_follow_up(cache, words, combiner=combiner)
+    assert offered == [[(dans, False)] + [(key, True) for key in authors[2:]]]
+    assert thread["selected"] == [dans] and [row["n"] for row in thread["offered"]] == list(range(1, 12))
+    assert [row.get("promptAuthor", False) for row in thread["offered"]] == [False] + [True] * 10
+    assert tool_follow_up(cache, words, combiner=lambda *a, **k: pytest.fail("decision kept"), now=10001)["selected"] == [dans]
+    prompts = []
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda system, prompt, model, effort, limit:
+                                                              prompts.append(prompt) or {"text": '{"related": [1]}'}))
+    assert R.follow_up(cache, "And who reviewed that fix?", now=10002)["selected"] == [dans]
+    assert "· asked by Dan\nQuestion: " + json.dumps("Why did the audit fail?") in prompts[0]
+    assert prompts[0].count("· asked by the program's prompt author\n") == 10 and S.COMBINER_ASKERS in prompts[0]
+
+
+def test_a_prompt_authors_answer_stays_the_authors_only_while_every_ask_was():
+    run = {"runId": "r", "program": PROGRAM, "kind": "full", "hint": "Q", "mode": "tools",
+           "configuration": CONFIG, "promptAuthor": True}
+    assert R._entry_after(run, None, account(), {})["promptAuthor"] is True
+    assert R._entry_after(run, {"account": account(), "promptAuthor": True}, account(), {})["promptAuthor"] is True
+    assert "promptAuthor" not in R._entry_after(run, {"account": account()}, account(), {})  # Dan's answer stays his
+    assert "promptAuthor" not in R._entry_after({**run, "humanJoined": True}, None, account(), {})
+    assert "promptAuthor" not in R._entry_after({**run, "promptAuthor": False},
+                                                {"account": account(), "promptAuthor": True}, account(), {})
+
+
+def _jq():
+    found = shutil.which("jq") or str(Path.home() / ".local/bin/jq")
+    if not Path(found).is_file():
+        pytest.skip("jq is not installed here")
+    return found
+
+
+def test_the_published_answer_is_copied_byte_for_byte_from_the_entry_its_run_wrote(tools_env, tmp_path, monkeypatch):
+    """The stable capture ([ap:6F1AJP] early report), run as written against a temporary history: the run id from the
+    JSON look, a pure wait, then the entry whose account.runId is that run, through jq -j. Its bytes are the published
+    answer exactly; the JSON summary.text is not (a fallback label while it builds, the live messages after it)."""
+    jq = _jq()
+    home = tmp_path / "home"
+    cache = C.Cache(PROGRAM, root=home / ".local/state/opencode-companion/view-summaries/v2", scratch=tmp_path / "scr")
+    seed(cache)  # a standing account: the fallback on show while the answer builds
+    answer = "THE ANSWER · café — ✅\n\n*assistant message final*\nTrailing spaces stay   \n\n"
+    live = {"text": "## Last hour\nA live message.", "messages": []}
+
+    def look(now, **kw):
+        observed = R.observe(row(), window(), model=CONFIG["model"], effort="high", hint="For Leg 5: what binds?",
+                             cache=cache, now=now, json_mode=True, live_reader=lambda *a, **k: live,
+                             start=lambda *a: (os.getpid(), R.process_start(os.getpid())), combiner=lambda *a, **k: [],
+                             tools=TOOLS, prompt_author=True)
+        path = tmp_path / f"ask-{now}.json"
+        path.write_text(json.dumps({"entries": [{"detail": {"summary": S.summary_wire(observed)}}]}), encoding="utf-8")
+        return observed, path
+
+    def shell(script):
+        done = subprocess.run(["bash", "-c", script], capture_output=True, env={**os.environ, "HOME": str(home)},
+                              timeout=60, check=False)
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+    pick = (f"{jq} -r '.entries[].detail.summary // empty | if .cache.focusMatched then .build.runId "
+            "else .update.runId end' ")
+    first, asked = look(10000)
+    run_id = first["update"]["runId"]
+    assert not first["cache"]["focusMatched"] and first["text"].startswith("Showing the standing account")
+    assert shell(pick + str(asked)).decode().strip() == run_id  # update.runId while the fallback is on show
+    build = ToolBuild(tool_packet(500), handoff_render(()), answer_text=answer)
+    assert build.owner(cache, first["update"])["state"] == "ready"
+    state = shell(f"{jq} -r .state ~/.local/state/opencode-companion/view-summaries/v2/*/runs/{run_id}/run.json")
+    assert state.decode().strip() == "ready"
+    out = tmp_path / "answer.md"
+    shell(f"E=$({jq} -r --arg run {run_id} 'select(.account.runId == $run and .mode == \"tools\") | input_filename' "
+          "~/.local/state/opencode-companion/view-summaries/v2/*/accounts/*/entry.json) && "
+          f"{jq} -j '.account.text' \"$E\" > {out}")
+    assert out.read_bytes() == answer.encode("utf-8")
+    meta = json.loads(shell(f"{jq} '{{runId: .account.runId, program, question: .hint, promptAuthor: (.promptAuthor // false)}}' "
+                            f"{cache.account_path(first['update']['key'])}"))
+    assert meta == {"runId": run_id, "program": PROGRAM, "question": "For Leg 5: what binds?", "promptAuthor": True}
+    # The second look is a hit: build.runId names the same run, and summary.text carries the live messages after it.
+    second, again = look(11001)
+    assert second["cache"]["focusMatched"] and shell(pick + str(again)).decode().strip() == run_id
+    assert second["text"] == answer + "\n\n" + live["text"] != answer
+
+
 def tool_follow_up(cache, hint, *, combiner=None, now=10000, combiner_model=None):
     return R.follow_up(cache, hint, title="Meaningful program", now=now, combiner=combiner,
                        combiner_model=combiner_model)

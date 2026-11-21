@@ -58,7 +58,11 @@ Usage:
                                                 #   rebuilt on its own (--refresh asks again)
     oc.sh view "[ap:PROG]" -v --standalone --hint-file - --wait 540   # an agent's question, kept out of Dan's
                                                 #   follow-up thread: no selector call, never an earlier question
+    oc.sh view --json -v "[ap:PROG]" --prompt-author --hint-file -   # the program's prompt author asks: an
+                                                #   ordinary question in its history, marked as the author's; its own
+                                                #   session is named to the boom's agents, who never ask or pause it
     oc.sh view --wait-on RUN --wait 540         # keep waiting on that build, then show its account
+    oc.sh view --wait-on RUN --no-summary --wait 3000   # only wait on it: exit 0 done, 4 failed, 2 still building
     oc.sh view "[ap:PROG]" -v --refresh           # deliberate detached full-source rebuild; old account now
                                                  #   gatherer over the budget: --research-agent AGENT, else OC_VIEW_RESEARCH_AGENT,
                                                  #   else quick-grok47sub-high (Grok 4.7); an unknown name warns and uses the default
@@ -134,10 +138,13 @@ gatherer, in both modes, reads the packet file (the program's own records, its e
 frame inline, then the references block (what the StageConfiguration and the DECISIONs name; never the standing
 writer's) and the packet's table of contents (whole in packet-toc.md); at or under D a packet of at most 264,000
 characters is inline too. A question with several programs, or none, is refused; with no question, -v shows every program's standing account. A question
-first passes one small sealed call that picks, from the program's last 10 stored questions, those it follows up on,
-reading their whole answers (past 80K tokens across those ten no call is made: the gatherer picks from all of them);
-they are attached verbatim with their answers and join its cache key; a --standalone
-question skips that call and is never offered to it. Its answer has its own key (the question plus the "tools"
+first passes one small sealed call that picks, from the program's last 10 stored questions (and Dan's own newest
+three, should a prompt author's questions have pushed them out of those ten), those it follows up on, reading their
+whole answers (past 80K tokens across them no call is made: the gatherer picks from all of them); they are attached
+verbatim with their answers and join its cache key; a --standalone question skips that call and is never offered to
+it. A --prompt-author question is an ordinary one, kept in the same history and marked as the author's: the selector
+sees who asked each question, so Dan's own "following up on that" attaches his own question, and the gatherer and
+the answering agent are told the asking session is waiting (never ask it, never have it paused). Its answer has its own key (the question plus the "tools"
 marker), is shown at once when stored and never rebuilt on its own; --refresh asks again. Questions unused for 7 days
 are swept, so a follow-up sees only that week's. The agents and models: --research-agent, --answer-agent,
 --helper-agent, --combiner-model, --check-model, each beating its OC_VIEW_* twin. A boom seat itself (the answering
@@ -1759,7 +1766,7 @@ def _sealed_model(ap, value, twin, parse, default):
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Routes existing selectors plus the one verbose boom, look or ask. With no question -v is the sealed standing account (--summary-model); --wait includes its freshness check or eligible replacement even with a cache hit. A nonblank question on the verbose path is always a tool question; --tools SIZE sets its size, and one hint normalization serves --hint and --hint-file. A question needs exactly one named program and cannot use --summary-model; --no-summary wins, and a boom seat can only look with --no-summary. --wait-on preserves the receipt's program, question, standalone flag, no-Chinese rule, size and tool overrides without resending. Help distinguishes proven Manager text pending from other callers and JSON; --find routes to program search.,
+#   comment=Routes existing selectors plus the one verbose boom, look or ask. With no question -v is the sealed standing account (--summary-model); --wait includes its freshness check or eligible replacement even with a cache hit. A nonblank question on the verbose path is always a tool question; --tools SIZE sets its size, and one hint normalization serves --hint and --hint-file. A question needs exactly one named program and cannot use --summary-model; --no-summary wins, and a boom seat can only look with --no-summary. --standalone keeps an agent's question out of Dan's thread; --prompt-author marks the program's prompt author's question, an ordinary one in the same history, and names its asking session to the boom's agents as waiting. --wait-on preserves the receipt's program, question, standalone and prompt-author flags, no-Chinese rule, size and tool overrides without resending. Help distinguishes proven Manager text pending from other callers and JSON; --find routes to program search.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route classic selectors, standing accounts and tool questions, with optional waiting."""
@@ -1860,6 +1867,12 @@ def main(argv: list[str] | None = None) -> None:
                        help="the same question from a UTF-8 file, or - for stdin (agents: a quoted heredoc); every form drops CR line endings and trailing newlines, so the same words make one key")
     ap.add_argument("--standalone", action="store_true",
                     help="agents: a question outside Dan's follow-up thread: no follow-up selector call, the plain question's key, and never offered to a later follow-up as an earlier question; no effect without a question")
+    ap.add_argument("--prompt-author", action="store_true",
+                    help="the program's prompt author asks (BOOM-FED AUTHOR): an ordinary question, persisted in the "
+                         "program's question history and marked as the author's, so the follow-up selector tells it "
+                         "from Dan's; the asking session (read from its own environment, never a flag) is named to "
+                         "the gatherer and the answering agent as waiting on the answer: they never ask it or ask "
+                         "anyone to pause it; no effect without a question")
     ap.add_argument("--running", action="store_true", help="server-wide one-line-per-session active inventory; identified Manager conversations omitted; no histories or modal")
     ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification; with --records it is NOT entered (the cache-only records read replaces its live enrichment)")
     ap.add_argument("--records", action="store_true",
@@ -1934,6 +1947,7 @@ def main(argv: list[str] | None = None) -> None:
         args.program = list(dict.fromkeys(run["target"] for run in runs))
         args.hint, args.verbose = runs[0].get("hint"), True
         args.standalone = bool(runs[0].get("standalone"))  # the receipt's, so the second look keeps its key
+        args.prompt_author = bool(runs[0].get("promptAuthor"))  # and its asker, so the second look claims nothing
         args.no_chinese = args.no_chinese or any(run.get("noChinese") for run in runs)  # and its rule
         # A tool build's receipt keeps its size and every override, so the second look keeps its key and choices.
         args.tools = runs[0]["tools"] if isinstance(runs[0].get("tools"), dict) else None
@@ -1980,7 +1994,8 @@ def main(argv: list[str] | None = None) -> None:
                                          ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
                                           ("--research-agent", args.research_agent), ("--no-chinese", args.no_chinese),
                                           ("--hint-file" if args.hint_file is not None else "--hint", args.hint),
-                                          ("--standalone", args.standalone), ("--refresh", args.refresh),
+                                          ("--standalone", args.standalone),
+                                          ("--prompt-author", args.prompt_author), ("--refresh", args.refresh),
                                           ("--wait", args.wait is not None), ("--wait-on", args.wait_on)) if given]
     now = not args.running and not (args.title or args.sid or args.recent) and (not args.program or args.verbose) \
         and not args.verify_programs
@@ -2005,7 +2020,7 @@ def main(argv: list[str] | None = None) -> None:
             ap.error(f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
                      "--json, --records, --no-summary, --summary-model, --tools, --answer-agent, --research-agent, "
                      "--helper-agent, --combiner-model, --check-model, --no-chinese, --hint, --hint-file, --standalone, "
-                     "--refresh, --wait, --wait-on and --no-workflowy")
+                     "--prompt-author, --refresh, --wait, --wait-on and --no-workflowy")
         if args.records and args.no_workflowy:
             ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
         if args.verbose and args.summary:

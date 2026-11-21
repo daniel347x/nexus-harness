@@ -414,7 +414,7 @@ def _toc(bundle: dict, scratch: Path, packet_text: str, packet_path: str) -> dic
 #   id=oc-view-research@prepare_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context in whole rounds; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers), the packet's table of contents (packet_toc, built from exactly the text written; whole in packet-toc.md), its brief, and its first message's attachment: the frame inline (frame_part over the packet's orientation, the card whole, the SkyView and the current Briefs, as the writer gets them), then for the gatherer alone the references block (Part A and the curated DECISIONs, oc_view_sources.references; never the writer's) and the inline table of contents. The sealed boom's brief is select-never-answer, question-led for a question, in Dan's order of evidence (the consolidators' FINALs first and whole, primary and above the Conductor Reports; leg Results secondary but watched for what only they hold; then reports, decisions and the Ledger), the FINALs and leg Results counted and found through the table (a leg with no Result one count line), the table's conventions (TOC_CONVENTIONS), the symbol line's arguments (SYMBOL_LINE), the rule to read every assistant message of each round it looks at, and the selection target (SELECTION_TOKENS, 450K, less only what the writer's frame leaves under the 700K ceiling); earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high. With tools (tool mode, spec Appendix B) it is the gather-never-answer brief instead (_prepare_tool_research): the job by route (outside: the packet goes whole, gather what lies outside it, and a packet of at most INLINE_PACKET_CHARACTERS also inline under # The packet, byte for byte the file; select: today's selection order plus the same outside work), the frame with the references block and the index, the table of contents, the earlier questions and the question inline in the first message (the attachment), Dan's words on asking with the exact ask line and the chained-ask request, labelled summaries, the dossier and earlier N, the budget from the run's numbers (C, P, H; the selection aim S, never below S/2) and the view_run --measure step, helpers by the no-Chinese rule.,
+#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context in whole rounds; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers), the packet's table of contents (packet_toc, built from exactly the text written; whole in packet-toc.md), its brief, and its first message's attachment: the frame inline (frame_part over the packet's orientation, the card whole, the SkyView and the current Briefs, as the writer gets them), then for the gatherer alone the references block (Part A and the curated DECISIONs, oc_view_sources.references; never the writer's) and the inline table of contents. The sealed boom's brief is select-never-answer, question-led for a question, in Dan's order of evidence (the consolidators' FINALs first and whole, primary and above the Conductor Reports; leg Results secondary but watched for what only they hold; then reports, decisions and the Ledger), the FINALs and leg Results counted and found through the table (a leg with no Result one count line), the table's conventions (TOC_CONVENTIONS), the symbol line's arguments (SYMBOL_LINE), the rule to read every assistant message of each round it looks at, and the selection target (SELECTION_TOKENS, 450K, less only what the writer's frame leaves under the 700K ceiling); earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high. With tools (tool mode, spec Appendix B) it is the gather-never-answer brief instead (_prepare_tool_research): the job by route (outside: the packet goes whole, gather what lies outside it, and a packet of at most INLINE_PACKET_CHARACTERS also inline under # The packet, byte for byte the file; select: today's selection order plus the same outside work), the frame with the references block and the index, the table of contents, the earlier questions and the question inline in the first message (the attachment), who is waiting on the answer (the asking prompt author or program session: never asked or paused, also in the chained-ask request), Dan's words on asking with the exact ask line and the chained-ask request, labelled summaries, the dossier and earlier N, the budget from the run's numbers (C, P, H; the selection aim S, never below S/2) and the view_run --measure step, helpers by the no-Chinese rule.,
 # ]
 def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packet: dict | None = None,
                      tools: dict | None = None) -> dict:
@@ -581,8 +581,10 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
 def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
     """prepare_research's tool form (specification [ap:GMOCN3] §6, Appendix B, [ap:UZA2ED] tweak 3; contract
     [ap:547BDB] §0, §2): the same input files, the brief (the socket's note), and the first message's attachment
-    (the brief, the frame, the earlier questions, the question last). A tool answer is a question: never a delta."""
-    from oc_view_answer import DAN_ON_ASKING, chained_ask_request
+    (the brief, the frame, the earlier questions, the question last). A tool answer is a question: never a delta.
+    Who is waiting on the answer (oc_view_answer.waiting_paragraph: the asking prompt author or program session, never
+    to be asked or paused) goes just before the asking paragraph and into the chained-ask request."""
+    from oc_view_answer import DAN_ON_ASKING, chained_ask_request, waiting_paragraph, waiting_seats
     from oc_view_cache import CHARS_PER_TOKEN, opus_tokens
     from oc_view_story import TOC_CONVENTIONS
     from oc_view_summary import THREAD_HEAD
@@ -678,6 +680,9 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
     if job != "outside":
         prompt += _legs_paragraphs(bundle)
     prompt.append(TOC_CONVENTIONS)
+    waiting = waiting_paragraph(run)
+    if waiting:
+        prompt.append(waiting)
     prompt += [
         f"**Ask.** Dan, on asking the program's agents: {DAN_ON_ASKING} Ask whenever one of the program's agents is "
         "likely to know: the Conductor first, since it holds the program's whole thread; the agent that did the work "
@@ -751,7 +756,8 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
         "FINAL or PREFIX is not commentary: it is the program's own record.",
         f"**A running agent, through its Conductor.** Ask the Conductor (`bash {launcher} ask {asked} {ask_flags}`, the "
         "request in the heredoc) with this request, the ‹…› filled in:\n\n"
-        + chained_ask_request("gatherer", launcher=launcher, target=target),
+        + chained_ask_request("gatherer", launcher=launcher, target=target,
+                              waiting=[seat["session"] for seat in waiting_seats(run)]),
     ]
     brief = "\n\n".join(prompt) + "\n"
     parts = [brief.rstrip("\n"), frame_part(orientation, tools=True), toc["inline"].strip("\n")]

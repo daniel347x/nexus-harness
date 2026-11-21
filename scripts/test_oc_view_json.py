@@ -806,7 +806,8 @@ def test_refresh_compact_and_disabled_tools_start_no_hidden_account_work(world, 
 
 @pytest.mark.parametrize("argv", [["--tools", "--running"], ["--tools", "--sid", "ses_old"],
                                   ["AAAAAA", "--tools", "--hint", "Q", "--running"],
-                                  ["--refresh", "--recent", "1"], ["--refresh", "AAAAAA"], ["--standalone", "AAAAAA"]])
+                                  ["--refresh", "--recent", "1"], ["--refresh", "AAAAAA"], ["--standalone", "AAAAAA"],
+                                  ["--prompt-author", "AAAAAA"]])
 def test_new_summary_options_do_not_extend_classic_selectors(world, capsys, argv):
     with pytest.raises(SystemExit) as raised:
         V.main(argv)
@@ -933,6 +934,59 @@ def test_standalone_reaches_observe_and_wait_on_restores_it_from_the_receipt(wor
         V.main(["--wait-on", "run-1"])
     assert raised.value.code == 0 and calls[1]["standalone"] is True
     capsys.readouterr()
+
+
+def test_prompt_author_reaches_observe_and_wait_on_restores_it_from_the_receipt(world, capsys, monkeypatch):
+    """K2: --prompt-author rides to observe only when set (every other call is as it was), and a --wait-on takes it
+    from the receipt, so the second look is still the author's and claims nothing for Dan; an old receipt has none."""
+    populated(world)
+    calls = []
+    monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: [])
+    monkeypatch.setattr(N, "manager_call", lambda *a, **k: None)
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--json", "-v", "AAAAAA", "--prompt-author", "--hint", "For Leg 5's prompt: what binds?", "--wait", "30"])
+    assert raised.value.code == 0 and [call["tool"].get("prompt_author") for call in calls] == [True, True]
+    assert all(call["standalone"] is False for call in calls)  # an ordinary question in the history
+    capsys.readouterr()
+    for receipt, expected in (({"promptAuthor": True}, True), ({}, None)):
+        calls[:] = [None]
+        monkeypatch.setattr(R, "find_run", lambda run_id, **kw: {"runId": run_id, "program": "program-uuid",
+                                                                "target": "AAAAAA", "hint": "For Leg 5's prompt?",
+                                                                "tools": C.tool_numbers(None), **receipt})
+        with pytest.raises(SystemExit) as raised:
+            V.main(["--wait-on", "run-1"])
+        assert raised.value.code == 0 and calls[1]["tool"].get("prompt_author") is expected
+        capsys.readouterr()
+    calls[:] = []
+    with pytest.raises(SystemExit):
+        V.main(["-v", "AAAAAA", "--hint", "Dan's own question", "--wait", "30"])
+    assert all("prompt_author" not in call["tool"] for call in calls)
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("state, unfinished, code, line", [("ready", False, 0, None),
+                                                           ("failed", False, 4, "⚠️ boom needs attention: run-1"),
+                                                           ("gathering", True, 2, "--wait-on run-1 --wait 30")])
+def test_wait_on_with_no_summary_only_waits_on_the_receipt(world, capsys, monkeypatch, state, unfinished, code, line):
+    """The capture's wait ([ap:6F1AJP]): `--wait-on RUN --no-summary` waits on that receipt and looks no further, so no
+    follow-up selector call, no second build and no fallback can follow; its exit says ready (0), failed (4) or still
+    building (2, with the one line to run again)."""
+    populated(world)
+    monkeypatch.setattr(R, "observe", lambda *a, **k: pytest.fail("a pure wait never observes the question again"))
+    monkeypatch.setattr(R, "find_run", lambda run_id, **kw: {"runId": run_id, "program": "program-uuid", "target": "AAAAAA",
+                                                            "hint": "For Leg 5's prompt?", "tools": C.tool_numbers(None),
+                                                            "promptAuthor": True, "state": state,
+                                                            "error": "Fixture failure" if state == "failed" else None})
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: list(pending) if unfinished else [])
+    monkeypatch.setattr(N, "manager_call", lambda *a, **k: None)
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--wait-on", "run-1", "--no-summary", "--wait", "30"])
+    out = capsys.readouterr().out
+    assert raised.value.code == code and not world.writer_calls
+    if line:
+        assert line in out
+    assert "Summary" not in out and "Fixture purpose" not in out
 
 
 def test_no_chinese_reaches_observe_and_wait_on_restores_it_from_the_receipt(world, capsys, monkeypatch):

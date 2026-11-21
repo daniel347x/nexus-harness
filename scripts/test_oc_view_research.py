@@ -877,6 +877,22 @@ def offered_thread(tmp_path, *, block="## Earlier questions in Dan's thread: you
             "selected": [], "selectedBy": "combiner", "bypass": False, "block": block}
 
 
+def test_the_gatherer_is_told_who_is_waiting_just_before_it_is_told_to_ask(tmp_path):
+    """K2: a --prompt-author question's own session is named before the asking paragraph and in the chained-ask
+    request, on both routes; a question with no waiting seat within reach keeps the brief as it was."""
+    from oc_view_answer import waiting_paragraph
+    for route in ("direct", "gathered"):
+        run = tool_run(tmp_path / route, route=route, callerSession="ses_author", callerRuntime="opencode",
+                       promptAuthor=True)
+        brief = research.prepare_research(run, tool_bundle(), tools=TOOLS)["prompt"]
+        paragraph = waiting_paragraph(run)
+        assert "`ses_author` (the program's prompt author) asked this question and is waiting" in paragraph
+        assert brief.index(paragraph) < brief.index("**Ask.** Dan, on asking the program's agents")
+        assert "> ses_author asked this question and is waiting on its answer: if ‹id› is that session, decline" in brief
+    plain = research.prepare_research(tool_run(tmp_path / "plain"), tool_bundle(), tools=TOOLS)["prompt"]
+    assert "Who is waiting" not in plain and "waiting on its answer" not in plain
+
+
 def test_the_outside_job_s_brief_and_first_message_carry_the_frame_the_thread_and_the_question(tmp_path):
     from oc_view_answer import DAN_ON_ASKING
     from oc_view_summary import THREAD_HEAD

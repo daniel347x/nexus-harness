@@ -444,6 +444,53 @@ def test_a_standalone_question_is_never_an_earlier_question_until_claimed(cache)
     assert [row["key"] for row in vc.earlier_questions(cache.entries(), "Next")] == [dans, agents]
 
 
+def test_dans_own_newest_questions_join_the_window_when_more_than_ten_author_questions_crowd_them_out(cache):
+    """K2 ([ap:IFKFO0] §2): twelve recent prompt-author questions would fill the newest-ten window alone; Dan's own
+    newest three stay offered beside it, oldest first, each row saying who asked."""
+    save_account(cache, at=NOW - 3000)  # the standing account is never a candidate
+    dans = [save_account(cache, hint=f"Dan's question {n}", at=NOW - 2000 + n) for n in range(5)]
+    authors = [save_account(cache, hint=f"Author question {n}", at=NOW - 1000 + n, promptAuthor=True) for n in range(12)]
+    rows = vc.earlier_questions(cache.entries(), "Following up on that: why?")
+    assert [row["key"] for row in rows] == dans[2:] + authors[2:]
+    assert [row["promptAuthor"] for row in rows] == [False] * 3 + [True] * 10
+    assert len(rows) == vc.THREAD_WINDOW + vc.THREAD_HUMAN_RESERVE
+    # Deterministic: the same entries, read in any order, give the same candidates in the same order.
+    shuffled = dict(reversed(list(cache.entries().items())))
+    assert [row["key"] for row in vc.earlier_questions(shuffled, "Following up on that: why?")] == dans[2:] + authors[2:]
+    # One of Dan's in the window already: his newest three are the window's one and the two before it.
+    late = save_account(cache, hint="Dan's late question", at=NOW - 500)
+    rows = vc.earlier_questions(cache.entries(), "Next?")
+    assert [row["key"] for row in rows] == dans[3:] + authors[3:] + [late]
+    assert vc.earlier_questions(cache.entries(), "Next?", reserve=0) == rows[2:]  # the window alone, as before
+
+
+def test_an_unmarked_history_is_dans_and_gives_exactly_the_newest_ten(cache):
+    keys = [save_account(cache, hint=f"Question {n}", at=NOW - 1000 + n) for n in range(14)]
+    rows = vc.earlier_questions(cache.entries(), "Another")
+    assert [row["key"] for row in rows] == keys[4:] and not any(row["promptAuthor"] for row in rows)
+
+
+def test_words_dan_asked_stay_his_when_a_prompt_author_asks_them_again(cache):
+    dans = save_account(cache, hint="What changed?", at=NOW - 30)
+    authors = save_tool_answer(cache, "What changed?", thread=["another-thread"], at=NOW - 10, promptAuthor=True)
+    alone = save_account(cache, hint="Only the author asked this", at=NOW - 20, promptAuthor=True)
+    rows = vc.earlier_questions(cache.entries(), "Next")
+    # One row per words, the newest answer to them; the words are Dan's because he asked them too.
+    assert [(row["key"], row["promptAuthor"]) for row in rows] == [(alone, True), (authors, False)]
+    assert dans not in [row["key"] for row in rows]
+
+
+def test_dans_look_claims_a_prompt_authors_answer_and_an_ordinary_use_keeps_it(cache):
+    authors = save_account(cache, hint="An author's question", at=NOW - 10, promptAuthor=True)
+    cache.touch(authors, now=NOW)  # an ordinary use (the author's own look, a --wait-on) keeps it the author's
+    assert cache.load_entry(authors)["promptAuthor"] is True
+    cache.touch(authors, now=NOW, claim=True)  # claim alone is about --standalone
+    assert cache.load_entry(authors)["promptAuthor"] is True
+    cache.touch(authors, now=NOW, human=True)  # the same words asked by Dan
+    assert "promptAuthor" not in cache.load_entry(authors)
+    assert [row["promptAuthor"] for row in vc.earlier_questions(cache.entries(), "Next")] == [False]
+
+
 def test_follow_up_decisions_are_kept_per_words_and_pruned_after_a_week(cache):
     cache.save_thread("old", {"candidates": ["a"], "related": []}, now=NOW - vc.IDLE_SECONDS - 1)
     cache.save_thread("words", {"candidates": ["a", "b"], "related": ["b"]}, now=NOW)

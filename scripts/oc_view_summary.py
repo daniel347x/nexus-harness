@@ -197,6 +197,17 @@ COMBINER_RULES = COMBINER_BAR + """
 Reply with one JSON object and nothing else: {"related": [the numbers, oldest first]}, for example {"related": [7]}
 or {"related": []}."""
 
+# Who asked (--prompt-author): shown to the combiner, and to the gatherer choosing with `earlier N`, only when a
+# prompt author's question is among the candidates or is the new one, so a history of Dan's alone reads as before.
+AUTHOR_ASKER = "the program's prompt author"
+COMBINER_ASKERS = """Each question says who asked it: Dan, or the program's prompt author (an agent that writes the
+complete prompt for the program's next worker and asks to learn what that worker needs). Both kinds are questions in
+the same thread. Who asked decides only a bare reference: when Dan's own new question refers back without naming what
+it refers to, it means Dan's most recent question it fits, not a prompt author's question asked in between; select
+the author's question only when the new question plainly refers to it (its words, or what it was about). A question
+that clearly follows up on an author's question selects it, whoever asks; an author's new question follows the bar
+as it is."""
+
 THREAD_HEAD = """## Earlier questions in this thread
 Dan's question below follows up on these earlier questions about this program, oldest first, each attached with its
 stored answer verbatim so you know what the new question refers to. The answers are earlier model-written accounts,
@@ -245,25 +256,37 @@ def combiner_choice(value=None) -> tuple[str, str]:
 #   id=oc-view-summary@combine_questions,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The foreground question combiner's one sealed Max call captures its own writer route without standing quota admission. It reads whole earlier answers at its own model and level, selects related questions by number rather than rewriting them, and returns their keys oldest first.,
+#   comment=The foreground question combiner's one sealed Max call captures its own writer route without standing quota admission. It reads whole earlier answers at its own model and level, selects related questions by number rather than rewriting them, and returns their keys oldest first. When a prompt author's question is a candidate or the new one, every question is marked with who asked it and a bare reference in Dan's own question prefers his own antecedent (COMBINER_ASKERS); a history of Dan's alone gets the prompt it always had.,
 # ]
-def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", write=None) -> list:
+def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", write=None, author=False) -> list:
     """Which of `candidates` (oc_view_cache.earlier_questions rows, oldest first) the new question follows up on.
 
     Every answer is shown whole, within a limit that grows with the prompt and the level as the writer's does
     (call_limit); `model` and `effort` are the combiner's own (combiner_choice). The real writer
-    captures its route only here, with no early standing quota check."""
+    captures its route only here, with no early standing quota check. `author` (--prompt-author) says the new
+    question is the program's prompt author's. When it is, or a candidate's row says only an author asked it
+    (`promptAuthor`), every question is marked with who asked it and COMBINER_ASKERS joins the rules; otherwise the
+    prompt is exactly as it was before prompt authors."""
     numbers = {row["key"]: number for number, row in enumerate(candidates, 1)}
-    parts = [f"Dan asks questions about one program{f' ({title})' if title else ''}. Below are his {len(candidates)} most "
-             "recent earlier questions about it, oldest first, each with the time it was answered and "
-             "its stored answer, whole; then his new question.", COMBINER_RULES]
+    askers = bool(author) or any(row.get("promptAuthor") for row in candidates)
+    if askers:
+        parts = [f"Dan, and the program's prompt author, ask questions about one program{f' ({title})' if title else ''}. "
+                 f"Below are the {len(candidates)} most recent earlier questions about it, oldest first, each marked "
+                 "with who asked it, the time it was answered and its stored answer, whole; then the new question.",
+                 COMBINER_RULES, COMBINER_ASKERS]
+    else:
+        parts = [f"Dan asks questions about one program{f' ({title})' if title else ''}. Below are his {len(candidates)} most "
+                 "recent earlier questions about it, oldest first, each with the time it was answered and "
+                 "its stored answer, whole; then his new question.", COMBINER_RULES]
     for number, row in enumerate(candidates, 1):
         followed = [str(numbers[key]) for key in ((row["entry"].get("thread") or {}).get("related") or []) if key in numbers]
         answer = str(row["entry"]["account"].get("text") or "")
         parts.append(f"### Earlier question {number} · answered {_asked(row['at'])}"
+                     + ((f" · asked by {AUTHOR_ASKER}" if row.get("promptAuthor") else " · asked by Dan") if askers else "")
                      + (f" · it followed up on {', '.join(followed)}" if followed else "")
                      + "\nQuestion: " + json.dumps(row["hint"], ensure_ascii=False) + "\nAnswer:\n" + answer)
-    parts.append("### New question\n" + json.dumps(hint, ensure_ascii=False))
+    parts.append("### New question" + ((f" · asked by {AUTHOR_ASKER}" if author else " · asked by Dan") if askers else "")
+                 + "\n" + json.dumps(hint, ensure_ascii=False))
     prompt = "\n\n".join(parts)
     args = (COMBINER_SYSTEM, prompt, model, effort)
     if write is not None:
@@ -287,16 +310,21 @@ def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", wr
     return [keys[n] for n in chosen if isinstance(n, int) and not isinstance(n, bool) and n in keys]
 
 
-def _earlier_section(number, question, at, text, *, label="verbatim") -> str:
-    return (f"### Earlier question {number} · answered {_asked(at)}\nQuestion (JSON string): "
-            + json.dumps(question, ensure_ascii=True) + f"\n\nAnswer ({label}):\n" + text)
+def _earlier_section(number, question, at, text, *, label="verbatim", author=False) -> str:
+    """One earlier question with its answer; `author` (only a prompt author asked it) marks who asked."""
+    return (f"### Earlier question {number} · answered {_asked(at)}" + (f" · asked by {AUTHOR_ASKER}" if author else "")
+            + "\nQuestion (JSON string): " + json.dumps(question, ensure_ascii=True) + f"\n\nAnswer ({label}):\n" + text)
+
+
+# Beside THREAD_HEAD when an attached question is a prompt author's (--prompt-author).
+THREAD_ASKERS = "Each was asked by Dan, unless it is marked as asked by the program's prompt author."
 
 
 # @beacon[
 #   id=oc-view-summary@thread_block,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The earlier questions a follow-up attaches to its tool-mode build, each with its stored answer verbatim, oldest first, under THREAD_HEAD, never capped (the route budget counts them; past the ceiling C the owner's last step drops the oldest); a question no longer stored is recorded as missing.,
+#   comment=The earlier questions a follow-up attaches to its tool-mode build, each with its stored answer verbatim, oldest first, under THREAD_HEAD, never capped (the route budget counts them; past the ceiling C the owner's last step drops the oldest); a prompt author's question is marked as asked by it; a question no longer stored is recorded as missing.,
 # ]
 def thread_block(entries, related) -> dict:
     """The earlier questions a follow-up was matched to, with their stored answers verbatim, oldest first.
@@ -310,11 +338,12 @@ def thread_block(entries, related) -> dict:
         entry = entries.get(key)
         if _usable(entry) and effective_hint(entry.get("hint")) is not None:
             rows.append({"key": key, "hint": effective_hint(entry["hint"]), "at": entry["account"].get("at"),
-                         "text": entry["account"]["text"]})
+                         "text": entry["account"]["text"], "author": bool(entry.get("promptAuthor"))})
         else:
             missing.append(key)
-    text = "\n\n".join([THREAD_HEAD, *(_earlier_section(n, row["hint"], row["at"], row["text"])
-                                       for n, row in enumerate(rows, 1))]) if rows else ""
+    head = [THREAD_HEAD, THREAD_ASKERS] if any(row["author"] for row in rows) else [THREAD_HEAD]
+    text = "\n\n".join([*head, *(_earlier_section(n, row["hint"], row["at"], row["text"], author=row["author"])
+                                 for n, row in enumerate(rows, 1))]) if rows else ""
     return {"text": text, "related": list(related), "tokens": opus_tokens(text), "missing": missing, "dropped": [],
             "attached": [{"key": row["key"], "hint": row["hint"], "at": row["at"]} for row in rows]}
 
@@ -332,10 +361,13 @@ def elided_block(rows) -> str:
             text = (text[:ELIDE_HEAD] + f"\n… [{len(text) - ELIDE_HEAD - ELIDE_TAIL:,} characters elided: the whole "
                     f"answer is at {row['path']}] …\n" + text[-ELIDE_TAIL:])
             label = "verbatim, its middle elided"
-        sections.append(_earlier_section(row["n"], row["question"], row["at"], text, label=label))
+        sections.append(_earlier_section(row["n"], row["question"], row["at"], text, label=label,
+                                         author=bool(row.get("promptAuthor"))))
     if not sections:
         return ""
-    return "\n\n".join([OFFER_HEAD.format(chars=ELIDE_CHARS, head=ELIDE_HEAD, tail=ELIDE_TAIL), COMBINER_BAR, *sections])
+    askers = [COMBINER_ASKERS] if any(row.get("promptAuthor") for row in rows) else []
+    return "\n\n".join([OFFER_HEAD.format(chars=ELIDE_CHARS, head=ELIDE_HEAD, tail=ELIDE_TAIL), COMBINER_BAR, *askers,
+                        *sections])
 
 
 def safety_net_lines(rows) -> str:
@@ -343,9 +375,11 @@ def safety_net_lines(rows) -> str:
     line per earlier question the combiner did not attach (rows as elided_block's): `earlier N` · when it was answered
     · the question's first 200 characters · the answer's size · the path of its whole text; "" when there are none."""
     lines = [f"- `earlier {row['n']}` · answered {_asked(row['at'])} · "
+             + (f"asked by {AUTHOR_ASKER} · " if row.get("promptAuthor") else "")
              + json.dumps(row["question"][:200] + ("…" if len(row["question"]) > 200 else ""), ensure_ascii=False)
              + f" · {len(row['text']):,} characters · {row['path']}" for row in rows]
-    return "\n\n".join([SAFETY_NET_HEAD, COMBINER_BAR, "\n".join(lines)]) if lines else ""
+    askers = [COMBINER_ASKERS] if any(row.get("promptAuthor") for row in rows) else []
+    return "\n\n".join([SAFETY_NET_HEAD, COMBINER_BAR, *askers, "\n".join(lines)]) if lines else ""
 
 
 COVERAGE_EXAMPLES = 5
@@ -613,14 +647,16 @@ def state_text(row, window) -> str:
 #   id=oc-view-summary@summarize_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner. Passes collected standing receipts through on the second look after a wait. A question is always a tool question: resolves answering agent, helper and gatherer once (flag, environment twin, default) under the no-Chinese rule; passes its size, check and combiner models and standalone flag. A waiting caller attaches no marker AP.,
+#   comment=Returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner. Passes collected standing receipts through on the second look after a wait. A question is always a tool question: resolves answering agent, helper and gatherer once (flag, environment twin, default) under the no-Chinese rule; passes its size, check and combiner models and standalone flag, and its --prompt-author only when set. A waiting caller attaches no marker AP.,
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, refresh=False,
                    json_mode=False, research_agent=None, wait=False, standalone=False, no_chinese=False, tools=None,
-                   answer_agent=None, helper_agent=None, check_model=None, combiner_model=None, collected=None) -> dict:
+                   answer_agent=None, helper_agent=None, check_model=None, combiner_model=None, collected=None,
+                   prompt_author=False) -> dict:
     """No full source reads, prepared files, gatherer or account writer runs on this foreground path (a question's
     small follow-up selector call is the one exception: oc_view_run.follow_up).
-    `collected` carries standing receipts that the caller has already waited on.
+    `collected` carries standing receipts that the caller has already waited on. `prompt_author` (--prompt-author)
+    reaches observe only when set, so every other call is as it was.
 
     A question (a nonblank `hint`) is always asked in tool mode ([ap:GMOCN3] §2.1, §10; [ap:UZA2ED] §4): `tools`
     (--tools: oc_view_cache.tool_numbers' dict, or a size it reads) sets its size, the default size when absent;
@@ -651,7 +687,8 @@ def summarize_rows(rows, window, *, model=None, records=None, structured=False, 
                                       mode="tools" if extra else "summary", refresh=refresh,
                                       json_mode=json_mode or wait, research_agent=agent, standalone=standalone,
                                       no_chinese=no_chinese, **extra,
-                                      **({"collected": collected} if collected else {}))
+                                      **({"collected": collected} if collected else {}),
+                                      **({"prompt_author": True} if prompt_author and extra else {}))
         except Exception as error:
             out[row.handle] = summary_result("unavailable", model=model, effort=effort,
                                              error=f"Account cache unavailable: {brief(error, 220)}")
