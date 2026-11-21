@@ -366,6 +366,8 @@ def test_one_capture_survives_selector_and_enrollment_replace(native_lane, chann
 
 
 def test_public_frame_proof_and_actual_bash_and_mcp_children(native_lane):
+    from oc_backend import quota_snapshot
+
     lane = native_lane
 
     async def scenario():
@@ -386,6 +388,18 @@ def test_public_frame_proof_and_actual_bash_and_mcp_children(native_lane):
                 assert view['last_rate_limit_account'] == view['account']
                 assert view['last_rate_limit_info']['utilization'] == .37
                 assert view['last_rate_limit_at'] > 0 and view['last_rate_limit_cursor']
+            # Join an actual current admission to the real projected summary, not a constructed rate row.
+            admission = await client.acall('admit_account', execution_id=str(uuid.uuid4()))
+            assert admission['credential_binding'] == {'mode': 'annual_oauth', 'label': 'personal',
+                                                       'revision': lane.original}
+            observed_at = state['last_rate_limit_at']
+            snap = quota_snapshot([summary], now=observed_at + 3, account=admission['account'],
+                                  credential_binding=admission['credential_binding'])
+            assert snap['known'] and snap['credential_binding'] == admission['credential_binding']
+            assert snap['windows']['seven_day']['utilization'] == .37
+            assert snap['as_of'] == observed_at and snap['age_seconds'] == 3
+            assert snap['cursor'] == state['last_rate_limit_cursor'] and snap['generation'] == state['generation']
+            await client.acall('release_account_admission', admission_id=admission['admission_id'])
             session = host.sessions[sid]
             session.close_input()
             await until(lambda: sid not in host.sessions)
@@ -395,7 +409,7 @@ def test_public_frame_proof_and_actual_bash_and_mcp_children(native_lane):
             assert resumed['generation'] == 2 and not any(key.startswith('last_rate_limit_') for key in resumed)
             assert resumed['credential_binding']['revision'] == annual.status('personal')['revision']
             assert observed(lane, 'spawn')[-1]['has_resume']
-            assert_private(lane, state, summary, resumed)
+            assert_private(lane, state, summary, admission, resumed)
     asyncio.run(scenario())
 
 

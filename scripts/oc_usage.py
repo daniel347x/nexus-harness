@@ -1061,7 +1061,7 @@ def _with_annual_meter(monthly: dict, binding: dict, rows: list[dict], now: floa
 #   id=oc-usage@account_usage,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read one named or selected Claude account through its existing stored meter first. Fall back to matching projected annual evidence with independent monthly history and sign-in state; never launch, renew, or contact a provider for the annual fallback.,
+#   comment=Read one named or selected Claude account through the existing stored meter with the supplied transport. Fall back only to matching annual evidence, preserving the monthly history and sign-in state without an annual provider call.,
 # ]
 def account_usage(label: str | None, fetch: Fetch = http_json, now: float | None = None,
                   cli_version: str | None = None, rows: list[dict] | None = None, *,
@@ -1071,7 +1071,8 @@ def account_usage(label: str | None, fetch: Fetch = http_json, now: float | None
                   ) -> tuple[dict, str | None] | tuple[dict, str | None, dict | None]:
     """(reading, frame_line) for ONE named Claude account, whether or not it is selected.
 
-    With no label read the existing selected folder; a named read never moves the selector. A guard
+    With no label read the existing selected folder; a named read never moves the selector. Forward
+    the supplied transport intact so the stored reader owns both cache admission and the request. A guard
     supplies the exact ticket or process binding; observers use the named enrollment and actual host rows.
     The existing renewal worker reads the stored lane only so a fallback cannot misreport its outcome.
     ``return_account`` is additive for the all-account census: return a third item, the resolved account or None."""
@@ -1114,8 +1115,8 @@ def account_usage(label: str | None, fetch: Fetch = http_json, now: float | None
                 pass
         if reading is None:
             try:
-                reading = claude_usage(**({"fetch": fetch} if fetch is not http_json else {}),
-                                       now=now, cli_version=cli_version, account=account, force=force, renew=renew)
+                reading = claude_usage(fetch=fetch, now=now, cli_version=cli_version, account=account,
+                                       force=force, renew=renew)
             except Exception as error:
                 reading = {"ok": False, "error": f"Claude account {label} meter unavailable ({type(error).__name__})"}
     reading = {"account": marked, **reading}

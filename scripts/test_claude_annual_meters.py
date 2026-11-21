@@ -50,27 +50,34 @@ def offline(monkeypatch, tmp_path):
 
 @pytest.fixture
 def frame(monkeypatch):
-    """Use the existing primary projector and inject the host owner's one provisional key."""
-    def project(*, label="third", revision=REVISION, at=NOW - 6, cursor=1, percent=97, reset=RESET, **extra):
+    """Project a native event on a matching, initialized annual generation."""
+    def project(*, label="third", revision=REVISION, at=NOW - 6, cursor=1, percent=97, reset=RESET,
+                event_overrides=None, **extra):
+        sid = f"01234567-89ab-cdef-0123-{cursor:012x}"
         routed = {**ACCOUNT, "label": label}
-        row = {"generation": 2, "execution_id": "cc-fixture-" + str(cursor), "account": routed, "state": "ready",
+        row = {"generation": 2, "execution_id": "cc-" + sid, "native_uuid": sid, "account": routed, "state": "ready",
+               "annual_initialize": {"accepted": True},
                "credential_binding": {**BINDING, "label": label, "revision": revision,
                                       "identity": "independently-observed-vendor-identity", "config_dir": "/fixture/private"}}
         info = {"status": "allowed_warning", "rateLimitType": "seven_day",
                 "unifiedWindows": {"seven_day": {"utilization": percent / 100, "resetsAt": reset}},
                 "unprojected": "DO-NOT-EMIT", **extra}
+        owner = SimpleNamespace(sid=row["native_uuid"], generation=row["generation"], record=row, update=row.update)
+        event = {"type": "rate_limit_event", "session_id": sid, "rate_limit_info": info, **(event_overrides or {})}
         with monkeypatch.context() as patch:
             patch.setattr(host, "time", SimpleNamespace(time=lambda: at))
-            host.NativeSession.project(SimpleNamespace(record=row, update=row.update),
-                                       {"type": "rate_limit_event", "rate_limit_info": info}, "", f"fixture:{cursor}")
-        row["last_rate_limit_generation"] = row["generation"]
+            host.NativeSession.project(owner, event, "", f"fixture:{cursor}")
         return row
 
     return project
 
 
 def test_lapsed_named_read_reaches_annual_frame_without_monthly_io(offline, frame):
-    raw, legacy_line = usage.account_usage("third", now=NOW, rows=[frame(overageStatus="allowed")])
+    row = frame(overageStatus="allowed")
+    assert row["last_rate_limit_generation"] == row["generation"] == 2
+    assert row["last_rate_limit_account"] == row["account"]
+    assert row["last_rate_limit_at"] == NOW - 6 and row["last_rate_limit_cursor"] == "fixture:1"
+    raw, legacy_line = usage.account_usage("third", now=NOW, rows=[row])
     assert raw["ok"] is True and raw["account"]["label"] == "third"
     norm = subscriptions.normalize_claude(THIRD, raw, subscriptions.Context(now=NOW))
     assert raw["login"]["warning"] == LAPSED["warning"] and legacy_line is None
@@ -100,6 +107,19 @@ def test_exact_generation_account_and_revision_match_precedes_clock_order(offlin
     rows = [frame(at=NOW - 7, cursor=99), frame(cursor=2), frame(cursor=3, percent=42), *wrong]
     snap = backend.quota_snapshot(rows, NOW, account=ACCOUNT, credential_binding=BINDING)
     assert snap["windows"]["seven_day"]["utilization"] == .42 and snap["cursor"] == "fixture:3"
+
+
+@pytest.mark.parametrize("event_overrides", [
+    {"session_id": "fedcba98-7654-3210-fedc-0123456789ab"},
+    {"parent_tool_use_id": "fixture-agent"},
+    {"isSidechain": True},
+])
+def test_annual_projection_ignores_foreign_and_child_rate_frames(offline, frame, event_overrides):
+    excluded = frame(at=NOW - 1, cursor=2, percent=99, event_overrides=event_overrides)
+    assert not any(key.startswith("last_rate_limit_") for key in excluded)
+    snap = backend.quota_snapshot([frame(percent=42), excluded], NOW, account=ACCOUNT, credential_binding=BINDING)
+    assert snap["windows"]["seven_day"]["utilization"] == .42
+    assert snap["as_of"] == NOW - 6 and snap["cursor"] == "fixture:1"
 
 
 def test_replaced_and_positively_failed_revisions_never_supply_observer_quota(offline, frame, monkeypatch):

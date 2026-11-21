@@ -693,6 +693,9 @@ def test_third_enrolled_usage_resolves_its_own_login_and_cache(tmp_path, monkeyp
     monkeypatch.setattr(accounts, 'auth_status', fake_native_status)
     seen = []
 
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("The named meter must use the supplied transport, not the captured original HTTP default")
+
     def fetch(url, headers):
         auth = headers["Authorization"]
         seen.append(auth)
@@ -701,6 +704,7 @@ def test_third_enrolled_usage_resolves_its_own_login_and_cache(tmp_path, monkeyp
         five_hour = {"utilization": 11, "resets_at": NOW + 60} if auth == "Bearer third-synthetic" else None
         return {**CLAUDE_PAYLOAD, "five_hour": five_hour}
 
+    monkeypatch.setattr(oc_usage, '_request_json', unexpected_request)
     monkeypatch.setattr(oc_usage, 'http_json', fetch)  # use the real shared-cache path with fake transport
     monkeypatch.setattr(oc_usage, 'CLAUDE_CACHE_DIR', tmp_path / 'state/claude-usage')
     third, _ = oc_usage.account_usage('third', fetch, now=NOW, cli_version='2.1.300')
