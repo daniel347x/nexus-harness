@@ -2373,7 +2373,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const store=globalThis.opcMarks?.kind?.('round-reads'); if (!store) return null;
     const key=chat && managerChat() ? (chat.roundItems || []).find(item=>typeof item.star?.key === 'string')?.star.key : null;
     store.watch(key || null);
-    return key && store.available ? store : null;
+    return key && store && !store.gone?.() && (store.available || store.status?.() === 'unavailable') ? store : null;
   }
   const NO_ROUNDS=Object.freeze({above:0,below:0,total:0,streaming:false,working:false,fresh:false,first:null,rounds:[],live:null});
   // The shown conversation's rounds (seen-latest.js rounds), kept per conversation (thinkingMemory's identity, so a resync,

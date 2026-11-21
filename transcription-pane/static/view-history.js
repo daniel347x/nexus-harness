@@ -688,7 +688,7 @@ const opcViewHistory = (() => {
     // desktop. Keyed view:‹root key›, so a Recent-roots card's ★ is lit by a join at read time, never a second copy of
     // its state. A ★ copies the card's note once; after that the two notes are independent.
     const SHOW_KEY = 'pane_view_roots_show_v1:' + (device || 'page');
-    const savedKey = key => 'view:' + key, savedOn = () => !!saved?.available;
+    const savedKey = key => 'view:' + key, savedOn = () => !!saved && !saved.gone?.() && (saved.available || saved.status?.() === 'unavailable');
     const views = {show: (() => { try { return storage()?.getItem(SHOW_KEY) === 'saved' ? 'saved' : 'all'; } catch (_) { return 'all'; } })(),
       openingShow: null, busy: new Set(), undo: null, undoTimer: null};
     // A direct Saved door selects this opening only; Recent roots keeps the switch's remembered choice.
@@ -724,11 +724,18 @@ const opcViewHistory = (() => {
     //   id=opc-pane@viewSavedStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A ★ explicitly saves a whole frozen copy through the existing view-saved kind; note-only writes carry text instead so they cannot replace a newer trail. Lit stars unstar with the existing ten-second Undo whose whole-copy intent is explicit too.,
+    //   comment=A ★ explicitly saves a whole frozen copy through the existing view-saved kind. While that list has never been read, the press reads first: an existing copy is left as it is and the ★ lights, and a failed read still saves as before. A known lit star unstars with the existing ten-second Undo. Note-only writes carry text instead so they cannot replace a newer trail.,
     // ]
     async function starRoot(key) {
       if (!savedOn() || views.busy.has(key)) return false;
-      if (saved.has(savedKey(key))) return unstarSaved(key);
+      if (saved.available) {
+        if (saved.has(savedKey(key))) return unstarSaved(key);
+      } else {
+        const reply = await saved.recoverRead();
+        const fromAnswer = reply?.ok && reply.adopted === false && reply.data?.entries && typeof reply.data.entries[savedKey(key)] === 'object'
+          ? reply.data.entries[savedKey(key)] : null;
+        if (saved.has(savedKey(key)) || fromAnswer) { paintPanel(); return true; }
+      }
       const card = cards().find(c => c.key === key); if (!card) return false;
       views.busy.add(key); paintPanel();
       try {
@@ -742,11 +749,19 @@ const opcViewHistory = (() => {
     function saveView() {
       const first = root(), key = first ? rootKey(first) : null, snap = snapshot();
       if (!savedOn() || !key || !snap) return Promise.resolve(false);
-      const had = saved.get(savedKey(key)), listed = outer.list.find(c => c.key === key);
-      const value = {...(had || {note: listed?.note || ''}), entries: snap.entries, cursor: snap.cursor, ...(device ? {device} : {})};
-      return saved.set(savedKey(key), {...value, whole: true}).then(ok => {
-        if (ok) note?.(had ? 'Saved again: this view now keeps where you are.' : 'Saved: this view stays in Recent roots → ★ Saved until you unstar it.');
-        return ok;
+      const commit = had => {
+        const listed = outer.list.find(c => c.key === key);
+        const value = {...(had || {note: listed?.note || ''}), entries: snap.entries, cursor: snap.cursor, ...(device ? {device} : {})};
+        return saved.set(savedKey(key), {...value, whole: true}).then(ok => {
+          if (ok) note?.(had ? 'Saved again: this view now keeps where you are.' : 'Saved: this view stays in Recent roots → ★ Saved until you unstar it.');
+          return ok;
+        });
+      };
+      if (saved.available) return commit(saved.get(savedKey(key)));
+      return saved.recoverRead().then(reply => {
+        const fromAnswer = reply?.ok && reply.adopted === false && reply.data?.entries && typeof reply.data.entries[savedKey(key)] === 'object'
+          ? reply.data.entries[savedKey(key)] : null;
+        return commit(fromAnswer || saved.get(savedKey(key)));
       });
     }
     function unstarSaved(key) {
@@ -1077,7 +1092,9 @@ const opcViewHistory = (() => {
       const typing = outer.editing && list.querySelector?.('textarea') && !force;
       if (!typing) { list.replaceChildren(...shown.map(cardNode)); foldNotes(list); }
       if (only) {
-        $('roots-status').textContent = outer.note ? outer.note : q && !shown.length ? 'Nothing matches “' + outer.filter.trim() + '”.'
+        const unknown = !!(saved && !saved.available && saved.status?.() === 'unavailable');
+        $('roots-status').textContent = outer.note ? outer.note : unknown ? '⚠ unavailable'
+          : q && !shown.length ? 'Nothing matches “' + outer.filter.trim() + '”.'
           : !all.length ? 'No saved views yet: ★ a card under All, or ⋯ → ★ Save this view. A saved view keeps its whole inner history until you unstar it.' : '';
         return;
       }

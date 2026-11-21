@@ -926,18 +926,20 @@
     //   id=opc-marks@sidebarMarks,
     //   slice_labels=opc-pane,opc-marks,
     //   kind=ast,
-    //   comment=The Programs rows' marks (★ stars, 📌 pins, 🔖 bookmarks, 📝 session notes) on the marks layer: one opcMarks kind each (stars, showcase, bookmarks, session-notes over their unchanged Library files), one client and one cadence for all four (every 10 s while the page is visible, with rev; on becoming visible; after each write), live and 📦 History alike, desktop and phone Programs. adoptMarks copies each kind into the rows' view (state.stars, showcase, bookmarks, sessionNotes; starsAvailable and sessionNotesAvailable: null until the kind answers, false for an older server's 404) whenever a kind reports a change, and the list repaints.,
+    //   comment=The Programs rows' marks (★ stars, 📌 pins, 🔖 bookmarks, 📝 session notes) on the marks layer: one opcMarks kind each, one client and one cadence. adoptMarks copies each kind into the rows' view. starsAvailable and sessionNotesAvailable stay true while a read is unavailable, so the controls stay and the last list remains; false only for an older server's 404. A seal or Cards Clear/Undo re-reads with recoverRead.,
     // ]
     function adoptMarks() {
       if(!marks)return;
-      const known=kind=>kind.available?true:kind.gone()?false:null;
+      const known=kind=>kind.gone()?false:(kind.available || kind.status?.()==='unavailable')?true:null;
       state.stars=marks.stars.entries();state.starsAvailable=known(marks.stars);
       state.showcase=marks.showcase.entries();state.bookmarks=marks.bookmarks.entries();
       state.sessionNotes=marks.notes.entries();state.sessionNotesAvailable=known(marks.notes);
     }
     if(marks)for(const kind of Object.values(marks))kind.subscribe(()=>{adoptMarks();inventory();});
     // A read now (a seal that cleared stars, a card's Clear or Undo; callers of the page's API): the kind's own read, with rev.
-    const loadStars=()=>marks?.stars.refresh(),loadShowcase=()=>marks?.showcase.refresh(),loadBookmarks=()=>marks?.bookmarks.refresh(),loadSessionNotes=()=>marks?.notes.refresh();
+    // A read now after an out-of-band write (a seal, Cards Clear or Undo): recoverRead, so a same-stamp restore is visible.
+    const readNow=kind=>kind?.recoverRead?.() || kind?.refresh?.();
+    const loadStars=()=>readNow(marks?.stars),loadShowcase=()=>readNow(marks?.showcase),loadBookmarks=()=>readNow(marks?.bookmarks),loadSessionNotes=()=>readNow(marks?.notes);
     // @beacon[
     //   id=opc-pane@toggleShowcase,
     //   slice_labels=opc-pane,
@@ -5335,7 +5337,7 @@
       const manager=!!state.session && managerConversation(state.session) && (!state.scope || state.scope.label==='main');
       const key=manager?(state.roundItems || []).find(item=>typeof item.star?.key==='string')?.star.key:null;
       store.watch(key || null);
-      return key && store.available?store:null;
+      return key && store && !store.gone?.() && (store.available || store.status?.()==='unavailable')?store:null;
     }
     // This conversation's rounds (seen-latest.js rounds), kept per conversation identity and scope, with a Claude host
     // Manager's pending background tasks, so a wake-up names its task by run id even from a server without task run ids.

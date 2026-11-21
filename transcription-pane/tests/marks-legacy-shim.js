@@ -28,6 +28,8 @@
       };
       if ((opts.method || 'GET') === 'GET') {
         const answer = await envelope(await inner(path, {}));
+        // recoverRead's uncached=1 must see the fixture's current bytes, even when rev still matches.
+        if (u.searchParams.get('uncached') === '1') return answer;
         const rev = u.searchParams.get('rev');
         if (rev && answer.ok) { const data = await read(answer); return data.revision === rev ? reply(200, {schemaVersion: 1, kind, revision: rev, unchanged: true}) : reply(200, data); }
         return answer;

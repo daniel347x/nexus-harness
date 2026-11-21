@@ -81,7 +81,7 @@ class RoundReadsKind:
 
     name = round_reads.KIND
     body_limit = 512 * 1024
-    query_fields = frozenset({'of', 'session', 'rev'})
+    query_fields = frozenset({'of', 'session', 'rev', 'uncached'})
 
     def __init__(self, store=None):
         self.store = store if store is not None else round_reads.RoundReads()
@@ -91,7 +91,7 @@ class RoundReadsKind:
         conversation not on screen: the Programs rows' unread counts); POST {schemaVersion: 1, session, set}."""
         if isinstance(args, Query):
             if len({'of', 'session'} & set(args)) != 1 or set(args) - self.query_fields:
-                raise MarkError(400, 'schema', 'round reads take of=<item key> or session=<session key>, and an optional rev=')
+                raise MarkError(400, 'schema', 'round reads take of=<item key> or session=<session key>, and an optional rev= or uncached=1')
             if 'session' in args:
                 if not item_keys.SESSION.fullmatch(args['session']):
                     raise MarkError(400, 'schema', 'session= takes a canonical session key (claude:cc-… or opencode:ses_…)')
@@ -107,9 +107,9 @@ class RoundReadsKind:
             raise MarkError(400, 'schema', 'round reads take {schemaVersion: 1, session, set: {item key: true|false|null}}')
         return args['session']
 
-    def read(self, shard, rev):
+    def read(self, shard, rev, *, uncached=False):
         try:
-            return self.store.read(shard, rev)
+            return self.store.read(shard, None if uncached else rev)
         except round_reads.ReadFailure as error:
             raise MarkError(502, 'read-failure', str(error)) from None
 
@@ -124,7 +124,7 @@ class RoundReadsKind:
 #   id=opc-pane@DocumentKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The single-document kind interface (the marks layer's second shape; LegacyKind answers the same envelope over the marks that predate the layer): shard_of answers None, a GET takes only rev=, a POST is {schemaVersion: 1, set: {entity key of the kind's forms: value | null}} (1 to max_keys); read and write go to one mark_document.MarkDocument, whose entries the kind's check(key, value, old, now) validates and stamps on write and valid(key, value) keeps on read. A new single-document kind is a subclass naming its MARK_FILES entry, forms and check, and a KINDS entry.,
+#   comment=The single-document kind interface (the marks layer's second shape; LegacyKind answers the same envelope over the marks that predate the layer): shard_of answers None, a GET takes rev= or uncached=1, a POST is {schemaVersion: 1, set: {entity key of the kind's forms: value | null}} (1 to max_keys); read and write go to one mark_document.MarkDocument, whose entries the kind's check(key, value, old, now) validates and stamps on write and valid(key, value) keeps on read. uncached=1 re-reads even when the stamp matches. A new single-document kind is a subclass naming its MARK_FILES entry, forms and check, and a KINDS entry.,
 # ]
 class DocumentKind:
     """A single-document kind: one permanent Library document (mark_document.MarkDocument) of valued entries."""
@@ -134,7 +134,7 @@ class DocumentKind:
     forms = frozenset()  # the entity-key forms (ENTITY) it accepts
     body_limit = 512 * 1024
     max_keys = 100
-    query_fields = frozenset({'rev'})
+    query_fields = frozenset({'rev', 'uncached'})
 
     def __init__(self, store=None):
         self.store = store if store is not None else mark_document.MarkDocument(self.name, self.mark)
@@ -158,7 +158,7 @@ class DocumentKind:
         """GET [?rev=]; POST {schemaVersion: 1, set: {entity key: value | null}}. One document: no shard."""
         if isinstance(args, Query):
             if set(args) - self.query_fields:
-                raise MarkError(400, 'schema', f'{self.name} takes only an optional rev=')
+                raise MarkError(400, 'schema', f'{self.name} takes an optional rev= or uncached=1')
             return None
         if (not isinstance(args, dict) or set(args) != {'schemaVersion', 'set'}
                 or type(args['schemaVersion']) is not int or args['schemaVersion'] != 1
@@ -174,9 +174,9 @@ class DocumentKind:
                 raise MarkError(400, 'schema', f'{self.name} keys are ' + ' or '.join(f + ':' for f in sorted(self.forms)))
         return None
 
-    def read(self, shard, rev):
+    def read(self, shard, rev, *, uncached=False):
         try:
-            return self.store.read(rev)
+            return self.store.read(None if uncached else rev)
         except mark_document.ReadFailure as error:
             raise MarkError(502, 'read-failure', str(error)) from None
 
@@ -404,7 +404,7 @@ def _results_committed(entries, outcomes):
 #   id=opc-marks@LegacyKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The marks that predate the layer (U2), each a kind over its existing store with no change to its file, format or lock: GET [?rev=] answers the single-document envelope {schemaVersion, kind, revision, entries} from the store's own fresh read (revision = the legacy file's mtime_ns-size; an unreadable or unparseable file answers 502 and is never copied aside by a GET); POST {schemaVersion: 1, set: {key: value | null}} (a promised-batch kind also takes operationId) checks every key (the kind's forms and the store's own key check) and value first, then ONE store batch callback applies them all and publishes once under the store's existing locks, answering the operation receipt (operation id, captured kind, confirmed|uncertain, per-key prior and result values) beside the committed entries and revision captured under the same lock; a failed publication answers 502 unconfirmed with the uncertain receipt (priors, no invented result) so today's client shows the save was not confirmed — no partial commit — and a fresh read that proves every key's result committed answers 200 confirmed instead. A no-effect batch over a damaged document answers 502 read-failure (the store cannot be read, as a GET does) and publishes nothing, with no receipt. A subclass names its store, forms, current() and prepare(key, value), a per-key change for the batch.,
+#   comment=The marks that predate the layer (U2), each a kind over its existing store with no change to its file, format or lock: GET [?rev=][?uncached=1] answers the single-document envelope {schemaVersion, kind, revision, entries} from the store's own fresh read (revision = the legacy file's mtime_ns-size; an unreadable or unparseable file answers 502 and is never copied aside by a GET). A pins GET that returns entries takes that witness inside the store lock. uncached=1 re-reads even when the stamp matches. POST {schemaVersion: 1, set: {key: value | null}} (a promised-batch kind also takes operationId) checks every key (the kind's forms and the store's own key check) and value first, then ONE store batch callback applies them all and publishes once under the store's existing locks, answering the operation receipt (operation id, captured kind, confirmed|uncertain, per-key prior and result values) beside the committed entries and revision captured under the same lock; a failed publication answers 502 unconfirmed with the uncertain receipt (priors, no invented result) so today's client shows the save was not confirmed — no partial commit — and a fresh read that proves every key's result committed answers 200 confirmed instead. A no-effect batch over a damaged document answers 502 read-failure (the store cannot be read, as a GET does) and publishes nothing, with no receipt. A subclass names its store, forms, current() and prepare(key, value), a per-key change for the batch.,
 # ]
 class LegacyKind:
     """A mark with a legacy file: §16's single-document envelope over its existing store (U2), the file unchanged.
@@ -423,7 +423,7 @@ class LegacyKind:
     forms = frozenset()  # the entity-key forms (their prefixes) it accepts; the store's own check has the last word
     body_limit = 512 * 1024
     max_keys = 100
-    query_fields = frozenset({'rev'})
+    query_fields = frozenset({'rev', 'uncached'})
     write_promise = 'per-key'
 
     def __init__(self, store=None):
@@ -454,7 +454,7 @@ class LegacyKind:
         also takes operationId, echoed in its receipt). One document: no shard."""
         if isinstance(args, Query):
             if set(args) - self.query_fields:
-                raise MarkError(400, 'schema', f'{self.name} takes only an optional rev=')
+                raise MarkError(400, 'schema', f'{self.name} takes an optional rev= or uncached=1')
             return None
         optional = {'operationId'} if self.write_promise == 'batch' else set()
         if (not isinstance(args, dict) or not {'schemaVersion', 'set'} <= set(args)
@@ -471,9 +471,9 @@ class LegacyKind:
     def envelope(self, revision, entries):
         return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'entries': json.loads(json.dumps(entries))}
 
-    def read(self, shard, rev):
+    def read(self, shard, rev, *, uncached=False):
         revision = mark_document._stamp(self.store.path)
-        if rev is not None and rev == revision:
+        if not uncached and rev is not None and rev == revision:
             return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
         try:
             return self.envelope(revision, self.current())
@@ -527,6 +527,9 @@ class LegacyKind:
                         'the store could not confirm the save; nothing was half-applied', payload)
 
 
+_pins_witness = threading.local()
+
+
 class PinsKind(LegacyKind):
     """A SessionPins-shaped store, {schemaVersion: 1, <payload>: {key: entry}, …} in its own Library file: its entries
     are what its pane route answered (active entries only), its keys pass the store's own check. One POST set is one
@@ -539,10 +542,22 @@ class PinsKind(LegacyKind):
         return self.store_class()
 
     def current(self):
-        standing = self.store.standing()  # a fresh read, and whether the file could be read at all
-        if standing['state'] == 'unreadable':
-            raise mark_document.ReadFailure(f'{self.name} cannot be read: {standing["detail"] or "not a JSON object"}')
-        return standing['pins']
+        shot = self.store.snapshot()  # fresh read; the witness is taken under the same lock as the entries
+        _pins_witness.revision = shot['revision']
+        if shot['state'] == 'unreadable':
+            raise mark_document.ReadFailure(f'{self.name} cannot be read: {shot["detail"] or "not a JSON object"}')
+        return shot['pins']
+
+    def read(self, shard, rev, *, uncached=False):
+        """A matching rev is a stat only. A full read pairs entries with the witness taken inside the store lock."""
+        if not uncached and rev is not None and rev == mark_document._stamp(self.store.path):
+            return {'schemaVersion': 1, 'kind': self.name, 'revision': rev, 'unchanged': True}
+        try:
+            entries = self.current()
+        except mark_document.ReadFailure as error:
+            raise MarkError(502, 'read-failure', str(error)) from None
+        revision = getattr(_pins_witness, 'revision', None) or mark_document._stamp(self.store.path)
+        return self.envelope(revision, entries)
 
     def checked(self, key, value):
         self.form(key)
@@ -640,7 +655,7 @@ class ViewRootsKind(LegacyKind):
 
     name, forms = 'view-roots', frozenset({'view'})
     body_limit = view_roots.BODY_LIMIT
-    query_fields = frozenset({'rev', 'key'})
+    query_fields = frozenset({'rev', 'key', 'uncached'})
     write_promise = 'per-key'  # U03's per-op locked snapshots, kept as they are
 
     def __init__(self, store=None, metadata=None):
@@ -654,7 +669,7 @@ class ViewRootsKind(LegacyKind):
         """GET [?rev=][&key=<root key>] (the one root whose whole inner history comes back); POST set, or an op."""
         if isinstance(args, Query):
             if set(args) - self.query_fields:
-                raise MarkError(400, 'schema', 'view-roots takes an optional rev= and key=<root key>')
+                raise MarkError(400, 'schema', 'view-roots takes an optional rev=, key=<root key> or uncached=1')
             if 'key' in args and not view_roots.KEY.fullmatch(args['key']):
                 raise MarkError(400, 'schema', 'a root key is required')
             return args.get('key')
@@ -671,10 +686,10 @@ class ViewRootsKind(LegacyKind):
         out.update({f: listed[f] for f in note_saves.RESULT_FIELDS if f in listed})
         return out
 
-    def read(self, shard, rev):
+    def read(self, shard, rev, *, uncached=False):
         try:
             revision, listed = self.store.read(shard, snapshot=True)
-            if shard is None and rev is not None and rev == revision:
+            if not uncached and shard is None and rev is not None and rev == revision:
                 return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
             return self.envelope(revision, listed)
         except OSError as error:

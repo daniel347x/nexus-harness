@@ -244,7 +244,7 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The one message-round ledger for desktop and phone, live and History: split supplies every assistant text message, even beside calls; judge supplies its own star, read key, time and jump target. A metadata row (isMeta) never becomes an entry, a reply or a read key. Existing item keys keep identities stable through native row replacements; a represented row replaced by a partial or textless row leaves no stale completed entry. Node-less outlines join resident rows through the same summary, retaining entries outside the window. Receipts retain run wake facts, never a one-reply filter. Explicit read marks alone determine unread positions, exactly as unread counts Programs rows. No separate History painter or favorite store.,
+    //   comment=The one message-round ledger for desktop and phone, live and History. Explicit read marks alone determine unread positions. An unavailable marks read still uses the last list; only a 404 drops it. No separate History painter or favorite store.,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
     // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the
@@ -256,7 +256,7 @@
     // reads: the round-reads client (marks.js) for a Manager conversation, else null (nothing is unread).
     function rounds(key, items, {epoch = null, tasks = [], end = true, outline = null, history = null, reads = null} = {}) {
       tally();  // the round under way: whatever of it is on screen now is no longer new
-      const ledger = ledgerOf(key), on = shown(), store = reads?.available ? reads : null;
+      const ledger = ledgerOf(key), on = shown(), store = reads && !reads.gone?.() && (reads.available || reads.status?.() === 'unavailable') ? reads : null;
       if (history && ledger.historyEpoch !== epoch) {
         ledger.entries.clear(); ledger.historyEpoch = epoch; ledger.historyExact = false;
       }
@@ -482,7 +482,7 @@
   async function markAllRead(doc, rounds, reads, tracker) {
     const keys = (rounds?.rounds || []).filter(entry => entry.read === false && entry.info.readKey).map(entry => entry.info.readKey);
     tracker?.quiet?.();
-    if (!reads?.available || !keys.length) return 0;
+    if (!reads || reads.gone?.() || !(reads.available || reads.status?.() === 'unavailable') || !keys.length) return 0;
     const receipt = await reads.setMany(Object.fromEntries(keys.map(key => [key, true])));
     if (!receipt) return 0;
     const confirmed = receipt.chunks.filter(chunk => chunk.state === 'confirmed').reduce((n, chunk) => n + chunk.keys.length, 0);
@@ -627,11 +627,12 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared desktop and phone Rounds list: one keyed row per assistant text message and each user message once, with stars, notes, menus, read dots and whole-message reads. Shared note disclosures preview the note text and keep keyed choices across repaints and filters. Filtering retains unread entries; in-place paints keep list position and last-opened markers. Controls are siblings of the jump; only note handles open View. No request or conversation scroll of its own.,
+  //   comment=The shared desktop and phone Rounds list. Stars, notes, menus and read dots stay while a marks read is unavailable and the last list remains; only a 404 removes them. Controls are siblings of the jump. No request or conversation scroll of its own.,
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null}) {
     const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.key, li]));
-    const store = stars?.store?.available ? stars.store : null, only = !!(store && stars.only), marks = reads?.available ? reads : null;
+    const usable = kind => kind && !kind.gone?.() && (kind.available || kind.status?.() === 'unavailable');
+    const store = usable(stars?.store) ? stars.store : null, only = !!(store && stars.only), marks = usable(reads) ? reads : null;
     const notes = !!store && typeof store.noteLine === 'function' && typeof store.noteButton === 'function', menus = !!store && typeof store.itemMenu === 'function';
     const folds = notes ? roundNoteFolds(list) : list.roundNoteFolds;
     if (folds) { folds.actions.hidden = !notes; folds.onLayout = onNoteLayout; }

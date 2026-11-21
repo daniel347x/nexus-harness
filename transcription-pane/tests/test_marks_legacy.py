@@ -6,6 +6,7 @@ import scratch_settings  # Must precede every project import (including server's
 from contextlib import contextmanager
 import http.client
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -833,6 +834,54 @@ class RecentRoots(Twins):
             path.write_bytes(junk)
             assert self.kind('view-roots')[0] == 502 and path.read_bytes() == junk
             assert self.new.request('/api/view/roots')[1]['roots'] == []  # the old route: as before
+
+
+class UncachedRead(Twins):
+    """U17: uncached=1 re-reads a same-stamp restore; a pins GET pairs entries with the in-lock witness."""
+
+    def test_stars_uncached_sees_a_same_stamp_restore_and_a_rev_poll_does_not(self):
+        status, written = self.new.request('/api/marks/stars', 'POST', kind_set({PROGRAM: {}}))
+        assert status == 200
+        rev = written['revision']
+        assert self.new.request('/api/marks/stars?rev=' + quote(rev, safe=''))[1]['unchanged'] is True
+        path = self.new.path('stars')
+        stat = path.stat()
+        raw = path.read_bytes()
+        restored = raw.replace(b'1700000001.0', b'1700000002.0', 1)
+        assert restored != raw and len(restored) == len(raw)
+        path.write_bytes(restored)
+        os.utime(path, ns=(stat.st_mtime_ns, stat.st_mtime_ns))
+        assert self.new.request('/api/marks/stars?rev=' + quote(rev, safe=''))[1]['unchanged'] is True
+        status, fresh = self.new.request('/api/marks/stars?uncached=1&rev=' + quote(rev, safe=''))
+        assert status == 200 and fresh.get('unchanged') is not True
+        assert fresh['entries'][PROGRAM]['pinned_at'] == 1700000002.0
+
+    def test_view_roots_uncached_sees_a_same_stamp_restore(self):
+        status, written = self.new.request('/api/marks/view-roots', 'POST', {
+            'schemaVersion': 1, 'op': 'visit', 'key': 'node:ap:ROOTA1',
+            'root': {'id': 1, 'root': True, 'handle': '[ap:ROOTA1]', 'how': 'node', 'name': 'Root one'}})
+        assert status == 200
+        rev = written['revision']
+        path = self.new.path('view-roots')
+        stat = path.stat()
+        raw = path.read_bytes()
+        restored = raw.replace(b'Root one', b'Root two', 1)
+        assert restored != raw and len(restored) == len(raw)
+        path.write_bytes(restored)
+        os.utime(path, ns=(stat.st_mtime_ns, stat.st_mtime_ns))
+        assert self.new.request('/api/marks/view-roots?rev=' + quote(rev, safe=''))[1]['unchanged'] is True
+        status, fresh = self.new.request('/api/marks/view-roots?uncached=1')
+        assert status == 200 and fresh['entries']['view:node:ap:ROOTA1']['root']['name'] == 'Root two'
+
+    def test_pins_full_read_pairs_entries_with_the_in_lock_witness(self):
+        self.new.request('/api/marks/stars', 'POST', kind_set({PROGRAM: {}}))
+        with patch('marks.mark_document._stamp', return_value='stale-outside-stamp'):
+            status, reply = self.new.request('/api/marks/stars')
+        assert status == 200 and reply['revision'] != 'stale-outside-stamp'
+        assert PROGRAM in reply['entries']
+        shot = self.new.stores['stars'].snapshot()
+        assert shot['revision'] == reply['revision']
+        assert shot['pins'] == reply['entries']
 
 
 if __name__ == '__main__':
