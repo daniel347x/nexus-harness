@@ -1759,10 +1759,10 @@ def _sealed_model(ap, value, twin, parse, default):
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Routes existing selectors plus the one verbose boom, look or ask: with no question -v is the standing account (the sealed writer, --summary-model); one hint normalization for --hint / --hint-file PATH / --hint-file -, and a nonblank question on the verbose path is always a tool question (--tools implied at its default size; --tools [SIZE], implying -v, sets it: a gatherer then one answering agent with tools; SIZE by tool_numbers, a handle after the flag an invalid size), --json -v included; one-line refusals: --tools with no question, a question with no program or several (a question goes to one program), --summary-model beside a question (it names the standing account's writer); --no-summary wins, nothing runs; --standalone (an agent's question kept out of Dan's follow-up thread); the overrides --answer-agent, --research-agent (the gatherer in both modes), --helper-agent, --combiner-model and --check-model (Claude ids only; each flag beats its OC_VIEW_* twin, and the run records what was used), --no-chinese, --refresh, and --wait / --wait-on (a build receipt's program, question, standalone flag, no-Chinese rule, size and overrides, never resent); help distinguishes clean pending Manager text from other callers and JSON's unchanged exit 2; --research is gone, an ordinary argparse error; a boom seat (launch stamp oc_view.answer or oc_view.research) never starts a summary build, -v --no-summary still allowed; --find QUESTION (or --wait-on find-…) goes to the program search (route_find); named plain JSON retains its existing refusal.,
+#   comment=Routes existing selectors plus the one verbose boom, look or ask. With no question -v is the sealed standing account (--summary-model); --wait includes its freshness check or eligible replacement even with a cache hit. A nonblank question on the verbose path is always a tool question; --tools SIZE sets its size, and one hint normalization serves --hint and --hint-file. A question needs exactly one named program and cannot use --summary-model; --no-summary wins, and a boom seat can only look with --no-summary. --wait-on preserves the receipt's program, question, standalone flag, no-Chinese rule, size and tool overrides without resending. Help distinguishes proven Manager text pending from other callers and JSON; --find routes to program search.,
 # ]
 def main(argv: list[str] | None = None) -> None:
-    """Route old modes and additive instant account and tool-mode options without changing classic selectors."""
+    """Route classic selectors, standing accounts and tool questions, with optional waiting."""
     from oc_view_cache import TOOL_DEFAULT_SIZE, TOOL_MAX_TOKENS, TOOL_MIN_TOKENS, TOOL_SIZES, tool_numbers
     from oc_view_summary import DEFAULT_MODEL, TOOL_COMBINER_MODEL
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -1833,7 +1833,11 @@ def main(argv: list[str] | None = None) -> None:
                          "--research-agent or --answer-agent warns and uses the default, the gatherer's helpers are "
                          "Haiku only, and the request never joins a build started without the rule")
     ap.add_argument("--wait", metavar="SECONDS", type=int, default=None,
-                    help="NOW: wait up to SECONDS for the requested account (or with --refresh), then show it; still building prints --wait-on and exits 0 for proven Manager text, 2 for other callers and JSON. A Manager runs it in the background (Claude Code: Bash run_in_background: true, timeout: 3600000; OpenCode: the shell tool's background: true); its own foreground wait stops at 30 s")
+                    help="NOW: wait up to SECONDS for the requested answer or the standing account's freshness check "
+                         "and eligible replacement, even if a cached account exists. Still building prints --wait-on "
+                         "and exits 0 for proven Manager text, 2 for other callers and JSON. A Manager runs it in the "
+                         "background (Claude Code: Bash run_in_background: true, timeout: 3600000; OpenCode: the "
+                         "shell tool's background: true); its own foreground wait stops at 30 s")
     ap.add_argument("--wait-on", metavar="RUN", action="append", default=None,
                     help="keep waiting on a build a previous --wait named, then show its program's account for the same question (never resend the question); default wait 540 s")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,

@@ -391,7 +391,8 @@ Receipts (`~/.local/state/opencode-companion/view-find/`) and run files (`oc-scr
 after seven days.
 
 **One verbose boom, look or ask.** `-v` with no question shows the program's **standing account** (the empty
-question): what its records say, kept current, at once. `--hint "What changed, and what should I try?"` asks one
+question): the latest stored account plus live context. A look checks its records for eligible changes; nothing
+rebuilds on a schedule. `--hint "What changed, and what should I try?"` asks one
 named program a question, and every question is a tool question (*Tool mode*, below: agents with tools dig,
 about 15 minutes), with its own cached answer (one per program × question) built from the program's records,
 never on the standing account or another answer; a question with no program named, or several, refuses (*a
@@ -416,8 +417,9 @@ EOF
 endings become LF, trailing newlines go), so the same words make one key (with the same earlier questions
 attached, below); whitespace-only is the standing
 account; case, internal spaces and Unicode separators are preserved. Model/effort/policy are compatibility
-properties, not key fields. `--wait SECONDS` returns at once when the requested account is ready; otherwise (or
-with `--refresh`) it waits for that build and prints the finished account. Past the wait it exits 2 with one
+properties, not key fields. `--wait SECONDS` waits for the standing account's freshness check and any eligible
+replacement, even on a cache hit. A stored tool answer still returns without waiting unless you ask for `--refresh`.
+If the receipt is still pending, it shows the known view and exits 2 (0 for proven Manager text) with one
 `--wait-on RUN` line: run it again (`oc.sh view --wait-on RUN --wait 540`; a Manager, `--wait 3000` in the
 background), never resending the question. A Manager's own foreground wait stops at 30 s (`oc_view_now.manager_call`
 finds its call in its Claude transcript or OpenCode history; any other caller waits as asked), and its line says to
@@ -446,11 +448,13 @@ with `standalone: true`, which `earlier_questions` never offers, so an agent's q
 the same words later asked without it make the account an ordinary one, and a rebuild by a standalone ask never
 takes an ordinary one back. Without a question the flag does nothing; `--wait-on` takes it from the receipt.
 
-**Immediate display and the common background owner.** A verbose request displays its requested account first,
+**Immediate display and the common background owner.** Without `--wait`, a verbose request displays its requested account first,
 else a labelled fallback: for the standing account, the newest standing account (an earlier boom version's accounts
 stay readable) or the newest answer to a question; for a question, an older answer to the same words if one is
 still kept, else the newest standing account (`oc_view_cache.newest_standing`), else none, never another
-question's answer. Its generation time, writer and coverage remain those of the account actually shown. With no account it returns the useful core/card and live messages, `summary.status: skipped` and a pending
+question's answer. Its generation time, writer and coverage remain those of the account actually shown. A cached
+standing account says when a freshness check or replacement is pending, or a replacement has failed.
+With no account it returns the useful core/card and live messages, `summary.status: skipped` and a pending
 descriptor, not a made-up summary or a wait for the model. Recent messages are collected from the native hour
 set, including relevant handoff Conductors and a quick job's primary worker, deduplicated and chronological, in
 whole rounds: a round the hour touches comes from its opening, even before the hour (at most 400 native rows back
@@ -470,7 +474,9 @@ sealed writer's time limit is 180 s up to 200K estimated prompt tokens and grows
 at 700K).
 
 **Updates and deltas.** Ordinary source changes (reports, continuations, quick legs and any note-bearing program
-record) wait inside the key's successful-generation hour; new or incompatible keys and changed
+record) wait inside the key's successful-generation hour. If the check sees candidate changes within that hour,
+`--wait` returns the cached account with the next eligible time and up to five newer record handles and titles.
+This metadata-only list can include clock-only edits and does not replace reading the records. New or incompatible keys and changed
 purpose/SkyView/Brief/assignment are exceptions. New native messages alone, outside AP/file changes and
 saved-query changes are **not** generation triggers; age alone spends nothing; unknown freshness is a free
 metadata probe behind the displayed account. **A question is never a delta:** its tool run starts from the

@@ -961,6 +961,44 @@ def test_a_ready_requested_account_returns_at_once_with_wait(world, capsys, monk
     assert raised.value.code == 0
 
 
+@pytest.mark.parametrize("outcome", ["ready", "pending", "failed"])
+def test_wait_includes_a_cached_standing_accounts_probe(world, capsys, monkeypatch, outcome):
+    populated(world)
+    calls, waited = [], []
+    receipt = {"runId": "run-1", "program": "program-uuid", "mode": "summary", "hint": None,
+               "kind": "probe", "state": "launching"}
+
+    def observe(*args, **kw):
+        calls.append(kw)
+        return {**S.summary_result("ready", model=kw["model"], effort=kw["effort"]),
+                "at": NOW / 1000, "cached": True, "mode": "summary", "cache": {"focusMatched": True},
+                "update": receipt.copy(),
+                "text": "Rebuilt standing account." if receipt["state"] == "ready" else "Old standing account."}
+
+    def wait(pending, seconds):
+        waited.append((pending, seconds))
+        if outcome == "pending":
+            return pending
+        receipt.update(state=outcome, error="Fixture writer failed." if outcome == "failed" else None)
+        return []
+
+    monkeypatch.setattr(R, "observe", observe)
+    monkeypatch.setattr(R, "find_run", lambda *a, **kw: receipt)
+    monkeypatch.setattr(R, "wait_runs", wait)
+    with pytest.raises(SystemExit) as raised:
+        V.main(["-v", "AAAAAA", "--wait", "30"])
+    out = capsys.readouterr().out
+    assert waited == [([("program-uuid", "run-1")], 30)]
+    assert "collected" not in calls[0]
+    assert raised.value.code == {"ready": 0, "pending": 2, "failed": 4}[outcome]
+    if outcome == "pending":
+        assert len(calls) == 1 and "--wait-on run-1" in out
+    else:
+        assert calls[1]["collected"] == {"program-uuid": "run-1"} and not calls[1]["refresh"]
+    assert ("Rebuilt standing account." in out) is (outcome == "ready")
+    assert ("Old standing account." in out) is (outcome != "ready")
+
+
 def _transcript(directory, *entries):
     path = directory / "manager.jsonl"
     path.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")

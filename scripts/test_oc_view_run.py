@@ -506,6 +506,42 @@ def test_unknown_probe_is_metadata_only_and_never_spends_on_unchanged_records(ca
     assert cache.load_entry(key)["account"] == before["account"]
 
 
+def test_standing_probe_returns_small_metadata_delta_inside_generation_hour(cache, monkeypatch):
+    cut = {"nodes": {"one": {"modifiedAt": 8900}}}
+    key, before = seed(cache, cut=cut)
+    observe = dict(model=CONFIG["model"], effort=CONFIG["effort"], json_mode=True, cache=cache, now=10000,
+                   live_reader=lambda *a, **kw: {"text": "Native messages remain here."})
+    shown = R.observe(row(), window(), **observe, start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert shown["cache"]["focusMatched"] and shown["text"].startswith("Cached standing account; checking")
+    run_id = shown["update"]["runId"]
+    revised = {"id": "one", "handle": "[ap:REPORT]", "title": "Same-size report edit", "modifiedAt": 9900,
+               "change": None, "programRecord": True, "observed": True}
+    other = {**revised, "id": "outside", "handle": "[ap:EXTRNL]", "programRecord": False, "change": True}
+    new = [{**revised, "id": str(n), "handle": f"[ap:LEG00{n}]", "title": f"New leg {n}", "modifiedAt": 9800 - n,
+            "change": True} for n in range(5)]
+
+    async def metadata(*a, **kw):
+        return {"changed": True, "purposeChanged": False, "inventory": [other, *new, revised]}
+
+    async def no_bodies(*a, **kw):
+        pytest.fail("The successful-generation hour holds ordinary record changes")
+
+    no_bodies.__module__ = "oc_view_story"
+    monkeypatch.setattr(T, "probe_program", metadata)
+    monkeypatch.setattr(R, "_purpose_probe", lambda *a: asyncio.sleep(0, result=False))
+    result = asyncio.run(R.owner(cache, run_id, wf=WF(), gather=no_bodies,
+                                quota=lambda: pytest.fail("No writer admission on a held update"), clock=lambda: 10001))
+    assert result["state"] == "ready" and result["noGeneration"] and result["nextAutomaticAt"] == 12600
+    monkeypatch.setattr(R, "request", lambda *a, **kw: pytest.fail("Collection must not launch another check"))
+    shown = R.observe(row(), window(), **observe, collected={PROGRAM: run_id})
+    assert shown["at"] == before["account"]["at"] and shown["update"]["runId"] == run_id
+    assert "**New or revised records to check** (metadata only):\n- [ap:REPORT] · Same-size report edit" in shown["text"]
+    assert "1 more candidate records" in shown["text"]
+    assert "[ap:EXTRNL]" not in shown["text"] and "[ap:LEG004]" not in shown["text"]
+    assert "Native messages remain here." in shown["text"]
+    assert cache.load_entry(key)["cut"] == cut and cache.load_entry(key)["account"] == before["account"]
+
+
 def sized_bundle(characters, **extra):
     value = bundle()
     value.update(text="Whole report. " + "x" * characters, **extra)

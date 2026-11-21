@@ -1002,7 +1002,7 @@ class NowSnapshot:
 #   id=oc-view-now@build_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds one shared NOW snapshot (the live rows, then History's names, 📦 trimmed marks and trimmed programs through history_rows, then each program's agent count and first activity through program_reach) with existing selections records and detail; account observation returns cached perspective and live messages while the common owner handles eligible ordinary or tool-mode replacements (--tools and its overrides passed through to summarize_rows).,
+#   comment=Builds one shared NOW snapshot with live rows, History names and trimmed programs, and program reach. Account observation shows the cached perspective and live messages while the common owner handles eligible replacements; on collection it passes the completed standing receipts so the second look does not start another freshness check.,
 # ]
 async def build_now(args) -> NowSnapshot:
     """Build one NOW observation, with immediate account projection and detached replacements, never a model wait."""
@@ -1049,7 +1049,8 @@ async def build_now(args) -> NowSnapshot:
                                            answer_agent=getattr(args, "answer_agent", None),
                                            helper_agent=getattr(args, "helper_agent", None),
                                            check_model=getattr(args, "check_model", None),
-                                           combiner_model=getattr(args, "combiner_model", None))
+                                           combiner_model=getattr(args, "combiner_model", None),
+                                           **({"collected": args.collected_standing} if getattr(args, "collected_standing", None) else {}))
     elif targets:
         from oc_view_summary import model_choice, summary_result
         model, effort = model_choice(getattr(args, "summary_model", None))
@@ -1137,15 +1138,22 @@ def snapshot_wire(snapshot: NowSnapshot) -> dict:
             "entries": [entry_wire(r, snapshot) for r in snapshot.selection.rows], "error": error}
 
 
+# @beacon[
+#   id=oc-view-now@pending_builds,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Selects active standing account checks or builds for --wait even on a matching cache hit; a tool question still waits only when the requested answer is missing or explicitly refreshed.,
+# ]
 def pending_builds(snapshot, *, refresh=False) -> list:
-    """(program, runId) of each requested account still being built: a fallback or nothing is shown, or --refresh."""
+    """Return (program, runId) pairs to wait on, including a standing account's freshness probe."""
+    from oc_view_run import TERMINAL
     pending = []
     for detail in snapshot.details.values():
         summary = detail.summary or {}
         run = summary.get("update") or {}
-        if not run.get("runId") or run.get("state") in ("ready", "failed"):
+        if not run.get("runId") or run.get("state") in TERMINAL:
             continue
-        if refresh or not (summary.get("cache") or {}).get("focusMatched"):
+        if refresh or summary.get("mode") == "summary" or not (summary.get("cache") or {}).get("focusMatched"):
             pending.append((run.get("program"), run["runId"]))
     return pending
 
@@ -1307,10 +1315,10 @@ def wait_on_line(pending, seconds, manager: dict | None = None) -> str:
 #   id=oc-view-now@run_now,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Collect once and project text or unchanged machine JSON; unfinished text waits lead with the exact re-arm and end cleanly for a proven Manager only. Other callers and partial or error observations retain exit 2. Manager foreground waits stop at 30 s; JSON keeps stderr diagnostics and never checks Manager identity.,
+#   comment=Collect and project the same text or machine snapshot; --wait includes a cached standing account's active check or replacement, and the final observation collects those receipts without starting them again. Unfinished waits lead with the exact re-arm; only proven Manager text can end cleanly while pending, and its foreground wait stops at 30 s. JSON keeps stderr diagnostics and never checks Manager identity.,
 # ]
 async def run_now(args) -> int:
-    """Collect once, then choose the text or machine projection, never a separately owned observation path."""
+    """Use one observation path for both projections, also when collecting finished waits."""
     machine = getattr(args, "json", False)
     wait = getattr(args, "wait", None)
     unfinished, manager, failed = [], None, []
@@ -1323,18 +1331,23 @@ async def run_now(args) -> int:
                 if wait is not None:
                     pending = pending_builds(snapshot, refresh=getattr(args, "refresh", False))
             if pending:
-                from oc_view_run import wait_runs
+                from oc_view_run import find_run, wait_runs
                 if not machine:   # a Manager waits in the background; its own foreground wait stops early
                     manager = await asyncio.to_thread(manager_call, wait)
                     if manager and manager["foreground"]:
                         wait = MANAGER_FOREGROUND_S
                 unfinished = await asyncio.to_thread(wait_runs, pending, wait or 0)
-                if not machine:
-                    from oc_view_run import find_run
-                    failed = [run for program, run_id in pending
-                              if (run := find_run(run_id, program=program)) and run.get("state") == "failed"]
-                if snapshot is None or len(unfinished) < len(pending):
-                    # Observe once more: the finished account is now the requested one. Never re-trigger a refresh.
+                collect = snapshot is None or len(unfinished) < len(pending)
+                if collect or not machine:
+                    receipts = [run for program, run_id in pending
+                                if (run := find_run(run_id, program=program))]
+                    if not machine:
+                        failed = [run for run in receipts if run.get("state") == "failed"]
+                if collect:
+                    # For standing accounts, project this work's result (or its still-pending
+                    # receipt on a timed-out --wait-on). Do not open a second probe on collection.
+                    args.collected_standing = {run["program"]: run["runId"] for run in receipts
+                                               if run.get("mode") == "summary" and run.get("hint") is None}
                     args.refresh = False
                     snapshot = await build_now(args)
     except Exception as error:  # noqa: BLE001 — a valid machine request still has one explicit failure envelope

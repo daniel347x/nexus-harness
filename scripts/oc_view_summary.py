@@ -613,13 +613,14 @@ def state_text(row, window) -> str:
 #   id=oc-view-summary@summarize_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The immediate summary owner returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner and one resolved investigator; a question is always a tool question (--tools, or its default size when none is given), its answering agent, helper agent and gatherer resolved once here (flag, environment twin, default) under the no-Chinese rule, its check and combiner models passed as given; with no question it is the standing account on the sealed writer, unchanged; --standalone and --no-chinese (or OC_VIEW_NO_CHINESE) are passed through for the whole call, observe adding a company-facing program's rule; a waiting caller attaches no marker AP.,
+#   comment=Returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner. Passes collected standing receipts through on the second look after a wait. A question is always a tool question: resolves answering agent, helper and gatherer once (flag, environment twin, default) under the no-Chinese rule; passes its size, check and combiner models and standalone flag. A waiting caller attaches no marker AP.,
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, refresh=False,
                    json_mode=False, research_agent=None, wait=False, standalone=False, no_chinese=False, tools=None,
-                   answer_agent=None, helper_agent=None, check_model=None, combiner_model=None) -> dict:
+                   answer_agent=None, helper_agent=None, check_model=None, combiner_model=None, collected=None) -> dict:
     """No full source reads, prepared files, gatherer or account writer runs on this foreground path (a question's
     small follow-up selector call is the one exception: oc_view_run.follow_up).
+    `collected` carries standing receipts that the caller has already waited on.
 
     A question (a nonblank `hint`) is always asked in tool mode ([ap:GMOCN3] §2.1, §10; [ap:UZA2ED] §4): `tools`
     (--tools: oc_view_cache.tool_numbers' dict, or a size it reads) sets its size, the default size when absent;
@@ -649,7 +650,8 @@ def summarize_rows(rows, window, *, model=None, records=None, structured=False, 
             out[row.handle] = observe(row, window, model=model, effort=effort, hint=hint,
                                       mode="tools" if extra else "summary", refresh=refresh,
                                       json_mode=json_mode or wait, research_agent=agent, standalone=standalone,
-                                      no_chinese=no_chinese, **extra)
+                                      no_chinese=no_chinese, **extra,
+                                      **({"collected": collected} if collected else {}))
         except Exception as error:
             out[row.handle] = summary_result("unavailable", model=model, effort=effort,
                                              error=f"Account cache unavailable: {brief(error, 220)}")

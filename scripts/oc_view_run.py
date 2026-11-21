@@ -432,12 +432,12 @@ def _same_words(entries, hint):
 #   id=oc-view-run@observe,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Serves the requested account (the standing account, or a question's tool answer under a key including the earlier questions follow_up matched) or a labelled stand-in and response-time native messages before quota, copying a stored investigator, build and thread record onto that displayed account; with no question it is the standing account on the sealed writer, its fallback unchanged; every question is a tool question (one boom, look or ask): keyed by follow_up's tool decision (follow_up_key: the picks, the bypass's all ten, or the question alone, with the tools marker), run as mode tools under {mode: tools, policy}, a stored tool answer shown without any rebuild, and while one builds the ordinary answer to the same words, else the standing account, else no stand-in (never another question's answer); a --standalone question skips the selector and keeps the plain question's key, and the same words asked without it claim that account for Dan's thread; the no-Chinese rule (--no-chinese or a company-facing program) makes the investigator, the answering agent and the helpers non-Chinese and rides on the run; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display.,
+#   comment=Serves the requested account or a labelled stand-in and response-time native messages before quota. A standing account labels a check or replacement and shows a short metadata delta when the hour holds changes; collecting its receipt does not start a second check. Every question is a tool question, keyed by follow_up's picks or bypass (standalone skips it), and a stored answer is not automatically rebuilt. Its fallback is an older answer to those words, then the standing account, never another question's answer. Stored build, investigator and thread provenance stay with the displayed account; the no-Chinese rule rides on every applicable run.,
 # ]
 def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
             cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None,
             combiner=None, standalone=False, no_chinese=False, tools=None, answer_agent=None, helper_agent=None,
-            check_model=None, combiner_model=None):
+            check_model=None, combiner_model=None, collected=None):
     """Foreground account observation. No gathering, research agent or account writer is called here; a
     question may make one small follow-up selector call (follow_up) when earlier questions changed.
     `mode` is the request, "summary" or "tools" (anything else reads as "summary"); it is recorded, never keyed.
@@ -446,7 +446,8 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     program (oc_view_research.NO_CHINESE_PROGRAMS), puts the build under the no-Chinese rule, which every
     agent choice on the run (the gatherer; in tool mode the answering agent and the helpers) is checked against.
 
-    With no question this is the standing account: the sealed writer's configuration and its fallback, as always.
+    With no question this is the standing account. `collected` maps the program to a run ID after a wait,
+    so this read can show the check or replacement that just ran without launching a second check.
     A question is always a tool question (`tools`: the size's oc_view_cache.tool_numbers, the default size when
     absent; mode "tools" alone means the same): follow_up makes the tool decision (whole answers on
     `combiner_model`; past the guard the gatherer chooses), the key is follow_up_key's tool key, and the run is
@@ -504,12 +505,15 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
                            requested["cardPurpose"] != _purpose(getattr(row, "card", None)))
     probe = {**(probe or {}), "changed": (probe or {}).get("changed"),
              "purposeChanged": purpose_changed or (probe or {}).get("purposeChanged", False)}
-    run = request(cache, key=key, configuration=configuration, row=_row_data(row, window), hint=hint, mode=mode,
-                  refresh=refresh, probe=probe, json_mode=json_mode, now=now, start=start,
-                  check_unknown=probe.get("changed") is None, research_agent=research_agent,
-                  thread=carried, standalone=standalone, no_chinese=no_chinese,
-                  **({"tools": tools, "answer_agent": answer_agent, "helper_agent": helper_agent,
-                      "check_model": check_model, "combiner_model": combiner_model} if tool else {}))
+    receipt = (collected or {}).get(cache.directory.name) if not tool else None
+    run = cache.load_run(receipt) if receipt else None
+    if not run or run.get("key") != key:
+        run = request(cache, key=key, configuration=configuration, row=_row_data(row, window), hint=hint, mode=mode,
+                      refresh=refresh, probe=probe, json_mode=json_mode, now=now, start=start,
+                      check_unknown=probe.get("changed") is None, research_agent=research_agent,
+                      thread=carried, standalone=standalone, no_chinese=no_chinese,
+                      **({"tools": tools, "answer_agent": answer_agent, "helper_agent": helper_agent,
+                          "check_model": check_model, "combiner_model": combiner_model} if tool else {}))
     # Start ordinary work first. Optional text notification is never its dependency.
     if not json_mode and run and run.get("kind") != "probe" and run.get("state") not in TERMINAL and not run.get("markers"):
         try:
@@ -533,6 +537,23 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
             wanted = "the tool answer to this question" if tool else "the current standing account"
             label = f"Showing {shown}; {wanted} is not ready yet."
             notes.append(label)
+        elif not tool and run and run.get("previousAt") == account.get("at"):
+            from oc_view_now import clock
+            delta = run.get("heldChanges")
+            if delta:
+                eligible = clock(run["nextAutomaticAt"] * 1000)
+                label = (f"Cached standing account. Program records may have changed since its source cut; "
+                         f"ordinary changes can trigger a rebuild on a look from {eligible} ET.\n\n"
+                         "**New or revised records to check** (metadata only):\n"
+                         + "\n".join(f"- {handle} · {title}" for handle, title in delta["records"]))
+                if delta["omitted"]:
+                    label += f"\n- {delta['omitted']} more candidate records."
+            elif run.get("state") == "failed":
+                label = "Cached standing account; its replacement failed. Check the latest program records."
+            elif run.get("state") not in TERMINAL:
+                label = ("Cached standing account; checking for newer program records."
+                         if run.get("kind") == "probe" else
+                         "Cached standing account; its replacement is still being prepared.")
         result["text"] = (label + "\n\n" if label else "") + account["text"]
         if live.get("text"):
             result["text"] += "\n\n" + live["text"]
@@ -935,6 +956,24 @@ def _no_generation(cache, run, scratch, reason, clock, **extra):
     _save_run(cache, run, state="ready", finishedAt=clock(), noGeneration=True, reason=reason, **extra)
     shutil.rmtree(scratch)
     return run
+
+
+def _held_changes(metadata, cut):
+    """Index up to five changed or clock-only revised program records without reading their bodies."""
+    old = (cut or {}).get("nodes") or {}
+    candidates = []
+    for item in metadata.get("inventory") or []:
+        at = item.get("modifiedAt")
+        if not (item.get("observed") and item.get("programRecord") and item.get("handle")):
+            continue
+        earlier = (old.get(item["id"]) or {}).get("modifiedAt")
+        newer = at is not None and earlier is not None and at > earlier
+        if item.get("change") is True or (newer and item.get("change") is None):
+            title = " ".join((item.get("title") or "").split())
+            candidates.append((at or 0, item["handle"], title[:160] + ("…" if len(title) > 160 else "")))
+    candidates.sort(reverse=True)
+    return ({"records": [(handle, title) for _, handle, title in candidates[:5]],
+             "omitted": max(0, len(candidates) - 5)} if candidates else None)
 
 
 def _drop_oldest(bundle, excess, *, direct, tools=False, created=None, keep=()):
@@ -1404,11 +1443,12 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
 #   id=oc-view-run@execute,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One build: settle cache and probes before admitting new standing work. Keep one private writer route from quota before the optional gatherer through the one sealed call under a shared writer slot. Publish the generation once; a lost owner with no retained sealed result is not license to replay. Tool mode shares publication but keeps its own gatherer and host-routed answerer.,
+#   comment=One check or build: settle cache and probes before admitting new standing work; when the hour holds changes, retain a short metadata index. Keep one private writer route from quota before the optional gatherer through the one sealed call under a shared writer slot. Publish once; a lost sealed result is not replayed. Tool mode shares publication but keeps its own gatherer and host-routed answerer.,
 # ]
 async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock, *,
                    answerer=None, sources=None, bind_quota=False):
-    """Measure, route and build one account. The standing account: the whole packet under the budget, a gatherer's
+    """Check freshness or build one account, indexing metadata changes when the hour holds them.
+    The standing account: the whole packet under the budget, a gatherer's
     selection over it (a delta on its previous account when one is due), never a writer prompt over the ceiling.
     A question is a tool run (run["tools"]), generated by _tool_generation (`answerer`, `sources`) and published
     by the same tail. Only fresh standing work captures a local writer route, shared by its early quota read
@@ -1466,7 +1506,10 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                                            "purposeChanged": purpose}, refresh=run.get("refresh", False), now=clock())
                     if not action.get("kind"):
                         await complete_markers(cache, run, wf=wf)
-                        return _no_generation(cache, run, scratch, action.get("reason"), clock, freshness="metadata-only")
+                        next_at = action.get("nextAutomaticAt")
+                        return _no_generation(cache, run, scratch, action.get("reason"), clock,
+                                              freshness="metadata-only", nextAutomaticAt=next_at,
+                                              heldChanges=_held_changes(metadata, previous.get("cut")) if next_at else None)
                     if action["kind"] != "probe":
                         _save_run(cache, run, kind=action["kind"], regather=action.get("regather", False), reason=action.get("reason"))
                 # The deterministic packet: one cached scry, the whole program, plus the
