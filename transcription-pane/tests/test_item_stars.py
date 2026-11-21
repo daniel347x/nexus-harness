@@ -976,15 +976,32 @@ class U18ItemKind(unittest.TestCase):
         self.assertNotEqual(hashlib.sha256(path.read_bytes()).hexdigest(), recorded)
 
 
-class Wo1FirstBody(Store):
+class Wo1FirstBody(unittest.TestCase):
     """WO-1: a damaged-index ☆ press must not destroy an existing saved body.
 
+    Not a Store subclass: pytest would collect Store's tests again under this name.
     The two cases are split so each fails on its own before the fix. Together they pin
     end-state items 1, 2 and 4. The healthy case is the item-5 guard and passes before the fix.
     """
 
     FIRST_SHA = '752feef7940869f23bf1713dc8fb7871c2df44d0a32f44c4996788ddd5b9f54a'
     NEWER_SHA = '172cb4b4712da12c2650635394d40bd3fe9460387a97ad74737dea5bc299f5c8'
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='item-wo1-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.clock = iter(range(1000, 2000))
+        self.store = ItemStars(self.root / 'library' / 'item-favorites', self.root / 'state' / 'item-favorites.lock',
+                               clock=lambda: next(self.clock))
+        self.key = 'item:' + OC + '@msg_user1'
+        self.captures = 0
+
+    def capture(self, text='whole text'):
+        def run():
+            self.captures += 1
+            return ({'kind': 'message', 'role': 'user', 'excerpt': text[:200], 'availability': 'full', 'session': OC},
+                    {'schemaVersion': 1, 'key': self.key, 'kind': 'message', 'text': text})
+        return run
 
     def _fresh(self, name):
         root = self.root / name

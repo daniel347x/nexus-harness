@@ -367,9 +367,24 @@ class ItemStars:
                     self._stamp = None
                 return reply(result, index) if reply is not None else result
 
+    def _preserve_different_body(self, path, data):
+        """Copy an existing body before replacement when its bytes differ.
+
+        Absent or identical: no copy. The caller holds both locks. A failed read or
+        copy raises and writes nothing, so the press publishes neither body nor index.
+        """
+        try:
+            existing = path.read_bytes()
+        except FileNotFoundError:
+            return
+        if existing != data:
+            mark_files.preserve_unreadable(path)
+
     def star(self, key, capture):
         """Star `key`: (entry, how) with how 'existing', 'restored' or 'captured'. `capture()` -> (fields, body) runs
-        only for a key never starred, outside the lock; its body is published and read back before the entry."""
+        only for a key the index does not hold, outside the lock. An existing body file with different bytes is
+        copied first; a failed copy fails the press without writing. The new body is published and read back
+        before the entry."""
         item_keys.parse(key)
         entry, state = self.get(key)
         if state == 'active':
@@ -387,7 +402,9 @@ class ItemStars:
             fields, body = captured
             name = hashlib.sha256(key.encode('utf-8')).hexdigest() + '.json'
             data = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-            self._publish(self.bodies / name, data)
+            path = self.bodies / name
+            self._preserve_different_body(path, data)
+            self._publish(path, data)
             index['stars'][key] = {**fields, 'pinned_at': self.clock(),
                                    'body': {'file': name, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}}
             return (dict(index['stars'][key]), 'captured'), True
