@@ -958,15 +958,24 @@ def _no_generation(cache, run, scratch, reason, clock, **extra):
     return run
 
 
-def _held_changes(metadata, cut):
-    """Index up to five changed or clock-only revised program records without reading their bodies."""
+def _held_changes(metadata, cut, build_started):
+    """Index up to five changed or clock-only revised program records without reading their bodies.
+
+    Absence from the cut is not evidence that an old record is new: for example, the
+    registry archive fixture is consumed as registry data and left out of the cut.
+    For an untracked record, require a clock at or after the prior build began, not
+    when the writer finished, so a newly arrived record during the write can still appear.
+    """
     old = (cut or {}).get("nodes") or {}
     candidates = []
     for item in metadata.get("inventory") or []:
         at = item.get("modifiedAt")
         if not (item.get("observed") and item.get("programRecord") and item.get("handle")):
             continue
-        earlier = (old.get(item["id"]) or {}).get("modifiedAt")
+        before = old.get(item["id"])
+        if before is None and (at is None or build_started is None or at < build_started):
+            continue
+        earlier = (before or {}).get("modifiedAt")
         newer = at is not None and earlier is not None and at > earlier
         if item.get("change") is True or (newer and item.get("change") is None):
             title = " ".join((item.get("title") or "").split())
@@ -1443,7 +1452,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
 #   id=oc-view-run@execute,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One check or build: settle cache and probes before admitting new standing work; when the hour holds changes, retain a short metadata index. Keep one private writer route from quota before the optional gatherer through the one sealed call under a shared writer slot. Publish once; a lost sealed result is not replayed. Tool mode shares publication but keeps its own gatherer and host-routed answerer.,
+#   comment=One check or build: settle cache and probes before admitting new standing work; when the hour holds changes, retain a short metadata index and filter old records absent from the previous cut. Keep one private writer route from quota before the optional gatherer through the one sealed call under a shared writer slot. Publish once; a lost sealed result is not replayed. Tool mode shares publication but keeps its own gatherer and host-routed answerer.,
 # ]
 async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock, *,
                    answerer=None, sources=None, bind_quota=False):
@@ -1507,9 +1516,15 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                     if not action.get("kind"):
                         await complete_markers(cache, run, wf=wf)
                         next_at = action.get("nextAutomaticAt")
+                        held = None
+                        if next_at:
+                            base_id = (previous.get("build") or {}).get("runId")
+                            base_run = cache.load_run(base_id) if base_id else None
+                            built_from = (base_run or {}).get("startedAt") or (previous.get("account") or {}).get("at")
+                            held = _held_changes(metadata, previous.get("cut"), built_from)
                         return _no_generation(cache, run, scratch, action.get("reason"), clock,
                                               freshness="metadata-only", nextAutomaticAt=next_at,
-                                              heldChanges=_held_changes(metadata, previous.get("cut")) if next_at else None)
+                                              heldChanges=held)
                     if action["kind"] != "probe":
                         _save_run(cache, run, kind=action["kind"], regather=action.get("regather", False), reason=action.get("reason"))
                 # The deterministic packet: one cached scry, the whole program, plus the

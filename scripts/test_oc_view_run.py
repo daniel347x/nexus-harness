@@ -508,7 +508,8 @@ def test_unknown_probe_is_metadata_only_and_never_spends_on_unchanged_records(ca
 
 def test_standing_probe_returns_small_metadata_delta_inside_generation_hour(cache, monkeypatch):
     cut = {"nodes": {"one": {"modifiedAt": 8900}}}
-    key, before = seed(cache, cut=cut)
+    key, before = seed(cache, cut=cut, build={"runId": "base"})
+    cache.save_run("base", {"runId": "base", "key": key, "state": "ready", "startedAt": 8950})
     observe = dict(model=CONFIG["model"], effort=CONFIG["effort"], json_mode=True, cache=cache, now=10000,
                    live_reader=lambda *a, **kw: {"text": "Native messages remain here."})
     shown = R.observe(row(), window(), **observe, start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
@@ -517,11 +518,13 @@ def test_standing_probe_returns_small_metadata_delta_inside_generation_hour(cach
     revised = {"id": "one", "handle": "[ap:REPORT]", "title": "Same-size report edit", "modifiedAt": 9900,
                "change": None, "programRecord": True, "observed": True}
     other = {**revised, "id": "outside", "handle": "[ap:EXTRNL]", "programRecord": False, "change": True}
+    old = {**revised, "id": "registry", "handle": "[ap:OLDFIX]", "modifiedAt": 5000, "change": True}
     new = [{**revised, "id": str(n), "handle": f"[ap:LEG00{n}]", "title": f"New leg {n}", "modifiedAt": 9800 - n,
             "change": True} for n in range(5)]
+    new[3]["modifiedAt"], new[4]["modifiedAt"] = 8990, 8980  # both arrived before the previous writer finished
 
     async def metadata(*a, **kw):
-        return {"changed": True, "purposeChanged": False, "inventory": [other, *new, revised]}
+        return {"changed": True, "purposeChanged": False, "inventory": [old, other, *new, revised]}
 
     async def no_bodies(*a, **kw):
         pytest.fail("The successful-generation hour holds ordinary record changes")
@@ -537,7 +540,8 @@ def test_standing_probe_returns_small_metadata_delta_inside_generation_hour(cach
     assert shown["at"] == before["account"]["at"] and shown["update"]["runId"] == run_id
     assert "**New or revised records to check** (metadata only):\n- [ap:REPORT] · Same-size report edit" in shown["text"]
     assert "1 more candidate records" in shown["text"]
-    assert "[ap:EXTRNL]" not in shown["text"] and "[ap:LEG004]" not in shown["text"]
+    assert "[ap:LEG003]" in shown["text"] and "[ap:LEG004]" not in shown["text"]
+    assert "[ap:EXTRNL]" not in shown["text"] and "[ap:OLDFIX]" not in shown["text"]
     assert "Native messages remain here." in shown["text"]
     assert cache.load_entry(key)["cut"] == cut and cache.load_entry(key)["account"] == before["account"]
 
