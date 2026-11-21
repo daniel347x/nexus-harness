@@ -505,8 +505,11 @@
           sample.raw.push({actor:id,metric:'note-edit-window',ms:performance.now()-noteStart,focus:actor.snapshot().focus});
           sample.phase=device+':note-save';const saveStart=performance.now();await actor.dispatch({type:'noteSave'});
           await until(()=>reader.library.entries[key].note===note&&!actor.snapshot().noteEditor.open,'actual note save and close');
+          const notePost=reader.requests.findLast(r=>r.tab===id&&r.method==='POST'&&r.path===H.ITEM_FAVORITES&&r.body?.key===key);
+          const noteCommit=reader.mutations.find(m=>m.request===notePost?.id&&m.kind==='item');
           sample.raw.push({actor:id,metric:'note-save-and-repaint',ms:performance.now()-saveStart,exactWords:actor.snapshot().notes[key]===note,
-            localKeys:actor.storage.snapshot().keys,localSerializedBytes:actor.storage.snapshot().serializedBytes});
+            localKeys:actor.storage.snapshot().keys,localSerializedBytes:actor.storage.snapshot().serializedBytes,
+            request:notePost?.id,path:notePost?.path,ack:notePost?.noteSave,committed:noteCommit?.committed.note});
           sample.phase=device+':Show';const before=actor.snapshot(),showStart=performance.now();await actor.dispatch({type:'showItem',key});const after=actor.snapshot();
           sample.raw.push({actor:id,metric:'show-by-permanent-key',ms:performance.now()-showStart,found:after.rows.some(r=>r.itemKey===key&&r.flash)});
           const lost=before.rows.filter(r=>!after.rows.some(n=>n.rowId===r.rowId)).map(r=>r.rowId);
@@ -541,7 +544,9 @@
             ms:performance.now()-latestStart,apiReturnMs,actualEndObserved:latest.coverage.hi===fixture.events.length-1,
             before:firstAfter.rows.map(r=>r.rowId),after:latest.rows.map(r=>r.rowId),coverage:latest.coverage});
           check(source+' '+scale.rows+' '+device+': baseline observations use real rows and exact note words, not a latency threshold',
-            first.rows.length>0&&coverage(complete).size===scale.rows&&reader.library.entries[key].note===note);
+            first.rows.length>0&&coverage(complete).size===scale.rows&&reader.library.entries[key].note===note&&
+            notePost?.body.text===note&&notePost.status===200&&notePost.reply?.current===note&&
+            typeof notePost.reply.snapshotRevision==='string'&&noteCommit?.committed.note===note);
           actor.dispose();
         }
         sample.requests=requestSummary(reader);sample.storage=actors.map(a=>({actor:a.id,...a.storage.snapshot()}));sample.phase='collected';
@@ -680,12 +685,15 @@
       reader.release('mn6-refine');
       await until(()=>reader.library.entries[noteKey].note===refined,'MN6 actual note save after inert Refine',6000);
       await sleep(10);
-      const notePosts=reader.requests.filter(r=>r.method==='POST'&&r.path==='/api/item-stars'&&r.body?.key===noteKey);
-      const posted=notePosts.at(-1)?.body;
+      const notePosts=reader.requests.filter(r=>r.method==='POST'&&r.path===H.ITEM_FAVORITES&&r.body?.key===noteKey);
+      const notePost=notePosts.at(-1),posted=notePost?.body;
       // U05 wire, not legacy {note}: the last setter POST for this key carries the refined words as text, the base this buffer began from, and an operationId.
       check('MN6 the released inert Refine saves the unrelated actual note through its ordinary setter',reader.library.entries[noteKey].note===refined&&
         posted?.key===noteKey&&posted.text===refined&&posted.base===noteBeforeRelease&&
-        typeof posted.operationId==='string'&&posted.operationId.length>0&&!Object.hasOwn(posted,'note'));
+        typeof posted.operationId==='string'&&posted.operationId.length>0&&!Object.hasOwn(posted,'note')&&
+        notePost.status===200&&notePost.reply?.outcome==='applied'&&notePost.reply.current===refined&&
+        notePost.reply.snapshotRevision===notePost.reply.revision&&
+        reader.mutations.some(m=>m.request===notePost.id&&m.kind==='item'&&m.committed.note===refined));
       check('MN6 the unrelated note save leaves every mark unchanged and writes no B shard',marksBeforeRefine===JSON.stringify({shard:shardSummary(),b:bPaint()})&&bWrites().length===0);
       window.conversationFixtureEvidence.phase='captured-read-operations:renewal-held';
       await desktop.dispatch({type:'open',source:'host-stored'});
@@ -743,9 +751,10 @@
         phaseCounts:{before:stage.before,afterUndo:stage.afterUndo,afterRenewal:stage.afterRenewal},boundedWaits:'observer-only fixture waits; no production deadline'});
       availability.push({measurement:'MN6',status:'partial',performed:'Actual desktop parent/sessions, a second same-origin desktop tab on shared makeStorage and the actual phone shell over the C13 in-memory fixture transport: held-after-commit 2001-key captured set, disjoint cross-tab set, held inert Refine, A to B switch, receipt Undo from B, actual presenter generation consumption, marks refresh and pane remount.',
         unperformed:'Fixture Chrome only: no native iPhone/WebKit, no production server or durable process-loss/publication claim; no receipt was durably persisted or recovered across the pane reset.'});
-      return {counts,receiptDurability,commands:{marks:marksRows,notes:reader.requests.filter(r=>r.method==='POST'&&r.path==='/api/item-stars')
-          .map(r=>({request:r.id,tab:r.tab,host:r.host,key:r.body?.key || null,text:typeof r.body?.text==='string'?r.body.text.slice(0,80):null,
-            base:typeof r.body?.base==='string'?r.body.base.slice(0,80):null,operationId:typeof r.body?.operationId==='string'?r.body.operationId:null,status:r.status})),
+      return {counts,receiptDurability,commands:{marks:marksRows,notes:reader.requests.filter(r=>r.method==='POST'&&r.path===H.ITEM_FAVORITES)
+          .map(r=>({request:r.id,tab:r.tab,host:r.host,path:r.path,key:r.body?.key || null,text:typeof r.body?.text==='string'?r.body.text.slice(0,80):null,
+            base:typeof r.body?.base==='string'?r.body.base.slice(0,80):null,operationId:typeof r.body?.operationId==='string'?r.body.operationId:null,
+            status:r.status,ack:r.noteSave})),
           refine:reader.requests.filter(r=>r.path==='/__fixture__/refine').map(r=>({request:r.id,tab:r.tab,host:r.host,status:r.status,delivered:Number.isFinite(r.deliveredAt)}))},
         receipts:{captured:receiptSummary(capturedReceipt),undo:receiptSummary(undoReceipt),renewal:receiptSummary(renewalReceipt)},
         namedChecks:checks.map(({name,passed})=>({name,passed})),
@@ -941,17 +950,40 @@
       const key=Object.keys(library.entries)[1];
       window.conversationFixtureEvidence.phase='faults:notes-marks';
       await until(()=>actors.every(a=>a.w.opcItemStars.available),'actual item-store clients');
-      reader.plan({id:'note-A',lane:'ack',tab:desktop.id,path:'/api/item-stars',hold:true});
+      const seeded=reader.requests.find(r=>r.tab===desktop.id&&r.method==='GET'&&r.path===H.ITEM_FAVORITES&&r.reply?.entries);
+      const seededEntries=Object.values(seeded?.reply.entries || {}),seedCounts={request:seeded?.id,path:seeded?.path,
+        entries:seededEntries.length,active:seededEntries.filter(e=>e.starred===true).length,noted:seededEntries.filter(e=>e.note).length,
+        projectedActive:Object.keys(library.entries).filter(key=>desktop.w.opcItemStars.isStarred(key)).length,
+        projectedNoted:desktop.w.opcItemStars.noted().length};
+      check('item-favorites serves and projects the seeded Library, including retained notes',
+        seeded?.status===200&&seedCounts.entries===8&&seedCounts.active===6&&seedCounts.noted===8&&
+        seedCounts.projectedActive===6&&seedCounts.projectedNoted===8,seedCounts);
+      reader.plan({id:'note-A',lane:'ack',tab:desktop.id,path:H.ITEM_FAVORITES,hold:true});
       const writeA=desktop.dispatch({type:'note',key,text:'A exact overlapping saved note'});
       await until(()=>[...reader.pending.values()].some(p=>p.request.rule==='note-A'),'note A committed, ACK held');
+      const heldA=[...reader.pending.values()].find(p=>p.request.rule==='note-A').request,
+        committedA=reader.mutations.find(m=>m.request===heldA.id&&m.kind==='item'),
+        pendingA=reader.pending.size,undeliveredA=heldA.deliveredAt===undefined;
       await other.dispatch({type:'note',key,text:'B exact overlapping saved note'});
       reader.release('note-A');await writeA;
-      observations.push({probe:'MN5-overlap',server:reader.library.entries[key].note,desktop:desktop.snapshot(),other:other.snapshot()});
-      check('two actual note setters overlap before ACK and captured commands remain observable',reader.mutations.filter(m=>m.body?.key===key).length===2&&reader.library.entries[key].note==='B exact overlapping saved note');
-      reader.plan({id:'lost-note',lane:'ack',tab:phone.id,path:'/api/item-stars',hold:true});
+      observations.push({probe:'MN5-overlap',server:reader.library.entries[key].note,desktop:desktop.snapshot(),other:other.snapshot(),
+        pending:pendingA,undelivered:undeliveredA,request:heldA.id,path:heldA.path,ack:heldA.noteSave,commit:committedA});
+      check('two actual note setters overlap before ACK and captured commands remain observable',reader.mutations.filter(m=>m.body?.key===key).length===2&&
+        reader.library.entries[key].note==='B exact overlapping saved note'&&pendingA>0&&undeliveredA&&
+        committedA?.committed.note==='A exact overlapping saved note'&&heldA.reply?.current==='A exact overlapping saved note'&&
+        typeof heldA.reply.snapshotRevision==='string'&&!reader.pending.has(heldA.id));
+      reader.plan({id:'lost-note',lane:'ack',tab:phone.id,path:H.ITEM_FAVORITES,hold:true});
       const lost=phone.dispatch({type:'note',key,text:'Phone words, ACK lost'}).then(()=>false,()=>true);
       await until(()=>[...reader.pending.values()].some(p=>p.request.rule==='lost-note'),'phone note committed, ACK held');
-      reader.release('lost-note',{fail:'fixture ACK lost'});check('lost ACK rejects a real setter completion while isolated Library keeps committed words',await lost&&reader.library.entries[key].note==='Phone words, ACK lost');
+      const heldLost=[...reader.pending.values()].find(p=>p.request.rule==='lost-note').request,
+        committedLost=reader.mutations.find(m=>m.request===heldLost.id&&m.kind==='item'),
+        pendingLost=reader.pending.size,undeliveredLost=heldLost.deliveredAt===undefined;
+      reader.release('lost-note',{fail:'fixture ACK lost'});
+      check('lost ACK rejects a real setter completion while isolated Library keeps committed words',await lost&&
+        reader.library.entries[key].note==='Phone words, ACK lost'&&pendingLost>0&&undeliveredLost&&
+        committedLost?.committed.note==='Phone words, ACK lost'&&heldLost.noteSave?.current==='Phone words, ACK lost'&&
+        heldLost.error==='fixture ACK lost'&&!heldLost.reply&&!reader.pending.has(heldLost.id),
+        {request:heldLost.id,path:heldLost.path,pending:pendingLost,undelivered:undeliveredLost,computedAck:heldLost.noteSave,commit:committedLost});
       const readKey=fixtures[0].events[1].star.key;
       reader.plan({id:'mark-A',lane:'ack',tab:desktop.id,path:'/api/marks/round-reads',hold:true});
       const mark=desktop.dispatch({type:'mark',key:readKey,read:true});

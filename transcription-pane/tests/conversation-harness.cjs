@@ -9,6 +9,9 @@
   const clone = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
   const bytes = value => new TextEncoder().encode(typeof value === 'string' ? value : JSON.stringify(value)).length;
   const SOURCES = Object.freeze(['host-stored', 'host-replay', 'opencode', 'history']);
+  const ITEM_FAVORITES = '/api/marks/item-favorites';
+  const OTHER_MARK_KINDS = new Set(['round-reads', 'view-saved', 'model-choices', 'stars', 'showcase',
+    'bookmarks', 'session-notes', 'view-roots']);
   const BASE_TIME = 1792400000;
   // Fixture wire encoding only; production item_keys remains the key/ref authority.
   const itemRef=(backend,address,seq)=>{
@@ -139,10 +142,14 @@
       accountedBytes:events.reduce((n,e) => n + 2*bytes(e),0), requestedAccountedBytes:accountedBytes ?? null};
   }
 
-  async function hashFixture(value) {
-    const data = new TextEncoder().encode(JSON.stringify(value));
+  async function hashText(text) {
+    const data = new TextEncoder().encode(text);
     if (globalThis.crypto?.subtle) return [...new Uint8Array(await crypto.subtle.digest('SHA-256', data))].map(n=>n.toString(16).padStart(2,'0')).join('');
     return require('node:crypto').createHash('sha256').update(data).digest('hex');
+  }
+
+  function hashFixture(value) {
+    return hashText(JSON.stringify(value));
   }
 
   async function makeLibraryFixture({count = 3000, fixture = makeScaleFixture(), longNoteEvery = 250} = {}) {
@@ -189,7 +196,7 @@
   //   id=opc-pane-tests@makeReader,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Isolated in-memory Library and four protocol readers with native transcript zero-start versus other readers tail-start defaults; request-time snapshots can be held/reordered/failed. Item note posts apply exact text, or legacy note, and answer applied/current; a non-string note body is refused. Unknown routes and nonfixture origins never fall through to network.,
+  //   comment=Isolated in-memory Library and four protocol readers with native transcript zero-start versus other readers tail-start defaults. The item-favorites route projects the seeded Library and acknowledges exact keyed saves; request-time snapshots can be held or lost after commit. Old saved-body and direct fixture clients still use the same Library. Unknown routes and nonfixture origins never fall through to network.,
   // ]
   function makeReader({fixtures = SOURCES.map(source=>makeScaleFixture({source})), clock = {now:()=>Date.now()},
       origin = 'http://127.0.0.1:18001', library = {schemaVersion:1,entries:{},bodies:{}}} = {}) {
@@ -199,7 +206,8 @@
     if (!['http:','https:'].includes(base.protocol) || ['9911','9899'].includes(base.port)) throw Error('fixture origin required');
     const datasets = new Map(fixtures.map(f=>[f.source,clone(f)])), requests = [], rules = [], pending = new Map(), cursors = new Map(), mutations = [], receipts = [];
     const marks = new Map(), itemEntries = clone(library.entries), bodies = clone(library.bodies), sends = new Map();
-    let sequence = 0, cursorId = 0;
+    const noteEvidence = new Map();
+    let sequence = 0, cursorId = 0, itemRevision = 0;
     const env = (backend,data) => ({schemaVersion:1,backend,...data});
     const response = (data,status=200) => ({data,status});
     const stamp = () => typeof clock.now === 'function' ? clock.now() : clock.Date.now();
@@ -210,6 +218,98 @@
     const find = (path,q) => !/^\/api\/(?:history|opencode|claude)\//.test(path)?null:[...datasets.values()].find(f => path.startsWith('/api/history/') ? f.source === 'history' && (!q.key || q.key === f.sessionKey) :
       path.startsWith('/api/opencode/') ? f.source === 'opencode' && (!q.id || q.id === f.descriptor.sessionRef) :
       ['host-stored','host-replay'].includes(f.source) && (!q.sessionRef || q.sessionRef === f.descriptor.sessionRef) && (!q.executionId || q.executionId === f.descriptor.executionId));
+    const itemRoute = (request, shared) => {
+      const {method,query:q,body} = request;
+      const failure = (status,code,error) => response({schemaVersion:1,status:code,error},status);
+      if (method==='GET' && q.key && q.versions==='1') {
+        const current=itemEntries[q.key]?.note || '', evidence=clone(noteEvidence.get(q.key) || []),
+          snapshotRevision=String(itemRevision), words=new Set([current]);
+        for (const {attempts} of evidence) for (const attempt of attempts)
+          for (const text of Object.values(attempt)) words.add(text);
+        return Promise.all([...words].map(async text=>({id:await hashText(text),text}))).then(versions=>
+          response({schemaVersion:1,kind:'item',entityKey:q.key,current,snapshotRevision,versionCount:versions.length,versions,evidence}));
+      }
+      if (method==='GET' && !shared && q.key) {
+        const entry=itemEntries[q.key];
+        return entry ? response({schemaVersion:1,key:q.key,starred:!!entry.starred,entry:clone(entry),body:clone(bodies[entry.hash])}) :
+          failure(404,'missing','fixture item missing');
+      }
+      if (method==='GET' && shared && !q.key && q.uncached!=='1' && q.rev===String(itemRevision))
+        return response({schemaVersion:1,kind:'item-favorites',revision:String(itemRevision),unchanged:true});
+
+      let result, kept, writeReply={};
+      if (method==='POST') {
+        let {key,schemaVersion,...command}=body || {};
+        if (shared && schemaVersion!==1) return failure(400,'schema','item-favorites takes schemaVersion 1');
+        if (shared && Object.hasOwn(command,'set')) {
+          const setters=command.set && typeof command.set==='object' && !Array.isArray(command.set) ? Object.entries(command.set) : [];
+          if (setters.length!==1) return failure(400,'schema','item-favorites writes one key at a time');
+          [[key,command]]=setters;
+          if (!command || typeof command!=='object' || Array.isArray(command)) return failure(400,'schema','an item command is an object');
+        }
+        const entry=Object.hasOwn(itemEntries,key) ? itemEntries[key] : null;
+        if (!entry) return failure(404,'missing','fixture item missing');
+        const before=entry.note || '', wasStarred=entry.starred,
+          modern=Object.hasOwn(command,'text'), legacy=Object.hasOwn(command,'note'), star=Object.hasOwn(command,'starred');
+        let words=modern ? command.text : command.note, base=command.base;
+        if ((modern || legacy) && typeof words!=='string') return failure(400,'schema','fixture note text must be a string');
+        if (shared && (modern && legacy || (Object.hasOwn(command,'base') && typeof base!=='string') ||
+            (Object.hasOwn(command,'operationId') && (typeof command.operationId!=='string' || !command.operationId)) ||
+            (Object.hasOwn(command,'retry') && typeof command.retry!=='boolean') ||
+            (star ? typeof command.starred!=='boolean' || (modern || legacy) && !(command.starred===false && !modern && words==='') :
+              !(modern || legacy) || Object.keys(command).some(field=>!['text','note','base','operationId','retry'].includes(field))))
+          return failure(400,'schema','invalid item-favorites command');
+        if (modern || legacy) {
+          if (shared && legacy) {
+            words=words.replace(/\r\n?/g,'\n').trim();
+            base=base?.replace(/\r\n?/g,'\n').trim();
+          }
+          let outcome='applied';
+          // The scheduled conflicts replace overlapping words (or omit a base). This is not a line-merge oracle.
+          if (shared && words!==before && base!==before) {
+            outcome='keptBoth';
+            kept=command.retry ? command.text ?? command.note : before;
+            const operationId=command.operationId || 'fixture-note-'+request.id;
+            const evidence=noteEvidence.get(key) || [];
+            let record=evidence.find(record=>record.operationId===operationId);
+            if (!record) evidence.push(record={schemaVersion:1,kind:'item',entityKey:key,operationId,attempts:[]});
+            const attempt={submitted:command.text ?? command.note,...(command.base===undefined ? {} : {base:command.base}),
+              ...(command.retry ? {} : {displaced:before})};
+            if (!record.attempts.some(prior=>JSON.stringify(prior)===JSON.stringify(attempt))) record.attempts.push(attempt);
+            noteEvidence.set(key,evidence);
+            if (command.retry) words=before;
+          }
+          if (words!==before) {
+            if (words) { entry.note=words; entry.noted=stamp()/1000; }
+            else { delete entry.note; delete entry.noted; }
+          }
+          result={outcome,current:words};
+        }
+        if (star) entry.starred=command.starred;
+        if (entry.starred!==wasStarred || (entry.note || '')!==before) itemRevision++;
+        mutations.push({request:request.id,kind:'item',key,body:clone(body),committed:clone(entry)});
+        writeReply={key,entry:star && command.starred || !shared && !star ? clone(entry) : null,
+          ...(star && command.starred ? {saved:wasStarred ? 'existing' : 'restored'} : {})};
+      } else if (method!=='GET') return failure(405,'method','item stars are GET or POST only');
+
+      // Freeze the reply at commit, before hashing a kept version or scheduling delivery.
+      const entries={}, stars={}, retainedNotes={}, retainedNoted={};
+      for (const [key,entry] of Object.entries(itemEntries)) {
+        if (!shared || entry.starred || entry.note) entries[key]=clone(entry);
+        if (entry.starred && !shared) stars[key]=entries[key];
+        if (!entry.starred && (entry.note || !shared)) {
+          retainedNotes[key]=entry.note || '';
+          if (entry.note) retainedNoted[key]=entries[key];
+        }
+      }
+      const reply={schemaVersion:1,revision:String(itemRevision),entries,retainedNotes,retainedNoted,
+        ...(shared ? {kind:'item-favorites'} : {stars}),...writeReply};
+      if (!result) return response(reply);
+      result.snapshotRevision=reply.revision;
+      const acknowledge=()=>{request.noteSave=result;return response({...reply,...result});};
+      if (kept===undefined) return acknowledge();
+      return hashText(kept).then(id=>{result.keptVersionId=id;return acknowledge();});
+    };
     const protocol = (request,rule) => {
       const {path,query:q,method,body} = request, f = request.source && datasets.get(request.source);
       if (path === '/api/claude/context') {
@@ -309,9 +409,11 @@
       if (path === '/api/opencode/activity') return response(env('opencode',{active:[],sessions:[],status:'complete',observedAt:stamp()/1000}));
       if (path === '/api/telemetry') return response(env('telemetry',{status:'unavailable',error:'fixture telemetry unavailable',sessions:{}}),503);
       if (path === '/api/tool-selection') return response({epoch:'fixture_mail',revision:0,selection:null});
+      if (path===ITEM_FAVORITES || path==='/api/item-stars') return itemRoute(request,path===ITEM_FAVORITES);
       if (path.startsWith('/api/marks/')) {
         const kind=path.slice('/api/marks/'.length), of=q.of || '',
           session=q.session ?? body?.session ?? (of.startsWith('item:')?of.slice(5,of.lastIndexOf('@')):''), key=kind+':'+session;
+        if (!OTHER_MARK_KINDS.has(kind)) return response({schemaVersion:1,status:'missing',error:'no such mark kind'},404);
         const doc=marks.get(key) || {entries:{},revision:0};
         if (method==='POST') {
           for (const [item,value] of Object.entries(body.set || body.entries || {})) {
@@ -321,27 +423,6 @@
           doc.revision++; marks.set(key,doc); mutations.push({request:request.id,kind,session,body:clone(body),committed:clone(doc)});
         }
         return response({schemaVersion:1,kind,session,entries:clone(doc.entries),reads:clone(doc.entries),since:0,revision:String(doc.revision),available:true,unchanged:false});
-      }
-      if (path === '/api/item-stars') {
-        if (method==='POST') {
-          const old=itemEntries[body.key];
-          if (!old) return response({schemaVersion:1,error:'fixture item missing'},404);
-          if (Object.hasOwn(body,'starred')) old.starred=body.starred;
-          const words=Object.hasOwn(body,'text')?body.text:(Object.hasOwn(body,'note')?body.note:undefined);
-          if (words!==undefined) {
-            if (typeof words!=='string') return response({schemaVersion:1,error:'fixture note text must be a string'},400);
-            if (words) { old.note=words; old.noted=stamp()/1000; }
-            else delete old.note;
-          }
-          mutations.push({request:request.id,kind:'item',body:clone(body),committed:clone(old)});
-          if (words!==undefined) request.noteSave={outcome:'applied',current:words,snapshotRevision:String(mutations.length)};
-        }
-        if(method==='GET'&&q.key){const entry=itemEntries[q.key];return entry?response({schemaVersion:1,key:q.key,starred:!!entry.starred,entry:clone(entry),body:clone(bodies[entry.hash])}):response({schemaVersion:1,error:'fixture item missing'},404);}
-        const entries=clone(itemEntries), stars=Object.fromEntries(Object.entries(entries).filter(([,e])=>e.starred)),
-          retained=Object.fromEntries(Object.entries(entries).filter(([,e])=>!e.starred));
-        const noteSave=request.noteSave || null;
-        return response({schemaVersion:1,entries,stars,retainedNotes:Object.fromEntries(Object.entries(retained).map(([key,e])=>[key,e.note || ''])),
-          retainedNoted:Object.fromEntries(Object.entries(retained).filter(([,e])=>e.note)),revision:String(mutations.length),...(noteSave || {})});
       }
       if (path === '/api/item-stars/body') { const entry=itemEntries[q.key]; return entry && bodies[entry.hash] ? response({schemaVersion:1,...clone(bodies[entry.hash])}) : response({schemaVersion:1,error:'fixture body missing'},404); }
       if (path === '/api/item-stars/resolve') {
@@ -380,7 +461,10 @@
         requests.push(request);
         const ri=rules.findIndex(r=>matchRule(r,request)),rule=ri<0?{}:rules.splice(ri,1)[0]; request.rule=rule.id ?? null;
         let result;
-        try { result=rule.reply !== undefined ? response(clone(rule.reply),rule.status || 200) : protocol(request,rule); }
+        try {
+          result=rule.reply !== undefined ? response(clone(rule.reply),rule.status || 200) : protocol(request,rule);
+          if (result instanceof Promise) result=await result;
+        }
         catch(error) { request.error=error.message; throw error; }
         if (rule.status) result.status=rule.status;
         if (rule.error) result=response({schemaVersion:1,backend:f?.descriptor.backend || 'claude',status:'unavailable',error:rule.error},rule.status || 503);
@@ -494,5 +578,5 @@
       passed:observations.filter(o=>!trace[o.index].probe).every(o=>o.passed),
       requests:clone(reader?.requests.slice(started.requests) || []),mutations:clone(reader?.mutations.slice(started.mutations) || []),receipts:clone(reader?.receipts.slice(started.receipts) || [])};
   }
-  return {SOURCES,makeClock,makeReader,runTrace,observePresenter,makeScaleFixture,makeLibraryFixture,makeStorage,hashFixture,bytes};
+  return {SOURCES,ITEM_FAVORITES,makeClock,makeReader,runTrace,observePresenter,makeScaleFixture,makeLibraryFixture,makeStorage,hashFixture,bytes};
 });
