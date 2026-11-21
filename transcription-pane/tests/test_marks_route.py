@@ -369,5 +369,75 @@ class RoundReadsUncached(RouteCase):
         assert status == 200 and fresh['reads'][key('msg_a')]['at'] == 1234.6
 
 
+class ItemFavoritesAlias(unittest.TestCase):
+    """U18: /api/item-stars and /api/marks/item-favorites are one injected store.
+
+    Fails before the kind exists (the marks URL is 404) and before a damaged index
+    stops reading as an empty list.
+    """
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(dir='/tmp/opencode')
+        self.addCleanup(folder.cleanup)
+        tmp = Path(folder.name)
+        config = tmp / 'history.json'
+        config.write_text(json.dumps({name: str(tmp / value) for name, value in (
+            ('library_dir', 'library'), ('lock_dir', 'locks'),
+            ('archive_path', 'archive.sqlite3'), ('export_dir', 'exports'))}))
+        patch = mock.patch.dict(os.environ, {'OC_SESSION_HISTORY_CONFIG': str(config)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        from item_stars import ItemStars
+        self.store = ItemStars(tmp / 'library' / 'item-favorites', tmp / 'locks' / 'items.lock', clock=lambda: 50)
+        self.httpd = httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        httpd.item_stars = self.store
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join()
+        self.addCleanup(stop)
+        self.key = 'item:opencode:ses_abcdefgh@msg_user1'
+
+    def request(self, route, method='GET', data=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=15)
+        body = json.dumps(data).encode() if data is not None else None
+        headers = {'Content-Type': 'application/json'} if body else {}
+        conn.request(method, route, body=body, headers=headers)
+        response = conn.getresponse()
+        raw = response.read()
+        conn.close()
+        return response.status, json.loads(raw) if raw else None
+
+    def test_u18_alias_and_kind_share_the_injected_store(self):
+        self.store.star(self.key, lambda: (
+            {'kind': 'message', 'role': 'user', 'excerpt': 'hi', 'availability': 'full', 'session': 'opencode:ses_abcdefgh'},
+            {'schemaVersion': 1, 'key': self.key, 'kind': 'message', 'text': 'hi'}))
+        alias_status, alias = self.request('/api/item-stars')
+        kind_status, kind = self.request('/api/marks/item-favorites')
+        self.assertEqual(alias_status, 200, alias)
+        self.assertEqual(kind_status, 200, kind)
+        self.assertEqual(kind.get('kind'), 'item-favorites')
+        self.assertIn(self.key, alias['stars'])
+        self.assertIn(self.key, kind['entries'])
+        self.assertIs(self.httpd.item_stars, self.store)
+
+    def test_u18_malformed_index_get_is_unavailable(self):
+        self.store.star(self.key, lambda: (
+            {'kind': 'message', 'role': 'user', 'excerpt': 'hi', 'availability': 'full', 'session': 'opencode:ses_abcdefgh'},
+            {'schemaVersion': 1, 'key': self.key, 'kind': 'message', 'text': 'hi'}))
+        self.store.index_path.write_text('not-json', encoding='utf-8')
+        self.store._stamp = None
+        status, payload = self.request('/api/item-stars')
+        self.assertEqual(status, 502, payload)
+        self.assertEqual(payload.get('status'), 'read-failure')
+        self.assertNotEqual(payload.get('stars'), {})
+        kind_status, kind = self.request('/api/marks/item-favorites')
+        self.assertEqual(kind_status, 502, kind)
+        self.assertEqual(kind.get('status'), 'read-failure')
+
+
 if __name__ == '__main__':
     unittest.main()

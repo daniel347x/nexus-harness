@@ -4,6 +4,7 @@ Everything runs in scratch folders (a scratch settings file for the server's imp
 readers), so the real Manager Library on E:, the real pin store and every live reader are never touched.
 """
 import scratch_settings
+import hashlib
 import http.client
 import json
 import os
@@ -901,6 +902,78 @@ class Routes(unittest.TestCase):
         self.httpd.item_stars = fresh
         self.store = fresh
         captured(98)
+
+
+class U18ItemKind(unittest.TestCase):
+    """U18: one item-favorites kind, strict index reads, hash-exact body recovery.
+
+    These assertions fail on the pre-fix store: KINDS has no item kind, a damaged index
+    reads as empty, and a missing or hash-bad body never searches its own preserved copy.
+    """
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='item-u18-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.store = ItemStars(self.root / 'library' / 'item-favorites', self.root / 'state' / 'item-favorites.lock',
+                                clock=lambda: 1000)
+        self.key = 'item:' + OC + '@msg_user1'
+
+    def capture(self, text='exact first evidence'):
+        def run():
+            return ({'kind': 'message', 'role': 'user', 'excerpt': text[:200], 'availability': 'full', 'session': OC},
+                    {'schemaVersion': 1, 'key': self.key, 'kind': 'message', 'text': text})
+        return run
+
+    def test_u18_registry_declares_item_favorites(self):
+        import marks
+        self.assertIn('item-favorites', marks.KINDS)
+        self.assertEqual(marks.KINDS['item-favorites'].name, 'item-favorites')
+
+    def test_u18_malformed_index_is_unavailable_not_empty(self):
+        self.store.star(self.key, self.capture())
+        self.store.index_path.write_text('[1, 2]', encoding='utf-8')
+        self.store._stamp = None
+        with self.assertRaises(OSError):
+            self.store.snapshot()
+        self.store.index_path.write_text('{"schemaVersion": 1, "stars": []}', encoding='utf-8')
+        self.store._stamp = None
+        with self.assertRaises(OSError):
+            self.store.snapshot()
+
+    def test_u18_absent_index_snapshot_is_empty(self):
+        revision, stars, notes, noted = self.store.snapshot()
+        self.assertEqual((stars, notes, noted), ({}, {}, {}))
+        self.assertEqual(revision, '0')
+
+    def test_u18_hash_exact_restore_from_the_preserved_copy(self):
+        self.store.star(self.key, self.capture('exact words'))
+        entry, _ = self.store.get(self.key)
+        path = self.store.bodies / entry['body']['file']
+        good = path.read_bytes()
+        recorded = entry['body']['sha256']
+        preserved = path.parent / (path.name + '.unreadable-u18-fixture')
+        preserved.write_bytes(good)
+        path.write_bytes(b'{"damaged":true}')
+        body = self.store.body(self.key)
+        self.assertEqual(body['text'], 'exact words')
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), recorded)
+        aside = [p for p in path.parent.glob(path.name + '.unreadable-*') if p != preserved]
+        self.assertTrue(aside, 'the damaged canonical bytes are preserved before restore')
+        self.assertEqual(self.store.get(self.key)[0]['body']['sha256'], recorded)
+
+    def test_u18_no_hash_match_stays_unavailable_and_writes_nothing(self):
+        self.store.star(self.key, self.capture('keep this hash'))
+        entry, _ = self.store.get(self.key)
+        path = self.store.bodies / entry['body']['file']
+        recorded = entry['body']['sha256']
+        index_before = self.store.index_path.read_bytes()
+        (path.parent / (path.name + '.unreadable-wrong')).write_bytes(b'{"text":"a newer live copy"}')
+        path.write_bytes(b'{"text":"damaged"}')
+        with self.assertRaises(CaptureError) as caught:
+            self.store.body(self.key)
+        self.assertIn('saved copy unavailable', str(caught.exception))
+        self.assertEqual(self.store.index_path.read_bytes(), index_before)
+        self.assertNotEqual(hashlib.sha256(path.read_bytes()).hexdigest(), recorded)
 
 
 if __name__ == '__main__':
