@@ -181,7 +181,10 @@ def test_census_has_pending_stale_true_age_selection_and_no_cross_account_number
     assert primary == before, "the legacy selected-account object is never overlaid"
     assert [row["label"] for row in rows] == ["personal", "work", "third"]
     assert [row["selected"] for row in rows] == [False, False, True]
-    assert calls == [("personal", True, {"force": True}), ("work", True, {"force": True})]
+    assert [(label, returns, opts["force"], opts["now"]) for label, returns, opts in calls] == [
+        ("personal", True, True, NOW), ("work", True, True, NOW)]
+    assert calls[0][2]["meter"] is calls[1][2]["meter"]
+    assert all("renew" not in opts for _, _, opts in calls)
     assert renewals == ["personal", "work", "third"]
 
     personal, work, third = rows
@@ -317,7 +320,7 @@ def test_default_merge_text_order_and_any_claude_account_ok(monkeypatch, capsys)
     ]
     monkeypatch.setattr(U, "claude_usage", lambda **kw: primary)
     monkeypatch.setattr(U, "chatgpt_account_usage", lambda **kw: {"ok": False, "error": "offline", "notes": []})
-    monkeypatch.setattr(U, "claude_frame_line", lambda: None)
+    monkeypatch.setattr(U, "claude_frame_line", lambda **kw: None)
     monkeypatch.setattr(U, "claude_account_census", lambda *a, **k: rows)
     monkeypatch.setattr(U.oc_usage_api, "read_all", lambda: {"kimi": {"ok": False}})
     monkeypatch.setitem(U.oc_usage_api.PROVIDERS["kimi"], "render", lambda reading: ["KIMI-BLOCK"])

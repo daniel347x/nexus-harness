@@ -173,6 +173,7 @@ CHATGPT_CACHE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/stat
 TIMEOUT = 20
 CLAUDE_CACHE_DIR = CHATGPT_CACHE.parent / "claude-usage"
 CLAUDE_TTL = 120
+CLAUDE_ANNUAL_SOURCE = "native rate-limit frame · Claude Code annual OAuth"
 CLAUDE_BANKED_TTL = 3600
 CLAUDE_MIN_GAP = 30
 CLAUDE_RENEWAL_TTL = 180  # longer than lock wait + native renewal + both endpoint reads
@@ -677,6 +678,12 @@ def _claude_renewal_cached_snapshot(selected: dict, path: Path, directory: Path,
             return None
     except (OSError, ValueError):
         return None
+    return _claude_retained_snapshot(selected, directory, key, identity, now)
+
+
+def _claude_retained_snapshot(selected: dict, directory: Path, key: str, identity: str, now: float,
+                              failure: dict | None = None) -> dict:
+    """The existing identity-keyed snapshot, read atomically without admitting a request."""
     state = {}
     try:
         candidate = json.loads((Path(directory) / (key + ".json")).read_text())
@@ -684,6 +691,8 @@ def _claude_renewal_cached_snapshot(selected: dict, path: Path, directory: Path,
             state = candidate
     except (OSError, ValueError):
         pass
+    if failure is not None:
+        state["latest"] = failure
     return _claude_cached_snapshot(state, oc_backend.account_summary(selected), now)
 
 
@@ -808,7 +817,7 @@ def _claude_five_hour(percent: Any, resets_at: Any) -> dict | None:
 #   id=oc-usage@read_claude_usage,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read one stored login's quota. Keep weekly limits and scoped shares and read the named five-hour window beside them when supplied; a missing window stays unknown. Primary and banked reset requests retain separate backoffs.,
+#   comment=Read one stored login's quota. Keep the reported account and scoped weekly windows, named five-hour window and scoped shares together. A missing value stays unknown and primary and banked requests retain separate backoffs.,
 # ]
 def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | None,
                        selected: dict, _banked: dict | None = None, _oauth: dict | None = None) -> dict:
@@ -873,7 +882,8 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
             row["allowance_percent_of_weekly"] = share.get("allowance_percent_of_weekly")
             row["used_percent_of_weekly"] = share.get("used_percent_of_weekly")
         windows.append(row)
-    if not windows:  # older payload shape: named weekly window
+    if not any(w["kind"] in ("weekly_all", "seven_day") for w in windows):
+        # A named account window can also sit next to model-scoped limits.
         week = data.get("seven_day")
         if isinstance(week, dict):
             windows.append({"label": "weekly", "kind": "seven_day", "percent": week.get("utilization"),
@@ -897,59 +907,228 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
             **banked}
 
 
-def claude_frame_line(rows: list[dict] | None = None, account: dict | None = None) -> str | None:
+def _claude_host_rows():
+    from claude_headless.client import list_all
+
+    host = oc_backend.connect(require_seats=False, wait=False)
+    return list_all(lambda method, **params: host.call(method, wait=False, **params), summary=True)
+
+
+# @beacon[
+#   id=oc-usage@ClaudeMeterRead,
+#   slice_labels=opc-claude-seats,opc-allocator,
+#   kind=ast,
+#   comment=Share one command's monthly health and lazily read one projected host inventory. Observer bindings use the exact enrolled revision and no process probe; this retains no state between calls.,
+# ]
+class ClaudeMeterRead:
+    """One command's shared monthly health and projected host inventory, never a persistent cache."""
+
+    def __init__(self, rows: list[dict] | None = None, now: float | None = None):
+        self._rows = rows
+        self._logins = None
+        self._monthly_accounts = {}
+        self.now = now
+
+    def logins(self):
+        if self._logins is None:
+            from claude_headless.accounts import login_rows
+
+            try:
+                rows = login_rows(now=self.now)
+            except Exception:  # failure to read a monthly warning does not suppress annual evidence
+                rows = []
+            self._logins = {row["label"]: row["login"] for row in rows}
+            # A named login may no longer resolve for a GET. A retained number can still be
+            # bound by the native folder's known account identity, not by its label alone.
+            self._monthly_accounts = {row["label"]: row for row in rows if row.get("email") and row.get("identity")
+                                      and (row["auth"].get("email") or row["email"]).casefold() == row["email"].casefold()}
+        return self._logins
+
+    def retained_account(self, label):
+        self.logins()
+        return self._monthly_accounts.get(label)
+
+    def rows(self):
+        if self._rows is None:
+            try:
+                self._rows = _claude_host_rows()
+            except Exception:  # an absent host is no evidence, never a reason to launch a probe
+                self._rows = []
+        return self._rows
+
+    def binding(self, label):
+        return oc_backend.annual_meter_binding(label, self.rows)
+
+
+def claude_frame_line(rows: list[dict] | None = None, account: dict | None = None,
+                      now: float | None = None) -> str | None:
     """Fallback: the host's newest native rate-limit frame for the account named (default: the SELECTED one; an
     explicit read names any enrolled account), or None when the host is unreachable. Frames of any other account are
     never printed as the current quota. The default-window list consumes every page with old-host fallback."""
     try:
-        from oc_backend import connect, quota_line, quota_snapshot
-        from claude_headless.client import list_all
+        from oc_backend import quota_line, quota_snapshot
         if rows is None:
-            host = connect(require_seats=False, wait=False)
-            rows = list_all(lambda method, **params: host.call(method, wait=False, **params))
-        return quota_line(quota_snapshot(rows, account=account))
+            rows = _claude_host_rows()
+        return quota_line(quota_snapshot(rows, now, account=account))
     except Exception:  # noqa: BLE001
         return None
+
+
+def current_claude_week(reading: dict) -> dict | None:
+    """One validated current account-wide weekly pair, not a scoped or paid window."""
+    if reading.get("ok") is not True or reading.get("stale"):
+        return None
+    return next((w for w in reading.get("windows") or [] if w.get("kind") in ("weekly_all", "seven_day")
+                 and type(w.get("percent")) in (int, float) and 0 <= w["percent"] <= 100
+                 and _epoch(w.get("resets_at")) is not None), None)
+
+
+def claude_observation_current(at, now) -> bool:
+    return type(at) in (int, float) and 0 < at <= now and now - at < CLAUDE_TTL
+
+
+def _current_claude_windows(reading: dict, now: float) -> dict:
+    """Apply the existing observation clock; do not restamp or infer figures after reset."""
+    at = reading.get("observed_at")
+    age = now - at if type(at) in (int, float) and 0 < at <= now else None
+    if age is not None:
+        reading = {**reading, "age_seconds": age}
+    if not claude_observation_current(at, now):
+        return {**reading, "stale": True} if reading.get("ok") or reading.get("stale") else reading
+    windows = []
+    for w in reading.get("windows") or []:
+        percent = w.get("percent")
+        reset = _epoch(w.get("resets_at"))
+        if (type(percent) not in (int, float) or not 0 <= percent <= 100
+                or (reset is not None and (not math.isfinite(reset) or reset <= now))):
+            w = {**w, "percent": None}
+        windows.append(w)
+    return {**reading, "windows": windows} if "windows" in reading else reading
+
+
+def _monthly_history(reading: dict, now: float) -> dict:
+    """Keep the monthly-only fields apart from native clocks and admission inputs."""
+    detail = {k: copy.deepcopy(reading[k]) for k in
+              ("account", "plan", "observed_at", "age_seconds", "error", "needs_login", "retry_at", "rate_limited",
+               "reset_credits_observed_at", "reset_credits_age_seconds", "reset_credits_retry_at", "reset_credits_error")
+              if k in reading}
+    for observed, age in (("observed_at", "age_seconds"), ("reset_credits_observed_at", "reset_credits_age_seconds")):
+        at = detail.get(observed)
+        if type(at) in (int, float) and 0 < at <= now:
+            detail[age] = now - at
+    windows = [w for w in reading.get("windows") or [] if w.get("kind") == "weekly_scoped"]
+    extra, credits = reading.get("extra_usage"), reading.get("reset_credits")
+    retained = bool(windows or (isinstance(extra, dict) and any(v is not None for v in extra.values()))
+                    or isinstance(credits, list))
+    return {**detail, "source": "api/oauth/usage · Claude Code login",
+            "status": "stale" if retained else "unknown", "stale": retained, "windows": copy.deepcopy(windows),
+            "extra_usage": copy.deepcopy(extra), "reset_credits": copy.deepcopy(credits),
+            "reset_credits_stale": isinstance(credits, list)}
+
+
+def _with_annual_meter(monthly: dict, binding: dict, rows: list[dict], now: float) -> dict:
+    """Choose one current core source. Native overage and monthly details keep their own clocks."""
+    snap = oc_backend.quota_snapshot(rows, now, account=monthly["account"], credential_binding=binding)
+    current = _current_claude_windows(monthly, now)
+    native = {"observed_at": snap["as_of"], "age_seconds": snap["age_seconds"], "stale": snap["stale"],
+              "execution_id": snap["source"], "generation": snap["generation"], "cursor": snap["cursor"],
+              "status": snap["status"], "type": snap["type"], "resets_at": snap["resets_at"],
+              "exhausted": snap["exhausted"]}
+    common = {"credential_binding": snap["credential_binding"], "native_quota": native,
+              "native_overage": snap["native_overage"]}
+    if current.get("ok") and not current.get("stale") and any(
+            w.get("percent") is not None for w in current.get("windows") or []):
+        return {**current, **common}
+    windows = [{"label": label, "kind": kind, "percent": 100 * w["utilization"] if w["utilization"] is not None else None,
+                "resets_at": w["resets_at"]}
+               for kind, label in (("seven_day", "weekly"), ("five_hour", "five-hour"))
+               if (w := snap["windows"].get(kind))]
+    ok = any(w["percent"] is not None for w in windows)
+    # A fallback row is not a fresh monthly reading with new amounts. Keep the compatibility
+    # keys, but never leave stale dollars or a scoped window in the current allocator inputs.
+    return {"ok": ok, "status": "ok" if ok else "unavailable", "source": CLAUDE_ANNUAL_SOURCE,
+            "account": monthly["account"], "windows": windows, "observed_at": snap["as_of"],
+            "age_seconds": snap["age_seconds"], "stale": snap["stale"] or (
+                not ok and any(w["reset_passed"] for w in snap["windows"].values())),
+            "error": None if ok else "no current account-wide annual quota reading",
+            "needs_login": monthly.get("needs_login"), "login": monthly.get("login"),
+            "plan": None, "opus_separate": None, "extra_usage": None,
+            "extra_usage_enabled": None, "reset_credits": None,
+            "monthly": _monthly_history(monthly, now), **common}
 
 
 # @beacon[
 #   id=oc-usage@account_usage,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Resolve one named Claude login without selection/GPT reads and reuse its shared cache/backoff; force only shortens read TTL, explicit renew alone invokes native /context. A fresh detached marker serves atomic last-good without waiting on the flock. Failed or missing renewal is account-named needs login, fallback frames stay account-bound, and the census may request the resolved account for its claim.,
+#   comment=Read one named or selected Claude account through its existing stored meter first. Fall back to matching projected annual evidence with independent monthly history and sign-in state; never launch, renew, or contact a provider for the annual fallback.,
 # ]
-def account_usage(label: str, fetch: Fetch = http_json, now: float | None = None,
+def account_usage(label: str | None, fetch: Fetch = http_json, now: float | None = None,
                   cli_version: str | None = None, rows: list[dict] | None = None, *,
                   force: bool = False, renew: bool = False,
-                  return_account: bool = False) -> tuple[dict, str | None] | tuple[dict, str | None, dict | None]:
+                  return_account: bool = False, meter: ClaudeMeterRead | None = None,
+                  credential_binding: dict | None = None, stored_only: bool = False
+                  ) -> tuple[dict, str | None] | tuple[dict, str | None, dict | None]:
     """(reading, frame_line) for ONE named Claude account, whether or not it is selected.
 
-    The label is resolved against the live native logins, then `claude_usage` reads that account's own login folder
-    through the shared snapshot/backoff; only that account's host frames can stand in for it. Nothing about the
-    selection, the registry or ChatGPT is touched. An unavailable label is a failed reading whose error says why.
+    With no label read the existing selected folder; a named read never moves the selector. A guard
+    supplies the exact ticket or process binding; observers use the named enrollment and actual host rows.
+    The existing renewal worker reads the stored lane only so a fallback cannot misreport its outcome.
     ``return_account`` is additive for the all-account census: return a third item, the resolved account or None."""
+    meter = meter or ClaudeMeterRead(rows=rows, now=now)
+    account, reading = None, None
     try:
-        account = oc_backend.account_for_label(label)
+        account = oc_backend.selected_account() if label is None else oc_backend.account_for_label(label)
     except oc_backend.SeatError as e:
         if 'no enrolled native Max login currently holds' in str(e):
-            result = ({'ok': False, 'needs_login': True, 'local_auth_error': True,
-                       'error': f'Claude account {label} needs login: no usable enrolled native login',
-                       'account': {'label': label, 'epoch': None, 'identity': None}}, None)
+            reading = {'ok': False, 'needs_login': True, 'local_auth_error': True,
+                       'error': f'Claude account {label} needs login: no usable enrolled native login'}
         else:
-            result = ({"ok": False, "error": str(e),
-                       "account": {"label": label, "epoch": None, "identity": None}}, None)
-        return (*result, None) if return_account else result
-    pending = None
-    if fetch is http_json and not renew:
-        try:
-            path = oc_backend.credentials_path(account)
-            pending = _claude_renewal_cached_snapshot(account, path, CLAUDE_CACHE_DIR,
-                                                       time.time() if now is None else now)
-        except Exception:
-            pending = None
-    reading = (pending if pending is not None else
-               claude_usage(fetch, now=now, cli_version=cli_version, account=account, force=force, renew=renew))
-    frame = None if reading.get("ok") else claude_frame_line(rows=rows, account=account)
+            reading = {"ok": False, "error": str(e)}
+    if label is None and account is not None:
+        label = account.get("label")
+    marked = oc_backend.account_summary(account or {"label": label})
+    binding = (None if stored_only or not label else
+               (credential_binding if oc_backend._is_annual(credential_binding) else None)
+               if credential_binding is not None else meter.binding(label))
+    # Only the annual route needs health before the monthly read. Legacy census and
+    # the subscription path still attach their independent warning from the same observation.
+    login = meter.logins().get(label) if binding is not None else None
+    lapsed = login and login.get("state") in ("signed_out", "expired")
+    if lapsed and not renew:
+        retained = meter.retained_account(label)
+        failure = {"ok": False, "needs_login": True, "local_auth_error": True,
+                   "error": f"Claude account {label} needs login"}
+        # The routing stamp is not proof that this folder still holds the monthly identity.
+        bound = retained if account is None else account
+        identity = (bound or {}).get("identity")
+        before = time.time() if now is None else now
+        reading = (_claude_retained_snapshot(bound, CLAUDE_CACHE_DIR, hashlib.sha256(identity.encode()).hexdigest(),
+                                             identity, before, failure) if identity else failure)
+    elif reading is None:
+        before = time.time() if now is None else now
+        if fetch is http_json and not renew:
+            try:
+                reading = _claude_renewal_cached_snapshot(account, oc_backend.credentials_path(account), CLAUDE_CACHE_DIR, before)
+            except Exception:
+                pass
+        if reading is None:
+            try:
+                reading = claude_usage(**({"fetch": fetch} if fetch is not http_json else {}),
+                                       now=now, cli_version=cli_version, account=account, force=force, renew=renew)
+            except Exception as error:
+                reading = {"ok": False, "error": f"Claude account {label} meter unavailable ({type(error).__name__})"}
+    reading = {"account": marked, **reading}
+    frame = None
+    if binding is not None:
+        if reading["account"].get("label") != label:
+            reading = {"ok": False, "account": marked, "error": "stored meter did not match the named account"}
+        records = meter.rows()
+        observed = time.time() if now is None else now
+        reading = _with_annual_meter({**reading, "login": login}, binding, records, observed)
+        # An earlier pane should not mistake an annual frame string for a monthly one.
+    elif not reading.get("ok") and account is not None and not stored_only:
+        frame = claude_frame_line(rows=meter.rows(), account=account, now=now)
     return (reading, frame, account) if return_account else (reading, frame)
 
 
@@ -957,7 +1136,7 @@ def account_usage(label: str, fetch: Fetch = http_json, now: float | None = None
 #   id=oc-usage@trigger_claude_renewal,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start the existing native --refresh worker detached for one due Claude login, never a model turn or selection; under a systemd unit (the 5-minute sampler) it gets its own transient unit so it outlives the caller. A per-identity marker and nonblocking lock deduplicate callers; started/in_flight/failed/cooldown results preserve backoff and prevent repeat native calls, and worker output stays off the terminal.,
+#   comment=Start the existing detached native refresh for a due monthly login, never for an annual fallback. Per-identity claims and provider backoff remain; no model turn, selection or output of private native diagnostics.,
 # ]
 def trigger_claude_renewal(account: dict, reading: dict, now: float | None = None,
                            spawn=None) -> dict | None:
@@ -967,6 +1146,8 @@ def trigger_claude_renewal(account: dict, reading: dict, now: float | None = Non
     renewal window. The marker outlives the caller and expires after the whole native-plus-read worst case, so a
     dead worker cannot suppress later attempts forever. No exception text or credential enters the marker.
     The default ``spawn`` is the meter wake's detached start (``oc_usage_wake``), which survives a systemd caller."""
+    if reading.get("monthly") is not None:
+        return None  # annual fallback never schedules a native monthly renewal
     if spawn is None:
         import oc_usage_wake
         spawn = oc_usage_wake._SPAWN
@@ -1111,23 +1292,60 @@ def _clear_claude_renewal(key: str, owner: str) -> None:
         pass
 
 
+def _apply_claude_renewal(account, reading, now=None):
+    """Project the existing monthly renewal claim; the annual fallback never enters it."""
+    if account is None or reading.get("monthly") is not None:
+        return None
+    renewal = trigger_claude_renewal(account, reading, now=now)
+    if renewal and renewal.get("status") in {"started", "in_flight"}:
+        reading.update(refresh_triggered=True, retry_at=renewal["retry_at"])
+        if not reading.get("windows"):
+            reading.update(status="refresh_triggered", error=CLAUDE_RENEWAL_MESSAGE, message=CLAUDE_RENEWAL_MESSAGE)
+        else:
+            reading["note"] = "Claude login renewal is in flight."
+    elif renewal and renewal.get("status") in {"failed", "cooldown"}:
+        error = renewal.get("error") or "Claude login renewal failed recently"
+        if renewal.get("retry_at") is not None:
+            reading["retry_at"] = renewal["retry_at"]
+        reading.update(renewal_error=error, note=error)
+        reading.pop("refresh_triggered", None)
+        if not (reading.get("ok") and not reading.get("stale")):
+            if reading.get("stale") or reading.get("windows"):
+                reading.update(stale=True, status="stale")
+            else:
+                reading.update(status="auth_needed", needs_login=True, local_auth_error=True, error=error)
+    return renewal
+
+
+def _claude_status(reading, now):
+    if reading.get("monthly") is not None:  # Monthly sign-in is a separate fact, not meter admission.
+        return "ok" if reading.get("ok") else "stale" if reading.get("stale") else "unavailable"
+    retry_at = reading.get("retry_at")
+    return ("refresh_triggered" if reading.get("refresh_triggered") else
+            "auth_needed" if reading.get("needs_login") else
+            "rate_limited" if reading.get("rate_limited") or
+            (isinstance(retry_at, (int, float)) and retry_at > now) else
+            "ok" if reading.get("ok") and not reading.get("stale") else
+            "stale" if reading.get("stale") else "unavailable")
+
+
 # @beacon[
 #   id=oc-usage@claude_account_census,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read every enrolled account through today's account-bound quota caches and attach each folder's separate sign-in state and window. Reuse the legacy primary and keep the existing detached zero-turn renewal evidence and retry_at.,
+#   comment=Read each enrolled label through the same monthly-first meter and attach its independent sign-in warning. Reuse the primary and one batch of host rows; only the existing monthly lane can claim a detached renewal.,
 # ]
 def claude_account_census(primary_reading: dict, primary_frame: str | None = None,
                           primary_label: str | None = None, read_options: dict | None = None,
                           allow_renewal: bool = True, skip_renewal_label: str | None = None,
-                          now: float | None = None) -> list[dict]:
+                          now: float | None = None, meter: ClaudeMeterRead | None = None) -> list[dict]:
     """The CLI's all-Claude-account view; the existing selected/named ``claude`` reading stays untouched.
 
     ``read_options`` may contain ``force`` but ``renew`` is deliberately stripped: only the primary legacy read may
     be synchronous. Every other due account is renewed through ``trigger_claude_renewal`` instead."""
     from claude_headless import accounts as native_accounts
-    now = time.time() if now is None else now
-    statuses = {item["label"]: item for item in native_accounts.login_statuses(now=now)}
+    meter = meter or ClaudeMeterRead(now=now)
+    statuses = meter.logins()
     labels = [label for label in native_accounts.account_labels() if isinstance(label, str) and label]
     try:
         selected = oc_backend.selected_account()
@@ -1146,57 +1364,25 @@ def claude_account_census(primary_reading: dict, primary_frame: str | None = Non
             if label == primary_label and primary_account.get("label") == label:
                 reading = primary_reading
                 frame = primary_frame
-                try:
-                    account = selected if selected_label == label else oc_backend.account_for_label(label)
-                except Exception:
-                    account = None
+                if allow_renewal and label != skip_renewal_label and reading.get("monthly") is None:
+                    try:
+                        account = selected if selected_label == label else oc_backend.account_for_label(label)
+                    except Exception:
+                        account = None
             else:
-                reading, frame, account = account_usage(label, return_account=True, **options)
+                reading, frame, account = account_usage(label, return_account=True, meter=meter, now=meter.now, **options)
         except Exception as error:
             reading = {"ok": False, "error": f"Claude account {label} reading unavailable ({type(error).__name__})",
                        "account": {"label": label, "epoch": None, "identity": None}}
         projected = copy.deepcopy(reading)
-        projected["login"] = statuses.get(label) or native_accounts.login_health({"label": label}, {}, now=now)
-        retry_at = projected.get("retry_at")
-        status = ("auth_needed" if projected.get("needs_login") else
-                  "rate_limited" if projected.get("rate_limited") or
-                  (isinstance(retry_at, (int, float)) and retry_at > now) else
-                  "ok" if projected.get("ok") and not projected.get("stale") else
-                  "stale" if projected.get("stale") else "unavailable")
+        as_of = time.time() if now is None else now
+        projected["login"] = statuses.get(label) or native_accounts.login_health({"label": label}, {}, now=as_of)
+        renewal = _apply_claude_renewal(account, projected, now=as_of) if allow_renewal and label != skip_renewal_label else None
         row = {"label": label, "selected": label == selected_label if selected_label else False,
-               "status": status, "retry_at": retry_at, "reading": projected,
+               "status": _claude_status(projected, as_of), "retry_at": projected.get("retry_at"), "reading": projected,
                "frame_line": frame}
-        if allow_renewal and label != skip_renewal_label and account is not None:
-            renewal = trigger_claude_renewal(account, projected, now=now)
-            if renewal and renewal.get("status") in {"started", "in_flight"}:
-                row.update(status="refresh_triggered", retry_at=renewal["retry_at"], renewal=renewal,
-                           message=CLAUDE_RENEWAL_MESSAGE)
-                projected["refresh_triggered"] = True
-                projected["retry_at"] = renewal["retry_at"]
-                if not projected.get("windows"):
-                    projected.update(status="refresh_triggered", error=CLAUDE_RENEWAL_MESSAGE,
-                                     message=CLAUDE_RENEWAL_MESSAGE)
-                else:
-                    projected["note"] = "Claude login renewal is in flight."
-            elif renewal and renewal.get("status") in {"failed", "cooldown"}:
-                error = renewal.get("error") or "Claude login renewal failed recently"
-                row["renewal"] = renewal
-                row["message"] = error
-                if renewal.get("retry_at") is not None:
-                    row["retry_at"] = renewal["retry_at"]
-                    projected["retry_at"] = renewal["retry_at"]
-                projected["renewal_error"] = error
-                projected["note"] = error
-                projected.pop("refresh_triggered", None)
-                if projected.get("ok") and not projected.get("stale"):
-                    pass  # a still-current reading stays ok; the renewal problem is additional information
-                elif projected.get("stale") or projected.get("windows"):
-                    row["status"] = "stale"
-                    projected["stale"] = True
-                    projected["status"] = "stale"
-                else:
-                    row["status"] = "auth_needed"
-                    projected.update(status="auth_needed", needs_login=True, local_auth_error=True, error=error)
+        if renewal and renewal.get("status") in {"started", "in_flight", "failed", "cooldown"}:
+            row.update(renewal=renewal, message=projected.get("renewal_error") or CLAUDE_RENEWAL_MESSAGE)
         rows.append(row)
     return rows
 
@@ -1417,7 +1603,10 @@ def _as_of(reading: dict) -> str:
     at = reading.get("observed_at")
     if not isinstance(at, (int, float)):
         return "as of unknown"
-    age = max(0, reading.get("age_seconds", 0))
+    age = reading.get("age_seconds")
+    if type(age) not in (int, float):
+        return f"as of {when(at)} (age unknown)"
+    age = max(0, age)
     age_text = f"{age:.0f}s" if age < 60 else f"{age / 60:.0f}m" if age < 3600 else f"{age / 3600:.1f}h"
     return f"as of {datetime.fromtimestamp(at).astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')} ({age_text} old)"
 
@@ -1544,9 +1733,10 @@ def render_chatgpt_accounts(data: dict) -> list[str]:
 
 def render(claude: dict, chatgpt: dict | None, frame_line: str | None = None,
            api_readings: dict[str, dict] | None = None) -> list[str]:
-    """Show the Claude windows separately; optional API-key readings follow Claude and ChatGPT."""
+    """Show Claude windows, native overage and monthly detail under their own clocks."""
     lines = []
     if claude is not None:
+        monthly = claude.get("monthly")
         if claude.get("ok") or claude.get("stale"):
             title = claude.get("plan") or "?"
             lines.append(f"🔋 Claude Max ({title})" + _account_tail(claude)
@@ -1570,13 +1760,32 @@ def render(claude: dict, chatgpt: dict | None, frame_line: str | None = None,
                 lines.append("   five-hour     unknown (no reading for this window)")
             if not any(w.get("label") == "weekly" for w in claude["windows"]):
                 lines.append("   weekly        unknown (no reading for this window)")
-            if not claude.get("opus_separate"):
+            if monthly is None and not claude.get("opus_separate"):
                 lines.append("   Opus: no separate limit (it draws on the weekly total)")
-            lines.append("   " + oc_backend.extra_usage_line(claude.get("extra_usage")))
+            if monthly is None:
+                lines.append("   " + oc_backend.extra_usage_line(claude.get("extra_usage")))
         else:
             lines.append(f"🔋 Claude Max: unavailable: {claude.get('error')}" + _account_tail(claude))
             if frame_line:
                 lines.append(f"   last host frame (no Fable limit): {frame_line}")
+        if monthly is not None:
+            lines.append("   source: " + CLAUDE_ANNUAL_SOURCE)
+            if monthly.get("stale"):
+                lines.append("   monthly details: STALE · " + _as_of(monthly))
+                for window in monthly.get("windows") or []:
+                    lines.append(f"   {window['label']}: {_pct(window['percent'])} (historical, "
+                                 f"recorded reset {when(window.get('resets_at'))})")
+                lines.append("   (historical) " + oc_backend.extra_usage_line(monthly.get("extra_usage")))
+                if isinstance(monthly.get("reset_credits"), list):
+                    lines.append("   (historical) " + _banked_line(monthly["reset_credits"]).strip())
+                    if monthly.get("reset_credits_observed_at") is not None:
+                        lines.append("   banked resets " + _as_of({"observed_at": monthly["reset_credits_observed_at"],
+                                                                  "age_seconds": monthly.get("reset_credits_age_seconds")}))
+            else:
+                lines.append("   monthly details unknown: Fable weekly, dollars and banked resets")
+        if native := claude.get("native_overage"):
+            tail = (" · " + _as_of(native)) if native.get("observed_at") is not None else ""
+            lines.append("   native overage: " + native["state"] + tail)
         login = claude.get("login")
         if login:
             lines.append("   " + ("⚠️ " + login["warning"] if login.get("warning") else login["message"]))
@@ -1775,7 +1984,7 @@ def _wake_command(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Subscription quota CLI preserves the legacy and normalized views. Claude quota readings include separate native sign-in facts; due access tokens still refresh in detached zero-turn workers, and other meter wakes keep their own admission.,
+#   comment=The raw, focused and normalized Claude views use one monthly-first observation batch. The monthly login warning is independent, and the detached worker retains its own stored renewal result. Other providers are unchanged.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     import oc_subscriptions as subs
@@ -1854,7 +2063,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             skip = (account_label or ((primary.get("account") or {}).get("label"))) if args.refresh else None
             return (claude_account_census(primary, frame, account_label, census_options,
-                                          allow_renewal=not args.refresh_only, skip_renewal_label=skip), None)
+                                          allow_renewal=not args.refresh_only, skip_renewal_label=skip,
+                                          meter=ctx.claude_meter()), None)
         except Exception as error:
             return [], "could not enumerate Claude accounts (" + type(error).__name__ + ")"
 
@@ -1930,20 +2140,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if raw.get("ok") else 1
 
     if args.provider == "claude" or account_provider == "claude":
-        if account_label is not None:
-            claude, frame = account_usage(account_label, **claude_options)
-        else:
-            claude = None
-            if not args.refresh:
-                try:
-                    selected = oc_backend.selected_account()
-                    claude = _claude_renewal_cached_snapshot(
-                        selected, oc_backend.credentials_path(selected), CLAUDE_CACHE_DIR, time.time())
-                except Exception:
-                    claude = None
-            if claude is None:
-                claude = claude_usage(**claude_options)
-            frame = None if claude.get("ok") else claude_frame_line()
+        claude, frame = account_usage(account_label, **claude_options, meter=ctx.claude_meter(),
+                                      **({"stored_only": True} if renewal_owner else {}))
         if renewal_owner:
             _record_claude_renewal_failure(renewal_key, renewal_owner, claude)
         accounts, accounts_error = census(claude, frame)
@@ -1977,20 +2175,10 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(registry_notice() + lines))
         return 0 if claude.get("ok") else 1
 
-    claude = None
-    if not args.refresh:
-        try:
-            selected = oc_backend.selected_account()
-            claude = _claude_renewal_cached_snapshot(
-                selected, oc_backend.credentials_path(selected), CLAUDE_CACHE_DIR, time.time())
-        except Exception:
-            claude = None
-    if claude is None:
-        claude = claude_usage(**claude_options)
+    claude, frame = account_usage(None, **claude_options, meter=ctx.claude_meter())
     chatgpt = chatgpt_account_usage(force_refresh=args.refresh_codex)
     api_readings = ({name: oc_usage_api.read_provider(name, force=True) for name in oc_usage_api.active_providers()}
                     if args.refresh_only else oc_usage_api.read_all())
-    frame = None if claude.get("ok") else claude_frame_line()
     accounts, accounts_error = census(claude, frame)
     claude = _primary_login(claude, accounts)
     raws, frames = claude_raw(claude, frame, accounts)

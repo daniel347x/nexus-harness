@@ -120,7 +120,11 @@ def _writer():
 
 
 def quota_check() -> tuple[str | None, str]:
-    """Retain existing Max/extra-usage admission; unknown quota warns and attempts, without switching accounts."""
+    """Guard the sealed note writer's stored login, not the host's annual new-work admission.
+
+    Unknown warns and attempts. Any credential change here must travel with note_writer.write,
+    which owns the actual process and still takes the selected stored folder.
+    """
     try:
         import oc_backend
         from claude_headless.client import list_all
