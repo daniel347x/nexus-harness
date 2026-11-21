@@ -434,9 +434,9 @@
         record(prefix+': a marks repaint closes/removes the old popover cleanly, keeps the reader mounted, and the new ⋯ opens normally',
           survived&&!old.matches(':popover-open')&&item(message).querySelector('.opc-stars-reading')===reader&&!menu(message).matches(':popover-open'));
         item(message).querySelector('.opc-stars-more').click();await sleep(5);const fresh=menu(message);item(peer).querySelector('.opc-stars-head').click();await sleep(5);
-        const retained=fresh===old&&fresh.matches(':popover-open')&&fresh.isConnected;
+        const retainedMenu=fresh===old&&fresh.matches(':popover-open')&&fresh.isConnected;
         fresh.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-        record(prefix+': a forced head-toggle repaint also removes an open popover instead of leaving an orphan',retained&&!fresh.matches(':popover-open')&&!d.querySelector('.opc-stars-menu:popover-open'));
+        record(prefix+': a forced head-toggle repaint also removes an open popover instead of leaving an orphan',retainedMenu&&!fresh.matches(':popover-open')&&!d.querySelector('.opc-stars-menu:popover-open'));
         await open(peer);
        for(const key of [message,call]){
          const before=S.posts.length,copy=S.bodies[key],reader=item(key).querySelector('.opc-stars-reading');confirmed=false;
