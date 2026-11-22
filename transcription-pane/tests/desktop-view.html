@@ -301,7 +301,8 @@
       !viewOn()&&viewToggle.getAttribute('aria-pressed')==='false'&&!api.state.follow&&!viewport.inert&&fx.viewSrcs.length===1&&
       lineHeld());
     api.setFollow(true);await sleep(60);viewToggle.click();await sleep(30);
-    api.reconcile([{recordRef:'live1',uuid:'uuid-live1',kind:'assistant',status:'stored',text:'a later reply while View was up',calls:[]}],'delta',t.fileEpoch);await sleep(30);
+    // The live reader stamps the next row's position, including on a delta.
+    api.reconcile([{recordRef:'live1',uuid:'uuid-live1',seq:N,kind:'assistant',status:'stored',text:'a later reply while View was up',calls:[]}],'delta',t.fileEpoch);await sleep(30);
     viewToggle.click();await sleep(10);viewToggle.click();await sleep(30);
     check('Following survives View: a reply that arrived beside it is at the bottom, still Following; View shown again, never reloaded',api.state.follow&&
       viewport.scrollHeight-viewport.scrollTop-viewport.clientHeight<24&&he('history-follow').getAttribute('aria-pressed')==='true'&&viewOn()&&fx.viewSrcs.length===1);
@@ -332,7 +333,7 @@
     };
     check('⤒ First lands on row 0, keeps row 131 below the viewport, and retains the contiguous ordered run without writing marks '+JSON.stringify(first),
       firstRun[0]===rowOf(0)?.node&&rowOf(0)?.node.matches('.turn-user')&&Math.abs(first.row0Y-6)<=2&&first.row131Below&&
-      first.retained&&first.sameGeneration&&first.coverage.lo===0&&first.coverage.hi===N-1&&first.coverage.contiguous&&
+      first.retained&&first.sameGeneration&&first.coverage.lo===0&&first.coverage.hi===N&&first.coverage.contiguous&&
       first.reads.length>0&&!first.marks.length&&first.viewControls&&!first.following);
     openPos();
     check('the turn root\'s pop-up offers Show in conversation and says where it was tapped',!g('pos').hidden&&!g('pos-turn').hidden&&
