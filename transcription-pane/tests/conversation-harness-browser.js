@@ -1229,13 +1229,20 @@
     for(const source of H.SOURCES){
       const trace=traceFile.common.map(action=>({...action,source}));
       const fixture=reader.datasets.get(source);
-      trace.splice(1,0,{type:'observe',expect:Object.fromEntries([desktop,phone].map(actor=>[actor.id,
-        {viewId:fixture.viewId,rowIds:fixture.oracles.cold[actor.device],words:fixture.oracles.cold.words,paintedContains:fixture.oracles.cold.paintedContains,
-          coverage:{lo:fixture.oracles.cold.lo,hi:fixture.oracles.cold.hi}}]))});
+      // Observe each presenter's own first useful page. The shared settle after
+      // both opens can otherwise let a native Following poll replace that sample.
+      const open=trace.shift();
+      const cold=await Promise.all([desktop,phone].map(async actor=>{
+        const snapshot=await actor.dispatch({...open,captureFirstPage:true});
+        return H.observePresenter({id:actor.id,snapshot:()=>snapshot},
+          {viewId:fixture.viewId,rowIds:fixture.oracles.cold[actor.device],words:fixture.oracles.cold.words,
+            paintedContains:fixture.oracles.cold.paintedContains,coverage:{lo:fixture.oracles.cold.lo,hi:fixture.oracles.cold.hi}});
+      }));
       trace.push({type:'observe',expect:{all:{viewId:reader.datasets.get(source).viewId,draftText:'Unsent fixture words — not a Send.'}}});
       const result=await H.runTrace({trace,presenters:[desktop,phone],reader,clock:desktop.clock});
-      runs.push({source,...result});observations.push(...result.observations);
-      check(source+': the same trace drives both actual presenters and records rows/coverage/words',result.passed&&result.observations.every(o=>o.snapshot.rows.length&&o.snapshot.rows.every(r=>r.connected)));
+      runs.push({source,cold,...result});observations.push(...cold,...result.observations);
+      check(source+': the same trace drives both actual presenters and records rows/coverage/words',
+        cold.every(o=>o.passed)&&result.passed&&result.observations.every(o=>o.snapshot.rows.length&&o.snapshot.rows.every(r=>r.connected)));
       check(source+': each action was dispatched identically to desktop and phone',
         JSON.stringify(result.dispatches.filter(x=>x.actor===desktop.id).map(x=>x.action.type))===JSON.stringify(result.dispatches.filter(x=>x.actor===phone.id).map(x=>x.action.type)));
     }
