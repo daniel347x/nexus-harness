@@ -1076,10 +1076,10 @@ def check_up11(rep: Report, src: SourceTree) -> None:
 #   id=opc@upgrade-effort-chain,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=UP-12 SOURCE guard follows core → support/filter/resolve → lowerConversation passing the request to lowerMessages → nested configuration_update → local proxy effort; producer tokens without this consumer do not pass; changes ask for review, not a runtime ban.,
+#   comment=UP-12 follows variant effort through filtering and resolution to the returned Responses input and the proxy fold; accepts the direct and prefixed input layouts only when both consume the same resolved message chain.,
 # ]
 def check_up12(rep: Report, src: SourceTree) -> None:
-    """Guard the consumed effort chain, including lowerConversation → lowerMessages before serialization."""
+    """Guard the consumed effort chain in both the direct and the prefixed Responses input layouts."""
     c = rep.check(
         "UP-12", "SOURCE", "first-turn variant → Message.effort → resolve/apply → configuration_update → proxy fold",
         "U public switchModel; core runner to-llm-message; ai route/client, effort-updates, openai-responses, "
@@ -1139,12 +1139,18 @@ def check_up12(rep: Report, src: SourceTree) -> None:
         "gpt-(\\d+)",
         "Number(match[1]) >= 6",
     ))
-    src.need_block(c, "ai/src/protocols/openai-responses.ts",
-                   'const fromRequest = Effect.fn("OpenAIResponses.fromRequest")', (
+    responses = "ai/src/protocols/openai-responses.ts"
+    body = src.need_block(c, responses, 'const fromRequest = Effect.fn("OpenAIResponses.fromRequest")', (
         "const updates = resolveEffortUpdates(request, options.reasoningEffort)",
-        "...(yield* OpenResponses.lowerConversation(updates.request, adapter))",
         "reasoningEffort: updates.effort",
     ))
+    # The newer layout prefixes tools to the same lowered input; computing that input and then dropping it is not enough.
+    need_match(c, body, f"{responses}: fromRequest input consumer",
+               r"(?m)^[ \t]*return\s*\{\s*\.\.\.\(yield\* OpenResponses\.lowerConversation\(updates\.request, adapter\)\),"
+               r"|^[ \t]*const conversation = yield\* OpenResponses\.lowerConversation\(updates\.request, \{\s*"
+               r"\.\.\.adapter,\s*lowerToolChanges: [^\n]+,\s*\}\)\s*"
+               r"return\s*\{\s*model: conversation\.model,\s*input: \[\.\.\.layout\.head, \.\.\.conversation\.input\],",
+               "fromRequest must build the returned input from lowerConversation(updates.request, …)")
     src.need_block(c, "ai/src/protocols/openai-responses.ts", "export const protocol = Protocol.make({", (
         "body: {",
         "from: fromRequest",
@@ -1162,9 +1168,12 @@ def check_up12(rep: Report, src: SourceTree) -> None:
     ))
     lowering = src.need_block(c, "ai/src/protocols/open-responses.ts",
                               "export const lowerConversation = Effect.fnUntraced", ())
+    lower_messages = r"yield\*\s*lowerMessages\(\s*request\s*,\s*adapter\s*\)"
     need_match(c, lowering, "ai/src/protocols/open-responses.ts: lowerConversation input consumer",
-               r"input:\s*yield\*\s*lowerMessages\(\s*request\s*,\s*adapter\s*\)",
-               "lowerConversation must pass the request to lowerMessages so effort markers reach the checked serializer")
+               rf"(?m)^[ \t]*return\s*\{{\s*model: request\.model\.id,\s*input:\s*(?:{lower_messages}|"
+               r"\[\s*\.\.\.\(system \? \[\{[^\n]*\}\] : \[\]\),\s*"
+               rf"\.\.\.\({lower_messages}\),\s*\]),",
+               "lowerConversation must pass the request to lowerMessages and return its serialized items in input")
     src.need_block(c, "ai/src/protocols/open-responses.ts", "export const lowerGeneration = (", (
         "reasoning: { effort: options.reasoningEffort, summary: options.reasoningSummary }",
     ))
@@ -1256,14 +1265,14 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
 #   id=oc-upgrade@check_up14,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Checks Workflowy hook input, FetchHttpClient.Fetch and session replay; H4 binds the registered makeMcpGroup factory, API registration, location query, bodyless POST/NoContent and matching service.connect handler, rejecting detached or commented declarations.,
+#   comment=Checks hooked input in direct execution and in Code Mode with or without its job callback, plus MCP fetch and replay. H4 binds the registered location-scoped bodyless connect route to its service handler.,
 # ]
 def check_up14(rep: Report, src: SourceTree) -> None:
     """Guard Workflowy key carriage and H4's actual registered connect route on current OpenCode.
 
-    The 2.2 protocol exports makeMcpGroup(locationMiddleware), registered in protocol/api.ts, rather than the old
-    McpGroup constant. The route needs its own POST/location/no-payload/NoContent options and the matching server
-    group must call service.connect. Scoped active-code regions, never a disconnected or commented occurrence.
+    Code Mode may hand execution to a job callback, which must still close over the hook's input.
+    H4 checks the registered makeMcpGroup's own POST/location/no-payload/NoContent options and matching
+    service.connect handler in scoped active code.
     """
     c = rep.check(
         "UP-14", "SOURCE", "Workflowy invocation identity, hook input consumption and MCP fetch/connect seam",
@@ -1289,9 +1298,17 @@ def check_up14(rep: Report, src: SourceTree) -> None:
     src.need_window(c, "core/src/tool.ts", "const beforeExecute =", "const executeTool =", (
         'hooks.trigger("tool", "execute.before", {', "messageID: context.messageID", "id: context.id", "input,",
     ))
-    src.need_window(c, "core/src/tool.ts", "const event = yield* beforeExecute(input.call.name", "const tool = direct.get(name)", (
-        "input.call.input, context)", "event.tool", "executeTool(codeModeTool, name, event.input, context)",
+    code_mode = src.need_window(c, "core/src/tool.ts", "const event = yield* beforeExecute(input.call.name",
+                                "const tool = direct.get(name)", (
+        "input.call.input, context)", "event.tool",
     ))
+    need_match(c, code_mode, "core/src/tool.ts: Code Mode input consumer",
+               r'(?m)^[ \t]*if \(name === "execute" && codeModeTool\)\s*(?:'
+               r"return yield\* executeTool\(codeModeTool, name, event\.input, context\)"
+               r"|\{\s*const run = \(ctx: Tool\.Context\) => executeTool\(codeModeTool, name, event\.input, ctx\)\s*"
+               r"const background = yield\* CodeModeJob\.Current\s*"
+               r"return yield\* background \? background\(context, run\) : run\(context\)\s*\})",
+               "Code Mode must execute the hook's event.input directly or through the callback used on both job paths")
     src.need_window(c, "core/src/tool.ts", "const tool = direct.get(name)", 'message: `No tool named', (
         "executeTool(tool, name, event.input, context)",
     ))

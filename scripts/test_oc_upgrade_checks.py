@@ -14,6 +14,8 @@ Evidence classes:
   · scripts/fixtures/upgrade_source/overlay-v2.3.0/ holds verbatim v2.3.0 excerpts (regen_upgrade_fixture.py --out
     --only) of the six loci 2.3.0 wrote another way (model-request, oauth, execution, step, restart, job); laid over
     the candidate fixture they prove the checker accepts both shapes, and their mutations fail the same groups.
+  · The v2.3.2 consumer tests replace the three changed UP-12 and UP-14 regions in the older fixture with the
+    corresponding upstream excerpts, so the new shapes and their mutations are tested without a local clone.
   · No test fetches, installs, upgrades, restarts or launches anything. The bash tests use a throwaway HOME with a
     fake candidate clone and a git stub that logs and FAILS if it is called at all: a complete clone must need no
     acquisition, and a clone missing packages/ai/src must fail honestly instead of being checked partially.
@@ -43,7 +45,7 @@ OVERLAY_2_3 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.3.0
 CHECKER = REPO / "scripts" / "oc_upgrade_checks.py"
 UPGRADE = REPO / "scripts" / "oc_upgrade.sh"
 REAL_UPSTREAMS = [Path(f"/home/daniel347x/diagnostics/opencode-src/opencode-v{v}/packages")
-                  for v in ("2.2.6", "2.2.7", "2.3.0")]
+                  for v in ("2.2.6", "2.2.7", "2.3.0", "2.3.2")]
 LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
@@ -933,6 +935,88 @@ def test_overlay_v2_3_contract_is_green(tmp_path):
 ])
 def test_overlay_v2_3_mutation_fails_its_group(tmp_path, rel, old, new, uid):
     output = run_checker(mutated_overlay(tmp_path, rel, old, new)).stdout
+    assert row_marks(output)[uid] == "❌", output
+    assert rel in output
+
+
+# ───────────────────────────── the v2.3.2 Responses and Code Mode consumers ─────────────────────────────
+
+@pytest.fixture
+def consumers_v2_3_2(tmp_path):
+    """Overlay just the changed consumer regions from v2.3.2 (c0ad18b) on the v2.3.0 fixture."""
+    packages = overlaid_fixture(tmp_path / "candidate")
+    changes = (
+        ("ai/src/protocols/openai-responses.ts",
+         """  return {
+    ...(yield* OpenResponses.lowerConversation(updates.request, adapter)),
+""",
+         """  const layout = yield* lowerToolLayout(request, custom)
+  const conversation = yield* OpenResponses.lowerConversation(updates.request, {
+    ...adapter,
+    lowerToolChanges: toolChangeLowering(layout.head.length > 0, custom),
+  })
+  return {
+    model: conversation.model,
+    input: [...layout.head, ...conversation.input],
+"""),
+        ("ai/src/protocols/open-responses.ts",
+         """  const instructions = ProviderShared.joinText(request.system)
+  return {
+    model: request.model.id,
+    input: yield* lowerMessages(request, adapter),
+    ...(instructions ? { instructions } : {}),
+""",
+         """  const system = ProviderShared.joinText(request.system)
+  return {
+    model: request.model.id,
+    input: [
+      ...(system ? [{ type: "message" as const, role: "developer" as const, content: system }] : []),
+      ...(yield* lowerMessages(request, adapter)),
+    ],
+"""),
+        ("core/src/tool.ts",
+         """              if (name === "execute" && codeModeTool)
+                return yield* executeTool(codeModeTool, name, event.input, context)
+""",
+         """              if (name === "execute" && codeModeTool) {
+                const run = (ctx: Tool.Context) => executeTool(codeModeTool, name, event.input, ctx)
+                const background = yield* CodeModeJob.Current
+                return yield* background ? background(context, run) : run(context)
+              }
+"""),
+    )
+    for rel, old, new in changes:
+        path = packages / rel
+        text = path.read_text()
+        assert text.count(old) == 1, rel
+        path.write_text(text.replace(old, new, 1))
+    return packages
+
+
+def test_v2_3_2_consumers_pass(consumers_v2_3_2):
+    result = run_checker(consumers_v2_3_2)
+    assert result.returncode == 0, result.stderr
+    assert failure_count(result.stdout) == 0, result.stdout
+
+
+@pytest.mark.parametrize(("rel", "old", "new", "uid"), [
+    ("ai/src/protocols/openai-responses.ts", "lowerConversation(updates.request, {",
+     "lowerConversation(request, {", "UP-12"),
+    ("ai/src/protocols/openai-responses.ts", "input: [...layout.head, ...conversation.input]",
+     "input: [...layout.head]", "UP-12"),
+    ("ai/src/protocols/open-responses.ts", "...(yield* lowerMessages(request, adapter)),",
+     "...(yield* lowerMessages(stripEffortUpdates(request), adapter)),", "UP-12"),
+    ("core/src/tool.ts", "executeTool(codeModeTool, name, event.input, ctx)",
+     "executeTool(codeModeTool, name, input.call.input, ctx)", "UP-14"),
+    ("core/src/tool.ts", "background(context, run) : run(context)",
+     "background(context, (ctx) => executeTool(codeModeTool, name, input.call.input, ctx)) : run(context)", "UP-14"),
+])
+def test_v2_3_2_consumer_bypass_fails_its_group(consumers_v2_3_2, rel, old, new, uid):
+    path = consumers_v2_3_2 / rel
+    text = path.read_text()
+    assert text.count(old) == 1, rel
+    path.write_text(text.replace(old, new, 1))
+    output = run_checker(consumers_v2_3_2).stdout
     assert row_marks(output)[uid] == "❌", output
     assert rel in output
 
