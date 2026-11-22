@@ -343,7 +343,8 @@ async def commit_staged(wf, staged, refresh):
             await check_sealed(wf, row["core"], records[row["id"]], records)
             row["outcome"] = "exported_not_deleted"
             ack = await cut.jcall(wf, "node", "delete", {"node_handle": row["id"]})
-            if ack.get("deleted_id") != row["id"]:
+            detail = ack.get("detail", ack)
+            if not isinstance(detail, dict) or detail.get("deleted_id") != row["id"]:
                 raise Hold("the delete receipt does not name this root")
             row["outcome"] = "archived"
         except Exception as error:

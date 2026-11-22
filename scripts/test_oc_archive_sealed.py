@@ -108,7 +108,8 @@ class Workflowy:
                     return '{"success":false,"error":"reply not confirmed"}'
             for row in self.tree(key):
                 del self.nodes[row["id"]]
-            return json.dumps({"success": True, "deleted_id": key})
+            return json.dumps({"success": True, "operation": "node.delete", "changed": True,
+                               "warnings": [], "detail": {"success": True, "deleted_id": key}})
         if verb == "archives.list":
             return "\n".join(f"{f.name} · active" for f in self.folder.glob("*.json"))
         raise AssertionError((family, verb))
