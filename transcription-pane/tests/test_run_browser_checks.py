@@ -12,8 +12,8 @@ import run_browser_suite as named_runner
 PHONE_NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers')
 
 
-def run_phone_fixture(tmp_path, suite, *, real_time_markdown=False, marker='true', failed=0, exit_code=0,
-                      entry_point=runner):
+def run_fixture(tmp_path, suite, *, real_time_markdown=False, marker='true', failed=0, exit_code=0,
+                entry_point=runner, outer_timeout=False):
     """Supply the existing driver's JSON/DOM artifacts at the subprocess boundary."""
     receipt = tmp_path / 'receipts'
     receipt.mkdir()
@@ -25,6 +25,8 @@ def run_phone_fixture(tmp_path, suite, *, real_time_markdown=False, marker='true
     dom = f'<html><body{attribute}><pre id="results">{json.dumps(checks)}</pre></body></html>'
 
     def observe(command, **kwargs):
+        if outer_timeout:
+            raise subprocess.TimeoutExpired(command, kwargs['timeout'], stderr=b'observer was busy\n')
         (receipt / (suite + '.json')).write_text(json.dumps(checks))
         (receipt / (suite + '.dom')).write_text(dom)
         return subprocess.CompletedProcess(command, exit_code, stdout=dom.encode(), stderr=b'')
@@ -52,7 +54,7 @@ def run_phone_fixture(tmp_path, suite, *, real_time_markdown=False, marker='true
 @pytest.mark.parametrize('suite', PHONE_NATIVE_DIALOG_SUITES)
 @pytest.mark.parametrize('real_time_markdown', [False, True])
 def test_native_dialog_fixtures_use_real_frames(tmp_path, suite, real_time_markdown):
-    outcome, call, results = run_phone_fixture(tmp_path, suite, real_time_markdown=real_time_markdown)
+    outcome, call, results = run_fixture(tmp_path, suite, real_time_markdown=real_time_markdown)
     command = call.args[0]
     assert command[0] == '/mnt/c/Program Files/nodejs/node.exe'
     assert command[1].endswith('/transcription-pane/tests/run_tap_browser.cjs')
@@ -76,8 +78,8 @@ def test_native_dialog_fixtures_use_real_frames(tmp_path, suite, real_time_markd
 ])
 def test_native_dialog_fixtures_keep_completion_and_failure_reporting(tmp_path, suite, entry_point,
                                                                     marker, failed, exit_code):
-    outcome, _, results = run_phone_fixture(tmp_path, suite, marker=marker, failed=failed, exit_code=exit_code,
-                                          entry_point=entry_point)
+    outcome, _, results = run_fixture(tmp_path, suite, marker=marker, failed=failed, exit_code=exit_code,
+                                      entry_point=entry_point)
     assert outcome == 1
     assert results[0]['passed'] is False
     assert results[0]['checks'] == 14
@@ -86,7 +88,7 @@ def test_native_dialog_fixtures_keep_completion_and_failure_reporting(tmp_path, 
 
 @pytest.mark.parametrize('suite', PHONE_NATIVE_DIALOG_SUITES)
 def test_named_native_dialog_fixtures_accept_true_completion(tmp_path, suite):
-    outcome, call, results = run_phone_fixture(tmp_path, suite, entry_point=named_runner)
+    outcome, call, results = run_fixture(tmp_path, suite, entry_point=named_runner)
     command = call.args[0]
     assert command[0] == '/mnt/c/Program Files/nodejs/node.exe'
     assert command[1].endswith('/transcription-pane/tests/run_tap_browser.cjs')
@@ -98,3 +100,33 @@ def test_named_native_dialog_fixtures_accept_true_completion(tmp_path, suite):
     assert results[0]['suite'] == suite
     assert results[0]['passed'] is True
     assert results[0]['checks'] == 14
+
+
+@pytest.mark.parametrize('rows', [5700, 8700])
+def test_window_scale_selects_one_size_and_keeps_the_collection_window(tmp_path, rows):
+    suite = f'conversation-window-scale-{rows}'
+    outcome, call, results = run_fixture(tmp_path, suite, real_time_markdown=True)
+    command = call.args[0]
+    assert suite not in runner.SUITES
+    assert command[1].endswith('/transcription-pane/tests/run_tap_browser.cjs')
+    assert command[2] == f'http://127.0.0.1:12345/transcription-pane/tests/conversation-window-scale.html?rows={rows}'
+    assert command[-2:] == [suite, '240000']
+    assert call.kwargs['timeout'] == 255
+    assert outcome == 0
+    assert [(row['suite'], row['passed']) for row in results] == [(suite, True)]
+
+
+def test_window_scale_outer_timeout_has_an_explicit_non_run_receipt(tmp_path):
+    suite = 'conversation-window-scale-8700'
+    outcome, call, results = run_fixture(tmp_path, suite, outer_timeout=True)
+    assert call.kwargs['timeout'] == 255
+    assert outcome == 1
+    [row] = results
+    assert row['suite'] == suite
+    assert row['passed'] is False
+    assert row['non_run'] is True
+    assert row['checks'] is None
+    assert row['failures'] is None
+    assert row['reason'] == 'outer collection timeout after 255 s'
+    stderr = (tmp_path / 'receipts' / (suite + '.stderr')).read_text()
+    assert stderr == 'observer was busy\nouter collection timeout after 255 s\n'

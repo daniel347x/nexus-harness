@@ -4,11 +4,8 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-// The window as shipped (WINDOW_EVENTS 2,000 rows) holds any real conversation whole. These cases drive eviction over
-// its bound at the 200 rows they were written for; a "shipped window" case runs the bytes exactly as shipped.
-const shipped=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
-assert.match(shipped,/\bWINDOW_EVENTS = \d+/,'sessions.js names its window bound');
-const source=shipped.replace(/\bWINDOW_EVENTS = \d+/,'WINDOW_EVENTS = 200');
+const conversation=fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8');
+const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const reading=fs.readFileSync(path.join(__dirname,'../static/tool-reading.js'),'utf8');
@@ -22,7 +19,7 @@ const FORBIDDEN=/^\/api\/claude\/(events|subagents|rename|state|send|control|rec
 // N real-data-shaped rows: U1's own row shapes cycled with fresh identities and dense positions.
 function rows(n,from=0) {
   return Array.from({length:n},(_,k)=>{const i=from+k,t=clone(PAGE.events[i%PAGE.events.length]);
-    return {...t,recordRef:'r'+i,uuid:'r'+i,seq:i,calls:t.calls.map(c=>({...c,callRef:'c'+i+'_'+c.block,id:c.id+'_'+i,messageId:'m'+i}))};});
+    return {...t,recordRef:'r'+i,uuid:'r'+i,rowId:'r'+i,seq:i,calls:t.calls.map(c=>({...c,callRef:'c'+i+'_'+c.block,id:c.id+'_'+i,messageId:'m'+i}))};});
 }
 // The U1 events/inspect routes, offline: newest ≤100 rows without a cursor, fromSeq/forward cursors, deltas with
 // replacement rows, an index-local epoch (stale → 409) and a cursor that requires the epoch.
@@ -55,7 +52,7 @@ function ocServer(sessions) {
 const fixturePage=()=>({rows:clone(PAGE.events),epoch:EPOCH,busy:true,updates:[],title:PAGE.sessionInfo.title,agent:'quick-worker',model:'recorded-session-model',directory:'/fixture/workspace',parentId:'ses_parent00001'});
 const ocRow=(id,extra={})=>({id,program:null,kind:'seat',quick:true,title:'⚡ quick worker · '+id,busy:true,model:'openrouter/deepseek/deepseek-v4.1-flash',cost:0.01,agent:'quick-worker',directory:'/fixture/workspace',createdAt:1000,...extra});
 
-function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,script=source,observeReading=false}={}) {
+function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,limits={maxResidentRows:200},observeReading=false}={}) {
   const elements=new Map(),requests=[],messages=[],timers=new Map(),observers=[];let time=100000,timerId=0;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.dataset={};this.attributes={};this.listeners=new Map();this.scrollTop=0;this.clientHeight=100;this.clientWidth=800;this.clientTop=0;this.hidden=false;this.value='';this.content='';this.style={setProperty:(k,v)=>this.attributes[k]=v,removeProperty:k=>delete this.attributes[k]};
@@ -98,8 +95,8 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,
         else if(url.startsWith('/api/opencode/turns'))data={schemaVersion:1,backend:'opencode',status:'unavailable',id:'x',error:'offline'};
         else throw new Error('unexpected offline request '+url);}
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
-  vm.runInNewContext(__u13Reader+'\n'+shared+'\n'+core+'\n'+reading+'\n'+script.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
-  const api=ctx.opcClaudeHistory.create(doc);
+  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+reading+'\n'+source,ctx);
+  const api=ctx.opcClaudeHistory.create(doc,{limits});
   const flush=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
   return {api,ctx,el,requests,messages,timers,parent,origin,box:value=>box=value,advance:(ms=3001)=>time+=ms,now:()=>time,flush,
     resize:()=>{for(const callback of observers)callback();},
@@ -222,7 +219,7 @@ test('a 737-row (430-message shape) session: tail, First, then ↓ through 100-r
 });
 
 test('shipped window (2,000 rows): the same 737-row session read from ⤒ First down to its end keeps every row, and ⤒ First then lands in place, nothing read',async()=>{
-  const N=737,srv=ocServer({[SID]:{...fixturePage(),rows:rows(N),busy:false}}),f=fixture({oc:srv,script:shipped});
+  const N=737,srv=ocServer({[SID]:{...fixturePage(),rows:rows(N),busy:false}}),f=fixture({oc:srv,limits:{}});
   await f.api.openOpenCode(SID);await f.flush();await f.api.toFirst();await f.flush();
   for(let i=0;i<20 && f.api.state.next;i++) {
     f.el('history-viewport').scrollTop=(f.api.state.order.length-1)*100; // Dan reads down to the last row on screen
@@ -237,7 +234,7 @@ test('shipped window (2,000 rows): the same 737-row session read from ⤒ First 
 // Drive the callback installed by production wire(), not a copied restore algorithm. Scroll events are deliberately
 // delivered after navigation and ResizeObserver, as in the retained First trace; no timer or clock change hides the race.
 test('First ownership: a cold First supersedes the remembered tail before a pending resize callback',async()=>{
-  const srv=ocServer({[SID]:{...fixturePage(),rows:rows(300)}}),f=fixture({oc:srv,script:shipped,observeReading:true});
+  const srv=ocServer({[SID]:{...fixturePage(),rows:rows(300)}}),f=fixture({oc:srv,limits:{},observeReading:true});
   await f.api.openOpenCode(SID);await f.flush();f.resize();
   assert.equal(f.api.state.reading.end,true,'the old reading position is the tail');
   const viewport=f.el('history-viewport');viewport.clientWidth=760;
@@ -251,7 +248,7 @@ test('First ownership: a cold First supersedes the remembered tail before a pend
 });
 
 test('First ownership: reset discards the old anchor and own-scroll token while the first page is still pending',async()=>{
-  const srv=ocServer({[SID]:{...fixturePage(),rows:rows(300)}}),f=fixture({oc:srv,script:shipped,observeReading:true});
+  const srv=ocServer({[SID]:{...fixturePage(),rows:rows(300)}}),f=fixture({oc:srv,limits:{},observeReading:true});
   await f.api.openOpenCode(SID);await f.flush();f.resize();
   f.api.state.readingOwnTop=1234;
   const handle=srv.handle;let release;
@@ -267,7 +264,7 @@ test('First ownership: reset discards the old anchor and own-scroll token while 
 });
 
 test('First ownership: in-place First and queued next/previous moves replace a pending resize anchor without rereading or replacing rows',async()=>{
-  const srv=ocServer({[SID]:{...fixturePage(),rows:rows(100)}}),f=fixture({oc:srv,script:shipped,observeReading:true});
+  const srv=ocServer({[SID]:{...fixturePage(),rows:rows(100)}}),f=fixture({oc:srv,limits:{},observeReading:true});
   await f.api.openOpenCode(SID);await f.flush();
   const viewport=f.el('history-viewport'),before=resident(f),reads=ocReads(f).length;
   f.api.setFollow(false,{byScroll:true});viewport.scrollTop=4000;f.resize();
@@ -522,7 +519,7 @@ test('a changed index reloads the same conversation\'s tail with a neutral notic
     capabilities:{history:true,nativeInput:true,controls:true,subagents:true,reconnect:true},scopes:[{scopeRef:'scope-mgr',label:'main'}]};
   const f=fixture({oc:srv,claude:url=>url.startsWith('/api/claude/sessions')?env({sessions:[manager],hasMore:false,status:'complete'}):undefined});
   await f.api.list();await f.api.openOpenCode(SID);await f.flush();
-  s.epoch='oc_33333333333333333333333333333333';s.rows[0]={...s.rows[0],kind:'assistant',recordRef:'x0',uuid:'x0'};const from=f.requests.length;
+  s.epoch='oc_33333333333333333333333333333333';s.rows[0]={...s.rows[0],kind:'assistant',recordRef:'x0',uuid:'x0',rowId:'x0'};const from=f.requests.length;
   f.advance();await f.api.poll();await f.flush();for(let i=0;i<5 && f.api.state.resync;i++){f.advance(20000);await f.api.poll();await f.flush();}
   assert.equal(f.api.state.session.id,SID,'the same OpenCode conversation, never the newest Manager');assert.equal(f.api.state.session.backend,'opencode');
   assert.match(f.el('sessions-notice').textContent,/Reloaded .* at its newest turn: the rows on screen could not be matched .*nothing was lost/);
@@ -715,7 +712,7 @@ test('activity failure and stale cache say unknown, never idle or a timeless spi
 
 test('Programs visibility gates scheduled activity, not selected conversation evidence or explicit Refresh',async()=>{
   const page=fixturePage(),srv=ocServer({[SID]:page});
-  const f=fixture({script:shipped,oc:srv,ocRows:[ocRow(SID)]});
+  const f=fixture({limits:{},oc:srv,ocRows:[ocRow(SID)]});
   await openListed(f);
   const activityReads=()=>f.requests.filter(([u])=>u==='/api/opencode/activity').length;
   f.api.programsShown(false);f.advance();await f.api.poll();await f.flush();

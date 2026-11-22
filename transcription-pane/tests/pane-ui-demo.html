@@ -7,7 +7,8 @@
 (async()=>{
   const shot=new URLSearchParams(location.search).get('shot')||'collapsed';
   const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-  const [html, conversationReader, js, css, md, marked, purify, reading]=await Promise.all(['sessions.html', 'conversation-reader.js', 'sessions.js', 'sessions.css', 'message-markdown.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'tool-reading.js'].map(read));
+  const [html, conversationReader, model, viewer, css, md, marked, purify, reading]=await Promise.all(['sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'sessions.css', 'message-markdown.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'tool-reading.js'].map(read));
+  const js=model+'\n'+viewer;
   const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
   const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
   const mock=`

@@ -180,7 +180,8 @@ The restore is the viewer's own scroll: it never pauses or resumes Following and
 **One contiguous run, never a silent gap (round 9b).** Every page row carries its position (`seq`) and
 the viewer keeps exactly one contiguous run of rows: a row is mounted only where it extends either end,
 and what has been loaded stays while the conversation is open (so a round tapped in the rounds panel, or ⤒ First, scrolls
-to it in place). The bound, 2,000 events / 16 MiB, only stops a runaway (Manager conversations measured 531–1,290 rows,
+to it in place). The shared conversation model owns the desktop run, checkpoints and accounting. Its sole retention bound,
+16 MiB with no row limit, only stops a runaway (Manager conversations measured 531–1,290 rows,
 ≤2.2 MiB); over it rows leave from an end only (following: the oldest; paused: the oldest above
 the reading position, else the newest, and the view is then *behind*). It used to keep the row being read
 as an island above the live tail, which is how Dan read a 16:18 message directly above 17:47 with nothing
@@ -383,9 +384,10 @@ the existing 3–15s backoff and no-overlap/read limits; indexing retries remain
 neutral and capped at three seconds. A streaming `not-final-fragment` call is
 labeled streaming; unknown cosmetic statuses/counts/disclosures are labeled
 unknown rather than rejecting a whole page. Identity/epoch/schema and resource
-boundaries still refuse. Resident events deduplicate by UUID plus scope even if
-a later page changes their opaque record handle; native task observations also include their process generation,
-so a resumed task notification cannot swallow an earlier row and strand all later messages behind a sequence gap.
+boundaries still refuse. The shared model reconciles rows by their exact `rowId` or `recordRef`, or by UUID plus scope.
+An incoming alias can link to an established exact name, but a shared alias alone does not merge rows:
+split 📦 History turns keep their own positions and words even when they share a stored native turn ID.
+Native tasks use their exact refs and generation-qualified UUIDs, not the reused bare task ID.
 Replayed prose UUIDs still deduplicate across generations; no text-only deduplication.
 Only an explicitly **host-registered Manager** can Send or change native model/thinking/interrupt
 from the editor. Selecting its live, sleeping or reconnectable ended row in the integrated viewer
@@ -1140,8 +1142,10 @@ event/pixel anchor, and the start is always page one); a unique append while scr
 unique append may update earlier tool status/counts through reader-owned
 `summaryUpdates` metadata only — no body/snapshot fetch to update a bar.
 
-Viewport limits: 2,000 whole events / 16 MiB view accounting (a runaway stop; a whole conversation stays loaded), 256 page checkpoints,
-pages ≤8 MiB/100 events, 12 s read deadline, no overlapping reads, 3–15 s transient backoff.
+Viewport limits: 16 MiB view accounting with no row limit (a runaway stop; a whole conversation stays loaded),
+256 page checkpoints, pages ≤8 MiB/100 events, 12 s read deadline, no overlapping reads, 3–15 s transient backoff.
+The shared conversation model accounts for twice the UTF-8 row JSON, including any held previous payload.
+Fixtures inject limits at the model factory rather than rewriting production source.
 When host health advertises `raw_frames`, page bodies, changed/late-label rows, child activity,
 Refine context and selected tool snapshots prefetch whole raw frames in byte-bounded batches
 (≤4 MiB per host call, with continuations until every requested frame is considered). The same
@@ -5467,6 +5471,15 @@ The `conversation-baseline-SOURCE-ROWS` selections (four sources × 531/965/1290
 timings and known failing retention probes separately. `conversation-device` loads the real phone page at
 top level with isolated storage/IO for a privately hosted native-device session; its Fixture disclosure
 holds/releases an inert Refine and exports raw geometry/input evidence, never a paid provider request.
+The opt-in desktop window measurements use 5,700 and 8,700 fixture rows near 16 MiB. Set `R` to a fresh
+directory under the external receipts root, then run the commands separately, in this order:
+
+    python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir "$R/5700" --suite conversation-window-scale-5700
+    python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir "$R/8700" --suite conversation-window-scale-8700
+
+The receipt records fixture preparation, mount, open, First, each page, DOM and heap counts, and scroll costs as
+they happen; a fixture-only yield gives the observer a turn between pages and is timed separately. These are
+isolated Chrome measurements, not a latency threshold or native device evidence.
 `conversation-local-state` records total origin-local keys/serialized bytes after three settled note-save,
 view/Manager-choice, generation and inert-Send cycles per actual shell; it checks protected unsent words
 and rejects corrupted counts/word snapshots. Raw counts are not a claim of zero eligible resolved residue.

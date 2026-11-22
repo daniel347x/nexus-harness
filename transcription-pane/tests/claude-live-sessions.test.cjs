@@ -2,11 +2,8 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-// The window as shipped (WINDOW_EVENTS 2,000 rows) holds any real conversation whole; bounded eviction is driven over its
-// bound at the 200 rows these cases were written for.
-const shipped=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
-assert.match(shipped,/\bWINDOW_EVENTS = \d+/,'sessions.js names its window bound');
-const source=shipped.replace(/\bWINDOW_EVENTS = \d+/,'WINDOW_EVENTS = 200');
+const conversation=fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8');
+const source=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const marksSource=fs.readFileSync(path.join(__dirname,'../static/marks.js'),'utf8');
@@ -20,7 +17,7 @@ const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'
 // The one best-effort waiting tooltip (31fd96d): a known-idle OpenCode ancestor is flagged from busy or waiting
 // work in its launch descendants, never presented as an explicit join.
 const OC_WAITING_TIP='Waiting (best effort): Its own turn is idle; this waiting state is a best guess from busy or waiting work in its launch descendants, not proof of an explicit join.';
-function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,sidebarOnly=false,family,fresh=false,ocCold=false}={}) {
+function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,sidebarOnly=false,family,fresh=false,ocCold=false,limits={maxResidentRows:200}}={}) {
   const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],bookmarkRequests=[],noteRequests=[],familyRequests=[];let selection=null,clock=null,familyPending=false;
   // loadManagerFamily's unwindowed Manager summary read: its own lane, never counted as a conversation
   // page or a windowed inventory read. Its paired OpenCode programs read keeps the test's own rows.
@@ -66,8 +63,8 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
     if(data===undefined){if(url.startsWith('/api/claude/sessions'))data=env({sessions:[host],status:'complete',hasMore:false});else if(url.startsWith('/api/claude/turns'))data=env({uuid:new URLSearchParams(url.split('?')[1]).get('uuid'),turnFacts:null});else if(url.startsWith('/api/claude/events'))data=page([tool(1)]);else if(url==='/api/claude/inspect'){mail=env({epoch:'mail',revision:mail.revision+1,selection:JSON.parse(opts.body)});data=mail;}else if(url==='/api/tool-selection')data=mail;else throw new Error('No live network: '+url);}
     return data instanceof Response?data:new Response(JSON.stringify(data));
   }};
-  vm.runInNewContext(__u13Reader+'\n'+shared+'\n'+core+'\n'+shimSource+'\nglobalThis.fetch=legacyMarks(globalThis.fetch);\n'+marksSource+'\n'+source,context);
-  const api=context.opcClaudeHistory.create(doc);
+  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+shimSource+'\nglobalThis.fetch=legacyMarks(globalThis.fetch);\n'+marksSource+'\n'+source,context);
+  const api=context.opcClaudeHistory.create(doc,{limits});
   // Legacy inner-tree cases start in an already-browsing pane, not at its cold-load boundary.
   // Treat their directly supplied fixture keys as initialized; Programs return cases opt into
   // the actual fresh-load seed, also exercised end to end by programs-return.html.
@@ -302,6 +299,28 @@ test('resumed task IDs append across pages and still deduplicate re-keyed update
   assert.match(row.node.textContent,/updated notification/);
   assert.equal(f.api.state.dropped,false);
 });
+test('W1 desktop Load later keeps both server-stamped doorbell notifications at their own positions',async()=>{
+  const stamped=(n,text)=>({...event(n,text),seq:n,rowId:'uuid'+n});
+  const task=(n,generation,text)=>({...stamped(n,text),uuid:'task:doorbell',rowId:'task:doorbell',kind:'task',scope:'main',generation});
+  const older=task(0,1,'old doorbell'),newer=task(2,2,'new doorbell');
+  const f=fixture(url=>{
+    if(!url.startsWith('/api/claude/events'))return;
+    return new URLSearchParams(url.split('?')[1]).get('cursor')==='later'
+      ? page([newer,stamped(3,'Manager recovered and programs resumed')],{rowsAhead:false})
+      : page([older,stamped(1,'before resume')],{hasMore:true,nextCursor:'later',rowsAhead:true});
+  });
+  await f.api.browse(host);
+  const oldRow=Array.from(f.api.state.rows.values()).find(row=>row.seq===0);
+  await f.api.loadNewer();
+  const rows=Array.from(f.api.state.order,k=>f.api.state.rows.get(k));
+  assert.deepEqual(rows.map(row=>row.seq),[0,1,2,3], 'the second notification must not consume the position of the first');
+  assert.equal(rows[0],oldRow);
+  assert.match(rows[0].node.textContent,/old doorbell/);
+  assert.match(rows[2].node.textContent,/new doorbell/);
+  assert.match(f.el('history-events').textContent,/Manager recovered and programs resumed/);
+  assert.equal(f.api.state.dropped,false);
+  assert.equal(f.api.conversationSnapshot().coverage.newerKnown,false);
+});
 test('replayed prose UUIDs still deduplicate across process generations',async()=>{
   const f=fixture(()=>page([{...event(0,'original prose'),seq:0,generation:1}]));await f.api.browse(host);
   const row=f.api.state.rows.get('r0');
@@ -409,9 +428,10 @@ test('scan observation respects hidden/no-overlap/backoff and, with follow pause
   await f.api.browse(host);f.api.setFollow(false,{byScroll:true});f.setNow(f.api.state.nextPoll);f.doc.hidden=true;await f.api.poll();assert.equal(f.requests.length,1);f.doc.hidden=false;
   hold=true;const pending=f.api.poll();await f.flush();await f.api.poll();assert.equal(f.requests.length,2);release();await pending;hold=false;
   f.setNow(f.api.state.nextPoll);await f.api.poll();assert.equal(f.requests.length,2); // ordinary history remains explicit
-  f.api.state.indexingContinuation='scan';fail=true;await f.api.poll();assert.equal(f.requests.length,3);
-  await f.api.poll();assert.equal(f.requests.length,3);assert.equal(f.api.state.indexingContinuation,'scan');assert.equal(f.api.state.failures,1);
-  f.api.state.indexingContinuation=null;await f.api.browse({...host,source:'linux-history'});assert.equal(f.api.state.indexingContinuation,null);
+  stage=0;await f.api.browse(host);assert.equal(f.api.state.indexingContinuation,'scan');
+  fail=true;await f.api.poll();assert.equal(f.requests.length,4);
+  await f.api.poll();assert.equal(f.requests.length,4);assert.equal(f.api.state.indexingContinuation,'scan');assert.equal(f.api.state.failures,1);
+  await f.api.browse({...host,source:'linux-history'});assert.equal(f.api.state.indexingContinuation,null);
 });
 test('foreign, malformed or non-indexing automatic continuation is visibly refused',async()=>{
   for(const [session,extra] of [[host,{indexingContinuation:'bad/ref'}],[host,{indexingContinuation:'other'}],
@@ -430,7 +450,20 @@ test('a replacement that removes a focused tool defers removal until focus leave
   f.doc.activeElement=null;f.api.flushRepaints();assert.equal(row.calls.length,0);assert.equal(button.parentNode,null);assert.match(row.node.textContent,/Stored body unavailable.*response-limit/);
 });
 test('Jump latest reloads durable pages if selected/focused rows forced tail eviction',async()=>{
-  const f=fixture();await f.api.browse(host);f.api.state.tailEvicted=true;f.api.reconcile([event(2),event(3)],'forward','epoch');await f.api.latest();assert.equal(f.requests.length,2);assert.equal(f.api.state.tailEvicted,false);assert.equal(f.api.state.rows.has('r3'),false);assert.equal(f.el('history-viewport').scrollTop,f.el('history-viewport').scrollHeight);
+  const f=fixture(undefined,{limits:{maxResidentRows:2}});await f.api.browse(host);f.api.setFollow(false,{byScroll:true});f.doc.activeElement=f.api.state.rows.get('r1').calls[0].node;
+  f.api.reconcile([event(2),event(3)],'forward','epoch');assert.equal(f.api.state.tailEvicted,true);assert.equal(f.api.state.next,null);
+  await f.api.latest();assert.equal(f.requests.length,2);assert.equal(f.api.state.tailEvicted,false);assert.equal(f.api.state.rows.has('r3'),false);assert.equal(f.el('history-viewport').scrollTop,f.el('history-viewport').scrollHeight);
+});
+test('Q1 shipped host window accounts for selected old words while new facts arrive below the stop',async()=>{
+  const f=fixture(undefined,{limits:{}});await f.api.browse(host);
+  const row=f.api.state.rows.get('r1'),validation=row.prose.textContent,initial=f.api.state.used;
+  const final={...tool(1,'stored','new 🌈 tool input'),text:'Full final response'};
+  f.select(row.prose);f.api.reconcile([final],'delta','epoch');
+  const mapped=f.api.conversationSnapshot();
+  assert.equal(mapped.accounting.heldBytes,initial);
+  assert.equal(mapped.accounting.residentBytes,initial+2*Buffer.byteLength(JSON.stringify(final)));
+  assert.equal(mapped.rowsById.get('r1').event.text,final.text);assert.equal(row.prose.textContent,validation);
+  f.select(null);assert.equal(row.prose.textContent,final.text);assert.equal(f.api.conversationSnapshot().accounting.heldBytes,0);
 });
 test('a newly projected earlier tool block inserts ahead of existing tools without moving the focused tool',async()=>{
   const initial=tool(1);initial.calls[0].block=1;const f=fixture(()=>page([initial]));await f.api.browse(host);const row=f.api.state.rows.get('r1'),button=row.calls[0].node;f.doc.activeElement=button;

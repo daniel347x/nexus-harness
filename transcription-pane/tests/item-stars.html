@@ -1358,7 +1358,7 @@
     fw.opcItemStars.openList({host:fh});await reviewNotes(fw,fh,FS,'phone Programs frame / parent editor',w);fw.opcItemStars.closeList();programs.remove();
 
     // ---------------------------------------------------------------- the desktop viewer inside its editor frame
-    const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),read('sessions.js'),read('sessions.css'),read('message-markdown.js'),
+    const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),Promise.all(['conversation.js','sessions.js'].map(read)).then(s=>s.join('\n')),read('sessions.css'),read('message-markdown.js'),
       read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),read('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js')]);
     const DS=store(),u1='11111111-1111-4111-8111-111111111111',u2='22222222-2222-4222-8222-222222222222';
     const C1=conversation(DS,u1,'D1'),C2=conversation(DS,u2,'D2');

@@ -32,6 +32,8 @@ SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sess
           'pane-toggles', 'programs-return', 'empty-manager-offer', 'new-session-buttons', 'session-family-dropdown', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-manager-rows', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'history-marks', 'history-paths', 'sidebar-click-press', 'program-cards', 'phone-program-cards',
            'refine-and-send', 'u08-chain-focus', 'rounds-pill', 'rounds-map', 'rounds-pane', 'round-reads', 'captured-read-operations', 'rounds-list', 'rounds-messages', 'assistant-colors', 'read-aloud-next', 'desktop-item-stars', 'item-stars', 'starred-todo', 'item-stars-hold', 'item-stars-wheel', 'note-editor', 'note-writer', 'reply', 'reply-desktop', 'reply-send-hosts', 'reply-send-activity', 'message-in-view', 'conversation-notes', 'conversation-width',
           'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation', 'phone-rounds-timing', 'view-size-source', 'old-program-menus', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'conversation-device', 'conversation-double-tap') + tuple(BASELINE_SUITES)
+MEASUREMENT_SUITES = {f'conversation-window-scale-{rows}': f'conversation-window-scale.html?rows={rows}'
+                      for rows in (5700, 8700)}
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -41,11 +43,12 @@ SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sess
 # The phone Manager fixtures await the native dialog close notification before checked release settles. Virtual time
 # can exhaust their unchanged wait before Chrome delivers that event; the existing real-frame driver observes it.
 NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers')
-CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES)
+CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES) + tuple(MEASUREMENT_SUITES)
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.
 CDP_OBSERVER_MS = {suite: 240000 if suite.endswith('-1290') else 120000 for suite in BASELINE_SUITES}
+CDP_OBSERVER_MS.update(dict.fromkeys(MEASUREMENT_SUITES, 240000))
 # With the real chronological native start, three Following presenters still made native-outline
 # progress at the former 30 s cut (retained phase/requests/timings). Collect the unchanged fault trace.
 CDP_OBSERVER_MS['conversation-faults'] = 90000
@@ -138,7 +141,7 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual-markup suites including the two-shell Claude sign-in warning and private renewal on ephemeral HTTP with external receipts and disposable profiles. Layout and native-dialog checks can use real frames; trusted-input suites keep their shared mouse driver. Observer budgets are not product thresholds.,
+#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -146,8 +149,8 @@ def main():
     parser.add_argument('--chrome', default='/mnt/c/Program Files/Google/Chrome/Application/chrome.exe')
     parser.add_argument('--real-time-markdown', action='store_true',
                         help='Run Markdown via Windows Node/Chrome CDP without virtual time for real timing receipts')
-    parser.add_argument('--suite', action='append', choices=SUITES,
-                        help='Run only this suite (repeatable); default: every suite')
+    parser.add_argument('--suite', action='append', choices=SUITES + tuple(MEASUREMENT_SUITES),
+                        help='Run only this suite (repeatable); default: regression suites, without opt-in measurements')
     args = parser.parse_args()
     suites = tuple(args.suite or SUITES)
     repo = Path(__file__).resolve().parents[2]
@@ -160,7 +163,7 @@ def main():
     results = []
     try:
         for suite in suites:
-            fixture = BASELINE_SUITES.get(suite, suite + '.html')
+            fixture = MEASUREMENT_SUITES.get(suite, BASELINE_SUITES.get(suite, suite + '.html'))
             with chrome_profile('chrome-pane-check-') as profile:
                 if suite in DEVICE_SUITES:
                     windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
@@ -182,12 +185,23 @@ def main():
                 if suite in CDP_DRIVERS or suite == 'message-markdown' and args.real_time_markdown or suite in CDP_SUITES:
                     windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
                     driver = CDP_DRIVERS.get(suite) or ('run_tap_browser.cjs' if suite in CDP_SUITES else 'run_markdown_browser.cjs')
-                    process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
-                        windows(repo / 'transcription-pane/tests' / driver),
-                        f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{fixture}',
-                        windows(receipt), windows(profile), windows(args.chrome), suite,
-                        str(CDP_OBSERVER_MS.get(suite, 30000))], capture_output=True,
-                        timeout=CDP_OBSERVER_MS.get(suite, 30000) / 1000 + 15)
+                    observer_ms = CDP_OBSERVER_MS.get(suite, 30000)
+                    try:
+                        process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
+                            windows(repo / 'transcription-pane/tests' / driver),
+                            f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{fixture}',
+                            windows(receipt), windows(profile), windows(args.chrome), suite,
+                            str(observer_ms)], capture_output=True, timeout=observer_ms / 1000 + 15)
+                    except subprocess.TimeoutExpired as error:
+                        if suite not in MEASUREMENT_SUITES:
+                            raise
+                        reason = f'outer collection timeout after {error.timeout:g} s'
+                        (receipt / (suite + '.stderr')).write_bytes((error.stderr or b'') + (reason + '\n').encode())
+                        results.append(dict(suite=suite, exit=None, passed=False, checks=None, failures=None,
+                                            non_run=True, reason=reason, profile=str(profile)))
+                        print(json.dumps(results[-1]), flush=True)
+                        (receipt / 'browser.json').write_text(json.dumps(results, indent=2) + '\n')
+                        continue
                     (receipt / (suite + '.stderr')).write_bytes(process.stderr)
                     checks_file = receipt / (suite + '.json')
                     _raw = checks_file.read_text().strip() if checks_file.is_file() else ''
@@ -199,9 +213,12 @@ def main():
                         dom_file = receipt / (suite + '.dom')
                         dom = dom_file.read_text(errors='replace') if dom_file.is_file() else ''
                         ok = ok and 'data-test-passed="true"' in dom and 'data-test-passed="false"' not in dom
-                    results.append(dict(suite=suite, exit=process.returncode, passed=ok,
-                                        checks=checks.get('passed'), failures=checks.get('failed'),
-                                        timings=checks.get('timings'), profile=str(profile)))
+                    row = dict(suite=suite, exit=process.returncode, passed=ok,
+                               checks=checks.get('passed'), failures=checks.get('failed'),
+                               timings=checks.get('timings'), profile=str(profile))
+                    if suite in MEASUREMENT_SUITES and not checks and b'Error: fixture observer timeout' in process.stderr:
+                        row.update(non_run=True, reason='fixture observer timeout')
+                    results.append(row)
                     print(json.dumps(results[-1]), flush=True)
                     (receipt / 'browser.json').write_text(json.dumps(results, indent=2) + '\n')
                     continue

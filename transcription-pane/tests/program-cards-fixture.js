@@ -31,7 +31,7 @@
     fx.snapshot=core=>({schemaVersion:1,as_of:Date.now()/1000,card_cores:fx.programs.filter(p=>p.card).map(p=>p.core),seals:fx.sealBlock(),
       ...(core?{program:{...fx.programs.find(p=>p.core===core),starred:!!fx.pins['program:'+core]}}:{groups:names.map(key=>({key,programs:fx.programs.filter(p=>p.group===key&&fx.pins['program:'+p.core]).map(p=>({...p,starred:true}))}))})});
     const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
-    const [html,css,conversationReader,js,order,phoneCss,glare,marksJs,shim]=await Promise.all([phone?'m-programs.html':'sessions.html','sessions.css','conversation-reader.js','sessions.js','manager-order.js','m-programs.css','glare.css',
+    const [html,css,conversationReader,model,viewer,order,phoneCss,glare,marksJs,shim]=await Promise.all([phone?'m-programs.html':'sessions.html','sessions.css','conversation-reader.js','conversation.js','sessions.js','manager-order.js','m-programs.css','glare.css',
       'marks.js','../tests/marks-legacy-shim.js'].map(read));
     const core=await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',base))).text();
     const mock=`
@@ -83,7 +83,7 @@
     const ready=new Promise(r=>frame.onload=r);
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</head>',()=>'<style>'+css+(phone?phoneCss+glare:'')+'</style></head>')
-      .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',core,order,marksJs,conversationReader,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
+      .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',core,order,marksJs,conversationReader,model,viewer.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
         'window.api=opcClaudeHistory.create(document);api.state.inventory=fixture.rows;api.state.inventoryAt=Date.now();api.state.oc={rows:[],status:"complete",observedAt:Date.now()};api.inventory();'].map(s=>'<script>'+safe(s)+'</script>').join('')+'</body>');
     await ready;await sleep(30);
     const w=frame.contentWindow,d=frame.contentDocument,api=w.api,style=n=>w.getComputedStyle(n);

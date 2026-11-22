@@ -6,7 +6,8 @@
   const results=[],check=(name,ok)=>{results.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html, conversationReader, js, css, readAloudCss, refineDefaults, refineCore, refineSettings, readAloud]=await Promise.all(['sessions.html', 'conversation-reader.js', 'sessions.js', 'sessions.css', 'read-aloud.css', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'read-aloud.js'].map(read));
+    const [html, conversationReader, conversation, viewer, css, readAloudCss, refineDefaults, refineCore, refineSettings, readAloud]=await Promise.all(['sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'sessions.css', 'read-aloud.css', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'read-aloud.js'].map(read));
+    const js=conversation+'\n'+viewer;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
     const reading=await read('tool-reading.js'); // sessions.html loads it too: tool rows' and glances' call times

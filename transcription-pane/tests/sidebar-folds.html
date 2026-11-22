@@ -9,7 +9,8 @@
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
     const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
-    const [desktop, css, conversationReader, js, order]=await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'sessions.js', 'manager-order.js'].map(read));
+    const [desktop, css, conversationReader, model, viewer, order]=await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'manager-order.js'].map(read));
+    const js=model+'\n'+viewer;
     const core=await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',base))).text();
     const errors=[],calls=[];window.foldsFixture={errors,calls};
     const mock=`

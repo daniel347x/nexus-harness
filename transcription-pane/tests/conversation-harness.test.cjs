@@ -144,6 +144,9 @@ test('C13 new path never source-rewrites production assets and leaves four legac
   const harness=fs.readFileSync(path.join(__dirname,'conversation-harness.cjs'),'utf8');
   assert.doesNotMatch(harness,/WINDOW_EVENTS\s*=|\.replace\([^\n]*(?:WINDOW_|phoneManager|createClaudeHistory)/);
   for(const name of ['claude-history-gap','claude-sessions','claude-live-sessions','opencode-conversations']){
-    const old=fs.readFileSync(path.join(__dirname,name+'.test.cjs'),'utf8');assert.match(old,/shipped\.replace\(/,'U20/U29 still own legacy migration: '+name);
+    // U20 closes the four transitional row-limit seams; each former rewrite now injects the limit.
+    const fixture=fs.readFileSync(path.join(__dirname,name+'.test.cjs'),'utf8');
+    assert.doesNotMatch(fixture,/shipped\.replace\(|WINDOW_EVENTS\s*=/,name);
+    assert.match(fixture,/opcClaudeHistory\.create\(doc,\{limits\}\)/,name);
   }
 });

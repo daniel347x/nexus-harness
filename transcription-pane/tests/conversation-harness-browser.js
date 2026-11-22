@@ -59,6 +59,101 @@
     return {w,d,clock,disconnect:local.disconnect};
   }
 
+  async function measureConversationWindow() {
+    const rows=Number(new URLSearchParams(location.search).get('rows'));
+    if(rows!==5700 && rows!==8700)throw Error('Select exactly one desktop window size: 5,700 or 8,700 rows.');
+    const started=performance.now(),bytesTarget=15.5*1024*1024,
+      sample={source:'opencode',rows,pages:[],scroll:[],yields:[],progress:[]};
+    window.conversationFixtureEvidence={samples:[sample],errors,environment:{userAgent:navigator.userAgent,
+      engine:'isolated headless desktop Chrome',origin:location.origin,transport:'in-memory source fixture',acceptanceThreshold:null}};
+    // Record the active step separately so a partial receipt names both the stalled
+    // operation and the last operation that actually returned.
+    const begin=(phase,identity={})=>{
+      const start=performance.now();
+      sample.current={phase,elapsedMs:start-started,...identity};
+      return start;
+    };
+    const finish=(start,detail={})=>{
+      const end=performance.now();
+      const entry={...sample.current,...detail,elapsedMs:end-started,ms:end-start};
+      sample.progress.push(entry);
+      sample.current=null;
+      return entry;
+    };
+    let actor;
+    try{
+      let start=begin('fixture generation');
+      const fixture=H.makeScaleFixture({source:'opencode',rows,accountedBytes:bytesTarget,seed:'conversation-u20-mn3-v1'});
+      sample.fixtureBytes=fixture.accountedBytes;
+      finish(start,{fixtureBytes:sample.fixtureBytes});
+      start=begin('fixture hash');
+      sample.sha256=await H.hashFixture(fixture);
+      finish(start,{sha256:sample.sha256});
+      start=begin('reader');
+      const reader=H.makeReader({fixtures:[fixture],origin:location.origin});
+      finish(start);
+      const io=()=>{
+        sample.reads=reader.requests.filter(request=>request.lane==='read').length;
+        sample.writes=reader.requests.filter(request=>request.method==='POST').length;
+        return {reads:sample.reads,writes:sample.writes};
+      };
+      const observeRun=run=>{
+        sample.resident=run.accounting;sample.coverage=run.coverage;
+        return {hi:run.coverage.hi,bytes:run.accounting.residentBytes,rows:run.accounting.residentRows};
+      };
+      start=begin('mount');
+      actor=await mountConversationShell({device:'desktop',id:'window-'+rows,reader});
+      sample.mountMs=finish(start).ms;
+      const api=actor.api,scroller=actor.d.getElementById('history-viewport');
+      start=begin('open');
+      await api.openOpenCode(fixture.descriptor.id);
+      // Take the cost before any observation of the model or reader.
+      const opened=finish(start);
+      Object.assign(opened,observeRun(api.conversationSnapshot()),io());
+      sample.openMs=opened.ms;sample.openRows=opened.rows;
+      start=begin('fromStart');
+      await api.fromStart();
+      const first=finish(start);
+      Object.assign(first,observeRun(api.conversationSnapshot()),io());
+      sample.firstMs=first.ms;
+      for(let run=api.conversationSnapshot();run.next;run=api.conversationSnapshot()){
+        const index=sample.pages.length+1;
+        // The in-memory transport can otherwise chain page calls through microtasks
+        // and leave the existing CDP observer no task turn. Do not charge this wait to paging.
+        start=begin('yield before page',{index});
+        await sleep(0);
+        sample.yields.push(finish(start));
+        start=begin('page',{index});
+        const added=await api.loadNewer();
+        const page=finish(start,{added}),next=api.conversationSnapshot();
+        Object.assign(page,observeRun(next),io());
+        sample.pages.push(page);
+        if(next.next===run.next || next.lastError)break;
+      }
+      const run=api.conversationSnapshot();
+      observeRun(run);
+      start=begin('DOM counts');
+      sample.domNodes=actor.d.querySelectorAll('*').length;
+      sample.rowNodes=actor.d.querySelectorAll('#history-events > article').length;
+      finish(start,{domNodes:sample.domNodes,rowNodes:sample.rowNodes});
+      start=begin('heap');
+      sample.heapBytes=actor.w.performance.memory?.usedJSHeapSize ?? null;
+      finish(start,{heapBytes:sample.heapBytes});
+      for(const fraction of [0.25,0.5,0.75]){
+        start=begin('scroll',{fraction});
+        scroller.scrollTop=(scroller.scrollHeight-scroller.clientHeight)*fraction;
+        await new Promise(resolve=>actor.w.requestAnimationFrame(()=>actor.w.requestAnimationFrame(resolve)));
+        const scroll=finish(start);
+        scroll.top=scroller.scrollTop;
+        sample.scroll.push(scroll);
+      }
+      io();
+      check('MN3 desktop '+rows+' fixture rows stay resident below the byte stop',
+        run.accounting.residentRows===rows&&run.coverage.lo===0&&run.coverage.hi===rows-1&&sample.rowNodes===rows&&sample.writes===0);
+      finish(begin('collected'));
+    }finally{actor?.dispose();}
+  }
+
   // @beacon[
   //   id=opc-pane-tests@mountConversationShell,
   //   slice_labels=opc-pane,opc-conversation,
@@ -825,6 +920,8 @@
       await measureKeyedStars();
     }else if(scenario==='double-tap'){
       window.conversationFixtureEvidence=await checkMessageDoubleTap();
+    }else if(scenario==='window-scale'){
+      await measureConversationWindow();
     }else if(scenario==='baseline'){
       const baseline=await measureConversationBaseline(manifest);
       window.conversationFixtureEvidence={...baseline,timings,availability,errors,environment:{userAgent:navigator.userAgent,origin:location.origin,

@@ -6,6 +6,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
+const conversationSource=fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8');
 const {webcrypto}=require('node:crypto');
 const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
@@ -96,7 +97,7 @@ function fixture(hist, extra={}) {
       else return new Response(JSON.stringify({schemaVersion:1,backend:'claude',status:'unavailable',error:'offline fixture: '+route}),{status:503});
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
   Object.assign(ctx,extra);
-  vm.runInNewContext(__u13Reader+'\n'+shared+'\n'+core+'\n'+reading+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
+  vm.runInNewContext(__u13Reader+'\n'+conversationSource+'\n'+shared+'\n'+core+'\n'+reading+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
   const api=ctx.opcClaudeHistory.create(doc);
   const flush=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
   return {api,el,requests,messages,flush,advance:(ms=3001)=>time+=ms,live:(from=0)=>requests.slice(from).filter(u=>LIVE.test(u))};
@@ -181,6 +182,33 @@ test('📦 paging is the viewer’s own: older by fromSeq, newer by cursor + fil
   assert.deepEqual(hist.reads[from],{key:KEY,fromSeq:String(onScreen[0])},'re-read by position from the oldest row on screen, the old epoch dropped');
   assert.ok(hist.reads.slice(from+1).every(q=>q.fileEpoch==='h_e2'),'then onward with the new epoch');
   assert.deepEqual(f.requests.slice(atNow).filter(u=>!u.startsWith('/api/history/events')),[],'no session list, Manager or subagent read during the resync');
+  assert.deepEqual(f.live(),[]);
+});
+
+test('Chain 2 W1 desktop History paints each split reply part and reaches the remaining pages',async()=>{
+  const hist=world(),f=fixture(hist),turns=hist.convs[KEY].turns;
+  const parts=[[199,'Before the tool result'],[200,'After the tool result']];
+  for(const [seq,text] of parts) Object.assign(turns[seq],{
+    rowId:turns[seq].uuid,kind:'assistant',originKind:'assistant',text,textBytes:Buffer.byteLength(text),
+    model:'claude-opus-5-5',aliases:['msg_split_reply'],semanticKind:'assistant',prose:{availability:'stored',hasProse:true},
+  });
+  await f.api.browse(clone(seat));await f.flush();
+  assert.equal(resident(f).find(row=>row.seq===200)?.prose.textContent,parts[1][1]);
+  await f.api.fromStart();await f.flush();
+  await f.api.loadNewer();await f.flush();
+  const first=resident(f).find(row=>row.seq===199);
+  assert.equal(first?.prose.textContent,parts[0][1]);
+  await f.api.latest();await f.flush();
+  const painted=find(f.el('history-events'),'history-event');
+  const drawn=resident(f).filter(row=>parts.some(([seq])=>row.seq===seq));
+  assert.deepEqual(drawn.map(row=>[painted.indexOf(row.node),row.prose.textContent]),parts,
+    'both parts are mounted in their own slots with their own words');
+  assert.equal(drawn[0].node,first.node,'the first part was not remounted');
+  assert.deepEqual(seqs(f),Array.from({length:250},(_,i)=>i));
+  assert.equal(painted[249],resident(f).at(-1).node,'the final row is mounted');
+  assert.equal(f.api.state.next,null);
+  assert.equal(f.api.state.readError,null);
+  assert.doesNotMatch(f.el('history-status').textContent,/Paging did not advance/);
   assert.deepEqual(f.live(),[]);
 });
 
