@@ -39,7 +39,11 @@ item (`B0007.2 → [ap:PROG]: …`, `B0007.3 (noted)`, `B0007 (hold)`); the tick
 conversation and sends each line, verbatim, under the primary's own label with "via Inbox-NNN" (oc_steer.voice,
 `relay`). A reply with no such line is asked about once, never guessed. While it covers, the programs the Manager
 launches are watched by its bell instead of the Manager's own doorbells. It logs each ring and holds it unless it is
-a repeat finish with no new information and the primary already answered the earlier ring. State and history live under
+a repeat finish with no new information and the primary already answered the earlier ring. A forklift's doorbell
+waiting for its quick program's end claims that stop (claim): the bell records it as `claimed` (never batched), the
+doorbell takes it (`delivering`) and prints it with the forklift's report, and the stop is settled done only on a
+Manager-side receipt, that call's own notice in the Manager's conversation (settle_claims, oc_call_receipt); a
+claimant gone first, or a notice that cannot reach the Manager, leaves the stop to the batch. State and history live under
 ~/.local/state/opencode-companion/inbox-agent/ (state.json, log.jsonl). Design: [ap:4URETJ]; build [ap:257TAC].
 """
 from __future__ import annotations
@@ -77,6 +81,10 @@ TARGET = "0.3"
 OC_SH = Path(__file__).resolve().parent / "oc.sh"
 TOKEN = "📥"
 OPEN = ("new", "held", "urgent")   # an item still owed something: a disposition, or an answer from the primary
+CLAIMED, DELIVERING = "claimed", "delivering"   # a stop held for a forklift's doorbell; taken by it, awaiting receipt
+FOR_CALL = (CLAIMED, DELIVERING)   # outside OPEN, so no batch (and no older inbox code) ever takes one
+RECEIPTS = 1                # a bell's capability: it holds claimed stops and settles deliveries on a Manager receipt
+RECEIPT_WAIT = 2 * 3600.0   # a delivery still pending or unreadable this long after its call ended rides the batch
 ARROW = r"(?:→|->|⟶|=>)"
 REPLY_LINE = re.compile(
     rf"^[\s>*•`-]*(?P<batch>B\d{{4,}})(?:\.(?P<item>\d+))?[*`]*\s*(?:"
@@ -208,6 +216,13 @@ def _timer_alive(timer: dict | None) -> bool | None:
     return seen == timer["witness"]
 
 
+def _claim_alive(claim: dict | None) -> bool | None:
+    """Whether a forklift doorbell's claim or delivery still has its process, by pid and start witness as a tick's:
+    False when it is gone or there is none; None when it cannot be told, which counts as alive (nothing it may still
+    deliver is settled or batched)."""
+    return _timer_alive(claim) if claim else False
+
+
 def open_items(state: dict, session: str | None = None) -> list[dict]:
     items = [i for i in (state.get("items") or {}).values() if i.get("state") in OPEN]
     if session:
@@ -216,7 +231,8 @@ def open_items(state: dict, session: str | None = None) -> list[dict]:
 
 
 def waiting(state: dict, session: str | None = None) -> list[dict]:
-    """Held and urgent items not yet in a batch that is out with the primary: what the next batch carries."""
+    """Held and urgent items not yet in a batch that is out with the primary: what the next batch carries (a stop
+    claimed by a forklift's doorbell is neither until settle_claims returns it)."""
     out_now = {n for b in (state.get("batches") or {}).values() if b.get("state") == "sent" for n in b.get("items", [])}
     return [i for i in open_items(state, session) if i["state"] in ("held", "urgent") and i["n"] not in out_now]
 
@@ -455,8 +471,9 @@ def start(page: str, *, successor_of: str | None = None, title: str | None = Non
         if successor_of:
             # the open items and the watches move to the successor: it settles them, its batches carry them, and
             # its bell rings for them
-            for item in open_items(state, successor_of):
-                item["session"] = session
+            for item in (state.get("items") or {}).values():
+                if item.get("session") == successor_of and item.get("state") in OPEN + FOR_CALL:
+                    item["session"] = session
             for w in (state.get("watches") or {}).values():
                 if w.get("session") == successor_of and w.get("state") in WATCHED:
                     w.update(session=session, waiter=None)
@@ -514,6 +531,10 @@ def _item(state: dict, n) -> dict:
     item = (state.get("items") or {}).get(str(int(n)))
     if item is None or item.get("state") == "sending":
         raise ValueError(f"no inbox item {n} (`oc.sh inbox_agent queue` lists the open ones)")
+    if item.get("state") in FOR_CALL:
+        who = (item.get("claim") or item.get("delivery") or {}).get("fork") or "a forklift"
+        raise ValueError(f"item {n} is {item['state']} for {who}'s doorbell, which brings it to the Manager; if that "
+                         "call ends first it returns to the batch by itself: leave it")
     return item
 
 
@@ -973,6 +994,8 @@ def tick(*, now_flag: bool = False, max_s: float = TICK_MAX, session: str | None
         if due is not None and due > clock():
             out(f"⏳ batch due {hhmm(due)} UTC: sleeping {int(due - clock())} s")
             sleep(max(0.0, due - clock()))
+        with contextlib.suppress(Exception):   # a forklift's stop that cannot reach the Manager rides this batch
+            settle_claims(state_dir=state_dir, now=clock())
         with transaction(state_dir) as st:
             st.setdefault("sessions", {}).setdefault(session, {})
             items = waiting(st, session)
@@ -1141,6 +1164,11 @@ def _sent(state: dict) -> set:
     return {n for b in (state.get("batches") or {}).values() if b.get("state") == "sent" for n in b.get("items", [])}
 
 
+def _ever_out(state: dict, n: int) -> bool:
+    """Item N is or was in a batch composed for the primary (any but an unsent one): never claimed or delivered."""
+    return any(n in (b.get("items") or []) for b in (state.get("batches") or {}).values() if b.get("state") != "unsent")
+
+
 def program_conductor(program: str) -> str | None:
     """A program's current Conductor session (oc_common.current_conductor: its newest live registry row), or None."""
     from oc_common import WorkflowyHTTP, current_conductor
@@ -1276,7 +1304,8 @@ def watch_report(state: dict | None = None, *, alive=None) -> dict:
         held = w.get("state") == "open" and bool(live) and bool(w.get("waiter")) \
             and (alive or _timer_alive)(w.get("waiter")) is not False
         rows.append({**{k: w.get(k) for k in ("key", "program", "target", "state", "session", "rings", "rang_at",
-                                               "last_item", "added_at", "by", "conductor", "kind")}, "waiting": held})
+                                               "last_item", "added_at", "by", "conductor", "kind")}, "waiting": held,
+                     "claimed_by": (w["claim"].get("fork") if _claim_alive(w.get("claim")) is not False else None)})
     return {"session": current, "title": record.get("title"), "bell": {"pid": (bell_entry or {}).get("pid"),
                                                                        "live": bool(live)}, "watches": rows}
 
@@ -1504,7 +1533,8 @@ def _claim_bell(session: str, state_dir=None, now: float | None = None) -> dict 
         held = record.get("bell")
         if held and held.get("pid") != os.getpid() and _timer_alive(held):
             return dict(held)
-        record["bell"] = {"pid": os.getpid(), "witness": _witness(os.getpid()), "at": now or time.time()}
+        record["bell"] = {"pid": os.getpid(), "witness": _witness(os.getpid()), "at": now or time.time(),
+                          "receipts": RECEIPTS}   # this code holds claimed stops (claim refuses a bell without it)
     return None
 
 
@@ -1529,7 +1559,8 @@ def _reopen(w: dict, now: float, state_dir=None) -> int | None:
         entry.update(state="open", mark=None, waiter=None, reopened_at=now)
         n = entry.get("last_item")
         item = (st.get("items") or {}).get(str(n)) if n else None
-        if item and item.get("sender_kind") == "doorbell" and item.get("state") == "held" and n not in _sent(st):
+        if (item and item.get("sender_kind") == "doorbell" and item.get("state") in ("held", CLAIMED)
+                and n not in _sent(st)):
             item.update(state="done", note="superseded: its program took new input before a batch carried it",
                         settled_at=now)
             superseded = n
@@ -1549,14 +1580,20 @@ def _handover(w: dict, successor: str, now: float, state_dir=None) -> None:
 #   id=oc-inbox-agent@ring,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Log each stop as a doorbell item and hold it for the batch unless it is only a closing receipt for the same verified quick Result and card as the last ring, already answered by the primary. Record the repeat's disposition and the earlier item and batch with no wake. An existing check-in item can still absorb a non-finish stop.,
+#   comment=Log each stop as a doorbell item and hold it for the batch unless it is only a closing receipt for the same verified quick Result and card as the last ring, already answered by the primary. Record the repeat's disposition and the earlier item and batch with no wake. An existing check-in item can still absorb a non-finish stop, unless a forklift's doorbell claims the watch: then any stop but a HALT is written `claimed` for that live claimant in one transaction (never batched; settle_claims returns it if the claimant ends), even a claim made while it rang; a gone claimant's receipt is named in the summary.,
 # ]
 def ring(watch_entry: dict, facts: dict, code: int, *, now: float, state_dir=None, band_reader=None,
          mark: str | None = None) -> tuple[int, bool, int | None]:
     """Return the item number, whether it was folded into a finding, and the answered item if it was a repeat."""
     program = watch_entry.get("program")
     folded = prior = None
-    if program and facts["kind"] != "finished":
+    key = watch_entry["key"]
+    claimable = facts["kind"] not in NEEDS_LOOK      # a HALT stays the inbox's: its halt bar decides who answers
+    fresh = (load(state_dir).get("watches") or {}).get(key) or {}
+    alive = _claim_alive(fresh.get("claim"))          # False when the watch has no claim
+    claimed = claimable and alive is not False
+    gone = None if alive is not False else (fresh.get("claim") or fresh.get("claim_lapsed"))
+    if program and facts["kind"] != "finished" and not claimed:
         state = load(state_dir)
         sent = _sent(state)
         folded = next((i for i in open_items(state) if i.get("sender_kind") == "checkin" and i["n"] not in sent
@@ -1594,12 +1631,31 @@ def ring(watch_entry: dict, facts: dict, code: int, *, now: float, state_dir=Non
         if prior:
             log_event("done", state_dir=state_dir, now=now, n=n, note=note, repeat_of=prior["n"], batch=prior["batch"])
         else:
-            hold(n, facts["summary"], now=now, state_dir=state_dir, band_reader=band_reader, wake=False)
+            summary = " ".join(str(facts["summary"] or "").split())
+            if claimable and (gone or {}).get("receipt"):   # its forklift's report never reached the Manager
+                summary += f" · its forklift's receipt {gone['receipt']} (that doorbell ended before this stop)"
+            taken = False
+            if claimed:   # one transaction: the item is never `held` (batchable) while its claimant lives
+                with transaction(state_dir) as state:
+                    claim = ((state.get("watches") or {}).get(key) or {}).get("claim")
+                    if claim and _claim_alive(claim) is not False:
+                        _item(state, n).update(state=CLAIMED, summary=summary, held_at=now, claim=dict(claim))
+                        taken = True
+                if taken:
+                    log_event(CLAIMED, state_dir=state_dir, now=now, n=n, summary=summary, fork=claim.get("fork"))
+            if not taken:
+                hold(n, summary, now=now, state_dir=state_dir, band_reader=band_reader, wake=False)
     with transaction(state_dir) as state:
-        w = state["watches"][watch_entry["key"]]
+        w = state["watches"][key]
         w.update(state="rang", rang_at=now, rings=int(w.get("rings") or 0) + 1, last_item=n, kind=facts["kind"],
                  stop_signature=facts["signature"], repeat_of=prior and prior["n"], mark=mark, waiter=None)
-    log_event("rang", state_dir=state_dir, now=now, n=n, key=watch_entry["key"], program=program,
+        w.pop("claim_lapsed", None)
+        item = (state.get("items") or {}).get(str(n)) or {}
+        late = w.get("claim") if claimable and not folded and not prior else None
+        if (late and item.get("state") == "held" and item.get("sender_kind") == "doorbell"
+                and _claim_alive(late) is not False and not _ever_out(state, n)):
+            item.update(state=CLAIMED, claim=dict(late))   # claimed while this stop was being written: never batched
+    log_event("rang", state_dir=state_dir, now=now, n=n, key=key, program=program,
               target=watch_entry.get("target"), kind=facts["kind"], code=code, summary=facts["summary"],
               merged=bool(folded))
     return n, bool(folded), prior and prior["n"]
@@ -1623,6 +1679,214 @@ def _answered_finish(state: dict, last: dict, item: dict, now: float) -> dict | 
     return None
 
 
+# @beacon[
+#   id=oc-inbox-agent@claim,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=A forklift's doorbell (oc_seat.forklift_wait waiting for its quick program's stop) claims a watched program's next stop while the inbox covers or is starting and its live bell runs this code (RECEIPTS); the claim records the doorbell's process and its own call (oc_call_receipt.own_call). The bell still detects the stop and writes it `claimed`, which no batch takes. A rung stop still held and never batched is claimed at once; a newer claim replaces an older one (a re-armed doorbell). A HALT is never claimed: the halt bar stays the inbox's. A refused claim says why: the doorbell then rings as before.,
+# ]
+def claim(handle: str, *, fork: str, call: dict | None = None, program: str | None = None,
+          receipt: str | None = None, pid: int | None = None, now: float | None = None, state_dir=None) -> dict:
+    """→ {claimed, key, title, item (a rung stop claimed for it now), previous (the claim it replaced), why}."""
+    now = time.time() if now is None else now
+    pid = os.getpid() if pid is None else pid
+    state = load(state_dir)
+    report = status(state=state, check_host=False, now=now)
+    if report["status"] not in ("covering", "starting") or not report.get("session"):
+        return {"claimed": False, "why": f"no inbox covers ({report['status']})", "title": report.get("title")}
+    bell_entry = ((state.get("sessions") or {}).get(report["session"]) or {}).get("bell") or {}
+    if int(bell_entry.get("receipts") or 0) < RECEIPTS or _timer_alive(bell_entry) is False:
+        return {"claimed": False, "title": report.get("title"),
+                "why": "the inbox's bell does not hold claimed stops yet (none runs, or it started before this code)"}
+    mine = {"by": "forklift", "fork": fork, "receipt": receipt, "pid": pid, "witness": _witness(pid), "at": now,
+            "call": call}
+    with transaction(state_dir) as state:
+        w = _find_watch(state, handle) or (_find_watch(state, program) if program else None)
+        if w is None or w.get("state") not in WATCHED or w.get("session") != report["session"]:
+            return {"claimed": False, "why": "the inbox keeps no watch on it", "title": report.get("title")}
+        previous = w.get("claim")
+        w["claim"] = mine
+        w.pop("claim_lapsed", None)
+        item = (state.get("items") or {}).get(str(w.get("last_item"))) if w["state"] == "rang" else None
+        held = None
+        if (item and w.get("kind") not in NEEDS_LOOK and item.get("sender_kind") == "doorbell"
+                and item.get("state") in ("held", CLAIMED) and not _ever_out(state, item["n"])):
+            item.update(state=CLAIMED, claim=dict(mine))
+            held = item["n"]
+        key, where = w["key"], {k: w.get(k) for k in ("program", "target")}
+    log_event("claim", state_dir=state_dir, now=now, key=key, fork=fork, receipt=receipt, item=held,
+              replaced=(previous or {}).get("fork"), call=call, **where)
+    return {"claimed": True, "key": key, "title": report.get("title"), "item": held, "previous": previous}
+
+
+def claimed(key: str, *, pid: int | None = None, state_dir=None) -> dict:
+    """The claimant's look at its watch (a read, no lock) → {state, watch, item}: waiting (open, or a HALT the inbox
+    holds), ready (its stop, claimed for this claimant: take it), lost (a newer doorbell claimed it), gone (the watch
+    closed), or theirs (its stop is already the inbox's: batched, folded, a repeat, or rung before any claim)."""
+    pid = os.getpid() if pid is None else pid
+    state = load(state_dir)
+    w = (state.get("watches") or {}).get(key)
+    if not w or w.get("state") not in WATCHED:
+        return {"state": "gone", "watch": w, "item": None}
+    if (w.get("claim") or {}).get("pid") != pid:
+        return {"state": "lost", "watch": w, "item": None}
+    if w["state"] == "open":
+        return {"state": "waiting", "watch": w, "item": None}
+    item = (state.get("items") or {}).get(str(w.get("last_item")))
+    if item and (item.get("claim") or {}).get("pid") == pid and item.get("state") == CLAIMED:
+        return {"state": "ready", "watch": w, "item": item}
+    return {"state": "waiting" if w.get("kind") in NEEDS_LOOK else "theirs", "watch": w, "item": item}
+
+
+# @beacon[
+#   id=oc-inbox-agent@begin_delivery,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=The claimant takes its stop to print it: item N, still claimed by this very process and never in a batch, becomes `delivering` with the claim (its call identity) and the watch's claim ends. Not done: only settle_claims settles it, on the call's Manager-side receipt; delivered_printed records that the whole report was written to the call's output first.,
+# ]
+def begin_delivery(key: str, n: int, *, fork: str, pid: int | None = None, now: float | None = None,
+                   state_dir=None) -> dict | None:
+    """→ the item, now `delivering`; None when it is no longer this claimant's to take."""
+    now = time.time() if now is None else now
+    pid = os.getpid() if pid is None else pid
+    with transaction(state_dir) as state:
+        item = (state.get("items") or {}).get(str(n))
+        if (not item or item.get("state") != CLAIMED or (item.get("claim") or {}).get("pid") != pid
+                or _ever_out(state, n)):
+            return None
+        item.update(state=DELIVERING, delivery={**item.pop("claim"), "fork": fork, "started_at": now})
+        w = (state.get("watches") or {}).get(key)
+        if w and (w.get("claim") or {}).get("pid") == pid:
+            w.pop("claim", None)
+        out = dict(item)
+    log_event(DELIVERING, state_dir=state_dir, now=now, n=n, key=key, fork=fork, program=out.get("program"),
+              call=out["delivery"].get("call"))
+    return out
+
+
+def delivered_printed(n: int, *, pid: int | None = None, now: float | None = None, state_dir=None) -> bool:
+    """The claimant has written its whole report (the stop included) to its own output, flushed: recorded, so a
+    receipt for its call settles the stop. False when item N is not this process's delivery."""
+    now = time.time() if now is None else now
+    pid = os.getpid() if pid is None else pid
+    with transaction(state_dir) as state:
+        item = (state.get("items") or {}).get(str(n))
+        if not item or item.get("state") != DELIVERING or (item.get("delivery") or {}).get("pid") != pid:
+            return False
+        item["delivery"]["printed_at"] = now
+    log_event("printed", state_dir=state_dir, now=now, n=n)
+    return True
+
+
+def _to_batch(state: dict, item: dict, now: float, why: str) -> None:
+    """A stop held for a forklift's doorbell returns to the batch: `held` again, under the current inbox when its own
+    stood down, its summary naming the forklift's receipt and why the doorbell did not bring it."""
+    gone = item.pop("claim", None) or item.get("delivery") or {}
+    item.update(state="held", returned_at=now, returned_why=why, held_at=item.get("held_at") or now)
+    record = (state.get("sessions") or {}).get(item.get("session")) or {}
+    if state.get("current") and (record.get("stopped_at") or not record):
+        item["session"] = state["current"]
+    if gone.get("receipt"):
+        item["summary"] = (f"{item.get('summary') or ''} · its forklift's receipt {gone['receipt']} ({why})").strip(" ·")
+
+
+def release(key: str, *, pid: int | None = None, now: float | None = None, state_dir=None) -> dict:
+    """The claimant ends without taking its stop (its --max, a handover, not the primary, an error): its claim leaves
+    the watch, and a stop it had claimed returns to the batch → {released, item, ticking}. A stop it already took
+    (`delivering`) is settle_claims' to settle or return."""
+    now = time.time() if now is None else now
+    pid = os.getpid() if pid is None else pid
+    with transaction(state_dir) as state:
+        w = (state.get("watches") or {}).get(key) or {}
+        released = (w.get("claim") or {}).get("pid") == pid
+        if released:
+            w.pop("claim", None)
+        item = (state.get("items") or {}).get(str(w.get("last_item"))) or {}
+        held = None
+        if (item.get("claim") or {}).get("pid") == pid and item.get("state") == CLAIMED:
+            _to_batch(state, item, now, "its doorbell let go of it")
+            held = item["n"]
+        session = item.get("session") or w.get("session") or state.get("current")
+        ticking = _timer_alive(((state.get("sessions") or {}).get(session) or {}).get("timer"))
+    if released or held:
+        log_event("unclaim", state_dir=state_dir, now=now, key=key, item=held)
+    return {"released": released, "item": held, "ticking": ticking}
+
+
+def _receipt(call: dict, **kw) -> dict:
+    import oc_call_receipt
+    return oc_call_receipt.receipt(call, **kw)
+
+
+# @beacon[
+#   id=oc-inbox-agent@settle_claims,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=The delivery contract's settler, run by the bell every lap and by the tick: a claimed stop whose doorbell is gone returns to the batch; a delivering stop is settled done only on its call's Manager-side receipt (oc_call_receipt) after the whole report was printed, returned to the batch when the receipt is lost (or arrived without the printed report), and otherwise left waiting; while its call still runs nothing is settled or returned; pending or unreadable past RECEIPT_WAIT after the call ended rides the batch (a late notice can then duplicate it, never lose it). Session-agnostic, so an inbox successor settles its predecessor's.,
+# ]
+def settle_claims(*, state_dir=None, now: float | None = None, receipt=None, alive=None) -> dict:
+    """→ {lapsed, settled, returned, waiting}: item numbers returned to the batch from `claimed`, settled done on a
+    receipt, returned from `delivering`, and still waiting on a receipt. `receipt`(call, ended_for=, now=) and
+    `alive`(process entry) replace oc_call_receipt.receipt and the pid-and-witness check (tests)."""
+    now = time.time() if now is None else now
+    reader, alive = receipt or _receipt, alive or _claim_alive
+    state = load(state_dir)
+    items = state.get("items") or {}
+    lapse = [i["n"] for i in items.values() if i.get("state") == CLAIMED and alive(i.get("claim")) is False]
+    stale = [k for k, w in (state.get("watches") or {}).items() if w.get("claim") and alive(w["claim"]) is False]
+    verdicts = {}
+    for i in items.values():
+        d = i.get("delivery") or {}
+        if i.get("state") != DELIVERING or alive(d) is not False:
+            continue      # its call still runs (or cannot be told): never settled, never returned
+        ended = d.get("ended_seen_at") or now
+        verdicts[i["n"]] = (reader(d.get("call") or {}, ended_for=now - ended, now=now), ended)
+    out = {"lapsed": [], "settled": [], "returned": [], "waiting": []}
+    if not (lapse or stale or verdicts):
+        return out
+    with transaction(state_dir) as st:
+        for n in lapse:
+            item = (st.get("items") or {}).get(str(n)) or {}
+            if item.get("state") == CLAIMED and alive(item.get("claim")) is False:
+                _to_batch(st, item, now, "that doorbell ended before this stop")
+                out["lapsed"].append(n)
+        for key in stale:
+            w = (st.get("watches") or {}).get(key) or {}
+            if w.get("claim") and alive(w["claim"]) is False:
+                w["claim_lapsed"] = w.pop("claim")
+        for n, (seen, ended) in verdicts.items():
+            item = (st.get("items") or {}).get(str(n)) or {}
+            d = item.get("delivery") or {}
+            if item.get("state") != DELIVERING or alive(d) is not False:
+                continue
+            d.setdefault("ended_seen_at", ended)
+            d["last_look"] = {"at": now, "verdict": seen["verdict"], "why": seen["why"]}
+            if seen["verdict"] == "received" and d.get("printed_at"):
+                item.update(state="done", settled_at=now, delivered_by=d.get("fork"), receipt=seen.get("evidence"),
+                            note=f"delivered with its forklift's report by {d.get('fork')}'s doorbell; its notice "
+                                 "is in the Manager's conversation")
+                out["settled"].append(n)
+            elif seen["verdict"] in ("received", "lost") or now - ended >= RECEIPT_WAIT:
+                why = ("its doorbell's notice arrived without the printed report" if seen["verdict"] == "received"
+                       else f"its doorbell's notice never reached the Manager: {seen['why']}"
+                       if seen["verdict"] == "lost" else f"no receipt {int(RECEIPT_WAIT // 60)} min after its "
+                       f"doorbell ended: {seen['why']}")
+                _to_batch(st, item, now, why)
+                out["returned"].append(n)
+            else:
+                out["waiting"].append(n)
+    for n in out["lapsed"]:
+        log_event("claim lapsed", state_dir=state_dir, now=now, n=n)
+    for n in out["settled"]:
+        item = (load(state_dir).get("items") or {}).get(str(n)) or {}
+        log_event("delivered", state_dir=state_dir, now=now, n=n, fork=item.get("delivered_by"),
+                  receipt=item.get("receipt"), program=item.get("program"))
+    for n in out["returned"]:
+        item = (load(state_dir).get("items") or {}).get(str(n)) or {}
+        log_event("returned", state_dir=state_dir, now=now, n=n, why=item.get("returned_why"))
+    return out
+
+
 def _successor(conductor_of, w: dict) -> str | None:
     """The program's current Conductor when it is not the watched one (a self-resume), else None."""
     try:
@@ -1636,7 +1900,7 @@ def _successor(conductor_of, w: dict) -> str | None:
 #   id=oc-inbox-agent@bell,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=One background seat wait per open watch. Re-arm still running or UNKNOWN waits and follow a newer Conductor after the handover grace. Rewatch on new input. A changed stop rings even if the final words match; a verified repeat finish is logged and settled by ring without waking the inbox. Wake it only for a HALT or when items need a tick. Never two bells per inbox session.,
+#   comment=One background seat wait per open watch. Re-arm still running or UNKNOWN waits and follow a newer Conductor after the handover grace. Rewatch on new input. A changed stop rings even if the final words match; a verified repeat finish is logged and settled by ring without waking the inbox. A stop a forklift's doorbell claims is written claimed and left to it; every lap settle_claims settles deliveries on their Manager-side receipt and returns to the batch a claimed stop whose doorbell is gone or a delivery whose notice cannot reach the Manager. Its registration advertises RECEIPTS, the capability claim requires. Wake it only for a HALT or when items need a tick. Never two bells per inbox session.,
 # ]
 def bell(*, session: str | None = None, max_s: float = 0, state_dir=None, clock=time.time, sleep=time.sleep,
          spawn=None, conductor_of=None, mark_of=None, facts_of=None, band_reader=None, ticking=None,
@@ -1749,16 +2013,31 @@ def bell(*, session: str | None = None, max_s: float = 0, state_dir=None, clock=
                     continue
                 rung.append(one_ring(w, code, output, now))
             rung = [r for r in rung if r]
-            if rung:
+            try:      # claimed stops whose doorbell is gone, and deliveries settled or returned on their receipt
+                moved = settle_claims(state_dir=state_dir, now=clock())
+            except Exception as exc:  # noqa: BLE001 — nothing is settled or returned on an error; the next lap retries
+                moved = {"lapsed": [], "settled": [], "returned": []}
+                out(f"   (the claimed stops could not be settled this lap: {str(exc)[:160]})")
+            for n in moved["settled"]:
+                out(f"🔔 {TOKEN}{n}: settled · its forklift's doorbell brought it to the Manager (receipt in the log)")
+            back = moved["lapsed"] + moved["returned"]
+            if rung or back:
                 after = load(state_dir)
                 due = due_at(after, session)
                 tick_live = ticking(((after.get("sessions") or {}).get(session) or {}).get("timer"))
                 halts = [(n, facts) for n, facts, _ in rung if facts["kind"] in NEEDS_LOOK]
+                claims = {i["n"]: (i.get("claim") or {}).get("fork")
+                          for i in (after.get("items") or {}).values() if i.get("state") == CLAIMED}
                 for n, facts, folded in rung:
                     out(f"🔔 {TOKEN}{n} {facts['summary']}"
                         + (" · folded into the check-in's item for it" if folded else "")
                         + ("" if facts["kind"] in NEEDS_LOOK else
-                           f" · held for the batch{' due ' + hhmm(due) + ' UTC' if due else ''}"))
+                           f" · claimed by forklift {claims[n]}'s doorbell, which brings it to the Manager"
+                           if n in claims else f" · held for the batch{' due ' + hhmm(due) + ' UTC' if due else ''}"))
+                for n in back:
+                    why = (((after.get("items") or {}).get(str(n)) or {}).get("returned_why") or "its doorbell ended")
+                    out(f"🔔 {TOKEN}{n}: a forklift doorbell's claimed stop returns to the batch ({why})"
+                        + (f" · due {hhmm(due)} UTC" if due else ""))
                 no_tick = bool(waiting(after, session)) and tick_live is not True
                 if halts or no_tick:
                     for n, facts in halts:
@@ -1855,6 +2134,28 @@ def render_event(e: dict) -> str:
                 + (f" · {e.get('superseded')} superseded" if e.get("superseded") else ""))
     if ev == "handover":
         return f"{t} 🔁 {e.get('program')} handed over · {e.get('previous')} → {e.get('target')}"
+    if ev == "claim":
+        return (f"{t} 🚜 forklift {e.get('fork')}'s doorbell claims the stop of {e.get('program') or e.get('target')}"
+                + (f" · {TOKEN}{e['item']} already rung" if e.get("item") else "")
+                + (f" · replacing {e['replaced']}'s" if e.get("replaced") else ""))
+    if ev == CLAIMED:
+        return f"{t} 🚜 {e.get('n')} claimed for forklift {e.get('fork')}'s doorbell · {clip(e.get('summary'))}"
+    if ev == DELIVERING:
+        return f"{t} 🚜 {e.get('n')} taken by forklift {e.get('fork')}'s doorbell · settled on its Manager-side receipt"
+    if ev == "printed":
+        return f"{t} 🚜 {e.get('n')}: the doorbell's whole report is in its output"
+    if ev == "delivered":
+        evidence = e.get("receipt") or {}
+        return (f"{t} 🚜 {e.get('n')} delivered to the Manager by forklift {e.get('fork')}'s doorbell"
+                + (f" · receipt {evidence.get('record') or 'message'} {evidence.get('uuid') or evidence.get('message')}"
+                   if evidence else ""))
+    if ev == "returned":
+        return f"{t} 🚜 {e.get('n')} returns to the batch · {clip(e.get('why'))}"
+    if ev == "unclaim":
+        return f"{t} 🚜 a forklift doorbell let go of {e.get('key')}" + (
+            f" · {TOKEN}{e['item']} waits for the batch" if e.get("item") else "")
+    if ev == "claim lapsed":
+        return f"{t} 🚜 {e.get('n')}: the forklift doorbell that claimed it is gone · it waits for the batch"
     if ev == "merged":
         return (f"{t} 🔗 {e.get('n')} one stop, one item · "
                 + (f"check-in finding {e.get('key')} is the doorbell's item" if e.get("by") == "check-in" else
@@ -1920,7 +2221,8 @@ def prune(state: dict, now: float) -> None:
     log.jsonl keeps them."""
     old = now - KEEP_DAYS * 86400
     items = state.get("items") or {}
-    for key in [k for k, i in items.items() if i.get("state") not in OPEN and (i.get("settled_at") or i["at"]) < old]:
+    for key in [k for k, i in items.items()
+                if i.get("state") not in OPEN + FOR_CALL and (i.get("settled_at") or i["at"]) < old]:
         items.pop(key)
     batches = state.get("batches") or {}
     for key in [k for k, b in batches.items() if b.get("state") != "sent" and (b.get("created_at") or 0) < old]:
@@ -1981,7 +2283,8 @@ def render_watches(report: dict) -> str:
                         else "")
                      + (f" · rang {hhmm(w['rang_at'])} UTC ({w.get('kind')}, {TOKEN}{w.get('last_item')})"
                         if w.get("rang_at") else "")
-                     + (f" · by {w['by']}" if w.get("by") else ""))
+                     + (f" · by {w['by']}" if w.get("by") else "")
+                     + (f" · its stop goes to forklift {w['claimed_by']}'s doorbell" if w.get("claimed_by") else ""))
     if not report.get("watches"):
         lines.append("  no program watched")
     return "\n".join(lines)
@@ -2172,14 +2475,23 @@ def main(argv=None) -> int:
             return 0
         state = load()
         items = open_items(state, state.get("current"))
-        if not items:
+        held = sorted((i for i in (state.get("items") or {}).values() if i.get("state") in FOR_CALL),
+                      key=lambda i: i["n"])
+        if not items and not held:
             print("No open items.")
             return 0
         due = due_at(state, state.get("current"))
-        print(f"Open items (next batch {hhmm(due) + ' UTC' if due else 'not due'}):")
+        if items:
+            print(f"Open items (next batch {hhmm(due) + ' UTC' if due else 'not due'}):")
         for item in items:
             print(f"  {TOKEN}{item['n']} {item['state']:7} {hhmm(item['at'])} · {item.get('sender')} · "
                   f"{(item.get('summary') or ' '.join(str(item.get('text') or '').split()))[:120]}")
+        if held:   # a forklift's doorbell brings these; each returns to the batch by itself if it cannot
+            print("Held for a forklift's doorbell (settled on its receipt, else back to the batch):")
+        for item in held:
+            who = (item.get("claim") or item.get("delivery") or {}).get("fork") or "?"
+            print(f"  {TOKEN}{item['n']} {item['state']} · forklift {who} · "
+                  f"{' '.join(str(item.get('summary') or '').split())[:120]}")
         return 0
     except (ValueError, RuntimeError) as exc:
         print(f"oc.sh inbox_agent {args.verb}: {exc}", file=sys.stderr)

@@ -179,13 +179,26 @@ def handoff_line(successor: str) -> str:
 
 
 class Outcome(int):
-    """An ordinary exit code with a presentation headline; numeric consumers keep the original code."""
+    """An ordinary exit code with a presentation headline; numeric consumers keep the original code. `after` runs once
+    the whole notice is written and flushed to this process's output (manager_notice): a forklift's doorbell records
+    there that its report is printed, so only a receipt for a complete report settles its stop."""
 
-    def __new__(cls, code: int, headline: str, *, normal: bool = False):
+    def __new__(cls, code: int, headline: str, *, normal: bool = False, after: Callable[[], object] | None = None):
         result = super().__new__(cls, code)
         result.headline = headline
         result.normal = normal
+        result.after = after
         return result
+
+
+def _after(code) -> None:
+    """Run an Outcome's `after` hook, never failing the notice: a hook that cannot record leaves its stop to the
+    inbox's batch (settle_claims never settles an unprinted delivery)."""
+    hook = getattr(code, "after", None)
+    if callable(hook):
+        with contextlib.suppress(Exception):
+            sys.stdout.flush()
+            hook()
 
 
 def normal_code(code: int, manager: bool) -> int:
@@ -197,16 +210,19 @@ def normal_code(code: int, manager: bool) -> int:
 #   id=oc-doorbell@manager_notice,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=At a proven Manager CLI boundary print the plain outcome before retained text details and normalize only that command's known wait codes or typed normal observer outcome. Internal waits workers forks and machine readers keep their codes; exceptions attention and untyped UNKNOWN stay loud.,
+#   comment=At a proven Manager CLI boundary print the plain outcome before retained text details and normalize only that command's known wait codes or typed normal observer outcome, then run the outcome's after hook once everything is printed and flushed (a forklift doorbell's printed mark). Internal waits workers forks and machine readers keep their codes; exceptions attention and untyped UNKNOWN stay loud.,
 # ]
 def manager_notice(call: Callable[[], int], *, manager: bool, target: str) -> int:
     """Outcome-first output for one Manager notification, not another wait or a blanket shell success wrapper.
 
     Buffer only this command's small textual report, never session history or machine output. On an exception, keep
     the report and propagate the exception unchanged. The original wait code stays available until this boundary.
+    An Outcome's `after` hook runs only after the whole report is printed and flushed (never on an exception).
     """
     if not manager:
-        return call()
+        code = call()
+        _after(code)
+        return code
     output = io.StringIO()
     try:
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
@@ -214,7 +230,9 @@ def manager_notice(call: Callable[[], int], *, manager: bool, target: str) -> in
     except BaseException:
         print(output.getvalue(), end="", flush=True)
         raise
-    return _emit_notice(code, output.getvalue(), target)
+    result = _emit_notice(code, output.getvalue(), target)
+    _after(code)
+    return result
 
 
 async def manager_notice_async(call, *, manager: bool, target: str, normal_codes: tuple[int, ...] = (2, 9)) -> int:

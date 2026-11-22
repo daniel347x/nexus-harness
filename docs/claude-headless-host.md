@@ -1584,7 +1584,7 @@ occupancy (input + cache read + cache write of the base's last completed call wh
 (exit 8) until Dan's guarded host restart.
 
 **A Claude Manager forks itself (`oc_seat quick --fork-self`).** `quick --fork-self [--forklift]
-[--doorbell none|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --title T`,
+[--doorbell none|auto|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --title T`,
 one background call by a Claude Manager, forks that Manager's whole conversation — this turn's reading
 included, no cut, warm on the same model and login — into a
 top-level quick fork worker: an ordinary `cc-…` seat (role `worker`, the Manager's cwd, model and level

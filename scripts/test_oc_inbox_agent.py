@@ -937,6 +937,239 @@ def test_watching_needs_a_covering_inbox_and_the_log_tells_the_doorbells_story(t
     assert "🔕 no longer watching [ap:PROGQ1]" in text
 
 
+def _finish():
+    return facts(state="done", result="[ap:RESQ01]", landed="Result")
+
+
+# ------------------------------------------------- a forklift's claimed stop, settled only on a Manager-side receipt
+
+CALL = {"runtime": "claude", "manager": "cc-mgr", "task_id": "btask1"}
+
+
+def bell_up(tmp_path):
+    """A live bell of this code (RECEIPTS) on the inbox session: what a claim requires."""
+    import os
+    with inbox.transaction(tmp_path) as st:
+        st["sessions"][ONE]["bell"] = {"pid": os.getpid(), "witness": inbox._witness(os.getpid()),
+                                       "receipts": inbox.RECEIPTS}
+
+
+def claimed_stop(tmp_path):
+    """Covering, watched, claimed by this process, then the stop rung by the bell → the item (claimed)."""
+    covering(tmp_path)
+    watched(tmp_path)
+    bell_up(tmp_path)
+    assert inbox.claim(COND, fork="cc-lift", call=CALL, receipt="[ap:RCPT01]", now=T0 + MIN, state_dir=tmp_path)[
+        "claimed"]
+    ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, "Done: Result in [ap:RESQ01]."))]}),
+              program_facts=_finish)
+    (item,) = inbox.load(tmp_path)["items"].values()
+    return item
+
+
+def reader(verdict, calls=None):
+    def read(call, **kw):
+        if calls is not None:
+            calls.append((call, kw))
+        return {"verdict": verdict, "why": f"stand-in {verdict}",
+                "evidence": {"record": "user", "uuid": "u-notice"} if verdict == "received" else {}}
+    return read
+
+
+def gone(entry):
+    return False
+
+
+def running(entry):
+    return bool(entry)
+
+
+def taken(tmp_path, *, printed=True):
+    """A claimed stop taken by its claimant (delivering), its report printed or not → the item number."""
+    n = claimed_stop(tmp_path)["n"]
+    assert inbox.begin_delivery(COND, n, fork="cc-lift", now=T0 + 30 * MIN, state_dir=tmp_path)["state"] == "delivering"
+    if printed:
+        assert inbox.delivered_printed(n, now=T0 + 30 * MIN, state_dir=tmp_path)
+    return n
+
+
+def _gone_pid():
+    import subprocess
+    return int(subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True,
+                              text=True, check=True).stdout)
+
+
+def item_of(tmp_path, n):
+    return inbox.load(tmp_path)["items"][str(n)]
+
+
+def test_a_claim_needs_a_covering_inbox_a_live_bell_of_this_code_and_its_watch(tmp_path):
+    import os
+    assert not inbox.claim(COND, fork="cc-lift", call=CALL, now=T0, state_dir=tmp_path)["claimed"]
+    covering(tmp_path)
+    refused = inbox.claim(COND, fork="cc-lift", call=CALL, now=T0 + 2 * MIN, state_dir=tmp_path)
+    assert not refused["claimed"] and "does not hold claimed stops yet" in refused["why"]
+    with inbox.transaction(tmp_path) as st:          # a bell started before this code: no RECEIPTS capability
+        st["sessions"][ONE]["bell"] = {"pid": os.getpid(), "witness": inbox._witness(os.getpid())}
+    assert "does not hold claimed stops yet" in inbox.claim(COND, fork="cc-lift", call=CALL, state_dir=tmp_path)["why"]
+    bell_up(tmp_path)
+    assert inbox.claim(COND, fork="cc-lift", call=CALL, state_dir=tmp_path)["why"] == "the inbox keeps no watch on it"
+    watched(tmp_path)
+    got = inbox.claim(COND, fork="cc-lift", call=CALL, receipt="[ap:RCPT01]", now=T0 + 3 * MIN, state_dir=tmp_path)
+    assert got["claimed"] and got["key"] == COND and got["item"] is None and got["title"] == "Inbox-001"
+    assert inbox.load(tmp_path)["watches"][COND]["claim"]["call"] == CALL
+    report = inbox.watch_report(inbox.load(tmp_path), alive=idle)
+    assert report["watches"][0]["claimed_by"] == "cc-lift"
+    assert "its stop goes to forklift cc-lift's doorbell" in inbox.render_watches(report)
+
+
+def test_a_claimed_stop_is_never_batched_or_disposed_of_while_its_claimant_lives(tmp_path):
+    import os
+    item = claimed_stop(tmp_path)
+    assert item["state"] == "claimed" and item["claim"]["fork"] == "cc-lift" and item["summary"]
+    state = inbox.load(tmp_path)
+    assert inbox.waiting(state) == [] and inbox.open_items(state) == []
+    # older inbox code (a tick or bell started before this change) batches only OPEN held/urgent items: never these
+    assert "claimed" not in inbox.OPEN and "delivering" not in inbox.OPEN
+    assert inbox.tick(session=ONE, state_dir=tmp_path, clock=lambda: T0 + 40 * MIN, out=lambda *_: None,
+                      sender=lambda *a, **k: pytest.fail("a claimed stop was batched")) == 0
+    for verb in (lambda: inbox.done(item["n"], state_dir=tmp_path), lambda: inbox.hold(item["n"], "x", state_dir=tmp_path)):
+        with pytest.raises(ValueError, match="doorbell, which brings it to the Manager"):
+            verb()
+    assert inbox.claimed(COND, pid=os.getppid(), state_dir=tmp_path)["state"] == "lost"
+    look = inbox.claimed(COND, state_dir=tmp_path)
+    assert look["state"] == "ready" and look["item"]["n"] == item["n"]
+    assert inbox.begin_delivery(COND, item["n"], fork="cc-lift", pid=os.getppid(), state_dir=tmp_path) is None
+
+
+def test_taking_the_stop_is_not_delivery_only_a_receipt_for_the_printed_report_settles_it(tmp_path):
+    n = taken(tmp_path)
+    item = item_of(tmp_path, n)
+    assert item["state"] == "delivering" and item["delivery"]["call"] == CALL and item["delivery"]["printed_at"]
+    assert "claim" not in inbox.load(tmp_path)["watches"][COND]
+    seen = []
+    assert inbox.settle_claims(state_dir=tmp_path, now=T0 + 31 * MIN, receipt=reader("received", seen),
+                               alive=running)["waiting"] == []
+    assert seen == [] and item_of(tmp_path, n)["state"] == "delivering"      # its call runs: never even asked
+    out = inbox.settle_claims(state_dir=tmp_path, now=T0 + 32 * MIN, receipt=reader("received"), alive=gone)
+    assert out["settled"] == [n]
+    item = item_of(tmp_path, n)
+    assert (item["state"], item["delivered_by"], item["receipt"]["uuid"]) == ("done", "cc-lift", "u-notice")
+    log = inbox.render_log(inbox.read_log(tmp_path))
+    assert "taken by forklift cc-lift's doorbell" in log and "delivered to the Manager by forklift cc-lift's doorbell" in log
+
+
+def test_a_receipt_for_a_report_never_marked_printed_returns_the_stop_to_the_batch(tmp_path):
+    n = taken(tmp_path, printed=False)          # killed after taking it, before its report was flushed
+    out = inbox.settle_claims(state_dir=tmp_path, now=T0 + 32 * MIN, receipt=reader("received"), alive=gone)
+    assert out["returned"] == [n]
+    item = item_of(tmp_path, n)
+    assert item["state"] == "held" and "arrived without the printed report" in item["returned_why"]
+    assert [i["n"] for i in inbox.waiting(inbox.load(tmp_path))] == [n]
+
+
+@pytest.mark.parametrize("verdict", ["pending", "unknown"])
+def test_pending_or_unreadable_waits_and_only_past_receipt_wait_rides_the_batch(tmp_path, verdict):
+    n = taken(tmp_path)
+    for at in (31, 60, 100):
+        out = inbox.settle_claims(state_dir=tmp_path, now=T0 + at * MIN, receipt=reader(verdict), alive=gone)
+        assert out["waiting"] == [n] and item_of(tmp_path, n)["state"] == "delivering"
+    assert item_of(tmp_path, n)["delivery"]["ended_seen_at"] == T0 + 31 * MIN
+    out = inbox.settle_claims(state_dir=tmp_path, now=T0 + 31 * MIN + inbox.RECEIPT_WAIT, receipt=reader(verdict),
+                              alive=gone)
+    assert out["returned"] == [n] and item_of(tmp_path, n)["state"] == "held"
+    assert "no receipt 120 min after its doorbell ended" in item_of(tmp_path, n)["returned_why"]
+
+
+def test_a_lost_notice_returns_the_stop_to_the_batch_naming_the_forklifts_receipt(tmp_path):
+    n = taken(tmp_path)
+    out = inbox.settle_claims(state_dir=tmp_path, now=T0 + 32 * MIN, receipt=reader("lost"), alive=gone)
+    assert out["returned"] == [n]
+    state = inbox.load(tmp_path)
+    item = state["items"][str(n)]
+    assert item["state"] == "held" and item["summary"].endswith(
+        "· its forklift's receipt [ap:RCPT01] (its doorbell's notice never reached the Manager: stand-in lost)")
+    assert [i["n"] for i in inbox.waiting(state)] == [n] and inbox.due_at(state) is not None
+    # the one duplicate: a notice that arrives after all is never settled twice and never takes the stop back
+    assert inbox.settle_claims(state_dir=tmp_path, now=T0 + 33 * MIN, receipt=reader("received"), alive=gone) == {
+        "lapsed": [], "settled": [], "returned": [], "waiting": []}
+    assert item_of(tmp_path, n)["state"] == "held"
+    assert "returns to the batch" in inbox.render_log(inbox.read_log(tmp_path))
+
+
+def test_a_claimant_gone_before_taking_its_stop_returns_it_through_the_bell_with_a_tick_wake(tmp_path):
+    n = claimed_stop(tmp_path)["n"]
+    with inbox.transaction(tmp_path) as st:          # the doorbell's process ends (a restart, TaskStop) unheard
+        for claimed in (st["items"][str(n)], st["watches"][COND]):
+            claimed["claim"].update(pid=_gone_pid(), witness=None)
+    code, printed = ring_bell(tmp_path, Waits(), t0=T0 + 10 * MIN)
+    assert code == 0 and any("claimed stop returns to the batch (that doorbell ended before this stop)" in p
+                             for p in printed)
+    assert any("No tick runs: arm one" in p for p in printed)
+    state = inbox.load(tmp_path)
+    item = state["items"][str(n)]
+    assert item["state"] == "held" and "claim" not in item and "claim" not in state["watches"][COND]
+    assert item["summary"].endswith("· its forklift's receipt [ap:RCPT01] (that doorbell ended before this stop)")
+    assert [i["n"] for i in inbox.waiting(state)] == [n] and state["watches"][COND]["claim_lapsed"]["fork"] == "cc-lift"
+
+
+def test_a_gone_claim_before_the_stop_never_holds_it_back(tmp_path):
+    covering(tmp_path)
+    watched(tmp_path)
+    bell_up(tmp_path)
+    inbox.claim(COND, fork="cc-lift", call=CALL, receipt="[ap:RCPT01]", pid=_gone_pid(), now=T0 + MIN,
+                state_dir=tmp_path)
+    code, _ = ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, "Done."))]}), program_facts=_finish)
+    state = inbox.load(tmp_path)
+    (item,) = state["items"].values()
+    assert item["state"] == "held" and "claim" not in item and inbox.waiting(state) == [item]
+    assert "its forklift's receipt [ap:RCPT01]" in item["summary"] and code == 0   # held, and no tick runs
+
+
+def test_a_stop_rung_before_the_claim_is_claimed_unless_a_batch_has_taken_it(tmp_path):
+    covering(tmp_path)
+    watched(tmp_path)
+    ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, "Done."))]}), tick=True, program_facts=_finish)
+    bell_up(tmp_path)
+    got = inbox.claim(COND, fork="cc-lift", call=CALL, now=T0 + 3 * MIN, state_dir=tmp_path)
+    assert got["item"] == 1 and inbox.claimed(COND, state_dir=tmp_path)["state"] == "ready"
+    released = inbox.release(COND, state_dir=tmp_path)
+    assert released["released"] and released["item"] == 1
+    assert [i["n"] for i in inbox.waiting(inbox.load(tmp_path))] == [1]
+    with inbox.transaction(tmp_path) as st:
+        st["batches"] = {"B0001": {"id": "B0001", "session": ONE, "items": [1], "state": "sent"}}
+    got = inbox.claim(COND, fork="cc-lift", call=CALL, now=T0 + 4 * MIN, state_dir=tmp_path)
+    assert got["claimed"] and got["item"] is None and inbox.claimed(COND, state_dir=tmp_path)["state"] == "theirs"
+    assert inbox.begin_delivery(COND, 1, fork="cc-lift", state_dir=tmp_path) is None
+
+
+def test_release_returns_a_claimed_stop_but_leaves_a_taken_one_to_its_receipt(tmp_path):
+    n = taken(tmp_path)
+    assert inbox.release(COND, state_dir=tmp_path) == {"released": False, "item": None, "ticking": False}
+    assert item_of(tmp_path, n)["state"] == "delivering"
+    assert inbox.delivered_printed(n, pid=_gone_pid(), state_dir=tmp_path) is False
+
+
+def test_an_inbox_successor_takes_over_claimed_and_delivering_stops_and_prune_keeps_them(tmp_path):
+    n = taken(tmp_path)
+    launch, _ = launcher_for(TWO)
+    inbox.start("[ap:INBX02]", successor_of=ONE, now=T0 + 40 * MIN, state_dir=tmp_path, launcher=launch,
+                alive=alive)
+    state = inbox.load(tmp_path)
+    assert state["items"][str(n)]["session"] == TWO and state["current"] == TWO
+    inbox.prune(state, T0 + 30 * 86400)
+    assert str(n) in state["items"]
+    inbox.settle_claims(state_dir=tmp_path, now=T0 + 41 * MIN, receipt=reader("lost"), alive=gone)
+    assert [i["n"] for i in inbox.waiting(inbox.load(tmp_path), TWO)] == [n]
+
+
+def test_a_program_moving_on_supersedes_a_claimed_stop_the_claimant_keeps_waiting(tmp_path):
+    n = claimed_stop(tmp_path)["n"]
+    w = inbox.load(tmp_path)["watches"][COND]
+    assert inbox._reopen(w, T0 + 20 * MIN, tmp_path) == n
+    assert item_of(tmp_path, n)["state"] == "done" and inbox.claimed(COND, state_dir=tmp_path)["state"] == "waiting"
+
+
 def test_a_conductor_start_registers_its_program_while_the_inbox_covers_and_prints_todays_bytes_otherwise(
         tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace

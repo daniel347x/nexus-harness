@@ -85,7 +85,8 @@ def test_runtime_no_missing_subagent_or_fork_route():
     assert 'Never use another agent type' in text
     assert 'run_in_background: true' in text
     assert '`--fork-from` is OpenCode\'s: a Claude conversation cannot be forked into OpenCode' in text
-    assert 'oc.sh seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] --row CODE --title "‹what›"' in text
+    assert ('oc.sh seat quick --fork-self [--forklift] [--doorbell none|auto|launch|program] [--variant V] '
+            '[--model anthropic/M] [--login parent|default|LABEL] --row CODE --title "‹what›"') in text
     assert 'a missing or unknown code is\n  refused with the options (`oc.sh stamp --rows`)' in text
     assert '`--model anthropic/‹model›` runs the fork on another Claude model' in text
     for words in ('zero preparation', 'back to Dan in under 15 s', 'any check the forklift can do, you do not',

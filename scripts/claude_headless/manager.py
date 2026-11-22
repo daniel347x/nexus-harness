@@ -126,7 +126,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   things make a fork cold, and each is said at launch: a different model (`--model`), a different login,
   or a conversation idle for about an hour. Two kinds, both
   started by one background call (Bash `run_in_background: true`, `timeout: 3600000`):
-  `oc.sh seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --row CODE --title "‹what›"`;
+  `oc.sh seat quick --fork-self [--forklift] [--doorbell none|auto|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --row CODE --title "‹what›"`;
   `--row` is the codebook row of the fork's own work (a forklift: `FORKLIFT.seed_launch`); every launch you
   compose carries one (`oc.sh quick`, and a quick seat with no `--program`, too), and a missing or unknown code is
   refused with the options (`oc.sh stamp --rows`);
@@ -202,11 +202,11 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   means the fork died before reporting. A `⚠️ … not pre-created` line means the fork creates its own,
   AP-ID first in its final message. **The call is the doorbell; you set none.** A quick fork worker's
   rings when it finishes and prints its final message: read the result Anchor Point and report it to
-  Dan. A forklift's rings once, when the forklift is done: with its program's launch line, or at once if
-  it launched nothing (its final message says why, or asks Dan's decision). Whatever its route, a
-  forklift fills in its receipt: read it, as you read a fork's `🍴 Result`. `--doorbell program` (Dan asks to hear when a
-  quick program is done) then waits on that program's Conductor and rings when it stops; `--doorbell
-  none` rings nothing. Only your own process ending (a restart, a crash) stops a doorbell unheard, as it
+  Dan. A forklift's rings once: at once if it launched nothing (its final message says why, or asks Dan's
+  decision) or a full program; for a quick program, as the forklift chose on its `RING:` line: at its end
+  when its report is worth your hearing now, else when the program stops, with both reports. Whatever its route, a
+  forklift fills in its receipt: read it, as you read a fork's `🍴 Result`. `--doorbell launch` or `program`
+  overrides its choice; `--doorbell none` rings nothing. Only your own process ending (a restart, a crash) stops a doorbell unheard, as it
   does every doorbell; the fork runs on, and `oc.sh seat info cc-… --tail 20000` reads its result.
   Still running: run the re-arm it prints (it never forks). Handed over: stop here. Both end cleanly;
   read the outcome, not just exit 0. Missing Results, unconfirmed launches, needs attention (4) and UNKNOWN (5)
