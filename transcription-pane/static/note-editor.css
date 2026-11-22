@@ -28,7 +28,8 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-versions-status { margin: 0 0 6px; font-size: 12.5px; color: var(--text-dim, #8b93a1); }
 .opc-item-note[data-versions-only]::before { content: none; }
 
-/* Rounds and Starred share note controls outside their lists, and a disclosure for each note. */
+/* Rounds and Starred share note controls outside their lists, and a disclosure for each note. Collapsed, a note shows its
+   first six lines: about 280 characters on a 390 px phone, room for the note writer's opening summary (about 250). */
 .round-note-actions { flex: none; display: flex; flex-wrap: wrap; gap: 4px 8px; }
 .round-note-actions[hidden] { display: none; }
 .round-note-actions button { flex: 1; white-space: nowrap; color: #ffe3a3; }
@@ -40,7 +41,7 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-fold > summary::-webkit-details-marker { display: none; }
 .opc-note-fold[open] .opc-note-fold-label::before { content: '▾ '; }
 .opc-note-fold:not([open]) > summary:has(> .opc-note-preview:not(:empty)) > .opc-note-fold-label { display: none; }
-.opc-note-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; }
+.opc-note-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6; overflow: hidden; overflow-wrap: anywhere; }
 .opc-note-fold[open] .opc-note-preview, .opc-note-preview:empty { display: none; }
 .round-note-fold { font-size: var(--fs-small); line-height: 1.35; }
 .opc-stars-note-fold { margin-top: 4px; }

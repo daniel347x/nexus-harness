@@ -109,7 +109,7 @@
   const clamped=(w,fold,text)=>{
     const p=fold.querySelector('.opc-note-preview'),css=w.getComputedStyle(p);
     return !fold.open&&p.textContent.startsWith(text)&&p.getBoundingClientRect().height>0&&
-      Math.abs(p.getBoundingClientRect().height-3*parseFloat(css.lineHeight))<=1&&p.scrollHeight>p.clientHeight;
+      Math.abs(p.getBoundingClientRect().height-6*parseFloat(css.lineHeight))<=1&&p.scrollHeight>p.clientHeight;
   };
   const noteTaps=async(w,target,kind,{hold=0}={})=>{
     const d=w.document,b=target.getBoundingClientRect(),x=b.left+12,y=b.top+8;
@@ -132,7 +132,7 @@
     await w.opcItemStars.note(key,'A long starred note. '.repeat(75));
     await until(()=>entry()?.querySelector('.opc-stars-note-text')?.textContent.startsWith('A long starred note'),prefix+' starred note');
     collapse.click();
-    check(prefix+' Starred: bulk collapse previews three lines without opening the saved copy',
+    check(prefix+' Starred: bulk collapse previews six lines without opening the saved copy',
       !list.contains(collapse)&&clamped(w,fold(),'A long starred note')&&entry().dataset.open!=='true');
     fold().querySelector('summary').click();
     check(prefix+' Starred: the preview only expands the note',fold().open&&entry().dataset.open!=='true');
@@ -159,7 +159,7 @@
     const before=list.scrollHeight;
     click(collapse);
     const stub=noteFold(row()).querySelector('summary'),jump=row().querySelector('.round-jump').getBoundingClientRect();
-    check(prefix+' folds: pinned Collapse all keeps this turn in view and clamps the note to three lines',
+    check(prefix+' folds: pinned Collapse all keeps this turn in view and clamps the note to six lines',
       !noteFold(row()).open&&!noteFold(other()).open&&clamped(w,noteFold(row()),'A long note')&&
       list.scrollHeight<before-400&&jump.bottom>top&&jump.top<list.getBoundingClientRect().bottom&&!panel.hidden&&
       nodes.every((node,i)=>list.children[i]===node));
