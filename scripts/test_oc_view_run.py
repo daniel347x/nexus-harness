@@ -1861,6 +1861,7 @@ def handoff_render(packet_rows=(), outside_rows=((OUTSIDE,),), earlier=()):
 
 ANSWERER = {"agent": "quick-opus55-xhigh", "model": "claude-opus-5-5", "effort": "xhigh", "sessionId": "cc-answer",
             "socket": "[ap:ANSWR1]", "toolCalls": 9, "asks": 2, "messages": 3, "completionTurn": False, "seconds": 660,
+            "modelCalls": 14, "peakInputTokens": 200_000, "contextWindowTokens": 1_000_000,
             "usage": {"input": 2_000_000, "cacheRead": 100_000, "cacheWrite": 0, "output": 9_000}, "noChinese": False}
 
 
@@ -1996,7 +1997,10 @@ def test_a_tool_run_always_gathers_on_its_route_and_never_calls_the_sealed_write
     # Shown afterwards with its provenance, in text and JSON.
     shown = tool_observe(cache, now=11001, start=lambda *a: pytest.fail("a stored tool answer starts no build"))
     lines = S.summary_lines(shown)
-    assert lines[0].startswith("🧰 Answer · claude-opus-5-5:xhigh (quick-opus55-xhigh) on Max · 9 tool calls · 2 asks")
+    assert lines[0].startswith(
+        "🧰 Answer · claude-opus-5-5:xhigh (quick-opus55-xhigh) on Max · 9 tool calls · 2 asks · 11 min · "
+        "context in use: 200K input tokens (largest single call; 20.0% of a 1.0M window) · "
+        "total input: 2.1M tokens summed over all 14 model calls · 9K out")
     assert "cached from" in lines[0] and lines[1].startswith("   Investigated by xai/grok-4.7:xhigh (quick-grok47sub-xhigh)")
     assert lines[1].endswith(" · gathered outside the packet · 2 asks" if job == "outside" else
                              " · selected from the packet and gathered outside it · 2 asks")

@@ -9,6 +9,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -113,7 +114,9 @@ class FakeSeat:
         monkeypatch.setattr(answering.seat, "wait_any", self.wait_any)
         monkeypatch.setattr(answering.seat, "cmd_resume", self.cmd_resume)
         monkeypatch.setattr(answering, "read_conversation", lambda sid: [dict(m) for m in self.conversation])
-        monkeypatch.setattr(answering, "seat_account", lambda sid: "personal")
+        host = SimpleNamespace(call=lambda *a, **kw: {
+            "account": {"label": "personal"}, "context_windows": {"claude-opus-5-5": 1_000_000}})
+        monkeypatch.setattr(oc_backend, "connect", lambda **kw: host)
 
     def start_quick(self, **kwargs):
         self.starts.append(kwargs)
@@ -181,11 +184,18 @@ def test_the_agent_choice_defaults_warns_on_an_unknown_name_and_keeps_the_no_chi
 
 
 def test_the_seat_target_is_the_ceiling_plus_working_room_over_the_agents_window(monkeypatch):
-    assert answering.seat_target("quick-opus55-xhigh", tool_numbers("large")["ceiling"]) == pytest.approx(0.525)
-    assert answering.seat_target("quick-opus55-xhigh", tool_numbers("small")["ceiling"]) == pytest.approx(0.24)
-    assert answering.agent_window("quick-grok47sub-xhigh") == 500_000            # its profile's own window
-    assert answering.seat_target("quick-grok47sub-xhigh", tool_numbers("medium")["ceiling"]) == pytest.approx(0.75)
-    assert answering.seat_target("quick-grok47sub-xhigh", tool_numbers("large")["ceiling"]) == 1.0   # never past it
+    opus_window = answering.agent_window("quick-opus55-xhigh")
+    assert opus_window is None  # before speaking to the native host, 1M is only a planning fallback
+    assert answering.seat_target(opus_window, tool_numbers("large")["ceiling"]) == pytest.approx(0.525)
+    assert answering.seat_target(opus_window, tool_numbers("small")["ceiling"]) == pytest.approx(0.24)
+    grok_window = answering.agent_window("quick-grok47sub-xhigh")
+    assert grok_window == 500_000  # its profile's own window
+    assert answering.seat_target(grok_window, tool_numbers("medium")["ceiling"]) == pytest.approx(0.75)
+    assert answering.seat_target(grok_window, tool_numbers("large")["ceiling"]) == 1.0  # never past it
+    monkeypatch.setattr(answering.common, "catalog_window", lambda *a: 872_000)
+    assert answering.agent_window("quick-sol61-high") == 872_000
+    monkeypatch.setattr(answering.common, "catalog_window", lambda *a: 0)
+    assert answering.agent_window("quick-sol61-high") is None
 
 
 # ----------------------------------------------------------------------------- the brief and the attachment
@@ -389,7 +399,8 @@ def test_usage_is_summed_and_tool_calls_and_asks_are_counted_from_the_transcript
     turn = long_turn()
     turn.insert(1, reply("msg_A", "", at=1_010_400, tokens=(11, 1001, 201, 31)))   # the same response, its last usage
     assert answering.seat_usage([user("u-first", "…", 1_000_000), *turn]) == {
-        "usage": {"input": 18, "cacheRead": 3501, "cacheWrite": 351, "output": 121}, "toolCalls": 3, "asks": 1}
+        "usage": {"input": 18, "cacheRead": 3501, "cacheWrite": 351, "output": 121},
+        "modelCalls": 3, "peakInputTokens": 1352, "toolCalls": 3, "asks": 1}
     opencode = {**reply("msg_O", "x", at=1), "tokens": {"input": 3, "output": 4, "reasoning": 5,
                                                          "cache": {"read": 6, "write": 7}}}
     assert answering.seat_usage([opencode])["usage"] == {"input": 3, "cacheRead": 6, "cacheWrite": 7, "output": 9}
@@ -425,11 +436,12 @@ def test_one_call_starts_one_programless_seat_and_returns_every_message_labelled
     assert capsys.readouterr() == ("", "")
     log = (tmp_path / "run" / "answerer.log").read_text(encoding="utf-8")
     assert "⚡ QUICK WORKER" in log and "native wait diagnostic" in log
-    # Usage summed, tool calls and asks counted (a --wait-on collects an ask, it asks nothing new).
+    # Usage summed, peak and window recorded, and tools and asks counted (a --wait-on is not a new ask).
     usage = {"input": 17, "cacheRead": 3500, "cacheWrite": 350, "output": 120}
     assert result["answerer"] == {"agent": "quick-opus55-xhigh", "model": "claude-opus-5-5", "effort": "xhigh",
                                   "sessionId": SID, "socket": "[ap:ANSWER1]", "toolCalls": 3, "asks": 1,
                                   "messages": 3, "completionTurn": False, "seconds": 40.5, "usage": usage,
+                                  "modelCalls": 3, "peakInputTokens": 1352, "contextWindowTokens": 1_000_000,
                                   "noChinese": False}
     assert result["usage"] == {**usage, "input_tokens": 17, "output_tokens": 120, "cache_read_input_tokens": 3500,
                                "cache_creation_input_tokens": 350}
@@ -571,10 +583,31 @@ def test_the_answerer_line_names_the_model_spend_and_rules():
                 "asks": 2, "seconds": 660, "usage": {"input": 40_000, "cacheRead": 2_000_000, "cacheWrite": 60_000,
                                                      "output": 9_200}}
     assert answering.answerer_line(answerer) == ("🧰 Answer · claude-opus-5-5:xhigh (quick-opus55-xhigh) on Max · 9 tool "
-                                                 "calls · 2 asks · 11 min · 2.1M in / 9K out")
+                                                 "calls · 2 asks · 11 min · context in use: largest single call not "
+                                                 "recorded · total input: 2.1M tokens summed over all model calls · 9K out")
     other = {**answerer, "model": "xai/grok-4.7", "agent": "quick-grok47sub-xhigh", "toolCalls": 1, "asks": 1,
-             "seconds": 45, "completionTurn": True, "noChinese": True}
+             "seconds": 45, "completionTurn": True, "noChinese": True, "modelCalls": 8, "peakInputTokens": 300_000}
     assert answering.answerer_line(other) == (
-        "🧰 Answer · xai/grok-4.7:xhigh (quick-grok47sub-xhigh) on OpenCode · 1 tool call · 1 ask · 45 s · 2.1M in / "
-        "9K out · written in a completion turn (its first turn put almost nothing in chat) · no Chinese model (the "
-        "no-Chinese rule)")
+        "🧰 Answer · xai/grok-4.7:xhigh (quick-grok47sub-xhigh) on OpenCode · 1 tool call · 1 ask · 45 s · "
+        "context in use: 300K input tokens (largest single call) · total input: 2.1M tokens summed over all 8 model "
+        "calls · 9K out · written in a completion turn (its first turn put almost nothing in chat) · "
+        "no Chinese model (the no-Chinese rule)")
+
+
+def test_the_header_separates_peak_context_from_total_input_across_calls():
+    inputs = [142_000, 144_000, 155_192, 141_000, 145_000, 147_000, 146_000, 143_000, 141_987]
+    spend = answering.seat_usage([
+        reply(f"msg_{i}", at=i, tokens=(100, total - 300, 200, 16_636 if i == 8 else 0))
+        for i, total in enumerate(inputs)
+    ])
+    assert (spend["modelCalls"], spend["peakInputTokens"]) == (9, 155_192)
+    answerer = {**spend, "model": "claude-opus-5-5", "agent": "quick-opus55-xhigh", "effort": "xhigh",
+                "seconds": 300, "toolCalls": 10, "asks": 1, "contextWindowTokens": 1_000_000}
+    prefix = "🧰 Answer · claude-opus-5-5:xhigh (quick-opus55-xhigh) on Max · 10 tool calls · 1 ask · 5 min · "
+    assert answering.answerer_line(answerer) == (
+        prefix + "context in use: 155K input tokens (largest single call; 15.5% of a 1.0M window) · "
+        "total input: 1.3M tokens summed over all 9 model calls · 17K out")
+    old = {k: v for k, v in answerer.items() if k not in ("modelCalls", "peakInputTokens", "contextWindowTokens")}
+    assert answering.answerer_line(old) == (
+        prefix + "context in use: largest single call not recorded · total input: 1.3M tokens summed over all model "
+        "calls · 17K out")

@@ -117,26 +117,22 @@ def answer_launch(agent: str) -> dict:
             "effort": effort, "backend": backend}
 
 
-def agent_window(agent: str) -> int:
-    """The agent's context window in tokens, as context_status reads it: its profile's window, else (OpenCode) the
-    server's catalog, else 1M, the window Claude Code gives Opus on Max (the same fallback as oc_seat.seat_context)."""
-    from oc_view_cache import ANSWER_WINDOW_TOKENS
+def agent_window(agent: str) -> int | None:
+    """The known window from the context profile or OpenCode catalog, if either supplies it."""
     provider, _, model_id = seat.agent_model(agent).partition("/")
     profile = common.context_profile(model_id)
     if profile.get("window"):
         return int(profile["window"])
     if seat.seat_backend(agent, None) != "claude":
-        window = common.catalog_window(provider, model_id)
-        if window:
-            return int(window)
-    return ANSWER_WINDOW_TOKENS
+        return common.catalog_window(provider, model_id) or None
+    return None
 
 
-def seat_target(agent: str, ceiling: int) -> float:
+def seat_target(window: int | None, ceiling: int) -> float:
     """The answering seat's context target: the largest first message (C) plus about 150K of working room, over the
-    agent's own window (oc_view_cache.tool_numbers' target is this over 1M), never above the whole window."""
-    from oc_view_cache import ANSWER_ROOM_TOKENS
-    return min(1.0, (ceiling + ANSWER_ROOM_TOKENS) / agent_window(agent))
+    agent's window (or the existing 1M planning fallback), never above the whole window."""
+    from oc_view_cache import ANSWER_ROOM_TOKENS, ANSWER_WINDOW_TOKENS
+    return min(1.0, (ceiling + ANSWER_ROOM_TOKENS) / (window or ANSWER_WINDOW_TOKENS))
 
 
 async def read_clauses(wf) -> list[tuple[str, str]]:
@@ -408,21 +404,24 @@ def _is_ask(tool: dict) -> bool:
 
 
 def seat_usage(messages) -> dict:
-    """The seat's own spend from its transcript: {"usage": {input, cacheRead, cacheWrite, output} summed over its
-    model calls (output with any reasoning OpenCode counts apart), "toolCalls", "asks"}."""
-    usage, calls, asks = {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0}, 0, 0
+    """The seat's summed usage, model call count, largest input including cache, tool calls and asks."""
+    usage = {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0}
+    model_calls = peak_input = tool_calls = asks = 0
     for m in _coalesced(messages):
         if msg_type(m) != "assistant":
             continue
         tokens = msg_tokens(m)
+        model_calls += 1
+        peak_input = max(peak_input, tokens["input"] + tokens["cache"]["read"] + tokens["cache"]["write"])
         usage["input"] += tokens["input"]
         usage["cacheRead"] += tokens["cache"]["read"]
         usage["cacheWrite"] += tokens["cache"]["write"]
         usage["output"] += tokens["output"] + tokens["reasoning"]
         for tool in msg_tools(m):
-            calls += 1
+            tool_calls += 1
             asks += _is_ask(tool)
-    return {"usage": usage, "toolCalls": calls, "asks": asks}
+    return {"usage": usage, "modelCalls": model_calls, "peakInputTokens": peak_input or None,
+            "toolCalls": tool_calls, "asks": asks}
 
 
 def _seconds(messages, mid, fallback: float) -> float:
@@ -445,17 +444,18 @@ def read_conversation(sid: str) -> list[dict]:
     return common.oc_messages(sid)
 
 
-def seat_account(sid: str) -> str | None:
-    """Best effort: the login the seat ran on (a Claude host record's account label; an OpenCode session's)."""
+def seat_provenance(sid: str, model: str) -> tuple[str | None, int | None]:
+    """Best effort: the seat's login and, for Claude, the window reported by the native host for its model."""
     try:
         if oc_backend.is_claude_handle(sid):
             record = oc_backend.connect(require_seats=False, wait=False).call("state", execution_id=sid, wait=False) or {}
             account = oc_backend._frame_account(record) or {}
-            return account.get("label")
+            window = (record.get("context_windows") or {}).get(model)
+            return account.get("label"), window
         session = common.oc_session(sid)
-        return session.get("account") or (session.get("metadata") or {}).get("account")
+        return session.get("account") or (session.get("metadata") or {}).get("account"), None
     except Exception:  # noqa: BLE001 - provenance only
-        return None
+        return None, None
 
 
 def _minutes(seconds) -> str:
@@ -469,8 +469,8 @@ def _count(value: int) -> str:
 
 
 def answerer_line(answerer) -> str:
-    """The tool answer's provenance header: `🧰 Answer · claude-opus-5-5:xhigh (quick-opus55-xhigh) on Max · 9 tool
-    calls · 2 asks · 11 min · 2.1M in / 9K out`, then a completion turn and the no-Chinese rule when they apply."""
+    """The tool answer's provenance header: `🧰 Answer · … · context in use: 155K input tokens (largest single call;
+    15.5% of a 1.0M window) · total input: 1.3M tokens summed over all 9 model calls · 17K out`."""
     info = answerer if isinstance(answerer, dict) else {}
     model, effort, agent = info.get("model"), info.get("effort"), info.get("agent")
     pinned = f"{model}:{effort}" if model and effort else str(model or agent or "?")
@@ -478,9 +478,18 @@ def answerer_line(answerer) -> str:
     usage = info.get("usage") or {}
     read = sum(usage.get(key) or 0 for key in ("input", "cacheRead", "cacheWrite"))
     calls, asks = info.get("toolCalls") or 0, info.get("asks") or 0
+    model_calls = info.get("modelCalls")
+    span = ("1 model call" if model_calls == 1 else
+            f"all {model_calls} model calls" if model_calls is not None else "all model calls")
+    peak, window = info.get("peakInputTokens"), info.get("contextWindowTokens")
+    context = "largest single call not recorded"
+    if peak is not None:
+        share = f"; {peak / window:.1%} of a {_count(window)} window" if window else ""
+        context = f"{_count(peak)} input tokens (largest single call{share})"
     line = (f"🧰 Answer · {pinned}{f' ({agent})' if agent and agent != pinned else ''} {where} · "
             f"{calls} tool call{'' if calls == 1 else 's'} · {asks} ask{'' if asks == 1 else 's'} · "
-            f"{_minutes(info.get('seconds'))} · {_count(read)} in / {_count(usage.get('output') or 0)} out")
+            f"{_minutes(info.get('seconds'))} · context in use: {context} · "
+            f"total input: {_count(read)} tokens summed over {span} · {_count(usage.get('output') or 0)} out")
     if info.get("completionTurn"):
         line += " · written in a completion turn (its first turn put almost nothing in chat)"
     if info.get("noChinese"):
@@ -543,11 +552,12 @@ def _short(texts) -> bool:
 #   id=oc-view-answer@answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Tool mode's answer in place of the sealed writer, in summarize_one's result shape plus answerer: the agent (quick-opus55-xhigh; the no-Chinese rule again), the three clauses read live, the brief (prepare_answer) in the socket 🧰 Boom answer under gathererParent, one fresh programless quick seat (launcher oc_view.answer, row MGR_TOOL.boom, target (C+150K)/window, the brief, clauses and material inline) through _quiet_call, the seat cap retried every 30 s for 10 minutes and the quota failing at once, a 540-second wait re-armed with no deadline, then every assistant text after the boom's own input labelled (oc_ask.combined), one completion turn on a child socket when under 600 characters, usage tool calls and asks summed; a run naming its seat is collected, never restarted; any failure is the writer's unavailable result.,
+#   comment=Tool mode's answer in place of the sealed writer, in summarize_one's result shape plus answerer: the agent (quick-opus55-xhigh; the no-Chinese rule again), the three clauses read live, the brief (prepare_answer) in the socket 🧰 Boom answer under gathererParent, one fresh programless quick seat (launcher oc_view.answer, row MGR_TOOL.boom, target (C + 150K) / window, the brief, clauses and material inline) through _quiet_call, the seat cap retried every 30 s for 10 minutes and the quota failing at once, a 540-second wait re-armed with no deadline, then every assistant text after the boom's own input labelled (oc_ask.combined), one completion turn on a child socket when under 600 characters, usage summed and tool calls and asks counted. The answerer also carries the model call count, largest single call's input and known window. A run naming its seat is collected, never restarted; any failure is the writer's unavailable result.,
 # ]
 async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
     """One build's answer → summarize_one's result shape plus "answerer" ({agent, model, effort, sessionId, socket,
-    toolCalls, asks, messages, completionTurn, seconds, usage, noChinese}); on failure summary_result("unavailable",
+    toolCalls, asks, messages, completionTurn, seconds, usage, modelCalls, peakInputTokens, contextWindowTokens,
+    noChinese}); on failure summary_result("unavailable",
     model=…, effort=…, error=‹one line›), with the answerer facts known by then. Never raises."""
     from oc_view_cache import tool_numbers
     from oc_view_summary import summary_result
@@ -567,6 +577,7 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
         agent = research._quiet_call(log, answer_agent_choice, run.get("answerAgent"), no_chinese=no_chinese)
         launch = answer_launch(agent)
         facts.update(agent=agent, model=launch["model"], effort=launch["effort"])
+        window = await asyncio.to_thread(agent_window, agent)
         if wf is None:
             owned = common.Workflowy()
             wf = await owned.__aenter__()
@@ -587,7 +598,7 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
                 known["sid"] = facts["sessionId"] = new_sid
                 asyncio.run_coroutine_threadsafe(research._notify(progress, answerSessionId=new_sid), loop).result()
 
-            target = seat_target(agent, (run.get("tools") or {}).get("ceiling") or tool_numbers(None)["ceiling"])
+            target = seat_target(window, (run.get("tools") or {}).get("ceiling") or tool_numbers(None)["ceiling"])
 
             def start():
                 return research._quiet_call(
@@ -627,10 +638,10 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
         spend = seat_usage(messages)
         first = own_input(messages, socket)
         seconds = _seconds(messages, first, time.monotonic() - began)
-        account = await asyncio.to_thread(seat_account, sid)
+        account, native_window = await asyncio.to_thread(seat_provenance, sid, launch["model"])
         usage = spend["usage"]
-        facts.update(sessionId=sid, socket=socket, toolCalls=spend["toolCalls"], asks=spend["asks"],
-                     messages=len([text for text in texts if text.strip()]), seconds=seconds, usage=usage)
+        facts.update(spend, sessionId=sid, socket=socket, contextWindowTokens=native_window or window,
+                     messages=len([text for text in texts if text.strip()]), seconds=seconds)
         # The sealed writer's usage keys too, so whatever reads its result reads this one unchanged.
         writer_usage = {"input_tokens": usage["input"], "output_tokens": usage["output"],
                         "cache_read_input_tokens": usage["cacheRead"], "cache_creation_input_tokens": usage["cacheWrite"]}
