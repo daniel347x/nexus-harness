@@ -1079,6 +1079,19 @@
       tap($('.opc-note-ras'));box().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));check('Escape closes only the RA&S menu',!!layer()&&$('.opc-note-ras-menu').hidden);
       tap($('.opc-note-ras'));box().dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));check('a press elsewhere closes the RA&S menu',!!layer()&&$('.opc-note-ras-menu').hidden);R.close();wipe();
     }
+    // The report's wrapper used as the entire answer and, separately, in a marked draft.
+    context=()=>json(200,ctx);R.configure({sheet:false});
+    const wrapped='<thinking_mode>\nDan is asking about the RTM test. Draft: "Is the refactor still pending?"\n</thinking_mode>';
+    const instruction='Ask whether the refactor is still pending.', meanwhile='Also ask who owns the test.';
+    for(const [label,answer] of [['Short, wrapper alone',wrapped],['Full, wrapper in a marked draft',
+      M+'\n### RTM\nA summary.\n'+REPLY_DRAFT_MARK+'\n'+wrapped]]){
+      open();type(instruction);const n=writes.length, before=sent.length;
+      tap($(label.startsWith('Short')?'.opc-note-save':'.opc-reply-full'));await reach(writes,n+1);
+      type(meanwhile);blocks(answer,n);await sleep(15);
+      check(label+' is a writer failure, not a sheet or pill: '+status(),/couldn’t write the blocks.*reasoning/.test(status())&&
+        R.reply(key)?.pills.length===0&&!R.reply(key)?.sheet&&box().value===instruction+BREAKS+meanwhile&&sent.length===before);
+      R.close();wipe();
+    }
   } catch(e){checks.push({name:'threw: '+e.message,passed:false});}
   const failed=checks.filter(c=>!c.passed).length;
   document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,ms:Math.round(performance.now()),checks,contextRequests},null,1);

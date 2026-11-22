@@ -129,6 +129,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const node=$(id); node.textContent = text; node.dataset.error = String(error);
     if (quiet && !error) node.dataset.toast='quiet'; else delete node.dataset.toast;
   }
+  // The per-attempt reason, not a read of the shared status line.
+  function sendStopped(reason, error=true) {
+    notice(reason,error);
+    return { reason };
+  }
   function read(key) { return localStorage.getItem(key); }
   function write(key, value) {
     try {
@@ -3106,7 +3111,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Ordinary native Send validates and reconnects or steers through one journaled POST; only transport invocation can make its outcome uncertain. Existing receipt wakes and checked release stay in charge. A bound Send keeps its captured Manager and exact draft; an explicit Reply also checks its own choice through the pre-POST guard. OpenCode takes its existing adapter. No composer selection or persisted retry is added.,
+  //   comment=Ordinary phone Send keeps its existing wait and captured authority checks, then validates, reconnects or steers through one journaled POST (OpenCode uses its adapter). Return a stop or unconfirmed delivery to the staged Reply. Existing receipt wakes and checked release stay in charge.,
   // ]
   async function phoneSend(chained=false, id=drafts ? drafts.activeId() : null, automatic=false, origin=null, replyCurrent=null) {
     // An origin (RA&S's Refine, Reply's chain at → Send) binds this Send to the Manager its job began on: a later selection
@@ -3135,19 +3140,24 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           // No new poll or elapsed cutoff: the existing Send finally/receipt render wakes us, even with Reply closed.
           await new Promise(wake=>replySendWaiters.add(wake));
         }
-      } catch (e) { const refused=automatic || replyCurrent ? 'Reply not sent: ' : 'Refine & Send: not sent: '; drafts?.mark(id,'failed',refused+e.message); notice(draftWho(id)+refused+e.message,true); return; }
+      } catch (e) { const refused=automatic || replyCurrent ? 'Reply not sent: ' : 'Refine & Send: not sent: '; drafts?.mark(id,'failed',refused+e.message); notice(draftWho(id)+refused+e.message,true); return { reason: e.message }; }
     }
     // The selected Manager (state.target), or a bound Send's own: a viewed session never receives Send, and never stops one either.
     if (!drafts || id === drafts.activeId()) $('draft').classList.remove('m-refined');
     // One Send at a time; R&S finishing on a draft in the background says why it sent nothing, its draft kept.
-    if (state.sending) { if (chained) { notice(draftWho(id)+'Refine & Send stopped · another Send was in flight. Refined, not sent: Send it when that one settles.',true); drafts?.mark(id,'failed','Refined, not sent: another Send was in flight'); } return; }
+    if (state.sending) {
+      const reason='another Send was in flight; wait for it to settle';
+      if (chained) { notice(draftWho(id)+'Not sent: '+reason,true); drafts?.mark(id,'failed',reason); }
+      return { reason };
+    }
     let t=home();
     if (backendOf(t) === 'opencode') return await openCodeSend(id,bound ? t : null,replyCurrent);
-    if (!registered(t)) return notice('Choose a listed Manager; draft kept.',true);
-    const original=draftText(id) ?? '', submitted=original.trim(); if (!submitted) return notice('Nothing to send.');
+    if (!registered(t)) return sendStopped('Choose a listed Manager; draft kept.');
+    const original=draftText(id) ?? '', submitted=original.trim(); if (!submitted) return sendStopped('Nothing to send.',false);
     restoreJournals();
     const prior=pending(t);
-    if (prior) { notice(draftWho(id)+'Previous Send '+prior.messageUuid.slice(0,8)+' is unresolved; checking its receipt only. Draft kept.',true); if (chained) drafts?.mark(id,'failed','Refined, not sent: an earlier Send is unresolved'); await pollReceipts(); return; }
+    if (prior) { const reason='Earlier Send '+prior.messageUuid.slice(0,8)+' was unresolved; check its receipt before sending again.';
+      notice(draftWho(id)+reason,true); if (chained) drafts?.mark(id,'failed',reason); await pollReceipts(); return { reason }; }
     const witness=frozenIntent(id,bound); let op, posted=false;
     state.sending=true; renderState();
     try {
@@ -3170,6 +3180,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       phoneApplyReceipt(op,reply);
       if (recoveryNote) notice($('status').textContent+' '+recoveryNote,true);
       if (t.liveState?.settings_unverified && !t.liveState?.settings_mismatch) notice($('status').textContent+' · settings unverified (Send still goes through)');
+      const receipt=reply.receipt;
+      if (!receipt?.acknowledged && receipt?.cancelled) return { reason: 'the host reports this message was cancelled before delivery' };
+      if (!receipt || !receipt.acknowledged && (receipt.uncertain || receipt.status === 'uncertain' || (receipt.completed && !(op.steer && receipt.queued))))
+        return { reason: 'the host did not confirm delivery of message '+messageUuid.slice(0,8), uncertain: true };
     } catch (e) {
       if (op) {
         op=state.journals.get(op.messageUuid) || op;
@@ -3185,6 +3199,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (op?.state !== 'uncertain') drafts?.mark(id,'failed',op?.note || 'Not sent: '+e.message);
       notice(draftWho(id)+(op?.note || 'Not sent: '+e.message)+' · draft kept',true);
       if (!posted && RESYNC.has(e.code)) await resync(e.message);
+      return { reason: e.message, uncertain: posted && !REFUSED.has(e.status) };
     } finally { state.sending=false; renderState(); }
     } finally { if (waits) replySends.delete(id); }
   }
@@ -3193,19 +3208,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneOpenCodeSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone OpenCode Send validates the exact target and draft before its one journal and execute. An origin keeps its own Manager; an explicit Reply also checks its own choice before handing words to transport. The existing checked release, exact receipts and restored-draft rules still own retirement and clearing.,
+  //   comment=Phone OpenCode Send validates the exact target and draft before its one journal and execute. Bound authority and the explicit Reply choice guard stay in place. Return stops or unconfirmed delivery to Reply, leaving checked release, receipts and draft clearing with their existing owners.,
   // ]
   async function openCodeSend(id=drafts ? drafts.activeId() : null, origin=null, replyCurrent=null) {
     const original=draftText(id) ?? '', submitted=original.trim();
-    if (!submitted) return notice('Nothing to send.');
-    if (!ocApi) return notice('OpenCode Manager support is not loaded on this page; reload it. Draft kept.',true);
+    if (!submitted) return sendStopped('Nothing to send.',false);
+    if (!ocApi) return sendStopped('OpenCode Manager support is not loaded on this page; reload it. Draft kept.');
     // origin: phoneSend's bound Send (RA&S, Reply's automatic Send) to the OpenCode Manager its job began on; no selection
     // is checked or changed for it.
     let t=origin || state.target;
-    if (backendOf(t) !== 'opencode' || !t.sessionId) return notice('Choose a listed Manager; draft kept.',true);
+    if (backendOf(t) !== 'opencode' || !t.sessionId) return sendStopped('Choose a listed Manager; draft kept.');
     restoreJournals();
     const prior=ocPending(t);
-    if (prior) { notice(draftWho(id)+'Previous OpenCode Send is unresolved; checking that operation only. Draft kept.',true); await pollOpenCodeReceipts(); return; }
+    if (prior) { const reason='The earlier OpenCode Send was unresolved; check its receipt before sending again.';
+      notice(draftWho(id)+reason,true); await pollOpenCodeReceipts(); return { reason }; }
     const revision=state.selectionRevision, page=state.page, draftRevision=state.draftRevision, rev=draftRev(id),
       selectionEpoch=state.selectionEpoch, selected=state.selected, witnessBefore=t?.witness;
     let savedDraftToken=null;
@@ -3240,19 +3256,23 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (moved() || (!drafts && state.draftRevision !== draftRevision) || !draftSame(id,rev,original) ||
           (!origin && witnessBefore && state.target?.witness !== witnessBefore)) {
         ocApi.notSent(record,'Manager or text changed before POST');
-        return notice('Manager or text changed; message not sent, draft kept.',true);
+        return sendStopped('Manager or text changed before sending; draft kept.');
       }
       drafts?.mark(id,'sending'); renderJournals(); posted=true; // execute owns the actual transport witness
       const result=await ocApi.execute(record); // one upstream POST; a lost reply is polled, never reposted
       if (result.releasedAt) return; // The journal retained late evidence; no old page/draft progress owns the UI now.
       phoneApplyOcReceipt(result);
       if (recoveryNote) notice($('status').textContent+' '+recoveryNote,true);
+      if (result.notSent) return { reason: result.notSent.reason };
+      if (['failed','conflict','uncertain'].includes(result.receipt?.state) || !result.receipt && result.phase === 'uncertain')
+        return { reason: result.error || result.receipt?.detail || 'OpenCode did not confirm delivery', uncertain: true };
     } catch (e) {
       const note=(posted ? 'Reply uncertain; checking this operation only, never resending: ' : 'Not sent: ')+e.message;
       if (record) { try { record=!posted ? ocApi.notSent(record,e.message) : ocApi.save({...record,note,error:e.message,phase:'uncertain'}); } catch (_) {} }
       if (record?.releasedAt || state.sending !== flight) return;
       if (!posted) drafts?.mark(id,'failed',note);
       notice(draftWho(id)+note+' · draft kept',true);
+      return { reason: e.message, uncertain: posted };
       if (!posted && e.outcome === 'changedBinding') await resync(e.message);
     } finally { if (state.sending === flight) state.sending=false; renderState(); renderJournals(); }
   }
@@ -6033,7 +6053,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat with the one composer under every view. Restores drafts and pending controls, then mounts the draft menu and the labelled active Delete and Restore buttons outside the sideways chip strip. Wires Refine and Send (including live thinking warnings), item stars and notes, Reply, the conversation reader, the Rounds and notes pills, message gestures, the Manager and model controls, navigation, keyboard and thumb strip. Strip diagnostics start before the input handlers. Only the actual Programs frame may open a read-only session; Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat and restores its drafts and pending controls. Wires the composer, notes and Reply, returning the ordinary Send outcome for the staged Reply draft, plus the conversation reader, Rounds, message gestures, Manager controls, navigation and keyboard. The draft strip keeps its labelled Delete and Restore controls and diagnostics.,
   // ]
   async function phoneStart() {
     try {
@@ -6136,7 +6156,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         const d=drafts.stage(text, alt);
         // Said once as its chip appears: it is its own draft, sent by id, so the box, ＋ and dictation cannot touch it (drafts.stage).
         notice('↩ Reply sending by itself from its '+drafts.nameOf(d.id)+' chip · your box is untouched: keep dictating, ＋ is safe.');
-        void paneActivity('send',phoneSend)(true,d.id,automatic,origin,replyCurrent); return d.id;
+        return {id:d.id,store:drafts,outcome:paneActivity('send',phoneSend)(true,d.id,automatic,origin,replyCurrent)};
       }}});
     if (drafts) globalThis.opcReply?.shelf($('drafts'));
     globalThis.opcReply?.subscribe(()=>{ for (const row of shown()?.rows?.values() || []) paintReply(row); });

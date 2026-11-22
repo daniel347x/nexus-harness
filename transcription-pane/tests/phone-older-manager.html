@@ -273,6 +273,24 @@
       w.opcReply.close();box.blur();w.__vv(844,0);
     });
 
+    await section('host refusal comes back to the phone Reply',async()=>{
+      await select(CURRENT);await edit('Keep these composer words.');
+      const key='item:claude:'+CURRENT.executionId+'@refused-reply', open=()=>w.opcReply.open({star:{key,ref:'fixture'},text:'A settled turn.'});
+      const get=s=>d.querySelector('.opc-reply '+s), posts=fx.claudePosts.length;
+      open();get('.opc-note-save').click();await until(()=>get('.opc-reply-pill'),'one drafted pill');
+      fx.claudeRefuse=true;
+      get('.opc-note-save').click();
+      await until(()=>!api.state.sending&&w.opcReply.reply(key)?.said?.sendStop,'refusal status');
+      fx.claudeRefuse=false;
+      const post=fx.claudePosts.at(-1), kept=api.drafts().list().find(d=>d.text===post.original);
+      open();
+      const why=get('.opc-note-status').textContent;
+      record('the phone names the real refusal and its exact draft chip; one attempted POST and no new pills ['+why+']',
+        fx.claudePosts.length===posts+1&&post.executionId===CURRENT.executionId&&kept?.mark==='failed'&&/Not sent:.*refused by the fixture host/.test(why)&&
+        why.includes(api.drafts().nameOf(kept.id)+' draft chip')&&!get('.opc-reply-pill')&&box.value==='Keep these composer words.');
+      w.opcReply.close();api.drafts().remove(kept.id);await edit('');
+    });
+
     record('no page errors, no confirmation, and every request went to an inert fixture route ['+fx.errors.concat(fx.unknown).join('; ')+']',!fx.errors.length&&!fx.unknown.length&&fx.confirms===0&&fx.requests.every(([u])=>u.startsWith('/api/')));
   }catch(e){record(e.stack||e.message,false);}
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks},null,2);

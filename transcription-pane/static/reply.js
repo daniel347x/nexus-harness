@@ -17,7 +17,7 @@
  * sheet, r.sheet), and RA&B's → Send choices go on through Send when every block has a draft of his words and he said nothing meanwhile
  * (→ Send closes the view itself the moment its Refine starts).
  * Send sends the ticked pills (words in a pill tick it) as ONE ordinary draft through the page's ordinary Send (host.send: journal,
- * receipt, steer, reconnect), so a refused Send leaves the whole message on a draft chip; sent pills vanish, the rest stay. A draft he has
+ * receipt, steer, reconnect). Once staged the draft owns the words; a stop names that chip and the next step in Reply. A draft he has
  * not yet had in the box (unread, ✎ on its chip) does not count as words until it has been shown there, so nothing he hasn't seen goes out.
  * A reply is per turn and per device: kept in browser storage, read back, one entry per turn, garbage-collected on every load and
  * save (GC_AGE untouched, GC_COUNT newest). Tabs share the store: a tab's copy follows it (storage events, and a look before every
@@ -65,8 +65,8 @@
   }
   // A chain on this page is working on the reply: RA&B's or the instruction's Refine, a pill's, or Claude writing its blocks.
   const running = r => jobs.has('i:' + r.key) || writers.has(r.key) || r.pills.some(p => jobs.has(p.id));
-  // Blocks waiting on the sheet (r.sheet) and a writer still on its way are work too, so a reply closed mid-chain stays in the store.
-  const hasWork = r => !!r.pills.length || !!r.instruction.text.trim() || !!r.holding?.text.trim() || !!r.sheet || writers.has(r.key);
+  // A staged Send's stop can leave no pills. Keep its status until opened, without keeping a second sendable copy.
+  const hasWork = r => !!r.pills.length || !!r.instruction.text.trim() || !!r.holding?.text.trim() || !!r.sheet || !!r.said?.sendStop || writers.has(r.key);
   // The words a reply holds, as one comparable value: instruction, holding box, every pill. A durable claim that
   // carries these has everything the memory copy has, so collecting the memory copy loses nothing.
   const wordsOf = rr => JSON.stringify([rr.instruction.text, rr.holding?.text ?? null, ...(rr.pills || []).map(p => [p.id, p.text, p.ticked ?? false, p.unread ?? false])]);
@@ -277,7 +277,7 @@
   // r.sheet: Claude's blocks waiting for his choice ({blocks: [{summary, draft}], asked}); r.said: what a chain that ended with the view
   // closed said ({text, error}), for the status line on reopening and the ↩ chip's mark.
   const isSheet = s => s == null || (isObject(s) && typeof s.asked === 'string' && Array.isArray(s.blocks) && s.blocks.length > 0 && s.blocks.every(b => isObject(b) && typeof b.summary === 'string' && typeof b.draft === 'string'));
-  const isSaid = s => s == null || (isObject(s) && typeof s.text === 'string');
+  const isSaid = s => s == null || (isObject(s) && typeof s.text === 'string' && (s.sendStop == null || typeof s.sendStop === 'boolean'));
   const isReply = (r, key) => isObject(r) && r.schemaVersion === 1 && r.key === key && Number.isFinite(r.at) && (r.ref == null || typeof r.ref === 'string') && (r.active == null || typeof r.active === 'string')
     && isObject(r.turn) && typeof r.turn.session === 'string' && typeof r.turn.excerpt === 'string' && isTarget(r.instruction) && Array.isArray(r.pills) && r.pills.every(isPill) && isHolding(r.holding)
     && isSheet(r.sheet) && isSaid(r.said);
@@ -573,11 +573,19 @@
       'Keep Short concise without omitting relevant facts, use the conversation around a tool call as context for its one block, and then draft Dan’s words as usual.';
     return request;
   }
+  // A known reasoning envelope in the writer's visible text, not a literal inline code reference to the tag.
+  function writerReasoning(text) {
+    const raw = text.replace(/`+[^`\r\n]*`+/g, '');
+    return /(?:^|[\r\n])[ \t]*(?:>[ \t]*)*<\/?thinking_mode(?=[ \t\r\n/>]|$)/i.test(raw) ||
+      /<thinking_mode(?:[ \t]+[^<>\r\n]*)?>[\s\S]*?<\/thinking_mode[ \t]*>/i.test(raw);
+  }
+  const reasoningBlock = b => writerReasoning(b.summary) || writerReasoning(b.draft);
+  const reasoningFailure = 'Claude returned reasoning instead of usable blocks. Try Short or Full again';
   // @beacon[
   //   id=opc-pane@replyWriteBlocks,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one Short or Full block writer for both direct buttons and RA&B. The handoff choice reads the whole source conversation and adds one instruction for full topic summaries with Dan's words as usual. Ordinary requests keep their bytes and tool calls keep one block. The holding box opens before a read and stays owned by this write even if the view closes; land and failure recovery still own the blocks and held words.,
+  //   comment=The one Short or Full writer for both direct buttons and RA&B. Reject a reasoning envelope before the shared block splitter can treat it as prose. Failure keeps the instruction and holding words. The handoff choice still reads the whole source conversation and asks for full topic summaries; ordinary requests keep their bytes and a tool call keeps one block.,
   // ]
   async function writeBlocks(r, mode = 'short', through = false, wholeConversation = replyDestination(r).toCurrent) {
     const already = writers.get(r.key);
@@ -609,7 +617,9 @@
       let reply = null;
       try { reply = await response.json(); } catch (_) { reply = null; }
       if (!response.ok || reply?.schemaVersion !== 1 || typeof reply.text !== 'string') throw new Error(reply?.error || (response.status === 404 ? 'this pane server is older (restart it with start.sh restart)' : 'HTTP ' + response.status));
+      if (writerReasoning(reply.text)) throw new Error(reasoningFailure);
       let blocks = E.parseBlocks(reply.text).map(splitDraft).filter(b => b.summary.trim());
+      if (blocks.some(reasoningBlock)) throw new Error(reasoningFailure);
       if (!blocks.length) throw new Error('Claude answered with no text');
       // A tool call is one block, whatever came back: the summaries in order, and any drafts of his words in order (never a summary in a draft).
       if (call && blocks.length > 1) blocks = [{ summary: blocks.map(b => b.summary).join('\n\n'), draft: blocks.map(b => b.draft).filter(Boolean).join('\n\n') }];
@@ -767,7 +777,7 @@
   //   id=opc-pane@replySend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Assemble all ticked pills, or just the pills an automatic chain chose, into one ordinary staged draft. An older-Manager Reply uses its own captured destination and waits for the host's ordinary authority; a moved choice or changed pills keep the words. Other Replies keep their existing routing. The host stages once and uses its ordinary Send and receipts, keeping any stopped draft on its chip. Pills not chosen stay in Reply.,
+  //   comment=Assemble the chosen pills as one draft through ordinary Send and retain the captured Reply authority checks. Once staged, only that draft owns the submitted words. Report an ordinary Send stop or uncertain outcome on this Reply, with that draft's chip and the next step; do not restage or retry. Unchosen pills stay here.,
   // ]
   async function send(r, only = null, bound = null) {
     if (submitting.has(r)) return 'pending';
@@ -776,9 +786,14 @@
     const chosen = only || r.pills.filter(goes), host = config.host;
     if (!chosen.length) { away(r, 'Nothing to send yet: tap a pill and say what you want about it.'); return 'refused'; }
     if (chosen.some(p => jobs.has(p.id))) { away(r, 'A pill is still refining: Send once it is done (or Cancel it). Nothing was sent.'); return 'refused'; }
+    if (chosen.some(p => writerReasoning(p.summary) || p.text === p.refined && writerReasoning(p.text))) {
+      away(r, 'Not sent: a pill contains the writer’s reasoning. Copy any of your words you want to keep, then Drop that pill and try Short or Full again.', true);
+      return 'refused';
+    }
     const { target, ready, toCurrent, replyCurrent, origin } = bound || captureOrigin(r);
     if (!target) { away(r, (toCurrent ? 'The current Manager is not listed' : 'Choose a Manager first') + '; nothing was sent and your words are kept.', true); return 'refused'; }
     const assemble = () => chosen.map(p => section(r, p, target)).join(BREAK), text = assemble();
+    let staged;
     try {
       let destination = origin;
       if (ready) {
@@ -792,18 +807,38 @@
         if (!destination) throw new Error('the Manager’s target could not be read');
       }
       const kept = chosen.flatMap(pill => pill.alt && typeof pill.alt.text === 'string' && pill.alt.text ? [pill.alt.text] : []);
-      const id = host.send(text, { automatic: !!only, ...(destination ? { origin: destination } : {}), originals: kept, ...(replyCurrent ? { replyCurrent } : {}) });
-      if (ready && !id) throw new Error('the assembled reply was not staged');
+      staged = host.send(text, { automatic: !!only, ...(destination ? { origin: destination } : {}), originals: kept, ...(replyCurrent ? { replyCurrent } : {}) });
+      if (!staged) throw new Error('the assembled reply was not staged');
     }
     catch (e) { away(r, 'Not sent: ' + (e.message || 'unknown error') + ' · your words are kept here.', true); return 'failed'; }
     finally { submitting.delete(r); }
+    if (staged.outcome) {
+      const report = result => { if (result) reportSendStop(r, staged, result); };
+      void staged.outcome.then(report, e => report({ reason: e?.message || 'the Send did not report an outcome', uncertain: true }));
+    }
     const here = view?.reply === r;
+    if (r.said?.sendStop) r.said = null;
     r.pills = r.pills.filter(p => !chosen.includes(p));
     if (r.active && !r.pills.some(p => p.id === r.active)) r.active = r.pills[0]?.id || null;
     if (!hasWork(r)) { if (here) view.box.value = ''; save(r); if (here) close(); return 'sent'; }
-    put(r); say(r, (ready ? 'Staged ' + chosen.length + ' for ' : 'Sent ' + chosen.length + ' to ') + (target.name || 'the Manager') +
+    put(r); say(r, (staged.outcome || ready ? 'Staged ' + chosen.length + ' for ' : 'Sent ' + chosen.length + ' to ') + (target.name || 'the Manager') +
       (r.pills.length ? '. The other pills wait here; ✕ keeps them.' : '. Your instruction stays here.'));
     return 'sent';
+  }
+
+  // The staged draft, not this message, owns the words and receipt. Persist the status even if no other pills remain.
+  function reportSendStop(r, { store, id }, { reason, uncertain }) {
+    const draft = store.get(id), chip = draft && draft.mark !== 'sent' ? store.nameOf(id) : null;
+    if (chip && !uncertain && draft.mark !== 'failed') store.mark(id, 'failed', reason);
+    const text = (uncertain ? 'Send did not confirm delivery: ' : 'Not sent: ') + reason + (chip ? ' · Your words are on the ' + chip + ' draft chip above Refine.' : '') +
+      (uncertain ? ' Check the Send receipt or conversation before trying again.'
+        : chip ? ' Close Reply, select that chip, check the Manager and Send when ready.' : ' Check the draft row and Status messages.');
+    const current = (view?.reply.key === r.key ? view.reply : replies.get(r.key)) || r;
+    settle(current);
+    current.said = { text, error: true, sendStop: true };
+    save(current);
+    // A closed Reply's own chip says this. Don't replace the host's receipt-qualified status line.
+    if (view?.reply === current) say(current, text, true);
   }
   // @beacon[
   //   id=opc-pane@replyRefineAndSend,
@@ -1136,6 +1171,9 @@
   }
   function show(r) {
     if (view) close();
+    // A pre-update sheet may still hold an old writer result. It has not been accepted as pills; keep the original words.
+    const rejectedSheet = r.sheet?.blocks.some(reasoningBlock);
+    if (rejectedSheet) { r.sheet = null; r.said = null; }
     // A holding box no chain on this page is running (a reload) has no block coming: its words go back into the instruction. A chain still
     // running here (the view was closed mid-chain), blocks waiting on the sheet, or pills waiting for his tap keep it.
     const writeOnly = r.holding?.writeOnly;
@@ -1251,7 +1289,8 @@
     if (r.sheet) showPicker(r);
     const said = r.said;
     if (said) { r.said = null; save(r); say(r, said.text, said.error); }
-    if (stranded) say(r, writeOnly ? 'The block writer did not finish here: what you said meanwhile is back in the instruction box.' : 'RA&B did not finish here: what you said meanwhile is in the box, after a --- line.');
+    if (rejectedSheet) { save(r); say(r, 'Claude couldn’t write the blocks: ' + reasoningFailure + ' · your words are kept.', true); }
+    else if (stranded) say(r, writeOnly ? 'The block writer did not finish here: what you said meanwhile is back in the instruction box.' : 'RA&B did not finish here: what you said meanwhile is in the box, after a --- line.');
     else if (said) { /* said above */ }
     else if (jobs.has('i:' + r.key)) say(r, 'Still refining your instruction; Claude writes the blocks next.');
     else if (writers.has(r.key)) say(r, 'Claude is still writing the blocks' + (writers.get(r.key).through ? '; then they are sent, if every block has a draft of your words.' : '.'));
@@ -1304,7 +1343,7 @@
     // A shortcut of the page's while the view owns the screen (app.js wire): 'refine' is its Refine, anything else its go action.
     shortcut(kind) { if (view) (kind === 'refine' ? view.refine : view.go).click(); },
     // The page's layout, its Refine-key hint, its storage prefix and its host: target() → {session, name} of the selected Manager (or null);
-    // send(text, {automatic}) stages one ordinary draft and sends it by the page's ordinary Send (automatic waits for earlier Sends), throwing while nothing was staged; focus() (a desktop
+    // send(text, {automatic}) stages one ordinary draft or throws, then hands back its id, store and ordinary Send's outcome promise; focus() (a desktop
     // page) takes the focus back as the view closes.
     configure({ sheet, setup, prefix, host } = {}) {
       if (typeof sheet === 'boolean') config.sheet = sheet; if (typeof setup === 'string' && setup) config.setup = setup;

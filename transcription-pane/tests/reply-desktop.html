@@ -223,6 +223,31 @@
     check('an authority read with a different generation never stages or posts the Reply and keeps the pill',e.probe.posts.length===0&&
       e.w.opcReply.reply(older.key).pills[0]?.text==='My retained answer.'&&e.$('.opc-note-status').textContent.includes('generation changed')&&
       !e.w.localStorage.getItem('pane_claude_send_v1')&&e.probe.errors.length===0);
+    // A manual Reply on the current Manager can stage even while another Send owns the transport.
+    e=await editor();e.draft('KEEP THE MAIN DRAFT');
+    const current={...e.w.desktopTarget,title:'Manager-Session-318'}, currentSession='claude:'+current.executionId, currentKey='item:'+currentSession+'@msg_318';
+    e.w.page.state.claudeTarget=current;
+    const currentRow={session:currentSession,names:[current.title],row:current};
+    e.d.getElementById('claude-sessions-frame').contentWindow.opcCurrentManager={read:()=>({here:currentRow,current:currentRow})};
+    e.w.opcReply.open({star:{key:currentKey,ref:'inert'},speaker:current.title,text:'A settled turn.'});
+    e.probe.writer=`${M}\n### One topic\nSummary.\n<<<REPLY-DRAFT>>>\nMy approved reply.`;
+    e.$('.opc-note-save').click();await sleep(25);
+    e.w.page.state.sending=true;
+    e.$('.opc-note-save').click();await sleep(25);
+    e.w.page.state.sending=false;
+    const kept=e.w.page.drafts().list().filter(d=>d.text.includes('My approved reply.'));
+    check('a manual current-Manager Reply stages once and does not reach transport when another Send is in flight',
+      kept.length===1&&e.probe.posts.length===0&&e.main.value==='KEEP THE MAIN DRAFT'&&!e.w.localStorage.getItem('pane_claude_send_v1'));
+    e.w.opcReply.open({star:{key:currentKey}});
+    const stopped=e.$('.opc-note-status').textContent;
+    check('the stopped Reply says why on reopening and identifies its one retained draft, without offering the pills again: '+stopped,
+      /not sent/i.test(stopped)&&/another Send was in flight/.test(stopped)&&stopped.includes(e.w.page.drafts().nameOf(kept[0].id))&&
+      /select .*chip/i.test(stopped)&&e.$$('.opc-reply-pill').length===0);
+    e.w.opcReply.close();
+    e.d.querySelector('#drafts [data-id="'+kept[0].id+'"] button, #drafts button[data-id="'+kept[0].id+'"]').click();
+    await e.w.page.send();await e.settle();
+    check('following the recovery instruction sends the same draft once through the ordinary receipt path',
+      e.probe.posts.length===1&&e.probe.posts[0].original===kept[0].text&&e.probe.posts[0].executionId===current.executionId&&e.probe.errors.length===0);
     // ---- the Edit Note window on the page: F4 and Shift+F11 are its Save, none reaches the hidden draft (a saved view's note opens here)
     e=await editor();e.draft('HIDDEN MAIN DRAFT');
     for(const init of [{key:'F4'},{key:'F11',shiftKey:true}]){

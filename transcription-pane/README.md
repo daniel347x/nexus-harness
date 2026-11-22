@@ -3291,7 +3291,9 @@ desktop page and `/m`.
    the turn says (*I'd like more detail*) is something to say, so it is drafted. `splitDraft` runs after `parseBlocks`, which notes share and which is
    unchanged: the text before the first bare marker is the summary and the text after it the draft, so nothing after a marker can reach the quote,
    wherever on a line the marker sits. A marker merely mentioned in backticks or quotes is text; no marker, or nothing after it, is a blank box; a
-   block left with no summary drops out. The sheet shows each draft quietly under its block, after a ✎.
+   block left with no summary drops out. Reply treats a writer's `<thinking_mode>` reasoning wrapper as a failed answer, not as a summary
+   or a draft. It keeps the instruction and returns any words from the holding box so you can try Short or Full again.
+   The sheet shows each draft quietly under its block, after a ✎.
 3. **Phase 3, one pill per block,** the draft chips' look: a tap shows its summary and its own text in the box, ringed in its colour. Each pill refines
    on its own (`jobs`, as the drafts'), so he can move on while one pulses; a result lands only if that text is unchanged, else the edits stay
    and it waits as **Use result**. As in the main box, a result in the middle of the text stays selected and one at the end leaves the caret
@@ -3367,10 +3369,10 @@ a reload leaves the staged draft for manual Send, never an automatic re-POST. Ma
 Reply's explicit destination if it has one, else the Manager selected at their tap. A manual Send captures at the Send tap.
 Changing the main box's Manager or browsing read-only does not redirect a bound Send. Changing the Reply's own choice
 before transport stops that attempt with the words kept. Both hosts pass the captured authority through the same Send.
-The staged pills vanish
-at once; a refused Send leaves the whole message on its own draft chip with the reason in the page's status, the chip carrying its `!` where
-the page's Send marks one (not every early return does: no selected or ready Manager, an earlier Send still unresolved and the like leave a
-plain chip); if nothing could be staged every pill stays and it says why. A pill still refining also says why on the ↩ chip and the note with Open when the view is closed. **RA&S** opens the main box's two choices:
+Once staged, the ordinary draft owns the words and the staged pills leave Reply. If Send stops, Reply names the reason and the colour chip
+above Refine: close Reply, select that chip, check the Manager and Send when ready. If transport ran but delivery was not confirmed,
+check the receipt or conversation first. The ↩ chip keeps the message for reopening even if no pills remain; no second copy is staged
+and nothing retries automatically. If staging itself fails, the pills stay in Reply and it says why. **RA&S** opens the main box's two choices:
 **Refine, then Send** (the selection, else the whole response) and **After ---, then Send** (the selection, else after the
 last `---`, `...` or `…` line outside code fences, else the whole response). The chosen rule refines **every ticked pill** not refined
 as it stands, in parallel; a selection narrows only the pill in the box, the other pills have none. An unchanged clean

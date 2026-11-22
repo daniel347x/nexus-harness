@@ -103,6 +103,11 @@ function status(msg, kind = '', subject = null, quiet = false) {
   const el = $('status'); el.textContent = msg; el.className = 'status ' + kind; statusSubject = subject;
   el.dataset.toast = quiet && kind !== 'err' ? 'quiet' : '';
 }
+// The per-attempt reason, not a read of the shared status line.
+function sendStopped(reason, kind = 'err', subject = null) {
+  status(reason, kind, subject);
+  return { reason };
+}
 // `keep` leaves the line tied to its subject when the evidence is partial (accepted, not yet acknowledged).
 function resolveStatus(subject, msg, kind = 'ok', keep = false, quiet = false) { if (subject && statusSubject === subject) status(msg, kind, keep ? subject : null, quiet); }
 // Shared-module failures land on the page's own status surface (Dan, 2026-11-21: no floating toast anywhere): a marks
@@ -1833,17 +1838,24 @@ function applyOpenCodeSendReceipt(record) {
 //   id=opc-pane@sendOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop OpenCode Send journals full words and target before one execute; its existing release and exact receipt witnesses own retirement and clearing. A bound origin uses its captured Manager, never the current selection. An explicit Reply keeps its destination choice through validation and the final pre-POST guard.,
+//   comment=Desktop OpenCode Send validates the captured Manager and draft before one journal and execute. Release and exact receipts still own clearing. Return a stop or unconfirmed delivery to the staged Reply without retrying.,
 // ]
 async function sendOpenCodeManager(id=drafts ? drafts.activeId() : null, origin=null, replyCurrent=null) {
   const api=openCodeManagerApi(), original=draftText(id) ?? '';
-  if (!original.trim()) return status('nothing to send','err');
-  if ((state.refineAbort && (!drafts || id === drafts.activeId())) || state.sending || (state.targetValidationAbort && (!origin || selectedNow(origin)))) return;
+  if (!original.trim()) return sendStopped('nothing to send');
+  if (state.refineAbort && (!drafts || id === drafts.activeId())) return sendStopped('a Refine is still running on this draft');
+  if (state.sending) return sendStopped('another Send was in flight; wait for it to settle');
+  if (state.targetValidationAbort && (!origin || selectedNow(origin))) return sendStopped('the selected Manager is still connecting','info');
   const frozen=origin || freezeRefineTarget(id), target=frozen.target;
   let prior;
   try { prior=api.pending(target); }
-  catch (e) { return status('OpenCode recovery: '+e.message+' · draft kept; nothing sent','err'); }
-  if (prior) { prior=await api.poll(prior); applyOpenCodeSendReceipt(prior); if (api.pending(target)) return status(draftWho(id)+'This OpenCode Send is uncertain; query its receipt or use I checked — release it. Nothing resent.','info'); }
+  catch (e) { return sendStopped('OpenCode recovery: '+e.message+' · draft kept; nothing sent'); }
+  if (prior) {
+    try {
+      prior=await api.poll(prior); applyOpenCodeSendReceipt(prior);
+      if (api.pending(target)) return sendStopped('the earlier OpenCode Send is unresolved; query its receipt or use I checked — release it','info');
+    } catch (e) { return sendStopped('could not check the earlier OpenCode Send: '+e.message); }
+  }
   // The page's saved draft is the box's; a draft sent from the background is already stored as itself.
   let draftSaved=true; if (!drafts || id === drafts.activeId()) { clearTimeout(draftTimer); draftSaved=saveDraft(); }
   const flight={operationId:null}; state.sending=flight; renderTarget();
@@ -1859,11 +1871,13 @@ async function sendOpenCodeManager(id=drafts ? drafts.activeId() : null, origin=
     executing=true;
     const result=await api.execute(record);
     if (result.releasedAt) return;
-    if (result.notSent) { drafts?.mark(id,'failed','Not sent: '+result.notSent.reason); return status(draftWho(id)+'OpenCode not sent: '+result.notSent.reason+' · draft and original retained','err'); }
+    if (result.notSent) { drafts?.mark(id,'failed','Not sent: '+result.notSent.reason); return sendStopped(draftWho(id)+'OpenCode not sent: '+result.notSent.reason+' · draft and original retained'); }
     if (api.acknowledged(result)) applyOpenCodeSendReceipt(result);
     // Accepted or prepared is waiting for its evidence (the box shows it on its way); anything else is Dan's to see.
     else status(draftWho(id)+'OpenCode Send '+(result.receipt?.state || 'uncertain')+' · full original retained; querying this id only','info','opencode:'+result.operationId,
       ['accepted','prepared'].includes(result.receipt?.state));
+    if (['failed','conflict','uncertain'].includes(result.receipt?.state) || !result.receipt && result.phase === 'uncertain')
+      return { reason: result.error || result.receipt?.detail || 'OpenCode did not confirm delivery', uncertain: true };
   } catch (e) {
     if (!executing) {
       if (record) try { record=api.notSent(record,e.message); } catch (_) { /* keep the original journal and visible words */ }
@@ -1872,6 +1886,7 @@ async function sendOpenCodeManager(id=drafts ? drafts.activeId() : null, origin=
     }
     if (state.sending !== flight) return;
     status(draftWho(id)+'OpenCode '+(!executing ? 'not sent: ' : 'Send: ')+e.message+' · draft retained; original kept in any saved intent','err');
+    return { reason: e.message, uncertain: executing };
   }
   finally { if (state.sending === flight) state.sending=false; renderTarget(); }
 }
@@ -3187,36 +3202,36 @@ async function awaitReconnectedManager(t, record, exact) {
 //   id=opc-pane@sendClaude,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Manager Send flushes and journals the full original and one UUID before one POST; sleeping targets reconnect and busy turns steer. The existing transport and receipt witnesses own uncertainty, release and exact clearing. A bound origin sends to its captured Manager without selecting it; an explicit Reply also checks that its own destination choice did not change before the POST.,
+//   comment=Manager Send journals the full original and one UUID before one POST; sleeping targets reconnect and busy turns steer. Bound Sends keep their Manager and any explicit Reply choice guard. Return stops to the staged Reply using the existing transport and receipt witnesses to distinguish non-send from unconfirmed delivery.,
 // ]
 async function sendClaude(id = drafts ? drafts.activeId() : null, origin = null, replyCurrent = null) {
   // away: an origin-bound Send whose Manager is no longer the selection; the selection's own state is not its business.
   const away = !!origin && !selectedNow(origin);
-  if (!away && (state.targetValidationAbort || state.claudePendingSelection)) return status('Connecting to the selected Manager · draft retained','info');
+  if (!away && (state.targetValidationAbort || state.claudePendingSelection)) return sendStopped('Connecting to the selected Manager · draft retained','info');
   const selected = origin ? origin.target : state.claudeTarget;
-  if (selected?.lifecycle === 'ended' && !reconnectableManager(selected)) return status(endedManagerText(selected),'info');
-  if (selected?.source === 'host' && selected.role === 'Manager' && !isClaudeManager(selected) && !reconnectableManager(selected)) return status('Connecting · readiness is checked automatically; draft retained','info');
-  if (!away && state.claudeTargetError) return status('Claude Send blocked: '+state.claudeTargetError,'err');
-  if (!isClaudeManager(selected) && !reconnectableManager(selected)) return status('Claude Send unavailable: only a registered Manager is writable; this target is view-only','err');
-  if (state.claudeJournalError) return status('native Send blocked: '+state.claudeJournalError,'err');
-  if ((state.refineAbort && (!drafts || id === drafts.activeId())) || state.claudeControlSending) return status('wait for Refine/control; draft retained','err');
+  if (selected?.lifecycle === 'ended' && !reconnectableManager(selected)) return sendStopped(endedManagerText(selected),'info');
+  if (selected?.source === 'host' && selected.role === 'Manager' && !isClaudeManager(selected) && !reconnectableManager(selected)) return sendStopped('Connecting · readiness is checked automatically; draft retained','info');
+  if (!away && state.claudeTargetError) return sendStopped('Claude Send blocked: '+state.claudeTargetError);
+  if (!isClaudeManager(selected) && !reconnectableManager(selected)) return sendStopped('Claude Send unavailable: only a registered Manager is writable; this target is view-only');
+  if (state.claudeJournalError) return sendStopped('native Send blocked: '+state.claudeJournalError);
+  if ((state.refineAbort && (!drafts || id === drafts.activeId())) || state.claudeControlSending) return sendStopped('wait for Refine/control; draft retained');
   let prior = pendingConversationSend(selected);
   if (prior && !reconnectableManager(selected)) {
     status('previous Send on this conversation pending/uncertain; checking its exact receipt, never resending; draft retained','err','send:'+prior.messageUuid);
     await pollClaudeManager();
     prior = pendingConversationSend(selected);
     if (prior?.steer && prior.receipt?.queued && !prior.uncertain && !prior.receipt?.cancelled)
-      return status('Your previous message is queued for the Manager, not delivered yet: it lands at its next tool step. Send this one once it is delivered · draft kept','info','send:'+prior.messageUuid);
+      return sendStopped('Your previous message is queued for the Manager, not delivered yet: it lands at its next tool step. Send this one once it is delivered · draft kept','info','send:'+prior.messageUuid);
     if (prior) {    // still unresolved: never a blind new UUID, but always a way through
       renderTarget();
       if (!stuckClaudeSend(selected))
-        return status('Your previous message '+prior.messageUuid.slice(0,8)+' is still awaiting its delivery confirmation; Send this one once it is confirmed · draft kept','info','send:'+prior.messageUuid);
-      return status('Not sent — your previous message '+prior.messageUuid.slice(0,8)+' to this conversation has no confirmed delivery yet ('+
+        return sendStopped('Your previous message '+prior.messageUuid.slice(0,8)+' is still awaiting its delivery confirmation; Send this one once it is confirmed · draft kept','info','send:'+prior.messageUuid);
+      return sendStopped('Not sent — your previous message '+prior.messageUuid.slice(0,8)+' to this conversation has no confirmed delivery yet ('+
         (prior.note || 'receipt unresolved')+'). Look at the conversation: if you know whether it arrived, press “I checked — release it” and Send again. It is never resent; your draft is kept.','err','send:'+prior.messageUuid);
     }
   }
   const full = draftText(id) ?? '', text = full.trim();
-  if (!text) return status('nothing to send','err');
+  if (!text) return sendStopped('nothing to send');
   // Send can return a queued steer before the ordinary 400 ms input debounce.
   // Flush our deliberate edit now, never at ACK over another tab's newer text. A draft sent from the background (RA&S)
   // is already stored as itself; the page's saved draft stays the box's.
@@ -3282,11 +3297,11 @@ async function sendClaude(id = drafts ? drafts.activeId() : null, origin = null,
     const data = await claudeStateThroughGap(t, rebound ? reboundExact : original);
     if (!origin || selectedNow(origin)) state.claudeManager = data;
     const busy = claudeBusy(data.liveState), blocked = busy && claudeSteerBlock(data.liveState);
-    if (blocked) { status('Not sent — the Manager is busy: '+busy+'. Your draft is kept and nothing was queued. Press Send again when it finishes, or press ■ Interrupt (next to Send) to stop it.','err'); return; }
+    if (blocked) return sendStopped('The Manager is busy: '+busy+'. Nothing was queued. Send again when it finishes, or press ■ Interrupt (next to Send) to stop it.');
     // Busy with its own turn: the message goes now as a host steer and reaches the Manager at its
     // next tool step, in the same turn (one long-running command delays it until that command ends).
     const steer = !!busy;
-    if (!retainOriginal(full,'Claude Send')) return;
+    if (!retainOriginal(full,'Claude Send')) return { reason: 'the original could not be saved to Recovery; see Status messages for details' };
     if (!globalThis.crypto?.randomUUID) throw new Error('secure message UUID unavailable');
     // A reconnected Send freezes the *rebound* authority last, so an exact ACK may clear
     // the unchanged draft exactly as an ordinary live Send does.
@@ -3315,6 +3330,9 @@ async function sendClaude(id = drafts ? drafts.activeId() : null, origin = null,
       'durably accepted; draft kept until exact replay ACK' : 'acceptance uncertain; querying same UUID only'))+warned,op.receipt?.durable ? 'ok' : 'err',
       op.acknowledged ? null : 'send:'+op.messageUuid,
       !!op.receipt?.durable && !warned && !kept && !op.uncertain && !op.receipt.cancelled && (op.acknowledged || !op.receipt.completed));
+    if (!op.acknowledged && op.receipt?.cancelled) return { reason: 'the host reports this message was cancelled before delivery' };
+    if (!op.acknowledged && (op.uncertain || op.receipt?.completed))
+      return { reason: 'the host did not confirm delivery of message '+op.messageUuid.slice(0,8), uncertain: true };
   } catch (e) {
     if (op) {
       op.notSent = !posted;
@@ -3330,6 +3348,7 @@ async function sendClaude(id = drafts ? drafts.activeId() : null, origin = null,
       op && !op.refused ? 'send:'+op.messageUuid : null);
     // Only the selection's own failure blocks the selection; a Send to another conversation says so and keeps its draft.
     if (!op && !e.reconnectRefused && (!origin || selectedNow(origin)) && (e.targetValidation || [400,403,404,409].includes(e.status))) await blockClaudeTarget(e);
+    return { reason: e.message, uncertain: posted && !op?.refused };
   } finally { state.sending = false; renderTarget(); }
 }
 // @beacon[
@@ -3407,7 +3426,7 @@ async function controlClaude(operation,value) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Ordinary Send of one draft by id, with the existing Claude, integrated OpenCode and legacy adapters. Bound Sends and automatic Replies wait on the existing receipt and send state, once per draft id. A bound Send keeps its captured Manager; an explicit Reply's own destination revision travels as an in-memory guard, not a journal field. The staged draft must stay unchanged. A reload keeps its chip but never posts again. Legacy focus return stays guarded by the same focus and overlay evidence.,
+//   comment=Ordinary Send of one draft by id through the Claude, integrated OpenCode and legacy adapters. Bound Sends and automatic Replies keep their existing waits and target and draft guards. Return a stop or unconfirmed result to Reply without changing journal, receipts or legacy focus return.,
 // ]
 async function send(which, automatic = false, chainFocus, origin = null, replyCurrent = null) {
   const chained = chainFocus !== undefined;
@@ -3415,7 +3434,7 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
   // An origin (RA&S's Refine witness, Reply's chain at → Send) binds this Send to the conversation its job began on: a later
   // selection never retargets or stops it, and it waits for a Send in flight or unresolved there as Reply's automatic Send does.
   const bound = !!(origin && drafts), waits = automatic || bound;
-  if (waits && (!drafts || !drafts.get(which))) return; // never fall back to the main box for a removed staged reply
+  if (waits && (!drafts || !drafts.get(which))) return { reason: 'the staged draft no longer exists' }; // never fall back to the main box
   // A click or a key passes its event: the draft is then the box's; RA&S passes the id of the draft it refined.
   const draftId = drafts ? (typeof which === 'string' && drafts.get(which) ? which : drafts.activeId()) : null;
   if (replySends.has(draftId)) return;
@@ -3448,9 +3467,13 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
         }
         await new Promise(wake=>replySendWaiters.add(wake));
       }
-    } catch (e) { drafts.mark(draftId,'failed',refused+e.message); status(draftWho(draftId)+refused+e.message,'err'); return; }
+    } catch (e) { drafts.mark(draftId,'failed',refused+e.message); status(draftWho(draftId)+refused+e.message,'err'); return { reason: e.message }; }
   }
-  if (state.sending) { if (drafts && draftId !== drafts.activeId()) status(draftWho(draftId) + 'Refine & Send stopped · another Send was in flight. Refined, not sent: Send it when that one settles', 'err'); return; }
+  if (state.sending) {
+    const reason = 'another Send was in flight; wait for it to settle';
+    if (drafts && draftId !== drafts.activeId()) status(draftWho(draftId)+'Not sent: '+reason,'err');
+    return { reason };
+  }
   if (bound) witness = originWitness(origin, draftId); // after the wait: its conversation's newest identity, its draft as verified
   if (witness?.backend === 'claude') return await (witness.target?.backend === 'opencode' ? sendOpenCodeManager(draftId, witness, replyCurrent) : sendClaude(draftId, witness, replyCurrent));
   if (!bound && state.backend === 'claude' && state.ocManagerTarget) return await sendOpenCodeManager(draftId);
@@ -3458,14 +3481,14 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
   const targetRevision = state.targetRevision;
   const box = $('transcript'), frozenDraft = witness || freezeRefineTarget(draftId);
   const full = draftText(draftId) ?? '', text = full.trim();
-  if (!text) return status('nothing to send', 'err');
-  if (state.refineAbort && (!drafts || draftId === drafts.activeId())) return status('a refine is running', 'err');
+  if (!text) return sendStopped('nothing to send');
+  if (state.refineAbort && (!drafts || draftId === drafts.activeId())) return sendStopped('a Refine is still running on this draft');
   // immutable target snapshot across awaits; a bound Send's is the session its job began on
   const t = witness ? witness.target && {...witness.target} : state.target && { ...state.target };
-  if (!t) return status('no session to send to: open one in CodeNomad, or pick one', 'err');
-  if (!witness && state.targetSource === 'stale' && !confirm('The CodeNomad watcher has gone quiet. Send to the last known session anyway?\n\n' + t.title)) return;
+  if (!t) return sendStopped('no session to send to: open one in CodeNomad, or pick one');
+  if (!witness && state.targetSource === 'stale' && !confirm('The CodeNomad watcher has gone quiet. Send to the last known session anyway?\n\n' + t.title)) return { reason: 'Send to the last known session was cancelled' };
   // A Manager Session runs as manager or manager-gpt (inlined: the tests lift each function out on its own).
-  if (t.agent && !['manager', 'manager-gpt'].includes(t.agent) && !confirm('This session is not a Manager Session (agent: ' + t.agent + '). Send anyway?\n\n' + t.title)) return;
+  if (t.agent && !['manager', 'manager-gpt'].includes(t.agent) && !confirm('This session is not a Manager Session (agent: ' + t.agent + '). Send anyway?\n\n' + t.title)) return { reason: 'Send to a non-Manager session was cancelled' };
   // A bound Send names its session (manual), so the watcher's current choice cannot redirect it.
   const mode = witness ? 'manual' : ls.get(K.targetMode, 'follow');
   const revision = state.watcher?.revision;
@@ -3474,18 +3497,20 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
   state.sending = true;
   $('send-btn').disabled = true;
   if (!automatic && !chained) focused = document.activeElement; // ordinary Send has not awaited yet; its disable may blur the button
+  let posted = false;
   try {
     try {
       const active = (await oc('GET', '/api/session/active')).data || {};
       if (active && typeof active === 'object' && t.id in active) {
-        if (!confirm('The session is busy. Queue this message for after the current turn ends?\n\nQueued Send will NOT apply the CodeNomad thinking selector or change the current generation.')) return;
+        if (!confirm('The session is busy. Queue this message for after the current turn ends?\n\nQueued Send will NOT apply the CodeNomad thinking selector or change the current generation.')) return { reason: 'queuing this message for the busy session was cancelled' };
         body.delivery = 'queue';
       }
     } catch (e) { /* server rechecks busy status before any thinking switch */ }
     if (witness ? !sameRefineTarget(witness, true) || draftText(draftId) !== full :
         state.backend === 'claude' || state.targetRevision !== targetRevision || state.target?.id !== t.id || ls.get(K.targetMode, 'follow') !== mode ||
         (mode === 'follow' && state.watcher?.revision !== revision)) throw new Error('target/selection changed; check it and Send again');
-    if (!retainOriginal(full, 'Send')) return;
+    if (!retainOriginal(full, 'Send')) return { reason: 'the original could not be saved to Recovery; see Status messages for details' };
+    posted = true;
     const resp = await fetch('/api/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const r = await resp.json();
     if (!resp.ok) throw new Error(r.error || ('HTTP ' + resp.status));
@@ -3509,6 +3534,7 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
     setTimeout(() => refreshContext(false), 1500);
   } catch (e) {
     status('send failed: ' + e.message + ' (the text is still in the box)', 'err');
+    return { reason: e.message, uncertain: posted };
   } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; if (!windowOverBox() && document.activeElement === focused) box.focus(); }
   } finally { if (waits) replySends.delete(draftId); }
 }
@@ -3720,7 +3746,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The editor's dictation and drafts, Reply's read-only Programs lookup and origin-bound ordinary Send, backend-qualified Manager controls and recovery, and the global shortcuts. Reply owns its shortcuts while open. RA&S and the dictation menu keep their existing actions and close rules; beside-Send held controls use their existing release owner. Dividers, storage revisions and the tool surface stay independent of Send.,
+//   comment=The editor's dictation and drafts, Reply's read-only Programs lookup and staged ordinary Send with per-attempt outcome, backend-qualified controls and recovery, and global shortcuts. Reply owns its shortcuts while open. RA&S, held Send controls and the dictation menu keep their existing actions and close rules.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -3760,7 +3786,7 @@ function wire() {
       const d = drafts.stage(text, alt);
       // Said once as its chip appears: it is its own draft, sent by id, so the box, ＋ and dictation cannot touch it (drafts.stage).
       status('↩ Reply sending by itself from its ' + drafts.nameOf(d.id) + ' chip · the box is untouched: keep dictating, ＋ is safe', 'info');
-      void send(d.id,automatic,undefined,origin,replyCurrent); return d.id;
+      return { id: d.id, store: drafts, outcome: send(d.id,automatic,undefined,origin,replyCurrent) };
     },
     focus() { box.focus({ preventScroll: true }); } } });
   if (drafts) globalThis.opcReply?.shelf?.($('drafts'));
