@@ -4089,7 +4089,7 @@ def closing_message(target: str) -> None:
 #   id=oc-seat@inbox_claim_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A forklift doorbell's wait for its quick program's end while the inbox agent watches that program: claim the watch's stop (oc_inbox_agent.claim), look at the inbox's record until its bell rings the stop, deliver it (one wake: the forklift's report above, the stop, the Conductor's whole closing message and result line), never also in a batch. A newer claim or Manager handover is 9. At --max, or any exit before delivery, release the claim so the batch carries the stop, waking the inbox to arm its tick when none runs. A refused claim returns None: the caller rings now.,
+#   comment=A forklift doorbell's wait for its quick program's end while the inbox agent watches that program: claim the watch's stop (oc_inbox_agent.claim), look at the inbox's record until its bell rings the stop, deliver it (one wake: the forklift's report above, the stop, the Conductor's whole closing message and result line), never also in a batch. A newer claim or Manager handover is 9. At --max, or any exit before delivery, release the claim so the batch carries the stop, waking the inbox to arm its tick when none runs; at --max with no inbox covering that watch any more, print the Conductor's re-arm instead. A refused claim returns None: the caller rings now.,
 # ]
 def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, handed=None,
                      clock: Callable = time.monotonic, sleep: Callable | None = None) -> int | None:
@@ -4125,7 +4125,9 @@ def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, h
                 delivered = oc_inbox_agent.deliver(key, look["item"]["n"], fork=fork)
                 if delivered:
                     break
-                continue                      # no longer ours between the look and the delivery: look again
+                look = oc_inbox_agent.claimed(key)    # no longer ours to deliver: look once more, never spin
+                if look["state"] == "ready":
+                    look = {**look, "state": "theirs"}
             if look["state"] == "lost":
                 print(f"🔕 another doorbell has claimed {root}'s stop (a newer re-arm): stop here.", flush=True)
                 return oc_backend.EXIT_HANDED_OVER
@@ -4142,9 +4144,22 @@ def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, h
                 return oc_doorbell.Outcome(0, f"🚜 forklift launched: {root} · {cid}; its stop is the inbox's")
             left = max_s - (clock() - t0)
             if left <= 0:
+                try:        # its batch carries the stop only while that inbox still covers this watch
+                    state = oc_inbox_agent.load()
+                    w = (state.get("watches") or {}).get(key) or {}
+                    kept = (w.get("state") in oc_inbox_agent.WATCHED and w.get("session") == state.get("current")
+                            and oc_inbox_agent.status(state=state, check_host=False)["status"] in ("covering",
+                                                                                                     "starting"))
+                except Exception:  # noqa: BLE001 — unreadable: the re-arm line, so the stop is never unheard
+                    kept = False
                 headline = (f"⏳ still running: {root} ({cid}); this doorbell let go of its stop, which "
-                            f"{title}'s batch carries: arm nothing.")
+                            f"{title}'s batch carries: arm nothing." if kept else
+                            f"⏳ still running: {root} ({cid}); no inbox covers its stop now: re-arm on its Conductor.")
                 print(headline, flush=True)
+                if not kept:
+                    print(oc_doorbell.seat_wake_line(cid, "no inbox covers its stop",
+                                                     wait=f"{cid} --max {oc_doorbell.WAKE_MAX} --tail {FORK_RESULT_TAIL}"),
+                          flush=True)
                 return oc_doorbell.Outcome(oc_backend.EXIT_RUNNING, headline)
             (sleep or time.sleep)(min(CLAIM_POLL_S, left))
     finally:

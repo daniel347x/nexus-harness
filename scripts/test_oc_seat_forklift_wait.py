@@ -768,3 +768,36 @@ def test_a_halt_stays_the_inbox_s_while_the_claimant_waits_for_the_end(world, mo
     state = ia.load()
     (item,) = state["items"].values()
     assert item["state"] == "held" and "claim" not in item and ia.waiting(state) == [item]   # the halt bar's
+
+
+def test_at_max_with_no_inbox_covering_any_more_the_call_names_the_conductors_re_arm(world, monkeypatch, capsys):
+    row, st = conductor(29)
+    add(world, (row, st))
+    cid = row["execution_id"]
+    ia = covering_inbox(cid, "[ap:ROOT29]")
+    t = [0.0]
+
+    def sleep(s):
+        if t[0] == 0:
+            ia.stop("ses_inbox1")                      # the inbox stands down with no successor
+        t[0] += s
+    code, _ = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program", max_s=6, sleep=sleep, clock=lambda: t[0])
+    out = capsys.readouterr().out
+    assert code == 2 and "no inbox covers its stop now: re-arm on its Conductor" in code.headline
+    assert f"oc_seat.sh wait {cid} --max 3000 --tail 20000`" in out and "arm nothing" not in out
+
+
+def test_a_stop_it_cannot_deliver_is_left_to_the_inbox_never_retried_in_a_loop(world, monkeypatch, capsys):
+    row, st = conductor(33)
+    add(world, (row, st))
+    cid = row["execution_id"]
+    ia = covering_inbox(cid, "[ap:ROOT33]")
+    refused, woke = [], []
+    monkeypatch.setattr(ia, "deliver", lambda *a, **k: refused.append(a) and None)
+    monkeypatch.setattr(oc_seat, "_wake_inbox_tick", lambda held, what: woke.append(held))
+    rung = []
+    code, _ = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program",
+                  sleep=lambda s: rung or rung.append(inbox_rings(ia, cid)))
+    assert code == 0 and "its stop is the inbox's" in code.headline and len(refused) == 1
+    assert "its stop is already Inbox-001's (📥1, held)" in capsys.readouterr().out
+    assert [i["n"] for i in ia.waiting(ia.load())] == [1] and woke == ["📥1"]   # released: the batch carries it
