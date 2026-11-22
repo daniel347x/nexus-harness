@@ -89,7 +89,7 @@ test('another tab: a draft key the index misses is added back, a cut-off Refine 
 });
 
 test('one alternate version per draft: Undo Refine swaps both ways; Delete keeps one deleted draft to restore', () => {
-  const { s } = store();
+  const { s, storage } = store();
   const d = s.load('refined text');
   s.setAlt(d.id, 'original dictation', 'original');
   s.swapAlt(d.id);
@@ -98,8 +98,13 @@ test('one alternate version per draft: Undo Refine swaps both ways; Delete keeps
   assert.equal(s.get(d.id).text, 'refined text'); assert.equal(s.get(d.id).alt.kind, 'original');
   s.remove(d.id);
   assert.equal(s.deleted().text, 'refined text'); assert.equal(s.active().text, '');
-  const back = s.restoreDeleted();
-  assert.equal(back.text, 'refined text'); assert.equal(s.nameOf(back.id), 'yellow'); assert.equal(s.activeId(), back.id);
+  const { s: reopened } = store(storage);
+  reopened.load();
+  const back = reopened.restoreDeleted();
+  assert.equal(back.text, 'refined text'); assert.equal(reopened.nameOf(back.id), 'yellow'); assert.equal(reopened.activeId(), back.id);
+  assert.equal(back.alt?.kind, 'original');
+  assert.equal(reopened.swapAlt(back.id).text, 'original dictation');
+  assert.equal(reopened.deleted(), null);
 });
 
 // ---- The desktop's actual app.js with drafts loaded into the page (the fixture has no DOM for the chip row).

@@ -3456,19 +3456,22 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_note_context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/item-stars/note-context: the Edit Note window's and the reply view's context, read-only. A starred key uses its saved first copy. An unstarred ref is read fresh through _item_capture (item_reader relocates an expired ref; nothing stored). The span around the item is item_reader's, via note_context.find. Live first, else History. subject=whole keeps a message whole. A session note reads that session. A conversation that cannot be read answers 200 with unavailable. Never the current Manager's conversation.,
+    #   comment=GET /api/item-stars/note-context: one read-only source for notes and Replies. A starred key uses its saved first copy; an unstarred ref uses _item_capture with relocation and no store write. Live first, else History. subject=whole keeps the message whole; surroundings=whole also reads the complete later prose for a Reply sent to the current Manager. The source is still the replied-in conversation. Session notes and ordinary item context keep their existing read modes.,
     # ]
     def _item_note_context(self, store, query):
         """The noted item and its own conversation around it, or a noted session's whole conversation, cut for a note's
         Refine; never writes."""
         try:
             q = parse_qs(query, strict_parsing=True, keep_blank_values=True)
-            if 'key' not in q or not set(q) <= {'key', 'ref', 'subject', 'historyMode', 'budgetBytes'} or \
+            if 'key' not in q or not set(q) <= {'key', 'ref', 'subject', 'historyMode', 'budgetBytes', 'surroundings'} or \
                     any(len(v) != 1 or not v[0] or len(v[0]) > 12000 for v in q.values()) or q.get('subject', ['whole'])[0] != 'whole':
                 raise ValueError()
             key, mode, budget = q['key'][0], q.get('historyMode', ['whole'])[0], q.get('budgetBytes', ['51200'])[0]
             ref, whole = q.get('ref', [None])[0], 'subject' in q
             session = key[len('session:'):] if key.startswith('session:') else None
+            whole_conversation = 'surroundings' in q
+            if whole_conversation and (q['surroundings'] != ['whole'] or not whole or session is not None or mode != 'whole'):
+                raise ValueError()
             if session is None:
                 item_keys.parse(key)
             elif not item_keys.SESSION.fullmatch(session):
@@ -3476,7 +3479,7 @@ class Handler(BaseHTTPRequestHandler):
             if mode not in ('whole', 'budgeted') or not re.fullmatch(r'[0-9]{4,6}', budget) or not 5 * 1024 <= int(budget) <= 400 * 1024:
                 raise ValueError()
         except (ValueError, TypeError):
-            raise ReaderError(400, 'schema', 'note-context takes key (item:… or session:…), ref (an unstarred item), subject whole (a message uncut), historyMode whole|budgeted and budgetBytes 5–400 KiB') from None
+            raise ReaderError(400, 'schema', 'note-context takes key (item:… or session:…), ref (an unstarred item), subject whole (a message uncut), historyMode whole|budgeted and budgetBytes 5–400 KiB; surroundings whole requires a whole item and whole history') from None
         if session is not None:
             live = self._session_live_reader(session)
             candidates = ([live] if live else []) + [('history', [session])]
@@ -3499,7 +3502,8 @@ class Handler(BaseHTTPRequestHandler):
         live = self._item_live_reader(key)
         candidates = ([live] if live else []) + [('history', [item_keys.parse(key)[0]])]
         try:
-            reply = note_context.build(key, entry, body, candidates, self._item_read_page, mode, int(budget), whole)
+            reply = note_context.build(key, entry, body, candidates, self._item_read_page, mode, int(budget), whole,
+                                       whole_conversation=whole_conversation)
         except HistoryRequestGone:
             raise ReaderError(409, 'stale', 'the request ended before the conversation was read') from None
         return self._note_context_reply(key, reply)

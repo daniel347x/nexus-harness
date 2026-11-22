@@ -3,6 +3,12 @@
    (drafts.css). */
 .opc-note-editor.opc-reply .opc-note-text { min-height: 3em; }
 .opc-reply-close, .opc-reply-help { flex: none; min-width: 40px; padding: 2px 8px; }
+.opc-reply-destination { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px;
+  padding: 4px 8px; border: 1px solid #e8a93a; border-radius: 8px; color: #ffe3a3; font-size: 13px; line-height: 1.25; }
+.opc-reply-destination[hidden] { display: none; }
+.opc-reply-destination-text { flex-basis: 100%; }
+.opc-reply .opc-reply-destination-switch { min-height: 34px; padding: 2px 6px; font-size: inherit; }
+.opc-reply-destination-name:empty { display: none; }
 /* A block's heading is what he chooses by: on the sheet and the card it stands clear of the text under it. */
 .opc-reply :is(.opc-note-block-text, .opc-reply-summary) > :is(h1, h2, h3, h4, h5, h6):first-child { margin: 0 0 .25em; color: #fff6e0; font-size: 1.13em; }
 .opc-reply-block { flex: 1; min-width: 0; }

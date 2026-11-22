@@ -486,16 +486,67 @@ def test_an_open_page_still_tagged_mgr_inbox_receives_nothing_bare_manager_reach
     assert code == 0 and env.sent[-1][0] == mgrs["260-a"]["id"]
 
 
+@pytest.mark.parametrize("manager", ["current", "260"])
 @pytest.mark.parametrize("status", ["overdue", "stopped"])
-def test_an_overdue_or_stopped_inbox_agent_falls_back_to_the_primary_directly(env, monkeypatch, status):
+def test_an_overdue_or_stopped_inbox_agent_falls_back_to_the_primary_directly(env, monkeypatch, status, manager):
     agent = {"status": status, "session": "ses_inbox1", "title": "Inbox-001", "page": "[ap:INBX01]",
              "reason": "item 3 from worker waits for its disposition since 07:00 UTC", "last_wake_at": 1.0}
     mgrs = manager_world(env, monkeypatch, CONDUCTOR, agent=agent)    # 260-a's page still carries #mgr-inbox
-    code, out = ask_manager(env)
+    code, out = ask_manager(env, manager=manager)
     assert code == 0, out
     assert [s for s, _, _ in env.sent] == [mgrs["260"]["id"]]          # no #mgr-inbox sub-session step
-    assert (f"conversation: the Manager on duty: the current primary, as the inbox agent does not cover ({status}: "
-            "item 3 from worker waits for its disposition since 07:00 UTC)") in out
+    if manager == "current":
+        assert (f"conversation: the Manager on duty: the current primary, as the inbox agent does not cover ({status}: "
+                "item 3 from worker waits for its disposition since 07:00 UTC)") in out
+
+
+@pytest.mark.parametrize("status", ["covering", "starting"])
+def test_a_conductor_naming_the_current_primary_uses_the_inbox_without_dropping_its_message(env, monkeypatch, status):
+    import oc_inbox_agent as inbox
+
+    inbox_id = "ses_inbox1"
+    manager_world(env, monkeypatch, CONDUCTOR,
+                  agent={"status": status, "session": inbox_id, "title": "Inbox-001", "page": "[ap:INBX01]"})
+    env.sessions.append(dispatched(sid=inbox_id, program=None))
+    question = "Dan, may I proceed? The new result is [ap:RES001] at commit a012bc3."
+    env.file.write_text(question, encoding="utf-8")
+    code, out = ask_manager(env, manager="260", dry_run=True)
+    assert code == 0 and "Inbox-001" in out and "DRY RUN" in out
+    assert not inbox.load() and not env.sent and not env.recorded
+    for n, manager in enumerate(("260", "current"), 1):
+        code, out = ask_manager(env, manager=manager)
+        assert code == 0, out
+        sid, body, delivery = env.sent[-1]
+        assert (sid, delivery) == (inbox_id, "steer")
+        assert body == (f'Conductor -003 of {PROG} writes: 📥{n} · {question}'
+                        f' (from Conductor -003 of {PROG}, not Dan; reply with oc.sh steer "{PROG}")')
+        item = inbox.load()["items"][str(n)]
+        assert (item["state"], item["text"], item["program"]) == ("new", question, PROG)
+        assert env.recorded[-1][1]["parent"] == "wn-uuid"
+
+
+@pytest.mark.parametrize("caller,manager,dest,allocator", [
+    ("conductor", "primary", "260", False),
+    ("conductor", "sid", "260", False),
+    ("conductor", "260-a", "260-a", False),
+    ("inbox", "primary", "260", False),
+    ("manager", "260", "260", False),
+    ("manager", "current", "260", False),
+    ("conductor", "primary", "inbox", True),
+])
+def test_a_covering_inbox_preserves_intentional_manager_and_allocator_routes(env, monkeypatch, caller, manager, dest,
+                                                                            allocator):
+    inbox_id = "ses_inbox1"
+    who = {"conductor": CONDUCTOR, "manager": manager_caller("260-a"),
+           "inbox": {"kind": "inbox", "label": "Inbox-001", "conversation": inbox_id}}[caller]
+    managers = manager_world(env, monkeypatch, who,
+                             agent={"status": "covering", "session": inbox_id, "title": "Inbox-001",
+                                    "page": "[ap:INBX01]"})
+    env.sessions.append(dispatched(sid=inbox_id, program=None))
+    code, out = ask_manager(env, manager=managers["260"]["id"] if manager == "sid" else manager,
+                            session="260-a" if caller == "manager" else None, allocator=allocator)
+    assert code == 0, out
+    assert [s for s, _, _ in env.sent] == [inbox_id if dest == "inbox" else managers[dest]["id"]]
 
 
 def test_with_no_inbox_a_conductor_reaches_the_primary_and_a_dry_run_sends_nothing(env, monkeypatch):

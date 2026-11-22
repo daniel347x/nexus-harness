@@ -252,6 +252,34 @@ class Route(unittest.TestCase):
         self.assertEqual((data['afterBytes'] <= 10 * KB, data['afterBytes'] > 9 * KB), (True, True))
         self.assertTrue(data['history'].startswith('[USER]\n0:'))  # 300 KB: the whole history fits in 320 KiB
 
+    def test_handoff_reply_reads_both_ends_of_its_own_conversation(self):
+        import item_keys
+
+        key = self.conversation(660, 130, turn_bytes=1000)
+        self.rows[0]['text'] = 'First decision in this conversation.'
+        self.rows[659]['text'] = 'Last decision, pages after the subject.'
+        self.rows[300].update(kind='thinking', text='Hidden thinking is not prose.')
+        query = {'key': key, 'ref': item_keys.make_ref('opencode', [SID], 130), 'subject': 'whole',
+                 'historyMode': 'whole', 'budgetBytes': 5 * KB}
+        code, ordinary = self.request(query)
+        self.assertEqual(code, 200, ordinary)
+        self.assertNotIn('Last decision', ordinary['after'])
+        code, full = self.request({**query, 'surroundings': 'whole'})
+        self.assertEqual(code, 200, full)
+        self.assertEqual(full['item'], ordinary['item'])
+        self.assertEqual(full['history'], ordinary['history'])
+        self.assertTrue(full['history'].startswith('[USER]\nFirst decision in this conversation.'))
+        self.assertTrue(full['after'].startswith('[ASSISTANT]\n131:'))
+        self.assertTrue(full['after'].endswith('[ASSISTANT]\nLast decision, pages after the subject.'))
+        self.assertEqual(full['afterTurns'], 528)
+        self.assertNotIn('Hidden thinking', full['after'])
+        self.assertGreater(full['afterBytes'], 10 * KB)
+        self.assertEqual(self.store.all(), {})
+        for invalid in ({**query, 'surroundings': 'some'}, {**query, 'surroundings': 'whole', 'historyMode': 'budgeted'},
+                        {'key': key, 'surroundings': 'whole'}, {'key': 'session:' + OC, 'subject': 'whole', 'surroundings': 'whole'}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.request(invalid)[0], 400)
+
     def test_a_tool_call_its_input_and_output_cut_server_side(self):
         key = self.conversation(30, 12, call=True)
         self.star(key, {'kind': 'call', 'name': 'bash', 'status': 'completed', 'input': 'I' * (20 * KB), 'output': 'O' * (40 * KB)},

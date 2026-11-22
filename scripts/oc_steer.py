@@ -100,7 +100,9 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
       closed or older target is shown the exact command to steer the current Manager instead
     Bare --manager (or --manager current) is the Manager on duty, oc_managers.current_target: the inbox agent while it
     covers or is starting (oc_inbox_agent: the message arrives tagged 📥N, run_inbox), else the current primary
-    directly (a Manager sender: the current primary); none → refused with the fallback, nothing sent. --manager inbox
+     directly (a Manager sender: the current primary); none → refused with the fallback, nothing sent. A non-Manager
+     naming the current primary by number also reaches a covering or starting inbox. Explicit conversation IDs,
+     Manager senders, and the standing inbox and allocator's own routes keep their existing behavior. --manager inbox
     is the inbox agent itself (a Manager's word to it; refused when none is registered or it stood down). --manager
     primary is the current primary itself, never the inbox agent, from any sender (the watch's escalation, the inbox
     agent's own batches; none reachable → refused, the sender keeps the message), except the Seat allocator's
@@ -1236,7 +1238,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Deliver Manager messages with existing current/inbox/primary routing labels target status and reopen rights; preserve the true caller through Claude queue watches so only a proven Manager gets clean outcome-first deadline notifications. While the inbox agent covers, the Manager on duty (bare --manager), `--manager inbox` and the allocator's --manager primary go to it (run_inbox); --manager primary from anyone else still reaches the primary itself. The inbox agent's own batches carry no reply route and may run to INBOX_CAP. A caller's on_delivered hook (code only) hears the delivered message id. Allocator rights voice and genuine errors stay unchanged.,
+#   comment=Route Manager steers with their true caller and existing target rights. A non-Manager naming the current primary by number takes the same inbox route as bare --manager while the inbox covers or is starting. Explicit conversation IDs, Manager-to-Manager steers, and the inbox and allocator's own routes are unchanged. The inbox's primary batches carry no reply route and may run to INBOX_CAP. Preserve the true caller through Claude queue watches and report the delivered message ID to any on_delivered hook.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None) -> int:
@@ -1245,11 +1247,13 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     --allocator is automation, not the calling Manager: use the existing
     non-Manager target rights without a Manager sender stamp. Keep the actual
     caller for record placement. Manager sessions may message older or closed targets; non-Manager rights stay unchanged.
+    For a non-Manager, naming the current primary by number does not bypass the inbox.
     """
     state = await oc_managers.manager_state(who=who)
     who = state["caller"]
     allocator = getattr(args, "allocator", False)
-    non = allocator or oc_managers.kind_of(who) in oc_managers.NON_MANAGER
+    kind = oc_managers.kind_of(who)
+    non = allocator or kind in oc_managers.NON_MANAGER
     caller_label = ALLOCATOR_SENDER if allocator else who.get("label", "the caller")
     under = getattr(args, "under", None)
     inbox = str(handle or "").strip().lower() == "inbox"
@@ -1293,6 +1297,11 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         warnings = duty.get("warnings") or []
     else:
         tid, conv, why = oc_managers.resolve_target(state, handle)
+        if (non and not allocator and kind != "inbox" and tid and tid == state.get("current")
+                and oc_managers.norm(handle.strip().strip("`'\"")) == tid):
+            duty = oc_managers.current_target(state)
+            if duty.get("kind") == "inbox":
+                return await run_inbox(args, text, state, duty, who=who, allocator=allocator, sender=sender, note=note)
     policy_who = {"kind": "session"} if allocator else who
     rule = oc_managers.steer_rule(state, sender, tid, who=policy_who if non else None) if tid and (sender or non) else None
     if rule is None or not rule["allowed"]:
@@ -1301,7 +1310,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     if non and args.rules:
         return refused(f"{caller_label} never rules a Manager, so send it as a message (--asks): rulings come from "
                        "Dan, through a Manager", tid)
-    from_inbox = not allocator and oc_managers.kind_of(who) == "inbox"
+    from_inbox = not allocator and kind == "inbox"
     cap = INBOX_CAP if from_inbox else MANAGER_CAP
     if non and len(text) > cap:
         return refused(f"the message is {len(text):,} characters, and one from {caller_label} to a Manager is at most "
@@ -1381,11 +1390,11 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
 #   id=oc_steer@run_inbox,
 #   slice_labels=opc-basic,opc-allocator-agent,
 #   kind=ast,
-#   comment=Admit, record and deliver one message to the inbox with its true sender label and 📥N. A notice from the registered allocator includes its page as the reply route, with no program or pinned session id. The arrival is recorded only on delivery.,
+#   comment=Admit, record and deliver one message to the inbox with its true sender label and 📥N. A dry run previews the item number without admitting anything. A notice from the registered allocator includes its page as the reply route, with no program or pinned session ID. The arrival is recorded only on delivery.,
 # ]
 async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict, *, who: dict, allocator: bool,
                     sender: str | None, note: str | None) -> int:
-    """Deliver one message to the covering inbox agent (oc_managers.current_target / inbox_target chose it)."""
+    """Deliver one message to the covering inbox agent (current_target / inbox_target), or preview without admission."""
     import oc_inbox_agent
     agent = duty["inbox"]
     kind = oc_managers.kind_of(who)
@@ -1421,8 +1430,11 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
     else:
         sender_kind, program, reply_route = "manager", None, f"oc.sh steer --manager {sender}"
     verb = "rules" if args.rules else WRITES
-    n = oc_inbox_agent.admit(session=agent["session"], sender=label, sender_kind=sender_kind, program=program,
-                             reply=reply_route, sid=None, verb=verb, under=under, text=text)
+    if args.dry_run:
+        n = int(oc_inbox_agent.load().get("next_item") or 1)
+    else:
+        n = oc_inbox_agent.admit(session=agent["session"], sender=label, sender_kind=sender_kind, program=program,
+                                 reply=reply_route, sid=None, verb=verb, under=under, text=text)
     body = oc_inbox_agent.tagged(n, text)
     if allocator:
         message = compose(body, False, None, sender=ALLOCATOR_SENDER, reply=reply_route)
@@ -1633,8 +1645,9 @@ def build_parser() -> argparse.ArgumentParser:
                                              "(omitted with --manager)")
     ap.add_argument("--manager", metavar="NNN|NNN-x|ID", nargs="?", const="current",
                     help="steer a Manager conversation instead: its session number (260, 258-a) or its id (cc-…, "
-                         "ses_…); no value (or `current`): the Manager on duty, the inbox agent while it covers, else "
-                         "the current primary; `inbox`: the inbox agent itself; `primary`: the current primary "
+                          "ses_…); no value (or `current`): the Manager on duty, the inbox agent while it covers, else "
+                          "the current primary. A non-Manager naming the current primary by number also reaches the "
+                          "inbox while it covers; `inbox`: the inbox agent itself; `primary`: the current primary "
                          "itself, never the inbox agent (the watch's and the inbox agent's own batches; the "
                          "allocator's notices go to the inbox agent while it covers); Dan's steering rules decide "
                          "(`oc.sh managers --help`)")

@@ -5,23 +5,34 @@
   padding: 3px 2px; scrollbar-width: none; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
 .dr-row::-webkit-scrollbar { display: none; }
 .dr-row[hidden] { display: none; }
-.dr-chip, .dr-add { flex: none; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 11px; border-radius: 15px;
+.dr-chip, .dr-add, .dr-delete { flex: none; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 11px; border-radius: 15px;
   font: inherit; font-size: 13px; line-height: 1; color: #eef2f8; cursor: pointer; touch-action: manipulation;
   -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
-.dr-chip { --dr: #f5c518; min-width: 44px; max-width: 13em; border: 1px solid color-mix(in srgb, var(--dr) 75%, transparent);
+.dr-chip:where(:not(.dr-pick)), .dr-pill { --dr: #f5c518; min-width: 44px; max-width: 13em; border: 1px solid color-mix(in srgb, var(--dr) 75%, transparent);
   background: color-mix(in srgb, var(--dr) 20%, #151922); }
 .dr-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dr-mark { flex: none; font-size: 12px; font-weight: 700; color: var(--dr); }
 .dr-mark:empty { display: none; }
-.dr-chip[aria-pressed="true"] { border: 2px solid var(--dr); background: color-mix(in srgb, var(--dr) 34%, #151922); font-weight: 600;
+.dr-chip:where(:not(.dr-pick))[aria-pressed="true"], .dr-pill:has(> .dr-pick[aria-pressed="true"]) {
+  border: 2px solid var(--dr); background: color-mix(in srgb, var(--dr) 34%, #151922); font-weight: 600;
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--dr) 32%, transparent), 0 0 12px color-mix(in srgb, var(--dr) 55%, transparent); }
-.dr-chip[data-mark="refining"] { animation: dr-pulse 1.1s ease-in-out infinite; }
+.dr-chip:where(:not(.dr-pick))[data-mark="refining"], .dr-pill:has(> .dr-pick[data-mark="refining"]) { animation: dr-pulse 1.1s ease-in-out infinite; }
 .dr-chip[data-mark="failed"] .dr-mark { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; background: #d63b3b; color: #fff; font-size: 11px; }
-.dr-chip[data-mark="sent"] { border-color: #3fcf6a; background: #1d5f35; }
+.dr-chip:where(:not(.dr-pick))[data-mark="sent"], .dr-pill:has(> .dr-pick[data-mark="sent"]) { border-color: #3fcf6a; background: #1d5f35; }
 .dr-chip[data-mark="sent"] .dr-mark { color: #9ff5bd; }
+.dr-pill { display: flex; flex: none; box-sizing: border-box; height: 30px; max-width: calc(13em + 18px); border-radius: 15px; }
+.dr-pick { flex: 1 1 auto; min-width: 44px; height: auto; padding-inline-end: 1px; border: 0; background: transparent;
+  font-weight: inherit; border-radius: 14px 0 0 14px; }
+.dr-delete { height: auto; width: 31px; padding: 0;
+  justify-content: center; border: 0; border-radius: 0 14px 14px 0; background: transparent; }
+.dr-delete[hidden] { display: none; }
+.dr-delete:not(:disabled):hover { background: #fff2; }
+.dr-delete:disabled { opacity: .45; cursor: default; }
+.dr-delete:focus-visible { outline: 2px solid #91baff; outline-offset: -3px; }
 .dr-add { min-width: 40px; justify-content: center; border: 1px dashed #5b6475; background: transparent; color: #c9d1dd; font-size: 17px; }
 .dr-add:disabled { opacity: .4; cursor: not-allowed; }
 .dr-chip:focus-visible, .dr-add:focus-visible { outline: 2px solid #91baff; outline-offset: 2px; }
+.dr-pick:focus-visible { outline-offset: -2px; }
 @keyframes dr-pulse { 50% { background: color-mix(in srgb, var(--dr) 62%, #151922); box-shadow: 0 0 14px var(--dr); } }
 
 /* The text box: the active draft's colour as a ring, flashing while that draft refines (m.js / app.js set --dr-box). */
@@ -38,7 +49,6 @@
 .dr-menu button { min-height: 36px; padding: 0 12px; border: 1px solid #3a4252; border-radius: 8px; background: #252c3b; color: #e8edf6;
   font: inherit; font-size: 13px; cursor: pointer; touch-action: manipulation; }
 .dr-menu .dr-danger { border-color: #8a3a3a; color: #ffb4b4; }
-.dr-menu .dr-danger[data-armed="true"] { background: #7a2020; color: #fff; }
 .dr-menu button:disabled { opacity: .45; }
 
 /* iPhone-sized layouts (either layout dimension under 500 px, the compact draft's own rule): one shorter line of
@@ -46,9 +56,13 @@
 @media (max-width: 499px), (max-height: 499px) {
   .dr-row { gap: 5px; padding: 2px 1px; }
   .dr-chip, .dr-add { height: 32px; padding: 0 9px; font-size: 12.5px; }
-  .dr-chip { max-width: 7.5em; }
+  .dr-chip:where(:not(.dr-pick)) { max-width: 7.5em; }
+  .dr-pill { height: 32px; max-width: 116px; }
+  .dr-pick, .dr-delete { height: auto; }
+  .dr-pick { padding-inline-end: 1px; }
   .dr-menu button { min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .dr-chip[data-mark="refining"], #m-draft[data-draft-refining="true"], #transcript[data-draft-refining="true"] { animation: none; border-style: dashed; }
+  .dr-chip:where(:not(.dr-pick))[data-mark="refining"], .dr-pill:has(> .dr-pick[data-mark="refining"]),
+  #m-draft[data-draft-refining="true"], #transcript[data-draft-refining="true"] { animation: none; border-style: dashed; }
 }

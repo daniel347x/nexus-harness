@@ -21,9 +21,9 @@ messages to the Manager, settles bookkeeping itself and batches everything else 
                                                        once its turn is closed, read the reply, fan the answers out
     oc.sh inbox_agent collect BATCH [--max S]          (background) the same, for a batch already sent
     oc.sh inbox_agent bell [--max S]                   (background) its one doorbell: a `seat wait` per watched program;
-                                                       a stop rides the next batch (finished, Result ready · halt ·
-                                                       partial · stuck · gone); it ends, waking the inbox, only for a
-                                                       HALT (the halt bar) or a ring with no tick running
+                                                        a stop rides the next batch unless settled as a repeat;
+                                                        it ends, waking the inbox, only for a HALT (the halt bar)
+                                                        or a held ring with no tick running
   Doorbells (the Manager's launches register themselves while it covers; by hand too):
     oc.sh inbox_agent watch (SESSION | "[ap:PROG]") [--program "[ap:PROG]"] [--by WHO]
     oc.sh inbox_agent unwatch (SESSION | "[ap:PROG]")  oc.sh inbox_agent watches [--json]
@@ -31,15 +31,15 @@ messages to the Manager, settles bookkeeping itself and batches everything else 
     oc.sh inbox_agent log [--since 24h] [--json] [--publish]   in · held · done · replied · ruled · batched · relayed …
     oc.sh inbox_agent queue                            the open items: what the next batch carries
 
-While it covers (or is starting), a program's bare `oc.sh steer --manager` and the allocator's notices reach it
-instead of the primary (oc_managers.current_target); each message arrives tagged 📥N. Every item needs a disposition
+While it covers (or is starting), a program's `oc.sh steer --manager` (bare or naming the current primary by number)
+and the allocator's notices reach it instead of the primary; each message arrives tagged 📥N. Every item needs a disposition
 (hold, done, reply) within 20 minutes, and a due batch must go out within 10 minutes of its time, or the inbox reads
 overdue and messages fall back to the primary as before. The primary answers a batch in its own chat, one line per
 item (`B0007.2 → [ap:PROG]: …`, `B0007.3 (noted)`, `B0007 (hold)`); the tick reads that reply from the primary's
 conversation and sends each line, verbatim, under the primary's own label with "via Inbox-NNN" (oc_steer.voice,
 `relay`). A reply with no such line is asked about once, never guessed. While it covers, the programs the Manager
-launches are watched by its bell instead of the Manager's own doorbells: each stop becomes a held item. State and
-history live only under
+launches are watched by its bell instead of the Manager's own doorbells. It logs each ring and holds it unless it is
+a repeat finish with no new information and the primary already answered the earlier ring. State and history live under
 ~/.local/state/opencode-companion/inbox-agent/ (state.json, log.jsonl). Design: [ap:4URETJ]; build [ap:257TAC].
 """
 from __future__ import annotations
@@ -577,7 +577,7 @@ def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = 
 #   id=oc-inbox-agent@finding,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The hourly check-in's one way into the batch: a finding (a death, a stall, a HALT nobody asked about, a quota line) becomes a new item through admit and arrived, sender `Inbox-NNN check-in`, and is disposed through hold (--urgent only under the urgent rules). Its KEY is remembered in the shared state, so a finding already reported (or recorded --known at the baseline) is not held again by this inbox or its successor; --again holds a reminder. A finding for a program whose stop the bell already rang (its watch rang, no input since) is that ring's item and is not held again: one item per stop.,
+#   comment=Hold the hourly check-in's finding as an inbox item, or record it as known. Remember its KEY across successors; --again holds a reminder. A stop the bell already rang is one item, but a repeat finish settled by the bell never stands in for a new finding.,
 # ]
 def finding(key: str, text: str, *, program: str | None = None, recommends: str | None = None, urgent: bool = False,
             again: bool = False, known: bool = False, session: str | None = None, now: float | None = None,
@@ -599,7 +599,7 @@ def finding(key: str, text: str, *, program: str | None = None, recommends: str 
         log_event("known", state_dir=state_dir, now=now, key=key, text=text)
         return {"key": key, "held": False, "known": True}
     rung = next((w for w in (state.get("watches") or {}).values() if program and not again and w.get("state") == "rang"
-                 and ap_core(w.get("program")) == ap_core(program)), None)
+                  and not w.get("repeat_of") and ap_core(w.get("program")) == ap_core(program)), None)
     if rung:   # the bell already rang for this program's stop, and the program has taken no input since: one item
         seen = {"at": rung.get("rang_at") or now, "state": "rung", "n": rung.get("last_item"), "session": owner}
         with transaction(state_dir) as st:
@@ -750,18 +750,25 @@ def next_batch_id(state: dict) -> str:
 #   id=oc-inbox-agent@compose_batch,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=One batch as the primary reads it: a head, each item's sender and program or reply page, the inbox's summary and the sender's recommendation, then the accepted answer line formats.,
+#   comment=Compose the primary's batch: each item's sender, route, summary and recommendation. Show optional repeat-stop details and the clean finish's (noted) hint only in room left under the existing send cap, never at the expense of a batch item or the reply format.,
 # ]
 def compose_batch(batch_id: str, items: list[dict], *, title: str, now: float, urgent: bool = False) -> str:
+    """Compose the required batch first so finish annotations cannot make it too long to send."""
     head = (f"{'⚡ Urgent' if urgent else '📦 Batch'} {batch_id} · {len(items)} item{'' if len(items) == 1 else 's'} · "
             f"{title} · {hhmm(now)} UTC")
     lines = [head, ""]
+    details, hints = [], []
     for k, item in enumerate(items, 1):
         who = item.get("sender") or "?"
         target = item.get("program") or route_of(item)[0]
         where = f" · {target}" if target and target not in who else ""
         again = f" · asked {item['asked']}× before" if item.get("asked") else ""
         rec = f" Recommends: {item['recommends']}" if item.get("recommends") else ""
+        if item.get("sender_kind") == "doorbell":
+            if detail := item.get("stop_detail"):
+                details.append((len(lines), detail))
+            if item.get("clean_finish"):
+                hints.append((len(lines), " · `(noted)` if no reply is needed; a reply wakes the Conductor."))
         lines.append(f"{batch_id}.{k} · {who}{where} · {TOKEN}{item['n']} {hhmm(item['at'])}{again} · "
                      f"{item.get('summary') or ''}{rec}")
     lines += ["", f"Reply in your own chat, one line per item: `{batch_id}.N → [ap:TARGET]: your words` (use the program "
@@ -769,6 +776,14 @@ def compose_batch(batch_id: str, items: list[dict], *, title: str, now: float, u
                   "handle, `(rules, under [ap:X])` for your ruling under that delegation, `(Dan rules)` for Dan's "
                   f"own), `{batch_id}.N (noted)` to settle it with no message, `{batch_id} (hold)` to keep them all. "
                   "I send only those lines, each under your own label; I ignore the rest."]
+    if details or hints:
+        from oc_steer import INBOX_CAP
+
+        spare = INBOX_CAP - sum(map(len, lines)) - len(lines) + 1  # include the newline separators
+        for index, extra in details + hints:
+            if len(extra) <= spare:
+                lines[index] += extra
+                spare -= len(extra)
     return "\n".join(lines)
 
 
@@ -1094,14 +1109,22 @@ def collect(batch_id: str, *, max_s: float = TICK_MAX, state_dir=None, clock=tim
 WATCHED = ("open", "rang")   # a watch waiting for its target to stop (open), or for its program to move again (rang)
 BELL_LAP = 15.0              # seconds between the bell's looks at its waits
 WAIT_MAX = 3000              # one `seat wait` child's --max: a child still running there is re-armed by the bell itself
+WAIT_TAIL = 3000             # characters of final text requested from the wait
 EXIT_STILL, EXIT_UNSURE = 2, 5   # `seat wait`'s still running and UNKNOWN (oc_backend.EXIT_RUNNING / EXIT_UNKNOWN)
 MARK_EVERY = 60.0            # seconds between looks at a rang watch's newest input (a new input re-opens the watch)
 MARK_LATER = 600.0           # the same, once its ring is an hour old
 RESOLVE_EVERY = 300.0        # seconds between looks for the live Conductor of a program watch that has none
 HANDOVER_GRACE = 30.0        # a stopped Conductor's registry is read again this long after its stop (a self-resume)
 LAST_WORDS = 600             # characters of a stopped session's final message carried in its ring item
-NEEDS_LOOK = ("halt",)       # ring kinds the inbox model reads itself (the halt bar); every other ring is only held
+NEEDS_LOOK = ("halt",)       # ring kinds the inbox model reads itself (the halt bar)
 _RULE_LINE = re.compile(r"^\s*[-─━]{20,}\s*$")
+_QUICK_PIN = re.compile(r"📌 (?:result \S+|no result yet) · quick_state \S+ · program \S+")
+# Whole final replies only. A closing phrase followed by any new words is not a receipt.
+_CLOSING_WORDS = re.compile(
+    r"(?:(?:Acknowledged(?: via the Manager channel| to Manager Session [0-9]{1,4}| through Inbox-[0-9]{1,4})?"
+    r"|Noted|Thanks(?: for relaying it)?)\.(?: |$))?"
+    r"(?:The program (?:is|remains) closed\.|No further work is pending\.|Nothing remains to do\.)?",
+    re.IGNORECASE)
 
 
 def _is_session(handle) -> bool:
@@ -1259,14 +1282,15 @@ def watch_report(state: dict | None = None, *, alive=None) -> dict:
 
 
 def _last_words(output: str) -> str:
-    """A stopped session's final message as `seat wait` printed it: what follows its last rule line, without the
-    wait's own closing `📌 result …` line."""
+    """Final text as `seat wait` printed it: after its opening divider, without its closing quick result line."""
     lines = (output or "").splitlines()
-    rules = [i for i, line in enumerate(lines) if _RULE_LINE.match(line)]
-    words = lines[rules[-1] + 1:] if rules else []
-    while words and (not words[-1].strip() or words[-1].lstrip().startswith("📌")):
+    divider = next((i for i, line in enumerate(lines) if _RULE_LINE.match(line)), None)
+    words = lines[divider + 1:] if divider is not None else []
+    while words and not words[-1].strip():
         words.pop()
-    return "\n".join(words).strip()
+    if words and _QUICK_PIN.fullmatch(words[-1]):
+        words.pop()
+    return "\n".join(words)
 
 
 def _read_note(handle: str) -> str:
@@ -1281,9 +1305,9 @@ def _read_note(handle: str) -> str:
 def program_facts(program: str, *, since: float | None = None, read_note=None, read_card=None) -> dict:
     """What a script can say about a program whose Conductor stopped: one read of its root (a quick program's
     quick_state: state, result, question; else full), its Result socket's newest marker (Result or PARTIAL,
-    oc_socket_wait.landed) and its local 📇 card's Result, current only when it is not older than a resume
-    (program_cards.group's rule) nor than `since` (the watch re-opened on new input). Whatever cannot be read is named
-    in `why`."""
+    oc_socket_wait.landed) and note digest, and its local 📇 card. A card Result predating a resume or `since` is
+    stale for stop classification. Its recorded Result, Owed and resume stamp still witness changes between stops.
+    Whatever cannot be read is named in `why`."""
     facts = {"kind": None, "state": None, "result": None, "question": None, "landed": None, "card": None, "why": []}
     read = read_note or _read_note
     try:
@@ -1300,8 +1324,10 @@ def program_facts(program: str, *, since: float | None = None, read_note=None, r
             if facts["result"]:
                 try:
                     import oc_socket_wait
-                    marker = oc_socket_wait.landed(read(facts["result"]))
+                    result_note = read(facts["result"])
+                    marker = oc_socket_wait.landed(result_note)
                     facts["landed"] = marker[0] if marker else "none"
+                    facts["result_digest"] = hashlib.sha256(result_note.encode("utf-8")).hexdigest()
                 except Exception as exc:  # noqa: BLE001
                     facts["why"].append(f"its Result socket could not be read ({' '.join(str(exc).split())[:100]})")
         else:
@@ -1316,21 +1342,24 @@ def program_facts(program: str, *, since: float | None = None, read_note=None, r
         if isinstance(result, dict):
             at, resumed = result.get("at") or 0, (card or {}).get("resumed_at")
             stale = (resumed is not None and at < resumed) or (since is not None and at < since)
+            owed = card.get("owed")
+            digest = hashlib.sha256(json.dumps([result, owed, resumed], sort_keys=True).encode("utf-8")).hexdigest()
             facts["card"] = {"state": None if stale else result.get("state"), "stale": stale,
-                             "text": " ".join(str(result.get("text") or "").split())}
+                             "text": " ".join(str(result.get("text") or "").split()),
+                             "done_digest": digest if result.get("state") == "done" else None,
+                             "owed": (owed or {}).get("items") if isinstance(owed, dict) else None}
     except Exception as exc:  # noqa: BLE001
         facts["why"].append(f"its card could not be read ({' '.join(str(exc).split())[:100]})")
     return facts
 
 
 def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None) -> dict:
-    """One stop, as the script reads it → {kind: finished · halt · partial · stuck · gone · stopped, summary (one line
-    for the batch), text (the item: the summary, then the facts and the session's last words), facts, final_hash}. A
-    finish reads `‹program› finished, Result ready`; a HALT keeps its question; anything else says what the script
-    found. Only a Conductor's stop reads its program's facts."""
+    """Read the stop and its display text. Only a verified quick Result and card can witness a repeat finish.
+    A pure closing receipt must be the whole visible reply, not the tail after another message or divider."""
     target, program = watch_entry.get("target") or "?", watch_entry.get("program")
     short = target[:11] if str(target).startswith("cc-") else target
-    final = _last_words(output)
+    observed_final = _last_words(output)
+    final = observed_final.strip()
     clip = lambda s, k: (lambda t: t if len(t) <= k else t[:k - 1] + "…")(" ".join(str(s or "").split()))  # noqa: E731
     reasons = [line.strip()[2:] for line in (output or "").splitlines() if line.startswith("   - ")]
     gone = code not in (0, 4) and re.search(r"no longer has this session|no Claude session|deleted\?", output or "")
@@ -1376,11 +1405,26 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None) 
                    + (f"; needs attention: {clip(reasons[0], 120)}" if code == 4 and reasons else "")
                    + (f"; last words: {clip(final, 160)}" if final else ""))
     details = [f"- wait: exit {code}" + (" (needs attention)" if code == 4 else "")] + [f"- {f}" for f in found] \
-        + [f"- attention: {r}" for r in reasons[:3]]
+         + [f"- attention: {r}" for r in reasons[:3]]
+    if owed := card.get("owed"):
+        details += [f"- Owed: {row}" for row in owed]
     text = (summary + "\n\n" + "\n".join(details)
             + (f"\n\nIts last words:\n{final[-LAST_WORDS:]}" if final else ""))
-    return {"kind": kind, "summary": clip(summary, 300), "text": text, "facts": facts,
-            "final_hash": hashlib.sha1(final.encode("utf-8")).hexdigest()[:12] if final else None}
+    clean_finish = (kind == "finished" and code == 0 and not reasons and not facts.get("why")
+                    and not facts.get("question") and (not quick or landed == "Result"))
+    completion = ([target, state, facts["result"], facts["result_digest"], card["done_digest"]]
+                  if clean_finish and quick and landed == "Result" and facts.get("result")
+                  and facts.get("result_digest") and card.get("done_digest") else None)
+    lines = (output or "").splitlines()
+    successful = any(line.startswith(f"✅ {target} ") and
+                     (not target.startswith("ses_") or line.endswith(" · outcome succeeded")) for line in lines)
+    pin = f"📌 result {facts.get('result')} · quick_state done · program {program}"
+    closing_only = (bool(completion and successful and lines[-1] == pin and final and len(observed_final) < WAIT_TAIL)
+                    and bool(_CLOSING_WORDS.fullmatch(final)))
+    signature = hashlib.sha256(json.dumps([kind, code, facts, final], sort_keys=True).encode("utf-8")).hexdigest()
+    return {"kind": kind, "summary": clip(summary, 300), "text": text, "facts": facts, "signature": signature,
+            "clean_finish": clean_finish, "completion": completion, "closing_only": closing_only,
+            "last_words": final[-LAST_WORDS:]}
 
 
 def activity_mark(target: str) -> str | None:
@@ -1409,7 +1453,7 @@ class SeatWait:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._fh = open(path, "w", encoding="utf-8")
         self.proc = subprocess.Popen(["bash", str(OC_SH), "seat", "wait", target, "--max", str(int(max_s)),
-                                      "--tail", "3000"], stdout=self._fh, stderr=subprocess.STDOUT,
+                                      "--tail", str(WAIT_TAIL)], stdout=self._fh, stderr=subprocess.STDOUT,
                                      stdin=subprocess.DEVNULL)
         self.pid = self.proc.pid
 
@@ -1505,13 +1549,13 @@ def _handover(w: dict, successor: str, now: float, state_dir=None) -> None:
 #   id=oc-inbox-agent@ring,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=A program's stop becomes one item through the same admission and log path as a message (admit, arrived: sender `doorbell`) and is held by the script for the next batch (wake=False: no model wake; a finish is never settled silently); the watch is marked rang with its final message. A stop the hourly check-in already holds as a finding for the same program (not yet out with the primary) is folded into that item instead, so one stop is one item; a finish always keeps its own.,
+#   comment=Log each stop as a doorbell item and hold it for the batch unless it is only a closing receipt for the same verified quick Result and card as the last ring, already answered by the primary. Record the repeat's disposition and the earlier item and batch with no wake. An existing check-in item can still absorb a non-finish stop.,
 # ]
 def ring(watch_entry: dict, facts: dict, code: int, *, now: float, state_dir=None, band_reader=None,
-         mark: str | None = None) -> tuple[int, bool]:
-    """→ (the item number, whether the stop was folded into the check-in's item)."""
+         mark: str | None = None) -> tuple[int, bool, int | None]:
+    """Return the item number, whether it was folded into a finding, and the answered item if it was a repeat."""
     program = watch_entry.get("program")
-    folded = None
+    folded = prior = None
     if program and facts["kind"] != "finished":
         state = load(state_dir)
         sent = _sent(state)
@@ -1527,18 +1571,56 @@ def ring(watch_entry: dict, facts: dict, code: int, *, now: float, state_dir=Non
                   summary=facts["summary"])
     else:
         n = admit(session=watch_entry["session"], sender="doorbell", sender_kind="doorbell", program=program,
-                  reply=f'oc.sh steer "{program}"' if program else None, sid=None, verb="rings", under=None,
-                  text=facts["text"], now=now, state_dir=state_dir)
+                   reply=f'oc.sh steer "{program}"' if program else None, sid=None, verb="rings", under=None,
+                   text=facts["text"], now=now, state_dir=state_dir)
         arrived(n, conversation=watch_entry.get("target"), now=now, state_dir=state_dir)
-        hold(n, facts["summary"], now=now, state_dir=state_dir, band_reader=band_reader, wake=False)
+        if facts["kind"] == "finished":
+            with transaction(state_dir) as state:
+                item = _item(state, n)
+                item.update(clean_finish=facts["clean_finish"], completion=facts["completion"])
+                items = state["items"]
+                last = items.get(str(watch_entry.get("last_item"))) or {}
+                prior = _answered_finish(state, last, item, now) if facts["closing_only"] else None
+                if prior:
+                    note = f"repeat finish {program}; the primary already answered {TOKEN}{prior['n']} in {prior['batch']}"
+                    item.update(state="done", note=note, settled_at=now, repeat_of=prior["n"])
+                elif last and watch_entry.get("kind") == "finished":
+                    owed = (facts["facts"].get("card") or {}).get("owed") or []
+                    extra = (" · Owed: " + "; ".join(owed) if owed else "") + (
+                        " · Last words: " + " ".join(facts["last_words"].split())
+                        if facts["last_words"] and not facts["closing_only"] else "")
+                    if extra:
+                        item["stop_detail"] = extra if len(extra) <= 250 else extra[:233].rstrip() + "… (see inbox log)"
+        if prior:
+            log_event("done", state_dir=state_dir, now=now, n=n, note=note, repeat_of=prior["n"], batch=prior["batch"])
+        else:
+            hold(n, facts["summary"], now=now, state_dir=state_dir, band_reader=band_reader, wake=False)
     with transaction(state_dir) as state:
         w = state["watches"][watch_entry["key"]]
         w.update(state="rang", rang_at=now, rings=int(w.get("rings") or 0) + 1, last_item=n, kind=facts["kind"],
-                 final=facts.get("final_hash"), mark=mark, waiter=None)
+                 stop_signature=facts["signature"], repeat_of=prior and prior["n"], mark=mark, waiter=None)
     log_event("rang", state_dir=state_dir, now=now, n=n, key=watch_entry["key"], program=program,
               target=watch_entry.get("target"), kind=facts["kind"], code=code, summary=facts["summary"],
               merged=bool(folded))
-    return n, bool(folded)
+    return n, bool(folded), prior and prior["n"]
+
+
+def _answered_finish(state: dict, last: dict, item: dict, now: float) -> dict | None:
+    """Use only the last stop's receipt (or its recorded original), not any older finish for this program."""
+    completion = item["completion"]
+    if not completion or last.get("completion") != completion or last.get("program") != item["program"]:
+        return None
+    prior = state["items"].get(str(last.get("repeat_of", last["n"]))) or {}
+    if (prior.get("sender_kind") != "doorbell" or prior.get("program") != item["program"]
+            or prior.get("completion") != completion or not prior.get("settled_at") or prior["settled_at"] > now):
+        return None
+    batch = (state.get("batches") or {}).get(prior.get("batch")) or {}
+    if batch.get("state") != "answered" or prior["n"] not in (batch.get("items") or []):
+        return None
+    if prior["state"] == "noted" or (prior["state"] == "relayed" and any(
+            r.get("item") == prior["n"] and r.get("rc") == 0 for r in (batch.get("relays") or {}).values())):
+        return prior
+    return None
 
 
 def _successor(conductor_of, w: dict) -> str | None:
@@ -1554,14 +1636,14 @@ def _successor(conductor_of, w: dict) -> str | None:
 #   id=oc-inbox-agent@bell,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The inbox's one doorbell, run in its own background shell: one `oc.sh seat wait` child per open watch, re-armed here whenever a child returns still running or UNKNOWN (no item, no wake). A Conductor's stop is read again after a short grace and followed silently when its program has a newer live Conductor (a handover). A real stop becomes a held item for the next batch (ring: finished, Result ready · halt · partial · stuck · gone, with the script's facts); the bell keeps watching and exits, waking the inbox once, only when a HALT rang (the halt bar) or a ring waits with no tick running. A rang watch re-opens when its target takes new input, its stale held item superseded. Never two bells per inbox session.,
+#   comment=One background seat wait per open watch. Re-arm still running or UNKNOWN waits and follow a newer Conductor after the handover grace. Rewatch on new input. A changed stop rings even if the final words match; a verified repeat finish is logged and settled by ring without waking the inbox. Wake it only for a HALT or when items need a tick. Never two bells per inbox session.,
 # ]
 def bell(*, session: str | None = None, max_s: float = 0, state_dir=None, clock=time.time, sleep=time.sleep,
          spawn=None, conductor_of=None, mark_of=None, facts_of=None, band_reader=None, ticking=None,
          out=print) -> int:
     """Exit 0 when the inbox model has something to do (a HALT rang, or a ring waits with no tick running), when
     another bell holds the session, or when the session stood down; 2 at --max (0, the default: none). Every other
-    ring is held for the batch while the bell keeps watching. Nothing to wait on is not an exit."""
+    ring is held or logged as a settled repeat while the bell keeps watching. No watches is not an exit."""
     state = load(state_dir)
     session = _session_of(state, session)
     if not session:
@@ -1584,12 +1666,14 @@ def bell(*, session: str | None = None, max_s: float = 0, state_dir=None, clock=
 
     def one_ring(w: dict, code: int, output: str, now: float):
         facts = facts_of(w, code, output)
-        if w.get("final") and facts.get("final_hash") == w.get("final") and w.get("rings"):
-            # re-opened on input that changed nothing: the same final message, never a second ring
+        if facts["kind"] != "finished" and facts["last_words"] and facts["signature"] == w.get("stop_signature"):
+            # Keep the old re-read rule for other stops, but compare facts as well as final words.
             _update_watch(w["key"], state_dir, state="rang", mark=mark_of(w["target"]), waiter=None)
             return None
-        n, folded = ring(w, facts, code, now=now, state_dir=state_dir, band_reader=band_reader,
-                         mark=mark_of(w["target"]))
+        n, folded, repeat = ring(w, facts, code, now=now, state_dir=state_dir, band_reader=band_reader,
+                                  mark=mark_of(w["target"]))
+        if repeat:
+            return None    # logged by ring; no held item and no reason to wake the inbox model
         return n, facts, folded
 
     try:
@@ -1962,7 +2046,7 @@ def main(argv=None) -> int:
     collects.add_argument("batch")
     collects.add_argument("--max", type=float, default=TICK_MAX)
     bells = verbs.add_parser("bell", help="(background) the inbox's one doorbell: a seat wait per watched program; "
-                                          "ends only for a HALT or a ring with no tick running")
+                                          "ends only for a HALT or a held ring with no tick running")
     bells.add_argument("--max", type=float, default=0, help="seconds before it ends with nothing rung (0: never)")
     bells.add_argument("--session")
     watches_p = verbs.add_parser("watch", help="register one program or session with the inbox's bell (while it "
