@@ -91,15 +91,23 @@
       return readPage(typeof at === 'number' ? {fromSeq:at} : at === 'first' ? {fromSeq:0} : typeof at === 'object' ? at : null,
         'initial', null, {navIntent});
     }
+    function taskGeneration(event) {
+      return event.kind === 'task' && Number.isSafeInteger(event.generation) && event.generation >= 1 ? event.generation : null;
+    }
     function eventIdentity(event) {
       if (typeof event.uuid !== 'string' || !event.uuid) return null;
       const identity = [event.scope ?? binding?.scopeRef, event.uuid];
       // Native task IDs are generation local; replayed prose UUIDs are not.
-      if (event.kind === 'task' && Number.isSafeInteger(event.generation) && event.generation >= 1) identity.push(event.generation);
+      const generation = taskGeneration(event);
+      if (generation !== null) identity.push(generation);
       return JSON.stringify(identity);
     }
     function names(event) {
-      return [event.rowId, event.recordRef, ...(Array.isArray(event.aliases) ? event.aliases : [])].filter(id => typeof id === 'string' && id);
+      // The host stamps rowId with the native task UUID, which can recur in another generation.
+      // Keep that stamp on the event, but never index it as a canonical key or bare alias.
+      const sharedStamp = taskGeneration(event) !== null && typeof event.uuid === 'string' && event.uuid.startsWith('task:') ? event.uuid : null;
+      return [event.rowId, event.recordRef, ...(Array.isArray(event.aliases) ? event.aliases : [])]
+        .filter(id => typeof id === 'string' && id && id !== sharedStamp);
     }
     function itemKeys(event) {
       return [event.item?.key, event.star?.key, ...(event.calls || []).map(call => call.item?.key || call.star?.key)].filter(Boolean);
@@ -166,22 +174,24 @@
     //   id=opc-conversation@reconcileRun,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Plans row identity changes and replacements before committing the contiguous ends and their byte charges. Deferred paint retains its old charge; a replacement cannot insert an off-window row.,
+    //   comment=Plans row identities and replacements before committing contiguous ends and byte charges. A native task's reused UUID stamp is not a key or alias; its exact ref and generation-qualified identity keep resumed tasks distinct. Deferred paint stays charged; replacements cannot insert off-window rows.,
     // ]
     function reconcile(events, mode, atEpoch = epoch, {checkpoint = null, cursor = null, replacements = [], summaries = [], adoption = null, navIntent, readingAnchor, beforePublish, result, startedAt} = {}) {
       const saved = readingAnchor ?? anchorHost.capture?.();
       const planned = new Map(), stagedNames = new Map(), stagedIdentities = new Map(), fresh = new Map();
       const adopted = new Map((adoption?.matches || []).map(({row, event}) => [event.recordRef, row]));
       const rebound = new Set(), aliasesChanged = [];
-      const find = event => adopted.get(event.recordRef) || names(event).map(id => stagedNames.get(id) || lookupRow(id)).find(Boolean) ||
-        stagedIdentities.get(eventIdentity(event)) || rowsById.get(identities.get(eventIdentity(event)));
+      const find = (event, eventNames = names(event), identity = eventIdentity(event)) =>
+        adopted.get(event.recordRef) || eventNames.map(id => stagedNames.get(id) || lookupRow(id)).find(Boolean) ||
+        stagedIdentities.get(identity) || rowsById.get(identities.get(identity));
       function stage(event, only) {
-        const found = find(event);
+        const eventNames = names(event), incoming = eventIdentity(event);
+        const found = find(event, eventNames, incoming);
         if (only && !found) return;
         validate(event);
-        const key = found?.key ?? event.rowId ?? event.recordRef;
+        const key = found?.key ?? eventNames[0];
         const old = rowsById.get(key), prior = planned.get(key) || fresh.get(key) || old;
-        const identity = eventIdentity(event) || prior?.identity || null;
+        const identity = incoming || prior?.identity || null;
         const collision = stagedIdentities.get(identity) || rowsById.get(identities.get(identity));
         if (identity && collision && collision.key !== key) throw Object.assign(new Error('conflicting event identity; reload/reselect'), {code:409});
         const signature = JSON.stringify(event), same = signature === prior?.signature;
@@ -192,7 +202,7 @@
           signature, identity, seq:prior?.seq ?? position(event), time:event.time,
           from:adopted.has(event.recordRef) ? cursor : prior ? prior.from : cursor,
           page:adopted.has(event.recordRef) ? checkpoint : prior?.page || checkpoint,
-          aliases:[...new Set([...(prior?.aliases || []), ...names(event)])], items:itemKeys(event),
+          aliases:[...new Set([...(prior?.aliases || []), ...eventNames])], items:itemKeys(event),
           deferred:held ? {event, epoch:atEpoch} : null, bodyBytes:size, heldBytes:holding, size:size + holding,
           paint:!old || (signature !== old.signature && !held) || (!!old.deferred && !held)};
         if (held) {

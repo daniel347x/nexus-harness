@@ -6,12 +6,13 @@ const {createConversation, DEFAULT_LIMITS} = require('../static/conversation.js'
 const {createConversationReader} = require('../static/conversation-reader.js');
 const {SOURCES, makeScaleFixture, makeReader, makeClock, bytes} = require('./conversation-harness.cjs');
 
-function setup(source, {rows = 220, limits, anchorHost, fetch, actor, transport} = {}) {
+function setup(source, {rows = 220, limits, anchorHost, fetch, actor, transport, prepare} = {}) {
   const sample = makeScaleFixture({source, rows});
   for (const row of sample.events) {
     row.rowId = source === 'history' ? 'history_row_' + row.seq : row.uuid;
     if (source === 'history') row.aliases = [row.uuid];
   }
+  prepare?.(sample);
   const clock = makeClock();
   const server = transport || makeReader({fixtures:[sample], clock});
   const reader = createConversationReader({fetch: fetch ? (...args) => fetch(server, ...args) : server.actor('model', actor).fetch});
@@ -228,6 +229,69 @@ test('CV-148 host newest row is resident while the metadata-only cursor is still
   assert.equal(f.model.snapshot().coverage.newerKnown,false);
   assert.equal(f.model.snapshot().next,'metadata_tail');
   assert.deepEqual(f.positions(),seqs(0,5));
+});
+
+test('W1 stamped native task rows stay distinct and reachable through every host read path', async t => {
+  for (const route of ['forward and pageLater', 'Latest drain', 'Following delta', 'pageEarlier']) {
+    await t.test(route, async () => {
+      const stamp = 'task:doorbell';
+      const tasks = [98, 150].map((seq, i) => {
+        const generation = i + 1;
+        return {seq, kind:'task', scope:'main', generation, uuid:stamp, rowId:stamp,
+          recordRef:'task_record_' + generation, status:'task_notification', calls:[], thinking:[],
+          text:'Doorbell task observation in generation ' + generation, time:1731000000 + seq};
+      });
+      const f = setup('host-stored', {rows:300, prepare:sample => {
+        for (const task of tasks) sample.events[task.seq] = task;
+      }});
+      const {model} = f;
+      if (route === 'pageEarlier') {
+        await f.open('latest');
+        await model.pageEarlier();
+        await model.pageEarlier();
+      } else {
+        await f.open();
+        if (route === 'Latest drain') {
+          await model.pageLater({drain:true, mode:'latest'});
+        } else if (route === 'Following delta') {
+          await model.readPage(model.snapshot().delta, 'delta');
+          await model.readPage(model.snapshot().delta, 'delta');
+        } else {
+          await model.readPage(model.snapshot().next, 'forward');
+          await model.pageLater();
+        }
+      }
+      const {coverage, dropped, status, lastError, order} = model.snapshot();
+      const residentTasks = order.map(key => model.lookupRow(key)).filter(row => row.event.kind === 'task');
+      const stalled = f.patches.some(patch => patch.phase === 'stalled');
+      assert.deepEqual({lo:coverage.lo, hi:coverage.hi, tasks:residentTasks.map(row => [row.seq, row.event.seq, row.event.text])},
+        {lo:0, hi:299, tasks:tasks.map(task => [task.seq, task.seq, task.text])},
+        `host run: stalled=${stalled}, dropped=${dropped}, newerKnown=${coverage.newerKnown}, status=${status}`);
+      assert.deepEqual(f.positions(), seqs(0, 299));
+      assert.deepEqual(coverage, {lo:0, hi:299, atStart:true, atEnd:true, earlierKnown:false, newerKnown:false});
+      assert.equal(dropped, false);
+      assert.equal(stalled, false);
+      assert.equal(lastError, null);
+      assert.equal(model.lookupRow(stamp), undefined, 'the shared wire stamp does not address either task');
+      for (const [i, task] of tasks.entries()) {
+        const row = residentTasks[i];
+        assert.equal(model.lookupRow(task.recordRef), row);
+        assert.equal(row.event.rowId, stamp, 'the event keeps its wire facts');
+        const text = 'Updated ' + task.text;
+        const recordRef = task.recordRef + '_rekeyed', alias = task.recordRef + '_alias';
+        model.reconcile([], 'delta', undefined, {replacements:[{...task, text, recordRef, aliases:[alias, stamp]}]});
+        assert.equal(model.lookupRow(task.recordRef), row);
+        assert.equal(model.lookupRow(recordRef), row);
+        assert.equal(model.lookupRow(alias), row);
+        assert.equal(row.event.text, text);
+        assert.equal(model.lookupRow(stamp), undefined, 'an alias cannot reintroduce the shared wire stamp');
+      }
+      assert.throws(() => model.reconcile([{...tasks[1], recordRef:tasks[0].recordRef}], 'delta'),
+        {code:409, message:'conflicting event identity; reload/reselect'});
+      assert.deepEqual(f.positions(), seqs(0, 299));
+      assert.deepEqual(residentTasks.map(row => row.event.text), tasks.map(task => 'Updated ' + task.text));
+    });
+  }
 });
 
 test('desktop ownership: old paging, reconcile, placement and trim bodies and test source rewrites are unreachable', () => {

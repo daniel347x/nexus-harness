@@ -299,6 +299,28 @@ test('resumed task IDs append across pages and still deduplicate re-keyed update
   assert.match(row.node.textContent,/updated notification/);
   assert.equal(f.api.state.dropped,false);
 });
+test('W1 desktop Load later keeps both server-stamped doorbell notifications at their own positions',async()=>{
+  const stamped=(n,text)=>({...event(n,text),seq:n,rowId:'uuid'+n});
+  const task=(n,generation,text)=>({...stamped(n,text),uuid:'task:doorbell',rowId:'task:doorbell',kind:'task',scope:'main',generation});
+  const older=task(0,1,'old doorbell'),newer=task(2,2,'new doorbell');
+  const f=fixture(url=>{
+    if(!url.startsWith('/api/claude/events'))return;
+    return new URLSearchParams(url.split('?')[1]).get('cursor')==='later'
+      ? page([newer,stamped(3,'Manager recovered and programs resumed')],{rowsAhead:false})
+      : page([older,stamped(1,'before resume')],{hasMore:true,nextCursor:'later',rowsAhead:true});
+  });
+  await f.api.browse(host);
+  const oldRow=Array.from(f.api.state.rows.values()).find(row=>row.seq===0);
+  await f.api.loadNewer();
+  const rows=Array.from(f.api.state.order,k=>f.api.state.rows.get(k));
+  assert.deepEqual(rows.map(row=>row.seq),[0,1,2,3], 'the second notification must not consume the position of the first');
+  assert.equal(rows[0],oldRow);
+  assert.match(rows[0].node.textContent,/old doorbell/);
+  assert.match(rows[2].node.textContent,/new doorbell/);
+  assert.match(f.el('history-events').textContent,/Manager recovered and programs resumed/);
+  assert.equal(f.api.state.dropped,false);
+  assert.equal(f.api.conversationSnapshot().coverage.newerKnown,false);
+});
 test('replayed prose UUIDs still deduplicate across process generations',async()=>{
   const f=fixture(()=>page([{...event(0,'original prose'),seq:0,generation:1}]));await f.api.browse(host);
   const row=f.api.state.rows.get('r0');
