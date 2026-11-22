@@ -49,8 +49,8 @@ if [ "$_OC_NAME" = "peek" ] && (
   _OC_FAST_PEEK=1
 fi
 
-# These readers use only stdlib/local modules and do not need Workflowy credentials or the fastmcp probe.
-if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = "search" ] || [ "$_OC_NAME" = "usage_db" ] || [ "$_OC_NAME" = "allocator" ] || [ "$_OC_FAST_PEEK" -eq 1 ]; then
+# These commands use only stdlib/local modules and do not need Workflowy credentials or the fastmcp probe.
+if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = "search" ] || [ "$_OC_NAME" = "usage_db" ] || [ "$_OC_NAME" = "allocator" ] || [ "$_OC_NAME" = "prose_probe" ] || [ "$_OC_FAST_PEEK" -eq 1 ]; then
   _OC_FAST_PY="${OC_PY:-python3}"
   if [ "$_OC_NAME" = "allocator" ] && [ -z "${OC_PY:-}" ] && [ -x "$HOME/.local/share/opencode-companion/allocator-venv/bin/python" ]; then
     _OC_FAST_PY="$HOME/.local/share/opencode-companion/allocator-venv/bin/python"

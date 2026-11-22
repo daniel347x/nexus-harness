@@ -34,6 +34,7 @@ and sender kind `allocator`; calls without `--allocator` keep their existing lab
   `wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh"`
   (`--check` checks the candidate config only). What it does: `docs/server-lifecycle.md`.
 - **Upgrade OpenCode:** `scripts/oc_upgrade.sh --check`, then without `--check` (`--rollback` undoes the last one).
+  Afterward, run `bash scripts/oc.sh prose_probe` to check the GPT writing rule and reminder on the wire without a login.
 - **Strands:** a config reload or an OpenCode restart ends background shells (a Conductor's `oc_seat wait`, a test
   run) without waking their idle owners. `bash scripts/oc.sh strands` lists them (read-only); `--wake` notifies each
   owner once; `restart_oc_server.sh` sweeps after every reload and restart, and `--install` adds the every-2-minute
