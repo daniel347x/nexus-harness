@@ -682,9 +682,9 @@
   //   id=opc-pane@mountDraftRow,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The chip row above a page's text box: one colour chip per draft (its first words, a pulse while it refines, ✨ refined, → sending, ✓ sent, ! stopped), the active chip lit, then ＋. Each draft has separate pick and one-tap ✕ buttons, reused by id so a repaint never moves one under a finger. A 480 ms still press or a right-click opens the choice button's menu below the whole chip row, including the phone's target chip. The opening press cannot activate a menu item on lift. Both delete controls use the page's same callback; a Send awaiting its receipt keeps its existing disabled Delete.,
+  //   comment=The chip row above a page's text box: one colour chip per draft (its first words, a pulse while it refines, ✨ refined, → sending, ✓ sent, ! stopped), the active chip lit, then ＋. Each draft has separate pick and one-tap ✕ buttons, reused by id so a repaint never moves one under a finger. The phone also has labelled Delete draft and Restore deleted draft buttons outside the sideways scroller. Delete names the current draft, not the last chip scrolled into view. A 480 ms still press or a right-click opens the chip menu below the whole strip; its opening press cannot activate an item on lift. All deletes use the same page callback and stay disabled on a Send awaiting its receipt.,
   // ]
-  function mount(row, store, { pick, add, act, menuAfter = row, doc = row.ownerDocument }) {
+  function mount(row, store, { pick, add, act, menuAfter = row, activeActions = false, doc = row.ownerDocument }) {
     const chips = new Map();
     let menu = null, openingPress = false;
     const plus = doc.createElement('button');
@@ -693,8 +693,23 @@
     plus.setAttribute('aria-label', 'New draft');
     plus.addEventListener('click', () => { closeMenu(); add(); });
     row.append(plus);
+    let activeDelete, restore;
+    if (activeActions) {
+      const bar = doc.createElement('div'); bar.className = 'dr-actions';
+      activeDelete = doc.createElement('button'); activeDelete.type = 'button';
+      activeDelete.className = 'dr-active-delete'; activeDelete.textContent = 'Delete draft';
+      activeDelete.addEventListener('click', event => { if (!fromOpeningPress(event)) deleteDraft(store.activeId()); });
+      restore = doc.createElement('button'); restore.type = 'button';
+      restore.className = 'dr-restore'; restore.textContent = 'Restore deleted draft';
+      restore.addEventListener('click', event => {
+        if (!fromOpeningPress(event)) { closeMenu(); act('restore', store.activeId()); }
+      });
+      bar.append(activeDelete, restore);
+      menuAfter.after(bar);
+    }
 
     function closeMenu() { if (menu) { menu.remove(); menu = null; } }
+    function fromOpeningPress(event) { return openingPress && (event.detail > 0 || event.pointerType === 'touch'); }
     function canDelete(id) {
       const mark = store.live(id)?.mark;
       return mark !== 'sending' && mark !== 'sent';
@@ -719,7 +734,7 @@
           event.stopPropagation();
           // On the phone the new menu can move under the finger when the composer grows.
           // The click from that hold belongs to the chip, not to the item now under it.
-          if (openingPress && (event.detail > 0 || event.pointerType === 'touch')) return;
+          if (fromOpeningPress(event)) return;
           fn();
         }); menu.append(b); return b;
       };
@@ -803,7 +818,14 @@
       }
       plus.disabled = !store.canAdd();
       plus.title = plus.disabled ? 'All ' + MAX + ' draft colours are in use: send or delete a draft first' : ADD_TIP;
-      const lit = chips.get(store.activeId())?.pill;
+      const active = store.activeId();
+      if (activeDelete) {
+        activeDelete.disabled = !store.get(active) || !canDelete(active);
+        activeDelete.title = activeDelete.disabled ? 'Send awaiting its receipt' : 'Delete the active ' + store.nameOf(active) + ' draft';
+        activeDelete.style.setProperty('--dr', store.colorOf(active));
+        restore.hidden = !store.deleted();
+      }
+      const lit = chips.get(active)?.pill;
       if (lit && typeof lit.scrollIntoView === 'function' && row.scrollWidth > row.clientWidth) {
         const a = lit.offsetLeft, b = a + lit.offsetWidth;
         if (a < row.scrollLeft || b > row.scrollLeft + row.clientWidth) row.scrollLeft = Math.max(0, a - 24);

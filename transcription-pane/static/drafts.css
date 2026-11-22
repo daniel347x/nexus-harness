@@ -29,6 +29,12 @@
 .dr-delete:not(:disabled):hover { background: #fff2; }
 .dr-delete:disabled { opacity: .45; cursor: default; }
 .dr-delete:focus-visible { outline: 2px solid #91baff; outline-offset: -3px; }
+/* The phone's active draft actions are not inside the sideways scroller. */
+.dr-actions { display: flex; align-items: center; flex: none; flex-wrap: wrap; gap: 6px; }
+.dr-actions button { min-height: 44px; padding: 0 12px; border: 1px solid #59667d; border-radius: 8px; background: #252c3b;
+  font: inherit; font-size: 13px; font-weight: 600; color: #eef2f8; }
+.dr-actions .dr-active-delete { border-color: var(--dr, #59667d); }
+.dr-actions button[hidden] { display: none; }
 .dr-add { min-width: 40px; justify-content: center; border: 1px dashed #5b6475; background: transparent; color: #c9d1dd; font-size: 17px; }
 .dr-add:disabled { opacity: .4; cursor: not-allowed; }
 .dr-chip:focus-visible, .dr-add:focus-visible { outline: 2px solid #91baff; outline-offset: 2px; }
