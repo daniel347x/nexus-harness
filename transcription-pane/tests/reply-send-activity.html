@@ -212,6 +212,26 @@
       check(name+' · deleting the active chip clears the box without selecting another draft',!store.get(main)&&box.value===''&&!!store.get(restored),e.snapshot());
       rightClick(e,restored);draftMenuItem(e,'Restore deleted draft')?.click();
       check(name+' · the visible delete uses the same restore slot',store.active()?.text==='Main draft stays in the box');
+      const activeDelete=d.querySelector('.dr-active-delete'), activeRestore=d.querySelector('.dr-restore');
+      if(e.isPhone){
+        const crowd=Array.from({length:8},(_,i)=>store.stage('A long draft in a crowded strip number '+(i+1)));
+        const end=crowd.at(-1), alt='Waiting Refine result on the active draft';
+        store.setAlt(end.id,alt,'refined');
+        draftChip(e,end.id).click();
+        row.scrollLeft=0; // Simulate reading the left end of the strip again, with a different draft still active.
+        check(name+' · labelled Delete stays outside the scroller when the active chip is offscreen',
+          activeDelete?.checkVisibility()&&!row.contains(activeDelete)&&
+          del(end.id)?.getBoundingClientRect().left>row.getBoundingClientRect().right&&activeRestore?.hidden);
+        store.mark(end.id,'sending');
+        check(name+' · the phone action follows the current draft receipt',activeDelete?.disabled===true);
+        store.mark(end.id,'failed');
+        await tap(activeDelete);
+        check(name+' · the phone action deletes the active draft, not the chips in view',
+          !store.get(end.id)&&box.value===''&&crowd.slice(0,-1).every(draft=>!!store.get(draft.id)));
+        await tap(activeRestore);
+        check(name+' · the phone action restores words and a parked result without opening a menu',
+          box.value===end.text&&store.active()?.alt?.text===alt&&activeRestore?.hidden&&!d.querySelector('.dr-menu'));
+      }else check(name+' · the desktop still has only the chip controls',!activeDelete&&!activeRestore);
     }
     if(!trusted){
     // Each case starts from a fresh real page. The open twin has its ordinary Send already under way before opening Reply.

@@ -2095,8 +2095,10 @@ A row of colour chips above the text box, one per draft, each showing its first 
 `drafts.css`, mounted by `app.js` `wire()` and `m.js` `phoneStart()`). A tap puts that draft in the box; Refine, After
 ---, RA&S and Send act on the draft in the box as before. **＋** opens the empty draft (the first free of 24 fixed
 colours, yellow first); an empty draft that is left vanishes, so at most one empty draft exists, and only while it is in
-the box. Click or tap a chip's **✕** to delete it without opening it or confirming. A draft awaiting a Send receipt
-still cannot be deleted. Press and hold (or right-click) the label for its menu: preview, **↶ Undo Refine** /
+the box. Click or tap a chip's **✕** to delete it without opening it or confirming. On `/m`, **Delete draft** below
+the chip strip deletes the active draft even when its chip is scrolled out of sight; **Restore deleted draft** appears
+beside it when there is a draft to recover. Neither needs a hold. A draft awaiting a Send receipt still cannot be
+deleted. Press and hold (or right-click) the label for its menu: preview, **↶ Undo Refine** /
 **✨ Use Refine result**, **Copy text**, **Delete draft** and **Restore deleted draft** (the last deleted draft with
 words, including its original or waiting Refine result). The active chip is lit and the box wears its colour as a ring; a Send on its way shows on
 the box apart from it (a band inside its bottom edge, see *Phone Manager page*), never on the ring.

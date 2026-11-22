@@ -257,7 +257,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       } else if (kind === 'delete') {
         jobs.get(id)?.controller.abort();
         drafts.remove(id, { release: words => handOriginals(words) }); showActiveDraft();
-        notice(drafts.deleted() ? 'Draft deleted. Hold a draft chip → Restore deleted draft recovers the last deleted draft with words.' : 'Draft deleted.');
+        notice(drafts.deleted() ? 'Draft deleted. Restore deleted draft above the box recovers the last deleted draft with words.' : 'Draft deleted.');
       } else if (kind === 'restore') { drafts.restoreDeleted(); showActiveDraft(); notice('Deleted draft restored.'); }
     } catch (e) { notice('Draft not changed: '+e.message,true); }
   }
@@ -6022,8 +6022,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     for (const action of ['paste','refine','refine-break','refine-send','ras-refine','ras-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds','stars-open','stars','starred','notes','older-move'])
       $(action).addEventListener('pointerdown',keepKeyboard);
     $('messages').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.m-star, .m-read, .m-reply')) keepKeyboard(event); });
-    // A draft chip, ＋ and a chip's menu: switching drafts with the keyboard up keeps it up, on the same box.
-    $('composer').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.dr-row, .dr-menu')) keepKeyboard(event); });
+    // Draft controls keep the keyboard up, on the same box.
+    $('composer').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.dr-row, .dr-menu, .dr-actions')) keepKeyboard(event); });
     // After --- follows the selection through the events the box and the document already fire; no polling.
     for (const kind of ['input','select','focus','blur']) box.addEventListener(kind,markBreakButton);
     document.addEventListener('selectionchange',markBreakButton);
@@ -6033,7 +6033,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat with the one composer under every view. Restores drafts and pending controls, and mounts the draft menu below the full chip row so opening it does not squeeze the strip. Wires Refine and Send (including live thinking warnings), item stars and notes, Reply, the conversation reader, the Rounds and notes pills, message gestures, the Manager and model controls, navigation, keyboard and thumb strip. Strip diagnostics start before the input handlers. Only the actual Programs frame may open a read-only session; Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat with the one composer under every view. Restores drafts and pending controls, then mounts the draft menu and the labelled active Delete and Restore buttons outside the sideways chip strip. Wires Refine and Send (including live thinking warnings), item stars and notes, Reply, the conversation reader, the Rounds and notes pills, message gestures, the Manager and model controls, navigation, keyboard and thumb strip. Strip diagnostics start before the input handlers. Only the actual Programs frame may open a read-only session; Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -6056,7 +6056,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       try {
         const d=drafts.load($('draft').value); shownDraft=d.id;
         if ($('draft').value !== d.text) $('draft').value=d.text;
-        opcDrafts.mount($('drafts'),drafts,{pick:switchDraft,add:()=>switchDraft(null),act:(kind,id)=>void draftAction(kind,id),menuAfter:$('chips-row') || $('drafts')});
+        opcDrafts.mount($('drafts'),drafts,{pick:switchDraft,add:()=>switchDraft(null),act:(kind,id)=>void draftAction(kind,id),
+          menuAfter:$('chips-row') || $('drafts'),activeActions:true});
         drafts.onChange(what=>{ if (what === 'sync' && drafts.activeId() !== shownDraft) showActiveDraft(); else paintDraftBox(); });
         drafts.onChange(renderOlder);
         window.addEventListener('storage',event=>drafts?.sync(event));
