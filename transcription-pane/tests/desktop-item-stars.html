@@ -5,7 +5,7 @@
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try{
-    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
     const [html, inspector, reading, historyHTML, conversationReader, model, viewer, historyCSS, marksJs, stars]=await Promise.all(['index.html', 'tool-inspector.js', 'tool-reading.js', 'sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'sessions.css', 'marks.js', 'item-stars.js'].map(read));
     const historyJS=model+'\n'+viewer;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);

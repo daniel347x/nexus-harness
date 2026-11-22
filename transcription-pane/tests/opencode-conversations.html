@@ -8,7 +8,7 @@
 (async()=>{
   const results=[],timings={},check=(name,ok)=>{results.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try{
-    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
     const [html, conversationReader, conversation, viewer, css, md]=await Promise.all(['sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'sessions.css', 'message-markdown.js'].map(read));
     const js=conversation+'\n'+viewer;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
