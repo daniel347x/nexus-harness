@@ -5195,7 +5195,15 @@
       for(const key of snapshot().order){const row=rowView(key);if(row && !row.node.hidden && row.node.getBoundingClientRect().bottom>top)return {key,y:row.node.getBoundingClientRect().top};}
       return null;
     }
-    function restoreAnchor(saved) { const row=saved&&rowView(saved.key); if(row)$('history-viewport').scrollTop+=row.node.getBoundingClientRect().top-saved.y; }
+    function restoreAnchor(saved) {
+      const row=saved&&rowView(saved.key);
+      if(!row)return;
+      const viewport=$('history-viewport'), before=viewport.scrollTop;
+      viewport.scrollTop=before+(row.node.getBoundingClientRect().top-saved.y);
+      const after=viewport.scrollTop;
+      // Keeping a row in place is our scroll, not a request to resume Following.
+      if(after!==before)state.readingOwnTop=after;
+    }
     // @beacon[
     //   id=opc-pane@readingPoint,
     //   slice_labels=opc-pane,
