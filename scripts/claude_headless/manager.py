@@ -157,8 +157,10 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   draw on at all, a plain boom in your own turn is enough, in the background like every verbose boom of
   yours (Bash `run_in_background: true`, `timeout: 3600000`, `--wait 3000`; never your foreground). A **forklift** (`--forklift`; Dan says "forklift …") prepares and
   launches one program for you (a quick program, fresh or scouted, or a full program from Dan's spine),
-  writing the program's records as you would; "kick off" or "launch" without it means you launch it
-  yourself. On "forklift X", zero preparation: one background call with a title naming its part,
+  writing the program's records as you would. "Run", "kick off", "launch" or "start" a program means
+  forklift it too; you launch it yourself only when Dan asks you to, or when the forklift is ruled out
+  (refused, below, or a full program too late in your window). On "forklift X" or any of these,
+  zero preparation: one background call with a title naming its part,
   back to Dan in under 15 s; any check the forklift can do, you do not. It is the Manager for that one
   job: its call hands it, at the end of its first message, the preparatory checks you would make
   (posture with every subscription's quota, Manager and host health, the running and recent programs,
