@@ -103,6 +103,13 @@ say({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': reply,
 ACCOUNT = {'label': 'work', 'config_dir': '/home/someone/.claude-work', 'identity': 'x', 'epoch': 3}
 FIXTURE_TOKEN = 'fixture-' + 'writer-grant'
 FIXTURE_EMAIL = 'fixture@example.invalid'
+SEALED_PRINT_ARGS = [
+    '-p', '--model', 'claude-opus-5-5', '--effort', 'medium', '--system-prompt', 'SYSTEM PROMPT',
+    '--input-format', 'text', '--output-format', 'stream-json', '--verbose',
+    '--no-session-persistence', '--safe-mode', '--setting-sources', '', '--settings', '{"disableAllHooks":true}',
+    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', '', '--disable-slash-commands',
+    '--no-chrome', '--permission-mode', 'dontAsk', '--permission-prompts', 'none',
+]
 
 
 def enroll_fixture(root, label, *, annual):
@@ -140,6 +147,10 @@ class Writer(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix='note-writer-'))
         self.addCleanup(shutil.rmtree, self.root, True)
+        # The writer captures enrollment in the parent, not from the fake CLI's environment.
+        home = patch.dict(os.environ, HOME=str(self.root))
+        home.start()
+        self.addCleanup(home.stop)
         self.cli = self.root / 'claude'
         self.cli.write_text('#!' + sys.executable + '\n' + FAKE, encoding='utf-8')
         self.cli.chmod(0o755)
@@ -170,18 +181,8 @@ class Writer(unittest.TestCase):
     def test_the_sealed_argument_vector_the_selected_login_and_the_reply(self):
         reply = self.run_writer(user='Ünïcode subject ' + 'x' * 200000)
         facts = self.facts()
-        argv = facts['argv'][1:]
-        self.assertEqual(argv[:8], ['-p', '--model', 'claude-opus-5-5', '--effort', 'medium', '--system-prompt', 'SYSTEM PROMPT',
-                                    '--input-format'])
-        for flag in ('--no-session-persistence', '--safe-mode', '--strict-mcp-config', '--disable-slash-commands', '--no-chrome', '--verbose'):
-            self.assertIn(flag, argv)
-        pair = lambda flag: argv[argv.index(flag) + 1]  # noqa: E731
-        self.assertEqual((pair('--setting-sources'), pair('--tools'), pair('--mcp-config'), pair('--output-format')),
-                         ('', '', '{"mcpServers":{}}', 'stream-json'))
-        self.assertEqual((pair('--permission-mode'), pair('--permission-prompts'), pair('--settings')),
-                         ('dontAsk', 'none', '{"disableAllHooks":true}'))
-        self.assertNotIn('--resume', argv)
-        self.assertNotIn('--session-id', argv)
+        self.assertEqual(facts['argv'], [str(self.cli), *SEALED_PRINT_ARGS])
+        self.assertFalse(self.record.with_suffix('.json.auth').exists(), 'the unregistered login goes straight to print')
         self.assertEqual(facts['stdin'], 'Ünïcode subject ' + 'x' * 200000, 'the prompt goes whole on stdin, never argv')
         self.assertEqual(facts['cwd'], str(self.root / 'scratch'))
         env = facts['env']
@@ -474,6 +475,9 @@ class RouteThroughWriter(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix='note-writer-route-'))
         self.addCleanup(shutil.rmtree, self.root, True)
+        home = patch.dict(os.environ, HOME=str(self.root))
+        home.start()
+        self.addCleanup(home.stop)
         self.cli = self.root / 'claude'
         self.cli.write_text('#!' + sys.executable + '\n' + FAKE, encoding='utf-8')
         self.cli.chmod(0o755)
@@ -518,16 +522,24 @@ class RouteThroughWriter(unittest.TestCase):
         return {'schemaVersion': 1, 'system': 'S', 'user': 'U', 'model': 'claude-opus-5-5', 'effort': 'medium', **extra}
 
     def test_the_literal_none_witness_answers_the_note_text_exactly(self):
+        self.addCleanup(enroll_fixture(self.root, 'work', annual=False))
         httpd = self.serve('ok')
         self.assertIs(httpd.note_writer.func, note_writer.write, 'the route is served by the actual writer')
         user = 'The subject: one message.'
-        status, reply = self.post(httpd, self.good(user=user))
+        status, reply = self.post(httpd, self.good(system='SYSTEM PROMPT', user=user))
         self.assertEqual(status, 200)
         expected = '<<<NOTE-BLOCK>>>\nFirst topic.\n<<<NOTE-BLOCK>>>\nSecond topic, from %d characters.' % len(user)
         self.assertEqual(reply['text'], expected)
         self.assertEqual(reply['route'], {'apiKeySource': 'none', 'tools': 0, 'mcpServers': 0})
         self.assertEqual((reply['account'], reply['durationMs'], reply['usage']['output_tokens']), ('work', 1234, 20))
-        self.assertEqual((self.selects, self.gates), (1, [True]), 'the real call captured one account under the held gate')
+        status_record = json.loads(self.record.with_suffix('.json.auth').read_text())
+        print_record = json.loads(self.record.read_text())
+        self.assertEqual(status_record, {'annual': False, 'stored': True, 'config': ACCOUNT['config_dir']})
+        self.assertEqual(print_record['argv'], [str(self.cli), '--debug-to-stderr', *SEALED_PRINT_ARGS])
+        self.assertEqual(print_record['env']['CLAUDE_CONFIG_DIR'], status_record['config'])
+        self.assertTrue(print_record['stored'])
+        self.assertEqual((self.selects, self.gates), (1, [True, True]),
+                         'one account capture, a shared gate for each of the status and print spawns')
         self.assertNotIn('status', reply)
 
     def test_missing_or_null_witnesses_are_refused_with_no_output_text(self):
