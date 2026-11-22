@@ -627,7 +627,8 @@ class Waits:
 
 
 def stop_output(sid, final, pin=None):
-    return f"✅ {sid} idle · conductor · 3 turn(s)\n{RULE}\n{final}\n" + (f"📌 {pin}\n" if pin else "")
+    return (f"✅ {sid} idle · conductor · 3 turn(s) · outcome succeeded\n{RULE}\n{final}\n"
+            + (f"📌 {pin}\n" if pin else ""))
 
 
 def facts(**kw):
@@ -679,6 +680,113 @@ def test_a_quick_finish_is_one_held_item_finished_result_ready_and_no_model_wake
     assert any("held for the batch" in p for p in printed) and not any("Re-arm" in p for p in printed)
     text = inbox.compose_batch("B0001", inbox.waiting(state), title="Inbox-001", now=T0 + 5 * MIN)
     assert "B0001.1 · doorbell · [ap:PROGQ1] · 📥1" in text and "finished, Result ready: [ap:RESQ01]" in text
+    assert "`(noted)` if no reply is needed; a reply wakes the Conductor." in text.splitlines()[2]
+
+
+def test_a_finish_hint_is_not_given_to_an_ordinary_program_message_with_the_same_summary():
+    finish = {"n": 1, "at": T0, "summary": "[ap:PROGQ1] finished, Result ready: [ap:RESQ01]", "clean_finish": True}
+    text = inbox.compose_batch("B0001", [{**finish, "sender_kind": "doorbell"},
+                                         {**finish, "n": 2, "sender_kind": "conductor"}], title="Inbox-001", now=T0)
+    assert "a reply wakes the Conductor" in text.splitlines()[2]
+    assert "a reply wakes the Conductor" not in text.splitlines()[3]
+
+
+def test_finish_annotations_do_not_make_a_batch_too_long_to_send(monkeypatch):
+    import oc_steer
+
+    finish = {"n": 1, "at": T0, "sender_kind": "doorbell", "summary": "[ap:PROGQ1] finished, Result ready: [ap:RESQ01]"}
+    base = inbox.compose_batch("B0001", [finish], title="Inbox-001", now=T0)
+    monkeypatch.setattr(oc_steer, "INBOX_CAP", len(base))
+    with_details = {**finish, "clean_finish": True, "stop_detail": " · Last words: The program remains closed."}
+    assert inbox.compose_batch("B0001", [with_details], title="Inbox-001", now=T0) == base
+
+
+def quick_finish(*, result="[ap:RESQ01]", note="## Result\nPushed commit a012bc3.", owed=(), since=None):
+    root = f'```yaml\npolicy:\n  profile: quick\nquick_state:\n  state: done\n  result: "{result}"\n```\n'
+    card = {"result": {"at": T0, "state": "done", "text": "Pushed commit a012bc3."}, "owed": {"items": list(owed)}}
+    return inbox.program_facts("[ap:PROGQ1]", since=since,
+                               read_note=lambda p: note if p == result else root,
+                               read_card=lambda _: card)
+
+
+@pytest.mark.parametrize("answer,ack", [
+    ("B0001.1 (noted)", "Acknowledged via the Manager channel. No further work is pending."),
+    ("B0001.1 → [ap:PROGQ1]: Relayed to Dan.", "Acknowledged to Manager Session 318. The program remains closed."),
+])
+def test_an_answered_quick_result_with_only_closing_words_rings_but_does_not_arm_a_tick(tmp_path, answer, ack):
+    covering(tmp_path)
+    watched(tmp_path)
+    pin = "result [ap:RESQ01] · quick_state done · program [ap:PROGQ1]"
+    ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, "New result: [ap:RESQ01].", pin))]}),
+              program_facts=lambda: quick_finish(owed=["Dan: reload the App."]))
+    primary, relays = Primary(("answered", answer)), Relays()
+    assert run_tick(tmp_path, primary, relays)[0] == 0
+    assert [call["text"] for call in relays.calls] == (["Relayed to Dan."] if "→" in answer else [])
+    for n in (2, 3):
+        code, printed = ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, ack, pin))]}),
+                                  program_facts=lambda: quick_finish(owed=["Dan: reload the App."], since=T0 + MIN),
+                                  marks=[f"m{n}"], t0=T0 + (20 + n) * MIN)
+        assert code == 2 and not any("No tick runs" in line or "held for the batch" in line for line in printed)
+        state = inbox.load(tmp_path)
+        item = state["items"][str(n)]
+        assert (item["state"], item["repeat_of"]) == ("done", 1)
+        assert not inbox.waiting(state) and state["watches"][COND]["last_item"] == n
+        assert ack in item["text"] and "its card's Result predates this run" in item["text"]
+        assert f"settled, no reply · repeat finish [ap:PROGQ1]; the primary already answered 📥1 in B0001" in \
+            inbox.render_log(inbox.read_log(tmp_path))
+    assert run_tick(tmp_path, primary, relays)[1] == "Nothing waits: no batch sent."
+    assert len(primary.sent) == 1
+    finding = inbox.finding("new HALT", "Asks whether to deploy", program="[ap:PROGQ1]", state_dir=tmp_path,
+                            now=T0 + 25 * MIN, band_reader=cold)
+    assert finding["held"] and finding["n"] == 4
+
+
+@pytest.mark.parametrize("case", [
+    "held", "in flight", "failed relay", "new handle", "edited result", "new owed", "partial", "halt",
+    "no result", "new words", "divider in reply", "needs attention", "unconfirmed output",
+])
+def test_a_repeat_without_proof_or_with_new_stop_information_still_batches(tmp_path, case):
+    covering(tmp_path)
+    watched(tmp_path)
+    final = "Acknowledged. The program remains closed."
+    pin = "result [ap:RESQ01] · quick_state done · program [ap:PROGQ1]"
+    ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, final, pin))]}), program_facts=quick_finish)
+    answer = {"held": "B0001 (hold)", "failed relay": "B0001.1 → [ap:PROGQ1]: Relayed to Dan."}
+    primary = Primary(*([] if case == "in flight" else [("answered", answer.get(case, "B0001.1 (noted)"))]))
+    run_tick(tmp_path, primary, Relays(rc=1 if case == "failed relay" else 0))
+    newest, exit_code = quick_finish(since=T0 + MIN), 0
+    if case == "new handle":
+        newest = quick_finish(result="[ap:RESQ02]")
+        pin = pin.replace("RESQ01", "RESQ02")
+    elif case == "edited result":
+        newest = quick_finish(note="## Result\nAlso pushed commit b012cd4.")
+    elif case == "new owed":
+        newest = quick_finish(owed=["Dan: decide whether to run the test."])
+    elif case == "partial":
+        newest = quick_finish(note="## PARTIAL\nUnable to finish.")
+    elif case == "halt":
+        newest = facts(state="halted", question="May I deploy?")
+    elif case == "no result":
+        newest = facts(state="done")
+    elif case == "new words":
+        final += " Dan, may I deploy b012cd4?"
+    elif case == "divider in reply":
+        final = "Dan, may I deploy b012cd4?\n" + RULE + "\n" + final
+    elif case == "needs attention":
+        exit_code = 4
+    elif case == "unconfirmed output":
+        pin = None
+    ring_bell(tmp_path, Waits(**{COND: [(exit_code, stop_output(COND, final, pin))]}),
+              program_facts=lambda: newest, marks=["m2"], t0=T0 + 22 * MIN)
+    (item,) = inbox.waiting(inbox.load(tmp_path))
+    assert item["n"] == 2 and item["state"] == "held" and "repeat_of" not in item
+    batch = inbox.compose_batch("B0002", [item], title="Inbox-001", now=T0)
+    if case in ("new words", "divider in reply"):
+        assert "Dan, may I deploy b012cd4?" in batch
+    if case == "new owed":
+        assert "Owed: Dan: decide whether to run the test." in batch
+    if case in ("partial", "halt", "no result", "needs attention"):
+        assert "a reply wakes the Conductor" not in batch
 
 
 def test_a_full_finish_reads_its_card_and_no_tick_running_wakes_the_inbox_once_to_arm_one(tmp_path):

@@ -1007,8 +1007,10 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   `status [--json]` (covering · starting · overdue · stopped, exit 0 · 3 · 4 · 5; `oc.sh managers` prints it as
   `Inbox:`), `beat`, `stop --session ID`. State and history live in
   `~/.local/state/opencode-companion/inbox-agent/` (`state.json`, `log.jsonl`).
-- **Routing:** while it covers or is starting, a program's bare `oc.sh steer --manager` and the Seat allocator's
-  notices reach it, tagged `📥N`; `oc.sh managers` names it on `Programs ask:`. It reads overdue when an item waits 20
+- **Routing:** while it covers or is starting, a non-Manager's bare `oc.sh steer --manager` or `--manager NNN` naming
+  the current primary reaches it, tagged `📥N`, as do the Seat allocator's usual notices. Explicit conversation IDs,
+  Manager-to-Manager steers and the inbox and allocator's own routes are unchanged. `oc.sh managers` names it on
+  `Programs ask:`. It reads overdue when an item waits 20
   minutes for its disposition, when a due batch is not out 10 minutes after its time, or when its session is gone;
   then every message goes straight to the current primary. While it covers, a primary's own messages
   to programs say `reply with oc.sh steer --manager`, so replies are batched too.
@@ -1020,7 +1022,8 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   primary's turn is closed (urgent: at once), 15 minutes after the window opened (an hour while `oc.sh posture` reads
   Claude hot). The primary answers in its own chat, one line per item: `B0007.N → [ap:TARGET]: …`, with
   `(rules, under [ap:X])` or `(Dan rules)` after the handle for a ruling, `B0007.N (noted)`, or `B0007 (hold)`. The
-  tick reads that reply from the primary's conversation and sends each line verbatim under the primary's own label,
+  finish notice points to `(noted)` to settle it without waking the Conductor. The tick reads the reply from the
+  primary's conversation and sends each reply line verbatim under the primary's own label,
   naming the inbox in the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)`. Only those lines are sent;
   a reply without one is asked about once, never guessed; unanswered items ride the next batch. Use the program
   root or the standing agent's current page. A current allocator notice includes its reply page; a steer to
@@ -1030,13 +1033,16 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   `watch (SESSION | "[ap:PROG]") [--program "[ap:P]"]` (exit 3 when it does not cover: arm your own), `unwatch`,
   `watches [--json]`. Its one `bell`, run in its background shell with no time limit, keeps a `seat wait` on each
   watched Conductor, re-arms a wait still running or UNKNOWN itself, and follows a handover to the program's newest
-  live Conductor. Each stop becomes an item held for the next batch with what the script found: `[ap:X] finished,
+  live Conductor. It holds stops with what the script found: `[ap:X] finished,
   Result ready: [ap:R]` (quick_state done and its socket's Result; a full program's current card), `[ap:X] halted:
-  ‹question›`, a PARTIAL, `stopped without a Result or HALT` (quick_state, card and last words) or gone. The bell ends,
+  ‹question›`, a PARTIAL, `stopped without a Result or HALT` (quick_state, card and last words) or gone. It logs and
+  settles a repeat quick finish only when the same Conductor's last ring has the same Result handle, note and card
+  Result and Owed, the primary answered it with `(noted)` or a successful relay, and the new final words are only
+  a plain closing receipt. The bell ends,
   waking the inbox, only for a HALT (the halt bar: `rule N` when it clearly answers, else it rides the batch) or when
   a ring waits with no tick running; any other stop needs no wake. A stop the check-in already holds is one item. A
-  rang program that takes new input is watched again (its ring, if no batch carried it yet, superseded); the same
-  final message never rings twice. Watches move with `--successor-of`. `status` adds `watching` and `bell`
+  rang program that takes new input is watched again (its held stop can be superseded); changed stop facts ring even
+  when the final words match. Watches move with `--successor-of`. `status` adds `watching` and `bell`
   (live · down); `Inbox:` ends `watching N, bell …`. A finish never wakes the primary on its own: it rides a batch.
 - **History:** `log [--since 24h] [--json]`, and after each batch the day's history as `📜 Inbox log · YYYY-MM-DD`
   under the inbox's session page (readable in the Manager App's 📄 View). Failed relays show why.

@@ -35,7 +35,9 @@ def program_message(sender, rules, nnn="261", under=None, to_worker=False, text=
 
 ROWS = [  # (message, sender, kind, under, dan, reply)
     (program_message(MANAGER, True), None, None, None, "rules", None),
-    (program_message(MANAGER, False), "Manager-Session-261", "writes", None, None, "oc.sh steer --manager 261"),
+    # Compose the numbered grammar here; routing reads inbox coverage and is tested under the per-test fixture.
+    (oc_steer.compose(TEXT, False, "261", sender="Manager-Session-261", reply="oc.sh steer --manager 261"),
+     "Manager-Session-261", "writes", None, None, "oc.sh steer --manager 261"),
     (program_message(MANAGER, False, to_worker=True), "Manager-Session-261", "writes", None, None, None),
     (program_message(MANAGER, True, nnn="261-a", under="[ap:9YT8P2]"), "Manager-Session-261-a", "rules",
      "[ap:9YT8P2]", None, "oc.sh steer --manager 261-a"),
