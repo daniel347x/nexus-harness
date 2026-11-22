@@ -185,6 +185,33 @@ test('📦 paging is the viewer’s own: older by fromSeq, newer by cursor + fil
   assert.deepEqual(f.live(),[]);
 });
 
+test('Chain 2 W1 desktop History paints each split reply part and reaches the remaining pages',async()=>{
+  const hist=world(),f=fixture(hist),turns=hist.convs[KEY].turns;
+  const parts=[[199,'Before the tool result'],[200,'After the tool result']];
+  for(const [seq,text] of parts) Object.assign(turns[seq],{
+    rowId:turns[seq].uuid,kind:'assistant',originKind:'assistant',text,textBytes:Buffer.byteLength(text),
+    model:'claude-opus-5-5',aliases:['msg_split_reply'],semanticKind:'assistant',prose:{availability:'stored',hasProse:true},
+  });
+  await f.api.browse(clone(seat));await f.flush();
+  assert.equal(resident(f).find(row=>row.seq===200)?.prose.textContent,parts[1][1]);
+  await f.api.fromStart();await f.flush();
+  await f.api.loadNewer();await f.flush();
+  const first=resident(f).find(row=>row.seq===199);
+  assert.equal(first?.prose.textContent,parts[0][1]);
+  await f.api.latest();await f.flush();
+  const painted=find(f.el('history-events'),'history-event');
+  const drawn=resident(f).filter(row=>parts.some(([seq])=>row.seq===seq));
+  assert.deepEqual(drawn.map(row=>[painted.indexOf(row.node),row.prose.textContent]),parts,
+    'both parts are mounted in their own slots with their own words');
+  assert.equal(drawn[0].node,first.node,'the first part was not remounted');
+  assert.deepEqual(seqs(f),Array.from({length:250},(_,i)=>i));
+  assert.equal(painted[249],resident(f).at(-1).node,'the final row is mounted');
+  assert.equal(f.api.state.next,null);
+  assert.equal(f.api.state.readError,null);
+  assert.doesNotMatch(f.el('history-status').textContent,/Paging did not advance/);
+  assert.deepEqual(f.live(),[]);
+});
+
 test('📦 an archived OpenCode row opens by its key, never through /api/opencode/manager or events; it reads as OpenCode',async()=>{
   const hist=world(),f=fixture(hist);
   await f.api.openOpenCode(clone(hist.rows[HELPER]));await f.flush();

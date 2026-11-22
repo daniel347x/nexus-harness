@@ -106,8 +106,9 @@
       // The host stamps rowId with the native task UUID, which can recur in another generation.
       // Keep that stamp on the event, but never index it as a canonical key or bare alias.
       const sharedStamp = taskGeneration(event) !== null && typeof event.uuid === 'string' && event.uuid.startsWith('task:') ? event.uuid : null;
-      return [event.rowId, event.recordRef, ...(Array.isArray(event.aliases) ? event.aliases : [])]
-        .filter(id => typeof id === 'string' && id && id !== sharedStamp);
+      const usable = id => typeof id === 'string' && id && id !== sharedStamp;
+      return {own:[event.rowId, event.recordRef].filter(usable),
+        alternate:Array.isArray(event.aliases) ? event.aliases.filter(usable) : []};
     }
     function itemKeys(event) {
       return [event.item?.key, event.star?.key, ...(event.calls || []).map(call => call.item?.key || call.star?.key)].filter(Boolean);
@@ -118,7 +119,11 @@
       if (row.identity && identities.get(row.identity) === row.key) identities.delete(row.identity);
     }
     function index(row) {
-      for (const id of row.aliases) if (id !== row.key) aliases.set(id, row.key);
+      for (const id of row.aliases) {
+        // An alternate name can remain a lookup hint, but it cannot shadow an exact name.
+        if (id !== row.key && (row.ownNames.includes(id) || !lookupRow(id)?.ownNames.includes(id)))
+          aliases.set(id, row.key);
+      }
       for (const key of row.items) items.set(key, row.key);
       if (row.identity) identities.set(row.identity, row.key);
     }
@@ -174,22 +179,28 @@
     //   id=opc-conversation@reconcileRun,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Plans row identities and replacements before committing contiguous ends and byte charges. A native task's reused UUID stamp is not a key or alias; its exact ref and generation-qualified identity keep resumed tasks distinct. Deferred paint stays charged; replacements cannot insert off-window rows.,
+    //   comment=Plans row identities and replacements before committing contiguous ends and byte charges. An exact name or scoped UUID can identify a row; an alternate name can link to an established exact name but a shared alternate alone cannot merge split History turns. Native tasks keep generation-qualified identity without indexing a reused UUID stamp. Deferred paint stays charged; replacements cannot insert off-window rows.,
     // ]
     function reconcile(events, mode, atEpoch = epoch, {checkpoint = null, cursor = null, replacements = [], summaries = [], adoption = null, navIntent, readingAnchor, beforePublish, result, startedAt} = {}) {
       const saved = readingAnchor ?? anchorHost.capture?.();
-      const planned = new Map(), stagedNames = new Map(), stagedIdentities = new Map(), fresh = new Map();
+      const planned = new Map(), stagedOwnNames = new Map(), stagedIdentities = new Map(), fresh = new Map();
       const adopted = new Map((adoption?.matches || []).map(({row, event}) => [event.recordRef, row]));
       const rebound = new Set(), aliasesChanged = [];
-      const find = (event, eventNames = names(event), identity = eventIdentity(event)) =>
-        adopted.get(event.recordRef) || eventNames.map(id => stagedNames.get(id) || lookupRow(id)).find(Boolean) ||
-        stagedIdentities.get(identity) || rowsById.get(identities.get(identity));
+      function find(event, {own, alternate} = names(event), identity = eventIdentity(event)) {
+        const match = adopted.get(event.recordRef);
+        if (match) return match;
+        for (const id of [...own, ...alternate]) {
+          const row = stagedOwnNames.get(id) || lookupRow(id);
+          if (row?.ownNames.includes(id)) return row;
+        }
+        return stagedIdentities.get(identity) || rowsById.get(identities.get(identity));
+      }
       function stage(event, only) {
         const eventNames = names(event), incoming = eventIdentity(event);
         const found = find(event, eventNames, incoming);
         if (only && !found) return;
         validate(event);
-        const key = found?.key ?? eventNames[0];
+        const key = found?.key ?? eventNames.own[0];
         const old = rowsById.get(key), prior = planned.get(key) || fresh.get(key) || old;
         const identity = incoming || prior?.identity || null;
         const collision = stagedIdentities.get(identity) || rowsById.get(identities.get(identity));
@@ -202,7 +213,8 @@
           signature, identity, seq:prior?.seq ?? position(event), time:event.time,
           from:adopted.has(event.recordRef) ? cursor : prior ? prior.from : cursor,
           page:adopted.has(event.recordRef) ? checkpoint : prior?.page || checkpoint,
-          aliases:[...new Set([...(prior?.aliases || []), ...eventNames])], items:itemKeys(event),
+          ownNames:[...new Set([...(prior?.ownNames || []), ...eventNames.own])],
+          aliases:[...new Set([...(prior?.aliases || []), ...eventNames.own, ...eventNames.alternate])], items:itemKeys(event),
           deferred:held ? {event, epoch:atEpoch} : null, bodyBytes:size, heldBytes:holding, size:size + holding,
           paint:!old || (signature !== old.signature && !held) || (!!old.deferred && !held)};
         if (held) {
@@ -211,7 +223,7 @@
             protectedBytes += (planned.get(other.key) || other).size;
           if (row.size + protectedBytes > limits.maxWindowBytes) throw new Error(HELD_LIMIT);
         }
-        for (const id of row.aliases) stagedNames.set(id, row);
+        for (const id of row.ownNames) stagedOwnNames.set(id, row);
         if (identity) stagedIdentities.set(identity, row);
         (old ? planned : fresh).set(key, row);
         if (old) rebound.add(key);
@@ -272,7 +284,8 @@
       if (dropped) reachUnloadedTail(cursor);
       beforePublish?.();
       publish({phase:'rows', mode, epoch:atEpoch, navIntent, prepend:keptHead.map(row => row.event),
-        append:keptTail.map(row => row.event), upsert, remove:remove.filter(row => !fresh.has(row.rowId)), aliases:aliasesChanged,
+        append:keptTail.map(row => row.event), upsert, remove:remove.filter(row => !fresh.has(row.rowId)),
+        aliases:aliasesChanged.filter(({alias, rowId}) => aliases.get(alias) === rowId),
         anchorAction:saved == null ? undefined : {type:'restore', anchor:saved}, rebound:[...rebound], paint,
         head:keptHead.map(row => row.key), tail:keptTail.map(row => row.key), covered:adoption?.covered, result, startedAt});
       return entering.length;

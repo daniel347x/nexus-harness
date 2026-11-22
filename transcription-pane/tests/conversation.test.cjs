@@ -9,8 +9,11 @@ const {SOURCES, makeScaleFixture, makeReader, makeClock, bytes} = require('./con
 function setup(source, {rows = 220, limits, anchorHost, fetch, actor, transport, prepare} = {}) {
   const sample = makeScaleFixture({source, rows});
   for (const row of sample.events) {
-    row.rowId = source === 'history' ? 'history_row_' + row.seq : row.uuid;
-    if (source === 'history') row.aliases = [row.uuid];
+    if (source === 'history') {
+      row.aliases = [row.uuid]; // The archive retains the native ID separately from its positional names.
+      row.uuid = row.recordRef = 'h_aaaaaaaaaaaa_' + row.seq;
+    }
+    row.rowId = row.uuid;
   }
   prepare?.(sample);
   const clock = makeClock();
@@ -229,6 +232,70 @@ test('CV-148 host newest row is resident while the metadata-only cursor is still
   assert.equal(f.model.snapshot().coverage.newerKnown,false);
   assert.equal(f.model.snapshot().next,'metadata_tail');
   assert.deepEqual(f.positions(),seqs(0,5));
+});
+
+test('Chain 2 W1 split History turns stay distinct and reachable in both directions', async t => {
+  for (const [route, first] of [['one forward page', 98], ['forward and pageLater across a seam', 99],
+    ['Latest drain across a seam', 99], ['one newest page on open', 200], ['pageEarlier with the later part resident first', 199]]) {
+    await t.test(route, async () => {
+      const positions = [first, first + 1], texts = ['Before the tool result', 'After the tool result'];
+      const f = setup('history', {rows:300, prepare:sample => {
+        for (const [i, seq] of positions.entries()) Object.assign(sample.events[seq], {
+          kind:'assistant', originKind:'assistant', isMeta:false, receipt:null,
+          text:texts[i], textBytes:bytes(texts[i]), aliases:['msg_split_reply'],
+          prose:{availability:'stored', hasProse:true}, semanticKind:'assistant',
+        });
+      }});
+      const {model} = f, parts = positions.map(seq => f.sample.events[seq]);
+      const byRef = () => parts.map(part => {
+        const row = model.lookupRow(part.recordRef);
+        return [row?.seq, row?.event.text];
+      });
+      if (route.startsWith('one newest') || route.startsWith('pageEarlier')) {
+        await f.open('latest');
+        assert.equal(model.lookupRow(parts[1].recordRef)?.event.text, texts[1], 'the newest page has the later part');
+        if (first < 200) assert.equal(model.lookupRow(parts[0].recordRef), undefined, 'only the later part is resident yet');
+        assert.equal(model.snapshot().coverage.hi, 299, 'newest-page open reaches the real tail');
+        await model.pageEarlier();
+        await model.pageEarlier();
+      } else {
+        await f.open();
+        if (route.startsWith('Latest')) await model.pageLater({drain:true, mode:'latest'});
+        else {
+          await model.readPage(model.snapshot().next, 'forward');
+          await model.pageLater();
+        }
+      }
+      const {coverage, dropped, lastError} = model.snapshot();
+      const stalled = f.patches.some(patch => patch.phase === 'stalled');
+      assert.deepEqual({lo:coverage.lo, hi:coverage.hi, parts:byRef()},
+        {lo:0, hi:299, parts:positions.map((seq, i) => [seq, texts[i]])},
+        `History run: stalled=${stalled}, dropped=${dropped}, newerKnown=${coverage.newerKnown}`);
+      assert.deepEqual(f.positions(), seqs(0, 299));
+      assert.deepEqual(coverage, {lo:0, hi:299, atStart:true, atEnd:true, earlierKnown:false, newerKnown:false});
+      assert.equal(dropped, false);
+      assert.equal(stalled, false);
+      assert.equal(lastError, null);
+      assert.ok(f.patches.every(patch => patch.phase !== 'error'));
+      for (const part of parts) {
+        assert.equal(model.lookupRow(part.rowId), model.lookupRow(part.recordRef));
+        assert.equal(model.lookupRow(part.rowId).event.rowId, part.rowId);
+      }
+    });
+  }
+  await t.test('a link to an established exact name still rekeys the same row', async () => {
+    const {model, sample, open} = setup('history', {rows:2});
+    await open();
+    const original = sample.events[0], row = model.lookupRow(original.rowId);
+    const rekey = {...original, uuid:'new_native', rowId:'new_row', recordRef:'new_ref', aliases:[original.recordRef]};
+    model.reconcile([rekey], 'summary');
+    assert.equal(model.lookupRow(rekey.rowId), row);
+    assert.equal(model.lookupRow(rekey.recordRef), row);
+    model.reconcile([{...original, uuid:'replayed_native', rowId:'replayed_row', text:'Updated by the original exact ref'}], 'summary');
+    assert.equal(model.lookupRow(rekey.recordRef), row);
+    assert.equal(row.event.text, 'Updated by the original exact ref');
+    assert.equal(model.snapshot().order.length, 2);
+  });
 });
 
 test('W1 stamped native task rows stay distinct and reachable through every host read path', async t => {

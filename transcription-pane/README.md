@@ -384,9 +384,10 @@ the existing 3–15s backoff and no-overlap/read limits; indexing retries remain
 neutral and capped at three seconds. A streaming `not-final-fragment` call is
 labeled streaming; unknown cosmetic statuses/counts/disclosures are labeled
 unknown rather than rejecting a whole page. Identity/epoch/schema and resource
-boundaries still refuse. Resident events deduplicate by UUID plus scope even if
-a later page changes their opaque record handle; native task observations also include their process generation,
-so a resumed task notification cannot swallow an earlier row and strand all later messages behind a sequence gap.
+boundaries still refuse. The shared model reconciles rows by their exact `rowId` or `recordRef`, or by UUID plus scope.
+An incoming alias can link to an established exact name, but a shared alias alone does not merge rows:
+split 📦 History turns keep their own positions and words even when they share a stored native turn ID.
+Native tasks use their exact refs and generation-qualified UUIDs, not the reused bare task ID.
 Replayed prose UUIDs still deduplicate across generations; no text-only deduplication.
 Only an explicitly **host-registered Manager** can Send or change native model/thinking/interrupt
 from the editor. Selecting its live, sleeping or reconnectable ended row in the integrated viewer
