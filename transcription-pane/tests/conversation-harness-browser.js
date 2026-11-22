@@ -992,6 +992,11 @@
       reader.plan({id:'u11-provider-i',path:'/__fixture__/refine',tab:phone.id,hold:true});
       const rasA=phone.api.refineSend('refine');
       await until(()=>[...reader.pending.values()].some(p=>p.request.rule==='u11-provider-i'),'(i) tab A provider held');
+      const backgroundDraft=phone.snapshot().draftText;
+      await desktop.dispatch({type:'first',source:'host-stored'});
+      check('U21 a desktop First can land while the other actor’s RA&S remains held and keeps its words',
+        desktop.snapshot().coverage.lo===0&&phone.snapshot().draftText===backgroundDraft&&
+        [...reader.pending.values()].some(p=>p.request.rule==='u11-provider-i')&&sendsOf(phone.id).length===0);
       // Dan's real timing: the phone's own list refresh rebinds the target underneath the held Refine.
       const targetBeforeRefresh=phone.api.state.target;
       await phone.dispatch({type:'inventory'});
