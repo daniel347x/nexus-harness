@@ -245,7 +245,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     else if (!drafts.switchTo(id)) return;
     showActiveDraft();
   }
-  // A chip's menu: Undo Refine / Use Refine result (swap), Copy, Delete (the menu asked once more), Restore deleted.
+  // A chip's menu handles swap, copy and restore; the menu and ✕ share the same delete action.
   async function draftAction(kind, id) {
     try {
       if (kind === 'swap') {
@@ -256,7 +256,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         await navigator.clipboard.writeText(drafts.get(id)?.text || ''); notice('Draft copied.');
       } else if (kind === 'delete') {
         jobs.get(id)?.controller.abort();
-        drafts.remove(id, { release: words => handOriginals(words) }); showActiveDraft(); notice('Draft deleted. Hold any draft chip → Restore deleted draft brings it back.');
+        drafts.remove(id, { release: words => handOriginals(words) }); showActiveDraft();
+        notice(drafts.deleted() ? 'Draft deleted. Hold a draft chip → Restore deleted draft recovers the last deleted draft with words.' : 'Draft deleted.');
       } else if (kind === 'restore') { drafts.restoreDeleted(); showActiveDraft(); notice('Deleted draft restored.'); }
     } catch (e) { notice('Draft not changed: '+e.message,true); }
   }
@@ -6026,7 +6027,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat with the one composer under every view. Restores drafts and pending controls; wires Refine and Send (including live thinking warnings), item stars and notes, Reply, the conversation reader, the Rounds and notes pills, message gestures, the Manager and model controls, navigation, keyboard and thumb strip. Strip diagnostics start before the input handlers. Only the actual Programs frame may open a read-only session; Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat with the one composer under every view. Restores drafts and pending controls, and mounts the draft menu below the full chip row so opening it does not squeeze the strip. Wires Refine and Send (including live thinking warnings), item stars and notes, Reply, the conversation reader, the Rounds and notes pills, message gestures, the Manager and model controls, navigation, keyboard and thumb strip. Strip diagnostics start before the input handlers. Only the actual Programs frame may open a read-only session; Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -6049,7 +6050,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       try {
         const d=drafts.load($('draft').value); shownDraft=d.id;
         if ($('draft').value !== d.text) $('draft').value=d.text;
-        opcDrafts.mount($('drafts'),drafts,{pick:switchDraft,add:()=>switchDraft(null),act:(kind,id)=>void draftAction(kind,id)});
+        opcDrafts.mount($('drafts'),drafts,{pick:switchDraft,add:()=>switchDraft(null),act:(kind,id)=>void draftAction(kind,id),menuAfter:$('chips-row') || $('drafts')});
         drafts.onChange(what=>{ if (what === 'sync' && drafts.activeId() !== shownDraft) showActiveDraft(); else paintDraftBox(); });
         drafts.onChange(renderOlder);
         window.addEventListener('storage',event=>drafts?.sync(event));

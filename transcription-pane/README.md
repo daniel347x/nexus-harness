@@ -2095,9 +2095,10 @@ A row of colour chips above the text box, one per draft, each showing its first 
 `drafts.css`, mounted by `app.js` `wire()` and `m.js` `phoneStart()`). A tap puts that draft in the box; Refine, After
 ---, RA&S and Send act on the draft in the box as before. **＋** opens the empty draft (the first free of 24 fixed
 colours, yellow first); an empty draft that is left vanishes, so at most one empty draft exists, and only while it is in
-the box. Press and hold (or right-click) a chip for its menu: its preview, **↶ Undo Refine** / **✨ Use Refine result**,
-**Copy text**, **Delete draft** (a draft holding text asks once more, in the menu) and **Restore deleted draft** (the
-last one deleted). The active chip is lit and the box wears its colour as a ring; a Send on its way shows on
+the box. Click or tap a chip's **✕** to delete it without opening it or confirming. A draft awaiting a Send receipt
+still cannot be deleted. Press and hold (or right-click) the label for its menu: preview, **↶ Undo Refine** /
+**✨ Use Refine result**, **Copy text**, **Delete draft** and **Restore deleted draft** (the last deleted draft with
+words, including its original or waiting Refine result). The active chip is lit and the box wears its colour as a ring; a Send on its way shows on
 the box apart from it (a band inside its bottom edge, see *Phone Manager page*), never on the ring.
 
 **＋ during background work (2026-11-12).** ＋ and dictation never touch a running job: each Refine, RA&S and reply Send
@@ -2147,7 +2148,8 @@ Send stays on its chip and is not described as cleared. A version another tab wr
 edited, sent or deleted is taken over or cleared exactly, including that version's own earlier line, after the originals hand-off. The saved version remembers that line, so a later Send or Delete still clears it after a reload. A colour or stopped-mark repair of a draft another tab wrote stays on this page until the next edit. A version written independently, beside or after the displayed one,
 is left alone and shown. Two documents that share a tab's session do not republish each other's drafts.
 Checks:
-`tests/drafts.test.cjs` and `tests/u07-exact.test.cjs`. Activation: a page reload (desktop and `/m`).
+`tests/drafts.test.cjs`, `tests/u07-exact.test.cjs` and browser suite `reply-send-activity`
+(the chip controls, hold gesture, Delete and Restore on both pages). Activation: a page reload (desktop and `/m`).
 
 ### The banner on an older Manager (desktop and phone)
 

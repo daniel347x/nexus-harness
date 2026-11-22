@@ -1,8 +1,8 @@
 'use strict';
 // Several drafts at once, desktop editor and phone page alike: ONE text box on each page, the drafts as data. A row of
 // colour chips above the box, one per draft, shows each draft's colour and first words; a tap puts that draft in the box,
-// ＋ opens the empty draft, press-and-hold (or right-click) opens a chip's menu (Undo Refine / Use Refine result, Copy,
-// Delete, Restore deleted). Refine, After ---, RA&S and Send stay the pages' own and act on the draft they were started
+// ＋ opens the empty draft, ✕ deletes a draft, and press-and-hold (or right-click) opens its menu (Undo Refine / Use
+// Refine result, Copy, Delete, Restore deleted). Refine, After ---, RA&S and Send stay the pages' own and act on the draft they were started
 // on, so a draft refines or sends in the background while another one is in the box.
 //
 // Storage, per device and page (the pages pass their own prefix): one key per draft (PREFIX:<id>) and one index key
@@ -35,7 +35,7 @@
   //   id=opc-pane@createDrafts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The per-device draft store for one page (prefix): the shared edit-record owner writes each draft's current, original and parked words in one verified immutable version under that prefix, plus an order/active index that only orders and names. Colour, the facade revision and a persisted mark travel on the version, so an index race cannot drop them. Load re-adds any version the index misses and shows a version written independently beside the displayed draft. The displayed version's own earlier revisions, whichever tab wrote them, stay stored as protected history and are not chips. A displayed foreign version is adopted on edit: this tab's version is written first, then that exact foreign version is removed if its bytes are unchanged, and the new version records that source line's identity so a later Send or Delete still settles it after a reload or a new tab. Load claims this page's own newest version into the live line without a new key or a removal, so the first edit after a reload transitions it and an exact ACK still names that version; a document that shares the owner does not republish on load or sync. A legacy single-key draft is decoded before any new write and is not adopted as a note. A Refine a reload cut off becomes a stopped mark; a colour or stopped-mark repair of a draft another tab wrote stays on this page until the next edit. At most one empty draft, only while active. A Send clears the acknowledged version by its receipt witness, whichever tab wrote or captured it, and that version's own past after the originals hand-off, including an extra chip's record by its own key; only the acknowledged version goes when the words changed or a newer own version differs, and the chip stays. Delete settles a displayed foreign version's own line the same way. An unchanged clear shows ✓ briefly. Each draft keeps one alternate (before its last Refine, or a parked result) for Undo Refine.,
+  //   comment=The per-device draft store for one page (prefix): the shared edit-record owner writes each draft's current, original and parked words in one verified immutable version under that prefix, plus an order/active index with one deleted draft to restore. Colour, the facade revision and a persisted mark travel on the version, so an index race cannot drop them. Load re-adds any version the index misses and shows a version written independently beside the displayed draft. The displayed version's own earlier revisions, whichever tab wrote them, stay stored as protected history and are not chips. A displayed foreign version is adopted on edit: this tab's version is written first, then that exact foreign version is removed if its bytes are unchanged, and the new version records that source line's identity so a later Send or Delete still settles it after a reload or a new tab. Load claims this page's own newest version into the live line without a new key or a removal, so the first edit after a reload transitions it and an exact ACK still names that version; a document that shares the owner does not republish on load or sync. A legacy single-key draft is decoded before any new write and is not adopted as a note. A Refine a reload cut off becomes a stopped mark; a colour or stopped-mark repair of a draft another tab wrote stays on this page until the next edit. At most one empty draft, only while active. A Send clears the acknowledged version by its receipt witness, whichever tab wrote or captured it, and that version's own past after the originals hand-off, including an extra chip's record by its own key; only the acknowledged version goes when the words changed or a newer own version differs, and the chip stays. Delete settles a displayed foreign version's own line the same way. An unchanged clear shows ✓ briefly. The last deleted draft's text and its alternate (before the last Refine, or a parked result) come back together on Restore.,
   // ]
   function create({ prefix, storage = root.localStorage, page = 'page', now = () => Date.now(), tabId = null,
     random = () => root.crypto.randomUUID(), later = (fn, ms) => root.setTimeout(fn, ms) } = {}) {
@@ -518,7 +518,7 @@
         persist(d); changed('text');
         return d;
       },
-      // A deliberate delete keeps the deleted text in one slot (Restore deleted). The active draft gives the box to the
+      // A deliberate delete keeps the text and its alternate in one slot (Restore deleted). The active draft gives the box to the
       // empty draft, never to another draft holding text. The displayed version's own line, including one another tab
       // wrote and any source line this draft adopted, goes only after those originals and parked words have reached
       // the caller's holder. No release, and no older line, keeps today's single-version delete. A holder that does
@@ -549,7 +549,7 @@
           if (!gone && !positivelyGone(d.witness.key, d.witness.value)) throw new Error('browser storage would not delete the draft');
         } else if (!removeLegacy(id)) throw new Error('browser storage would not delete the draft');
         drafts.delete(id); live.delete(id); order = order.filter(x => x !== id);
-        if (keep && d.text.trim()) deleted = { text: d.text, color: d.color, at: now() };
+        if (keep && (d.text.trim() || d.alt)) deleted = { text: d.text, alt: d.alt, color: d.color, at: now() };
         if (active === id) { active = null; const blank = api.list().find(empty) || make(''); active = blank.id; }
         persistIndex(); changed('remove');
         return d;
@@ -560,9 +560,10 @@
         const blank = api.list().find(empty);
         const others = new Set([...drafts.values()].filter(d => d !== blank && live.get(d.id)?.mark !== 'sent').map(d => d.color));
         const color = !others.has(deleted.color) ? deleted.color : blank ? blank.color : freeColor();
+        const alt = typeof deleted.alt?.text === 'string' ? deleted.alt : null;
         let d;
-        if (blank) { blank.text = deleted.text; blank.color = color; blank.rev++; persist(blank); d = blank; }
-        else d = make(deleted.text, color);
+        if (blank) { blank.text = deleted.text; blank.alt = alt; blank.color = color; blank.rev++; persist(blank); d = blank; }
+        else d = make(deleted.text, color, alt);
         deleted = null; active = d.id; sweep(active); persistIndex(); changed('switch');
         return d;
       },
@@ -681,11 +682,11 @@
   //   id=opc-pane@mountDraftRow,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The chip row above a page's text box: one colour chip per draft (its first words, a pulse while it refines, ✨ refined, → sending, ✓ sent, ! stopped), the active chip lit, then ＋; nodes are reused by draft id so a repaint never moves a chip under a finger. A tap picks, a 480 ms still press or a right-click opens the chip's menu (its preview, Undo Refine / Use Refine result, Copy, Delete asking once more for a draft with text, Restore deleted), which the page answers through its callbacks.,
+  //   comment=The chip row above a page's text box: one colour chip per draft (its first words, a pulse while it refines, ✨ refined, → sending, ✓ sent, ! stopped), the active chip lit, then ＋. Each draft has separate pick and one-tap ✕ buttons, reused by id so a repaint never moves one under a finger. A 480 ms still press or a right-click opens the choice button's menu below the whole chip row, including the phone's target chip. The opening press cannot activate a menu item on lift. Both delete controls use the page's same callback; a Send awaiting its receipt keeps its existing disabled Delete.,
   // ]
-  function mount(row, store, { pick, add, act, doc = row.ownerDocument }) {
+  function mount(row, store, { pick, add, act, menuAfter = row, doc = row.ownerDocument }) {
     const chips = new Map();
-    let menu = null, hold = null, swallow = false;
+    let menu = null, openingPress = false;
     const plus = doc.createElement('button');
     plus.type = 'button'; plus.className = 'dr-add'; plus.textContent = '＋';
     plus.title = ADD_TIP;
@@ -694,10 +695,19 @@
     row.append(plus);
 
     function closeMenu() { if (menu) { menu.remove(); menu = null; } }
-    function openMenu(id, chip) {
-      closeMenu();
+    function canDelete(id) {
+      const mark = store.live(id)?.mark;
+      return mark !== 'sending' && mark !== 'sent';
+    }
+    function deleteDraft(id) {
+      if (!store.get(id) || !canDelete(id)) return;
+      closeMenu(); act('delete', id);
+    }
+    function openMenu(id, fromHold = false) {
       const d = store.get(id); if (!d) return;
-      menu = doc.createElement('div'); menu.className = 'dr-menu'; menu.setAttribute('role', 'menu');
+      closeMenu();
+      openingPress = fromHold;
+      menu = doc.createElement('div'); menu.className = 'dr-menu'; menu.dataset.id = id; menu.setAttribute('role', 'menu');
       menu.style.setProperty('--dr', store.colorOf(id));
       const head = doc.createElement('div'); head.className = 'dr-menu-head';
       head.textContent = (d.text.trim() ? d.text.trim().slice(0, 160) + (d.text.trim().length > 160 ? '…' : '') : 'Empty draft');
@@ -705,70 +715,95 @@
       head.append(meta); menu.append(head);
       const item = (text, fn, cls = '') => {
         const b = doc.createElement('button'); b.type = 'button'; b.setAttribute('role', 'menuitem'); b.textContent = text; if (cls) b.className = cls;
-        b.addEventListener('click', event => { event.stopPropagation(); fn(b); }); menu.append(b); return b;
+        b.addEventListener('click', event => {
+          event.stopPropagation();
+          // On the phone the new menu can move under the finger when the composer grows.
+          // The click from that hold belongs to the chip, not to the item now under it.
+          if (openingPress && (event.detail > 0 || event.pointerType === 'touch')) return;
+          fn();
+        }); menu.append(b); return b;
       };
       if (d.alt) item(d.alt.kind === 'original' ? '↶ Undo Refine (the text before it)' : '✨ Use Refine result (finished after you edited)', () => { closeMenu(); act('swap', id); });
       if (d.text.trim()) item('Copy text', () => { closeMenu(); act('copy', id); });
-      const del = item('Delete draft', b => {
-        if (d.text.trim() && b.dataset.armed !== 'true') { b.dataset.armed = 'true'; b.textContent = 'Tap again to delete · ' + store.words(d.text) + ' words'; return; }
-        closeMenu(); act('delete', id);
-      }, 'dr-danger');
-      if (store.live(id)?.mark === 'sending') del.disabled = true;
+      item('Delete draft', () => deleteDraft(id), 'dr-danger').disabled = !canDelete(id);
       const gone = store.deleted();
       if (gone) item('Restore deleted draft (' + PALETTE[gone.color][0] + ' · ' + label(gone.text).slice(0, 24) + ')', () => { closeMenu(); act('restore', id); });
       item('Close', () => closeMenu());
       // In the flow right under the row, never positioned over the page: the phone's keyboard shell moves and scales
       // what is fixed or absolute, and a menu in the flow is where the finger already is on every device.
-      row.parentNode.insertBefore(menu, row.nextSibling);
+      menuAfter.after(menu);
     }
-    doc.addEventListener('pointerdown', event => { if (menu && !menu.contains(event.target) && !event.target.closest?.('.dr-chip')) closeMenu(); }, true);
+    doc.addEventListener('pointerdown', event => {
+      openingPress = false;
+      if (menu && !menu.contains(event.target) && !event.target.closest?.('.dr-pill')) closeMenu();
+    }, true);
     doc.addEventListener('keydown', event => { if (event.key === 'Escape' && menu) { closeMenu(); event.stopPropagation(); } }, true);
 
     function wireChip(chip) {
+      let hold = null, swallow = false;
       chip.addEventListener('pointerdown', event => {
         if (!event.isPrimary || event.button > 0) return;
         swallow = false;  // iOS may send no click after a long press: never let that swallow this new tap
         clearTimeout(hold?.timer);
-        hold = { x: event.clientX, y: event.clientY, timer: setTimeout(() => { hold = null; swallow = true; openMenu(chip.dataset.id, chip); }, HOLD_MS) };
+        hold = { x: event.clientX, y: event.clientY, timer: setTimeout(() => { hold = null; swallow = true; openMenu(chip.dataset.id, true); }, HOLD_MS) };
       });
       const cancel = () => { if (hold) { clearTimeout(hold.timer); hold = null; } };
       chip.addEventListener('pointermove', event => { if (hold && Math.hypot(event.clientX - hold.x, event.clientY - hold.y) > HOLD_SLOP) cancel(); });
       for (const kind of ['pointerup', 'pointercancel', 'pointerleave']) chip.addEventListener(kind, cancel);
-      chip.addEventListener('contextmenu', event => { event.preventDefault(); cancel(); swallow = true; openMenu(chip.dataset.id, chip); });
+      chip.addEventListener('contextmenu', event => {
+        event.preventDefault();
+        const fromHold = event.pointerType === 'touch' || !!hold;
+        cancel(); swallow = true; openMenu(chip.dataset.id, fromHold);
+      });
       chip.addEventListener('click', event => {
-        if (swallow) { swallow = false; event.preventDefault(); return; }
+        const heldClick = swallow && event.detail > 0;
+        swallow = false;
+        if (heldClick) { event.preventDefault(); return; }
         closeMenu(); pick(chip.dataset.id);
       });
     }
     function badge(mark) { return { refining: '⟳', refined: '✨', failed: '!', sending: '→', sent: '✓' }[mark] || ''; }
     function paint() {
       const list = store.list(), ids = new Set(list.map(d => d.id));
-      for (const [id, chip] of chips) if (!ids.has(id)) { chip.remove(); chips.delete(id); }
+      if (menu) {
+        if (!ids.has(menu.dataset.id)) closeMenu();
+        else menu.querySelector('.dr-danger').disabled = !canDelete(menu.dataset.id);
+      }
+      for (const [id, { pill }] of chips) if (!ids.has(id)) { pill.remove(); chips.delete(id); }
       for (const d of list) if (!chips.has(d.id)) {
-        const chip = doc.createElement('button'); chip.type = 'button'; chip.className = 'dr-chip'; chip.dataset.id = d.id;
+        const pill = doc.createElement('span'); pill.className = 'dr-pill';
+        const chip = doc.createElement('button'); chip.type = 'button'; chip.className = 'dr-chip dr-pick'; chip.dataset.id = d.id;
         const text = doc.createElement('span'); text.className = 'dr-label';
         const mark = doc.createElement('span'); mark.className = 'dr-mark'; mark.setAttribute('aria-hidden', 'true');
-        chip.append(text, mark); wireChip(chip); chips.set(d.id, chip);
+        const del = doc.createElement('button'); del.type = 'button'; del.className = 'dr-delete'; del.textContent = '✕';
+        del.addEventListener('click', () => deleteDraft(d.id));
+        chip.append(text, mark); wireChip(chip); pill.append(chip, del);
+        chips.set(d.id, { pill, chip, text, mark, del });
       }
       // Moved only when out of place: re-inserting a chip under a finger would cancel its press (and its click).
       let next = plus;
-      for (const d of [...list].reverse()) { const chip = chips.get(d.id); if (chip.nextSibling !== next || chip.parentNode !== row) row.insertBefore(chip, next); next = chip; }
+      for (const d of [...list].reverse()) { const { pill } = chips.get(d.id); if (pill.nextSibling !== next || pill.parentNode !== row) row.insertBefore(pill, next); next = pill; }
       for (const d of list) {
-        const chip = chips.get(d.id);
+        const { pill, chip, text, mark: icon, del } = chips.get(d.id);
         const here = d.id === store.activeId(), mark = store.live(d.id)?.mark || d.mark || '';
-        chip.style.setProperty('--dr', PALETTE[d.color][1]);
+        pill.style.setProperty('--dr', PALETTE[d.color][1]);
         chip.setAttribute('aria-pressed', String(here));
         chip.dataset.mark = mark;
-        chip.querySelector('.dr-label').textContent = label(d.text);
-        chip.querySelector('.dr-mark').textContent = badge(mark);
+        text.textContent = label(d.text);
+        icon.textContent = badge(mark);
         const states = { refining: 'refining', refined: 'refined, not sent', failed: 'stopped', sending: 'sent, awaiting its receipt', sent: 'delivered' };
-        chip.title = PALETTE[d.color][0] + ' draft' + (states[mark] ? ' · ' + states[mark] : '') + (d.note ? ' · ' + d.note : '') +
+        const name = PALETTE[d.color][0] + ' draft';
+        chip.title = name + (states[mark] ? ' · ' + states[mark] : '') + (d.note ? ' · ' + d.note : '') +
           (d.text.trim() ? '\n' + d.text.trim().slice(0, 200) : '') + '\nTap: show it · hold: its menu';
-        chip.setAttribute('aria-label', PALETTE[d.color][0] + ' draft: ' + label(d.text) + (states[mark] ? ', ' + states[mark] : ''));
+        chip.setAttribute('aria-label', name + ': ' + label(d.text) + (states[mark] ? ', ' + states[mark] : ''));
+        del.disabled = !canDelete(d.id);
+        del.hidden = mark === 'sent';
+        del.setAttribute('aria-label', 'Delete ' + name + ': ' + label(d.text));
+        del.title = del.disabled ? 'Send awaiting its receipt' : 'Delete ' + name;
       }
       plus.disabled = !store.canAdd();
       plus.title = plus.disabled ? 'All ' + MAX + ' draft colours are in use: send or delete a draft first' : ADD_TIP;
-      const lit = chips.get(store.activeId());
+      const lit = chips.get(store.activeId())?.pill;
       if (lit && typeof lit.scrollIntoView === 'function' && row.scrollWidth > row.clientWidth) {
         const a = lit.offsetLeft, b = a + lit.offsetWidth;
         if (a < row.scrollLeft || b > row.scrollLeft + row.clientWidth) row.scrollLeft = Math.max(0, a - 24);

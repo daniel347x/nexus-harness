@@ -1,4 +1,4 @@
-<!doctype html><meta charset="utf-8"><title>Reply Send while carrying on with other work — real phone and desktop hosts</title>
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Reply Send while carrying on with other work — real phone and desktop hosts</title>
 <style>body{margin:0}iframe{width:390px;height:844px;border:0}pre{white-space:pre-wrap}</style>
 <pre id="results">running…</pre>
 <script>
@@ -20,7 +20,7 @@
     const [viewerHtml, conversationReader, viewerJs, seen]=await Promise.all(['sessions.html', 'conversation-reader.js', 'sessions.js', 'seen-latest.js'].map(read));
     const [desktop, phone, app, m, ...libs]=await Promise.all(['index.html','m.html','app.js','m.js','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','opencode-manager.js','drafts.js','edit-records.js','note-editor.js','reply.js','manager-order.js','status-toast.js'].map(read));
-    async function page(device,backend='claude'){
+    async function page(device,backend='claude',{draftCss=false}={}){
       document.getElementById('pane')?.remove();const isPhone=device==='phone';
       const fx=window.activityFixture={errors:[],unknown:[],providers:[],writers:[],posts:[],stages:[],store:new Map(),ops:new Map(),receipts:new Map(),
         managers:[manager('1'),manager('2')],postHold:false,ack:true,busy:false,reconnects:[],readiness:[],pendingReady:false,seq:0};
@@ -53,7 +53,8 @@
             const t=by(body.executionId),receipt={execution_id:t.executionId,generation:body.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,
               durable:true,acknowledged:fx.ack,queued:!!fx.queued,status:fx.ack?'acknowledged':fx.queued?'queued':'accepted'};
             fx.receipts.set(body.messageUuid,receipt);const p={body,journals:[...fx.store].filter(([k])=>k.startsWith(${JSON.stringify(isPhone?'pane_m_v1:send:':'pane_claude_send_v1:')}))};fx.posts.push(p);
-            const answer=()=>json(env(t,{generation:body.generation,targetRef:body.targetRef,receipt:{...receipt}}));
+            const answer=()=>fx.refuseSend?json(env(t,{status:'refused',error:'Fixture refused the Send'}),403):
+              json(env(t,{generation:body.generation,targetRef:body.targetRef,receipt:{...receipt}}));
             return fx.postHold?new Promise(resolve=>p.release=()=>resolve(answer())):answer();
           }
           if(u.pathname==='/api/claude/receipt'){const r=fx.receipts.get(q.messageUuid);return json(env(by(q.executionId),{generation:Number(q.generation),targetRef:q.targetRef,receipt:r?{...r}:null}));}
@@ -75,12 +76,13 @@
       }`;
       const boot=isPhone?m+'\nwindow.page=phoneManager;':app.replace(/main\(\);\s*$/,'')+`\nstate.backend='claude';${backend==='opencode'?'state.ocManagerTarget='+JSON.stringify({...ocTarget,title:ocRow.title})+';':'state.claudeTarget='+JSON.stringify(manager('1'))+';'}wire();window.page={state,drafts:()=>drafts,send,switchDraft,pollReceipts:pollClaudeManager,select:ref=>acceptClaudeTarget(ref,state.targetRevision,()=>true)};`;
       const frame=document.createElement('iframe');frame.id='pane';frame.style.width=isPhone?'390px':'1400px';document.body.append(frame);
-      frame.srcdoc=(isPhone?phone:desktop).replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`)
+      const markup=draftCss&&isPhone?phone.replaceAll('href="/','href="'):isPhone?phone:desktop;
+      frame.srcdoc=markup.replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`)
         .replace('</body>',()=>[mock,...libs,conversationReader,boot].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);const w=frame.contentWindow,d=w.document;
       await until(()=>w.page?.drafts()&&(!isPhone||w.page.state.target),'page startup');
       const store=w.page.drafts(),stage=store.stage;
-      store.stage=function(text){const draft=stage.call(this,text);fx.stages.push({id:draft.id,text:draft.text,active:store.activeId(),rev:draft.rev,persisted:[...fx.store.values()].some(v=>{try{const r=JSON.parse(v);return r.text===draft.text&&(r.id===draft.id||r.key===draft.id);}catch(_){return false;}})});return draft;};
+      store.stage=function(text,alt){const draft=stage.call(this,text,alt);fx.stages.push({id:draft.id,text:draft.text,active:store.activeId(),rev:draft.rev,persisted:[...fx.store.values()].some(v=>{try{const r=JSON.parse(v);return r.text===draft.text&&(r.id===draft.id||r.key===draft.id);}catch(_){return false;}})});return draft;};
       const box=d.getElementById(isPhone?'m-draft':'transcript'),$=s=>d.querySelector('.opc-reply '+s),edit=(node,text,type='insertText')=>{node.value=text;node.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:type,data:text}));};
       const select=async i=>{if(isPhone)await w.page.selectManager(fx.managers[i].executionId);else await w.page.select(fx.managers[i].targetRef);};
       const start=async(key=KEY)=>{const n=fx.providers.length;w.opcReply.open({star:{key,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First topic.'});edit($('textarea'),'My answer is yes.');$('.opc-note-ras').click();$('.opc-reply-rab-whole-short-send').click();await until(()=>fx.providers.length===n+1,'instruction Refine');};
@@ -103,6 +105,115 @@
         holding:w.opcReply.reply(KEY)?.holding?.text,focus:d.activeElement?.id||d.activeElement?.className,errors:fx.errors,unknown:fx.unknown});
       return {w,d,fx,store,box,$,edit,select,start,writer,land,send,status,snapshot,isPhone,viewOnly};
     }
+    const draftChip=(e,id)=>e.d.querySelector(`.dr-chip:not(.opc-reply-chip)[data-id="${id}"]`);
+    const draftMenuItem=(e,text)=>[...e.d.querySelectorAll('.dr-menu button')].find(b=>b.textContent.startsWith(text));
+    const rightClick=(e,id)=>draftChip(e,id).dispatchEvent(new e.w.MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2}));
+    const deleteFromMenu=e=>{
+      draftMenuItem(e,'Delete draft')?.click();
+      // Keep this fallback to compare the pre-change menu against the same fixtures.
+      const arm=draftMenuItem(e,'Tap again to delete');
+      arm?.click();return !arm;
+    };
+    // The usual suite uses scripted pointer events. The existing phone device driver can also run this matrix alone
+    // with real hit testing, press timing and pointer cancellation.
+    const trusted=!!window.nativeTouchDriver;
+    for(const device of ['phone','desktop']){
+      if(trusted&&!(device==='phone'&&innerWidth===390&&innerHeight===844)){
+        window.deviceRequest={width:device==='phone'?390:1400,height:device==='phone'?844:900,mobile:device==='phone',token:device};
+        await until(()=>window.deviceApplied===device,device+' metrics');
+      }
+      const e=await page(device,'claude',{draftCss:true}),{w,d,store,box,fx}=e,name=device+' · main draft delete';
+      const row=d.getElementById(e.isPhone?'m-drafts':'drafts');
+      const point=node=>{
+        node.scrollIntoView({block:'nearest',inline:'nearest'});
+        const r=node.getBoundingClientRect(), f=w.frameElement.getBoundingClientRect();
+        const x=r.left+r.width/2,y=r.top+r.height/2;
+        if(!node.contains(d.elementFromPoint(x,y)))throw Error('Not a visible hit target: '+node.outerHTML);
+        return {x:f.left+x,y:f.top+y};
+      };
+      const tap=async(node,holdMs=0)=>{
+        if(!node)return;
+        if(!trusted){node.click();return;}
+        window.tapped=false;
+        window.tapAt={...point(node),kind:e.isPhone?'touch':'mouse',holdMs};
+        await until(()=>window.tapped,'trusted chip tap');
+      };
+      const main=store.activeId();e.edit(box,'Main draft stays in the box');await sleep(450);
+      await tap(row.querySelector('.dr-add'));const fresh=store.activeId();
+      check(name+' · ＋ opens a new empty chip beside the old one',fresh!==main&&box.value===''&&!!draftChip(e,fresh));
+      const gesture=(chip,type,dx=0)=>chip.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,
+        isPrimary:true,button:0,pointerType:'touch',clientX:40+dx,clientY:12}));
+      if(e.isPhone){
+        const chip=draftChip(e,fresh),label=chip.querySelector('.dr-label'),style=w.getComputedStyle(chip);
+        const events=[];
+        if(trusted)for(const type of ['pointerdown','pointerup','pointercancel','contextmenu','click']){
+          d.addEventListener(type,event=>events.push([type,event.target.className,event.target.textContent.slice(0,30),event.detail,Math.round(w.performance.now())]),true);
+        }
+        check(name+' · label disables selection and declares no iOS callout in CSS',
+          style.userSelect==='none'&&(await read('drafts.css')).includes('-webkit-touch-callout: none'));
+        if(trusted){
+          let moved=false;chip.addEventListener('pointermove',event=>{moved ||= event.isTrusted;});
+          chip.addEventListener('pointercancel',event=>{moved ||= event.isTrusted;});
+          window.gestured=false;window.gestureAt={...point(label),yDistance:-65,steps:6,interval:12};
+          await until(()=>window.gestured,'trusted scroll gesture');
+          await sleep(500);
+          check(name+' · Chrome delivered trusted pointer motion or cancellation',moved);
+        }else {gesture(chip,'pointerdown');gesture(chip,'pointermove',30);await sleep(510);gesture(chip,'pointercancel');}
+        check(name+' · moving to scroll cancels the hold',!d.querySelector('.dr-menu')&&store.activeId()===fresh);
+        if(trusted)await tap(label,280);
+        else {gesture(chip,'pointerdown');await sleep(430);}
+        check(name+' · no menu or delete on a short press of the label',!d.querySelector('.dr-menu')&&store.activeId()===fresh,events.slice());
+        if(trusted){
+          window.touchedDown=false;window.touchDownAt=point(label);
+          await until(()=>window.touchedDown,'trusted hold down');await sleep(530);
+          check(name+' · the held menu is below the full strip, not sharing its width',
+            row.parentElement.nextElementSibling?.matches('.dr-menu')===true&&row.clientWidth>250,events.slice());
+          window.touchedUp=false;window.touchUpAt=true;
+          await until(()=>window.touchedUp,'trusted hold lift');await sleep(80);
+        }else {await sleep(80);gesture(chip,'pointerup');chip.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true,detail:1}));}
+        check(name+' · a still hold opens the menu and its lift leaves the menu open',!!draftMenuItem(e,'Delete draft')&&store.activeId()===fresh,events.slice());
+        check(name+' · holding does not select text',w.getSelection().isCollapsed);
+        draftMenuItem(e,'Delete draft')?.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true,detail:1}));
+        check(name+' · the opening press cannot click a menu item that moves under it',
+          store.activeId()===fresh&&!!draftMenuItem(e,'Delete draft'));
+      }else rightClick(e,fresh);
+      if(trusted)await tap(draftMenuItem(e,'Delete draft'));else deleteFromMenu(e);
+      check(name+' · the menu deletes a new chip, leaving a fresh empty box and the old words',!store.get(fresh)&&box.value===''&&store.get(main)?.text==='Main draft stays in the box');
+      // A genuine staged Reply that gets an HTTP refusal from inert transport. Its live Send owns its chip until then.
+      await e.start();await e.writer(0);fx.postHold=true;fx.refuseSend=true;await e.land();
+      await until(()=>fx.posts.length===1,'staged Reply Send');
+      const stopped=store.get(fx.stages[0].id);
+      const del=id=>draftChip(e,id)?.parentElement.querySelector(':scope > .dr-delete');
+      rightClick(e,stopped.id);
+      check(name+' · the awaiting Send still owns its chip',store.live(stopped.id)?.mark==='sending'&&
+        draftMenuItem(e,'Delete draft')?.disabled===true&&(!del(stopped.id)||del(stopped.id).disabled));
+      fx.posts[0].release();
+      await until(()=>store.get(stopped.id)?.mark==='failed','refused Send mark');
+      check(name+' · refusal enables Delete without reopening the menu',draftMenuItem(e,'Delete draft')?.disabled===false);
+      const parked=store.stage('Words edited during Refine',{kind:'refined',text:'A parked Refine result'});
+      rightClick(e,parked.id);
+      check(name+' · a parked Refine result has both menu actions',!!draftMenuItem(e,'✨ Use Refine result')&&!draftMenuItem(e,'Delete draft')?.disabled);
+      const oneMenuTap=deleteFromMenu(e);
+      check(name+' · the parked chip is gone, not its neighbours',!store.get(parked.id)&&store.get(stopped.id)?.mark==='failed'&&!!store.get(main)&&box.value==='');
+      check(name+' · the menu now deletes words in one tap',oneMenuTap);
+      rightClick(e,main);draftMenuItem(e,'Restore deleted draft')?.click();
+      check(name+' · Restore returns the draft and its waiting result',box.value===parked.text&&store.active()?.alt?.text===parked.alt.text,e.snapshot());
+      const restored=store.activeId();
+      rightClick(e,main);
+      d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+      draftChip(e,main).click(); // keyboard activation is a click with detail 0
+      check(name+' · a context menu followed by Escape does not swallow keyboard selection',store.activeId()===main);
+      // A delete on an inactive chip must not activate it or touch the words in the box.
+      const stopButton=del(stopped.id);
+      check(name+' · stopped Send has a visible, named delete button',!!stopButton?.checkVisibility()&&/Delete .* draft/i.test(stopButton.getAttribute('aria-label')));
+      await tap(stopButton);
+      check(name+' · one click removes only the stopped chip',!store.get(stopped.id)&&store.activeId()===main&&box.value==='Main draft stays in the box'&&!!store.get(restored));
+      await tap(del(main));
+      check(name+' · deleting the active chip clears the box without selecting another draft',!store.get(main)&&box.value===''&&!!store.get(restored),e.snapshot());
+      rightClick(e,restored);draftMenuItem(e,'Restore deleted draft')?.click();
+      check(name+' · the visible delete uses the same restore slot',store.active()?.text==='Main draft stays in the box');
+    }
+    if(!trusted){
     // Each case starts from a fresh real page. The open twin has its ordinary Send already under way before opening Reply.
     for(const device of ['phone','desktop'])for(const backend of ['claude','opencode'])for(const activity of (backend==='claude'?['in-flight','unresolved','unresolved-steer']:['in-flight','unresolved']))for(const closed of [true,false]){
       const name=`${device} · ${backend} · ${activity} · ${closed?'closed':'open'}`;let e;
@@ -170,7 +281,12 @@
           if(activity.startsWith('queued-')){
             const id=fx.stages[0].id;d.querySelector('.dr-chip[data-id="'+id+'"]')?.click();
             if(activity==='queued-edit')e.edit(box,'EDITED WAITING REPLY');
-            if(activity==='queued-delete')store.remove(id);
+            if(activity==='queued-delete'){
+              rightClick(e,id);
+              check(name+' · the real staged Reply has an enabled Delete draft menu item',draftMenuItem(e,'Delete draft')?.disabled===false);
+              deleteFromMenu(e);
+              check(name+' · the menu deletes the actual staged Reply, with its words recoverable',!store.get(id)&&store.deleted()?.text===fx.stages[0].text,e.snapshot());
+            }
             if(activity==='queued-manual')await w.page.send(); // same waiting draft through the actual ordinary Send entry
           }
           let plus=null;
@@ -221,6 +337,7 @@
         if(activity==='hidden-post'){Object.defineProperty(d,'hidden',{configurable:true,value:true});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pagehide',{persisted:true}));fx.posts[0].release();await until(()=>!w.page.state.sending,'Send settles while hidden');Object.defineProperty(d,'hidden',{configurable:true,value:false});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pageshow',{persisted:true}));await sleep(25);check(name+' · hiding during the real host handoff neither cancels nor repeats it',fx.posts.length===1,e.snapshot());}
         check(name+' · clean inert transport',fx.errors.length===0&&fx.unknown.length===0,{errors:fx.errors,unknown:fx.unknown});
       }catch(err){check(name+' · threw',false,{error:String(err.stack||err),snapshot:e?.snapshot()});}
+    }
     }
   }catch(err){check('fixture setup',false,String(err.stack||err));}
   document.getElementById('pane')?.remove();const failed=checks.filter(c=>!c.passed).length;

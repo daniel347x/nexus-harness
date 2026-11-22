@@ -312,7 +312,7 @@ function clearSentDraft(frozen, original) {
   $('transcript').value = ''; draftChanged(); clearTimeout(draftTimer);
   return true;
 }
-// A chip's menu: Undo Refine / Use Refine result (swap), Copy, Delete (the menu asked once more), Restore deleted.
+// A chip's menu handles swap, copy and restore; the menu and ✕ share the same delete action.
 async function draftAction(kind, id) {
   try {
     if (kind === 'swap') {
@@ -323,7 +323,8 @@ async function draftAction(kind, id) {
       status(await copyText(drafts.get(id)?.text || '') ? 'draft copied' : 'clipboard unavailable', 'ok');
     } else if (kind === 'delete') {
       const ctrl = jobs.get(id); if (ctrl) { ctrl.reason_ = 'user'; ctrl.abort(); }
-      drafts.remove(id, { release: words => words.every(text => retainOriginal(text, 'Send')) }); showActiveDraft(); status('draft deleted · hold (or right-click) any draft chip → Restore deleted draft brings it back', 'ok');
+      drafts.remove(id, { release: words => words.every(text => retainOriginal(text, 'Send')) }); showActiveDraft();
+      status(drafts.deleted() ? 'draft deleted · hold (or right-click) a draft chip → Restore deleted draft recovers the last deleted draft with words' : 'draft deleted', 'ok');
     } else if (kind === 'restore') { drafts.restoreDeleted(); showActiveDraft(); status('deleted draft restored', 'ok'); }
   } catch (e) { status('draft not changed: ' + e.message, 'err'); }
 }
