@@ -42,7 +42,7 @@ class EvidenceRig:
         monkeypatch.setenv("OC_SUBSCRIPTIONS", str(root / "missing-subscriptions.json"))
         monkeypatch.setattr(oc_client, "oc_raw", self.forbidden)
         monkeypatch.setattr(oc_client, "oc_call", self.native.call)
-        monkeypatch.setattr(oc_claude_usage, "read_host", lambda path: [])
+        monkeypatch.setattr(oc_claude_usage, "read_host", lambda path, *, since: [])
         monkeypatch.setattr(usage_db_claude, "ingest_claude", lambda *a: {})
         monkeypatch.setattr(oc_usage_db, "classify_sessions", lambda *a: {})
         monkeypatch.setattr(usage_db_turns, "ingest_turns", lambda *a: {})

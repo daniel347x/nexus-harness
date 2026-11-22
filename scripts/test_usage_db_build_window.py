@@ -32,7 +32,8 @@ def test_build_uses_one_gap_complete_interval_for_calls_and_enrichment(tmp_path,
 
     monkeypatch.setattr(command, "open_source", lambda path: nullcontext(None))
     monkeypatch.setattr(command, "classify_sessions", lambda *a: {})
-    monkeypatch.setattr(oc_claude_usage, "read_host", lambda path: {})
+    monkeypatch.setattr(oc_claude_usage, "read_host",
+                        lambda path, *, since: seen.setdefault("host_evidence_since", since) and {})
     for name in ("opencode", "tap", "billing", "refusals"):
         monkeypatch.setattr(command, "ingest_" + name, capture(name))
     monkeypatch.setattr(usage_db_claude, "ingest_claude", capture("claude"))
@@ -47,6 +48,7 @@ def test_build_uses_one_gap_complete_interval_for_calls_and_enrichment(tmp_path,
     args = SimpleNamespace(program=None, host_db=tmp_path / "host.sqlite", opencode_db=None,
                            projects_root=tmp_path, tap=None, billing=None, proxy_log=None, guard_journal=None)
     receipt = command.build(db, args, requested, 20_000)
+    assert seen.pop("host_evidence_since") == expected
     assert set(seen) == {"opencode", "claude", "turns", "tap", "billing", "refusals", "phases"}
     assert all(bounds == (expected, 20_000) for bounds in seen.values())
     assert receipt["since"] == expected

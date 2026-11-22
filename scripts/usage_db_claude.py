@@ -7,8 +7,8 @@ transcript carries its base's conversation above the fork message. This module
 therefore reuses ``oc_claude_usage``'s rules unchanged: repeated blocks merge
 to each counter's maximum, a response belongs to the session whose own region
 made the call, and copied history is charged to its base, never to the fork.
-Explicit non-Max host records are skipped; auth-unverified records are retained
-and marked.
+Monthly and admitted annual Max calls use the same ledger. Non-Max routes and
+unbound OAuth tokens are skipped; other auth-unverified records stay marked.
 
 Transcripts are streamed from a persisted byte offset, so an unchanged file
 costs one stat and only appended bytes are parsed; a partially written last
@@ -30,7 +30,7 @@ import re
 import time
 
 from oc_claude_usage import (FIELDS, auth_kind, classify, fork_base,
-                             fork_message_base, short_title, timestamp)
+                              fork_message_base, short_title, timestamp, usage_generation)
 from usage_db_store import state_get, state_put, upsert_call, upsert_session
 
 # A transcript file older than the requested window by more than this margin
@@ -627,7 +627,8 @@ class _ClaudeIngest:
             if not sid:
                 continue
             record = self.records.get(sid) or {}
-            auth = auth_kind(record)
+            billed = usage_generation(record, response["at"])
+            auth = auth_kind(billed)
             if auth == "non_max":
                 self.diagnostics["excluded_non_max_calls"] += 1
                 continue
@@ -645,13 +646,11 @@ class _ClaudeIngest:
                 "INSERT OR IGNORE INTO claude_ingest_session_calls"
                 "(session_id,call_id,at) VALUES (?,?,?)",
                 (session_id, call_id, response["at"]))
-            generation = record.get("generation") or 1
-            current_start = record.get("context_generation_started_at") or record.get("first_launched_at")
-            current_generation = generation == 1 or (current_start is not None and response["at"] >= current_start)
-            launch = record.get("launch") or {}
+            generation = billed.get("generation") or 1
+            launch = billed.get("launch") or {}
             effort = response["effort"]
-            if effort is None and current_generation:
-                effort = launch.get("effort") or record.get("requested_effort")
+            if effort is None:
+                effort = launch.get("effort") or billed.get("requested_effort")
                 agent_type = (self.meta_cache.get((sid, agent)) or {}).get("agentType") or ""
                 if agent and agent_type.rsplit("-", 1)[-1] in ("low", "medium", "high", "xhigh", "max"):
                     effort = agent_type.rsplit("-", 1)[-1]
@@ -676,17 +675,22 @@ class _ClaudeIngest:
                 row["context_tokens"] = (counts["input_tokens"] +
                                          counts["cache_read_input_tokens"] +
                                          counts["cache_creation_input_tokens"])
-            accounting = record.get("account") if isinstance(record.get("account"), dict) else {}
-            if accounting.get("label") and current_generation:
+            accounting = billed.get("account") if isinstance(billed.get("account"), dict) else {}
+            if accounting.get("label"):
                 row["billing_account"] = accounting["label"]
-                if accounting.get("epoch") is not None:
-                    row["billing_epoch"] = str(accounting["epoch"])
+                epoch = accounting.get("epoch")
+                row["billing_epoch"] = str(epoch) if epoch is not None else None
+                annual = (billed.get("auth") or {}).get("authMethod") == "oauth_token"
                 row["billing_evidence"] = (f"Recorded host account {accounting['label']} at epoch {accounting.get('epoch')}; "
-                                            f"current generation {generation}; auth {auth}")
-            else:
+                                           f"{'current' if billed is record else 'retained'} generation {generation}; "
+                                           f"auth {auth}" + ("; annual OAuth" if annual else ""))
+            elif not self.db.execute(
+                    "SELECT 1 FROM calls WHERE id=? AND session_id=? AND billing_account IS NOT NULL",
+                    (call_id, session_id)).fetchone():
+                # Losing a generation's source later cannot erase an account already proven for this call.
                 row["billing_account"] = None
                 row["billing_epoch"] = None
-                row["billing_evidence"] = f"Historical generation account is unrecorded; auth {auth}"
+                row["billing_evidence"] = f"Host account is unrecorded for this response; auth {auth}"
             if response["service_tier"]:
                 row["service_tier"] = response["service_tier"]
             if response["error_code"]:
@@ -854,7 +858,7 @@ class _ClaudeIngest:
 #   id=usage-db-claude@ingest_claude,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Streams finite native transcripts from byte offsets and a continuous successful-build interval across timer gaps; merges response counters and fork claims while keeping generation-bound account effort and optional call clocks without assigning today's login backwards.,
+#   comment=Streams native transcripts from byte offsets across timer gaps. Merges response counters and fork claims, recovers monthly and annual attribution from the response's own generation, and joins optional call clocks.,
 # ]
 def ingest_claude(db, projects, records, since, until, timings=None):
     """Upsert native Claude responses and sessions, continuing any intervening build gap.

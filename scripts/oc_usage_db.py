@@ -56,7 +56,7 @@ def stamp(value, now):
 #   id=usage-db@build,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Loads telemetry over a shared interval including gaps. Commits passive ChatGPT login observations with their input cutoff beside the existing calls, refusals, prices and quota samples.,
+#   comment=Loads telemetry over a shared interval including gaps, with Claude launch evidence for that interval. Commits passive ChatGPT login observations and their cutoff beside calls, refusals, prices and quota samples.,
 # ]
 def build(db, args, since, until):
     """Build telemetry and publish the passive login evidence cutoff in the same commit."""
@@ -75,7 +75,7 @@ def build(db, args, since, until):
     if since != requested_since:
         receipt["requested_since"] = requested_since
     before = db.execute("SELECT count(*) FROM calls").fetchone()[0]
-    records = read_host(args.host_db)
+    records = read_host(args.host_db, since=since)
     with open_source(args.opencode_db) as source:
         receipt["opencode"] = ingest_opencode(db, source, since, until)
         receipt["claude"] = ingest_claude(db, args.projects_root, records, since, until,

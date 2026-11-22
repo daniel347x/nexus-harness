@@ -36,6 +36,52 @@ def host(role="Manager", **extra):
             "apiProvider": "firstParty", "subscriptionType": "max"}, **extra}
 
 
+def annual_host(label="third", epoch=21, **extra):
+    account = {"label": label, "epoch": epoch, "config_dir": f"/accounts/{label}", "identity": label + "-id"}
+    facts = {"native_identity": "unknown", "max_plan": "unconfirmed"}
+    return host("worker", account=account, auth={
+        "loggedIn": True, "authMethod": "oauth_token", "apiProvider": "firstParty",
+        "apiKey": False, "expected_identity": "enrolled-email-id", **facts},
+        credential_binding={"mode": "annual_oauth", "label": label, "config_dir": account["config_dir"],
+                            "revision": "a" * 32, "identity": None},
+        annual_initialize={"accepted": True, **facts}, **extra)
+
+
+def test_confirmed_only_includes_the_enrolled_annual_route_and_stored_monthly(tmp_path):
+    records = {"annual": annual_host(program="[ap:ABC123]"), "monthly": host(),
+               "other": {"account": annual_host()["account"], "auth": annual_host()["auth"]}}
+    for sid in records:
+        write(tmp_path, f"project/{sid}.jsonl", [row(mid=sid, sid=sid)])
+    report = usage.analyze(tmp_path, records, START, END, confirmed_only=True)
+    assert report["confirmed_max"]["total_tokens"] == report["total"]["total_tokens"] == 324
+    assert report["excluded"]["total_tokens"] == 162
+    assert report["auth_unverified"]["total_tokens"] == 0
+    assert {s["id"]: s["program"] for s in report["top_sessions"]} == {
+        "cc-annual": "[ap:ABC123]", "cc-monthly": ""}
+
+
+@pytest.mark.parametrize("part,key,value", [
+    ("auth", "loggedIn", False),
+    ("auth", "apiKey", True),
+    ("auth", "apiKey", None),
+    ("auth", "apiProvider", "bedrock"),
+    ("auth", "subscriptionType", "pro"),
+    ("auth", "native_identity", "mismatch"),
+    ("auth", "max_plan", "mismatch"),
+    ("annual_initialize", "accepted", False),
+    ("annual_initialize", "max_plan", "mismatch"),
+    ("credential_binding", "revision", None),
+    ("credential_binding", "label", "work"),
+    ("credential_binding", "config_dir", "/accounts/work"),
+    ("credential_binding", "identity", "different-email-id"),
+    ("account", "identity", None),
+])
+def test_annual_oauth_does_not_admit_an_unbound_or_contradicted_route(part, key, value):
+    record = annual_host()
+    record[part][key] = value
+    assert usage.auth_kind(record) == "non_max"
+
+
 def test_deduplicates_blocks_and_parallel_tools_uses_final_output(tmp_path):
     write(tmp_path, "project/manager.jsonl", [row(output=8), row(), row(),
         {"type": "cost-state", "modelUsage": {"output_tokens": 999999}},
@@ -114,6 +160,78 @@ def test_read_host_is_read_only_and_does_not_create_missing_db(tmp_path):
     before = p.read_bytes()
     assert usage.read_host(p)["manager"]["role"] == "Manager"
     assert p.read_bytes() == before
+
+
+@pytest.mark.parametrize("token_source,plan", [("CLAUDE_CODE_OAUTH_TOKEN", None), (None, "Claude Ultra")])
+def test_replay_recovers_the_prior_account_without_using_the_new_route(tmp_path, monkeypatch, token_source, plan):
+    import usage_db_claude
+    from usage_db_store import connect
+
+    sid = "47388919-7751-40b9-81aa-97720ce9e97d"
+    resume = usage.timestamp("2026-10-16T13:00:00Z").timestamp()
+    current = annual_host(generation=2, context_generation_started_at=resume, program="[ap:ABC123]",
+                          launch={"effort": "max"})
+    host_db = tmp_path / "host.sqlite3"
+    with sqlite3.connect(host_db) as db:
+        db.execute("CREATE TABLE sessions(sid TEXT, record TEXT)")
+        db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, sid TEXT, generation INTEGER, time REAL, "
+                   "kind TEXT, detail TEXT)")
+        db.execute("INSERT INTO sessions VALUES (?, ?)", (sid, json.dumps(current)))
+        db.execute("INSERT INTO events VALUES (1, ?, 1, ?, 'launch_intent', '{}')", (sid, START.timestamp()))
+        db.execute("INSERT INTO events VALUES (2, ?, 1, ?, 'stdin_written', ?)",
+                   (sid, START.timestamp(), json.dumps({"intent_kind": "control", "request_id": "init-1"})))
+    old = annual_host("personal", 20)
+    write(tmp_path, f"{sid}/g000001/launch.json", [{
+        "session_id": sid, "account": old["account"], "effort": "max"}])
+    native_account = {"apiProvider": "firstParty"}
+    if token_source:
+        native_account["tokenSource"] = token_source
+    if plan:
+        native_account["subscriptionType"] = plan
+    frames = [{"type": "control_response", "response": {
+        "subtype": "success", "request_id": "init-1", "response": {"account": native_account}}},
+        {"type": "system", "subtype": "init", "session_id": sid, "apiKeySource": "none"}]
+    write(tmp_path, f"{sid}/g000001/stdout.bin", frames)
+    projects = tmp_path / "projects"
+    transcript = write(projects, f"slug/{sid}.jsonl", [
+        row(mid="old", sid=sid), row(mid="new", sid=sid, at="2026-10-16T14:00:00Z")])
+    with connect(tmp_path / "ledger.sqlite") as ledger:
+        records = usage.read_host(host_db, since=START.timestamp())
+        assert usage.usage_generation(records[sid], START.timestamp())["account"]["label"] == "personal"
+        assert usage.analyze(projects, records, START, END, confirmed_only=True)["confirmed_max"]["round_trips"] == 2
+
+        def rebuild(records):
+            return usage_db_claude.ingest_claude(ledger, projects, records, START.timestamp(), END.timestamp())
+
+        # Cache the bytes with the old OAuth exclusion in place. The replay must not need fresh transcript bytes.
+        with monkeypatch.context() as original:
+            original.setattr(usage_db_claude, "auth_kind", lambda rec: (
+                "non_max" if rec["auth"]["authMethod"] == "oauth_token" else usage.auth_kind(rec)))
+            assert rebuild(records)["excluded_non_max_calls"] == (2 if token_source else 1)
+        receipt = rebuild(records)
+        assert receipt["files_skipped_unchanged"] == 1
+        assert receipt["calls_upserted"] == (2 if token_source else 1)
+        assert not receipt.get("auth_unverified_calls") and not receipt.get("excluded_non_max_calls")
+        expected = [("claude:new", "third", "21", "max"), ("claude:old", "personal", "20", "max")]
+        sql = "SELECT id,billing_account,billing_epoch,thinking_level FROM calls ORDER BY id"
+        assert [tuple(r) for r in ledger.execute(sql)] == expected
+        assert rebuild(records).get("calls_upserted", 0) == 0
+        assert ledger.execute("SELECT program_root FROM sessions WHERE id=?", (f"cc-{sid}",)).fetchone()[0] == "[ap:ABC123]"
+
+        # Without the exact initialize reply, never lend generation 2's login to generation 1.
+        frames[0]["response"]["request_id"] = "a-later-initialize"
+        write(tmp_path, f"{sid}/g000001/stdout.bin", frames)
+        records = usage.read_host(host_db, since=START.timestamp())
+        assert "account" not in usage.usage_generation(records[sid], START.timestamp())
+        report = usage.analyze(projects, records, START, END)
+        assert report["confirmed_max"]["round_trips"] == report["auth_unverified"]["round_trips"] == 1
+        assert report["top_sessions"][0]["auth"] == "mixed"
+        # A late usage block still updates the old call without erasing its already recorded account.
+        with transcript.open("a") as stream:
+            stream.write(json.dumps(row(mid="old", sid=sid, output=99)) + "\n")
+        rebuild(records)
+        assert ledger.execute("SELECT output FROM calls WHERE id='claude:old'").fetchone()[0] == 99
+        assert [tuple(r[:3]) for r in ledger.execute(sql)] == [r[:3] for r in expected]
 
 
 @pytest.mark.parametrize("args", [["--hours", "0"], ["--hours", "nan"], ["--hours", "inf"],

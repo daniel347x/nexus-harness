@@ -494,8 +494,15 @@ credential ID when no registry account names it (the metered xAI key), or
 `env:‹NAME›`; `billing_evidence` names the credential and registry account. A
 written account is never rewritten. Calls before the plugin was active, or
 without a record, stay unknown; today's selected account is never assigned
-backwards. Native Claude retains recorded account and epoch evidence where
-available. Unknown account traffic prevents an account fit rather than silently
+backwards. Native Claude's ledger and `oc.sh claude_usage --confirmed-only`
+count both the stored monthly Max login and the host's admitted annual OAuth
+for an enrolled account. The annual CLI need not name the plan: the host
+records the account, captured credential revision, first-party no-key preflight
+and accepted native initialization. A resumed conversation's earlier calls
+can retain their own account and epoch via the old launch snapshot and native
+initialization, not the new generation's login. Meter reads still use the
+monthly login when available. Option B recovery evidence: [ap:5HKPZ7].
+Unknown account traffic prevents an account fit rather than silently
 mixing pools. GLM and Kimi's single Coding Plan routes identify their own `main` pool.
 
 Monthly meter budgets are prorated to a week using a 30.4375-day average month;
