@@ -317,16 +317,19 @@
         /Programs → Standing agents → 📥 Inbox → 📜 History/,/\*\*Items\*\*/,/\*\*Batches\*\*/,/\*\*Log\*\*/)&&
       /Programs → Standing agents → 📥 Inbox → 📜 History/.test(isec('ib-start').lead.join(' '))&&
       has(ient('ib-c-stop'),/--successor-of/,/ends no process/,/the programs it watches move to it/));
-    check('inbox: as landed: every program stop rides the batch through its bell, a finish as [ap:X] finished, Result ready (never settled silently), registered at each Conductor start, a forklift\'s --fork-self call still the Manager\'s; its halt bar on its job page, a ruling labelled Inbox-NNN rules, under [ap:9YT8P2], batching by default; the watch while no #mgr-watch page is open, named on Watch:, a page the watch instead; the halt watch, its sub-session and the old fallback described nowhere; nothing in the tab or the Doorbells passage marked being built',
+    check('inbox: the bell records every stop; a forklift waiting at the end can deliver it instead of the batch, but only the stop text counts; every undelivered stop still goes to the batch; the halt bar, watch and launch registration are unchanged',
       has(ient('ib-r-finish'),/`\[ap:X\] finished, Result ready`/,/a stop without a Result or a HALT/,/Never settled silently/,/--fork-self/,/📥 Inbox-NNN watches \[ap:PROG\]/,/rings at the launch/,/\[\[bell\]\]/)&&
+      has(ient('ib-r-finish'),/RING: AT END/,/only once the stop's own text is in the Manager's conversation/,/its notice only points to it/,/the inbox's batch carries the stop/)&&
       /Never a finish/.test(ient('ib-s-done'))&&
       has(ient('ib-s-halt'),/Inbox-NNN rules, under \[ap:9YT8P2\]/,/\[ap:Z08PJ3\], \*The halt bar\*/,/held for the batch/,/doubt means batch/)&&!/5VA448|Being built/.test(ient('ib-s-halt'))&&
       entriesOf(isec('ib-reaches')).map(e=>e.id).join(' ')==='ib-r-program ib-r-allocator ib-r-finish ib-r-checkin ib-r-replies ib-r-inbox'&&
       has(ient('ib-r-checkin'),/While no `#mgr-watch` page is open, the inbox is the \[\[watch\]\]/,/held for the batch once/,/a quiet check sends nothing/,
         /Watch: the inbox agent Inbox-NNN, as no sub-session carries #mgr-watch/,/A `#mgr-watch` page, once open, is the watch instead/)&&
       !/mgr-inbox|halt-watch|halt watch sub-session|halt watch's sub-session/i.test(everything)&&!/halt watch|old halt bar|old bar|retired|being built/i.test(JSON.stringify(inbox))&&
-      (()=>{const d=JSON.stringify(kinds.sections.find(s=>s.id==='doorbells'));return has(d,/a program's stop rings the inbox, not the Manager/,
-        /📥 Inbox-NNN watches \[ap:PROG\]/,/The Manager arms no doorbell of its own/,/--fork-self/,/\{\{ib-reaches\/ib-r-finish\|/,/the inbox's bell and the programs it watches/)&&!/being built|moving to the inbox/i.test(d);})());
+      (()=>{const d=JSON.stringify(kinds.sections.find(s=>s.id==='doorbells'));return has(d,/its bell records every program stop/,
+        /📥 Inbox-NNN watches \[ap:PROG\]/,/The Manager does not arm a separate wait/,/--fork-self/,/RING: AT END/,
+        /only once the stop's own text is in the Manager's conversation/,/its notice only points to it/,/the inbox's batch carries the stop/,
+        /\{\{ib-reaches\/ib-r-finish\|/,/the inbox's bell and the programs it watches/)&&!/being built|moving to the inbox/i.test(d);})());
     check('inbox: where it stands: all of it built, not started (Today with what ends it), nothing still marked Not yet; its Glossary terms (halt bar, bell, watch among them); no receipt; checked names the tab, its commits and the ruling; the kinds tab\'s An agent asks the Manager and the allocator\'s notice say where the inbox takes their messages',
       (()=>{const m=isec('ib-today').items.filter(i=>i.mark);return m.length>=1&&m.every(i=>i.mark==='Today'&&i.note)&&
         m.every(i=>/\*Ends when\*/.test(i.note))&&/Not started/.test(m[0].note)&&/All of it is built/.test(isec('ib-today').lead[0]);})()&&
