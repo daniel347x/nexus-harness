@@ -111,8 +111,8 @@
       const opened=finish(start);
       Object.assign(opened,observeRun(api.conversationSnapshot()),io());
       sample.openMs=opened.ms;sample.openRows=opened.rows;
-      start=begin('fromStart');
-      await api.fromStart();
+      start=begin('First bridge');
+      await api.toFirst();
       const first=finish(start);
       Object.assign(first,observeRun(api.conversationSnapshot()),io());
       sample.firstMs=first.ms;
@@ -960,6 +960,15 @@
       check('scheduled HTTP failures retain the actual last-good row identities',errorObservations.every(o=>o.passed));
       check('fixture receipts record nonempty errors rather than a successful empty page',reader.requests.filter(r=>r.reply?.error==='Scheduled page failure').length===3&&
         reader.requests.filter(r=>r.reply?.error==='Scheduled page failure').every(r=>r.status===503&&r.reply.events===undefined));
+      const residentShow=desktop.snapshot(),target=residentShow.rows.find(row=>row.kind==='assistant'&&row.sourceText);
+      const showStart=reader.requests.length;
+      await desktop.dispatch({type:'show',rowId:target.rowId});
+      const showRequests=reader.requests.slice(showStart).filter(request=>request.tab===desktop.id);
+      const shown=desktop.snapshot();
+      check('U21 desktop resident positional Show flashes its exact row without reading or writing marks',
+        shown.rows.some(row=>row.rowId===target.rowId&&row.flash)&&
+        residentShow.rows.every(row=>shown.rows.some(next=>next.rowId===row.rowId))&&
+        !showRequests.some(request=>request.lane==='read'||request.method==='POST'&&request.path.startsWith('/api/marks')));
       for(const actor of actors)reader.plan({id:'short-'+actor.id,lane:'read',tab:actor.id,short:7,partial:true});
       await drive([{type:'first'}]);
       observations.push({matrix:'short-partial-pages',snapshots:actors.map(a=>a.snapshot())});

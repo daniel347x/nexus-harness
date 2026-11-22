@@ -344,6 +344,24 @@ test('U21 CV-219: a failed Earlier does not consume resident Latest or Following
     assert.deepEqual(assertContiguous(f,'same rows after Latest'),rows);
   }
 });
+test('U21 CV-219: only Latest’s own failed or stalled drain keeps the prior pixel and nodes',async()=>{
+  const srv=u5Server(170),handle=srv.handle;
+  const f=fixture(srv,{limits:{}});
+  await f.api.browse(srv.row());
+  f.api.setFollow(false,{byScroll:true});
+  const viewport=f.el('history-viewport');viewport.scrollTop=180;
+  const previous=Array.from(f.api.state.rows.values(),r=>r.node),good=srv.pages[0];
+  for(const fault of ['failure','stall']) {
+    srv.handle=url=>!url.includes('cursor=')?handle(url):fault==='failure'?
+      {__status:502,body:env({status:'unavailable',error:'fixture Latest failed'})}:{...good,events:[]};
+    const result=await f.api.latest();
+    assert.equal(result.outcome,'unavailable');
+    assert.equal(f.api.state.follow,false);
+    assert.equal(viewport.scrollTop,180);
+    assert.deepEqual(Array.from(f.api.state.rows.values(),r=>r.node),previous);
+    assert.match(f.el('history-status').textContent,fault==='failure'?/fixture Latest failed/:/Paging did not advance/);
+  }
+});
 test('Q1 shipped host window retains 1,290 rows while Following and then rests in place on a slow read',async()=>{
   const srv=u5Server(1290),f=fixture(srv,{limits:{}});
   await f.api.browse(srv.row());await f.api.latest();

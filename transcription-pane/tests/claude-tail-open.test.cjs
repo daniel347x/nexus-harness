@@ -28,19 +28,19 @@ test('tail open leaves the start unknown; Load earlier reads fromSeq 300; seq ze
   assert.equal(f.api.state.rows.get(f.api.state.order[0]).seq,300);
   const small=tailFixture(50);await small.f.api.browse(small.row);assert.equal(small.f.api.atStart(),true);
 });
-test('First in a host tail view issues one fromSeq zero read, never a cursor or leaf pin',async()=>{
+test('First in a host tail view bridges earlier seams on the same epoch, without a leaf pin or a reopened tail',async()=>{
   const {f,row,requests}=tailFixture();await f.api.browse(row);requests.length=0;
-  await f.api.toFirst();assert.equal(requests.length,1);
-  const q=new URLSearchParams(requests[0].split('?')[1]);
-  assert.equal(q.get('fromSeq'),'0');assert.equal(q.has('cursor'),false);assert.equal(q.has('leafRef'),false);
+  await f.api.toFirst();
+  const queries=requests.map(url=>new URLSearchParams(url.split('?')[1]));
+  assert.deepEqual(queries.map(q=>q.get('fromSeq')),['300','200','100','0']);
+  assert.ok(queries.every(q=>q.get('fileEpoch')==='epoch1'&&!q.has('cursor')&&!q.has('leafRef')));
   assert.equal(f.api.atStart(),true);assert.equal(f.api.state.rows.get(f.api.state.order[0]).seq,0);
   assert.equal(f.api.state.lastJump.key,f.api.state.order[0]);
 });
-test('native fromStart retains its branch leaf and the no-cursor address',async()=>{
+test('resident native First retains its branch leaf without requesting another page',async()=>{
   const {f,row,requests}=tailFixture(50,false);await f.api.browse(row);requests.length=0;
-  const leaf=f.api.state.leaf;await f.api.fromStart();
-  const q=new URLSearchParams(requests[0].split('?')[1]);
-  assert.equal(q.has('fromSeq'),false);assert.equal(q.has('cursor'),false);assert.equal(q.get('leafRef'),leaf);
+  const leaf=f.api.state.leaf;await f.api.toFirst();
+  assert.equal(requests.length,0);assert.equal(f.api.state.leaf,leaf);assert.equal(f.api.atStart(),true);
 });
 test('durable tail resync re-adopts every resident node after a handle-only restart',async()=>{
   const {srv,f,row}=tailFixture();await f.api.list();await f.api.browse(row);

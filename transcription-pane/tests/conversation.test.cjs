@@ -332,6 +332,31 @@ test('CV-211 an Earlier parked behind a read cannot start after its permission i
   assert.deepEqual(f.positions(),seqs(100,239));
 });
 
+test('CV-213 bound eviction uses the remembered point without geometry, then the deliberate destination', async () => {
+  const f=setup('history',{rows:8,limits:{maxResidentRows:3},anchorHost:{capture:()=>null}});
+  f.server.plan({lane:'read',short:3});await f.open(0);
+  const row=f.model.lookupRow(f.sample.events[0].rowId);
+  f.model.setFollow(false,true);
+  f.model.rememberReading({rowId:row.key,offset:10});
+  await f.model.pageLater();
+  assert.equal(f.model.lookupRow(row.key),row,'without fresh geometry the reading row is retained');
+  assert.deepEqual(f.positions(),seqs(0,2));
+  assert.equal(f.model.snapshot().coverage.newerKnown,true);
+  const landing=await f.model.ensureRow({rowId:f.sample.events[7].rowId,seqHint:7});
+  assert.equal(landing.row?.seq,7);
+  assert.deepEqual(f.positions(),seqs(5,7));
+  assert.equal(f.model.snapshot().coverage.earlierKnown,true);
+});
+
+test('U21 a position-only turn is exact in its captured epoch, not a row in a replacement epoch', async () => {
+  const f=setup('history',{rows:210});await f.open(0);
+  const result=await f.model.ensureRow({rowId:{seq:143},seqHint:143,epoch:f.model.snapshot().epoch});
+  assert.equal(result.outcome,'landed');assert.equal(result.row.seq,143);
+  const before=f.server.requests.length;
+  assert.equal((await f.model.ensureRow({rowId:{seq:143},seqHint:143,epoch:'retired_epoch'})).outcome,'unavailable');
+  assert.equal(f.server.requests.length,before);
+});
+
 test('Chain 2 W1 split History turns stay distinct and reachable in both directions', async t => {
   for (const [route, first] of [['one forward page', 98], ['forward and pageLater across a seam', 99],
     ['Latest drain across a seam', 99], ['one newest page on open', 200], ['pageEarlier with the later part resident first', 199]]) {

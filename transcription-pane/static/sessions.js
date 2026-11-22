@@ -6497,13 +6497,13 @@
     }
     // The same mechanism forward: Load later, scrolling to the bottom and ↓ past the newest row.
     function loadNewer() {return model.pageLater({active:()=>!state.blocked,onStalled:navigationStalled});}
+    let ribbonIntent;
     // @beacon[
     //   id=opc-pane@navigateHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
     //   comment=The ribbon keeps its ordered click queue. A view or a deliberate non-queued jump cancels the departed queue; the model owns all page traversal.,
     // ]
-    let ribbonIntent;
     function navigate(task) {
       if(!state.session || state.navPending>=NAV_QUEUE)return state.navQueue;
       if(!model.isCurrentNavigation(ribbonIntent))ribbonIntent=model.beginNavigation();
