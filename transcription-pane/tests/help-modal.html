@@ -338,11 +338,12 @@
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
 
-    // ---- desktop: the header's last element, the existing row untouched
+    // ---- desktop: Help closes the visible header row when there is no login warning
     localStorage.removeItem(foldKey);
     const dw=await load(document.getElementById('desk'),page(desk,[style,helpCss])),dd=dw.document,$=id=>dd.getElementById(id);
     const header=dd.querySelector('header'),help=$('help-open');
-    check('desktop: ❓ Help is the header\'s last element; Status → Usage → the account group keep their order',header.lastElementChild===help&&
+    check('desktop: ❓ Help is the header\'s last visible item; Status → Usage → the account group keep their order',
+      [...header.children].filter(el=>el.getClientRects().length).at(-1)===help&&
       $('status-history').nextElementSibling===$('usage-toggle')&&$('usage-toggle').nextElementSibling===$('account-usage')&&
       $('account-usage').nextElementSibling===help&&help.classList.contains('mini')&&help.textContent.trim()==='❓ Help');
     const hb=help.getBoundingClientRect(),ub=$('usage-toggle').getBoundingClientRect();
@@ -582,7 +583,7 @@
     // ---- phone: the row's last button, after ☀, every view still in view
     localStorage.removeItem(foldKey);
     const frame=document.getElementById('phone'),pw=await load(frame,page(phone,[mcss,helpCss,glareCss],glareJs)),pd=pw.document,p=id=>pd.getElementById(id);
-    const top=p('m-top'),ph=p('m-help');
+    const top=pd.querySelector('#m-top > .m-top-nav'),ph=p('m-help');
     check('phone: ? is the top row\'s last button, right after ☀; the views keep their order',top.lastElementChild===ph&&ph.previousElementSibling===p('m-glare')&&
       [...p('m-views').children].map(c=>c.textContent).join('|')==='Chat|Programs|★|Context|View'&&ph.getAttribute('aria-label')==='Help');
     const scrollbar=390-pd.documentElement.clientWidth,width=async px=>{frame.style.width=(px+scrollbar)+'px';await sleep(30);return pd.documentElement.clientWidth===px;};
