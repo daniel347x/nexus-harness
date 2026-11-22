@@ -327,16 +327,21 @@ def _opendesign_reader_configured() -> bool:
     return any(account.provider == "opendesign" and account.enabled for account in accounts)
 
 
+def meter_point_scale(unit, limit_value) -> float:
+    """Points per native meter unit: percent already is points."""
+    return 100.0 / limit_value if limit_value and str(unit or "percent") != "percent" else 1.0
+
+
 def read_logins(conn, now: float, until: float | None, aim: float,
-                db_path: Path | None = None) -> tuple[list[dict], list[dict]]:
+                db_path: Path | None = None, *, read_only: bool = False) -> tuple[list[dict], list[dict]]:
     """Meter and estimated windows retain source age; configured Open Design uses only its real meter,
-    never retained or historical ledger rows. Removing the reader restores that ledger source."""
+    never retained or historical ledger rows. Read-only consumers need only the existing meter table."""
     from oc_usage import CLAUDE_ANNUAL_SOURCE, claude_observation_current
 
     try:
-        rows = quota.pace_report(conn, aim=aim, now=now, until=until)
+        rows = quota.pace_report(conn, aim=aim, now=now, until=until, **({"read_only": True} if read_only else {}))
     except sqlite3.OperationalError:
-        if db_path is None:
+        if db_path is None or read_only:
             raise
         # A ledger missing a quota table cannot pass pace_report's schema check read-only: read it the
         # way `oc.sh usage_db pace` does, on pace_report's own connection.
@@ -364,7 +369,7 @@ def read_logins(conn, now: float, until: float | None, aim: float,
                             "AND window=? AND observed_at<=? ORDER BY observed_at DESC LIMIT 1",
                       (row["provider"], row["account"], row["window"], now))
         limit_value = limit[0]["limit_value"] if limit else None
-        scale = (100.0 / limit_value if limit_value and str(row.get("unit") or "percent") != "percent" else 1.0)
+        scale = meter_point_scale(row.get("unit"), limit_value)
         pace = row.get("pace") or {}
         burns = pace.get("burn_per_hour") or {}
         used = pace.get("estimated_percent_used", row.get("used_percent"))
@@ -396,13 +401,48 @@ def read_logins(conn, now: float, until: float | None, aim: float,
 
 # ----------------------------------------------------------------------------- spend by program
 
-def read_spend(conn, start: float, end: float) -> list[dict]:
-    """Every call in [start, end), with its session's program, row code, role, agent and title."""
+def spend_family(provider, *, split_other=False) -> str:
+    return CALL_FAMILIES.get(provider) or (f"provider:{provider}" if split_other and provider else "other")
+
+
+def primary_family_points(logins) -> dict[str, float]:
+    """The six-hour burn in points on each family's primary window, summed across logins."""
+    points: dict[str, float] = {}
+    for login in logins:
+        family = login["family"]
+        if login["window"] == PRIMARY_WINDOW.get(family) and login["burn_h6"] is not None:
+            points[family] = points.get(family, 0.0) + max(login["burn_h6"], 0.0) * (login["span_h6"] or 6.0)
+    return points
+
+
+def api_point_rates(usd_by_family, family_points) -> dict[str, float | None]:
+    """Posture's family conversion: primary-window points divided by API value in the same slice."""
+    return {f: (family_points[f] / usd) if usd and f in family_points else None
+            for f, usd in usd_by_family.items()}
+
+
+# @beacon[
+#   id=oc-posture@read_spend,
+#   slice_labels=opc-allocator-agent,opc-boom,
+#   kind=ast,
+#   comment=Read a half-open call window with program ownership and role evidence. The usage boom rolls calls up in SQLite by session, provider and billing account and keeps separate price and credit totals plus the count of calls with neither.,
+# ]
+def read_spend(conn, start: float, end: float, *, by_session: bool = False) -> list[dict]:
+    """Read calls or session rollups in [start, end), joined to the same program and role evidence."""
+    calls = "calls c"
+    extra = ""
+    bounds = "WHERE c.timestamp>=? AND c.timestamp<?"
+    if by_session:
+        calls = ("(SELECT session_id, provider, billing_account, max(timestamp) AS timestamp, "
+                 "sum(api_proxy_usd) AS api_proxy_usd, sum(glm_credits) AS glm_credits, count(*) AS calls, "
+                 "count(CASE WHEN api_proxy_usd IS NULL AND glm_credits IS NULL THEN 1 END) AS unpriced_calls "
+                 "FROM calls WHERE timestamp>=? AND timestamp<? GROUP BY session_id, provider, billing_account) c")
+        extra = ", c.glm_credits, c.calls, c.unpriced_calls, s.stamp_launcher"
+        bounds = "ORDER BY c.session_id, c.provider, c.billing_account"
     base = ("SELECT c.session_id, c.timestamp, c.provider, c.billing_account, c.api_proxy_usd, "
             "s.program_root, s.stamp_program, s.seat_role, s.agent, s.title, p.kind AS program_kind, "
-            "p.name AS program_name, {code} AS row_code FROM calls c "
-            "LEFT JOIN sessions s ON s.id=c.session_id LEFT JOIN programs p ON p.id=s.program_root {join}"
-            "WHERE c.timestamp>=? AND c.timestamp<?")
+            f"p.name AS program_name, {{code}} AS row_code{extra} FROM {calls} "
+            "LEFT JOIN sessions s ON s.id=c.session_id LEFT JOIN programs p ON p.id=s.program_root {join}" + bounds)
     try:
         return _rows(conn, base.format(code="sr.row_code",
                                         join="LEFT JOIN session_rows sr ON sr.session_id=c.session_id "),
@@ -563,7 +603,7 @@ def aggregate_spend(calls: list[dict], *, now: float, family_points: dict[str, f
     outside: dict[str, dict[str, float]] = {}
     claude = {"h6": 0.0, "h6_programs": 0.0, "h1": 0.0, "h1_programs": 0.0}
     for call in calls:
-        family = CALL_FAMILIES.get(call["provider"] or "", "other")
+        family = spend_family(call["provider"])
         usd = float(call["api_proxy_usd"] or 0.0)
         totals[family] = totals.get(family, 0.0) + usd
         program = program_key(call["program_root"], call["stamp_program"], call["program_kind"])
@@ -590,8 +630,7 @@ def aggregate_spend(calls: list[dict], *, now: float, family_points: dict[str, f
         group["usd"] += usd
         group["sessions"].add(call["session_id"])
         group["last_call"] = max(group["last_call"], call["timestamp"])
-    factor = {f: (family_points[f] / totals[f]) if totals.get(f) and f in family_points else None
-              for f in totals}
+    factor = api_point_rates(totals, family_points)
     for entry in programs.values():
         for family, fam in entry["families"].items():
             rate = factor.get(family)
@@ -752,7 +791,7 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Assemble one read-only ledger snapshot with spike-lowered lines and program spend, and join separately observed Claude sign-in windows to live login proposals only. Historical replay never reads today's Claude sign-ins.,
+#   comment=Assemble one read-only ledger snapshot with spike-lowered lines and program spend using the shared primary-window point conversion. Join separately observed Claude sign-in windows to live proposals only; historical replay never reads today's Claude sign-ins.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,
@@ -789,12 +828,7 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
         factor = spike_factor(login["family"], login["resets_at"], spikes)
         login["lowered_line"] = None if login["line"] is None else login["line"] * factor
     calls = read_spend(conn, now - SPEND_WINDOW, until)
-    family_points = {}
-    for login in logins:
-        if login["window"] == PRIMARY_WINDOW.get(login["family"]) and login["burn_h6"] is not None:
-            family_points[login["family"]] = (family_points.get(login["family"], 0.0) +
-                                              max(login["burn_h6"], 0.0) * (login["span_h6"] or 6.0))
-    spend = aggregate_spend(calls, now=now, family_points=family_points)
+    spend = aggregate_spend(calls, now=now, family_points=primary_family_points(logins))
     families = family_table(logins, spend, aim=aim, buffer_a_day=buffer_a_day)
     selected = selected_logins(conn, until, replay)
     for login in logins:

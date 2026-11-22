@@ -28,6 +28,7 @@ Usage:
     oc.sh view                                  # NOW: every program and Manager job active in the last 48 h, one line
                                                 #   each: running, then halted/stuck (needs you), then the newest finished
     oc.sh view --since 6h                       # NOW over another window (90m, 6h, 2d)
+    oc.sh view --usage --since 6h               # recorded burn by program and provider, no model or agent
     oc.sh view -v                               # NOW, rich: per running/needs-you program the 📇 card, the current
                                                 #   Conductor's newest five messages (its newest round whole) + latest
                                                 #   tool call, the previous Conductor's closing turn, busy sessions and
@@ -1766,15 +1767,21 @@ def _sealed_model(ap, value, twin, parse, default):
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Routes existing selectors plus the one verbose boom, look or ask. With no question -v is the sealed standing account (--summary-model); --wait includes its freshness check or eligible replacement even with a cache hit. A nonblank question on the verbose path is always a tool question; --tools SIZE sets its size, and one hint normalization serves --hint and --hint-file. A question needs exactly one named program and cannot use --summary-model; --no-summary wins, and a boom seat can only look with --no-summary. --standalone keeps an agent's question out of Dan's thread; --prompt-author marks the program's prompt author's question, an ordinary one in the same history, and names its asking session to the boom's agents as waiting. --wait-on preserves the receipt's program, question, standalone and prompt-author flags, no-Chinese rule, size and tool overrides without resending. Help distinguishes proven Manager text pending from other callers and JSON; --find routes to program search.,
+#   comment=Route --usage to the local ledger before loading any summary options. Otherwise route the existing selectors and --find, the sealed standing account with -v, and tool questions with one named program. --no-summary wins; --wait-on restores the receipt without resending.,
 # ]
 def main(argv: list[str] | None = None) -> None:
-    """Route classic selectors, standing accounts and tool questions, with optional waiting."""
+    """Route usage, classic selectors, standing accounts and tool questions."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    flags = argv[:argv.index("--")] if "--" in argv else argv
+    if "--usage" in flags:
+        from oc_view_usage import run_usage
+        sys.exit(run_usage(argv))
+
     from oc_view_cache import TOOL_DEFAULT_SIZE, TOOL_MAX_TOKENS, TOOL_MIN_TOKENS, TOOL_SIZES, tool_numbers
     from oc_view_summary import DEFAULT_MODEL, TOOL_COMBINER_MODEL
-    argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description="one boom: bare = NOW (every program and Manager job active in the last 48 h, one line each; "
-                                             "-v rich per program); --running per session; --recent N; named-program conductors/reports + modal")
+                                             "-v rich per program); --running per session; --recent N; named-program conductors/reports + modal; "
+                                             "--usage for ledger burn (oc.sh view --usage --help)")
     ap.add_argument("--since", metavar="SPAN", help="NOW view: the activity window, e.g. 6h, 2d, 90m (default 48h)")
     ap.add_argument("--json", action="store_true", help="NOW or --running: one structured JSON object "
                     "(Boom v1 NOW envelope; the running pool/accounts envelope for --running); named programs require -v; no modal")

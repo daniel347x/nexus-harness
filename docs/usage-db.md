@@ -33,6 +33,24 @@ exclusion: the shared ledger stays complete; `report --program` selects it.
 `--until` is exclusive and defaults to now. A narrower build never deletes older
 data.
 
+## Burn per program
+
+`bash scripts/oc.sh view --usage --since 6h` reads recorded burn by program and provider, with no model, agent or
+live service call. Use a duration back from `--until`, or a zoned ISO start; `--until` is exclusive and defaults to
+now. `--program '[ap:6MU3WV]'` adds that program's role split without changing the window totals. `--json` emits
+`oc-view-usage/1`; `OC_USAGE_DB` or `--db PATH` selects a ledger. The report gives the newest call in the window
+and in the ledger, plus the build frontier. Reading never forces a build.
+
+The view applies Posture's six-hour family conversion at the window's end to the selected calls. GLM carries
+credits, not API dollars: the primary weekly meter's credit limit converts them to points when known. Families
+without a usable point rate show their API value (or GLM credits if the limit is missing). Rows sort by total
+estimated points, then API dollars without points; the units are not added to each other. These are estimates, not
+per-seat quota debits or a bill. The ledger cannot show unrecorded traffic, including sealed Claude calls. Missing
+prices stay counted, not priced at zero. Programs use saved boom titles and the ledger; forklifts join by exact
+Conductor launch metadata or stamped launch sender. Without a unique link, they stay in **Forks and forklifts**.
+
+## Detailed report
+
 `usage_db report` takes the same window flags. `--program`, `--role`, `--model`,
 `--level`, `--provider` and `--account` select the rows; `--hours-per-week`
 (default 168) is the workload target for seats-per-quota figures;

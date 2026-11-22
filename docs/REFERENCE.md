@@ -310,6 +310,10 @@ interrupted move is completed by repeating that registry operation, never by lau
 
 ## The boom
 
+For burn rather than status, `oc.sh view --usage --since 6h` reads the SQLite ledger in seconds without a model
+or agent. It splits provider spend by named program and Manager lane, gives the window and ledger freshness,
+and takes `--program '[ap:PROG]'` for a role split or `--json` for the same data. See [Burn per program](usage-db.md#commands).
+
 `oc.sh view` alone is the NOW view (`scripts/oc_view_now.py`): every program and Manager job with activity in
 the last 48 hours (`--since 6h`, `2d`, `90m`), one line each. Running programs come first, then the programs
 that need Dan (their 📇 card says halted, stuck or kept), then the ten newest finished, each with its card's

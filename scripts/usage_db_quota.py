@@ -1455,10 +1455,10 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
 #   id=usage-db@pace_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read newest windows and balances with their original observation, pace and peak clocks. Annual Claude rows retain their credential provenance; ledger snapshots remain estimated. Historical replay keeps its moment cut.,
+#   comment=Read newest windows and balances with original observation clocks and provenance. Historical replay keeps its moment cut, and an existing read-only connection can skip schema setup.,
 # ]
 def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None,
-                until: float | None = None) -> list[dict]:
+                until: float | None = None, *, read_only: bool = False) -> list[dict]:
     """Every window's pace from the database, defaulting to the data-owned aim, with no live reading.
 
     ``until`` replays a past moment (``oc.sh posture --at``; pass ``now=until``): every reading
@@ -1466,11 +1466,13 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
     newest reading is the newest one at that moment. None, the default, reads everything as before.
     Ledger snapshots use their sample clock for the series and retain the call
     database's original observation clock for freshness, even after a failed read.
+    A read-only caller supplies an existing connection and skips schema setup.
     """
     now = time.time() if now is None else now
     conn, owns = _connect(db)
     try:
-        _ensure_schema(conn)
+        if not read_only:
+            _ensure_schema(conn)
         since = now - PACE_SERIES_DAYS * 86400
         cut, cut_args = _until_clause("observed_at", until)
         groups = conn.execute(
