@@ -366,7 +366,7 @@ def test_relay_stamp_entries_are_additive_and_keep_the_family_order():
     additions = {
         "IMPL.step_up": "takes a piece a cheaper implementer handed up",
         "IMPL.acceptance_tests": "writes a relay series' acceptance tests before its legs",
-        "AUDIT_SPEC.readiness": "reads a relay series' plan as its implementer would, before arming",
+        "AUDIT_SPEC.readiness": "reads a plan as its implementer would, before the build (a relay series or an ordinary leg)",
         "AUDIT_IMPL.piece_check": "checks one finished relay piece before its dependants start",
     }
     roles = {"step down implementer": "IMPL.primary", "step up implementer": "IMPL.step_up",

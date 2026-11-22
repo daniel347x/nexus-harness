@@ -85,7 +85,7 @@ ROWS: dict[str, str] = {
     "AUDIT_SPEC.findings": "findings auditor",
     "AUDIT_SPEC.adjudicator": "adjudicator",
     "AUDIT_SPEC.strictness": "strictness pass",
-    "AUDIT_SPEC.readiness": "reads a relay series' plan as its implementer would, before arming",
+    "AUDIT_SPEC.readiness": "reads a plan as its implementer would, before the build (a relay series or an ordinary leg)",
     "AUDIT_IMPL": "Implementation audit",
     "AUDIT_IMPL.single": "single auditor",
     "AUDIT_IMPL.findings": "findings auditor",
