@@ -46,7 +46,8 @@ window.opcHelpContent = {
     + 'the fallback straight to the primary, three pass-through cases only); later that day, the tab brought to the inbox as landed on `main` at `1850b0ce`: '
     + 'its bell (`oc_inbox_agent.bell`, `watch`, `ring_facts`, `oc_launch.inbox_watch`, `oc_seat.forklift_wait`, `oc.sh doorbells`), its halt bar and `rule N` '
     + '(its job page\'s *The halt bar*), its hourly check-in while no `#mgr-watch` page is open (`finding`, `oc_managers.current_watch`), '
-    + 'Inbox-001\'s start-up [ap:P4IUX5] and the Standing agents history (`standing-agents.js`).',
+    + 'Inbox-001\'s start-up [ap:P4IUX5] and the Standing agents history (`standing-agents.js`); '
+    + '2026-11-22 · quick program legs and forklift stop delivery against companion commits `e72f0491`, `441b4a20` and `9790e5d1`.',
   glance: {
     title: 'At a glance',
     sub: 'three kinds, one rule each',
@@ -223,7 +224,7 @@ window.opcHelpContent = {
               ['The prompt goes in', 'Nothing is written for it. The conversation up to the call (your request and your go) is the request. The forklift then writes the program\'s own records itself, exactly as the Manager would: a quick program\'s job, or everything a full program starts from.'],
               ['The long answer lives', '`🚜 Forklift · ‹title›`: the call creates it in the session Dock and prints its handle. The forklift fills it in: its [[ROUTE]] line, the program\'s Purpose, its root, its job, the ids of its Conductor and worker, anything else it created, and the minor issues and choices it made. Or, when it launched nothing, why: the message it passed on, the event it waits for, or its question for you.'],
               ['What comes back', 'Its final message: the same report, the Anchor Point\'s handle first. For a forklift the chat copy is nearly the whole report.'],
-              ['The doorbell', 'The call, once. By default (`--doorbell launch`) it rings when the forklift ends, with its final message and a `🚀 launched: ‹Conductor id› · ‹root› · quick|full` line. With `--doorbell program` it does not ring at the launch: it goes on waiting, now on the quick program\'s Conductor, and rings when that Conductor stops (see Quick program). `--doorbell none`: nothing.'],
+              ['The doorbell', 'The call, once. If the forklift launches nothing or launches a full program, it rings when the forklift ends, with its final report and, on launch, a `🚀 launched: ‹Conductor id› · ‹root› · full` line. For a quick program, the default (`--doorbell auto`) follows the report\'s last line: `RING: NOW · why` rings when the forklift ends, like `--doorbell launch`; `RING: AT END · why` waits for the program to stop, then rings with the forklift\'s report first and the Conductor\'s closing message after it. A missing or unreadable line rings now. If the inbox is not covering or cannot confirm delivery, auto rings at the launch. `--doorbell program` explicitly asks to wait and can still wait directly when no inbox covers. While the inbox covers, it counts the stop as delivered only once the stop\'s own text is in the Manager\'s conversation (on Claude Code, once the Manager has read the call\'s output; its notice only points to it). If the report never reaches the Manager, the inbox\'s batch carries the stop. `--doorbell none`: nothing.'],
               ['Steering it', 'While it prepares: `oc.sh steer "[ap:REPORT]" --sid ‹forklift id› --socket "[ap:REPORT]" --rules --record --file …`, where REPORT is its `🚜 Forklift` Anchor Point. Once it has launched, steer the program\'s Conductor instead.'],
             ],
             fine: [
@@ -263,7 +264,7 @@ window.opcHelpContent = {
               ['The routes', 'Who writes the first worker\'s prompt is the whole difference. `fresh`: a new worker reads the job and chooses its own reading. `scouted`: the Conductor scouts first, adds its findings to the job, then starts the worker. `fork`: the worker is a fork of the Manager\'s conversation (OpenCode Managers only, with `--fork-from ses_…`).'],
             ],
             fine: [
-              '- One primary worker at a time. When a worker stops with more to do, the Conductor starts the next leg on a new socket, up to `--continuations` further workers (10 by default: a backstop against a runaway program, not a work limit).',
+              '- One primary worker at a time. When a worker stops with more to do, the Conductor starts the next leg on a new socket, as many legs as the work needs.',
               '- When the rest of the work would be better split, or needs the full procedure, the Conductor promotes the program in place, without asking: same root, same contract, same results.',
               '- `--authority` carries your launch words: who asked for it, in which session, and when.',
               '- `--row CODE` is required: the job\'s kind of work, for the usage records, which the Conductor passes on to the workers it starts.',
@@ -977,7 +978,7 @@ window.opcHelpContent = {
             '**A ring gives the outcome, not a verdict on the job.** Still running needs a re-arm; handed over belongs to the newer Manager; stopped means read the job\'s Anchor Point.',
             '**Where you see it.** The text lands in the Manager\'s conversation as the result of a background task. The Manager App shows that a doorbell woke the Manager (a 🔔 on that round), not the text itself: the Manager reads the result and tells you.',
             '**A session of its own never rings by itself.** A quick worker, a program worker and a Conductor send no notice when they stop. Only a wait someone started brings the news.',
-            '**While the [[inbox agent]] covers, a program\'s stop rings the inbox, not the Manager.** Every Conductor start (`oc.sh quick`, `oc.sh launch`, a forklift\'s, a self-resume) registers its program with the inbox\'s [[bell]] and prints `📥 Inbox-NNN watches [ap:PROG] …` in place of the 🛎️ line. The Manager arms no doorbell of its own, and the stop rides the inbox\'s next batch. A forklift\'s `--doorbell program` then rings at the launch; its own `--fork-self` call stays the Manager\'s doorbell. {{ib-reaches/ib-r-finish|A program finishing}}',
+            '**While the [[inbox agent]] covers, its bell records every program stop.** Every Conductor start (`oc.sh quick`, `oc.sh launch`, a forklift\'s, a self-resume) registers the program with the inbox\'s [[bell]] and prints `📥 Inbox-NNN watches [ap:PROG] …` in place of the 🛎️ line. The Manager does not arm a separate wait. A forklift waiting for its quick program\'s end (`RING: AT END` or `--doorbell program`) can claim that stop and bring it with its own report. The stop counts as delivered only once the stop\'s own text is in the Manager\'s conversation (on Claude Code, once the Manager has read the call\'s output; its notice only points to it). If the call ends before the program stops, or if its report never reaches the Manager, the inbox\'s batch carries the stop. {{ib-reaches/ib-r-finish|A program finishing}}',
           ]},
           {group: 'Fine print'},
           {text: [
@@ -2733,7 +2734,7 @@ window.opcHelpContent = {
             fields: [
               ['How it is watched', 'Every Conductor start registers its program with the inbox while it covers (`oc.sh quick`, `oc.sh launch`, a forklift\'s, a self-resume), and prints `📥 Inbox-NNN watches [ap:PROG] …: … arm no doorbell of your own.` in place of the 🛎️ line. Anything else: `oc.sh inbox_agent watch ‹id›`.'],
               ['A HALT', 'Wakes the inbox for its [[halt bar]]: it rules on it, or holds it for the batch. Any other stop wakes it only to arm a tick, when none runs.'],
-              ['A forklift\'s own call', 'Its `--fork-self` call stays the Manager\'s doorbell; with `--doorbell program` it rings at the launch, since the inbox watches the program.'],
+              ['A forklift\'s own call', 'Its `--fork-self` call stays the Manager\'s doorbell. When it waits for its quick program\'s end (`RING: AT END` or `--doorbell program`), it can claim the stop from the inbox and bring it with its own report. If it cannot claim the stop, it rings at the launch. The inbox counts the stop as delivered only once the stop\'s own text is in the Manager\'s conversation (on Claude Code, once the Manager has read the call\'s output; its notice only points to it). If the call ends before the program stops, or if its report never reaches the Manager, the inbox\'s batch carries the stop.'],
               ['Not covering', 'The Manager arms its own doorbells, as before.'],
             ],
             fine: [
