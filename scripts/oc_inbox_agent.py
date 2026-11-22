@@ -83,7 +83,7 @@ TOKEN = "📥"
 OPEN = ("new", "held", "urgent")   # an item still owed something: a disposition, or an answer from the primary
 CLAIMED, DELIVERING = "claimed", "delivering"   # a stop held for a forklift's doorbell; taken by it, awaiting receipt
 FOR_CALL = (CLAIMED, DELIVERING)   # outside OPEN, so no batch (and no older inbox code) ever takes one
-RECEIPTS = 1                # a bell's capability: it holds claimed stops and settles deliveries on a Manager receipt
+RECEIPTS = 2                # a bell's capability: it holds claimed stops and settles them on the stop's own text (2)
 RECEIPT_WAIT = 2 * 3600.0   # a delivery still pending or unreadable this long after its call ended rides the batch
 ARROW = r"(?:→|->|⟶|=>)"
 REPLY_LINE = re.compile(
@@ -1818,6 +1818,12 @@ def _receipt(call: dict, **kw) -> dict:
     return oc_call_receipt.receipt(call, **kw)
 
 
+def stop_marker(n: int) -> str:
+    """The text that opens and closes a forklift doorbell's report of stop N (oc_seat.inbox_claim_wait): its
+    receipt is this text in the Manager's conversation, never a bare completion notice."""
+    return f"its program stopped ({TOKEN}{n})"
+
+
 # @beacon[
 #   id=oc-inbox-agent@settle_claims,
 #   slice_labels=opc-allocator-agent,
@@ -1840,7 +1846,8 @@ def settle_claims(*, state_dir=None, now: float | None = None, receipt=None, ali
         if i.get("state") != DELIVERING or alive(d) is not False:
             continue      # its call still runs (or cannot be told): never settled, never returned
         ended = d.get("ended_seen_at") or now
-        verdicts[i["n"]] = (reader(d.get("call") or {}, ended_for=now - ended, now=now), ended)
+        verdicts[i["n"]] = (reader(d.get("call") or {}, ended_for=now - ended, now=now, marker=stop_marker(i["n"])),
+                            ended)
     out = {"lapsed": [], "settled": [], "returned": [], "waiting": []}
     if not (lapse or stale or verdicts):
         return out
@@ -1867,7 +1874,7 @@ def settle_claims(*, state_dir=None, now: float | None = None, receipt=None, ali
                                  "is in the Manager's conversation")
                 out["settled"].append(n)
             elif seen["verdict"] in ("received", "lost") or now - ended >= RECEIPT_WAIT:
-                why = ("its doorbell's notice arrived without the printed report" if seen["verdict"] == "received"
+                why = ("its report reached the Manager unfinished" if seen["verdict"] == "received"
                        else f"its doorbell's notice never reached the Manager: {seen['why']}"
                        if seen["verdict"] == "lost" else f"no receipt {int(RECEIPT_WAIT // 60)} min after its "
                        f"doorbell ended: {seen['why']}")

@@ -4128,7 +4128,7 @@ def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, c
             if look["state"] == "ready":
                 ok, why = primary() if primary else (True, "")
                 if ok is not True:
-                    print(f"📥 its program stopped ({oc_inbox_agent.TOKEN}{look['item']['n']}), but {why}: this "
+                    print(f"📥 {oc_inbox_agent.TOKEN}{look['item']['n']}: its program stopped, but {why}: this "
                           f"doorbell lets go, and {title}'s batch carries the stop to the current primary.", flush=True)
                     return oc_doorbell.Outcome(0, f"🚜 forklift launched: {root} · {cid}; its stop goes to the "
                                                   "current primary in the inbox's batch")
@@ -4181,13 +4181,15 @@ def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, c
             except Exception:  # noqa: BLE001 — a gone claim lapses anyway: the bell then leaves its stop to the batch
                 pass
     n = delivered["n"]
-    print(f"🏁 its program stopped ({oc_inbox_agent.TOKEN}{n}): {delivered.get('summary')}", flush=True)
+    stop = f"its program stopped ({oc_inbox_agent.TOKEN}{n}): {delivered.get('summary')}"
     target = (look.get("watch") or {}).get("target") or cid
     closing_message(target)
     quick_result(target, None if root == "?" else root)
-    # Printed and flushed first, then marked: settle_claims settles only a receipt for a complete report.
-    return oc_doorbell.Outcome(0, f"🚜 forklift launched: {root} · {cid}; its program stopped: "
-                                  f"{delivered.get('summary')}", after=lambda: oc_inbox_agent.delivered_printed(n))
+    print(f"🏁 {stop}", flush=True)   # the stop marker opens (headline) and closes the report: a cut preview keeps one
+    # Printed and flushed first, then marked: settle_claims settles only once the stop's own text is in the Manager's
+    # conversation (oc_inbox_agent.stop_marker), never on a bare notice.
+    return oc_doorbell.Outcome(0, f"🚜 forklift launched: {root} · {cid}; {stop}",
+                               after=lambda: oc_inbox_agent.delivered_printed(n))
 
 
 def manager_is_primary(conversation: str) -> tuple[bool | None, str]:

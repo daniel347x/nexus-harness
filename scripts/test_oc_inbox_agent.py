@@ -1064,7 +1064,7 @@ def test_a_receipt_for_a_report_never_marked_printed_returns_the_stop_to_the_bat
     out = inbox.settle_claims(state_dir=tmp_path, now=T0 + 32 * MIN, receipt=reader("received"), alive=gone)
     assert out["returned"] == [n]
     item = item_of(tmp_path, n)
-    assert item["state"] == "held" and "arrived without the printed report" in item["returned_why"]
+    assert item["state"] == "held" and "reached the Manager unfinished" in item["returned_why"]
     assert [i["n"] for i in inbox.waiting(inbox.load(tmp_path))] == [n]
 
 

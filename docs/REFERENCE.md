@@ -860,10 +860,10 @@ with the final message printed. For a quick program `--doorbell auto` (the defau
 missing or malformed line rings now. `--doorbell program` waits, within what is left of the same `--max`, for that
 program's stop and rings once with both final messages: while the inbox agent covers, it claims the stop from the
 inbox's own watch (`oc_inbox_agent.claim`; the stop is `claimed`, then `delivering`, never batched), and the stop is
-settled only on a Manager-side receipt, the call's own completion notice in the Manager's conversation
-(`oc_call_receipt`: Claude, the `<task-notification>` naming its task in the native transcript; OpenCode, its
-`synthetic` shell notice in the session history); a call that ends first (`--max`, a restart) or whose notice never
-arrives leaves the stop to the batch. With no inbox, `program` follows the Conductor to its first stop, while auto's
+settled only on a Manager-side receipt, the stop's own text in the Manager's conversation (`oc_call_receipt`:
+Claude, a tool result in the native transcript where the Manager read the call's output, since its notice only points
+into /tmp; OpenCode, the `synthetic` shell notice whose text carries it); a call that ends first (`--max`, a restart),
+or whose report never reaches the Manager, leaves the stop to the batch. With no inbox, `program` follows the Conductor to its first stop, while auto's
 AT END rings now. AT END also rings now, exactly as before, while any piece of that receipt does not answer
 (`oc_seat.claim_identity`: a background call of the current primary, a readable receipt, an inbox bell started on
 this code). `--doorbell none` rings nothing.

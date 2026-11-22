@@ -711,8 +711,9 @@ missing Results and unconfirmed launches stay non-zero) or a full program's laun
 forklift) and rings once when it stops, the forklift's final message first, ending with `📌 result [ap:…]` from the
 root's `quick_state` (as does a Manager's `seat wait` on a quick Conductor, whose final message it also prints whole).
 While the inbox agent covers, that wait claims the stop from the inbox's watch, so its batch never carries it too, and
-the stop is settled only once this call's own `<task-notification>` is in the Manager's native transcript
-(`oc_call_receipt`); a call that ends first, or whose notice never arrives, leaves it to the batch. AT END rings now,
+the stop is settled only once its own text is in the Manager's native transcript, read from the call's output (the
+`<task-notification>` only points into /tmp; `oc_call_receipt`); a call that ends first, or whose report is not read
+before its output is gone, leaves it to the batch. AT END rings now,
 as before, with no inbox, or while any piece of that receipt does not answer (`oc_seat.claim_identity`); no readable
 line rings now. `--doorbell none` rings nothing. Still running prints the re-arm
 (`oc.sh seat wait cc-… --tail 20000` or `--forklift cc-…`) and exits 0 for a proven Manager; handed over also exits 0

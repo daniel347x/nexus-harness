@@ -19,8 +19,13 @@ conversation, is a Manager-side receipt: an inbox transaction, flushed output or
       shellID) with state completed, whose text carries the output; a notice still in the session inbox, or a shell
       still settling, is pending; a cancelled or failed notice is lost (it carries no output).
 
-receipt(call) → {verdict: received · pending · lost · unknown, why, evidence}. Only received settles a stop; lost
-returns it to the inbox's batch; pending and unknown wait, bounded by the caller. Nothing here writes anything.
+receipt(call, marker=…) → {verdict: received · pending · lost · unknown, why, evidence}. A notice is not the stop:
+a Claude notice carries only a summary and a pointer into /tmp. So `received` means the stop's own text (`marker`,
+which opens and closes the report) is in a durable model-facing record of the Manager's conversation: on Claude a
+tool result in which the Manager read the call's output (or a notice that carries it); on OpenCode the completed
+shell notice's own text. A Claude notice not yet read is pending while its output file exists and lost once it is gone;
+an OpenCode notice without the marker is lost. Only received settles a stop; lost returns it to the inbox's batch;
+pending and unknown wait, bounded by the caller. Nothing here writes anything.
 """
 from __future__ import annotations
 
@@ -184,6 +189,21 @@ def _text(value) -> str:
     return ""
 
 
+def _said(record: dict) -> str:
+    """All model-facing text of one main-chain `user` or `attachment` record: its text, every tool result (the
+    Manager reading a call's output), or a queued command's prompt; '' for anything else."""
+    if record.get("isSidechain") is True or record.get("type") not in ("user", "attachment"):
+        return ""
+    if record["type"] == "attachment":
+        att = record.get("attachment") if isinstance(record.get("attachment"), dict) else {}
+        return _text(att.get("prompt"))
+    content = (record.get("message") if isinstance(record.get("message"), dict) else {}).get("content")
+    if not isinstance(content, list):
+        return _text(content)
+    return "\n".join(_text(b.get("content")) if isinstance(b, dict) and b.get("type") == "tool_result"
+                     else _text([b]) for b in content)
+
+
 def _notice_text(record: dict) -> str | None:
     """A model-facing task notice's text on the main chain: a `user` record whose origin is a task notification, or
     a `queued_command` attachment carrying one; None for any other record."""
@@ -208,25 +228,28 @@ def _notice_text(record: dict) -> str | None:
 #   id=oc-call-receipt@receipt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Read-only Manager-side receipt for one ended call: Claude, the model-facing task-notification record naming its task id in the Manager's native transcript (received), a queue enqueue while that Claude Code process lives (pending), the process gone, the notice removed unread or none queued past NOTICE_GRACE (lost); OpenCode, the session's synthetic shell notice for its shell id with state completed (received), in the session inbox or still settling (pending), cancelled or failed (lost). Unreadable is unknown. Never writes.,
+#   comment=Read-only Manager-side receipt for one ended call: received only when the stop's own text (marker) is in a durable model-facing record of the Manager's conversation, never a bare notice. Claude: a main-chain tool result in which the Manager read the call's output, in its native transcript; the task notice alone is pending while its /tmp output exists and lost once that is gone; a queue enqueue while that Claude Code process lives is pending; the process gone, the notice removed unread, or none queued past NOTICE_GRACE is lost. OpenCode: the completed synthetic shell notice carrying the marker (received), in the session inbox or still settling (pending), without the marker, cancelled or failed (lost). Unreadable is unknown. Never writes.,
 # ]
-def receipt(call: dict, *, ended_for: float | None = None, now: float | None = None) -> dict:
+def receipt(call: dict, *, ended_for: float | None = None, now: float | None = None, marker: str = "") -> dict:
     """The receipt verdict for `call` (own_call's identity), whose process ended `ended_for` seconds ago (None: not
-    known to have ended; then nothing is called lost for want of a notice)."""
+    known to have ended; then nothing is called lost for want of a notice); `marker` is the stop's own text."""
     now = time.time() if now is None else now
+    if not marker:
+        return _verdict("unknown", "no stop text to look for: a bare notice is never a receipt")
     try:
         if call.get("runtime") == "claude":
-            return _claude_receipt(call, ended_for)
+            return _claude_receipt(call, ended_for, marker)
         if call.get("runtime") == "opencode":
-            return _opencode_receipt(call, ended_for)
+            return _opencode_receipt(call, ended_for, marker)
     except Exception as e:  # noqa: BLE001 — never a guess: the caller waits, bounded, then the batch carries it
         return _verdict("unknown", f"its receipt could not be read ({str(e).splitlines()[0][:160] if str(e) else type(e).__name__})")
     return _verdict("unknown", "this call names no runtime whose receipt this script reads")
 
 
-def _claude_receipt(call: dict, ended_for: float | None) -> dict:
+def _claude_receipt(call: dict, ended_for: float | None, marker: str) -> dict:
     path, task = Path(call["transcript"]), str(call["task_id"])
     tag = f"<task-id>{task}</task-id>"
+    probe = marker.split("(")[0].encode()     # ASCII: the transcript may escape the marker's emoji
     try:
         size = path.stat().st_size
     except OSError as e:
@@ -237,25 +260,32 @@ def _claude_receipt(call: dict, ended_for: float | None) -> dict:
     with path.open("rb") as fh:
         fh.seek(start)
         lines = fh.read(size - start).split(b"\n")
-    queued, dropped = False, None
+    queued, dropped, noticed = False, None, None
     for raw in lines:
-        if tag.encode() not in raw:
+        if tag.encode() not in raw and probe not in raw:
             continue
         record = _parse(raw)
         if record is None:
             continue
+        if marker in _said(record):
+            return _verdict("received", "its stop is in the Manager's conversation", uuid=record.get("uuid"),
+                            at=record.get("timestamp"), record=record.get("type"))
         text = _notice_text(record)
         if text is not None and tag in text:
-            status = re.search(r"<status>([^<]*)</status>", text)
-            return _verdict("received", "its notice is in the Manager's conversation",
-                            uuid=record.get("uuid"), at=record.get("timestamp"), record=record.get("type"),
-                            status=status.group(1) if status else None)
+            noticed = record.get("uuid") or "?"
+            continue
         if record.get("type") == "queue-operation" and tag in _text(record.get("content")):
             # In file order: a notice removed unread and then queued again (a requeue) is queued.
             if record.get("operation") == "enqueue":
                 queued, dropped = True, None
             elif record.get("operation") == "remove" and record.get("reason") != "absorbed_mid_turn":
                 queued, dropped = False, record.get("reason") or "removed"
+    if noticed:     # the notice is only a pointer: the stop is the Manager's once it has read the report
+        if call.get("output_file") and Path(call["output_file"]).is_file():
+            return _verdict("pending", "its notice is in the Manager's conversation; the report it points to is "
+                                       "not read yet", notice=noticed)
+        return _verdict("lost", "its notice reached the Manager, but the report it points to is gone, never read",
+                        notice=noticed)
     if dropped:
         return _verdict("lost", f"its notice was removed from the Manager's queue unread ({dropped})")
     if _proc_start(int(call.get("manager_pid") or 0)) != call.get("manager_start"):
@@ -267,16 +297,18 @@ def _claude_receipt(call: dict, ended_for: float | None) -> dict:
     return _verdict("pending", "its notice is not queued yet")
 
 
-def _opencode_receipt(call: dict, ended_for: float | None) -> dict:
+def _opencode_receipt(call: dict, ended_for: float | None, marker: str) -> dict:
     from oc_client import oc_get, oc_inbox, oc_messages
     sid, shell = call["manager"], str(call["shell_id"])
     for m in reversed(oc_messages(sid, type="synthetic")):
         md = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
         if md.get("source") != "shell" or shell not in (md.get("shellID"), md.get("jobID")):
             continue
-        if md.get("state") == "completed":
-            return _verdict("received", "its notice is in the Manager's session history", message=m.get("id"),
+        if md.get("state") == "completed" and marker in str(m.get("text") or ""):
+            return _verdict("received", "its stop is in the Manager's session history", message=m.get("id"),
                             state="completed", exit=md.get("exit"))
+        if md.get("state") == "completed":
+            return _verdict("lost", "its notice reached the Manager without the stop's text", message=m.get("id"))
         return _verdict("lost", f"its notice reached the Manager as {md.get('state') or 'unknown'}, without its output",
                         message=m.get("id"), state=md.get("state"))
     if any(shell in json.dumps(item, default=str) for item in oc_inbox(sid) or []):

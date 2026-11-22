@@ -684,12 +684,13 @@ def test_a_program_the_inbox_watches_rings_once_at_its_stop_settled_only_on_its_
                       sleep=lambda s: rung or rung.append(inbox_rings(ia, cid)))
     out = capsys.readouterr().out
     assert code == 0 and code.headline.startswith("🚜 forklift launched: [ap:ROOT21] · ")
-    assert "its program stopped: [ap:ROOT21] finished, Result ready: [ap:LEG2]" in code.headline
+    assert "its program stopped (📥1): [ap:ROOT21] finished, Result ready: [ap:LEG2]" in code.headline
     assert [(w[0], w[1]) for w in waits.calls] == [(FORK, 3000), (cid, 0)]   # then its closing words, read once
     assert world["registry"].log == [("arm", FORK), ("disarm", FORK)]      # the Bell stays on the fork's target
     assert "this doorbell has claimed its stop" in out and "only once this call's own notice is in your conversation" in out
     assert "arm no doorbell of your own" not in out and "🏁 its program stopped (📥1)" in out
-    assert out.endswith("📌 result [ap:LEG2] · quick_state done · program [ap:ROOT21]\n")
+    assert "📌 result [ap:LEG2] · quick_state done · program [ap:ROOT21]\n🏁 its program stopped (📥1)" in out
+    assert out.endswith("🏁 its program stopped (📥1): [ap:ROOT21] finished, Result ready: [ap:LEG2]\n")
     item = ia.load()["items"]["1"]
     assert item["state"] == "delivering" and item["delivery"]["call"] == CALL and "printed_at" not in item["delivery"]
     assert ia.waiting(ia.load()) == [] and "claim" not in ia.load()["watches"][cid]

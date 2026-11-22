@@ -111,12 +111,42 @@ def test_the_probe_checks_the_transcripts_form_and_the_managers_process(tmp_path
 
 # ----------------------------------------------------------------------------- Claude: the transcript decides
 
-@pytest.mark.parametrize("record", [user_notice(), absorbed()])
-def test_a_model_facing_notice_naming_its_task_is_the_receipt(tmp_path, record):
-    path = transcript(tmp_path, chatter(), queue("enqueue"), record, chatter())
-    got = rc.receipt(call(path), ended_for=5)
-    assert got["verdict"] == "received" and got["evidence"]["status"] == "completed"
-    assert got["evidence"]["uuid"] == record["uuid"]
+MARK = "its program stopped (📥7)"
+
+
+def read_report(text=f"🚜 forklift launched: [ap:ROOT] · cc-x; {MARK}: [ap:ROOT] finished\n…\n🏁 {MARK}: done"):
+    """The Manager reading the call's output: a main-chain tool result carrying the report."""
+    return {"type": "user", "uuid": "u-read", "sessionId": NATIVE, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_read", "content": [{"type": "text", "text": text}]}]}}
+
+
+def call_with_output(path, tmp_path, *, present=True):
+    out = tmp_path / f"{TASK}.output"
+    if present:
+        out.write_text(f"🚜 … {MARK}: …\n", encoding="utf-8")
+    return {**call(path), "output_file": str(out)}
+
+
+@pytest.mark.parametrize("records,present,verdict,why", [
+    ([user_notice()], True, "pending", "not read yet"),                 # a notice is only a pointer into /tmp
+    ([absorbed()], True, "pending", "not read yet"),
+    ([user_notice()], False, "lost", "the report it points to is gone, never read"),   # /tmp cleaned or rebooted
+    ([user_notice(), read_report()], True, "received", "its stop is in the Manager's conversation"),
+    ([user_notice(), read_report()], False, "received", "its stop is in the Manager's conversation"),   # read, then gone
+    ([{**absorbed(), "attachment": {**absorbed()["attachment"], "prompt": notice() + f"\n{MARK}: …"}}], False,
+     "received", "its stop"),                                            # a notice that carries the stop itself
+    ([user_notice(), read_report("🚜 … its program stopped (📥8): another stop")], False, "lost", "never read"),
+    ([user_notice(), {**read_report(), "isSidechain": True}], False, "lost", "never read")])
+def test_only_the_stops_own_text_in_the_conversation_is_a_receipt_never_a_bare_notice(tmp_path, records, present,
+                                                                                        verdict, why):
+    path = transcript(tmp_path, chatter(), queue("enqueue"), *records, chatter())
+    got = rc.receipt(call_with_output(path, tmp_path, present=present), ended_for=5, marker=MARK)
+    assert (got["verdict"], why in got["why"]) == (verdict, True)
+
+
+def test_no_marker_never_settles_anything(tmp_path):
+    path = transcript(tmp_path, user_notice(), read_report())
+    assert rc.receipt(call(path), ended_for=5)["verdict"] == "unknown"
 
 
 @pytest.mark.parametrize("records,ended_for,verdict,why", [
@@ -130,32 +160,32 @@ def test_a_model_facing_notice_naming_its_task_is_the_receipt(tmp_path, record):
     ([user_notice(isSidechain=True)], 600, "lost", "no notice was queued")])        # a subagent's chain is not the Manager's
 def test_queued_pending_dropped_and_never_queued_are_told_apart(tmp_path, records, ended_for, verdict, why):
     path = transcript(tmp_path, chatter(), *records)
-    got = rc.receipt(call(path), ended_for=ended_for)
+    got = rc.receipt(call(path), ended_for=ended_for, marker=MARK)
     assert (got["verdict"], why in got["why"]) == (verdict, True)
 
 
 def test_a_notice_queued_in_a_manager_process_that_ended_is_lost(tmp_path):
     path = transcript(tmp_path, queue("enqueue"))
-    got = rc.receipt(call(path, manager_pid=gone_pid()), ended_for=5)
+    got = rc.receipt(call(path, manager_pid=gone_pid()), ended_for=5, marker=MARK)
     assert got["verdict"] == "lost" and "process ended before its notice reached the conversation" in got["why"]
 
 
 def test_only_the_transcript_after_the_claim_counts_and_a_half_written_line_is_skipped(tmp_path):
-    path = transcript(tmp_path, user_notice())            # an older call with the same id is no receipt for this one
+    path = transcript(tmp_path, read_report())            # an older read of the same text is no receipt for this one
     offset = path.stat().st_size
     with path.open("ab") as fh:
-        fh.write(json.dumps(user_notice()).encode()[:40])  # Claude Code still writing the line
-    got = rc.receipt(call(path, offset=offset), ended_for=5)
+        fh.write(json.dumps(read_report()).encode()[:60])  # Claude Code still writing the line
+    got = rc.receipt(call(path, offset=offset), ended_for=5, marker=MARK)
     assert got["verdict"] == "pending"
     with path.open("ab") as fh:
-        fh.write(b"\n" + json.dumps(user_notice()).encode() + b"\n")
-    assert rc.receipt(call(path, offset=offset), ended_for=5)["verdict"] == "received"
+        fh.write(b"\n" + json.dumps(read_report()).encode() + b"\n")
+    assert rc.receipt(call(path, offset=offset), ended_for=5, marker=MARK)["verdict"] == "received"
 
 
 def test_an_unreadable_transcript_is_unknown_never_a_guess(tmp_path):
-    got = rc.receipt(call(tmp_path / "missing.jsonl"), ended_for=10_000)
+    got = rc.receipt(call(tmp_path / "missing.jsonl"), ended_for=10_000, marker=MARK)
     assert got["verdict"] == "unknown" and "cannot be read" in got["why"]
-    assert rc.receipt({"runtime": "?"})["verdict"] == "unknown"
+    assert rc.receipt({"runtime": "?"}, marker=MARK)["verdict"] == "unknown"
 
 
 # ----------------------------------------------------------------------------- OpenCode: the session history decides
@@ -179,14 +209,15 @@ def opencode(monkeypatch):
 OC = {"runtime": "opencode", "manager": "ses_mgr", "shell_id": "sh_7", "directory": "/mnt/e/x"}
 
 
-def shell_notice(state="completed", shell="sh_7"):
-    return {"id": "msg_n1", "type": "synthetic", "text": f'<shell id="{shell}" state="{state}" command="oc.sh …">',
+def shell_notice(state="completed", shell="sh_7", output=f"🚜 … {MARK}: …\n🏁 {MARK}: done"):
+    return {"id": "msg_n1", "type": "synthetic", "text": f'<shell id="{shell}" state="{state}" command="oc.sh …">\n{output}\n</shell>',
             "metadata": {"source": "shell", "shellID": shell, "jobID": shell, "state": state, "exit": 0}}
 
 
 @pytest.mark.parametrize("setup,ended_for,verdict", [
     ({"history": [shell_notice()]}, 5, "received"),
     ({"history": [shell_notice("cancelled")]}, 5, "lost"),                      # no output in that notice
+    ({"history": [shell_notice(output="Command failed")]}, 5, "lost"),       # completed, without the stop's text
     ({"history": [shell_notice(shell="sh_other")], "inbox": [{"payload": {"metadata": {"shellID": "sh_7"}}}]}, 600,
      "pending"),
     ({"shell": {"status": "running"}}, 600, "pending"),
@@ -195,4 +226,4 @@ def shell_notice(state="completed", shell="sh_7"):
     ({"fail": "the server restarts"}, 10_000, "unknown")])
 def test_the_opencode_receipt_is_the_completed_shell_notice_in_the_managers_history(opencode, setup, ended_for, verdict):
     opencode.update(setup)
-    assert rc.receipt(OC, ended_for=ended_for)["verdict"] == verdict
+    assert rc.receipt(OC, ended_for=ended_for, marker=MARK)["verdict"] == verdict
