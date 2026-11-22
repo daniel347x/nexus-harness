@@ -1138,10 +1138,14 @@ MARK_EVERY = 60.0            # seconds between looks at a rang watch's newest in
 MARK_LATER = 600.0           # the same, once its ring is an hour old
 RESOLVE_EVERY = 300.0        # seconds between looks for the live Conductor of a program watch that has none
 HANDOVER_GRACE = 30.0        # a stopped Conductor's registry is read again this long after its stop (a self-resume)
-LAST_WORDS = 600             # characters of a stopped session's final message carried in its ring item
+LAST_WORDS = 600             # raw last words retained in the ring record
+LAST_WORDS_EXCERPT = 160     # maximum characters in the batch teaser, including any omission marks
 NEEDS_LOOK = ("halt",)       # ring kinds the inbox model reads itself (the halt bar)
 _RULE_LINE = re.compile(r"^\s*[-─━]{20,}\s*$")
 _QUICK_PIN = re.compile(r"📌 (?:result \S+|no result yet) · quick_state \S+ · program \S+")
+_HUMAN_POINTER = re.compile(r"\bFor the human[ \t]+→[ \t]+(\[ap:[A-Za-z0-9]{4,}\])")
+_SENTENCE_TOKEN = re.compile(r"""`+[^`]+`+|(?P<end>[.!?]+["'”’)\]*_]*)(?=\s|$)""")
+_ABBREVIATION = re.compile(r"(?:\b(?:e\.g|i\.e|mr|mrs|ms|dr|prof|vs)|\b(?:[a-z]\.)+[a-z])\.$", re.I)
 # Whole final replies only. A closing phrase followed by any new words is not a receipt.
 _CLOSING_WORDS = re.compile(
     r"(?:(?:Acknowledged(?: via the Manager channel| to Manager Session [0-9]{1,4}| through Inbox-[0-9]{1,4})?"
@@ -1177,9 +1181,7 @@ def program_conductor(program: str) -> str | None:
 
 
 def describe_target(handle: str) -> dict:
-    """What `watch` registers for a handle → {target, program, conductor, why}: a program root resolves to its current
-    Conductor; a session id reads its own record (its program, and whether it is that program's Conductor, the one
-    session whose handover the bell follows). Whatever cannot be read stays None, and `why` says so."""
+    """Resolve a program root to its current Conductor, or read a session's own program, socket and role."""
     h = str(handle or "").strip().strip("`'\"")
     if not _is_session(h):
         program = _ap(h)
@@ -1191,6 +1193,8 @@ def describe_target(handle: str) -> dict:
             return {"target": None, "program": program, "conductor": True,
                     "why": f"its Conductor could not be read now ({' '.join(str(exc).split())[:120]})"}
     try:
+        from oc_stamp import ap_handle
+
         if h.startswith("cc-"):
             import oc_claude
             host = oc_claude.connect(require_seats=False, wait=False)
@@ -1198,13 +1202,15 @@ def describe_target(handle: str) -> dict:
             record = host.call("state", execution_id=eid, wait=False) or {}
             labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
             program = _ap(record.get("program") or labels.get("program_core"))
-            return {"target": eid, "program": program, "conductor": "conductor" in (record.get("role"),
-                                                                                       labels.get("kind")), "why": None}
+            socket = record.get("socket")
+            return {"target": eid, "program": program, "socket": ap_handle(socket) or socket,
+                    "conductor": "conductor" in (record.get("role"), labels.get("kind")), "why": None}
         from oc_client import oc_get
         session = oc_get(f"/api/session/{h}", timeout=20) or {}
         md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+        socket = md.get("socket")
         return {"target": session.get("id") or h, "program": _ap(md.get("program")),
-                "conductor": md.get("kind") == "conductor", "why": None}
+                "socket": ap_handle(socket) or socket, "conductor": md.get("kind") == "conductor", "why": None}
     except Exception as exc:  # noqa: BLE001 - watched as given: its stop still rings
         return {"target": h, "program": None, "conductor": False,
                 "why": f"its own record could not be read ({' '.join(str(exc).split())[:120]})"}
@@ -1225,11 +1231,11 @@ def _find_watch(state: dict, handle) -> dict | None:
 #   id=oc-inbox-agent@watch,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Registers one program (its root, re-resolved to its current Conductor) or one session with the inbox while it covers or is starting, so its stop rings the inbox's bell and rides the next batch instead of waking the primary; a launcher that knows the Conductor and its program passes both and nothing is read. Never two watches on one target or program: an open one is reported, a rang or closed one re-opened, a new Conductor id retargets it. Not covering: nothing registered, and the caller arms its own doorbell as before.,
+#   comment=Registers one program or session while the inbox covers or is starting, storing a watched seat's known socket for its stop notice. A launcher that supplies the Conductor and program needs no record read. Reuse open watches, reopen rang or closed watches, and retarget a program's watch on a new Conductor id. Not covering: the caller arms its own doorbell as before.,
 # ]
 def watch(handle: str, *, program: str | None = None, conductor: bool | None = None, by: str | None = None,
           now: float | None = None, state_dir=None, describe=None, check_host: bool = True, alive=None) -> dict:
-    """→ {registered, already, reopened, watch, title, status, why}."""
+    """Register or reuse a watch, keeping the socket read from a seat's launch record."""
     now = time.time() if now is None else now
     report = status(state=load(state_dir), check_host=check_host, now=now, alive=alive)
     if report["status"] not in ("covering", "starting") or not report.get("session"):
@@ -1241,6 +1247,7 @@ def watch(handle: str, *, program: str | None = None, conductor: bool | None = N
         found = (describe or describe_target)(h)
     target, prog = found.get("target"), _ap(program) or found.get("program")
     is_conductor = bool(found.get("conductor") if conductor is None else conductor)
+    socket = found.get("socket")
     key = target if _is_session(h) else ap_core(prog)
     with transaction(state_dir) as state:
         watches = state.setdefault("watches", {})
@@ -1249,9 +1256,15 @@ def watch(handle: str, *, program: str | None = None, conductor: bool | None = N
                     None)
         if same and same.get("state") == "open" and same.get("session") == report["session"] \
                 and (not target or same.get("target") == target):
+            if socket:
+                same["socket"] = socket
             entry, already, reopened = dict(same), True, False
         else:
             entry = same if same is not None else {"key": key, "added_at": now, "rings": 0}
+            if target and target != entry.get("target"):
+                entry.pop("socket", None)
+            if socket:
+                entry["socket"] = socket
             entry.update(target=target or entry.get("target"), program=prog or entry.get("program"),
                          conductor=is_conductor or bool(entry.get("conductor")), session=report["session"],
                          by=by or entry.get("by"), state="open", opened_at=now, waiter=None, mark=None)
@@ -1322,6 +1335,29 @@ def _last_words(output: str) -> str:
     return "\n".join(words)
 
 
+def _sentence_excerpt(text: str, budget: int, *, leading_cut: bool = False) -> str:
+    """Fit whole sentences from the visible reply; a wait tail at its cap may start inside a sentence."""
+    flat = " ".join(text.split())
+    if not flat or budget < 1:
+        return ""
+    start, end = (None if leading_cut else 0), None
+    for token in _SENTENCE_TOKEN.finditer(flat):
+        if token["end"] is None:
+            continue
+        cut = token.end()
+        if cut < len(flat) and _ABBREVIATION.search(flat, 0, cut):
+            continue
+        if start is None:
+            start = cut + 1
+            continue
+        if cut - start + 2 * (bool(start) + (cut < len(flat))) > budget:
+            break
+        end = cut
+    if end is None:
+        return "…"
+    return ("… " if start else "") + flat[start:end] + (" …" if end < len(flat) else "")
+
+
 def _read_note(handle: str) -> str:
     from oc_common import WorkflowyHTTP
 
@@ -1331,12 +1367,31 @@ def _read_note(handle: str) -> str:
     return asyncio.run(asyncio.wait_for(read(), 60))
 
 
+def _result_human(note: str, marker: tuple[str, int] | None) -> str | None:
+    """Use the current Result section, not a prompt example, older Result or fenced record."""
+    if not marker or marker[0] != "Result":
+        return None
+    lines = note.splitlines()
+    heading = lines[marker[1]]
+    level = len(heading) - len(heading.lstrip("#"))
+    fenced = False
+    for line in lines[marker[1] + 1:]:
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced:
+            if re.match(rf"^#{{1,{level}}}[ \t]", line):
+                break
+            if pointer := _HUMAN_POINTER.fullmatch(line.strip()):
+                return _ap(pointer[1])
+    return None
+
+
 def program_facts(program: str, *, since: float | None = None, read_note=None, read_card=None) -> dict:
     """What a script can say about a program whose Conductor stopped: one read of its root (a quick program's
     quick_state: state, result, question; else full), its Result socket's newest marker (Result or PARTIAL,
-    oc_socket_wait.landed) and note digest, and its local 📇 card. A card Result predating a resume or `since` is
-    stale for stop classification. Its recorded Result, Owed and resume stamp still witness changes between stops.
-    Whatever cannot be read is named in `why`."""
+    oc_socket_wait.landed), note digest and human pointer, and its local 📇 card. A card Result predating a resume or
+    `since` is stale for stop classification. Its recorded Result, Owed and resume stamp still witness changes between
+    stops. A full program's current card Result may supply the human pointer directly. Read failures are named in `why`."""
     facts = {"kind": None, "state": None, "result": None, "question": None, "landed": None, "card": None, "why": []}
     read = read_note or _read_note
     try:
@@ -1357,6 +1412,8 @@ def program_facts(program: str, *, since: float | None = None, read_note=None, r
                     marker = oc_socket_wait.landed(result_note)
                     facts["landed"] = marker[0] if marker else "none"
                     facts["result_digest"] = hashlib.sha256(result_note.encode("utf-8")).hexdigest()
+                    if human := _result_human(result_note, marker):
+                        facts["human"] = human
                 except Exception as exc:  # noqa: BLE001
                     facts["why"].append(f"its Result socket could not be read ({' '.join(str(exc).split())[:100]})")
         else:
@@ -1377,24 +1434,48 @@ def program_facts(program: str, *, since: float | None = None, read_note=None, r
                              "text": " ".join(str(result.get("text") or "").split()),
                              "done_digest": digest if result.get("state") == "done" else None,
                              "owed": (owed or {}).get("items") if isinstance(owed, dict) else None}
+            if facts["kind"] != "quick" and not stale and (pointer := _HUMAN_POINTER.search(facts["card"]["text"])):
+                facts["human"] = _ap(pointer[1])
     except Exception as exc:  # noqa: BLE001
         facts["why"].append(f"its card could not be read ({' '.join(str(exc).split())[:100]})")
     return facts
 
 
+# @beacon[
+#   id=oc-inbox-agent@ring_facts,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=Build the inbox doorbell summary from stop facts, the watched seat's own socket and the Result's explicit human pointer. Fit its last words at sentence boundaries after the handles. Only a verified quick Result and card with a whole closing receipt can witness a repeat finish.,
+# ]
 def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None) -> dict:
-    """Read the stop and its display text. Only a verified quick Result and card can witness a repeat finish.
-    A pure closing receipt must be the whole visible reply, not the tail after another message or divider."""
+    """Read the stop and build its compact notice, putting the source handles before any last-words excerpt.
+    Only a verified quick Result and card can witness a repeat finish with a whole closing receipt."""
     target, program = watch_entry.get("target") or "?", watch_entry.get("program")
     short = target[:11] if str(target).startswith("cc-") else target
     observed_final = _last_words(output)
     final = observed_final.strip()
+    leading_cut = len(observed_final) >= WAIT_TAIL
     clip = lambda s, k: (lambda t: t if len(t) <= k else t[:k - 1] + "…")(" ".join(str(s or "").split()))  # noqa: E731
     reasons = [line.strip()[2:] for line in (output or "").splitlines() if line.startswith("   - ")]
     gone = code not in (0, 4) and re.search(r"no longer has this session|no Claude session|deleted\?", output or "")
-    facts = (facts_reader or program_facts)(program, since=watch_entry.get("reopened_at")) \
-        if program and watch_entry.get("conductor") else {
-            "kind": None, "state": None, "result": None, "question": None, "landed": None, "card": None, "why": []}
+    conductor = bool(program and watch_entry.get("conductor"))
+    seat = target
+    if conductor:
+        facts = (facts_reader or program_facts)(program, since=watch_entry.get("reopened_at"))
+    else:
+        facts = {"kind": None, "state": None, "result": None, "question": None, "landed": None, "card": None, "why": []}
+        socket = watch_entry.get("socket")
+        if not socket and _is_session(target):   # watches registered before sockets were saved, or without a record then
+            socket = describe_target(target).get("socket")
+        if socket:
+            facts["socket"] = socket
+            seat += f" (socket {socket})"
+            with contextlib.suppress(Exception):  # the stop still rings if the socket note cannot be read
+                from oc_socket_wait import landed as note_landed
+
+                note = _read_note(socket)
+                if human := _result_human(note, note_landed(note)):
+                    facts["human"] = human
     card = facts.get("card") or {}
     quick, state, landed = facts.get("kind") == "quick", facts.get("state"), facts.get("landed")
     found = []
@@ -1408,31 +1489,44 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None) 
         found.append(f"card {card['state']}")
     found += facts.get("why") or []
     who = program or short
+    show_last = False
     if gone:
-        kind, summary = "gone", f"{who}: its session {short} is gone ({clip(output.strip().splitlines()[-1], 120)})"
+        missing = f"{who}: its session {short}" if conductor else seat
+        kind, summary = "gone", f"{missing} is gone ({clip(output.strip().splitlines()[-1], 120)})"
     elif state == "halted" or card.get("state") == "halted":
         kind = "halt"
-        summary = f"{who} halted: {clip(facts.get('question') or card.get('text') or final, 200)}"
+        question = facts.get("question") or card.get("text")
+        summary = f"{who} halted: " + (clip(question, 200) if question else
+                                       _sentence_excerpt(final, 200, leading_cut=leading_cut))
     elif landed == "PARTIAL":
         kind = "partial"
         summary = f"{who} stopped with a PARTIAL in {facts['result']} ({'; '.join(found)})"
     elif (quick and state == "done" and landed in ("Result", None) and not facts.get("why")) or (
             not quick and card.get("state") == "done"):
         kind = "finished"
+        card_text = card.get("text") or ""
+        if facts.get("human"):
+            card_text = _HUMAN_POINTER.sub("", card_text).strip(" ·;")
         summary = (f"{who} finished, Result ready: {facts['result']}" if facts.get("result") else
                    f"{who} finished (quick_state done, no result handle)" if quick else
-                   f"{who} finished, Result ready" + (f" (card: {clip(card.get('text'), 140)})" if card.get("text")
-                                                      else ""))
-    elif not program or not watch_entry.get("conductor"):
+                   f"{who} finished, Result ready" + (f" (card: {clip(card_text, 140)})" if card_text else ""))
+    elif not conductor:
         kind = "stopped"
-        summary = (f"{short} stopped" + (f" needing attention: {clip(reasons[0], 120)}" if code == 4 and reasons else "")
-                   + (f"; last words: {clip(final, 160)}" if final else ""))
+        summary = f"{seat} stopped" + (f" needing attention: {clip(reasons[0], 120)}" if code == 4 and reasons else "")
+        show_last = True
     else:
         kind = "stuck"
         summary = (f"{who}'s Conductor {short} stopped without a Result or HALT"
                    + (f" ({'; '.join(found)})" if found else "")
-                   + (f"; needs attention: {clip(reasons[0], 120)}" if code == 4 and reasons else "")
-                   + (f"; last words: {clip(final, 160)}" if final else ""))
+                   + (f"; needs attention: {clip(reasons[0], 120)}" if code == 4 and reasons else ""))
+        show_last = True
+    human_link = f" · For the human → {facts['human']}" if facts.get("human") else ""
+    summary = clip(summary, 300 - len(human_link)) + human_link
+    if show_last:
+        label = "; last words: "
+        budget = min(LAST_WORDS_EXCERPT, 300 - len(summary) - len(label))
+        if excerpt := _sentence_excerpt(final, budget, leading_cut=leading_cut):
+            summary += label + excerpt
     details = [f"- wait: exit {code}" + (" (needs attention)" if code == 4 else "")] + [f"- {f}" for f in found] \
          + [f"- attention: {r}" for r in reasons[:3]]
     if owed := card.get("owed"):
@@ -1448,12 +1542,12 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None) 
     successful = any(line.startswith(f"✅ {target} ") and
                      (not target.startswith("ses_") or line.endswith(" · outcome succeeded")) for line in lines)
     pin = f"📌 result {facts.get('result')} · quick_state done · program {program}"
-    closing_only = (bool(completion and successful and lines[-1] == pin and final and len(observed_final) < WAIT_TAIL)
+    closing_only = (bool(completion and successful and lines[-1] == pin and final and not leading_cut)
                     and bool(_CLOSING_WORDS.fullmatch(final)))
     signature = hashlib.sha256(json.dumps([kind, code, facts, final], sort_keys=True).encode("utf-8")).hexdigest()
-    return {"kind": kind, "summary": clip(summary, 300), "text": text, "facts": facts, "signature": signature,
+    return {"kind": kind, "summary": summary, "text": text, "facts": facts, "signature": signature,
             "clean_finish": clean_finish, "completion": completion, "closing_only": closing_only,
-            "last_words": final[-LAST_WORDS:]}
+            "last_words": final, "leading_cut": leading_cut}
 
 
 def activity_mark(target: str) -> str | None:
@@ -1580,11 +1674,11 @@ def _handover(w: dict, successor: str, now: float, state_dir=None) -> None:
 #   id=oc-inbox-agent@ring,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Log each stop as a doorbell item and hold it for the batch unless it is only a closing receipt for the same verified quick Result and card as the last ring, already answered by the primary. Record the repeat's disposition and the earlier item and batch with no wake. An existing check-in item can still absorb a non-finish stop, unless a forklift's doorbell claims the watch: then any stop but a HALT is written `claimed` for that live claimant in one transaction (never batched; settle_claims returns it if the claimant ends), even a claim made while it rang; a gone claimant's receipt is named in the summary.,
+#   comment=Hold a stop with its source links unless it is a closing receipt for the same verified quick Result and card already answered by the primary. A changed finish can add Owed and whole-sentence last words. Preserve check-in merging, atomic forklift claims for stops other than HALT, and the receipt pointer when a claimant is gone.,
 # ]
 def ring(watch_entry: dict, facts: dict, code: int, *, now: float, state_dir=None, band_reader=None,
          mark: str | None = None) -> tuple[int, bool, int | None]:
-    """Return the item number, whether it was folded into a finding, and the answered item if it was a repeat."""
+    """File the stop and any whole-sentence repeat detail; return its number, merge flag and prior answered item."""
     program = watch_entry.get("program")
     folded = prior = None
     key = watch_entry["key"]
@@ -1623,11 +1717,17 @@ def ring(watch_entry: dict, facts: dict, code: int, *, now: float, state_dir=Non
                     item.update(state="done", note=note, settled_at=now, repeat_of=prior["n"])
                 elif last and watch_entry.get("kind") == "finished":
                     owed = (facts["facts"].get("card") or {}).get("owed") or []
-                    extra = (" · Owed: " + "; ".join(owed) if owed else "") + (
-                        " · Last words: " + " ".join(facts["last_words"].split())
-                        if facts["last_words"] and not facts["closing_only"] else "")
+                    extra = " · Owed: " + "; ".join(owed) if owed else ""
+                    if len(extra) > 250:
+                        extra = extra[:233].rstrip() + "… (see inbox log)"
+                    elif not facts["closing_only"]:
+                        label = " · Last words: "
+                        budget = min(LAST_WORDS_EXCERPT, 250 - len(extra) - len(label))
+                        excerpt = _sentence_excerpt(facts["last_words"], budget, leading_cut=facts.get("leading_cut", False))
+                        if excerpt:
+                            extra += label + excerpt
                     if extra:
-                        item["stop_detail"] = extra if len(extra) <= 250 else extra[:233].rstrip() + "… (see inbox log)"
+                        item["stop_detail"] = extra
         if prior:
             log_event("done", state_dir=state_dir, now=now, n=n, note=note, repeat_of=prior["n"], batch=prior["batch"])
         else:

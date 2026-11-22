@@ -1053,10 +1053,13 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   a self-resume) registers its program with the inbox, printed in place of the wake line; by hand,
   `watch (SESSION | "[ap:PROG]") [--program "[ap:P]"]` (exit 3 when it does not cover: arm your own), `unwatch`,
   `watches [--json]`. Its one `bell`, run in its background shell with no time limit, keeps a `seat wait` on each
-  watched Conductor, re-arms a wait still running or UNKNOWN itself, and follows a handover to the program's newest
+  watched Conductor or seat, re-arms a wait still running or UNKNOWN itself, and follows a handover to the program's newest
   live Conductor. It holds stops with what the script found: `[ap:X] finished,
   Result ready: [ap:R]` (quick_state done and its socket's Result; a full program's current card), `[ap:X] halted:
-  ‹question›`, a PARTIAL, `stopped without a Result or HALT` (quick_state, card and last words) or gone. It logs and
+  ‹question›`, a PARTIAL, `stopped without a Result or HALT` (quick_state, card and last words) or gone. A watched
+  seat's notice names its session ID and known socket; the notice also carries an explicit `For the human → [ap:H]`
+  from the Result when present. A last-words teaser fits whole sentences in at most 160 characters, with an
+  ellipsis for omitted text. It logs and
   settles a repeat quick finish only when the same Conductor's last ring has the same Result handle, note and card
   Result and Owed, the primary answered it with `(noted)` or a successful relay, and the new final words are only
   a plain closing receipt. The bell ends,

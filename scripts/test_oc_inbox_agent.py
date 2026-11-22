@@ -667,20 +667,104 @@ def test_a_quick_finish_is_one_held_item_finished_result_ready_and_no_model_wake
     assert watched(tmp_path)["registered"]
     waits = Waits(**{COND: [(0, stop_output(COND, "Done: Result in [ap:RESQ01].",
                                             "result [ap:RESQ01] · quick_state done · program [ap:PROGQ1]"))]})
-    code, printed = ring_bell(tmp_path, waits, tick=True,
-                              program_facts=lambda: facts(state="done", result="[ap:RESQ01]", landed="Result"))
+    code, printed = ring_bell(tmp_path, waits, tick=True, program_facts=lambda: quick_finish(note=(
+        "## Result\nFor the human → [ap:HUMAN1]\nPushed commit a012bc3.")))
     assert code == 2                      # kept watching: a held finish needs no model wake while a tick runs
     state = inbox.load(tmp_path)
     (item,) = [i for i in state["items"].values()]
     assert (item["state"], item["sender_kind"], item["summary"]) == (
-        "held", "doorbell", "[ap:PROGQ1] finished, Result ready: [ap:RESQ01]")
+        "held", "doorbell", "[ap:PROGQ1] finished, Result ready: [ap:RESQ01] · For the human → [ap:HUMAN1]")
     assert "📌" not in item["text"] and "Its last words:\nDone: Result in [ap:RESQ01]." in item["text"]
     assert state["sessions"][ONE]["wakes"] == 1           # the beat only: a ring is the script's, not a wake
     assert state["watches"][COND]["state"] == "rang" and waits.spawned == [COND]
     assert any("held for the batch" in p for p in printed) and not any("Re-arm" in p for p in printed)
     text = inbox.compose_batch("B0001", inbox.waiting(state), title="Inbox-001", now=T0 + 5 * MIN)
-    assert "B0001.1 · doorbell · [ap:PROGQ1] · 📥1" in text and "finished, Result ready: [ap:RESQ01]" in text
+    assert "B0001.1 · doorbell · [ap:PROGQ1] · 📥1" in text and item["summary"] in text
     assert "`(noted)` if no reply is needed; a reply wakes the Conductor." in text.splitlines()[2]
+
+
+@pytest.mark.parametrize("backend", ["opencode", "opencode legacy watch", "claude"])
+def test_the_watched_seat_batch_names_its_socket_and_human_page_and_keeps_complete_sentences(
+        tmp_path, monkeypatch, backend):
+    import oc_claude
+    import oc_client
+
+    sid = ("cc-11111111-2222-3333-4444-555555555555" if backend == "claude"
+           else "ses_dfbbdf819ffeknkpb5PdcHntFe")
+    calls = []
+
+    def state(method, **params):
+        calls.append(params["execution_id"])
+        assert method == "state" and params["execution_id"] == sid
+        return {"role": "worker", "socket": "ap:ygeegv"}
+
+    def session(path, **_):
+        calls.append(path)
+        assert path == f"/api/session/{sid}"
+        return {"id": sid, "metadata": {"kind": "seat", "socket": "[ap:YGEEGV]"}}
+
+    if backend == "claude":
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(oc_claude, "connect", lambda **_: SimpleNamespace(call=state))
+        monkeypatch.setattr(oc_claude, "exact_id", lambda handle, host: handle)
+    else:
+        monkeypatch.setattr(oc_client, "oc_get", session)
+
+    def note(handle):
+        assert handle == "[ap:YGEEGV]"
+        return ("## Task\nUse `For the human → [ap:DECOY1]`.\n\n## Result\nFor the human → [ap:DECOY2]\n"
+                "## Continuation\nUpdated work.\n## Result\n```yaml\nFor the human → [ap:DECOY3]\n```\n\n"
+                "For the human → [ap:NMBB1W]\nThe check passed.")
+
+    monkeypatch.setattr(inbox, "_read_note", note)
+    covering(tmp_path)
+    watched = inbox.watch(sid, now=T0 + MIN, state_dir=tmp_path, alive=alive)
+    assert watched["watch"]["socket"] == "[ap:YGEEGV]"
+    if backend == "opencode legacy watch":
+        with inbox.transaction(tmp_path) as state:
+            state["watches"][sid].pop("socket")
+    final = ("OpenCode **2.3.2 passes `--check`**. Both alarms came from stale source patterns: "
+             "GPT effort and Workflowy invocation keys still reach their destinations.")
+    waits = Waits(**{sid: [(0, stop_output(sid, final + " The rest of the message belongs in the source record."))]})
+    ring_bell(tmp_path, waits, tick=True)
+    assert len(calls) == (2 if backend == "opencode legacy watch" else 1)
+    batch = inbox.compose_batch("B0080", inbox.waiting(inbox.load(tmp_path)), title="Inbox-001", now=T0)
+    assert batch.splitlines()[2].split(" · ", 3)[3] == (
+        f"{sid} (socket [ap:YGEEGV]) stopped · For the human → [ap:NMBB1W]; last words: {final} …")
+
+
+@pytest.mark.parametrize("note", [
+    None,
+    "## Task\nFor the human → [ap:DECOY1]\n## Result\nNo human page.\n## Example\nFor the human → [ap:DECOY2]",
+    "## Result\nFor the human → [ap:DECOY1]\n## Continuation\nWork resumed.",
+])
+def test_the_socket_stays_in_the_notice_without_an_available_current_human_pointer(monkeypatch, note):
+    def read(_):
+        if note is None:
+            raise RuntimeError("Workflowy unavailable")
+        return note
+
+    monkeypatch.setattr(inbox, "_read_note", read)
+    stop = inbox.ring_facts({"target": COND, "socket": "[ap:SOCK01]"}, 0, stop_output(COND, "Done."))
+    assert stop["summary"] == f"{COND} (socket [ap:SOCK01]) stopped; last words: Done."
+
+
+@pytest.mark.parametrize("text,budget,leading_cut,expected", [
+    ("One sentence. Two!", 18, False, "One sentence. Two!"),
+    ("One sentence. Two!", 16, False, "One sentence. …"),
+    ("One sentence. The", 40, False, "One sentence. …"),
+    ("One long sentence.", 14, False, "…"),
+    ("Use e.g. OpenCode 2.3.2. The rest follows.", 26, False, "Use e.g. OpenCode 2.3.2. …"),
+    ("**It passed!** More words.", 16, False, "**It passed!** …"),
+    ("The tool printed `Wait. Keep going`. Done.", 38, False, "The tool printed `Wait. Keep going`. …"),
+    ("middle of its first sentence. Kept.", 10, True, "… Kept."),
+    ("", 160, False, ""),
+])
+def test_last_words_fit_only_whole_sentences(text, budget, leading_cut, expected):
+    excerpt = inbox._sentence_excerpt(text, budget, leading_cut=leading_cut)
+    assert excerpt == expected
+    assert len(excerpt) <= budget
 
 
 def test_a_finish_hint_is_not_given_to_an_ordinary_program_message_with_the_same_summary():
@@ -769,7 +853,7 @@ def test_a_repeat_without_proof_or_with_new_stop_information_still_batches(tmp_p
     elif case == "no result":
         newest = facts(state="done")
     elif case == "new words":
-        final += " Dan, may I deploy b012cd4?"
+        final += " Dan, may I deploy b012cd4? " + "word " * 40 + "is a long sentence."
     elif case == "divider in reply":
         final = "Dan, may I deploy b012cd4?\n" + RULE + "\n" + final
     elif case == "needs attention":
@@ -783,6 +867,8 @@ def test_a_repeat_without_proof_or_with_new_stop_information_still_batches(tmp_p
     batch = inbox.compose_batch("B0002", [item], title="Inbox-001", now=T0)
     if case in ("new words", "divider in reply"):
         assert "Dan, may I deploy b012cd4?" in batch
+    if case == "new words":
+        assert item["stop_detail"].endswith("Dan, may I deploy b012cd4? …")
     if case == "new owed":
         assert "Owed: Dan: decide whether to run the test." in batch
     if case in ("partial", "halt", "no result", "needs attention"):
@@ -794,12 +880,13 @@ def test_a_full_finish_reads_its_card_and_no_tick_running_wakes_the_inbox_once_t
     inbox.watch("[ap:PROGF1]", now=T0 + MIN, state_dir=tmp_path, alive=alive,
                 describe=lambda h: {"target": COND, "program": "[ap:PROGF1]", "conductor": True, "why": None})
     waits = Waits(**{COND: [(0, stop_output(COND, "FINAL landed; sealed."))]})
-    code, printed = ring_bell(tmp_path, waits, tick=False, conductor_of=lambda p: COND,
-                              program_facts=lambda: facts(kind="full", card={"state": "done", "text": "FINAL landed",
-                                                                             "stale": False}))
+    card = {"result": {"at": T0, "state": "done", "text": "FINAL landed. For the human → [ap:HUMAN1]"}}
+    code, printed = ring_bell(tmp_path, waits, tick=False, conductor_of=lambda p: COND, program_facts=lambda:
+                              inbox.program_facts("[ap:PROGF1]", read_note=lambda _: "A full program.",
+                                                  read_card=lambda _: card))
     assert code == 0
     (item,) = inbox.load(tmp_path)["items"].values()
-    assert item["summary"] == "[ap:PROGF1] finished, Result ready (card: FINAL landed)"
+    assert item["summary"] == "[ap:PROGF1] finished, Result ready (card: FINAL landed.) · For the human → [ap:HUMAN1]"
     assert any("No tick runs: arm one in the background" in p for p in printed)
     assert printed[-1].startswith("Re-arm the bell in the background")
 
