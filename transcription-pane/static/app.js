@@ -330,7 +330,10 @@ async function draftAction(kind, id) {
       const ctrl = jobs.get(id); if (ctrl) { ctrl.reason_ = 'user'; ctrl.abort(); }
       drafts.remove(id, { release: words => words.every(text => retainOriginal(text, 'Send')) }); showActiveDraft();
       status(drafts.deleted() ? 'draft deleted · hold (or right-click) a draft chip → Restore deleted draft recovers the last deleted draft with words' : 'draft deleted', 'ok');
-    } else if (kind === 'restore') { drafts.restoreDeleted(); showActiveDraft(); status('deleted draft restored', 'ok'); }
+    } else if (kind === 'restore') {
+      const back = drafts.restoreDeleted(); showActiveDraft();  // a deleted ↩ reply goes back to Reply (reply.js restore), not into the box
+      status(back?.kind === 'reply' ? 'deleted reply restored: its ↩ chip is back after ＋' : 'deleted draft restored', 'ok');
+    }
   } catch (e) { status('draft not changed: ' + e.message, 'err'); }
 }
 

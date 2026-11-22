@@ -20,7 +20,8 @@
  * receipt, steer, reconnect). Once staged the draft owns the words; a stop names that chip and the next step in Reply. A draft he has
  * not yet had in the box (unread, ✎ on its chip) does not count as words until it has been shown there, so nothing he hasn't seen goes out.
  * A reply is per turn and per device: kept in browser storage, read back, one entry per turn, garbage-collected on every load and
- * save (GC_AGE untouched, GC_COUNT newest). Tabs share the store: a tab's copy follows it (storage events, and a look before every
+ * save (GC_AGE untouched, GC_COUNT newest); deleted for good, every stored copy, from its ↩ pill's ✕ or hold menu or the view's 🗑 Delete,
+ * and back with Restore deleted draft (discard, restore). Tabs share the store: a tab's copy follows it (storage events, and a look before every
  * write), so a stale tab never writes over newer words and words edited in two tabs both stay. A record that fails validation becomes
  * a reply holding its raw text, so nothing about it can stop a page. Nothing is stored anywhere else, and a turn needs no star
  * (context.ref: the row's ref). The context is the whole turn, however long (context.whole), never the note's head-and-tail crop.
@@ -44,6 +45,8 @@
   // What this page last took in from each other owner, per key: an unchanged other-owner version is not re-merged
   // over this page's newer words. Without it, a version both tabs have long moved past keeps looking new.
   const ownerSeen = new Map();
+  // Replies deleted on this page (discard): a late ending of their Refine, writer or Send writes nothing back.
+  const discarded = new WeakSet();
   let view = null, shelfRow = null, loaded = false, lastWrite = null;
 
   const engine = () => globalThis.opcNoteEditor.engine;
@@ -241,15 +244,36 @@
     });
     return versions[0].raw;
   }
-  function forget(key) {
-    const seenRaw = seen.get(key) ?? null;
+  // all: the reply is finished here (every pill sent, emptied, or deleted). Then every stored version of it this page has taken in
+  // goes too, by its exact bytes, whichever page wrote it: an earlier load of this page is another owner, and leaving its version let
+  // the next sync bring the reply back, sent pills and all. A version written since this page last took that owner in stays, and comes
+  // in as new words. Without all (garbage collection) only this page's own records go, as before.
+  function forget(key, all = false) {
+    const seenRaw = seen.get(key) ?? null, taken = all ? takenOwners(key) : new Set();
     replies.delete(key); seen.delete(key);
     try {
-      const entries = replyEdits().read({ key, includeResolved: true }).filter(entry => entry.record.owner === replyOwner());
-      for (const entry of entries) replyEdits().clear(entry.record.id, entry.witness, { released: true });
+      for (const entry of replyEdits().read({ key, includeResolved: true })) {
+        if (entry.record.owner === replyOwner()) replyEdits().clear(entry.record.id, entry.witness, { released: true });
+        else if (taken.has(entry.record.owner) && entry.witness) removeExact(entry.witness);
+      }
     } catch (_) { /* a missing owner leaves the legacy key to the exact check below */ }
+    if (all) for (const mark of [...ownerSeen.keys()]) if (mark.endsWith('\u0000' + key)) ownerSeen.delete(mark);
     const legacyKey = config.prefix + key;
     try { if (seenRaw != null && store()?.getItem(legacyKey) === seenRaw) store().removeItem(legacyKey); } catch (_) { /* a stale entry goes at the next load */ }
+  }
+  // The other owners whose newest version of this reply this page has taken in, exactly as it is stored now.
+  function takenOwners(key) {
+    const taken = new Set();
+    for (const item of ownerVersions(key)) if (item.owner !== replyOwner() && ownerSeen.get(item.owner + '\u0000' + key) === item.raw) taken.add(item.owner);
+    return taken;
+  }
+  function removeExact(witness) {
+    try {
+      const s = store();
+      if (!s || s.getItem(witness.key) !== witness.value) return false;
+      s.removeItem(witness.key);
+      return s.getItem(witness.key) === null;
+    } catch (_) { return false; }
   }
   const stored = key => assembled(key) || storedLegacy(config.prefix + key);
   const held = r => view?.reply.key === r.key || running(r);
@@ -439,12 +463,13 @@
   // True once it reads back; false says the words are only on this page (the status line says so). Another tab's write comes in first, so
   // an unchanged stale copy publishes nothing over it. A reply this page has since started again (a Refine landing on the emptied one) writes nothing.
   function save(r) {
+    if (discarded.has(r)) return true;  // deleted here: nothing of it is written back
     const current = view?.reply.key === r.key ? view.reply : replies.get(r.key);
     if (current && current !== r) return true;
     absorbOthers(r.key);
     const raw = stored(r.key);
     if (raw !== (seen.get(r.key) ?? null)) reconcile(r.key, raw);
-    if (!hasWork(r)) { forget(r.key); collect(); emit(); return true; }
+    if (!hasWork(r)) { forget(r.key, true); collect(); emit(); return true; }
     const kept = write(r);
     collect(); emit();
     return kept;
@@ -488,6 +513,7 @@
   // reply is on screen; otherwise kept with the reply (r.said: its ↩ chip carries a mark, and the status line says it on
   // reopening) and said once on the host's status line. The ↩ chip (or the turn's ↩) is the way back to the words.
   function away(r, text, error = false) {
+    if (discarded.has(r)) return;  // deleted: its late ending has nothing to say
     if (view?.reply === r) return say(r, text, error);
     r.said = { text, error: !!error }; save(r);
     engine().notify('Reply · ' + turnName(r) + ': ' + text, { error: !!error });
@@ -1022,8 +1048,8 @@
     if (view.help) return closeHelp();
     const r = view.reply, step = stepOf(r), words = TIPS[step], sheet = el('div', 'opc-reply-help-sheet'), list = el('dl', 'opc-reply-help-list');
     const controls = step === 'picker' ? [view.picker.querySelector('.opc-note-picker-ok'), view.picker.querySelector('.opc-note-picker-cancel')]
-      : step === 'holding' ? [view.holdStop, view.message.grow, view.shut]
-      : [view.go, view.full, view.chainButton, view.refine, view.after, view.undo, ...(step === 'pill' ? [view.tickRow, view.drop, view.more] : []), view.message.grow, view.shut];
+      : step === 'holding' ? [view.holdStop, view.message.grow, view.remove, view.shut]
+      : [view.go, view.full, view.chainButton, view.refine, view.after, view.undo, ...(step === 'pill' ? [view.tickRow, view.drop, view.more] : []), view.message.grow, view.remove, view.shut];
     for (const control of controls) if (!control.hidden) list.append(el('dt', '', control.textContent.trim()), el('dd', '', control.title));
     const lead = step === 'picker' && r.holding ? TIPS.picker.leadHeld : step === 'holding' ? (r.holding.pick ? TIPS.holding.pickLead : r.holding.writeOnly ? TIPS.holding.writerLead : r.holding.send ? TIPS.holding.sendLead : words.lead) : words.lead;
     sheet.dataset.step = step; sheet.setAttribute('role', 'note');
@@ -1155,7 +1181,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens one Reply from the turn's stamped key and ref without starring it, with History provenance separate from Send authority. The one view keeps the source message, existing instruction and pills, and shows the older-Manager choice when applicable. The shared textarea, focus, shortcuts, holding box, block sheet and background chain behavior stay in place on desktop and phone.,
+  //   comment=Opens one Reply from the turn's stamped key and ref without starring it, with History provenance separate from Send authority. The one view keeps the source message, existing instruction and pills, and shows the older-Manager choice when applicable; its top row has 🗑 Delete (the whole reply, discard) beside ✕. The shared textarea, focus, shortcuts, holding box, block sheet and background chain behavior stay in place on desktop and phone.,
   // ]
   function open({ star, archived, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -1182,7 +1208,11 @@
     layer.dataset.layout = config.sheet ? 'sheet' : 'panel'; layer.dataset.message = 'true'; panel.dataset.message = 'small'; layer.setAttribute('role', 'dialog'); layer.setAttribute('aria-modal', 'true'); layer.setAttribute('aria-label', 'Reply');
     const button = (label, cls, tip) => { const b = el('button', 'opc-note-button ' + cls, label); b.type = 'button'; b.title = tip || ''; b.addEventListener('pointerdown', keep); return b; };
     const shut = button('✕', 'opc-reply-close', 'Close: your words and pills stay on this device for a day or so');
-    top.append(el('h2', 'opc-note-title', '↩ Replying to ' + turnName(r))); if (config.sheet) top.append(helpButton()); top.append(shut);
+    // Delete, where a tap on the reply's ↩ pill lands: the whole reply (instruction, pills, blocks) in one tap, no question; Restore
+    // deleted draft brings it back.
+    const remove = button('🗑 Delete', 'opc-reply-delete', 'Delete this reply: its instruction, pills and blocks, in one tap. Restore deleted draft brings it back.');
+    remove.setAttribute('aria-label', 'Delete this reply');
+    top.append(el('h2', 'opc-note-title', '↩ Replying to ' + turnName(r))); if (config.sheet) top.append(helpButton()); top.append(remove, shut);
     const destination = el('div', 'opc-reply-destination'), destinationText = el('div', 'opc-reply-destination-text');
     const destinationName = el('strong', 'opc-reply-destination-name'), destinationSwitch = button('', 'opc-reply-destination-switch',
       'Off sends this Reply to the current Manager at the top of Programs and uses whole conversation context for new blocks. On sends it to the older Manager.');
@@ -1240,7 +1270,7 @@
     if (strip) { strip.append(pills, card); panel.append(top, destination, strip, message.node, hold, entry.node, status, actions); }
     else { work.append(top, destination, pills, card, hold, entry.node, status, actions); panel.append(message.node, work); }
     layer.append(panel);
-    view = { reply: r, layer, panel, work, box, entry, status, message, strip, pills, more, card, summary, tick, tickRow, drop, shut, refine: refineButton, after: afterButton, undo: undoButton, chainButton, full, go, actions, hold, holdText, holdState, holdStop,
+    view = { reply: r, layer, panel, work, box, entry, status, message, strip, pills, more, card, summary, tick, tickRow, drop, shut, remove, refine: refineButton, after: afterButton, undo: undoButton, chainButton, full, go, actions, hold, holdText, holdState, holdStop,
       destination, destinationText, destinationName, destinationSwitch,
       shown: null, selection: null, picker: null, chain: null, help: null,
       menu(show) {
@@ -1260,6 +1290,7 @@
     afterButton.addEventListener('click', () => void refine(r, shownTarget(r), 'break'));
     undoButton.addEventListener('click', () => undo(r));
     shut.addEventListener('click', close);
+    remove.addEventListener('click', () => discardSaying(r.key));
     more.addEventListener('click', () => { if (more.disabled) return; const t = shownTarget(r); t.text = box.value; leave(t); r.active = null; save(r); paint(); focusBox(); });
     tick.addEventListener('change', () => { const p = shownTarget(r); if (p !== r.instruction && p !== r.holding) { p.ticked = tick.checked; put(r); } });
     drop.addEventListener('click', () => { const p = shownTarget(r); if (p === r.instruction || p === r.holding || (p.text.trim() && !globalThis.confirm('Drop this pill and its words?'))) return; jobs.get(p.id)?.controller.abort(); r.pills = r.pills.filter(x => x !== p); r.active = r.pills[0]?.id || null; put(r); });
@@ -1312,11 +1343,71 @@
     if (!document.querySelector('.opc-note-editor')) { document.body.classList.remove('opc-note-open'); if (!config.sheet) config.host?.focus?.(); }
     return true;
   }
+  // A reply's own words, joined: the Restore slot's label, and a draft of them if no Reply is there to take the reply back.
+  const wordsText = r => [r.instruction.text, r.holding?.text || '', ...r.pills.map(p => p.text)].map(t => t.trim()).filter(Boolean).join(BREAK) || r.turn.excerpt;
+  // @beacon[
+  //   id=opc-pane@replyDiscard,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Deletes one reply for good: its ↩ pill's ✕, its hold menu's Delete reply, or Delete in the open Reply view; one tap, no question. Its words go first to the draft strip's one Restore deleted draft slot (verified: a slot that does not stick deletes nothing), then its Refines and writer stop, the view closes, and every stored version this page has taken in goes by its exact bytes, whichever page wrote it, so no sync or reload brings it back (forget all). A late ending of its work writes nothing (discarded). restore, the slot's way back, puts it back as it was, merged with anything since started on that turn.,
+  // ]
+  function discard(key) {
+    load(); sync();  // every owner's newest version taken in first: the delete covers exactly what is shown
+    const r = view?.reply.key === key ? view.reply : replies.get(key);
+    if (!r) return false;
+    settle(r);
+    globalThis.opcDrafts?.strip?.(shelfRow)?.store.keepDeleted({ kind: 'reply', name: '↩ reply', text: wordsText(r), payload: JSON.parse(JSON.stringify(r)) });
+    discarded.add(r);
+    for (const id of ['i:' + key, ...r.pills.map(p => p.id)]) jobs.get(id)?.controller.abort();
+    writers.get(key)?.controller.abort(); origins.delete(key);
+    if (view?.reply === r) close();
+    forget(key, true);
+    emit();
+    return true;
+  }
+  function restore(payload) {
+    const key = payload?.key, back = typeof key === 'string' ? read(JSON.stringify(payload), key) : null;
+    if (!back) return false;
+    load(); sync();
+    const here = view?.reply.key === key ? view.reply : replies.get(key);
+    if (here) { settle(here); merge(here, null, back); if (view?.reply === here) put(here); else save(here); }
+    else if (!write(back)) return false;
+    emit();
+    return true;
+  }
+  // A delete asked for by a tap, said on the page's status line: deleted and the way back, or why not (nothing then removed).
+  function discardSaying(key) {
+    try {
+      if (discard(key)) engine().notify('Reply deleted. Restore deleted draft' + (config.sheet ? ' above the box' : ' (hold or right-click a draft chip)') + ' brings it back.');
+    } catch (e) { engine().notify('Reply not deleted: ' + (e.message || 'unknown error') + ' · its words are kept.', { error: true }); }
+  }
+  // One reply as a pill of the draft strip (drafts.js mount's others): its label and mark, what its hold menu shows, and its tap
+  // (open), ✕ and Delete reply (discard), all by key so a reply merged or replaced since the paint is the one acted on.
+  function shelfItem(r) {
+    const n = r.pills.length, busy = running(r), said = !busy && r.said, pills = n ? ' · ' + n + (n === 1 ? ' pill' : ' pills') : '';
+    return {
+      id: r.key, chipClass: 'opc-reply-chip', label: '↩ ' + (n ? n + ' · ' : '') + r.turn.excerpt.slice(0, 24),
+      mark: busy ? '⟳' : said?.error ? '!' : said || r.sheet ? '✎' : '', state: busy ? 'refining' : said ? (said.error ? 'failed' : 'waiting') : r.sheet ? 'waiting' : '',
+      title: 'Unsent reply to ' + turnName(r) + pills + (busy ? '\nWorking on it in the background (' + (writers.has(r.key) ? 'Claude is writing the blocks' + (writers.get(r.key).through ? ', then Send' : '') : 'Refine') + '): it carries on with this closed.'
+        : said ? '\n' + said.text : r.sheet ? '\nClaude’s blocks wait for you to choose.' : ''),
+      preview: wordsText(r), meta: '↩ reply to ' + turnName(r) + pills,
+      openLabel: 'Open reply', deleteLabel: 'Delete reply', deleteTitle: 'Delete this reply, one tap; Restore deleted draft brings it back',
+      open: () => { const now = replies.get(r.key); if (now) show(now); }, remove: () => discardSaying(r.key),
+    };
+  }
   // The ↩ chips at the end of the draft row: one per reply left open, a tap brings it back. A reply a chain is working on with its view
   // closed pulses with ⟳ (the drafts' refining mark); one that chain left waiting for him (blocks to choose, RA&B → Send stopped) carries
-  // ✎, or ! when it failed, its tooltip saying what happened; RA&B → Send that sent leaves no chip, the page's own Send showing it.
+  // ✎, or ! when it failed, its tooltip saying what happened; RA&B → Send that sent leaves no chip, the page's own Send showing it. On a
+  // page with the draft strip each is a pill of that strip (shelfItem: the same ✕, hold and menu as a draft's); a page without one keeps
+  // the plain chip.
   function paintShelf() {
     if (!shelfRow) return;
+    const strip = globalThis.opcDrafts?.strip?.(shelfRow);
+    if (strip) {
+      const items = [];
+      for (const r of newest()) { try { items.push(shelfItem(r)); } catch (e) { console.error('reply chip', e); } }  // one reply never stops the row
+      return void strip.others('reply', items);
+    }
     for (const chip of [...shelfRow.querySelectorAll('.opc-reply-chip')]) chip.remove();
     for (const r of newest()) {
       try {
@@ -1350,7 +1441,8 @@
       if (typeof prefix === 'string' && prefix) { config.prefix = prefix; replyRecords = null; replyPrefix = null; loaded = false; replies.clear(); seen.clear(); ownerSeen.clear(); targetIds.clear(); } if (host) config.host = host;
       load(); paintShelf();
     },
-    shelf(row) { shelfRow = row; load(); paintShelf(); },
+    // The row the ↩ chips go in; with a draft strip mounted there, its Restore deleted draft brings a deleted reply back (restore).
+    shelf(row) { shelfRow = row; globalThis.opcDrafts?.strip?.(row)?.store.restorer('reply', restore); load(); paintShelf(); },
     // Whether this turn has a reply waiting (its ↩ is lit); fn hears every change, answers its unsubscribe.
     waiting: key => { load(); return replies.has(key); },
     subscribe(fn) { if (typeof fn !== 'function') return () => {}; listeners.add(fn); return () => listeners.delete(fn); },

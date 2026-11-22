@@ -4,7 +4,9 @@
 <script>
 // Real page startup/wire, Reply, drafts and ordinary Send; only transport is held/released. No host.send/phoneSend substitute.
 (async()=>{
-  const checks=[],scenarios=[],check=(name,ok,details)=>checks.push({name,passed:!!ok,...(!ok?{details}: {})}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  // A run cut off by its time budget still says how far it got (the results block is rewritten in full at the end).
+  const checks=[],scenarios=[],sleep=ms=>new Promise(r=>setTimeout(r,ms)),progress=document.getElementById('results');
+  const check=(name,ok,details)=>{checks.push({name,passed:!!ok,...(!ok?{details}: {})});progress.textContent='running… '+checks.length+' checks, '+checks.filter(c=>!c.passed).length+' failed; last: '+name;};
   const until=async(fn,what)=>{for(let i=0;i<240;i++){if(fn())return;await sleep(5);}throw Error(what+' did not settle');};
   const base=new URL('../static/',location.href),read=async n=>(await fetch(new URL(n,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
   const KEY='item:opencode:ses_replyactivity@msg_1',KEY2='item:opencode:ses_replyactivity@msg_2',M='<<<NOTE-BLOCK>>>',DM='<<<REPLY-DRAFT>>>';
@@ -21,9 +23,10 @@
     const viewerJs=model+'\n'+sessionSource;
     const [desktop, phone, app, m, ...libs]=await Promise.all(['index.html','m.html','app.js','m.js','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','opencode-manager.js','drafts.js','edit-records.js','note-editor.js','reply.js','manager-order.js','status-toast.js'].map(read));
-    async function page(device,backend='claude',{draftCss=false}={}){
+    // storage: an earlier page's storage, so the new page is that page reloaded (a new document, a new Reply owner).
+    async function page(device,backend='claude',{draftCss=false,storage=null}={}){
       document.getElementById('pane')?.remove();const isPhone=device==='phone';
-      const fx=window.activityFixture={errors:[],unknown:[],providers:[],writers:[],posts:[],stages:[],store:new Map(),ops:new Map(),receipts:new Map(),
+      const fx=window.activityFixture={errors:[],unknown:[],providers:[],writers:[],posts:[],stages:[],store:storage||new Map(),ops:new Map(),receipts:new Map(),
         managers:[manager('1'),manager('2')],postHold:false,ack:true,busy:false,reconnects:[],readiness:[],pendingReady:false,seq:0};
       const mock=`{
         const fx=parent.activityFixture,managers=fx.managers,by=k=>managers.find(t=>[t.targetRef,t.sessionRef,t.executionId].includes(k))||managers[0];
@@ -233,6 +236,79 @@
         check(name+' · the phone action restores words and a parked result without opening a menu',
           box.value===end.text&&store.active()?.alt?.text===alt&&activeRestore?.hidden&&!d.querySelector('.dr-menu'));
       }else check(name+' · the desktop still has only the chip controls',!activeDelete&&!activeRestore);
+    }
+    // Every kind of pill in the strip can be deleted, and stays deleted (Manager-Session-319, [ap:S0238T]): a ↩ Reply chip had no ✕, no
+    // hold menu and no Delete in the Reply view its tap opens, and the labelled phone Delete only ever reached a main draft. Actual
+    // pages; a reload is the same storage under a fresh page (a new document, so a new Reply owner).
+    if(!trusted)for(const device of ['phone','desktop']){
+      const name=device+' · ↩ reply pill';let e;
+      try{
+        e=await page(device,'claude',{draftCss:true});let {w,d,store,fx}=e;
+        const chips=()=>[...e.d.querySelectorAll('.opc-reply-chip')];
+        const replyPill=()=>chips()[0]?.closest('.dr-pill')||null,replyDel=()=>replyPill()?.querySelector(':scope > .dr-delete')||null;
+        const sync=async()=>{e.w.dispatchEvent(new e.w.PageTransitionEvent('pageshow',{persisted:true}));await sleep(20);};
+        const leave=async(key,text)=>{e.w.opcReply.open({star:{key,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First topic.'});e.edit(e.$('textarea'),text);e.$('.opc-reply-close').click();await sleep(20);};
+        const restoreLast=async()=>{
+          if(e.isPhone)e.d.querySelector('.dr-restore')?.click();
+          else {rightClick(e,e.store.activeId());draftMenuItem(e,'Restore deleted draft')?.click();}
+          await sleep(20);
+        };
+        const words='Instruction words left in Reply';
+        await leave(KEY,words);
+        check(name+' · an instruction left in Reply waits on a ↩ chip in the draft strip',chips().length===1&&w.opcReply.waiting(KEY),e.snapshot());
+        check(name+' · the ↩ chip is a pill with its own visible, named ✕',!!replyDel()&&replyDel().checkVisibility()&&/Delete/.test(replyDel().getAttribute('aria-label')||''),
+          {pill:replyPill()?.outerHTML||chips()[0]?.outerHTML});
+        replyDel()?.click();await sleep(20);
+        check(name+' · one tap on its ✕ deletes it without opening Reply',!chips().length&&!w.opcReply.waiting(KEY)&&!w.opcReply.isOpen(),e.snapshot());
+        await sync();
+        check(name+' · a sync does not bring the deleted reply back',!chips().length&&!w.opcReply.waiting(KEY),e.snapshot());
+        await restoreLast();
+        check(name+' · Restore deleted draft brings the reply back with its words, on its ↩ chip',chips().length===1&&w.opcReply.reply(KEY)?.instruction.text===words,e.snapshot());
+        // Press and hold (right-click on the desktop): the strip's one menu, with Delete.
+        chips()[0]?.dispatchEvent(new w.MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2}));
+        check(name+' · hold or right-click opens the strip menu with Open reply and Delete reply',!!draftMenuItem(e,'Open reply')&&!!draftMenuItem(e,'Delete reply'),
+          {menu:d.querySelector('.dr-menu')?.textContent||null});
+        draftMenuItem(e,'Delete reply')?.click();await sleep(20);await sync();
+        check(name+' · the menu deletes the reply for good',!chips().length&&!w.opcReply.waiting(KEY)&&!d.querySelector('.dr-menu'),e.snapshot());
+        await restoreLast();
+        // What a tap actually does: it opens the Reply view. Delete is there too, one tap, no question.
+        chips()[0]?.click();await sleep(20);
+        check(name+' · a tap still opens the Reply view on its words',w.opcReply.isOpen()&&e.$('textarea')?.value===words);
+        const inView=e.$('.opc-reply-delete');
+        check(name+' · the Reply view has a visible Delete',!!inView&&inView.checkVisibility()&&!inView.disabled,{top:e.$('.opc-note-top')?.outerHTML});
+        inView?.click();await sleep(20);await sync();
+        check(name+' · Delete in the view closes it and deletes the reply for good',!w.opcReply.isOpen()&&!chips().length&&!w.opcReply.waiting(KEY),e.snapshot());
+        await restoreLast();
+        check(name+' · and Restore brings it back again',chips().length===1&&w.opcReply.reply(KEY)?.instruction.text===words);
+        // A reload: the reply's stored versions now belong to the earlier page. Deleting it here deletes them too.
+        e=await page(device,'claude',{draftCss:true,storage:fx.store});({w,d,store,fx}=e);
+        check(name+' · after a reload the ↩ chip is still there',chips().length===1&&w.opcReply.reply(KEY)?.instruction.text===words,e.snapshot());
+        replyDel()?.click();await sleep(20);await sync();
+        check(name+' · deleted after a reload, it stays deleted through a sync',!chips().length&&!w.opcReply.waiting(KEY),e.snapshot());
+        e=await page(device,'claude',{draftCss:true,storage:fx.store});({w,d,store,fx}=e);
+        check(name+' · and through the next reload',!chips().length&&!w.opcReply.waiting(KEY),e.snapshot());
+        // A reply with a drafted pill, made before a reload and sent in full after it: sent once, and its ↩ chip does not come back.
+        w.opcReply.open({star:{key:KEY2,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First topic.'});
+        e.edit(e.$('textarea'),'Say yes to the first topic.');e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short').click();
+        await until(()=>fx.providers.length===1,'instruction Refine');fx.providers[0].resolve('Say yes to the first topic.');
+        await until(()=>fx.writers.length===1,'block writer');fx.writers[0].resolve(`${M}\n### First\nFirst summary.\n${DM}\nYes to the first topic.`);
+        await until(()=>!w.opcReply.writing(KEY2),'writer finish');await sleep(20);
+        e.$('.opc-reply-close')?.click();await sleep(20);
+        const drafted=()=>chips().filter(c=>c.textContent.startsWith('↩ 1 · '));
+        check(name+' · a drafted pill waits on its ↩ chip',drafted().length===1&&w.opcReply.reply(KEY2)?.pills.length===1,e.snapshot());
+        e=await page(device,'claude',{draftCss:true,storage:fx.store});({w,d,store,fx}=e);
+        drafted()[0]?.click();await sleep(20);
+        e.$('.opc-note-save')?.click();await until(()=>fx.posts.length===1,'reply Send');await sleep(150);await sync();
+        check(name+' · sent after a reload: sent once, and its ↩ chip does not come back',fx.posts.length===1&&!drafted().length&&!w.opcReply.waiting(KEY2),
+          {...e.snapshot(),waiting:w.opcReply.waiting(KEY2),pills:w.opcReply.reply(KEY2)?.pills.length??null});
+        // 📝 Add note: the Edit Note window keeps its unsaved words in its own store; nothing of it reaches the draft strip.
+        const strip=()=>d.querySelectorAll('#'+(e.isPhone?'m-drafts':'drafts')+' :is(.dr-pill, .opc-reply-chip)').length,pillsBefore=strip(),NOTE='item:opencode:ses_replyactivity@msg_9';
+        w.opcNoteEditor.open({title:'📝 Note',text:'',key:NOTE,context:{item:NOTE},save:async()=>true});await sleep(20);
+        const noteBox=d.querySelector('.opc-note-editor:not(.opc-reply) textarea');if(noteBox)e.edit(noteBox,'Note words never saved');
+        d.querySelector('.opc-note-editor:not(.opc-reply) .opc-note-cancel')?.click();await sleep(20);
+        check(name+' · 📝 Add note leaves no pill in the draft strip',!!noteBox&&!d.querySelector('.opc-note-editor')&&strip()===pillsBefore,e.snapshot());
+        check(name+' · clean inert transport',fx.errors.length===0&&fx.unknown.length===0,{errors:fx.errors,unknown:fx.unknown});
+      }catch(err){check(name+' · threw',false,{error:String(err.stack||err),snapshot:e?.snapshot()});}
     }
     if(!trusted){
     // Each case starts from a fresh real page. The open twin has its ordinary Send already under way before opening Reply.

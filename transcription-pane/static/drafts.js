@@ -3,7 +3,9 @@
 // colour chips above the box, one per draft, shows each draft's colour and first words; a tap puts that draft in the box,
 // ＋ opens the empty draft, ✕ deletes a draft, and press-and-hold (or right-click) opens its menu (Undo Refine / Use
 // Refine result, Copy, Delete, Restore deleted). Refine, After ---, RA&S and Send stay the pages' own and act on the draft they were started
-// on, so a draft refines or sends in the background while another one is in the box.
+// on, so a draft refines or sends in the background while another one is in the box. Another module's chips in the same strip
+// (reply.js's ↩ replies, after ＋) are pills of this strip too: the same ✕, hold and menu (mount's others), and their delete keeps
+// its words in the same one Restore deleted draft slot (keepDeleted, restorer).
 //
 // Storage, per device and page (the pages pass their own prefix): one key per draft (PREFIX:<id>) and one index key
 // (PREFIX: order, active, the last deleted draft). The set of draft keys is the truth for which drafts exist: a key the
@@ -35,7 +37,7 @@
   //   id=opc-pane@createDrafts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The per-device draft store for one page (prefix): the shared edit-record owner writes each draft's current, original and parked words in one verified immutable version under that prefix, plus an order/active index with one deleted draft to restore. Colour, the facade revision and a persisted mark travel on the version, so an index race cannot drop them. Load re-adds any version the index misses and shows a version written independently beside the displayed draft. The displayed version's own earlier revisions, whichever tab wrote them, stay stored as protected history and are not chips. A displayed foreign version is adopted on edit: this tab's version is written first, then that exact foreign version is removed if its bytes are unchanged, and the new version records that source line's identity so a later Send or Delete still settles it after a reload or a new tab. Load claims this page's own newest version into the live line without a new key or a removal, so the first edit after a reload transitions it and an exact ACK still names that version; a document that shares the owner does not republish on load or sync. A legacy single-key draft is decoded before any new write and is not adopted as a note. A Refine a reload cut off becomes a stopped mark; a colour or stopped-mark repair of a draft another tab wrote stays on this page until the next edit. At most one empty draft, only while active. A Send clears the acknowledged version by its receipt witness, whichever tab wrote or captured it, and that version's own past after the originals hand-off, including an extra chip's record by its own key; only the acknowledged version goes when the words changed or a newer own version differs, and the chip stays. Delete settles a displayed foreign version's own line the same way. An unchanged clear shows ✓ briefly. The last deleted draft's text and its alternate (before the last Refine, or a parked result) come back together on Restore.,
+  //   comment=The per-device draft store for one page (prefix): the shared edit-record owner writes each draft's current, original and parked words in one verified immutable version under that prefix, plus an order/active index with one deleted draft to restore; that one slot also takes another strip chip's delete (keepDeleted: a ↩ reply, its words and its module's own record), and Restore hands such an entry back to its module's restorer, or, with none here, makes its words a draft. Colour, the facade revision and a persisted mark travel on the version, so an index race cannot drop them. Load re-adds any version the index misses and shows a version written independently beside the displayed draft. The displayed version's own earlier revisions, whichever tab wrote them, stay stored as protected history and are not chips. A displayed foreign version is adopted on edit: this tab's version is written first, then that exact foreign version is removed if its bytes are unchanged, and the new version records that source line's identity so a later Send or Delete still settles it after a reload or a new tab. Load claims this page's own newest version into the live line without a new key or a removal, so the first edit after a reload transitions it and an exact ACK still names that version; a document that shares the owner does not republish on load or sync. A legacy single-key draft is decoded before any new write and is not adopted as a note. A Refine a reload cut off becomes a stopped mark; a colour or stopped-mark repair of a draft another tab wrote stays on this page until the next edit. At most one empty draft, only while active. A Send clears the acknowledged version by its receipt witness, whichever tab wrote or captured it, and that version's own past after the originals hand-off, including an extra chip's record by its own key; only the acknowledged version goes when the words changed or a newer own version differs, and the chip stays. Delete settles a displayed foreign version's own line the same way. An unchanged clear shows ✓ briefly. The last deleted draft's text and its alternate (before the last Refine, or a parked result) come back together on Restore.,
   // ]
   function create({ prefix, storage = root.localStorage, page = 'page', now = () => Date.now(), tabId = null,
     random = () => root.crypto.randomUUID(), later = (fn, ms) => root.setTimeout(fn, ms) } = {}) {
@@ -44,6 +46,7 @@
     const pending = new Set();  // acknowledged version keys a receipt still needs; retirement must not take them
     let order = [], active = null, deleted = null, records = null;
     const listeners = new Set();
+    const restorers = new Map();  // kind -> fn(payload): another strip chip's module takes its deleted entry back (reply.js)
 
     function read(key) { try { return storage.getItem(key); } catch (_) { return null; } }
     // Settlement must not treat a throwing read as absence. Unknown is not gone.
@@ -554,9 +557,35 @@
         persistIndex(); changed('remove');
         return d;
       },
-      // Back in its own colour where no other draft holds it (the empty draft gives its colour up and becomes it).
+      // Another strip chip's delete (reply.js: a ↩ reply) keeps its words in this same one slot, so Restore deleted draft brings
+      // back whatever was deleted last, whatever its kind. text: its words (the menu's label, and a draft if no module takes it
+      // back); name: how the menu names it; payload: its module's own record. Verified before the caller removes anything:
+      // a slot that does not stick throws and the old slot stays.
+      keepDeleted({ kind, name = '', text = '', payload = null } = {}) {
+        if (typeof kind !== 'string' || !kind) throw new Error('a deleted entry needs its kind');
+        const was = deleted;
+        deleted = { text: String(text || ''), alt: null, color: was?.color ?? 0, at: now(), kind, name: String(name || ''), payload };
+        try { persistIndex(); } catch (e) { deleted = was; throw e; }
+        changed('remove');
+        return true;
+      },
+      restorer(kind, fn) { if (typeof fn === 'function') restorers.set(kind, fn); else restorers.delete(kind); },
+      // Back in its own colour where no other draft holds it (the empty draft gives its colour up and becomes it). Another chip's
+      // entry goes back to its module (answers { kind }); one that refuses keeps the slot and throws; with no module here to take
+      // it, its words become a draft as a draft's would.
       restoreDeleted() {
         if (!deleted) return null;
+        if (deleted.kind) {
+          const gone = deleted, fn = restorers.get(gone.kind);
+          if (fn) {
+            if (fn(gone.payload) !== true) throw new Error('the deleted ' + (gone.name || gone.kind) + ' could not be restored here');
+            // It is back. A slot write that fails now leaves the entry for a second Restore, which its module takes as the same words.
+            deleted = null; try { persistIndex(); } catch (_) { /* cleared with the next index write */ } changed('restore');
+            return { kind: gone.kind };
+          }
+          if (!gone.text.trim()) { deleted = null; persistIndex(); changed('restore'); return null; }
+          deleted = { text: gone.text, alt: null, color: gone.color, at: gone.at };
+        }
         const blank = api.list().find(empty);
         const others = new Set([...drafts.values()].filter(d => d !== blank && live.get(d.id)?.mark !== 'sent').map(d => d.color));
         const color = !others.has(deleted.color) ? deleted.color : blank ? blank.color : freeColor();
@@ -678,15 +707,21 @@
     return api;
   }
 
+  // The strips mounted on this page, by row: a module that keeps chips in a strip (reply.js's ↩ replies) finds it here.
+  const strips = new WeakMap();
+  // How a menu names the last deleted entry: a draft by its colour, another chip's entry by the name its module gave it.
+  const deletedName = gone => gone.name || PALETTE[gone.color]?.[0] || 'draft';
+  const preview = text => { const t = String(text || '').trim(); return t ? t.slice(0, 160) + (t.length > 160 ? '…' : '') : ''; };
+
   // @beacon[
   //   id=opc-pane@mountDraftRow,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The chip row above a page's text box: one colour chip per draft (its first words, a pulse while it refines, ✨ refined, → sending, ✓ sent, ! stopped), the active chip lit, then ＋. Each draft has separate pick and one-tap ✕ buttons, reused by id so a repaint never moves one under a finger. The phone also has labelled Delete draft and Restore deleted draft buttons outside the sideways scroller. Delete names the current draft, not the last chip scrolled into view. A 480 ms still press or a right-click opens the chip menu below the whole strip; its opening press cannot activate an item on lift. All deletes use the same page callback and stay disabled on a Send awaiting its receipt.,
+  //   comment=The chip row above a page's text box: one colour chip per draft (its first words, a pulse while it refines, ✨ refined, → sending, ✓ sent, ! stopped), the active chip lit, then ＋, then the chips another module keeps in this strip (others: reply.js's ↩ replies). Every chip is the same pill (makePill): a pick button and a one-tap ✕, reused by key so a repaint never moves one under a finger, with one press rule (wireChip): a tap, or a 480 ms still press or a right-click that opens the strip's one menu below the whole strip, whose opening press cannot activate an item on lift. A draft's menu has Undo or Use Refine result, Copy, Delete draft and Restore deleted draft; another chip's has Open, Delete and Restore deleted draft. Draft deletes use the page callback and stay disabled on a Send awaiting its receipt; another chip's tap, ✕ and Delete are its module's own. The phone also has labelled Delete draft and Restore deleted draft buttons outside the sideways scroller; that Delete acts on the current draft (its border in that draft's colour, its accessible name saying which), not the last chip scrolled into view. strip(row) finds the mounted strip.,
   // ]
   function mount(row, store, { pick, add, act, menuAfter = row, activeActions = false, doc = row.ownerDocument }) {
-    const chips = new Map();
-    let menu = null, openingPress = false;
+    const chips = new Map(), others = new Map();  // draft id -> its pill; kind:id -> another module's pill and the item it shows
+    let menu = null, openingPress = false, otherItems = [];
     const plus = doc.createElement('button');
     plus.type = 'button'; plus.className = 'dr-add'; plus.textContent = '＋';
     plus.title = ADD_TIP;
@@ -718,17 +753,17 @@
       if (!store.get(id) || !canDelete(id)) return;
       closeMenu(); act('delete', id);
     }
-    function openMenu(id, fromHold = false) {
-      const d = store.get(id); if (!d) return;
+    // The strip's one menu: a head, then its items. In the flow right under the strip, never positioned over the page: the phone's
+    // keyboard shell moves and scales what is fixed or absolute, and a menu in the flow is where the finger already is on every device.
+    function openShell(key, color, headText, metaText, fromHold) {
       closeMenu();
       openingPress = fromHold;
-      menu = doc.createElement('div'); menu.className = 'dr-menu'; menu.dataset.id = id; menu.setAttribute('role', 'menu');
-      menu.style.setProperty('--dr', store.colorOf(id));
-      const head = doc.createElement('div'); head.className = 'dr-menu-head';
-      head.textContent = (d.text.trim() ? d.text.trim().slice(0, 160) + (d.text.trim().length > 160 ? '…' : '') : 'Empty draft');
-      const meta = doc.createElement('small'); meta.textContent = store.nameOf(id) + ' · ' + store.words(d.text) + ' words' + (d.note ? ' · ' + d.note : '');
+      menu = doc.createElement('div'); menu.className = 'dr-menu'; menu.dataset.id = key; menu.setAttribute('role', 'menu');
+      if (color) menu.style.setProperty('--dr', color);
+      const head = doc.createElement('div'); head.className = 'dr-menu-head'; head.textContent = headText;
+      const meta = doc.createElement('small'); meta.textContent = metaText;
       head.append(meta); menu.append(head);
-      const item = (text, fn, cls = '') => {
+      return (text, fn, cls = '') => {
         const b = doc.createElement('button'); b.type = 'button'; b.setAttribute('role', 'menuitem'); b.textContent = text; if (cls) b.className = cls;
         b.addEventListener('click', event => {
           event.stopPropagation();
@@ -738,15 +773,31 @@
           fn();
         }); menu.append(b); return b;
       };
+    }
+    // Every menu ends the same way: the last deleted entry, whatever its kind, then Close.
+    function finishMenu(item, id) {
+      const gone = store.deleted();
+      if (gone) item('Restore deleted draft (' + deletedName(gone) + ' · ' + label(gone.text).slice(0, 24) + ')', () => { closeMenu(); act('restore', id); });
+      item('Close', () => closeMenu());
+      menuAfter.after(menu);
+    }
+    function openMenu(id, fromHold = false) {
+      const d = store.get(id); if (!d) return;
+      const item = openShell(id, store.colorOf(id), preview(d.text) || 'Empty draft',
+        store.nameOf(id) + ' · ' + store.words(d.text) + ' words' + (d.note ? ' · ' + d.note : ''), fromHold);
       if (d.alt) item(d.alt.kind === 'original' ? '↶ Undo Refine (the text before it)' : '✨ Use Refine result (finished after you edited)', () => { closeMenu(); act('swap', id); });
       if (d.text.trim()) item('Copy text', () => { closeMenu(); act('copy', id); });
       item('Delete draft', () => deleteDraft(id), 'dr-danger').disabled = !canDelete(id);
-      const gone = store.deleted();
-      if (gone) item('Restore deleted draft (' + PALETTE[gone.color][0] + ' · ' + label(gone.text).slice(0, 24) + ')', () => { closeMenu(); act('restore', id); });
-      item('Close', () => closeMenu());
-      // In the flow right under the row, never positioned over the page: the phone's keyboard shell moves and scales
-      // what is fixed or absolute, and a menu in the flow is where the finger already is on every device.
-      menuAfter.after(menu);
+      finishMenu(item, id);
+    }
+    // Another module's chip: its own Open and Delete, then the strip's Restore and Close, in its pill's colour.
+    function openOther(key, fromHold = false) {
+      const o = others.get(key); if (!o) return;
+      const it = o.item, color = doc.defaultView?.getComputedStyle?.(o.pill).getPropertyValue('--dr').trim() || '';
+      const item = openShell(key, color, preview(it.preview) || it.label, it.meta || '', fromHold);
+      item(it.openLabel || 'Open', () => { closeMenu(); it.open(); });
+      item(it.deleteLabel || 'Delete', () => { closeMenu(); it.remove(); }, 'dr-danger');
+      finishMenu(item, store.activeId());
     }
     doc.addEventListener('pointerdown', event => {
       openingPress = false;
@@ -754,46 +805,61 @@
     }, true);
     doc.addEventListener('keydown', event => { if (event.key === 'Escape' && menu) { closeMenu(); event.stopPropagation(); } }, true);
 
-    function wireChip(chip) {
-      let hold = null, swallow = false;
+    // One press rule for every chip in the strip: a tap, or a still press of HOLD_MS (a right-click on the desktop) for its menu.
+    function wireChip(chip, tap, hold) {
+      let press = null, swallow = false;
       chip.addEventListener('pointerdown', event => {
         if (!event.isPrimary || event.button > 0) return;
         swallow = false;  // iOS may send no click after a long press: never let that swallow this new tap
-        clearTimeout(hold?.timer);
-        hold = { x: event.clientX, y: event.clientY, timer: setTimeout(() => { hold = null; swallow = true; openMenu(chip.dataset.id, true); }, HOLD_MS) };
+        clearTimeout(press?.timer);
+        press = { x: event.clientX, y: event.clientY, timer: setTimeout(() => { press = null; swallow = true; hold(true); }, HOLD_MS) };
       });
-      const cancel = () => { if (hold) { clearTimeout(hold.timer); hold = null; } };
-      chip.addEventListener('pointermove', event => { if (hold && Math.hypot(event.clientX - hold.x, event.clientY - hold.y) > HOLD_SLOP) cancel(); });
+      const cancel = () => { if (press) { clearTimeout(press.timer); press = null; } };
+      chip.addEventListener('pointermove', event => { if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > HOLD_SLOP) cancel(); });
       for (const kind of ['pointerup', 'pointercancel', 'pointerleave']) chip.addEventListener(kind, cancel);
       chip.addEventListener('contextmenu', event => {
         event.preventDefault();
-        const fromHold = event.pointerType === 'touch' || !!hold;
-        cancel(); swallow = true; openMenu(chip.dataset.id, fromHold);
+        const fromHold = event.pointerType === 'touch' || !!press;
+        cancel(); swallow = true; hold(fromHold);
       });
       chip.addEventListener('click', event => {
         const heldClick = swallow && event.detail > 0;
         swallow = false;
         if (heldClick) { event.preventDefault(); return; }
-        closeMenu(); pick(chip.dataset.id);
+        closeMenu(); tap();
       });
+    }
+    // One pill for every chip in the strip: its pick button (label and mark) and the ✕ beside it.
+    function makePill(tap, hold, remove) {
+      const pill = doc.createElement('span'); pill.className = 'dr-pill';
+      const chip = doc.createElement('button'); chip.type = 'button'; chip.className = 'dr-chip dr-pick';
+      const text = doc.createElement('span'); text.className = 'dr-label';
+      const mark = doc.createElement('span'); mark.className = 'dr-mark'; mark.setAttribute('aria-hidden', 'true');
+      const del = doc.createElement('button'); del.type = 'button'; del.className = 'dr-delete'; del.textContent = '✕';
+      del.addEventListener('click', remove);
+      chip.append(text, mark); wireChip(chip, tap, hold); pill.append(chip, del);
+      return { pill, chip, text, mark, del };
+    }
+    // Another module's chips in this strip, after ＋ (reply.js's ↩ replies): items [{ id, label, mark, state, title, preview, meta,
+    // chipClass, openLabel, deleteLabel, deleteTitle, open(), remove() }]; a kind's list replaces that module's previous one.
+    function setOthers(kind, items) {
+      otherItems = [...otherItems.filter(it => it.kind !== kind), ...(items || []).map(it => ({ ...it, kind }))];
+      paint();
     }
     function badge(mark) { return { refining: '⟳', refined: '✨', failed: '!', sending: '→', sent: '✓' }[mark] || ''; }
     function paint() {
-      const list = store.list(), ids = new Set(list.map(d => d.id));
+      const list = store.list(), ids = new Set(list.map(d => d.id)), wanted = new Map(otherItems.map(it => [it.kind + ':' + it.id, it]));
       if (menu) {
-        if (!ids.has(menu.dataset.id)) closeMenu();
-        else menu.querySelector('.dr-danger').disabled = !canDelete(menu.dataset.id);
+        const open = menu.dataset.id;
+        if (wanted.has(open)) { /* another chip's menu stays while its chip does */ }
+        else if (!ids.has(open)) closeMenu();
+        else menu.querySelector('.dr-danger').disabled = !canDelete(open);
       }
       for (const [id, { pill }] of chips) if (!ids.has(id)) { pill.remove(); chips.delete(id); }
       for (const d of list) if (!chips.has(d.id)) {
-        const pill = doc.createElement('span'); pill.className = 'dr-pill';
-        const chip = doc.createElement('button'); chip.type = 'button'; chip.className = 'dr-chip dr-pick'; chip.dataset.id = d.id;
-        const text = doc.createElement('span'); text.className = 'dr-label';
-        const mark = doc.createElement('span'); mark.className = 'dr-mark'; mark.setAttribute('aria-hidden', 'true');
-        const del = doc.createElement('button'); del.type = 'button'; del.className = 'dr-delete'; del.textContent = '✕';
-        del.addEventListener('click', () => deleteDraft(d.id));
-        chip.append(text, mark); wireChip(chip); pill.append(chip, del);
-        chips.set(d.id, { pill, chip, text, mark, del });
+        const parts = makePill(() => pick(d.id), fromHold => openMenu(d.id, fromHold), () => deleteDraft(d.id));
+        parts.chip.dataset.id = d.id;
+        chips.set(d.id, parts);
       }
       // Moved only when out of place: re-inserting a chip under a finger would cancel its press (and its click).
       let next = plus;
@@ -816,14 +882,39 @@
         del.setAttribute('aria-label', 'Delete ' + name + ': ' + label(d.text));
         del.title = del.disabled ? 'Send awaiting its receipt' : 'Delete ' + name;
       }
+      // Another module's chips, after ＋: the same pills, in that module's order; their tap, ✕ and Delete are its own.
+      for (const [key, o] of others) if (!wanted.has(key)) { o.pill.remove(); others.delete(key); }
+      let after = plus;
+      for (const [key, it] of wanted) {
+        let o = others.get(key);
+        if (!o) {
+          o = makePill(() => others.get(key)?.item.open(), fromHold => openOther(key, fromHold), () => { closeMenu(); others.get(key)?.item.remove(); });
+          others.set(key, o);
+        }
+        o.item = it;
+        const cls = 'dr-chip dr-pick' + (it.chipClass ? ' ' + it.chipClass : '');
+        if (o.chip.className !== cls) o.chip.className = cls;
+        o.chip.dataset.mark = it.state || '';
+        o.text.textContent = it.label;
+        o.mark.textContent = it.mark || '';
+        o.chip.title = (it.title || it.label) + '\nTap: open it · hold: its menu';
+        o.chip.setAttribute('aria-label', String(it.title || it.label).split('\n')[0]);
+        o.del.setAttribute('aria-label', (it.deleteLabel || 'Delete') + ': ' + it.label);
+        o.del.title = it.deleteTitle || it.deleteLabel || 'Delete';
+        if (o.pill.previousSibling !== after || o.pill.parentNode !== row) after.after(o.pill);
+        after = o.pill;
+      }
       plus.disabled = !store.canAdd();
       plus.title = plus.disabled ? 'All ' + MAX + ' draft colours are in use: send or delete a draft first' : ADD_TIP;
       const active = store.activeId();
       if (activeDelete) {
+        // It deletes the draft in the box: its border wears that draft's colour, and its accessible name says which.
+        activeDelete.setAttribute('aria-label', store.get(active) ? 'Delete the ' + store.nameOf(active) + ' draft, the one in the box' : 'Delete draft');
         activeDelete.disabled = !store.get(active) || !canDelete(active);
-        activeDelete.title = activeDelete.disabled ? 'Send awaiting its receipt' : 'Delete the active ' + store.nameOf(active) + ' draft';
+        activeDelete.title = activeDelete.disabled ? 'Send awaiting its receipt' : 'Delete the active ' + store.nameOf(active) + ' draft, the one in the box';
         activeDelete.style.setProperty('--dr', store.colorOf(active));
         restore.hidden = !store.deleted();
+        restore.title = store.deleted() ? 'Bring back the last deleted (' + deletedName(store.deleted()) + ')' : '';
       }
       const lit = chips.get(active)?.pill;
       if (lit && typeof lit.scrollIntoView === 'function' && row.scrollWidth > row.clientWidth) {
@@ -833,8 +924,10 @@
     }
     store.onChange(paint);
     paint();
-    return { paint, closeMenu, menuOpen: () => !!menu };
+    const strip = { paint, closeMenu, menuOpen: () => !!menu, others: setOthers, store };
+    strips.set(row, strip);
+    return strip;
   }
 
-  root.opcDrafts = { create, mount, PALETTE, label, words };
+  root.opcDrafts = { create, mount, strip: row => strips.get(row) || null, PALETTE, label, words };
 })(globalThis);

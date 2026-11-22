@@ -263,7 +263,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         jobs.get(id)?.controller.abort();
         drafts.remove(id, { release: words => handOriginals(words) }); showActiveDraft();
         notice(drafts.deleted() ? 'Draft deleted. Restore deleted draft above the box recovers the last deleted draft with words.' : 'Draft deleted.');
-      } else if (kind === 'restore') { drafts.restoreDeleted(); showActiveDraft(); notice('Deleted draft restored.'); }
+      } else if (kind === 'restore') {
+        const back=drafts.restoreDeleted(); showActiveDraft();  // a deleted ↩ reply goes back to Reply (reply.js restore), not into the box
+        notice(back?.kind === 'reply' ? 'Deleted reply restored: its ↩ chip is back after ＋.' : 'Deleted draft restored.');
+      }
     } catch (e) { notice('Draft not changed: '+e.message,true); }
   }
   // Layout viewport, never the keyboard's visualViewport: an iPad stays an iPad with its keyboard up.
@@ -5813,7 +5816,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStripLog,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Passive on-device keyboard-shell diagnostics, off until ⋯ → Strip diagnostics or ?thumbdebug=1. Format 2 retains interaction/input/focus/press/view and shell-owner milestones since recording began, with continuous geometry only for the last 10 s, preserving arrival order even at equal clock ticks. Window capture/bubble rows distinguish original target/hit, native event provenance and focus before/after app handlers; snapshots include the actual views/Programs boxes, draft length (never text), selected view, saved page scroll and press/home/hold ownership (a held press names its control and how long it has been held), and the frame's height as last applied with the log ms it was set, beside the existing viewport/scroller/caret columns. A press records its start (control, pointer type, whether the action row's lift owns it), each held viewport change, its lift (acted, declined or waiting for the click) and its release (by what, after how long, whether a blur was applied), so a paste says how a press ended or that it never did. Existing shell writes name their from/to and call site. ⌨ records each trusted event that ran it (type, trusted, target, prevented, draft focused before and after, the viewport height at the tap) and, 1.5 s after the first, whether the visual viewport shrank below that height (the keyboard came), the focus, the shell's state and whether ⌨ still shows; the measured reopening says whether ⌨ asked for it. No input/focus/scroll behavior change, request or stored log.,
+  //   comment=Passive on-device keyboard-shell diagnostics, off until ⋯ → Strip diagnostics or ?thumbdebug=1. Format 2 retains interaction/input/focus/press/view and shell-owner milestones since recording began, with continuous geometry only for the last 10 s, preserving arrival order even at equal clock ticks. Window capture/bubble rows distinguish original target/hit, native event provenance and focus before/after app handlers; snapshots include the actual views/Programs boxes, draft length (never text), selected view, saved page scroll and press/home/hold ownership (a held press names its control and how long it has been held), and the frame's height as last applied with the log ms it was set, beside the existing viewport/scroller/caret columns. A press records its start (control, pointer type, whether the action row's lift owns it), each held viewport change, its lift (acted, declined or waiting for the click) and its release (by what, after how long, whether a blur was applied), so a paste says how a press ended or that it never did. Existing shell writes name their from/to and call site. ⌨ records each trusted event that ran it (type, trusted, target, prevented, draft focused before and after, the viewport height at the tap) and, 1.5 s after the first, whether the visual viewport shrank below that height (the keyboard came), the focus, the shell's state and whether ⌨ still shows; the measured reopening says whether ⌨ asked for it. A row on a strip pill names it (draft or ↩ reply, pick or ✕), contextmenu is recorded, and the strip's chip menu records its opening (box, items, whether its first item is on screen and hit-testable) and closing, so a hold that seems to do nothing on the phone says which it was. No input/focus/scroll behavior change, request or stored log.,
   // ]
   function phoneStripLog() {
     const recent=[], milestones=[], t0=performance.now(), KEEP_MS=10000, n=v=>Number.isFinite(v) ? String(Math.round(v*10)/10) : '-';
@@ -5846,15 +5849,31 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const eventRow=(event,phase)=>{
       const point=event.changedTouches?.[0] || event, x=point.clientX, y=point.clientY;
       const detail={target:identity(event.target),related:identity(event.relatedTarget),trusted:event.isTrusted,defaultPrevented:event.defaultPrevented};
+      // A press on a strip pill names the pill: a draft's or a ↩ reply's, its pick or its ✕ (what a hold on a real phone delivers).
+      const pill=event.target?.closest?.('.dr-pill');
+      if (pill) detail.pill=(pill.querySelector('.opc-reply-chip') ? 'reply' : 'draft')+':'+(event.target.closest('.dr-delete') ? 'delete' : 'pick');
       if (Number.isFinite(x) && Number.isFinite(y)) Object.assign(detail,{x,y,hit:identity(document.elementFromPoint(x,y)),pointerType:event.pointerType || (event.changedTouches ? 'touch' : 'mouse'),
         targetBox:event.target?.getBoundingClientRect ? bounds(event.target) : null});
       if ('inputType' in event) Object.assign(detail,{inputType:event.inputType,dataLength:typeof event.data === 'string' ? event.data.length : null,composing:event.isComposing});
       record(event.type+':'+phase,y,detail,true);
     };
-    for (const kind of ['pointerdown','pointerup','pointercancel','touchstart','touchend','touchcancel','mousedown','mouseup','click','focus','blur','focusin','focusout','beforeinput','input','paste']) {
+    for (const kind of ['pointerdown','pointerup','pointercancel','touchstart','touchend','touchcancel','mousedown','mouseup','click','contextmenu','focus','blur','focusin','focusout','beforeinput','input','paste']) {
       window.addEventListener(kind,event=>eventRow(event,'capture'),{capture:true,passive:true});
       if (kind !== 'focus' && kind !== 'blur') window.addEventListener(kind,event=>eventRow(event,'bubble'),{passive:true});
     }
+    // The strip's chip menu (drafts.js, a pill's hold): when it opens, where, its items, and whether its first item is on screen and can
+    // be hit there; and when it closes. A hold that 'does nothing' then says whether no menu opened or one opened out of sight.
+    let menuShown=false;
+    new MutationObserver(()=>{
+      const menu=$('composer').querySelector('.dr-menu');
+      if (!!menu === menuShown) return;
+      menuShown=!!menu;
+      if (!menu) return record('chip-menu-closed',undefined,{},true);
+      const first=menu.querySelector('button'), r=first?.getBoundingClientRect(), x=r ? r.left+r.width/2 : NaN, y=r ? r.top+r.height/2 : NaN;
+      const bottom=(window.visualViewport?.offsetTop || 0)+(window.visualViewport?.height ?? window.innerHeight);
+      record('chip-menu-open',y,{box:bounds(menu),items:[...menu.querySelectorAll('button')].map(b=>b.textContent.slice(0,28)),
+        firstOnScreen:!!r && r.top >= 0 && r.bottom <= bottom,firstHit:Number.isFinite(x) && !!first.contains(document.elementFromPoint(x,y))},true);
+    }).observe($('composer'),{childList:true,subtree:true});
     record('start',undefined,{},true);
     return {
       record(kind, finger, detail) {

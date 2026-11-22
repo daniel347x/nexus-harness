@@ -2,7 +2,9 @@
    the phone, above the keyboard, and it covers the text box, with the message it answers in view (.opc-msg); its pills are the draft chips
    (drafts.css). */
 .opc-note-editor.opc-reply .opc-note-text { min-height: 3em; }
-.opc-reply-close, .opc-reply-help { flex: none; min-width: 40px; padding: 2px 8px; }
+.opc-reply-close, .opc-reply-help, .opc-reply-delete { flex: none; min-width: 40px; padding: 2px 8px; }
+/* 🗑 Delete in the top row: the whole reply, one tap (Restore deleted draft brings it back). */
+.opc-reply .opc-reply-delete { white-space: nowrap; border-color: #8a3a3a; color: #ffb4b4; }
 .opc-reply-destination { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px;
   padding: 4px 8px; border: 1px solid #e8a93a; border-radius: 8px; color: #ffe3a3; font-size: 13px; line-height: 1.25; }
 .opc-reply-destination[hidden] { display: none; }
@@ -77,11 +79,12 @@
 .opc-reply-help-list { margin: 0; }
 .opc-reply-help-list dt { font-weight: 650; color: #ffe3a3; }
 .opc-reply-help-list dd { margin: 0 0 8px; }
-/* A reply left open: its ↩ chip at the end of the draft row; it pulses with ⟳ while a chain works on it with the view closed (the drafts'
-   refining mark), and turns solid with ✎ when that chain left it waiting for him (! when it failed). */
-.opc-reply-chip { --dr: #8a6fd1; border-style: dashed; }
-.opc-reply-chip[data-mark="waiting"] { border-style: solid; border-color: var(--dr); }
-.opc-reply-chip[data-mark="refining"] { border-style: solid; }
+/* A reply left open: its ↩ chip at the end of the draft row, a pill of the draft strip with the same ✕, hold and menu as a draft's
+   (drafts.js mount's others; the plain chip on a page without the strip); it pulses with ⟳ while a chain works on it with the view closed
+   (the drafts' refining mark), and turns solid with ✎ when that chain left it waiting for him (! when it failed). */
+.opc-reply-chip:where(:not(.dr-pick)), .dr-pill:has(> .opc-reply-chip) { --dr: #8a6fd1; border-style: dashed; }
+.opc-reply-chip:where(:not(.dr-pick))[data-mark="waiting"], .dr-pill:has(> .opc-reply-chip[data-mark="waiting"]) { border-style: solid; border-color: var(--dr); }
+.opc-reply-chip:where(:not(.dr-pick))[data-mark="refining"], .dr-pill:has(> .opc-reply-chip[data-mark="refining"]) { border-style: solid; }
 /* The ↩ on a message head, and in an opened tool bar's top row beside its ☆ (sized as that ☆): lit while that turn has a reply waiting. */
 .m-reply { padding: 4px 8px; font-size: 17px; line-height: 1.25; border-color: transparent; background: transparent; color: var(--faint, #8b93a1); }
 .m-head .m-reply { margin: -5px -6px -5px 0; }

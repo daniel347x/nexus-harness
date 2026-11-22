@@ -107,6 +107,36 @@ test('one alternate version per draft: Undo Refine swaps both ways; Delete keeps
   assert.equal(reopened.deleted(), null);
 });
 
+test('one Restore slot for every pill kind: a deleted ↩ reply goes back to its module, or becomes a draft with no module here', () => {
+  const { s, storage } = store();
+  const main = s.load('main words');
+  const reply = { key: 'item:opencode:ses_x@msg_1', words: 'reply words' };
+  s.keepDeleted({ kind: 'reply', name: '↩ reply', text: 'reply words', payload: reply });
+  assert.equal(s.deleted().name, '↩ reply'); assert.equal(s.deleted().text, 'reply words');
+  // Reloaded: the slot survives, and the reply's module takes it back, leaving the box and its drafts as they were.
+  const { s: page } = store(storage);
+  page.load();
+  const taken = [];
+  page.restorer('reply', payload => { taken.push(payload); return true; });
+  assert.equal(page.restoreDeleted()?.kind, 'reply');
+  assert.deepEqual(JSON.parse(JSON.stringify(taken)), [reply]); assert.equal(page.deleted(), null);
+  assert.equal(page.active().text, 'main words'); assert.equal(page.list().length, 1);
+  // A module that refuses keeps the slot and says so.
+  page.keepDeleted({ kind: 'reply', name: '↩ reply', text: 'reply words', payload: reply });
+  page.restorer('reply', () => false);
+  assert.throws(() => page.restoreDeleted(), /could not be restored/);
+  assert.equal(page.deleted().kind, 'reply');
+  // No module here to take it: its words come back as a draft of their own, as a deleted draft's would.
+  page.restorer('reply', null);
+  const back = page.restoreDeleted();
+  assert.equal(back.text, 'reply words'); assert.equal(page.activeId(), back.id); assert.equal(page.deleted(), null);
+  assert.equal(page.get(main.id).text, 'main words');
+  // A draft deleted after it takes the slot: the last deleted, whatever its kind, is what comes back.
+  page.keepDeleted({ kind: 'reply', name: '↩ reply', text: 'reply words', payload: reply });
+  page.remove(back.id);
+  assert.equal(page.deleted().kind, undefined); assert.equal(page.deleted().text, 'reply words');
+});
+
 // ---- The desktop's actual app.js with drafts loaded into the page (the fixture has no DOM for the chip row).
 function desktop() {
   const gates = [];
