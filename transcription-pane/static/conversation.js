@@ -314,7 +314,11 @@
     }
     function reachUnloadedTail(cursor) {
       const end = rowsById.get(order.at(-1));
-      next = end?.from ?? (epoch && end?.seq != null ? {fromSeq:end.seq + 1} : cursor ?? next);
+      const page = end?.page;
+      // At a complete checkpoint use its forward continuation. Inside a page,
+      // replay its witness if available, otherwise request the next position.
+      next = (end?.seq != null && page?.hi === end.seq ? page.next : end?.from) ??
+        (epoch && end?.seq != null ? {fromSeq:end.seq + 1} : cursor ?? next);
       rowsAhead = true;
       indexingContinuation = null;
     }
@@ -367,7 +371,7 @@
     //   kind=ast,
     //   comment=Reads one normalized page on the captured binding and epoch, then settles its waiters. An old intent may extend the same run without publishing its destination. Errors belong to this read, and leave last good rows and coverage readable.,
     // ]
-    async function readPage(cursor = null, mode = 'forward', bookmark = null, {navIntent, readingAnchor, destination, onError} = {}) {
+    async function readPage(cursor = null, mode = 'forward', bookmark = null, {navIntent, readingAnchor, destination, onPage, onError} = {}) {
       if (!binding) return 0;
       if (job) return null;
       const controller = new AbortController();
@@ -400,7 +404,9 @@
         if (raw?.indexingContinuation != null && (binding.projection !== 'host' || !ref(raw.indexingContinuation) ||
           raw.status !== 'indexing' || !raw.hasMore || raw.indexingContinuation !== raw.nextCursor)) throw new Error('invalid indexing continuation schema');
         const nextCursor = result.coverage.atEnd ? null : result.forwardCursor;
-        const checkpoint = {cursor, next:nextCursor, epoch:observedEpoch, lo:position(result.rows[0] || {})};
+        const checkpoint = {cursor, next:nextCursor, epoch:observedEpoch,
+          lo:position(result.rows[0] || {}), hi:position(result.rows.at(-1) || {})};
+        onPage?.(checkpoint);
         const tag = mode === 'delta' ? null : typeof bookmark === 'number' ? pages[bookmark] || checkpoint : checkpoint;
         const adoption = resyncing ? adopt(result.rows, cursor) : null;
         return reconcile(result.rows, resyncing ? 'forward' : mode, observedEpoch, {
@@ -446,10 +452,12 @@
       return () => bindingRevision === revision && (options.active?.() ?? true);
     }
     async function readStep(cursor, mode, bookmark, options) {
+      while (job && options.current()) await job.done;
       if (!options.current()) return {count:0};
-      let error;
-      const count = await readPage(cursor, mode, bookmark, {...options, onError:e => { error = e; }});
-      return {count, error};
+      let error, continuation;
+      const count = await readPage(cursor, mode, bookmark, {...options,
+        onPage:page => { continuation = page.next; }, onError:e => { error = e; }});
+      return {count, error, continuation};
     }
     function stalled(mode, options) {
       status = 'partial';
@@ -489,7 +497,7 @@
         seen.add(cursorKey(cursor));
         const step = await readStep(cursor, 'older', 'prepend', options);
         if (!options.current() || step.error || coverage().lo < lo) return step;
-        cursor = pages[0]?.next;
+        cursor = step.continuation;
       }
       return {};
     }
@@ -502,8 +510,9 @@
         const row = until?.();
         if (row) return {outcome:'landed', row, count};
         const before = coverage();
-        if ((edge === 'head' && before.atStart) || (options.toEnd && before.atEnd))
+        if (edge === 'head' ? before.atStart : options.toEnd && before.atEnd && !next)
           return {outcome:'exhausted', count};
+        if (options.canRead?.() === false) return {outcome:'unavailable', count};
         if (job) { await job.done; continue; }
         let step;
         if (edge === 'head') {

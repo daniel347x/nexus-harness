@@ -674,7 +674,7 @@ test('native task observations are one-line flags, never full conversation rows'
 // Five pages of 100 records; each page opens with one of Dan's messages (r0 is the session's first).
 const longSession=(options,pages=5)=>fixture(url=>{
   if(!url.startsWith('/api/claude/events'))return undefined;
-  const q=new URLSearchParams(url.split('?')[1]),k=q.get('cursor')?Number(q.get('cursor').slice(1)):0;
+  const q=new URLSearchParams(url.split('?')[1]),k=q.has('fromSeq')?Number(q.get('fromSeq'))/100:q.get('cursor')?Number(q.get('cursor').slice(1)):0;
   const events=Array.from({length:100},(_,i)=>{const n=k*100+i;return {...(i===0?{...event(n,'you '+n),kind:'user'}:event(n)),seq:n};});
   return page(events,{hasMore:k<pages-1,nextCursor:k<pages-1?'c'+(k+1):null});
 },options);
@@ -718,13 +718,33 @@ test('five quick ↑ clicks are queued, not dropped: five moves, in order',async
   for(let i=0;i<5;i++)f.el('nav-user-prev').onclick();
   await f.api.state.navQueue;assert.equal(f.api.state.lastJump.key,'r0');assert.equal(f.api.state.navPending,0);
 });
-test('⤒ First reopens the conversation at its start (also when its checkpoint is gone) and lands on the first message, paused; scrolling on loads later pages',async()=>{
+test('U21 First and Latest keep the same Claude nodes when the start was not resident',async()=>{
+  const make=()=>fixture(url=>url.startsWith('/api/claude/events')?page(Array.from({length:100},(_,i)=>{
+    const from=Number(new URL(url,'http://fixture').searchParams.get('fromSeq') ?? 200);
+    return {...event(from+i),seq:from+i};
+  })):undefined,{limits:{}});
+  const f=make(),other=make();
+  await Promise.all([f.api.browse(session),other.api.browse(session)]);
+  const kept=f.api.state.rows.get('r250').node,peer=other.api.state.rows.get('r250').node;
+  await f.api.toFirst();
+  assert.equal(f.api.state.rows.get('r250')?.node,kept);
+  assert.equal(f.api.state.order.length,300);
+  await f.api.latest();
+  assert.equal(f.api.state.rows.get('r250')?.node,kept);
+  assert.equal(f.api.state.follow,true);
+  assert.notEqual(peer,kept);
+  assert.equal(other.api.state.rows.get('r250').node,peer);
+  assert.equal(other.api.state.order.length,100);
+});
+test('⤒ First reaches the start even when its checkpoint is gone and lands paused; scrolling on loads later pages',async()=>{
   const f=longSession({limits:{maxResidentRows:200,checkpoints:3}});await f.api.browse(session);await f.api.latest();
   assert.equal(f.api.state.pages.length,3);assert.notEqual(f.api.state.pages[0].cursor,null);
   await f.api.toFirst();assert.equal(f.api.state.order[0],'r0');assert.equal(firstUser(f),'r0');assert.equal(f.api.atStart(),true);
-  assert.equal(f.api.state.follow,false);assert.equal(f.api.state.lastJump.key,'r0');assert.equal(f.api.state.next,'c1');
-  assert.equal(await f.api.loadNewer(),100);assert.equal(f.api.state.order.at(-1),'r199');assert.equal(f.api.state.next,'c2');
-  f.el('history-older').disabled=false;f.api.controls();assert.equal(f.el('history-older').disabled,true); // the start is on screen
+  assert.equal(f.api.state.follow,false);assert.equal(f.api.state.lastJump.key,'r0');assert.equal(f.api.state.next,'c2');
+  assert.equal(f.api.state.order.at(-1),'r199','First retained all rows that fit');
+  f.el('history-older').disabled=false;f.api.controls();assert.equal(f.el('history-older').disabled,true);
+  f.el('history-viewport').scrollTop=19000;
+  assert.equal(await f.api.loadNewer(),100);assert.equal(f.api.state.order.at(-1),'r299');assert.equal(f.api.state.next,'c3');
 });
 test('Load earlier messages is the same mechanism: older pages prepend above a stable reading position, newest rows evicted',async()=>{
   const f=longSession();await f.api.browse(session);await f.api.latest();f.api.setFollow(false,{byScroll:true});

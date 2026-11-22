@@ -319,6 +319,31 @@ test('T5.3 · a held older read says older above, not newer, and clears after th
   assert.equal(f.el('history-edge').hidden,true);assert.equal(f.el('history-follow-label').textContent,'Following');
 });
 
+test('U21 CV-219: a failed Earlier does not consume resident Latest or Following',async()=>{
+  const srv=u5Server(170,{tail:true}),handle=srv.handle;
+  let fail=false,attempts=0;
+  srv.handle=url=>{
+    if(url.startsWith('/api/claude/events')){
+      attempts++;
+      if(fail)return {__status:502,body:env({status:'unavailable',error:'fixture Earlier unavailable'})};
+    }
+    return handle(url);
+  };
+  const f=fixture(srv,{limits:{}});
+  await f.api.browse(srv.row());
+  const viewport=f.el('history-viewport'),rows=assertContiguous(f,'end resident');
+  for(const latest of [()=>f.api.latest(),()=>f.api.setFollow(true)]){
+    f.api.setFollow(false,{byScroll:true});viewport.scrollTop=180;
+    fail=true;await f.api.loadOlder();fail=false;
+    const reads=attempts;
+    assert.match(f.el('history-status').textContent,/fixture Earlier unavailable/);
+    await latest();await settle();
+    assert.equal(attempts,reads);
+    assert.equal(f.api.state.follow,true);
+    assert.equal(viewport.scrollTop,viewport.scrollHeight);
+    assert.deepEqual(assertContiguous(f,'same rows after Latest'),rows);
+  }
+});
 test('Q1 shipped host window retains 1,290 rows while Following and then rests in place on a slow read',async()=>{
   const srv=u5Server(1290),f=fixture(srv,{limits:{}});
   await f.api.browse(srv.row());await f.api.latest();
