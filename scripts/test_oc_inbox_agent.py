@@ -74,6 +74,20 @@ hot = lambda: ("hot", "Claude hot")      # noqa: E731
 
 # ------------------------------------------------------------------------------------ lifecycle
 
+def test_a_pending_relay_is_held_once_while_starting_and_not_when_nobody_covers(tmp_path):
+    missing = inbox.pending_relay("[ap:RECEIPT]", "unlaunched", now=T0, state_dir=tmp_path)
+    assert missing["filed"] is False and missing["why"] == "stopped"
+    started(tmp_path)
+    first = inbox.pending_relay("[ap:RECEIPT]", "Forklift ended STEERED pending. Nobody has launched.",
+                                program="[ap:PROG1]", recommends="say no", now=T0 + 1, state_dir=tmp_path,
+                                band_reader=cold)
+    assert first["filed"] is True and first["n"] == 1 and first["ticking"] is False
+    item = inbox.load(tmp_path)["items"]["1"]
+    assert item["state"] == "held" and item["sender_kind"] == "pending-relay" and item["sender"] == "forklift"
+    again = inbox.pending_relay("[ap:RECEIPT]", "again", now=T0 + 2, state_dir=tmp_path)
+    assert again["filed"] is False and again["why"] == "already"
+
+
 def test_nobody_registered_reads_stopped(tmp_path):
     out = report(tmp_path, T0)
     assert out["status"] == "stopped" and inbox.EXIT["stopped"] == 5 and inbox.target(state={}) is None

@@ -179,7 +179,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   overlaps usually PROCEED; small requests prefer piggyback STEER into an already-launched, unmerged
   small quick job in the same repository/area, with one writer for a sentence or passage. The clause
   separates that offer's fork-owned decline/timeout fallback from an ordinary handover's
-  Conductor-owned declined launch. The one exception to their no-steering rule is to relay this
+  Conductor-owned declined launch. A permission ask is the third, when the owner must say whether a beside-it launch interferes: a timely go the fork has read is its launch; silence is not a launch; after the deadline a late answer never names the fork, and you decide. A reported `STEERED … (pending)` is not closed by the one-line relay: an inbox item answers it while one covers; otherwise launch from the receipt or say no in this wake. The one exception to their no-steering rule is to relay this
   request once and recorded to the Conductor of a running program that owns its subject, instead
   of launching, and wait a few minutes for its answer; no other management or HALT/restart authority.
   Their final message puts ROUTE and one sentence of comparison after its first line. A forklift's

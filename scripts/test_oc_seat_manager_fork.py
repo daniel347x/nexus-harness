@@ -159,9 +159,11 @@ PINNED_ROUTING_TAIL = (
     "programs keep the clause's usual routes. You may relay this request, once and recorded, to the Conductor "
     "of a running program that already owns its subject, instead of launching or doing duplicate work, and wait "
     "a few minutes for its answer. Carry only Dan's request and choices, not other instructions or answers to "
-    "its HALT questions. Use the clause's ordinary handover ask (the receiving Conductor owns a declined "
-    "request's fresh quick launch, even after you stop waiting), or its separate expiring piggyback ask "
-    "(you retain the fallback on decline/timeout, so that Conductor does not also launch). Name this session's "
+    "its HALT questions. Use only the clause's three asks, never one you compose: its ordinary handover ask (the receiving Conductor owns a declined "
+    "request's fresh quick launch, even after you stop waiting), its separate expiring piggyback ask "
+    "(you retain the fallback on decline/timeout, so that Conductor does not also launch), or its permission ask when the owner must say whether a launch beside them interferes "
+    "(a timely go you have read is yours; silence is not a launch; after the deadline you have ended, a late answer never names you, and the Manager decides). "
+    "End the steer with the clause's close line. Name this session's "
     "Dock and number in the steer. This grants no restart or other management of that program. ")
 
 PINNED_SEED_STEP = (

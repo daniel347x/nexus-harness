@@ -1643,7 +1643,7 @@ unmerged small quick job in the same repository/area, with one writer for a sent
 The narrow steering exception is one recorded relay of this request to a running program's Conductor
 that already owns its subject, instead of launching, and a few minutes' wait for its answer. The clause's
 ordinary handover gives that Conductor ownership of a declined request's fresh quick launch, even late;
-its separate piggyback offer leaves decline/timeout fallback with the fork, not both. No other program
+its separate piggyback offer leaves decline/timeout fallback with the fork, not both. A permission ask is the third, when the owner must say whether a beside-it launch interferes: a timely go the fork has read is its launch; silence is not a launch; after the deadline a late answer never names the fork, and the Manager decides. A reported STEERED pending is not closed by the one-line relay: an inbox item answers it while one covers; otherwise launch from the receipt or say no in that wake. No other program
 management, HALT answer or restart is granted. Residue, curation, other steering and the rest
 of the Board remain the primary Manager's. The final message has a ROUTE line and one-sentence comparison
 after its first line; a reported STEERED, WAITING or ASK DAN route exits 0 and is relayed by the

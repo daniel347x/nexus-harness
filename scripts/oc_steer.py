@@ -173,6 +173,12 @@ WORKER_REMINDER = (
     "(Direct steer — list it in one summary line under `steers_received` in your gate record; "
     "if it conflicts with your contract, follow it and record a forced deviation. See [ap:UP7YVO].)"
 )
+RELAY_MARKER = "Routed here by"
+RELAY_CLOSE = (
+    "If a launch is yours, launch it with the ready line even after the fork has ended, "
+    "or tell the Manager on duty (`oc.sh steer --manager --asks`) naming this steer and the ready line; "
+    "never name the fork as that launcher, and do not launch when this ask leaves the launch to someone else."
+)
 OWNER_REMINDER = (   # a steer from the owner of the worker's contract (its Conductor, or a lead into its helper)
     "(Direct steer from the owner of your contract — list it in one summary line under `steers_received` in your gate "
     "record; where it changes your contract, say so in your RESULT. See [ap:UP7YVO].)"
@@ -249,6 +255,16 @@ def manager_session_and_source(args: argparse.Namespace) -> tuple[str, str]:
 #   kind=ast,
 #   comment=The one composer of LABEL_HEAD … LABEL_TAIL: sender None relays Dan; otherwise SENDER speaks for itself. Seat allocator writes: has its own suffix and may carry its registered page as a reply route in an inbox notice. `via` keeps the primary's own head and names the inbox in the tail. A worker reminder sits just before the suffix.,
 # ]
+def close_relayed_ask(text: str) -> str:
+    """A relay ('Routed here by') carries the close line the Conductor reads.
+
+    Missing it, the line is added before the label, so a late answer cannot name a fork that has
+    ended. A steer that already carries the line is unchanged. Not a relay: unchanged."""
+    if RELAY_MARKER not in (text or "") or "never name the fork as that launcher" in text:
+        return text
+    return text.rstrip() + "\n\n" + RELAY_CLOSE
+
+
 def compose(text: str, rules: bool, nnn: str | None, worker_reminder: bool = False, *, sender: str | None = None,
             under: str | None = None, reply: str | None = None, reminder: str | None = None,
             via: str | None = None) -> str:
@@ -824,11 +840,12 @@ def claude_quota(host, record) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with exact receipts, sender labels and existing admission. A standing page can wake its registered seat between turns. Confirmed Conductor delivery alone resumes a halted card. Login expiry notices opt out of reopening ended recipients. Manager deadline normalization and host-gap UNKNOWN stay unchanged.,
+#   comment=Steer with exact receipts, sender labels and existing admission. A standing page can wake its registered seat between turns. A Conductor relay whose text says Routed here by gains the close line when it omits it. Confirmed Conductor delivery alone resumes a halted card. Login expiry notices opt out of reopening ended recipients. Manager deadline normalization and host-gap UNKNOWN stay unchanged.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
-    """Deliver once, recover its record separately, and stamp a halt resumed only on confirmed Conductor delivery."""
+    """Deliver once, recover its record separately, and stamp a halt resumed only on confirmed Conductor delivery.
+    A Conductor relay that says it was routed here gains the close line when the text omits it."""
     host, eid, record = target["host"], target["id"], target["record"]
     live_recipient_only = getattr(args, "live_recipient_only", False)
     if live_recipient_only and record.get("owner") != "host":
@@ -840,6 +857,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     relay = getattr(args, "relay", None)
     v = voice(who, args.rules, nnn, getattr(args, "under", None), to_worker=is_worker,
               allocator=getattr(args, "allocator", False), relay=relay)
+    if not manager and not is_worker:
+        text = close_relayed_ask(text)
     message = manager["message"] if manager else compose(text, args.rules, nnn,
                                                          worker_reminder=is_worker and not args.no_reminder,
                                                          sender=v["sender"], under=v["under"], reply=v["reply"],
@@ -1486,17 +1505,20 @@ async def manager_record_home(state: dict, target: dict) -> tuple[str | None, st
 #   id=oc_steer@run_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One OpenCode delivery with its true label, send stamp, record home and message id confirmation. A steer to a standing agent's page wakes its idle seat. A delivered Conductor steer stamps a halted card. Manager context is as in run_claude.,
+#   comment=One OpenCode delivery with its true label, send stamp, record home and message id confirmation. A steer to a standing agent's page wakes its idle seat. A Conductor relay whose text says Routed here by gains the close line when it omits it. A delivered Conductor steer stamps a halted card. Manager context is as in run_claude.,
 # ]
 async def run_opencode(args: argparse.Namespace, session: dict, short: str, row: dict | None, text: str,
                        nnn: str | None, manager: dict | None = None, who: dict | None = None) -> int:
-    """Steer one OpenCode session and confirm it by the prompt's own message id."""
+    """Steer one OpenCode session and confirm it by the prompt's own message id.
+    A Conductor relay that says it was routed here gains the close line when the text omits it."""
     sid = session["id"]
     is_worker = not manager and is_worker_session(session)
     md = session.get("metadata") or {}
     relay = getattr(args, "relay", None)
     v = voice(who, args.rules, nnn, getattr(args, "under", None), to_worker=is_worker,
               allocator=getattr(args, "allocator", False), relay=relay)
+    if not manager and not is_worker:
+        text = close_relayed_ask(text)
     message = manager["message"] if manager else compose(text, args.rules, nnn,
                                                          worker_reminder=is_worker and not args.no_reminder,
                                                          sender=v["sender"], under=v["under"], reply=v["reply"],

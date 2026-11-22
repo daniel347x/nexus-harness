@@ -134,6 +134,21 @@ def test_socket_flag_beats_the_metadata_and_no_reminder_is_honoured(env):
     assert env.recorded[0][1]["worker_socket"] == "[ap:OTHER1]"
 
 
+def test_a_routed_conductor_steer_carries_the_close_line_once(env):
+    env.file.write_text("Routed here by forklift X (ses_x), because overlap.\n", encoding="utf-8")
+    c = {"id": "ses_cond0000000000000001", "title": "Conductor -003", "metadata": {"kind": "conductor"},
+         "time": {"created": 1, "updated": 1}}
+    env.sessions = [c]
+    code, out = steer(env, sid=c["id"])
+    assert code == 0, out
+    sent = env.sent[0][1]
+    assert oc_steer.RELAY_CLOSE in sent
+    assert sent.count("never name the fork as that launcher") == 1
+    again = oc_steer.close_relayed_ask(sent)
+    assert again.count("never name the fork as that launcher") == 1
+    assert oc_steer.close_relayed_ask("an ordinary correction") == "an ordinary correction"
+
+
 def test_a_conductor_is_still_steered_as_a_conductor(env):
     c = {"id": "ses_cond0000000000000001", "title": "Conductor -003", "metadata": {"kind": "conductor"},
          "time": {"created": 1, "updated": 1}}

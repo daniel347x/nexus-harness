@@ -620,6 +620,41 @@ def finding(key: str, text: str, *, program: str | None = None, recommends: str 
 
 
 # @beacon[
+#   id=oc-inbox-agent@pending_relay,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=A forklift that ended STEERED pending leaves one held batch item while the inbox covers or is starting, so an unlaunched relay reaches the Manager without a Field Note. Deduped by receipt. Not covering, or no inbox: nothing filed. Does not arm the tick; the caller starts one when the result says none is running.,
+# ]
+def pending_relay(receipt: str, text: str, *, program: str | None = None, recommends: str | None = None,
+                  now: float | None = None, state_dir=None, band_reader=None) -> dict:
+    """File one pending-relay item for the batch, or filed=False when no covering inbox can hold it.
+
+    The doorbell calls this after a forklift's STEERED pending report. A second call for the same
+    receipt does not file again. wake=False: a script's item, not a wake of the inbox model."""
+    now = time.time() if now is None else now
+    receipt = " ".join(str(receipt or "").split())
+    text = " ".join(str(text or "").split())
+    if not receipt or not text:
+        return {"filed": False, "why": "missing"}
+    report = status(now=now, state=load(state_dir), check_host=False)
+    if report.get("status") not in ("covering", "starting") or not report.get("session"):
+        return {"filed": False, "why": report.get("status") or "stopped"}
+    key = f"pending relay {receipt}"
+    seen = (load(state_dir).get("findings") or {}).get(key)
+    if seen:
+        return {"filed": False, "why": "already", "seen": seen, "key": key}
+    owner = report["session"]
+    n = admit(session=owner, sender="forklift", sender_kind="pending-relay", program=program, reply=None,
+              sid=None, verb="writes", under=None, text=text, now=now, state_dir=state_dir)
+    arrived(n, now=now, state_dir=state_dir)
+    held = hold(n, text, recommends=recommends, session=owner, now=now, state_dir=state_dir,
+                band_reader=band_reader or (lambda: ("cold", "forklift pending relay")), wake=False)
+    with transaction(state_dir) as st:
+        st.setdefault("findings", {})[key] = {"at": now, "state": "reported", "n": n, "session": owner}
+    return {"filed": True, "n": n, "ticking": held["ticking"], "due": held["due"], "key": key}
+
+
+# @beacon[
 #   id=oc-inbox-agent@done,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,

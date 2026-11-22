@@ -142,6 +142,50 @@ def add(world, *conductors):
         world["host"].states[row["execution_id"]] = st
 
 
+def test_a_pending_steer_files_an_inbox_item_and_arms_the_tick_when_none_runs(world, monkeypatch, capsys):
+    import oc_inbox_agent
+    filed = {}
+
+    def pending_relay(receipt, text, *, program=None, recommends=None):
+        filed.update(receipt=receipt, program=program, text=text, recommends=recommends)
+        return {"filed": True, "n": 7, "ticking": False}
+
+    monkeypatch.setattr(oc_inbox_agent, "pending_relay", pending_relay)
+    armed = []
+    monkeypatch.setattr(oc_seat, "_arm_inbox_tick", lambda: armed.append(True))
+
+    def wait(sid, maximum, superseded=None, tail=None, result_text=None):
+        result_text.append("[ap:RECEIPT] Forklift report.\nROUTE: STEERED → [ap:PROG1] (pending)\n")
+        return 0
+
+    monkeypatch.setattr(oc_seat, "wait_any", wait)
+    code = oc_seat.forklift_wait(FORK, doorbell="launch", max_s=60, caller=CALLER)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert filed["receipt"] == "[ap:RECEIPT]" and filed["program"] == "[ap:PROG1]"
+    assert "Nobody has launched" in filed["text"] and armed == [True]
+    assert "pending relay held" in out and "tick armed" in out
+
+
+def test_a_pending_steer_with_a_live_tick_does_not_arm_another(world, monkeypatch, capsys):
+    import oc_inbox_agent
+
+    def pending_relay(receipt, text, *, program=None, recommends=None):
+        return {"filed": True, "n": 8, "ticking": True}
+
+    monkeypatch.setattr(oc_inbox_agent, "pending_relay", pending_relay)
+    armed = []
+    monkeypatch.setattr(oc_seat, "_arm_inbox_tick", lambda: armed.append(True))
+
+    def wait(sid, maximum, superseded=None, tail=None, result_text=None):
+        result_text.append("[ap:RECEIPT]\nROUTE: STEERED → [ap:PROG1] (queued, pending)\n")
+        return 0
+
+    monkeypatch.setattr(oc_seat, "wait_any", wait)
+    assert oc_seat.forklift_wait(FORK, doorbell="launch", max_s=60, caller=CALLER) == 0
+    assert armed == [] and "tick already armed" in capsys.readouterr().out
+
+
 def test_a_forklift_that_ends_without_a_conductor_is_4(world, monkeypatch, capsys):
     code, waits = run(world, monkeypatch, {FORK: 0})
     assert code == oc_backend.EXIT_ATTENTION and [w[0] for w in waits.calls] == [FORK]

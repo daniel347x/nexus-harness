@@ -2392,7 +2392,7 @@ PLAN_THEN_READ = (
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Shared socketless fork doctrine (native tools, helpers, overlap routing, receipts, allocator seed and Purpose duties) whose starters append the fixed reads its call gathered (oc_fork_packet); forklifts plan then read, and write and launch a quick job in one call. A reported STEERED, WAITING or ASK DAN route is a clean outcome relayed in plain words. Fork results and forklift receipts point to a For the human child for verbatim relay; fork booms use their own output. Results stay local and pre-created receipts are filled, not duplicated; only full programs get Board rows.,
+#   comment=Shared socketless fork doctrine (native tools, helpers, overlap routing, receipts, allocator seed and Purpose duties) whose starters append the fixed reads its call gathered (oc_fork_packet); forklifts plan then read, and write and launch a quick job in one call. Relays use only the clause's three asks and end with its close line. A reported STEERED, WAITING or ASK DAN route is a clean outcome relayed in plain words. Fork results and forklift receipts point to a For the human child for verbatim relay; fork booms use their own output. Results stay local and pre-created receipts are filled, not duplicated; only full programs get Board rows.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
@@ -2403,7 +2403,8 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
     and whatever its route leaves one local receipt AP. `receipt` is that AP when the call pre-created it
     (fork_receipt): the fork fills it in below its stub line rather than replacing it; None keeps create-your-own.
     Both kinds' final messages share one first-lines order: the AP-ID, the clause's ROUTE line and comparison, then
-    the Worker line; a forklift's one Dan-facing Purpose (both birth routes) follows that line. Results point to
+    the Worker line; a forklift's one Dan-facing Purpose (both birth routes) follows that line. A relay uses only
+    the clause's three asks and ends with its close line. Results point to
     their For the human child rather than restating it; a fork boom uses its own output. A forklift copies its
     receipt report word for word into its final message. Quick cards replace
     Board rows. Helpers try Go, Ollama, Command Code and Open Design before OpenRouter on outages only;
@@ -2455,9 +2456,11 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "programs keep the clause's usual routes. You may relay this request, once and recorded, to the Conductor "
         "of a running program that already owns its subject, instead of launching or doing duplicate work, and wait "
         "a few minutes for its answer. Carry only Dan's request and choices, not other instructions or answers to "
-        "its HALT questions. Use the clause's ordinary handover ask (the receiving Conductor owns a declined "
-        "request's fresh quick launch, even after you stop waiting), or its separate expiring piggyback ask "
-        "(you retain the fallback on decline/timeout, so that Conductor does not also launch). Name this session's "
+        "its HALT questions. Use only the clause's three asks, never one you compose: its ordinary handover ask (the receiving Conductor owns a declined "
+        "request's fresh quick launch, even after you stop waiting), its separate expiring piggyback ask "
+        "(you retain the fallback on decline/timeout, so that Conductor does not also launch), or its permission ask when the owner must say whether a launch beside them interferes "
+        "(a timely go you have read is yours; silence is not a launch; after the deadline you have ended, a late answer never names you, and the Manager decides). "
+        "End the steer with the clause's close line. Name this session's "
         "Dock and number in the steer. This grants no restart or other management of that program. ")
     call = "--fork-self --forklift" if forklift else "--fork-self"
     head = (f"You are a FORK (session {sid}) of {manager}, the Claude Manager conversation of Manager-Session-"
@@ -3920,12 +3923,55 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
     return found, claude_unknown
 
 
-# @beacon[
-#   id=oc-seat@forklift_wait,
-#   slice_labels=opc-claude-seats,
-#   kind=ast,
-#   comment=Either runtime's two-phase forklift bell keeps raw wait codes exact re-arms remaining budget and handover checks. A successful own final report with STEERED WAITING or ASK DAN is a clean routing outcome; missing results failed waits unignited or multiple Conductors remain attention. Program mode watches only its own quick Conductor and prints its result, unless the inbox agent watches the program (its launch registered it while the inbox covers): it then returns at the launch, naming the inbox. Manager CLI notification normalization is outside this owner.,
-# ]
+def note_pending_relay(report: str, rest: str) -> str | None:
+    """File a STEERED pending relay with the covering inbox, and arm its tick when none runs.
+
+    Not a pending route: None. Not covering, already filed, or a filing failure: one line that the
+    pending headline is the Manager's to act on in this wake. Silence is never turned into a launch."""
+    if not re.search(r"\((?:queued,\s*)?pending\)", rest or "", re.IGNORECASE):
+        return None
+    first = (report or "").splitlines()[0] if report else ""
+    found_receipt = re.search(r"\[ap:[A-Z0-9]+\]", first, re.IGNORECASE)
+    receipt = found_receipt.group(0) if found_receipt else first.strip()
+    found = re.search(r"\[ap:[A-Z0-9]+\]", rest or "", re.IGNORECASE)
+    program = found.group(0) if found else None
+    text = (f"Forklift ended STEERED pending → {program or '?'}. Nobody has launched. "
+            f"Receipt {receipt}. It names who closes it. If that close has not happened, "
+            f"launch from its ready line or say no. Do not launch a second program.")
+    try:
+        import oc_inbox_agent
+        filed = oc_inbox_agent.pending_relay(
+            receipt, text, program=program,
+            recommends="Launch from the receipt's ready line only if its named owner will not; otherwise say no.")
+    except Exception:  # noqa: BLE001 — the headline still reaches the Manager; do not launch from here
+        return ("📥 pending relay not filed: this pending line is not closed by the relay — "
+                "launch from the receipt or say no.")
+    if not filed.get("filed"):
+        if filed.get("why") == "already":
+            return f"📥 pending relay already filed ({receipt})."
+        return ("📥 no inbox covering: this pending line is not closed by the relay — "
+                "launch from the receipt or say no.")
+    if not filed.get("ticking"):
+        _arm_inbox_tick()
+        armed = "tick armed"
+    else:
+        armed = "tick already armed"
+    return f"📥 pending relay held as {oc_inbox_agent.TOKEN}{filed['n']}; {armed}."
+
+
+def _arm_inbox_tick() -> None:
+    """Start the inbox batch tick when a pending relay opened a window and none is running."""
+    import subprocess
+    import oc_inbox_agent
+    subprocess.Popen(
+        ["bash", str(oc_inbox_agent.OC_SH), "inbox_agent", "tick"],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def inbox_watching(cid: str) -> str | None:
     """The covering inbox agent's line for a program it watches (oc_launch registered it at its Conductor's start), or
     None: then a doorbell behaves exactly as before."""
@@ -3941,13 +3987,21 @@ def inbox_watching(cid: str) -> str | None:
         return None
 
 
+# @beacon[
+#   id=oc-seat@forklift_wait,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Either runtime's two-phase forklift bell keeps raw wait codes exact re-arms remaining budget and handover checks. A successful own final report with STEERED WAITING or ASK DAN is a clean routing outcome; a STEERED pending report files one inbox item while the inbox covers or is starting, and arms its tick when none runs. Missing results failed waits unignited or multiple Conductors remain attention. Program mode watches only its own quick Conductor and prints its result, unless the inbox agent watches the program (its launch registered it while the inbox covers): it then returns at the launch, naming the inbox. Manager CLI notification normalization is outside this owner.,
+# ]
 def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                   keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic) -> int:
     """The forklift's doorbell (UnitSpec [ap:MAUHDF] P6, with CF-02). `caller` is oc_doorbell.identify_caller's result:
     a Manager's waiter registers a Bell on the fork's target, then on the Conductor's (the exact string `wait` arms for
     its re-arm); None waits unregistered, as `wait` does. Whichever Bell is armed is disarmed in the end. Exit codes:
     0 · 2 · 4 · 5 · 9 as `wait`'s; a successful STEERED, WAITING or ASK DAN final report is 0 even without a launch.
-    Missing results and unconfirmed launches stay 4. Program alone watches a quick Conductor's first stop.
+    Missing results and unconfirmed launches stay 4. A STEERED pending report files one inbox item while the
+    inbox covers or is starting, and arms its tick when none runs; it never launches. Program alone watches a
+    quick Conductor's first stop.
     Both waits print FORK_RESULT_TAIL; after either lookup, re-check handover before announcements or phase 2."""
     t0 = clock()
     doorbell = doorbell or "launch"
@@ -3987,6 +4041,8 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             label = {"STEERED": "steered", "WAITING": "waiting", "ASK DAN": "asking Dan"}[route[1]]
             headline = f"🚜 forklift {label}: {route[2].strip() or report.splitlines()[0]} · {report.splitlines()[0]}"
             print(headline, flush=True)
+            if label == "steered" and (note := note_pending_relay(report, route[2])):
+                print(note, flush=True)
             return oc_doorbell.Outcome(0, headline)
         if code not in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION):
             return code

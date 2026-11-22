@@ -150,6 +150,13 @@ def test_manager_prompts_say_warm_forks_cost_nothing_extra_and_keep_the_login_ov
         assert words in text
 
 
+def test_a_pending_relay_is_not_closed_by_the_one_line_relay():
+    text = ' '.join(manager.NATIVE_RUNTIME.split())
+    for words in ('permission ask is the third', 'silence is not a launch',
+                  'not closed by the one-line relay', 'never names the fork'):
+        assert words in text
+
+
 def test_native_fork_guidance_routes_fresh_and_treats_no_launch_routes_as_normal():
     text = ' '.join(manager.NATIVE_RUNTIME.split())
     for words in ('[ap:8TRTVQ]', 'oc.sh view --records', 'active in the last 48 hours', 'not copied observations',
@@ -157,6 +164,8 @@ def test_native_fork_guidance_routes_fresh_and_treats_no_launch_routes_as_normal
                   'Spending its throwaway context is intended',
                   'Small independent', 'piggyback STEER', 'one writer for a sentence or passage',
                   "fork-owned decline/timeout fallback", 'Conductor-owned declined launch',
+                  'permission ask is the third', 'silence is not a launch',
+                  'not closed by the one-line relay',
                   'relay this request once and recorded', 'no other management or HALT/restart authority',
                   'ROUTE', 'reported STEERED, WAITING or ASK DAN route ends cleanly',
                   'relay the outcome in one line', 'a thirteenth live fork (12 already live)', '65% of your window',
