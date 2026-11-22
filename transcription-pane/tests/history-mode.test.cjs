@@ -4,6 +4,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
+const conversation=fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8');
 const source=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
@@ -59,7 +60,7 @@ function fixture({sidebarOnly=false}={}) {
       if(url==='/api/pins')return new Response(JSON.stringify({schemaVersion:1,pins:{}}));
       return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[],active:[]}));
     }};
-  vm.runInNewContext(__u13Reader+'\n'+shared+'\n'+core+'\n'+source,context);
+  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
   return {api,el,live,history,answers,flush:()=>new Promise(r=>setImmediate(r))};
 }

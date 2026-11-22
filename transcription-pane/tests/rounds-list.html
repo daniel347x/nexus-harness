@@ -693,7 +693,8 @@
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
 
     // ================================================================ the desktop viewer (sessions.html)
-    const [dhtml,djs,dcss,shared]=await Promise.all([read('sessions.html'),read('sessions.js'),read('sessions.css'),read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js')]);
+    const [dhtml,model,viewer,dcss,shared]=await Promise.all([read('sessions.html'),read('conversation.js'),read('sessions.js'),read('sessions.css'),read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js')]);
+    const djs=model+'\n'+viewer;
     const DS=store(),u1='11111111-1111-4111-8111-111111111111';
     const {C:DC,R:DR}=build(DS,u1,'D');
     window.notesDesk=(url,init)=>route(DS,url,init);

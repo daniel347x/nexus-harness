@@ -7,7 +7,8 @@
   const until=async(fn,what)=>{for(let i=0;i<800;i++){if(fn())return;await sleep(10);}throw Error(what+' did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html, conversationReader, app, defaults, refineCore, refineSettings, sessions, viewer, css]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'sessions.js', 'sessions.html', 'sessions.css'].map(read));
+    const [html, conversationReader, app, defaults, refineCore, refineSettings, model, sessionSource, viewer, css]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation.js', 'sessions.js', 'sessions.html', 'sessions.css'].map(read));
+    const sessions=model+'\n'+sessionSource;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=s=>s.replace(/<\/script/gi,'<\\/script'),ref=c=>c.repeat(32),env=d=>({schemaVersion:1,backend:'claude',...d});

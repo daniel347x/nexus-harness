@@ -7,7 +7,8 @@
   const until=async(fn,label)=>{for(let i=0;i<200;i++){if(fn())return;await sleep(10);}throw new Error(label+' did not settle');};
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html, conversationReader, js, css, index, inspector]=await Promise.all(['sessions.html', 'conversation-reader.js', 'sessions.js', 'sessions.css', 'index.html', 'tool-inspector.js'].map(read));
+    const [html, conversationReader, conversation, viewer, css, index, inspector]=await Promise.all(['sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'sessions.css', 'index.html', 'tool-inspector.js'].map(read));
+    const js=conversation+'\n'+viewer;
     const reading=await read('tool-reading.js');
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
@@ -132,18 +133,18 @@
     check('existing readable view decodes exactly one newline layer',e('inspector-input').textContent.includes('Heading\n\tline 😀\\n literal <img')&&!e('inspector-input').querySelector('img'));
     e('inspector-copy-input').click();await sleep(10);check('existing raw Copy remains lexical and complete',liveFixture.copied.at(-1)===liveFixture.raw);
     const input=e('inspector-input'),output=e('inspector-output');input.scrollTop=10;output.scrollTop=120;const held=output.firstChild,heldText=output.textContent;
-    // Hold a real row at the top while a contiguous flood just past the window's bound arrives (the page's own
-    // WINDOW_EVENTS, 2,000: under it every row stays). The fixture used to omit seq entirely, accidentally exercising the
-    // older-server append fallback instead of round 9b's no-silent-gap contract. Its rows (1000…) keep clear of 400–701 below.
+    // Q1 retains a flood of small rows; use real row bytes to force the same focused eviction path.
     api.setFollow(false,{byScroll:true});scroll.scrollTop=0;scroll.dispatchEvent(new w.Event('scroll'));await sleep(30);
     const floodAnchor=api.state.rows.get(api.state.order[0]),floodOffset=floodAnchor.node.getBoundingClientRect().top-scroll.getBoundingClientRect().top;
     const floodHeld=()=>Math.abs(floodAnchor.node.getBoundingClientRect().top-scroll.getBoundingClientRect().top-floodOffset)<1;
-    const prefix=api.state.order.map(k=>JSON.parse(api.state.rows.get(k).signature)),bound=w.opcClaudeHistory.limits.WINDOW_EVENTS;
-    const flood=Array.from({length:bound+20},(_,i)=>w.fixture.event(1000+i)),fullRows=[...prefix,...flood];
+    const prefix=api.state.order.map(k=>JSON.parse(api.state.rows.get(k).signature)),bound=w.opcClaudeHistory.limits.WINDOW_BYTES;
+    const flood=Array.from({length:45},(_,i)=>w.fixture.event(1000+i,'Q1 byte pressure '.repeat(14000))),fullRows=[...prefix,...flood];
+    const bytes=row=>2*new TextEncoder().encode(JSON.stringify(row)).length;
     const contiguous=()=>{const seqs=api.state.order.map(k=>api.state.rows.get(k).seq);return seqs.every((s,i)=>Number.isSafeInteger(s)&&s===seqs[0]+i);};
     api.reconcile(flood,'delta','epoch');
     check('UI eviction retains held inspector/raw reading position and dictation',output.firstChild===held&&output.textContent===heldText&&output.scrollTop===120&&e('transcript').value==='dictation untouched\n🌈'&&api.state.accepted.callRef==='call0');
-    check('bounded event residency ('+bound+' rows) is one contiguous run from the held row, with no inspection on arrival',api.state.rows.size===bound&&contiguous()&&
+    check('bounded event residency ('+bound+' bytes) is one contiguous run from the held row, with no inspection on arrival',
+      api.state.used<=bound&&api.state.used+bytes(fullRows[api.state.rows.size])>bound&&api.state.rows.size<fullRows.length&&contiguous()&&
       api.state.order[0]===floodAnchor.key&&floodHeld()&&
       w.fixture.requests.filter(([url])=>url==='/api/claude/inspect').length===1);
     for(const width of [420,1000]){frame.style.width=width+'px';await sleep(30);check(width+'px actual markup stays within page',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&scroll.clientHeight>=260);}

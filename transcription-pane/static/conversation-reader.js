@@ -180,50 +180,51 @@
     return {outcome: 'ok', descriptor, binding: data.binding, error: null};
   }
 
-  function pageUrl(binding) {
+  function pageUrl(binding, {cursor, range} = {}) {
+    let path, query;
     if (binding.backend === 'opencode' && typeof binding.sessionRef === 'string') {
-      const query = new URLSearchParams({id: binding.sessionRef});
-      if (typeof binding.fileEpoch === 'string') query.set('fileEpoch', binding.fileEpoch);
-      return '/api/opencode/events?' + query;
-    }
-    if (binding.backend === 'history' && typeof (binding.key || binding.sessionKey) === 'string') {
-      const query = new URLSearchParams({key: binding.key || binding.sessionKey});
-      if (typeof binding.fileEpoch === 'string') query.set('fileEpoch', binding.fileEpoch);
-      return '/api/history/events?' + query;
-    }
-    if (typeof binding.sessionRef === 'string' && typeof binding.scopeRef === 'string') {
-      const query = new URLSearchParams({sessionRef: binding.sessionRef, scopeRef: binding.scopeRef});
-      if (typeof binding.fileEpoch === 'string') query.set('fileEpoch', binding.fileEpoch);
-      return '/api/claude/events?' + query;
-    }
-    return null;
+      path = '/api/opencode/events'; query = new URLSearchParams({id: binding.sessionRef});
+    } else if (binding.backend === 'history' && typeof (binding.key || binding.sessionKey) === 'string') {
+      path = '/api/history/events'; query = new URLSearchParams({key: binding.key || binding.sessionKey});
+    } else if (typeof binding.sessionRef === 'string' && typeof binding.scopeRef === 'string') {
+      path = '/api/claude/events'; query = new URLSearchParams({sessionRef: binding.sessionRef, scopeRef: binding.scopeRef});
+    } else return null;
+    if (binding.fileEpoch) query.set('fileEpoch', binding.fileEpoch);
+    if (range) query.set('fromSeq', String(range.fromSeq));
+    else if (cursor) query.set('cursor', cursor);
+    else if (path === '/api/claude/events' && binding.leafRef) query.set('leafRef', binding.leafRef);
+    return path + '?' + query;
   }
 
   // @beacon[
   //   id=opc-conversation@createConversationReader,
   //   slice_labels=opc-conversation,opc-pane,
   //   kind=ast,
-  //   comment=The browser reader factory: one read funnel and one resolveBinding. Transport budgets and paging stay in the shells; this only fetches one declared page and normalizes it, or resolves one identity.,
+  //   comment=Fetches and normalizes one declared page or resolves one identity. Desktop supplies its existing bounded text transport; the conversation model owns continuation and publication.,
   // ]
   function createConversationReader(options) {
     const transport = options && options.fetch || root.fetch;
     return {normalizePage, resolveBinding: (identity, scope) => resolveBinding(identity, scope, {fetch: transport, signal: options && options.signal}), classifyTransport, classifyGap, isTerminalHistory,
       async read(request) {
         const binding = request && request.binding || {};
-        const url = request && request.url || binding.url || pageUrl(binding);
+        const url = request && request.url || binding.url || pageUrl(binding, request);
         if (typeof url !== 'string' || typeof transport !== 'function') throw readError('unavailable', 'invalid read request');
         const response = await transport(url, {cache: 'no-store', signal: request.signal});
+        const text = await response.text();
         let data;
-        try { data = JSON.parse(await response.text()); } catch (_) { throw readError('unavailable', 'invalid protocol data'); }
+        try { data = JSON.parse(text); } catch (_) { throw readError('unavailable', 'invalid protocol data'); }
         const classified = classifyTransport(response.status, data);
-        if (classified.outcome !== 'ok') throw readError(classified.outcome, classified.error || classified.outcome, {httpStatus: classified.httpStatus, serverStatus: classified.serverStatus});
-        return normalizePage(data, {backend: binding.backend, source: binding.source, sessionRef: binding.sessionRef, scopeRef: binding.scopeRef,
+        if (classified.outcome !== 'ok') throw readError(classified.outcome, classified.error || (classified.httpStatus >= 400 ? 'HTTP ' + classified.httpStatus : classified.serverStatus || classified.outcome),
+          {httpStatus: classified.httpStatus, serverStatus: classified.serverStatus, code:classified.httpStatus, status:classified.serverStatus});
+        if (options?.includeEnvelope && binding.backend && data && data.backend !== binding.backend) throw readError('unavailable', 'wrong history schema/backend');
+        const page = normalizePage(data, {backend: binding.backend, source: binding.source, sessionRef: binding.sessionRef, scopeRef: binding.scopeRef,
           epoch: binding.fileEpoch || binding.epoch, executionId: binding.executionId, generation: binding.generation,
           fromSeq: request.range && request.range.fromSeq, page: true});
+        return options?.includeEnvelope ? {...page, envelope:data} : page;
       }};
   }
 
-  const api = {createConversationReader, normalizePage, resolveBinding, classifyTransport, classifyGap, isTerminalHistory};
+  const api = {createConversationReader, normalizePage, resolveBinding, classifyTransport, classifyGap, isTerminalHistory, pageUrl};
   if (typeof module === 'object' && module.exports) module.exports = api;
   root.opcConversationReader = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

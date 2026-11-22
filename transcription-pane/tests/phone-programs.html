@@ -17,7 +17,7 @@
     const reader=await read('conversation-reader.js');
     const [html,css,phoneCss,records,previews,toolReading,js,glareCss,glareJs,managerOrder,marksJs,shim]=await Promise.all([
       read('m-programs.html'),read('sessions.css'),read('m-programs.css'),
-      readShared('tool-record-text.js'),readShared('tool-preview-core.js'),read('tool-reading.js'),read('sessions.js'),read('glare.css'),read('glare.js'),read('manager-order.js'),
+      readShared('tool-record-text.js'),readShared('tool-preview-core.js'),read('tool-reading.js'),Promise.all(['conversation.js','sessions.js'].map(read)).then(s=>s.join('\n')),read('glare.css'),read('glare.js'),read('manager-order.js'),
       read('marks.js'),read('../tests/marks-legacy-shim.js')]);
     const mock=`
       const fixture=parent.phonePrograms;

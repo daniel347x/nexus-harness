@@ -8,11 +8,8 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-// The window as shipped (WINDOW_EVENTS 2,000 rows) holds any real conversation whole; the island and the end-only trim
-// are driven over its bound at the 200 rows these cases were written for.
-const shipped=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
-assert.match(shipped,/\bWINDOW_EVENTS = \d+/,'sessions.js names its window bound');
-const source=shipped.replace(/\bWINDOW_EVENTS = \d+/,'WINDOW_EVENTS = 200');
+const conversation=fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8');
+const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const env=x=>({schemaVersion:1,backend:'claude',...x});
@@ -55,7 +52,7 @@ function server({drain=100000,positions=true}={}) {
   };
   return s;
 }
-function fixture(srv) {
+function fixture(srv,{limits={maxResidentRows:200}}={}) {
   const nodes=new Map();let clock=1792100000000;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.content='';this.attributes={};this.dataset={};this.value='';this.scrollTop=0;this.clientHeight=100;this.listeners={};
@@ -78,8 +75,8 @@ function fixture(srv) {
     BroadcastChannel:class{postMessage(){}},fetch:async url=>{
       if(url.startsWith('/api/opencode/'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline',sessions:[]}));
       const d=await srv.handle(url);return d.__status?new Response(JSON.stringify(d.body),{status:d.__status}):new Response(JSON.stringify(d));}};
-  vm.runInNewContext(__u13Reader+'\n'+shared+'\n'+core+'\n'+source,context);
-  const api=context.opcClaudeHistory.create(doc);
+  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+source,context);
+  const api=context.opcClaudeHistory.create(doc,{limits});
   const tick=async(n=1)=>{for(let i=0;i<n;i++){clock+=700;await api.poll();await new Promise(r=>setImmediate(r));}};
   return {api,el,doc,tick,now:()=>clock};
 }

@@ -71,7 +71,7 @@
     const base=new URL('../static/',location.href),read=async name=>{const r=await fetch(new URL(name,base));return r.ok?r.text():'';};
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marks, itemStars, editRecords, noteEditor, noteCSS, replyCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'reply.css'].map(read));
-    const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),read('sessions.js'),read('sessions.css'),read('message-markdown.js'),
+    const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),Promise.all(['conversation.js','sessions.js'].map(read)).then(s=>s.join('\n')),read('sessions.css'),read('message-markdown.js'),
       read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),read('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js')]);
     let loads=0;
     // ---------------------------------------------------------------- the phone (/m), loaded afresh on every call

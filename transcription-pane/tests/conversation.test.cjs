@@ -1,0 +1,236 @@
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {createConversation, DEFAULT_LIMITS} = require('../static/conversation.js');
+const {createConversationReader} = require('../static/conversation-reader.js');
+const {SOURCES, makeScaleFixture, makeReader, makeClock, bytes} = require('./conversation-harness.cjs');
+
+function setup(source, {rows = 220, limits, anchorHost, fetch, actor, transport} = {}) {
+  const sample = makeScaleFixture({source, rows});
+  for (const row of sample.events) {
+    row.rowId = source === 'history' ? 'history_row_' + row.seq : row.uuid;
+    if (source === 'history') row.aliases = [row.uuid];
+  }
+  const clock = makeClock();
+  const server = transport || makeReader({fixtures:[sample], clock});
+  const reader = createConversationReader({fetch: fetch ? (...args) => fetch(server, ...args) : server.actor('model', actor).fetch});
+  const model = createConversation({reader, limits, anchorHost, clock, schedule:async () => {}});
+  const patches = [];
+  model.subscribe(patch => patches.push(patch));
+  const {backend, sessionRef, scopeRef, key} = sample.descriptor;
+  const binding = {backend, sessionRef, scopeRef, key};
+  return {sample, server, model, patches, binding,
+    open: (at = 0, options) => model.open({at, binding, viewId:sample.viewId, ...options}),
+    positions: () => model.snapshot().order.map(id => model.lookupRow(id).seq),
+    latestPage: () => server.requests.findLast(req => req.lane === 'read').reply};
+}
+
+const seqs = (lo, hi) => Array.from({length:hi-lo+1}, (_, i) => lo+i);
+const deferred = () => { let release; const promise = new Promise(resolve => { release = resolve; }); return {promise, release}; };
+const rowsPatch = f => f.patches.findLast(patch => patch.phase === 'rows');
+const sized = row => 2 * bytes(row);
+const run = (name, body) => { for (const source of SOURCES) test(name + ' · ' + source, () => body(source)); };
+
+run('R1 held earlier page keeps the model run and reading point, with only one publishing job', async source => {
+  const saved = {rowId:'anchor', part:'prose', offset:21};
+  const f = setup(source, {anchorHost:{capture:()=>saved}});
+  await f.open(100);
+  f.model.rememberReading(saved);
+  const before = f.model.snapshot(), hold = f.server.plan({lane:'read', hold:true});
+  const earlier = f.model.pageEarlier();
+  assert.equal(await f.model.readPage(before.next), null);
+  assert.equal(f.server.requests.length, 2);
+  assert.equal(f.model.snapshot().reading, saved);
+  assert.equal(f.model.snapshot().order, before.order);
+  assert.deepEqual(f.positions(), seqs(100,199));
+  f.server.release(hold);
+  assert.equal(await earlier, 100);
+  assert.deepEqual(f.positions(), seqs(0,199));
+  assert.equal(rowsPatch(f).anchorAction.anchor, saved);
+});
+
+run('R2 read failure publishes unavailable and retains the last good coverage, payload and cursor', async source => {
+  const f = setup(source); await f.open();
+  const before = f.model.snapshot(), row = f.model.lookupRow(f.sample.events[0].rowId);
+  f.server.plan({lane:'read',status:502,error:'fixture read failed'});
+  assert.equal(await f.model.pageLater(),0);
+  const after = f.model.snapshot();
+  assert.equal(after.status,'unavailable'); assert.equal(after.lastError.message,'fixture read failed');
+  assert.equal(after.next,before.next); assert.deepEqual(after.coverage,before.coverage);
+  assert.equal(f.model.lookupRow(row.key), row); assert.equal(f.patches.filter(p=>p.phase==='rows').length,1);
+});
+
+run('R3 short pages advance across the requested boundary without a fixed page count', async source => {
+  const f=setup(source, {rows:125});
+  f.server.plan({lane:'read',short:1});
+  await f.open();
+  for(let i=0;i<124;i++) f.server.plan({lane:'read',short:1});
+  assert.equal(await f.model.pageLater({drain:true}),124);
+  assert.deepEqual(f.positions(),seqs(0,124));
+  assert.equal(f.model.snapshot().coverage.atEnd,true);
+  assert.equal(f.server.requests.length,125);
+  if(source==='history')assert.equal(f.model.snapshot().delta,null);
+});
+
+run('R4 overlapping pages and duplicate aliases yield one contiguous run and one upsert', async source => {
+  const f=setup(source); await f.open();
+  const raw=f.latestPage(), overlap={...raw.events.at(-1),recordRef:'ref_overlap',aliases:[raw.events.at(-1).recordRef],text:'Exact revised text'};
+  f.server.plan({lane:'read',reply:{...raw,events:[overlap,overlap,...f.sample.events.slice(100,110)],hasMore:false,nextCursor:null,rowsAhead:false}});
+  await f.model.pageLater();
+  assert.deepEqual(f.positions(),seqs(0,109));
+  assert.equal(rowsPatch(f).append.length,10); assert.equal(rowsPatch(f).upsert.length,1);
+  assert.equal(f.model.lookupRow('ref_overlap'),f.model.lookupRow(raw.events.at(-1).rowId));
+  assert.equal(f.model.lookupItem(raw.events[0].star.key),f.model.lookupRow(raw.events[0].rowId));
+});
+
+run('R5 replacement-only envelopes patch resident facts without an off-window island', async source => {
+  const f=setup(source); await f.open();
+  const raw=f.latestPage(), fact={...raw.events[0],text:'Replaced in place'};
+  f.server.plan({lane:'read',reply:{...raw,events:[],eventUpdates:[fact,f.sample.events.at(-1)],summaryUpdates:[f.sample.events.at(-1)]}});
+  await f.model.readPage(f.model.snapshot().next,'delta'); // History lacks a delta cursor; positional reader envelope only.
+  assert.deepEqual(f.positions(),seqs(0,99));
+  assert.equal(f.model.lookupRow(fact.rowId).event.text,fact.text);
+  assert.equal(f.model.lookupRow(f.sample.events.at(-1).rowId),undefined);
+  assert.equal(rowsPatch(f).append.length,0); assert.equal(rowsPatch(f).upsert.length,1);
+});
+
+run('R6 two models with the same binding publish independently', async source => {
+  const a=setup(source,{actor:'one'}), b=setup(source,{actor:'two',transport:a.server});
+  await Promise.all([a.open(0),b.open(100)]);
+  assert.notEqual(a.model.snapshot().modelId,b.model.snapshot().modelId);
+  assert.notEqual(a.model.snapshot().rowsById,b.model.snapshot().rowsById);
+  assert.deepEqual(a.positions(),seqs(0,99)); assert.deepEqual(b.positions(),seqs(100,199));
+  assert.ok(a.patches.every(p=>p.modelId===a.model.snapshot().modelId && p.viewId===a.sample.viewId));
+});
+
+run('R7 close and reopen fence an old reply even if the transport ignores abort', async source => {
+  const gate=deferred(); let held=false;
+  const f=setup(source,{fetch:async (server,url,opts)=>{
+    const response=await server.fetch(url,opts);
+    return held?gate.promise.then(()=>response):response;
+  }});
+  await f.open(); held=true;
+  const old=f.model.readPage(f.model.snapshot().next); await Promise.resolve();
+  held=false;
+  f.model.close(); await f.open(120,{navIntent:'new open'});
+  const version=f.model.snapshot().version;
+  gate.release(); await old;
+  assert.deepEqual(f.positions(),seqs(120,219));
+  assert.equal(f.model.snapshot().version,version);
+  assert.equal(rowsPatch(f).navIntent,'new open');
+  assert.equal(f.patches.find(p=>p.phase==='close').remove[0].reason,'close');
+});
+
+run('R8 stale epoch and stale binding responses cannot publish rows', async source => {
+  const f=setup(source); await f.open();
+  const raw=f.latestPage(), before=f.model.snapshot();
+  for(const change of [{fileEpoch:'different_epoch'},{sessionRef:'different_session'}]) {
+    f.server.plan({lane:'read',reply:{...raw,...change,events:f.sample.events.slice(100,200)}});
+    await f.model.pageLater();
+    assert.equal(f.model.snapshot().lastError.outcome,'changedBinding');
+    assert.equal(f.model.snapshot().next,before.next);
+    assert.deepEqual(f.positions(),seqs(0,99));
+  }
+});
+
+test('R9 host generation observation is published without repairing or clearing the run', async () => {
+  const f=setup('host-stored'); await f.open();
+  const raw=f.latestPage(), row=f.model.lookupRow(raw.events[0].rowId), revision=f.model.snapshot().bindingRevision;
+  f.server.plan({lane:'read',reply:{...raw,generation:2,events:[],eventUpdates:[]}});
+  await f.model.readPage(f.model.snapshot().delta,'delta');
+  assert.equal(rowsPatch(f).observation.actualView.generation,2);
+  assert.equal(f.model.snapshot().bindingRevision,revision);
+  assert.equal(f.model.lookupRow(row.key),row); assert.deepEqual(f.positions(),seqs(0,99));
+});
+
+run('R10 background facts remain independent while a read is held; unpublished paint costs remain accounted', async source => {
+  let holding=true;
+  const f=setup(source,{anchorHost:{defer:()=>holding}}); await f.open();
+  const raw=f.latestPage(), event=raw.events[0], row=f.model.lookupRow(event.rowId), target=f.model.snapshot().binding;
+  const hold=f.server.plan({lane:'read',hold:true}), paging=f.model.pageLater();
+  f.model.reconcile([{...event,text:'New saved factual observation'}],'summary',raw.fileEpoch);
+  assert.equal(row.event.text,'New saved factual observation'); assert.equal(row.rendered.text,event.text);
+  assert.equal(f.model.snapshot().binding,target); assert.deepEqual(f.positions(),seqs(0,99));
+  assert.equal(f.model.snapshot().accounting.heldBytes,sized(event));
+  holding=false;f.model.flushRepaints();
+  f.server.release(hold); await paging;
+  assert.deepEqual(f.positions(),seqs(0,199)); assert.equal(f.model.lookupRow(row.key),row);
+});
+
+run('R11 protected old payload is charged at the byte stop and release restores capacity', async source => {
+  let protect=true;
+  const f=setup(source,{rows:3,limits:{maxWindowBytes:3500},anchorHost:{capture:()=>({rowId:f.sample.events[0].rowId}),
+    protected:key=>protect && key===f.sample.events[0].rowId, defer:key=>protect && key===f.sample.events[0].rowId}});
+  f.model.setFollow(false,true); f.server.plan({lane:'read',short:1}); await f.open();
+  const row=f.model.lookupRow(f.sample.events[0].rowId), prior=row.event, changed={...prior,text:'🌈'.repeat(95)};
+  f.model.reconcile([changed],'summary');
+  assert.equal(row.size,sized(prior)+sized(changed));
+  const bytesBefore=f.model.snapshot().accounting.residentBytes;
+  assert.throws(()=>f.model.reconcile([{...prior,text:'🌈'.repeat(350)}],'summary'),/last view retained/);
+  assert.equal(f.model.snapshot().accounting.residentBytes,bytesBefore);
+  assert.equal(row.event,changed); assert.equal(row.rendered,prior);
+  protect=false; f.model.flushRepaints(); assert.equal(row.size,sized(changed)); assert.equal(row.rendered,changed);
+});
+
+run('R12 shipped Q1 retains 2,130 small rows including invisible boundaries', async source => {
+  const f=setup(source,{rows:2130}); await f.open(); await f.model.pageLater({drain:true});
+  assert.equal(f.model.snapshot().limits.maxResidentRows,null);
+  assert.deepEqual(f.positions(),seqs(0,2129));
+  assert.ok(f.model.lookupRow(f.sample.events[9].rowId));
+  assert.ok(f.model.snapshot().accounting.residentBytes<DEFAULT_LIMITS.maxWindowBytes);
+});
+
+run('R13 injected row and byte bounds charge exact UTF-8 payloads and leave a reloadable far end', async source => {
+  const f=setup(source,{rows:8,limits:{maxWindowBytes:5200,maxResidentRows:3}});
+  f.server.plan({lane:'read',short:3}); await f.open(); const previous=f.model.snapshot().next;
+  await f.model.pageLater({drain:true});
+  const s=f.model.snapshot();
+  assert.equal(s.accounting.residentBytes,[...s.rowsById.values()].reduce((sum,r)=>sum+sized(r.event),0));
+  assert.ok(s.accounting.residentBytes<=5200); assert.ok(s.order.length<=3);
+  assert.equal(s.coverage.hi,7); assert.ok(s.coverage.earlierKnown); assert.notEqual(previous,null);
+  assert.deepEqual(f.positions(),seqs(s.coverage.lo,s.coverage.hi));
+  assert.ok(f.patches.flatMap(p=>p.remove).some(r=>r.reason==='bound' && r.side==='head'));
+  f.model.setFollow(false,true);
+  await f.model.pageEarlier();
+  assert.ok(f.model.snapshot().coverage.lo<s.coverage.lo);
+  assert.ok(f.model.snapshot().coverage.newerKnown); assert.ok(f.model.snapshot().next);
+});
+
+run('R14 query aliases are the identical live objects and writes reach the model operation', async source => {
+  const f=setup(source); await f.open();
+  const {rowsById,order,pages}=f.model.snapshot(), row=f.model.lookupRow(order[0]);
+  assert.equal(rowsById.get(row.key),row);
+  const body={...row.event,text:'Updated through the model'};
+  f.model.reconcile([body],'summary');
+  assert.equal(f.model.snapshot().rowsById,rowsById); assert.equal(f.model.snapshot().order,order);
+  assert.equal(f.model.snapshot().pages,pages); assert.equal(f.model.lookupRow(row.key),row); assert.equal(row.event,body);
+});
+
+test('CV-148 host newest row is resident while the metadata-only cursor is still pending', async () => {
+  const f=setup('host-stored',{rows:6});
+  await f.open();
+  const raw=f.latestPage();
+  f.server.plan({lane:'read',reply:{...raw,events:[],hasMore:true,rowsAhead:false,nextCursor:'metadata_tail'}});
+  await f.model.readPage(raw.deltaCursor,'delta');
+  assert.equal(f.model.snapshot().coverage.atEnd,true);
+  assert.equal(f.model.snapshot().coverage.newerKnown,false);
+  assert.equal(f.model.snapshot().next,'metadata_tail');
+  assert.deepEqual(f.positions(),seqs(0,5));
+});
+
+test('desktop ownership: old paging, reconcile, placement and trim bodies and test source rewrites are unreachable', () => {
+  const sessions=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
+  assert.doesNotMatch(sessions,/\b(?:firstCursor|function (?:placeNew|trim|pageWhenIdle|summaryUpdates|olderBySeq))\b/);
+  for(const name of ['page','reconcile']){
+    const body=sessions.split('function '+name+'(')[1]?.split('\n    }')[0];
+    assert.match(body,/return .*model\.(?:readPage|reconcile)\(/,name);
+    assert.doesNotMatch(body,/\b(?:await|for|while|fetch|setTimeout)\b/,name);
+  }
+  const names='rows|identities|order|used|pages|pageAt|delta|next|rowsAhead|indexingContinuation|epoch|tailEvicted|dropped';
+  assert.doesNotMatch(sessions,new RegExp('state\\.(?:'+names+')\\s*(?:=(?!=)|[+-]{2}|[+-]=|\\.(?:set|add|delete|clear|splice|push|pop|shift|unshift)\\()'));
+  for(const file of fs.readdirSync(__dirname).filter(file=>/\.(?:cjs|js|html)$/.test(file))){
+    if(file==='conversation.test.cjs')continue;
+    assert.doesNotMatch(fs.readFileSync(path.join(__dirname,file),'utf8'),/\.replace\([^;\n]*['"]WINDOW_EVENTS\s*=/,file);
+  }
+});

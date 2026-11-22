@@ -1,10 +1,7 @@
 /* Read-only live/history viewer. One editor/target receiver and one server mailbox remain authoritative. */
 (() => {
   'use strict';
-  // The conversation window: what is loaded stays loaded while the conversation is open. WINDOW_EVENTS rows or
-  // WINDOW_BYTES of view accounting only stop a runaway (real Manager conversations: about 500–1,300 rows, ≤2.2 MiB).
-  const PAGE_BYTES = 8 * 1024 * 1024, WINDOW_BYTES = 16 * 1024 * 1024, WINDOW_EVENTS = 2000, BOOKMARKS = 256;
-  const DEFAULT_CONVERSATION_LIMITS = Object.freeze({pageBytes:PAGE_BYTES,maxWindowBytes:WINDOW_BYTES,maxResidentRows:WINDOW_EVENTS});
+  const {createConversation,DEFAULT_LIMITS}=globalThis.opcConversation;
   // Sidebar: host summaries are paged independently of on-demand native history. Each group lists
   // GROUP_PAGE sessions at a time behind its own "show more"; optional row details are viewport-only.
   const GROUP_PAGE = 30;
@@ -76,7 +73,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner with optional C13 reader clock and limits injection; default IO and scheduling delegate to current browser methods and the existing bootstrap is preserved. Programs returns use foldTree; History guards live writes and placement; desktop Rounds uses one feeder and painter. Message tap jumps use the viewer's existing reading scroll.,
+  //   comment=Viewer and Programs adapter: injects desktop transport and geometry into the shared model and paints its patches. Programs returns, History read-only behavior, Rounds and deliberate jumps stay in the shell.,
   // ]
   function createClaudeHistory(doc = document, {reader,clock:timers,limits={}} = doc.currentScript?.conversationDependencies || {}) {
     // C13 dependencies only: default IO/scheduling keep the original late browser lookup.
@@ -89,9 +86,6 @@
       clearInterval=timers ? timers.clearInterval?.bind(timers) : (...args)=>globalThis.clearInterval(...args);
     const requestAnimationFrame=timers ? timers.requestAnimationFrame?.bind(timers) : (...args)=>globalThis.requestAnimationFrame(...args),
       cancelAnimationFrame=timers ? timers.cancelAnimationFrame?.bind(timers) : (...args)=>globalThis.cancelAnimationFrame(...args);
-    const PAGE_BYTES=limits.pageBytes ?? DEFAULT_CONVERSATION_LIMITS.pageBytes,
-      WINDOW_BYTES=limits.maxWindowBytes ?? DEFAULT_CONVERSATION_LIMITS.maxWindowBytes,
-      WINDOW_EVENTS=Object.hasOwn(limits,'maxResidentRows') ? (limits.maxResidentRows ?? Infinity) : DEFAULT_CONVERSATION_LIMITS.maxResidentRows;
     const $ = name => doc.getElementById(name), clientId = id();
     const sidebarOnly=doc.body?.dataset?.view === 'programs';
     // Retain these actual controls when a redraw moves them out of the empty child footer into row metadata.
@@ -99,14 +93,13 @@
     const view = doc.defaultView, parentEditor = view?.frameElement?.id === 'claude-sessions-frame' && view.parent !== view ? view.parent : null;
     const origin = view?.origin || view?.location?.origin;
     const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),doc);
-    const state = { session:null, scope:null, leaf:null, epoch:null, target:null, generation:0, listGeneration:0,
-      listAbort:null, groupShown:new Map(), renaming:null, navQueue:Promise.resolve(), navPending:0, edgeBusy:false, startKey:undefined, abort:null, loading:false, loadingMode:null,
-      pages:[], pageAt:-1, rows:new Map(), identities:new Map(), order:[], used:0, delta:null, next:null, rowsAhead:null, indexingContinuation:null, firstCursor:null,
+    const state = { session:null, scope:null, leaf:null, target:null, generation:0, listGeneration:0,
+      listAbort:null, groupShown:new Map(), renaming:null, navQueue:Promise.resolve(), navPending:0, edgeBusy:false,
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null, held:storedHeld(), callTurns:new Map(),
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
-      resync:null, resyncBusy:false, resyncWarn:null, readError:null, catchingUp:null, rowsUnreadable:false,
+      resync:null, resyncBusy:false, resyncWarn:null, catchingUp:null, rowsUnreadable:false,
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
-      stars:{}, starsAvailable:null, starRevision:0, starWrites:0, starChain:Promise.resolve(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
+      stars:{}, starsAvailable:null, starRevision:0, starWrites:0, starChain:Promise.resolve(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, observationError:null,
       showcase:{},
       bookmarks:{}, sessionNotes:{}, sessionNotesAvailable:null,
       cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
@@ -115,7 +108,7 @@
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
-      follow:true, followPaused:false, selectionPause:false, scrollIntent:0, reading:null, readingWidth:0, readingOwnTop:null, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
+      scrollIntent:0, reading:null, readingWidth:0, readingOwnTop:null, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocGeneration:0, ocAbort:null, ocNextPoll:0, glances:new Map(), glanceBusy:new Set(), glancePolling:false, glanceNextPoll:0, glanceLarge:null, ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN), foldOpen:new Map(), nativeAll:new Set(),
       ocActivity:null, ocActivityBusy:false, ocActivityNextPoll:0, ocActivityAgain:false,
@@ -128,6 +121,21 @@
       programsPaneShown:!doc.documentElement?.classList?.contains('hide-sidebar') && !view?.frameElement?.closest?.('[hidden]'),
       sections:storedSections(), activeOnly:new Map(), unfolded:new Set(), pinnedOpen:sidebarOnly && storedOpen(PINNED_OPEN), pinnedFold:null,
       listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listPress:false, listPressAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
+    const views=new Map();
+    const pageReader=conversationReader().createConversationReader({fetch:pageTransport,includeEnvelope:true});
+    const model=createConversation({reader:pageReader,limits,clock:{now:()=>Date.now()},
+      schedule:ms=>new Promise(resolve=>setTimeout(resolve,ms)),anchorHost:{capture:anchor,
+        selected:key=>views.has(key) && selected(views.get(key).node),
+        protected:key=>views.has(key) && protectedRow(views.get(key)),
+        defer:(key,event)=>views.has(key) && (selected(views.get(key).node)||removesFocusedTool(views.get(key),event)),
+        warn,callStatus}});
+    const snapshot=model.snapshot, rowView=key=>views.get(model.lookupRow(key)?.key);
+    // Compatibility queries, not a separately synchronized run. The view map stores painter state.
+    for(const key of ['order','identities','pages','pageAt','delta','next','rowsAhead','indexingContinuation','epoch','loading','loadingMode','dropped','tailEvicted'])
+      Object.defineProperty(state,key,{get:()=>snapshot()[key]});
+    Object.defineProperties(state,{rows:{get:()=>views},used:{get:()=>snapshot().accounting.residentBytes},
+      readError:{get:()=>snapshot().lastError},follow:{get:()=>snapshot().follow.on},
+      followPaused:{get:()=>snapshot().follow.paused},selectionPause:{get:()=>snapshot().follow.selection}});
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     // @beacon[
     //   id=opc-pane@paintHostLoad,
@@ -146,14 +154,6 @@
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
     function count(value,field) {if(value==null)return null;if(Number.isSafeInteger(value)&&value>=0)return value;warn(field);return null;}
     function callStatus(value) {if(Object.hasOwn(CALL_STATUS,value))return CALL_STATUS[value];warn('call status');return 'unknown';}
-    function eventIdentity(event) {
-      if(typeof event.uuid!=='string' || !event.uuid)return null;
-      const identity=[event.scope ?? state.scope.scopeRef,event.uuid];
-      // Native task IDs are generation-local; replayed prose UUIDs are not.
-      if(event.kind==='task' && Number.isSafeInteger(event.generation) && event.generation>=1)identity.push(event.generation);
-      return JSON.stringify(identity);
-    }
-    function resident(event) {const identity=eventIdentity(event);return state.rows.get(event.recordRef) || (identity?state.rows.get(state.identities.get(identity)):[...state.rows.values()].find(row=>JSON.parse(row.signature).recordRef===event.recordRef));}
     function element(tag, text, cls) { const node = doc.createElement(tag); if (text !== undefined) node.textContent=text; if(cls)node.className=cls; return node; }
     function storedList(key) { try{const v=JSON.parse(doc.defaultView?.localStorage?.getItem(key) || '[]');return Array.isArray(v)?v.filter(x=>typeof x==='string'):[];}catch(_){return [];} }
     function storedPairs(key) { try{const v=JSON.parse(doc.defaultView?.localStorage?.getItem(key) || '[]');return new Map(Array.isArray(v)?v.filter(x=>Array.isArray(x)&&typeof x[0]==='string'&&typeof x[1]==='boolean'):[]);}catch(_){return new Map();} }
@@ -189,7 +189,7 @@
         return timeOnly?time:`${parts.weekday}, ${parts.month} ${day}${suffix}, ${parts.year} ${time}`;
       } catch(_) {return clock(seconds);}
     }
-    async function json(url, options = {}, responseLimit = PAGE_BYTES) {
+    async function pageTransport(url, options = {}, responseLimit = snapshot().limits.pageBytes) {
       const ctrl = new AbortController(), abort = () => ctrl.abort();
       options.signal?.addEventListener('abort',abort,{once:true});
       if (options.signal?.aborted) ctrl.abort();
@@ -205,10 +205,13 @@
           } catch(e) { await reader.cancel().catch(()=>{}); throw e; }
         } else { text=await response.text(); if(bytes(text)>responseLimit)throw new Error('history response limit; not cropped'); }
         if(ctrl.signal.aborted)throw new Error('history request cancelled or timed out');
-        const data=JSON.parse(text);
-        if(!response.ok) { const classified=conversationReader().classifyTransport(response.status, data && typeof data==='object' ? data : null); const e=new Error(data.error || ('HTTP '+response.status)); e.code=classified.httpStatus; e.status=classified.serverStatus; e.httpStatus=classified.httpStatus; e.serverStatus=classified.serverStatus; e.outcome=classified.outcome; throw e; }
-        return data;
+        return {ok:response.ok,status:response.status,text:()=>text};
       } finally {clearTimeout(timer);options.signal?.removeEventListener('abort',abort);}
+    }
+    async function json(url,options,responseLimit) {
+      const response=await pageTransport(url,options,responseLimit),data=JSON.parse(await response.text());
+      if(!response.ok) { const classified=conversationReader().classifyTransport(response.status, data && typeof data==='object' ? data : null); const e=new Error(data.error || ('HTTP '+response.status)); e.code=classified.httpStatus; e.status=classified.serverStatus; e.httpStatus=classified.httpStatus; e.serverStatus=classified.serverStatus; e.outcome=classified.outcome; throw e; }
+      return data;
     }
     // An OpenCode conversation object (openCodeSession): its server-validated Manager facts are the only
     // thing that can make it a Send/control target; otherwise it is view-only. A name or inventory row
@@ -248,16 +251,6 @@
     function conversationReader() { const api=globalThis.opcConversationReader; if(!api)throw new Error('conversation-reader.js is not loaded'); return api; }
     // Schema and backend only. Page identity, end and gap class live in conversation-reader.js.
     function envelope(data,backend='claude') { try { conversationReader().normalizePage(data,{backend}); } catch(e) { throw Object.assign(new Error('wrong history schema/backend'),{outcome:e.outcome==='changedBinding'?'unavailable':e.outcome}); } }
-    // Page reads keep the reader's class. A page that claims another backend is a refusal, not a resync.
-    // An identity or epoch mismatch keeps changedBinding, in the notice Dan already had.
-    function readPage(data, expected) {
-      try { return conversationReader().normalizePage(data, expected); }
-      catch (e) {
-        if (expected && expected.backend && data && data.backend !== expected.backend) throw Object.assign(new Error('wrong history schema/backend'), {outcome:'unavailable'});
-        if (e && e.outcome === 'changedBinding' && e.message === 'response identity does not match the open conversation') throw Object.assign(new Error('history identity/FileEpoch changed; reload/reselect'), {outcome:'changedBinding', code:409, status:'stale-epoch'});
-        throw e;
-      }
-    }
     // The registry role: the only role that carries authority (Send, controls, targeting).
     function role(row) { return row.parentUuid && row.role==='subagent' ? 'subagent' : row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
     const ROLE_BADGE=Object.freeze({manager:'Manager',conductor:'Conductor','lead-seat':'Lead seat','quick-worker':'Quick worker',helper:'Helper',worker:'Worker',base:'Base',subagent:'Subagent',history:'History',unknown:'Unknown host role'});
@@ -4522,7 +4515,7 @@
       // `state.used` is the viewer's resident-row memory (twice the UTF-8 bytes of each
       // mounted row's signature, bounded at 16 MiB) — not the session's context.
       const source=sourceText();
-      $('history-window').textContent=`${state.order.length} resident events · viewer memory ${state.used} bytes (resident rows, not context)${source?' · viewer source '+source:''} · bounded ${WINDOW_EVENTS} events / 16 MiB. ${atStart()?'The conversation’s first message is loaded. ':'Scroll up (or ↑ / Load earlier messages) for earlier messages; ⤒ First opens the very start. '}Eviction never changes the held call.`;
+      $('history-window').textContent=`${state.order.length} resident events · viewer memory ${state.used} bytes (resident rows, not context)${source?' · viewer source '+source:''} · bounded by 16 MiB, no row limit. ${atStart()?'The conversation’s first message is loaded. ':'Scroll up (or ↑ / Load earlier messages) for earlier messages; ⤒ First opens the very start. '}Eviction never changes the held call.`;
     }
     // @beacon[
     //   id=opc-pane@listClaudeInventory,
@@ -4709,12 +4702,12 @@
     }
     function reset() {
       clearTimeout(state.targetAction?.timer);state.targetAction=null;
-      state.abort?.abort();state.generation++;state.loading=false;state.loadingMode=null;state.blocked=false;
-      state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;state.rowsAhead=null;state.indexingContinuation=null;state.startKey=undefined;
-      state.rows.clear();state.identities.clear();state.warnings.clear();state.order=[];state.roundItems=null;state.used=0;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
+      state.generation++;model.close();state.blocked=false;
+      state.leaf=null;state.target=null;
+      state.warnings.clear();state.roundItems=null;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
       state.failures=0;state.nextPoll=0;
-      state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
-      state.contextReadout=null;state.sourceProgress=null;state.dropped=false;state.indexLimit=null;state.blockedReason=null;
+      state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.observationError=null;
+      state.contextReadout=null;state.sourceProgress=null;state.indexLimit=null;state.blockedReason=null;
       state.ocBusyFact=null;state.ocObservedAt=null;state.ocRunningCalls=null;state.ocManagerBusy=false;state.ocManagerNextPoll=0;runningStrip?.update(null,false,null,null);
       state.resync=null;state.resyncWarn=null;state.catchingUp=null;state.rowsUnreadable=false;
       state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;roundsPanel(false);
@@ -4752,7 +4745,7 @@
       // last one was doing; a reload of the same conversation keeps Dan's choice.
       const switched=state.session?.sessionRef!==session.sessionRef || isOpenCode(state.session)!==isOpenCode(session);
       reset();state.session=session;state.scope=scope || session.scopes.find(x=>x.label==='main') || session.scopes[0];
-      if(switched){state.follow=true;state.followPaused=false;state.selectionPause=false;}
+      if(switched)model.setFollow(true);
       leaveHeld(); // the tool pane's call belongs to the conversation it was clicked in
       $('history-title').textContent=sessionName(session)+(session.uuid && sessionName(session)!==session.uuid?' · '+session.uuid:'');ribbon();
       if(isManagerRow(session))state.topManager=session;
@@ -4770,7 +4763,7 @@
       // A claimed OpenCode Manager is validated by its full sid in its own GET, beside the history read:
       // an empty or still-loading conversation is still usable as a target.
       const managerCheck=isOpenCode(session) && !!session.managerClaim ? validateOpenCodeManager(session,state.generation,{autoTarget:!viewOnly}) : null;
-      await page(null,'initial');
+      await model.open({binding:viewBinding(),viewId:identityOf(session)});
       if(managerCheck)await managerCheck;
       if(auto && state.session===session && !session.targetRef && state.target && !state.targetAction)useTarget(state.target,true);
       // Following: the next poll tick pages on to the newest turn instead of resting on page one.
@@ -4987,7 +4980,7 @@
           const row=archived(was)?was:openCodeSession(was); // an archived one reopens by its key: no list, Manager or subagents read
           state.failed=null;state.pending=null;mark();
           message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
-          state.follow=true;state.followPaused=false;state.selectionPause=false;state.newCount=0;
+          model.setFollow(true);state.newCount=0;
           await browse(row);
           notice(afterRestart?'Reloaded '+sessionName(row)+' at its newest turn: the rows on screen could not be matched after the pane server lost its place ('+afterRestart+'); nothing was lost':
             'Reconnected: '+sessionName(row)+' · its newest turn');
@@ -5000,7 +4993,7 @@
         if(afterRestart){
           // A resync whose rows could not be matched (new code changed how rows are built): the full
           // reload is the honest fallback, said neutrally; nothing was lost.
-          state.follow=true;state.followPaused=false;state.selectionPause=false;state.newCount=0;
+          model.setFollow(true);state.newCount=0;
           await browse(row,row.scopes?.find(s=>s.label===scopeLabel) || null);
           notice('Reloaded '+sessionName(row)+' after the pane server restarted ('+afterRestart+') · its newest turn');
           return;
@@ -5009,7 +5002,7 @@
         // refreshes by itself once its discovery succeeds.
         state.failed=null;state.pending=null;mark();
         message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
-        state.follow=true;state.followPaused=false;state.selectionPause=false;state.newCount=0;
+        model.setFollow(true);state.newCount=0;
         await browse(row,row.scopes?.find(s=>s.label===scopeLabel) || null);
         notice((was?'Reconnected: ':'Opened the newest Manager: ')+sessionName(row)+' · its newest turn');
       } catch(e) {notice('Reconnect failed: '+e.message,true);}
@@ -5046,34 +5039,6 @@
       if(state.resync || !state.session)return;
       state.resync={since:Date.now(),reason,attempts:0,failures:0,nextAt:0,lo:null,hi:null,covered:-1};
       edge();ribbon();controls();
-    }
-    // A resident row takes a fresh record handle (its key), keeping its node, place and identity.
-    function rekey(row,key) {
-      const old=row.key;if(old===key)return;
-      state.rows.delete(old);state.rows.set(key,row);row.key=key;
-      const at=state.order.indexOf(old);if(at>=0)state.order[at]=key;
-      if(row.identity && state.identities.get(row.identity)===old)state.identities.set(row.identity,key);
-      if(state.startKey===old)state.startKey=key;
-      if(state.lastJump?.key===old)state.lastJump.key=key;
-    }
-    // The resync's check: each fresh row at a position already on screen must be the same record
-    // there (its kind, and its UUID wherever both have one), and no fresh row elsewhere may carry
-    // the identity of a row on screen. A match takes the fresh handle in place, so a reply cut off
-    // mid-stream (no UUID yet) completes instead of freezing; anything else is a mismatch.
-    function adopt(events,cursor) {
-      const mismatch=why=>Object.assign(new Error(why),{resyncMismatch:true});
-      const bySeq=new Map(),identities=new Set();
-      for(const key of state.order){const row=state.rows.get(key);if(row){bySeq.set(row.seq,row);if(row.identity)identities.add(row.identity);}}
-      for(const event of events) {
-        if(!event || !ref(event.recordRef) || !Number.isSafeInteger(event.seq))throw mismatch('a row came back without its position');
-        const row=bySeq.get(event.seq),identity=eventIdentity(event);
-        if(!row){if(identity && identities.has(identity))throw mismatch('a message on screen moved to row '+event.seq);continue;}
-        const was=JSON.parse(row.signature),old=typeof was.uuid==='string'&&was.uuid?was.uuid:null,now=typeof event.uuid==='string'&&event.uuid?event.uuid:null;
-        if(was.kind!==event.kind || (old && now && old!==now))throw mismatch('row '+event.seq+' is a different message now');
-        rekey(row,event.recordRef);row.from=cursor;row.page=null; // reconcile tags it with this read's checkpoint
-        state.resync.covered=Math.max(state.resync.covered,event.seq);
-      }
-      if(events.length)state.resync.covered=Math.max(state.resync.covered,events.at(-1).seq);
     }
     // A read the server refused (identity, schema, a limit), as opposed to one that was slow or went unanswered.
     function refusedRead(e) { return [400,403,404,409,413].includes(e?.code) || /schema|identity|limit/.test(e?.message || ''); }
@@ -5139,9 +5104,9 @@
           if(!scope)return retryResync(job,'no supported scope',true);
           if(!resyncable())return void await fallback('the rows on screen carry no positions');
           // Fresh handles for the same conversation; reads in flight on the old ones are dropped.
-          state.abort?.abort();state.generation++;state.loading=false;state.blocked=false;state.blockedReason=null;
+          state.generation++;state.blocked=false;state.blockedReason=null;
           state.session=row;state.scope=scope;
-          state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;state.indexingContinuation=null;
+          state.leaf=null;state.target=null;model.replaceBinding(viewBinding());
           state.subagentActivity.clear(); // re-delivered under the fresh handles with the rows they follow
           if(state.childParent){const fresh=identityOf(state.childParent)===identityOf(was)?row:
             state.inventory.find(r=>role(r)!=='subagent' && identityOf(r)===identityOf(state.childParent));
@@ -5178,25 +5143,15 @@
     // The page URL by backend, decided first: an archived conversation reads /api/history/events with its key, an
     // OpenCode one /api/opencode/events with its ses_ id; each with the current epoch and exactly one of a server
     // cursor or a position (never scope/leaf/target).
+    function viewBinding() {
+      const hist=archived(state.session),oc=isOpenCode(state.session);
+      return {backend:hist?'history':oc?'opencode':'claude',source:hist?'history':oc?'opencode':undefined,
+        projection:hist?'history':oc?'opencode':state.session.source==='host'?'host':'native',
+        key:state.session.key,sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,leafRef:state.leaf};
+    }
     function address(cursor) {
-      if(archived(state.session)) {
-        const q=new URLSearchParams({key:state.session.key});
-        if(state.epoch)q.set('fileEpoch',state.epoch);
-        if(cursor && typeof cursor==='object')q.set('fromSeq',String(cursor.fromSeq));else if(cursor)q.set('cursor',cursor);
-        return '/api/history/events?'+q;
-      }
-      if(isOpenCode(state.session)) {
-        const q=new URLSearchParams({id:state.session.id});
-        if(state.epoch)q.set('fileEpoch',state.epoch);
-        if(cursor && typeof cursor==='object')q.set('fromSeq',String(cursor.fromSeq));else if(cursor)q.set('cursor',cursor);
-        return '/api/opencode/events?'+q;
-      }
-      const q=new URLSearchParams({sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef});
-      if(state.epoch)q.set('fileEpoch',state.epoch);
-      // A position read ({fromSeq}) is a first page starting at that row, with fresh cursors.
-      if(cursor && typeof cursor==='object')q.set('fromSeq',String(cursor.fromSeq));
-      else if(cursor)q.set('cursor',cursor);else if(state.leaf)q.set('leafRef',state.leaf);
-      return '/api/claude/events?'+q;
+      return conversationReader().pageUrl({...viewBinding(),fileEpoch:snapshot().epoch},
+        typeof cursor==='object'?{range:cursor}:{cursor});
     }
     const READING_BLOCKS='p,li,pre,table,blockquote,h1,h2,h3,h4,h5,h6,summary,.event-label,.tool-bar';
     function viewMiddle(v) { return v.getBoundingClientRect().top+v.clientTop+v.clientHeight/2; }
@@ -5205,7 +5160,7 @@
       for(const key of state.order){const row=state.rows.get(key);if(!row.node.hidden && row.node.getBoundingClientRect().bottom>top)return {key,y:row.node.getBoundingClientRect().top};}
       return null;
     }
-    function restoreAnchor(saved) { const row=saved&&state.rows.get(saved.key); if(row)$('history-viewport').scrollTop+=row.node.getBoundingClientRect().top-saved.y; }
+    function restoreAnchor(saved) { const row=saved&&rowView(saved.key); if(row)$('history-viewport').scrollTop+=row.node.getBoundingClientRect().top-saved.y; }
     // @beacon[
     //   id=opc-pane@readingPoint,
     //   slice_labels=opc-pane,
@@ -5281,7 +5236,7 @@
     function followReadingScroll() {
       const at=atLatest();
       if(state.follow && !at)setFollow(false,{byScroll:true});
-      else if(!state.follow && state.selectionPause && !at){state.selectionPause=false;ribbon();} // now a reading pause
+      else if(!state.follow && state.selectionPause && !at){model.setFollow(false,true);ribbon();} // now a reading pause
       else if(!state.follow && state.followPaused && at && !state.next)setFollow(true,{byScroll:true});
     }
     function atLatest() {const v=$('history-viewport');return v.scrollHeight-v.scrollTop-v.clientHeight<24;}
@@ -5304,7 +5259,7 @@
     }
     function selectionChanged() {
       if(state.follow && state.session && selectionInHistory() && (doc.hasFocus?.() ?? true)) {
-        state.follow=false;state.followPaused=true;state.selectionPause=true;ribbon();
+        model.setFollow(false,true,true);ribbon();
       } else if(state.selectionPause && !selectionInHistory())setFollow(true,{byScroll:true});
     }
     function leftConversation() {
@@ -5321,7 +5276,7 @@
     //   comment=Follow toggle: on pins the newest turn (jumping to latest first) and stays pinned to the last pixel. Off never moves the reading position. A deliberate scroll up or a text selection pauses it visibly; scrolling back to the bottom, clearing the selection or leaving the frame resumes. Following never marks a round read: only Dan's dot, Mark all read and its Undo do,
     // ]
     function setFollow(on,{byScroll=false}={}) {
-      state.follow=!!on;state.followPaused=!on && byScroll;state.selectionPause=false;
+      model.setFollow(on,!on && byScroll);
       if(on){state.newCount=0;if(!byScroll && state.session)void latest();else stickToLatest();}
       ribbon();
     }
@@ -5759,7 +5714,7 @@
       row.copySource=!result && ['user','assistant'].includes(event.kind) && typeof event.text==='string' && event.text.trim()?event.text:null;
       row.copy.hidden=row.copySource===null;
       // Read aloud the same message the copy button copies, once it is final.
-      row.speakEvent=event;row.speak.hidden=row.copySource===null || event.partial===true || !speakable(event);
+      row.speak.hidden=row.copySource===null || event.partial===true || !speakable(event);
       // ☆ the row's own server-stamped star (none while it streams, on a receipt, a flag or thinking alone): repainted
       // here because a row gains its star, and fresh refs, in place.
       row.starData=!result && event.star?event.star:null;if(row.star)globalThis.opcItemStars?.paint?.(row.star,row.starData);
@@ -5894,7 +5849,6 @@
       // Facts for the turn classifier and the rounds (rowFacts); a record with nothing to read becomes a flag.
       row.facts=rowFacts(event,calls.length,thinking.length,orphans.length);
       if(row.facts.empty)flag(row,event);else if(row.flag){row.flag.remove();row.flag=null;}
-      row.renderedSignature=JSON.stringify(event);row.deferred=null;
     }
     // Facts for the turn classifier, from one event and its counted calls, thinking blocks and orphan results; a record
     // with nothing to read becomes a flag, and native task observations (a background command finished, a task started)
@@ -6037,9 +5991,12 @@
     function paintCallReply(call){if(!call.reply)return;const on=!!call.star?.key;call.reply.hidden=!on;call.reply.dataset.waiting=String(on && !!replyView()?.waiting(call.star.key));}
     let replyWatch=null;
     function watchReplies(){if(replyWatch)return;const view=replyView();if(!view)return;replyWatch=view.subscribe(()=>{for(const row of state.rows.values()){paintReply(row);for(const call of row.calls || [])paintCallReply(call);}});globalThis.addEventListener('pagehide',()=>replyWatch?.());}
-    function makeRow(event,epoch) {
+    function makeRow(event,epoch,record) {
       watchReplies();
-      const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0,starData:null};
+      const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],starData:null,
+        get speakEvent(){return record.rendered;}};
+      for(const key of ['key','seq','time','signature','deferred','size','identity'])
+        Object.defineProperty(row,key,{get:()=>record[key]});
       row.role=element('span',undefined,'event-role');row.meta=element('span',undefined,'event-meta');row.model=element('span',undefined,'event-model');
       row.copy=element('span','⧉','event-copy');row.copy.title='Copy this message (Markdown source; no thinking or tools)';row.copy.setAttribute('aria-label','Copy message');
       pressable(row.copy,()=>{if(row.copySource!==null)copyText(row.copy,row.copySource);});
@@ -6216,7 +6173,7 @@
       for(const [after,entries] of runs) {
         let refNode=null;
         if(after) {
-          const at=state.order.indexOf(after);if(at<0)continue;
+          const at=state.order.indexOf(model.lookupRow(after)?.key);if(at<0)continue;
           let j=at+1;while(j<state.order.length && !turnRow(state.rows.get(state.order[j])))j++;
           refNode=j<state.order.length?state.rows.get(state.order[j]).node:null;
         } else {
@@ -6350,175 +6307,33 @@
       }
     }
     // @beacon[
-    //   id=opc-pane@trimHistoryWindow,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Keeps the resident window one contiguous run. Under its bound (WINDOW_EVENTS 2,000 rows / WINDOW_BYTES 16 MiB, a runaway stop that holds every measured conversation whole) nothing goes, so what Dan loaded (⤒ First read down to the newest) stays for the rounds jump and ⤒ First to scroll to in place. Over it rows leave from an END only, never from the middle (which kept the reading anchor as an island above a silent gap): growing at the bottom the oldest go (paused: only those above the reading position), else the newest go and the window is behind; growing at the top the newest go.,
-    // ]
-    function trim(saved,grew) {
-      const over=()=>state.order.length>WINDOW_EVENTS || state.used>WINDOW_BYTES;
-      // Following: the reader is at the bottom, so any row above may go (a text selection pauses
-      // following). Paused: only rows above the reading position go from the top; the newest rows
-      // may go from the bottom (the window is then "behind" and they are read again on demand).
-      const free=side=>{
-        const key=side==='head'?state.order[0]:state.order.at(-1),row=state.rows.get(key);
-        if(!row)return false;
-        if(state.follow)return side==='head'?!selected(row.node):grew==='older' && !protectedRow(row);
-        return key!==saved?.key && !protectedRow(row);
-      };
-      while(over()) {
-        const sides=grew==='older'?['tail','head']:['head','tail'];let side=sides.find(free);
-        if(!side && state.follow && state.order.length && selected(state.rows.get(state.order[0]).node)) {
-          // A text selection the window would slide past is kept: following pauses (as selecting
-          // does) and the newest rows wait below instead.
-          state.follow=false;state.followPaused=true;state.selectionPause=true;side=sides.find(free);
-        }
-        if(!side)throw new Error('history view limit while text/focus is held; release selection then reload, last view retained');
-        const key=side==='head'?state.order[0]:state.order.at(-1);
-        if(side==='tail'){state.tailEvicted=true;state.dropped=true;}
-        const row=state.rows.get(key);state.order.splice(state.order.indexOf(key),1);state.used-=row.size;row.node.remove();state.rows.delete(key);
-        if(row.identity)state.identities.delete(row.identity);
-      }
-    }
-    // @beacon[
     //   id=opc-pane@flushHistoryRepaints,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Release deferred live row text only after browser selection ends; preserve mounted prose/thinking/tool nodes, focus and viewport while keeping inspector snapshots independent.,
+    //   comment=Delegates release of held payloads to the conversation model; the desktop paints the released rows and restores its anchor.,
     // ]
-    function flushRepaints() {
-      const saved=anchor(),changed=[];
-      for(const row of state.rows.values())if(row.deferred && !selected(row.node) && !removesFocusedTool(row,row.deferred.event)) {
-        const {event,epoch}=row.deferred;updateRow(row,event,epoch);state.used-=row.size;row.size=2*bytes(row.signature);state.used+=row.size;changed.push(row);
-      }
-      // A row held for Dan's text selection is the one he was reading: it stays seen.
-      if(changed.length){classify();if(state.follow)stickToLatest();else restoreAnchor(saved);trackRows(changed,false);mark();controls();}
-    }
-    // @beacon[
-    //   id=opc-pane@placeNewRows,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Where new rows go: with the server's positions (seq) a row is mounted only where it extends the resident run at either end; a row further away is not mounted and marks the window behind (read again later), so no silent gap can form. Rows without positions (an older server) keep the plain append/prepend order.,
-    // ]
-    function placeNew(fresh,mode) {
-      const seqs=state.order.map(k=>state.rows.get(k)?.seq);
-      if(!fresh.length || !fresh.every(f=>Number.isSafeInteger(f.event.seq)) || !seqs.every(Number.isSafeInteger))
-        return mode==='older'?{head:fresh,tail:[]}:{head:[],tail:fresh};
-      const ascending=[...fresh].sort((a,b)=>a.event.seq-b.event.seq),head=[],tail=[];
-      let lo=seqs.length?seqs[0]:ascending[0].event.seq,hi=seqs.length?seqs.at(-1):lo-1;
-      for(const f of ascending)if(f.event.seq===hi+1){tail.push(f);hi++;}
-      for(const f of [...ascending].reverse())if(f.event.seq===lo-1){head.unshift(f);lo--;}
-      // Rows past the newest resident one are read again once the window reaches them.
-      if(ascending.some(f=>f.event.seq>hi))state.dropped=true;
-      return {head,tail};
-    }
+    function flushRepaints() {return model.flushRepaints();}
     // @beacon[
     //   id=opc-pane@reconcileHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Reconcile record and UUID-scope keys (native tasks also generation-scoped) without duplicate mounts: refresh resident OpenCode Inspect bindings and deferred epochs even for unchanged JSON without repainting bodies; selected partial-final text stays deferred, new rows extend the contiguous run, then trim from an end; preserve the pixel anchor and never transfer an old-epoch highlight. Live-tail rows (a delta read while paused) go to the seen tracker as possibly new; rows filled in above never are.,
+    //   comment=Compatibility call for direct row updates. Identity, placement and trimming are delegated to the shared model; the presenter receives a patch.,
     // ]
-    function reconcile(events, mode, epoch, checkpoint=null, from=null) {
-      const saved=anchor(), fresh=[], repainted=[];let updated=0;
-      for(const event of events) {
-        if(!event || !ref(event.recordRef) || !Array.isArray(event.calls || []))throw new Error('invalid event identity schema');
-        const calls=event.calls || [];
-        if(calls.some((c,i)=>!c || !ref(c.callRef) || !Number.isSafeInteger(c.block) || c.block<0 || typeof c.id!=='string' ||
-          calls.findIndex(x=>x?.id===c.id&&x?.block===c.block)!==i))throw new Error('invalid call witness identity schema');
-        validateThinking(event); // refuse before accounting or deferring a new body
-        const old=resident(event), identity=eventIdentity(event) || old?.identity || null, key=old?.key || event.recordRef, signature=JSON.stringify(event);
-        if(identity && state.identities.has(identity) && state.identities.get(identity)!==key)throw Object.assign(new Error('conflicting event identity; reload/reselect'),{code:409});
-        if(old && isOpenCode(state.session)) {
-          // An index-local epoch can change while the deterministic row JSON stays identical.
-          // Do not migrate accepted/pending/failed keys: only a fresh click accepts the new witness.
-          for(const call of old.calls)if(call.openCodeIdentity)bindOpenCodeCall(call,epoch);
-          if(old.deferred)old.deferred.epoch=epoch;
-        }
-        if(old?.signature===signature)continue; // unchanged mounted prose/selection never repainted
-        const held=old && (selected(old.node)||removesFocusedTool(old,event)),size=2*bytes(signature)+(held?2*bytes(old.renderedSignature):0);
-        const protectedBytes=held?[...state.rows.values()].reduce((sum,r)=>sum+(r!==old&&protectedRow(r)?r.size:0),0):0;
-        if(size+protectedBytes>WINDOW_BYTES)throw new Error('history view limit while text/focus is held; release selection then reload, last view retained');
-        if(!old) { // a later copy in the same page updates the earlier one, as for a resident row
-          const twin=fresh.find(f=>f.key===key || (identity && f.identity===identity));
-          if(twin)Object.assign(twin,{event,signature,size,identity:identity || twin.identity});else fresh.push({event,key,identity,signature,size});
-          continue;
-        }
-        state.used-=old.size;if(held)old.deferred={event,epoch};else{updateRow(old,event,epoch);updated++;repainted.push(old);}
-        // A host final can supply a native UUID where its streaming row previously
-        // carried a synthetic one. The unchanged record witness owns that swap.
-        if(old.identity && old.identity!==identity)state.identities.delete(old.identity);
-        old.signature=signature;old.size=size;old.key=key;old.identity=identity;
-        if(Number.isSafeInteger(event.seq))old.seq=event.seq;
-        if(checkpoint && !old.page)old.page=checkpoint;
-        if(identity)state.identities.set(identity,key);
-        state.used+=old.size;
-      }
-      const {head,tail}=placeNew(fresh,mode),mounted=[...head,...tail];
-      // For the seen tracker: rows filled in above are never new; rows extending the tail may be.
-      const touched=[...repainted],above=[];
-      for(const f of mounted) {
-        const row=makeRow(f.event,epoch);
-        Object.assign(row,{signature:f.signature,size:f.size,key:f.key,identity:f.identity,seq:Number.isSafeInteger(f.event.seq)?f.event.seq:null,from,time:f.event.time});
-        if(checkpoint)row.page=checkpoint; // the page this row is read from (older-page lookup)
-        if(f.identity)state.identities.set(f.identity,f.key);
-        state.rows.set(f.key,row);state.used+=row.size;(head.includes(f)?above:touched).push(row);
-      }
-      state.order=[...head.map(f=>f.key),...state.order,...tail.map(f=>f.key)];
-      const host=$('history-events');
-      for(const f of [...head].reverse())host.prepend(state.rows.get(f.key).node);
-      for(const f of tail)host.append(state.rows.get(f.key).node);
-      trim(saved,head.length && !tail.length?'older':'newer');classify();renderActivity();
-      const added=mounted.filter(f=>state.rows.has(f.key)).length;
-      if(mode==='delta' && !state.follow)state.newCount+=tail.filter(f=>state.rows.has(f.key)).length;
-      // Follow on: every page pins the newest content into view, including pages that only
-      // grew a subagent group or reclassified a row (no added/updated record); an explicit
-      // text selection still holds it. Follow off: the reading position never moves.
-      // Following implies no live selection (selecting pauses it), so nothing else holds it;
-      // an older page filled in above a following view keeps it on the newest pixel too.
-      if(state.follow ||(mode==='latest' && !selected(host) && !contains(host,doc.activeElement)))stickToLatest();else restoreAnchor(saved);
-      trackRows(above,false);
-      const arrived=trackRows(touched,mode==='delta' || (mode==='summary' && state.loadingMode==='delta'));
-      mark(); controls();
-      const badge=$('history-latest-badge');if(arrived && badge?.dataset.unseen)opcSeenLatest.pulseBadge(badge);
-      return added;
+    function reconcile(events,mode,epoch,checkpoint=null,from=null) {
+      return model.reconcile(events,mode,epoch,{checkpoint,cursor:from});
     }
-    function summaryUpdates(updates) {
-      const events=[];
-      for(const update of listField(updates,'summaryUpdates')) {
-        if(!update || typeof update!=='object'){warn('summary update');continue;}
-        const row=resident(update);
-        if(Array.isArray(update.calls)){if(row)events.push(update);continue;} // host full-event projection
-        const call=row?.calls.find(c=>c.id===update.id&&c.block===update.block);
-        if(!call)continue; // no off-viewport body/row cache
-        callStatus(update.status);
-        const event=events.find(x=>x.recordRef===update.recordRef) || JSON.parse(row.signature),entry=event.calls.find(c=>c.id===update.id&&c.block===update.block);
-        entry.status=update.status;entry.outputBytes=count(update.outputBytes,'outputBytes');
-        for(const name of ['previewData','inputBytes','time','resultTime'])if(Object.hasOwn(update,name))entry[name]=update[name];
-        if(!events.includes(event))events.push(event);
-      }
-      if(events.length)reconcile(events,'summary',state.epoch);
+    // @beacon[
+    //   id=opc-pane@pageHistory,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Forwards one desktop page request to the shared model. A busy read still returns null; the presenter responds to model patches.,
+    // ]
+    function page(cursor=null,mode='forward',bookmark=null) {
+      return state.blocked?0:model.readPage(cursor,mode,bookmark);
     }
-    // Reads one history page; answers the number of rows it added, or null when another read is
-    // still in flight (the caller may wait and ask again).
-    async function page(cursor=null,mode='forward',bookmark=null) {
-      if(!state.session || !state.scope || state.blocked)return 0;
-      if(state.loading)return null;
-      const generation=state.generation,readStartedAt=Date.now(),resyncing=mode==='resync';state.loading=true;state.loadingMode=mode;state.abort=new AbortController();controls();
-      let added=0;state.readError=null;
-      // A read slow to answer says so quietly ("Catching up"); the rows on screen stay and it clears itself.
-      const slow=setTimeout(()=>{if(generation===state.generation && state.loading && !state.catchingUp){state.catchingUp={since:readStartedAt};edge();ribbon();}},SLOW_READ_MS);
-      try {
-        // OpenCode and 📦 History conversations have one linear scope and are never a target: no leaf, branches or child activity.
-        const oc=isOpenCode(state.session),hist=archived(state.session),flat=oc || hist;
-        const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return 0;
-        const normalized=readPage(data,{backend:hist?'history':oc?'opencode':'claude',source:hist?'history':oc?'opencode':undefined,sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,epoch:state.epoch||undefined,page:true,fromSeq:cursor&&typeof cursor==='object'?cursor.fromSeq:undefined});
-        if(resyncing) {
-          // The restarted server rebuilds its index from the start: wait (each read drains more of
-          // it) until it stands, so no row on screen is compared with a half-built copy.
-          if(['indexing','validating'].includes(data.status))throw Object.assign(new Error('the pane server is still loading this conversation'),{resyncWait:true});
-          adopt(data.events,cursor);mode='forward';
-        }
-        state.epoch=data.fileEpoch;state.leaf=flat?null:data.leafRef;state.target=!flat && state.scope.label==='main'?data.targetRef:null;
+    function pageDisclosures(data) {
+        const flat=isOpenCode(state.session) || archived(state.session);
+        state.leaf=flat?null:data.leafRef;state.target=!flat && state.scope.label==='main'?data.targetRef:null;
         // This read's own damage witness (true only when the host's rows answer said unreadable): an ordinary page
         // or an old host clears it, a failed read never touches it, and a conversation switch drops it (reset).
         state.rowsUnreadable=data.rowsUnreadable===true;
@@ -6528,45 +6343,31 @@
         $('history-leaf').replaceChildren(branches);$('history-leaf').value=flat || data.status==='ambiguous'?'':data.leafRef;
         $('history-leaf').disabled=flat || state.scope.label!=='main';
         if(!flat)ingestActivity(data);
-        const checkpoint={cursor,next:data.hasMore?data.nextCursor:null,epoch:data.fileEpoch};
-        // Rows remember the page they came from, so "older" can always find the page before them.
-        const tag=mode==='delta'?null:bookmark!==null?(state.pages[bookmark] || checkpoint):checkpoint;
-        state.dropped=false;
-        added=reconcile(data.events,mode,data.fileEpoch,tag,cursor);
-        if(mode!=='delta' && mode!=='older' && !data.hasMore && !state.dropped)state.tailEvicted=false; // the newest page is resident again
         state.indexLimit=data.indexLimit && typeof data.indexLimit==='object'?data.indexLimit:null;
-        if(!cursor && mode!=='delta') {
-          // The session's very first record (or none at all yet): atStart() compares against it.
-          const first=data.events.length?resident(data.events[0]):null;
-          state.startKey=first && data.events[0].seq===0?first.key:undefined;
-        }
-        if(data.eventUpdates!==undefined) {
-          // This field carries replacement bodies, not cosmetic metadata. Never
-          // advance the cursor after ignoring a malformed replacement envelope.
-          if(!Array.isArray(data.eventUpdates) || data.eventUpdates.length>100 ||
-            data.eventUpdates.some(event=>!event || !ref(event.recordRef)))throw new Error('invalid live event update schema');
-          reconcile(data.eventUpdates.filter(event=>resident(event)),'summary',data.fileEpoch);
-        }
-        summaryUpdates(data.summaryUpdates);
-        if(mode!=='delta') {
-          if(bookmark!==null)state.pageAt=bookmark;else {state.pages.splice(state.pageAt+1);state.pages.push(checkpoint);state.pageAt=state.pages.length-1;}
-          if(state.pages.length>BOOKMARKS){state.pages.shift();state.pageAt--;}
-        }
-        if(data.indexingContinuation!=null && (state.session.source!=='host' || !ref(data.indexingContinuation) ||
-          data.status!=='indexing' || !data.hasMore || data.indexingContinuation!==data.nextCursor))throw new Error('invalid indexing continuation schema');
-        if(state.dropped) {
-          // Rows past the newest resident one were not mounted (or just left the window): the page
-          // that delivered the newest resident row, read again, continues exactly after it. Until
-          // then the window is behind: Following catches up, Paused shows "newer below".
-          const resume=state.rows.get(state.order.at(-1))?.from;
-          if(resume)state.next=resume;else if(mode!=='older')state.next=cursor || checkpoint.next;
-          state.rowsAhead=true; // Known rows beyond the resident end, even if none remain beyond this page.
-          state.indexingContinuation=null;
-        } else if(mode!=='older') {
-          // Earlier pages leave the forward cursors as they were: they still continue the newest row.
-          state.next=normalized.coverage.atEnd?null:normalized.forwardCursor;state.rowsAhead=typeof data.rowsAhead==='boolean'?data.rowsAhead:null;
-          state.delta=normalized.deltaCursor;state.indexingContinuation=normalized.metadataContinuation;
-        }
+    }
+    function presentRun({mode,epoch,head=[],tail=[],paint,rebound=[],remove,anchorAction,phase}) {
+      for(const {rowId} of remove) {views.get(rowId)?.node.remove();views.delete(rowId);}
+      if(phase==='close')return;
+      const host=$('history-events');
+      if(isOpenCode(state.session))for(const key of rebound)for(const call of views.get(key)?.calls || [])
+        if(call.openCodeIdentity)bindOpenCodeCall(call,epoch);
+      const above=[],touched=[];
+      for(const key of paint) {
+        const row=views.get(key),record=model.lookupRow(key);
+        updateRow(row,record.rendered,epoch);touched.push(row);
+      }
+      const mount=key=>{const record=model.lookupRow(key),row=makeRow(record.rendered,epoch,record);views.set(key,row);return row;};
+      for(const key of [...head].reverse()){const row=mount(key);host.prepend(row.node);above.unshift(row);}
+      for(const key of tail){const row=mount(key);host.append(row.node);touched.push(row);}
+      classify();if(phase==='rows')renderActivity();
+      if(mode==='delta' && !state.follow)state.newCount+=tail.length;
+      if(state.follow ||(mode==='latest' && !selected(host) && !contains(host,doc.activeElement)))stickToLatest();else restoreAnchor(anchorAction?.anchor);
+      trackRows(above,false);
+      const arrived=trackRows(touched,mode==='delta' || (mode==='summary' && state.loadingMode==='delta'));
+      mark();controls();
+      const badge=$('history-latest-badge');if(arrived && badge?.dataset.unseen)opcSeenLatest.pulseBadge(badge);
+    }
+    function pageStatus(data,readStartedAt) {
         state.failures=0;state.nextPoll=state.indexingContinuation?0:readStartedAt+pollDelay();
         if(state.catchingUp){state.catchingUp=null;edge();ribbon();} // caught up: the note clears by itself
         const limit=data.indexLimit;
@@ -6575,14 +6376,17 @@
           (limit ? `${limit.message} Indexed ${limit.indexedRecords} records / ${limit.indexedBytes} source bytes of ${limit.sourceBytes}.\n` : '')+
           `Traces: ${listField(data.traces,'traces').join(', ') || 'none'}\n`+listField(data.diagnostics,'diagnostics').map(d=>`${d?.offset}: ${d?.status}`).join('\n')+
           (state.warnings.size?'\nSome display metadata is unknown; history retained.':''),data.status==='ambiguous'||!!limit);
-      } catch(e) {if(generation===state.generation){
-        state.readError=e;
+    }
+    function pageFailure(e,mode,readStartedAt) {
+        const resyncing=mode==='resync';
+        const why=e.outcome==='changedBinding' && e.message==='response identity does not match the open conversation'?
+          'history identity/FileEpoch changed; reload/reselect':e.message;
         // Void handles (a pane-server restart, an evicted index, a newer generation) start a resync
         // in place; the rows on screen stay and nothing is marked stale unless that really fails.
         const restart=!resyncing && e.outcome==='changedBinding';
         if(resyncing || restart) {
-          if(restart)startResync(e.message);
-          if(!e.resyncWait)message('history-status','Reconnecting: the server no longer knows this view’s handles ('+e.message+'; a pane-server restart, or its index was rebuilt) · the rows on screen stay and are checked again; nothing is lost',false);
+          if(restart)startResync(why);
+          if(!e.resyncWait)message('history-status','Reconnecting: the server no longer knows this view’s handles ('+why+'; a pane-server restart, or its index was rebuilt) · the rows on screen stay and are checked again; nothing is lost',false);
           return 0;
         }
         state.observationError=e.message;activity();
@@ -6595,9 +6399,24 @@
         // the read is retried by itself (the detail line below keeps its T5.6 wording).
         if(!state.blocked && slowRead(e)){state.catchingUp=state.catchingUp || {since:readStartedAt};edge();ribbon();}
         message('history-status',stillLoading?`Loading history … ${state.order.length} events · Retry in ${delay/1000} s: ${e.message}`:'History unavailable: '+e.message+' · Last visible page retained. Reload/reselect for identity boundaries.',!stillLoading);
-      }} finally {clearTimeout(slow);if(generation===state.generation){state.loading=false;state.loadingMode=null;controls();}}
-      return added;
     }
+    let slowReadTimer;
+    model.subscribe(patch=>{
+      if(patch.phase==='loading') {
+        controls();clearTimeout(slowReadTimer);
+        slowReadTimer=setTimeout(()=>{if(state.loading && !state.catchingUp){state.catchingUp={since:patch.startedAt};edge();ribbon();}},SLOW_READ_MS);
+      } else if(patch.phase==='idle' || patch.phase==='close') {
+        clearTimeout(slowReadTimer);if(patch.phase==='idle')controls();else presentRun(patch);
+      } else if(patch.phase==='rows' || patch.phase==='repaint') {
+        const data=patch.result?.envelope;
+        if(data)pageDisclosures(data);
+        presentRun(patch);
+        if(data) {
+          if(state.resync && patch.covered!==undefined)state.resync.covered=Math.max(state.resync.covered,patch.covered);
+          pageStatus(data,patch.startedAt);
+        }
+      } else if(patch.phase==='error')pageFailure(patch.error,patch.mode,patch.startedAt);
+    });
     async function latest() {
       if(state.resync)return; // the resync brings the window back first; Following then pages on
       // A protected range can force newer views off the window. A deliberate jump
@@ -6606,85 +6425,41 @@
         const expected=state.generation+1;await browse(state.session,state.scope);if(state.generation!==expected)return;
       }
       const generation=state.generation;state.newCount=0;
-      // Yield between bounded pages. No first-N/age cutoff; evicted history stays reloadable.
-      while(state.next && !state.blocked && generation===state.generation){const next=state.next;await pageWhenIdle(next,'latest');if(generation!==state.generation)return;if(state.next===next){message('history-status','Paging did not advance or is unavailable; last page retained. Reload/reselect before continuing.',true);break;}await new Promise(resolve=>setTimeout(resolve,0));}
+      await model.pageLater({drain:true,mode:'latest',active:()=>!state.blocked && generation===state.generation,
+        onStalled:()=>message('history-status','Paging did not advance or is unavailable; last page retained. Reload/reselect before continuing.',true)});
       if(generation===state.generation){$('history-viewport').scrollTop=$('history-viewport').scrollHeight;ribbon();
         $('history-status').textContent=$('history-status').textContent.replace(/\b[0-9]+ new events/,'0 new events');}
     }
     // ---------------------------------------------------------- earlier / later history
     // The session's very first record is on screen (or the session has none yet).
-    function atStart() {
-      if(!state.session)return false;
-      if(state.rows.get(state.order[0])?.seq===0)return true; // position 0 is the start, whatever the handles
-      if(state.startKey===undefined)return false;
-      return state.startKey==='' || state.order[0]===state.startKey;
-    }
-    // The checkpoint index of the page holding the oldest resident row.
-    function oldestPage() {
-      for(const key of state.order){const at=state.pages.indexOf(state.rows.get(key)?.page);if(at>=0)return at;}
-      return state.pageAt;
-    }
-    // One page read, waiting (bounded) for a read already in flight (the poll's, an edge load's).
-    async function pageWhenIdle(cursor,mode,bookmark=null) {
-      const session=state.session;
-      for(let i=0;i<400;i++) {
-        const added=await page(cursor,mode,bookmark);
-        if(added!==null || state.session!==session)return added ?? 0;
-        await new Promise(resolve=>setTimeout(resolve,i<20?0:25));
-      }
-      return 0;
-    }
+    function atStart() {return !!state.session && snapshot().coverage.atStart;}
     // @beacon[
     //   id=opc-pane@loadOlderHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The ONE "earlier messages" mechanism shared by scrolling to the top, ↑ past the oldest message on screen and Load earlier: rereads the page holding the oldest resident row, else the one before it, from the reader's checkpoints, else by position (fromSeq, after a resync), above a stable reading position; only with neither does it reopen the conversation at its first page.,
+    //   comment=Scroll, ribbon and button all delegate earlier reads to the model, with the existing first-page reopen only when checkpoints or positions do not reach.,
     // ]
     async function loadOlder() {
       if(!state.session || state.blocked || atStart() || !state.pages.length)return 0;
       const session=state.session;
-      for(let at=oldestPage();at>=0;at--) {
-        const added=await pageWhenIdle(state.pages[at].cursor,'older',at);
-        if(state.session!==session || state.blocked)return 0;
-        if(added || atStart())return added;
-      }
-      // Positions reach where checkpoints do not (a resync replaced them, or the eviction of old
-      // checkpoints): read the rows just above the oldest one on screen.
-      const above=await olderBySeq(session);
-      if(above || atStart() || state.session!==session || state.blocked)return above;
-      // Checkpoints only reach back BOOKMARKS pages: the start itself is always page one.
+      const above=await model.pageEarlier({active:()=>state.session===session && !state.blocked});
+      if(above || atStart() || state.session!==session || state.blocked || state.readError)return above;
       return state.pages[0]?.cursor!==null ? fromStart() : 0;
     }
-    async function olderBySeq(session) {
-      const lo=state.rows.get(state.order[0])?.seq;
-      if(!Number.isSafeInteger(lo) || lo<=0)return 0;
-      // A smaller step when a byte-bounded page stops short of the rows just above.
-      for(const step of [100,25,1]) {
-        const checkpoint={cursor:{fromSeq:Math.max(0,lo-step)},next:null,epoch:state.epoch};
-        state.pages.unshift(checkpoint);state.pageAt++;
-        const added=await pageWhenIdle(checkpoint.cursor,'older',0);
-        if(state.session!==session || state.blocked || added)return added;
-      }
-      return 0;
-    }
     // The same mechanism forward: Load later, scrolling to the bottom and ↓ past the newest row.
-    async function loadNewer() {
-      const session=state.session;let added=0;
-      for(let i=0;i<JUMP_PAGES && !added && state.next && state.session===session && !state.blocked;i++) {
-        const next=state.next;added=await pageWhenIdle(next,'forward');
-        if(state.next===next)break;
-      }
-      return added;
-    }
+    function loadNewer() {return model.pageLater({active:()=>!state.blocked});}
     // Reopens the conversation at its first page, paused (the reading position never moves on its own), or at a row
     // position (View's Show in conversation reads the window around a turn this way).
     // Host, OpenCode and 📦 History conversations read position 0 explicitly; their null cursor would reopen the tail.
     async function fromStart(seq=0) {
       if(!state.session || !state.scope)return 0;
       const session=state.session,scope=state.scope,leaf=state.leaf;
-      state.follow=false;state.followPaused=true;state.selectionPause=false;
+      model.setFollow(false,true);
       reset();state.session=session;state.scope=scope;disclosure();ribbon();
-      state.leaf=leaf;const added=await pageWhenIdle(seq>0 || state.session.source==='host' || isOpenCode(state.session) || archived(state.session)?{fromSeq:seq}:null,'initial');
+      state.leaf=leaf;
+      const generation=state.generation, added=await model.open({binding:viewBinding(),viewId:identityOf(session),
+        at:seq>0 || state.session.source==='host' || isOpenCode(state.session) || archived(state.session)?seq:'latest'});
+      if(generation!==state.generation)return 0;
       $('history-viewport').scrollTop=0;rememberReading({landed:true});return added;
     }
     // @beacon[
@@ -6936,13 +6711,10 @@
           if(state.follow && state.next && !state.indexingContinuation)await latest();
           else if(!state.indexingContinuation && state.delta && !state.next)await page(state.delta,'delta');
           else if(role(state.session || {})==='subagent' && !archived(state.session) && !state.delta && !state.next && !state.loading)await page(null,'initial');
-          while(state.indexingContinuation && generation===state.generation && !state.loading && !state.blocked &&
-            Date.now()>=state.nextPoll && !doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]')) {
-            const cursor=state.indexingContinuation;await page(cursor,'forward');
-            if(generation!==state.generation || state.failures)break;
-            if(state.indexingContinuation===cursor){warn('indexing cursor did not advance');state.nextPoll=Date.now()+3000;break;}
-            await new Promise(resolve=>setTimeout(resolve,0));
-          }
+          if(state.indexingContinuation)await model.pageLater({drain:true,indexing:true,
+            active:()=>generation===state.generation && !state.loading && !state.blocked && Date.now()>=state.nextPoll &&
+              !doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'),
+            onStalled:()=>{warn('indexing cursor did not advance');state.nextPoll=Date.now()+3000;}});
         }
       } finally {state.pollBusy=false;if(!sidebarOnly)enforceFollow();}
     }
@@ -7100,7 +6872,7 @@
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
       // Reload reads the conversation again and lands on its newest turn, Following.
-      $('history-reload').onclick=()=>{state.follow=true;state.followPaused=false;state.selectionPause=false;void browse(state.session,state.scope);};
+      $('history-reload').onclick=()=>{model.setFollow(true);void browse(state.session,state.scope);};
       $('history-target').onclick=()=>useTarget();
       $('history-more').onclick=()=>void navigate(loadNewer);
       $('history-older').onclick=()=>void navigate(loadOlder);
@@ -7223,7 +6995,9 @@
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation};
   }
-  globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
+  globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:Object.freeze({
+    PAGE_BYTES:DEFAULT_LIMITS.pageBytes,WINDOW_BYTES:DEFAULT_LIMITS.maxWindowBytes,
+    WINDOW_EVENTS:DEFAULT_LIMITS.maxResidentRows ?? Infinity,BOOKMARKS:DEFAULT_LIMITS.checkpoints})});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
     if(globalThis.frameElement?.id==='claude-sessions-frame' || new URLSearchParams(globalThis.location?.search || '').get('embedded')==='1')document.body.classList.add('embedded');
     const history=createClaudeHistory();document.currentScript?.conversationDependencies?.observe?.(history);void history.list();

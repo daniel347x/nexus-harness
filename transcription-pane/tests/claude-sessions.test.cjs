@@ -2,11 +2,8 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-// The window as shipped (WINDOW_EVENTS 2,000 rows) holds any real conversation whole. These cases drive eviction over
-// its bound at the 200 rows they were written for; a "shipped window" case runs the bytes exactly as shipped.
-const shipped=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
-assert.match(shipped,/\bWINDOW_EVENTS = \d+/,'sessions.js names its window bound');
-const source=shipped.replace(/\bWINDOW_EVENTS = \d+/,'WINDOW_EVENTS = 200');
+const conversation=fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8');
+const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const env=(fields={})=>({schemaVersion:1,backend:'claude',...fields});
@@ -14,7 +11,7 @@ const session={sessionRef:'session',uuid:'native-uuid',title:'Test',cwd:'unknown
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text,calls:[]});
 const callEvent=n=>({...event(n),calls:[{callRef:'call'+n,block:0,id:'id'+n,name:'mcp__workflowy__system',status:'pending-or-missing',inputBytes:0,outputBytes:null,previewData:env({status:'unavailable',reason:'test'})}]});
 const page=(events,extra={})=>env({sessionRef:'session',scopeRef:'scope',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events,branches:[{leafRef:'leaf',uuid:'leaf-uuid'}],traces:['agent:a'],diagnostics:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:'delta',...extra});
-function fixture(transport,{embedded=true,opencode,family,storage,script=source}={}) {
+function fixture(transport,{embedded=true,opencode,family,storage,limits={maxResidentRows:200}}={}) {
   const elements=new Map(),requests=[],messages=[],timers=new Map(),ocRequests=[],familyRequests=[];let time=100000,timerId=0,familyPending=false;
   // loadManagerFamily's unwindowed Manager summary read (role=Manager) is its own lane, never counted as a
   // conversation page or a windowed inventory read. Its paired OpenCode programs read keeps the test's rows.
@@ -53,8 +50,8 @@ function fixture(transport,{embedded=true,opencode,family,storage,script=source}
       requests.push([url,options]);
       let data=await transport?.(url,options);if(data===undefined){if(url==='/api/tool-selection')data=box;else if(url.startsWith('/api/claude/sessions'))data=env({sessions:[session],hasMore:false,status:'complete'});else data=page([event(1)]);}
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
-  vm.runInNewContext(__u13Reader+'\n'+shared+'\n'+core+'\n'+script.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
-  const api=ctx.opcClaudeHistory.create(doc);return {api,ctx,el,requests,ocRequests,familyRequests,messages,timers,parent,origin,direct:data=>({data,source:parent,origin}),box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
+  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+source,ctx);
+  const api=ctx.opcClaudeHistory.create(doc,{limits});return {api,ctx,el,requests,ocRequests,familyRequests,messages,timers,parent,origin,direct:data=>({data,source:parent,origin}),box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
 }
 // A page starts with its program/home sections collapsed (3dabcd2); a case that inspects rows inside a
 // section opens it first, exactly as a heading click does.
@@ -283,8 +280,8 @@ test('append completion updates existing row counts/status without repaint, body
 });
 test('old scope response after A→B→A cannot paint or change target; FileEpoch error retains labeled snapshot',async()=>{
   let release;const f=fixture(()=>new Promise(r=>release=r));const old=f.api.browse(session);await f.flush();const rold=release;
-  f.api.state.loading=false;const b=f.api.browse({...session,sessionRef:'B'});await f.flush();const rb=release;
-  f.api.state.loading=false;const a=f.api.browse(session);await f.flush();release(page([event(3)]));await a;rb(page([event(2)],{sessionRef:'B'}));await b;
+  const b=f.api.browse({...session,sessionRef:'B'});await f.flush();const rb=release;
+  const a=f.api.browse(session);await f.flush();release(page([event(3)]));await a;rb(page([event(2)],{sessionRef:'B'}));await b;
   rold(page([event(1)]));await old; // first request intentionally resolves last
   assert.equal(f.api.state.rows.has('r2'),false);assert.equal(f.api.state.rows.has('r3'),true);
   assert.equal(f.api.state.rows.has('r1'),false);
@@ -675,14 +672,24 @@ test('native task observations are one-line flags, never full conversation rows'
 
 // ---------------------------------------------------------------- round 6: reach the first message
 // Five pages of 100 records; each page opens with one of Dan's messages (r0 is the session's first).
-const longSession=options=>fixture(url=>{
+const longSession=(options,pages=5)=>fixture(url=>{
   if(!url.startsWith('/api/claude/events'))return undefined;
   const q=new URLSearchParams(url.split('?')[1]),k=q.get('cursor')?Number(q.get('cursor').slice(1)):0;
   const events=Array.from({length:100},(_,i)=>{const n=k*100+i;return {...(i===0?{...event(n,'you '+n),kind:'user'}:event(n)),seq:n};});
-  return page(events,{hasMore:k<4,nextCursor:k<4?'c'+(k+1):null});
+  return page(events,{hasMore:k<pages-1,nextCursor:k<pages-1?'c'+(k+1):null});
 },options);
+test('R12 actual desktop paging retains more than 2,000 rows below the byte stop',async()=>{
+  const f=longSession({limits:{}},22);await f.api.browse(session);await f.api.latest();
+  assert.equal(f.requests.length,22);
+  assert.equal(f.api.state.order.length,2200);
+  assert.equal(f.api.state.rows.size,2200);
+  assert.ok(f.api.state.used<16*1024*1024);
+  assert.equal(f.api.state.order[0],'r0');
+  assert.equal(f.api.state.order.at(-1),'r2199');
+});
 test('shipped window (2,000 rows): a 500-row conversation read to its newest stays whole; ↑ on You and ⤒ First then move in place, nothing read',async()=>{
-  const f=longSession({script:shipped});await f.api.browse(session);await f.api.latest();
+  // Keep the historical check name; the shipped row cap is now absent.
+  const f=longSession({limits:{}});await f.api.browse(session);await f.api.latest();
   assert.equal(f.api.state.order.length,500,'every row loaded stays');assert.equal(f.api.state.order[0],'r0');assert.equal(f.api.atStart(),true);
   const reads=f.requests.length,landed=[];
   for(let i=0;i<5;i++){assert.equal(await f.api.jumpLoading('turn-user',-1),true);landed.push(f.api.state.lastJump.key);}
@@ -707,8 +714,8 @@ test('five quick ↑ clicks are queued, not dropped: five moves, in order',async
   await f.api.state.navQueue;assert.equal(f.api.state.lastJump.key,'r0');assert.equal(f.api.state.navPending,0);
 });
 test('⤒ First reopens the conversation at its start (also when its checkpoint is gone) and lands on the first message, paused; scrolling on loads later pages',async()=>{
-  const f=longSession();await f.api.browse(session);await f.api.latest();
-  f.api.state.pages.splice(0,2); // as if the start's checkpoints were evicted
+  const f=longSession({limits:{maxResidentRows:200,checkpoints:3}});await f.api.browse(session);await f.api.latest();
+  assert.equal(f.api.state.pages.length,3);assert.notEqual(f.api.state.pages[0].cursor,null);
   await f.api.toFirst();assert.equal(f.api.state.order[0],'r0');assert.equal(firstUser(f),'r0');assert.equal(f.api.atStart(),true);
   assert.equal(f.api.state.follow,false);assert.equal(f.api.state.lastJump.key,'r0');assert.equal(f.api.state.next,'c1');
   assert.equal(await f.api.loadNewer(),100);assert.equal(f.api.state.order.at(-1),'r199');assert.equal(f.api.state.next,'c2');
