@@ -489,16 +489,18 @@
   }
   // A starred item's note: the item and its own conversation (never the current Manager's); a session's note: that
   // session's whole conversation. Read once per window through GET /api/item-stars/note-context (key item:… or
-  // session:…) with this browser's Refine context choice (whole or budgeted, the one budget); the server cuts a long item
-  // head and tail, unless context.whole asks for it whole (a reply). Rejects with why; Refine then goes on without it and says so.
+  // session:…) with this browser's Refine context choice (whole or budgeted, the one budget). A Reply keeps the subject
+  // whole; for a handoff it asks for the whole surroundings too. Rejects with why; ordinary Refine says so and goes on.
   async function noteConversation(open, settings, signal) {
     if (open.context?.view) return viewRenders(open, signal);
-    const mode = settings.historyMode === 'budgeted' ? 'budgeted' : 'whole';
+    const surroundings = open.context.surroundings;
+    const mode = !surroundings && settings.historyMode === 'budgeted' ? 'budgeted' : 'whole';
     // The budget arrives resolved (5–400 KiB valid, an invalid saved value already substituted
     // and marked by the resolver): no silent clamp here anymore.
-    const budget = settings.budgetKb * 1024, ask = mode + ':' + budget;
+    const budget = settings.budgetKb * 1024, ask = mode + ':' + budget + (surroundings ? ':surroundings' : '');
     if (open.conversation?.ask === ask) return open.conversation.data;
-    const query = new URLSearchParams({ key: open.context.item || open.context.session, ...(open.context.ref ? { ref: open.context.ref } : {}), ...(open.context.whole ? { subject: 'whole' } : {}), historyMode: mode, budgetBytes: String(budget) });
+    const query = new URLSearchParams({ key: open.context.item || open.context.session, ...(open.context.ref ? { ref: open.context.ref } : {}),
+      ...(open.context.whole ? { subject: 'whole' } : {}), ...(surroundings ? { surroundings } : {}), historyMode: mode, budgetBytes: String(budget) });
     const response = await fetch('/api/item-stars/note-context?' + query, { cache: 'no-store', credentials: 'same-origin', signal });
     let data = null;
     try { data = await response.json(); } catch (_) { data = null; }
@@ -733,7 +735,7 @@
   //   id=opc-pane@noteEditorWriterRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one request composer of both writers (✍️ Short and ✍️ Full in the Edit Note window; the reply view's blocks through reply.js blocksRequest): the fixed system prompt (NOTE_WRITER_SYSTEM_PROMPT plus a reply's own addition), then the user parts in reading order: the conversation before the subject · THE SUBJECT (the item, a reply's whole turn, or a session's whole conversation) · what followed it · the existing text (only when there is some) · the task with the block marker; empty parts are left out. words.kind (subjectKind) changes only what it names: 'user' (Dan's own message) adds its kind's one section to the system prompt; 'call' (a tool call) adds its own section, puts the call's INPUT where the conversation before goes and its OUTPUT where what followed goes, around the call's head as THE SUBJECT (callParts; no conversation), and NOTE_WRITER_CALL_REMINDER (exactly one block) after the task; the notes' forms are NOTE_WRITER_KINDS, the reply's words.kinds. A View note (context.view) sends its renders (viewRenders) as THE SUBJECT under NOTE_WRITER_VIEW_PREAMBLE and adds NOTE_WRITER_VIEW_ADDITION to the system prompt, before short mode's. words.mode 'short' adds exactly two texts and nothing else: NOTE_WRITER_SHORT_ADDITION at the end of the system prompt and NOTE_WRITER_SHORT_REMINDER as one last part after the task. An assistant's message (any other kind, or none) in any mode but short is the request byte for byte as both writers sent it before short mode existed (tests/note-writer.test.cjs holds that golden).,
+  //   comment=The one request composer for notes and Reply blocks: fixed system prompt plus caller additions and user parts in reading order. The subject kind supplies its own wording. A call keeps the input and output around the subject and its one-block rule; only a handoff Reply also includes conversation before and after the call. Session notes and View notes have their existing wrappers. Short adds NOTE_WRITER_SHORT_ADDITION and NOTE_WRITER_SHORT_REMINDER; ordinary Full keeps its golden.,
   // ]
   function writerRequest(open, data, existing, words = {}) {
     const values = extra => ({ block_mark: NOTE_WRITER_BLOCK_MARK, ...extra }), parts = [], own = String(existing || '').trim(), short = words.mode === 'short';
@@ -745,15 +747,16 @@
     } else if (view) {
       const title = String(open.context.view.title || '').trim();
       parts.push(fill(NOTE_WRITER_VIEW_PREAMBLE, values({ view_name: title ? ' “' + title + '”' : '', subject: data.item })));
-    } else if (call) {
-      const { head, input, output } = callParts(data.item);
-      if (input.trim()) parts.push(fill(NOTE_WRITER_CALL_INPUT_PREAMBLE, values({ input })));
-      parts.push(fill(kind.item, values({ subject: head })));
-      if (output.trim()) parts.push(fill(NOTE_WRITER_CALL_OUTPUT_PREAMBLE, values({ output })));
     } else {
-      if (data.history?.trim()) parts.push(fill(NOTE_WRITER_CONVERSATION_PREAMBLE, values({ context: data.history })));
-      parts.push(fill(words.item || NOTE_WRITER_ITEM_PREAMBLE, values({ subject: data.item })));
-      if (data.after?.trim()) parts.push(fill(NOTE_WRITER_AFTER_PREAMBLE, values({ after: data.after })));
+      const includeConversation = !call || words.wholeConversation;
+      if (includeConversation && data.history?.trim()) parts.push(fill(NOTE_WRITER_CONVERSATION_PREAMBLE, values({ context: data.history })));
+      if (call) {
+        const { head, input, output } = callParts(data.item);
+        if (input.trim()) parts.push(fill(NOTE_WRITER_CALL_INPUT_PREAMBLE, values({ input })));
+        parts.push(fill(kind.item, values({ subject: head })));
+        if (output.trim()) parts.push(fill(NOTE_WRITER_CALL_OUTPUT_PREAMBLE, values({ output })));
+      } else parts.push(fill(words.item || NOTE_WRITER_ITEM_PREAMBLE, values({ subject: data.item })));
+      if (includeConversation && data.after?.trim()) parts.push(fill(NOTE_WRITER_AFTER_PREAMBLE, values({ after: data.after })));
     }
     if (own) parts.push(fill(NOTE_WRITER_EXISTING_PREAMBLE, values({ existing: own })));
     parts.push(fill(words.task || NOTE_WRITER_TASK, values({ existing_rule: (words.rules || NOTE_WRITER_EXISTING_RULES)[own ? 'given' : 'empty'] })));

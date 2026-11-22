@@ -1580,12 +1580,18 @@
     //   id=opc-pane@currentManager,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The editor's question for its older-Manager banner: the current Manager by Programs' own order (newestManagerRow: both backends, never reconnect's writable-first newestManager), whether it can take a Send, and the names of the Manager the editor targets when it is listed. Read-only; null while the list knows no Manager, or on 📦 History, which has no live list.,
+    //   comment=The editor's read-only lookup for the banner and for Reply: the current Manager is Programs' top row, never reconnect's writable-first alternative. The banner asks about its selected target. Reply asks about the exact replied-in Manager and gets both registry hints without choosing a row or granting Send authority. History has no live list.,
     // ]
-    function currentManager(target) {
+    function currentManager(target, forReply = false) {
       const row=newestManagerRow();if(!row)return null;
       const same=r=>isOpenCode(r)?r.id===target?.sessionId:!!target?.executionId && r.executionId===target.executionId;
       const listed=managerRows().find(same);
+      if(forReply) {
+        const registered=r=>isManagerRow(r) && (isOpenCode(r) || role(r)==='manager' && !!r.targetRef);
+        const here=[listed,state.session].find(r=>registered(r) && same(r));
+        const choice=r=>({session:isOpenCode(r)?'opencode:'+r.id:'claude:'+r.executionId,names:managerNames(r),row:r});
+        return here && registered(row) ? {here:choice(here),current:choice(row)} : null;
+      }
       return {id:isOpenCode(row)?row.id:row.executionId,backend:isOpenCode(row)?'opencode':'claude',names:managerNames(row),
         sendable:isOpenCode(row) || row.source==='host' && (!ended(row) || reconnectable(row)),targetNames:listed?managerNames(listed):null};
     }
@@ -5823,7 +5829,7 @@
           if(starNode){made.starNode=starNode;made.addNote=globalThis.opcItemStars?.noteButton?.(()=>made.star,noteHint,'opc-item-note-add tool-note-add') || null;
             made.reply=replyView()?element('span','↩','tool-reply'):null;
             // ↩ to this call: the bar line's ↩ and its ⋯'s ↩ Reply, one handler.
-            const replyToCall=()=>{if(made.star)replyView()?.open({star:made.star,who:'call',tool:made.name || '',speaker:row.role.textContent,
+            const replyToCall=()=>{if(made.star)replyView()?.open({star:made.star,archived:archived(state.session),who:'call',tool:made.name || '',speaker:row.role.textContent,
               time:made.startMs?made.startMs/1000:row.speakEvent?.time ?? null,title:state.session?.title || '',text:'',excerpt:button.children[1]?.textContent || ''});};
             if(made.reply){made.reply.title='Reply to this tool call: say what you are answering, and the Manager gets it with a summary of this call';made.reply.setAttribute('aria-label','Reply to this tool call');
               made.reply.hidden=true;pressable(made.reply,replyToCall);}
@@ -6032,7 +6038,7 @@
       // The room moves only when this control's own visibility changed (or a re-render replaced it), never on every poll.
       if(row.replyEnd && (was!==end || !row.readRoom?.isConnected))placeReadEnd(row);}
     // The head's ↩ and its twin at the reply's end open the view on the same stamped turn: one path for both.
-    function openRowReply(row){const e=row.speakEvent;if(!row.starData)return;replyView()?.open({star:row.starData,who:e?.kind==='user'?'user':'assistant',speaker:row.role.textContent,time:e?.time,title:state.session?.title || '',text:row.copySource || ''});}
+    function openRowReply(row){const e=row.speakEvent;if(!row.starData)return;replyView()?.open({star:row.starData,archived:archived(state.session),who:e?.kind==='user'?'user':'assistant',speaker:row.role.textContent,time:e?.time,title:state.session?.title || '',text:row.copySource || ''});}
     // A tool bar's ↩ (its line, beside the ☆): shown while the call has a stamped star (its input is final), gold while that call has a reply waiting.
     function paintCallReply(call){if(!call.reply)return;const on=!!call.star?.key;call.reply.hidden=!on;call.reply.dataset.waiting=String(on && !!replyView()?.waiting(call.star.key));}
     let replyWatch=null;

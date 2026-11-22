@@ -1113,7 +1113,7 @@
   // holds the message whole, else reply.js reads it.
   function replyTo(star, entry, text = '') {
     const replies = replyView(), label = entry.label || {}, index = managerIndex(entry), call = entry.kind === 'call';
-    return !!replies?.open({star, who: call ? 'call' : entry.role === 'user' ? 'user' : 'assistant', speaker: index ? 'Manager-Session-' + index : label.title || label.role || '',
+    return !!replies?.open({star, archived: entry.backend === 'history', who: call ? 'call' : entry.role === 'user' ? 'user' : 'assistant', speaker: index ? 'Manager-Session-' + index : label.title || label.role || '',
       time: entry.time ?? null, title: label.title || '', text, excerpt: entry.excerpt || '', ...(call ? {tool: entry.tool || ''} : {})});
   }
   // @beacon[

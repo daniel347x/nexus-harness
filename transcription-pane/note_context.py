@@ -18,7 +18,8 @@ Sizes are cut here, server-side, so a phone never downloads a huge tool output t
   splitting a character. A star that kept only a preview (or a part) sends what it kept and says so.
 
 A reply (``whole``) asks for the very turn it answers, so a message comes whole, however long, beside the same history
-and what followed; it never counts against the budget, which only shapes the conversation around it.
+and what followed; it never counts against the budget, which only shapes the conversation around it. A Reply to the current
+Manager can also request the whole surroundings: the source conversation's before and after prose, without the nearby-turn cut.
 """
 from __future__ import annotations
 
@@ -193,14 +194,18 @@ def before(read_page, backend, address, first, mode, budget):
 
 
 def after(read_page, backend, address, last, budget):
-    """A little of what followed the item, oldest first, within ``budget`` bytes: (text, turns)."""
+    """What followed the item, oldest first: (text, turns). ``None`` reads the whole tail."""
     blocks, used = [], 0
-    for row in _rows(read_page, backend, address, last + 1, limit=AFTER_ROWS):
+    for row in _rows(read_page, backend, address, last + 1, limit=None if budget is None else AFTER_ROWS):
         prose = _prose(row)
         if prose is None:
             continue
         label, text = prose
-        block, separator = label + '\n' + text, len(HISTORY_SEPARATOR.encode('utf-8')) if blocks else 0
+        block = label + '\n' + text
+        if budget is None:
+            blocks.append(block)
+            continue
+        separator = len(HISTORY_SEPARATOR.encode('utf-8')) if blocks else 0
         room = budget - used - separator
         if len(block.encode('utf-8')) > room:
             keep = room - len((label + '\n…').encode('utf-8'))
@@ -216,9 +221,9 @@ def after(read_page, backend, address, last, budget):
 #   id=opc-pane@note_context,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Builds a starred item's note context: the item from its saved copy (item_text, cut head and tail, or whole for a reply), then its own conversation from the first reader candidate (live, then History) that holds its key (find delegates the span to item_reader). History before it follows Refine's choice; what followed is 20% of the budget, at most 10 KiB. A reader that fails or lacks the key leaves the item alone, with unavailable saying why. completeness is passed through when the capture recorded it.,
+#   comment=Builds an item's note or Reply context from its body and its own conversation (live then History, with item_reader locating the span). The usual history follows Refine's choice and the later prose has its 20% share up to 10 KiB. A whole-conversation Reply reads every prose turn before and after the exact subject with the same reader. Unavailable and item completeness stay explicit.,
 # ]
-def build(key, entry, body, candidates, read_page, mode, budget, whole=False):
+def build(key, entry, body, candidates, read_page, mode, budget, whole=False, *, whole_conversation=False):
     """The note-context reply's fields for one starred item; ``candidates`` are (backend, address) readers to try."""
     item, cut = item_text(entry, body, whole)
     reply = {'kind': 'call' if (body or {}).get('kind') == 'call' else 'message', 'item': item,
@@ -234,7 +239,8 @@ def build(key, entry, body, candidates, read_page, mode, budget, whole=False):
                 reasons.append(backend + ': the item is not in it')
                 continue
             text, boundaries, users = before(read_page, backend, address, span[0], mode, int(budget * BEFORE_SHARE))
-            following, turns = after(read_page, backend, address, span[1], min(int(budget * AFTER_SHARE), AFTER_LIMIT))
+            following, turns = after(read_page, backend, address, span[1],
+                                     None if whole_conversation else min(int(budget * AFTER_SHARE), AFTER_LIMIT))
         except ReaderError as error:
             reasons.append(backend + ': ' + str(error))
             continue

@@ -3237,6 +3237,16 @@ The phone's box has the same **⌨ Keyboard at the end** as the main draft and t
 phases: while the keyboard is down, at its lower right, a tap puts the caret and inner scroll at the very end and focuses
 inside the trusted lift (even if iOS sends no click), without blurring. A focus alone never hides it.
 
+**Reply from an older Manager to the current one (desktop and `/m`).** An older registered Manager's Reply shows a
+non-blocking warning, using the same older-Manager rule as the amber banner. **Target older Manager** starts on: the Reply
+goes to the Manager whose turn you opened. Switch it **off** to address the current Manager at the top of Programs, even
+when the main box is still talking to the older one. The displayed destination belongs to this Reply; the main box keeps
+its Manager and draft. There is no Manager picker. Switch off **before writing blocks** for a handoff: the same writer reads
+the whole source conversation's prose before and after the turn and gives each chosen topic a full summary, then drafts
+your words as usual. Short stays concise; a tool call stays one block. Already written pills are not rewritten. History
+copies and other Replies do not get the older-Manager switch. Activate with the guarded pane restart, then reload the
+desktop page and `/m`.
+
 1. **Phase 1, his instruction:** an empty box. Refine, After ---, selection and Undo are the **standard Refine** (`opcRefineCore.passage`,
    `buildRequest` with this browser's saved parts and the standard draft wrappers), with `replyContext`'s THE TURN, CHAT AFTER and REPLY MODE
     (an instruction to the block writer, which may also say what he wants to ask; Refine keeps those words). **RA&B** opens four choices:
@@ -3347,10 +3357,11 @@ then the same ordinary Send sends it once when the existing receipt owner sees t
 Typing in another main draft, a second Reply chain, or viewing another conversation read-only does not stop it. Editing or deleting that waiting draft,
 or changing its Send target after handoff, keeps the ordinary changed-draft/target behavior; nothing is sent twice. The wait is page memory only:
 a reload leaves the staged draft for manual Send, never an automatic re-POST. Manual Reply Send and the main box's RA&S keep their existing stops.
-**A chain's Send is bound when it starts** (2026-11-18, *Bound to where it started* above): RA&B → Send and phase-3 RA&S send to the
-Manager selected at their tap (`captureOrigin`: `host.target` for the section's wording, `host.origin` for the ordinary Send),
-whatever Manager is selected before the blocks land; a manual Send goes to the one selected at that tap, as ever. Opening a
-conversation read-only changes neither. The sent pills vanish
+**A chain's Send is bound when it starts** (*Bound to where it started* above): RA&B → Send and phase 3 RA&S capture the
+Reply's explicit destination if it has one, else the Manager selected at their tap. A manual Send captures at the Send tap.
+Changing the main box's Manager or browsing read-only does not redirect a bound Send. Changing the Reply's own choice
+before transport stops that attempt with the words kept. Both hosts pass the captured authority through the same Send.
+The staged pills vanish
 at once; a refused Send leaves the whole message on its own draft chip with the reason in the page's status, the chip carrying its `!` where
 the page's Send marks one (not every early return does: no selected or ready Manager, an earlier Send still unresolved and the like leave a
 plain chip); if nothing could be staged every pill stays and it says why. A pill still refining also says why on the ↩ chip and the note with Open when the view is closed. **RA&S** opens the main box's two choices:

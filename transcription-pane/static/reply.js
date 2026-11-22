@@ -37,8 +37,9 @@
   // closing the view never stops it: its blocks land in the stored reply (writeBlocks, land).
   const writers = new Map();
   // origins: where a chain that ends in its own Send was started (its key → { target, origin }), page memory only: the Manager
-  // selected when → Send or RA&S was pressed (host.target / host.origin), so that Send goes there whatever is selected later.
+  // chosen when → Send or RA&S was pressed, so that Send goes there whatever is selected later.
   const origins = new Map();
+  const submitting = new WeakSet();  // one handoff while a captured Manager's authority is being read
   const seen = new Map(), carets = new WeakMap();  // seen: the exact entry this page last read or wrote; carets: each target's selection, page memory only
   // What this page last took in from each other owner, per key: an unchanged other-owner version is not re-merged
   // over this page's newer words. Without it, a version both tabs have long moved past keeps looking new.
@@ -322,6 +323,8 @@
       if (theirs[field] && !r[field] && !base?.[field]) r[field] = theirs[field];
       else if (!theirs[field] && r[field] && base?.[field]) r[field] = null;
     }
+    if (r.destination?.revision === base?.destination?.revision) r.destination = theirs.destination;
+    else if (r.destination?.revision !== theirs.destination?.revision) change.ours = true;
     r.pills = pills; r.ref ||= theirs.ref;
     if (r.active && !pills.some(p => p.id === r.active)) r.active = pills[0]?.id || null;
     return change;
@@ -448,17 +451,22 @@
   }
 
   // ---- the turn's context: note-editor.js's reader, one per turn while the page lives (a turn never changes).
-  function contextOf(r) {
-    let open = contexts.get(r.key);
-    if (!open) contexts.set(r.key, open = { context: { item: r.key, ref: null, whole: true }, conversation: null });
+  function contextOf(r, wholeConversation = false) {
+    const key = wholeConversation ? r.key + '\0whole' : r.key;
+    let open = contexts.get(key);
+    if (!open) contexts.set(key, open = { context: { item: r.key, ref: null, whole: true,
+      ...(wholeConversation ? { surroundings: 'whole' } : {}) }, conversation: null });
     open.context.ref = r.ref;
     return open;
   }
-  async function readTurn(r, settings, signal) {
+  async function readTurn(r, settings, signal, wholeConversation = false) {
+    const context = contextOf(r, wholeConversation);
     let data = null, why = '';
-    try { data = await engine().noteConversation(contextOf(r), settings, signal); }
+    try { data = await engine().noteConversation(context, settings, signal); }
     catch (e) { if (signal.aborted) throw e; why = e.message || 'unknown error'; }
     if (signal.aborted) throw Object.assign(new Error('cancelled'), { userCanceled: true });
+    if (wholeConversation && (!data || data.unavailable)) throw new Error('the whole source conversation could not be read' +
+      (why || data?.unavailable ? ': ' + (why || data.unavailable) : ''));
     // What could not come is said where he reads it, never cropped silently. The server owns the span;
     // this only repeats its completeness: oversize, partial with the reader's reason, or a preview.
     const part = data?.availability === 'oversize' ? ' · only part of this turn could be read: it is over the reader’s limit'
@@ -467,7 +475,7 @@
     // kind: what the turn is (subjectKind: a tool call, Dan's own message or an assistant's), by the row when nothing was read.
     return { history: data?.history || '', historyBoundaries: data?.historyBoundaries, after: data?.after || '', item: data?.item || texts.get(r.key) || '', why,
       kind: engine().subjectKind(data, r.turn.who === 'call' || r.turn.who === 'user' ? r.turn.who : 'assistant'),
-      said: engine().contextSaid(contextOf(r), data) + (why ? ' · ' + why : '') + part };
+      said: engine().contextSaid(context, data) + (why ? ' · ' + why : '') + part };
   }
 
   // ---- what is said: the status line while this reply is on screen; a failure with the view closed, the host's status
@@ -555,15 +563,23 @@
   // The blocks' request: the note writer's one composer in the reply's words, the whole turn as the subject, his instruction as the
   // existing text, short or full (mode; full is the reply's request as it always was), for the turn's kind (Dan's own message, or a
   // tool call: REPLY_WRITER_KINDS; an assistant's reply, or none, as always).
-  const blocksRequest = (key, turn, asked, mode, kind) => engine().writerRequest({ context: { item: key } }, turn, asked,
-    { addition: REPLY_WRITER_SYSTEM_ADDITION, item: REPLY_WRITER_ITEM_PREAMBLE, task: REPLY_WRITER_TASK, rules: REPLY_WRITER_RULES, mode, kind, kinds: REPLY_WRITER_KINDS });
+  function blocksRequest(key, turn, asked, mode, kind, wholeConversation = false) {
+    const request = engine().writerRequest({ context: { item: key } }, turn, asked,
+      { addition: REPLY_WRITER_SYSTEM_ADDITION, item: REPLY_WRITER_ITEM_PREAMBLE, task: REPLY_WRITER_TASK,
+        rules: REPLY_WRITER_RULES, mode, kind, kinds: REPLY_WRITER_KINDS, wholeConversation });
+    if (wholeConversation) request.system += '\n\nThis reply goes to a different Manager session that has not seen the source conversation. ' +
+      'Give each block a full, self-contained summary of its topic from the entire source conversation, before and after the replied-to turn, not just the nearby turns. ' +
+      'Use relevant facts in the <after> section too; it contains the later conversation in this mode. Attribute the old Manager’s words to the source, not to the recipient. ' +
+      'Keep Short concise without omitting relevant facts, use the conversation around a tool call as context for its one block, and then draft Dan’s words as usual.';
+    return request;
+  }
   // @beacon[
   //   id=opc-pane@replyWriteBlocks,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phase 2's one block writer: short (✍️ Short and desktop Send shortcuts) or full (✍️ Full); RA&B calls this same writer in its chosen mode after Refine, through=true for its → Send choices. blocksRequest uses note-editor writerRequest with REPLY_WRITER_* and only adds NOTE_WRITER_SHORT_* for short; Full's golden stays byte-identical. Reads the turn's own conversation and whole subject plus his complete instruction, asking for topic headings and drafts where his intent is clear. Dan's own message adds its follow-up wording; a tool call uses input and output without conversation and joins any returned blocks into one. parseBlocks then splitDraft keep drafts out of quotes. Started from the instruction (blank allowed, another round through ＋ too), hold opens the existing holding box before any await; RA&B's existing hold and lifecycle stay untouched. The call is the reply's, never the view's (writers): closing the view does not stop it, a reopened view shows its stub and Stop Claude, and its blocks land in the stored reply whether a view is open or not (land). An unsuccessful direct write pours only its own hold back into the instruction and says so (away: over the page and on the ↩ chip when no view shows it).,
+  //   comment=The one Short or Full block writer for both direct buttons and RA&B. The handoff choice reads the whole source conversation and adds one instruction for full topic summaries with Dan's words as usual. Ordinary requests keep their bytes and tool calls keep one block. The holding box opens before a read and stays owned by this write even if the view closes; land and failure recovery still own the blocks and held words.,
   // ]
-  async function writeBlocks(r, mode = 'short', through = false) {
+  async function writeBlocks(r, mode = 'short', through = false, wholeConversation = replyDestination(r).toCurrent) {
     const already = writers.get(r.key);
     if (already) { already.controller.abort(); return 'cancelled'; }
     const fromInstruction = view?.reply === r && r.instruction === shownTarget(r);
@@ -576,18 +592,19 @@
     if (fromInstruction) hold(r, true); else { save(r); paint(); }
     const startedHold = fromInstruction ? r.holding : null;
     let written = false;
-    // A tool call is one block, written from its input and output alone (the status line says so); anything else as ever.
+    // A tool call is one block; only a handoff adds its conversation to the input and output.
     const what = () => mode + (r.turn.who === 'call' ? ' block' : ' blocks'), then = through ? ' Then it sends them, if every block has a draft of your words.' : '';
     try {
       say(r, 'Claude is writing ' + (r.turn.who === 'call' ? 'a ' + what() + ' (' + label + ')… reading the call' : what() + ' (' + label + ')… reading the turn’s conversation'));
-      const turn = await readTurn(r, E.refineSettings(), signal);
+      const turn = await readTurn(r, E.refineSettings(), signal, wholeConversation);
       if (!turn.item.trim()) { away(r, 'Claude can’t write the blocks: the turn could not be read' + (turn.why ? ' (' + turn.why + ')' : '') + '. Nothing was sent; your words are kept.', true); return 'refused'; }
-      const asked = r.instruction.text, call = turn.kind === 'call', request = blocksRequest(r.key, turn, asked, mode, turn.kind);
+      const asked = r.instruction.text, call = turn.kind === 'call', request = blocksRequest(r.key, turn, asked, mode, turn.kind, wholeConversation);
       lastWrite = request;  // for checks: exactly what went
-      say(r, 'Claude is writing ' + (call ? 'a ' + mode + ' block (' + label + ') ' + E.callSaid(turn) : mode + ' blocks (' + label + ') ' + turn.said) + ', ' +
+      say(r, 'Claude is writing ' + (call ? 'a ' + what() : what()) + ' (' + label + ') ' + (call && !wholeConversation ? E.callSaid(turn) : turn.said) + ', ' +
         E.sizeSaid(E.utf8Size(request.system) + E.utf8Size(request.user)) + ' in all… it usually takes under a minute.' + then);
       const body = JSON.stringify({ schemaVersion: 1, system: request.system, user: request.user, model: settings.model, effort: settings.thinking });
-      if (E.utf8Size(body) > WRITER_LIMIT) throw new Error('the turn and its conversation come to ' + E.sizeSaid(E.utf8Size(body)) + ', over the 8 MiB one call can take; choose Budgeted history in the Refine settings');
+      if (E.utf8Size(body) > WRITER_LIMIT) throw new Error('the turn and its conversation come to ' + E.sizeSaid(E.utf8Size(body)) + ', over the 8 MiB one call can take' +
+        (wholeConversation ? '' : '; choose Budgeted history in the Refine settings'));
       const response = await fetch('/api/note-writer', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal, headers: { 'Content-Type': 'application/json' }, body });
       let reply = null;
       try { reply = await response.json(); } catch (_) { reply = null; }
@@ -615,7 +632,7 @@
   //   id=opc-pane@replyLand,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Claude's blocks into the reply, whether a view shows it or not (writeBlocks): one block becomes a pill (a tool call is always one); several wait on the checkbox sheet as r.sheet, stored, so a view closed meanwhile, a reload or another tab finds them waiting exactly as they came (show draws the sheet again). RA&B → Send (through) skips the sheet, every block a pill, and sends them at once through the ordinary Send (send with exactly those pills, the drafts accepted as written, clean as RA&S treats them) when every block has a draft of his words and he said nothing into the holding box meanwhile; otherwise it stops at the pills, the box on the first block without a draft or his words waiting for their block, and says why (away: status line, or the ↩ chip and a note over the page when closed). A refused Send keeps the accepted pills ticked for one tap.,
+  //   comment=Claude's blocks land in Reply even after the view closes. One becomes a pill; several wait on the stored checkbox sheet. RA&B → Send can stage every drafted block at once through ordinary Send using the captured Reply choice. Missing drafts or words still in the holding box stop at the pills and say why; a failed handoff keeps them ready.,
   // ]
   function land(r, blocks, asked, mode, through, seconds) {
     settle(r);
@@ -706,17 +723,35 @@
 
   // ---- Send: the section each pill becomes, and one ordinary draft for them all.
   const quoted = text => String(text).trim().split('\n').map(line => line.trim() ? '> ' + line : '>').join('\n');
-  // The Manager selected now, as a chain's own Send will need it: its name and session for the section, and the host's opaque
-  // origin (a frozen target) that binds the page's ordinary Send to it. null fields where the page has none.
-  function captureOrigin() {
+  // @beacon[
+  //   id=opc-pane@replyDestination,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The one Reply destination choice: judge the replied-in registered Manager against the banner's Programs-top Manager. Only an older source gets a switch; on keeps the source, off uses the top row, not the composer. History and other Replies keep their ordinary route. An explicit current choice never falls back to an older composer target if the list disappears.,
+  // ]
+  function replyDestination(r) {
     const host = config.host;
-    try { return { target: host?.target?.() || null, origin: host?.origin?.() || null }; } catch (_) { return { target: null, origin: null }; }
+    const pair = r.turn.archived ? null : host?.managerPair?.(r.turn.session);
+    const verdict = pair && globalThis.opcOlderManager?.judge(globalThis.opcManagerOrder, pair.here.names, pair.current.names);
+    const toCurrent = !r.turn.archived && r.destination?.toCurrent === true;
+    if (!verdict) return { toCurrent, target: toCurrent ? null : host?.target?.() || null };
+    const picked = toCurrent ? pair.current : pair.here;
+    return { verdict, toCurrent, row: picked.row, target: { session: picked.session, name: 'Manager-Session-' + (toCurrent ? verdict.current : verdict.here) } };
+  }
+  // Freeze the displayed destination at the tap. The host issues the same authority read it uses for ordinary Send.
+  function captureOrigin(r, automatic = false) {
+    const host = config.host, choice = replyDestination(r);
+    if (!choice.row) return { ...choice, origin: automatic ? host?.origin?.() || null : null };
+    const revision = r.destination?.revision, archived = r.turn.archived;
+    const replyCurrent = () => r.destination?.revision === revision && r.turn.archived === archived;
+    const ready = host.managerOrigin(choice.row).then(origin => ({ origin }), error => ({ error }));
+    return { ...choice, replyCurrent, ready };
   }
   // @beacon[
   //   id=opc-pane@replySection,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One pill as the Manager reads it: a universal header saying this replies to an earlier message (a tool call: an earlier tool call) and not the latest one, naming the turn (whose, when, in this conversation or which other one, how it began, its permanent item key; Dan's own message is one he follows up on, a tool call is named with its tool), the block quoted as the summary of what is being replied to (for Dan's own message, what he is following up on), its ### heading line inside the quote (a heading in a blockquote renders on both conversation views and reads plainly raw; a block with none is quoted as it stands), then a User says heading with his words. Sections are joined by --- lines into one message. The selected Manager decides this conversation or another (host.target's session against the turn's own).,
+  //   comment=One pill as the Manager reads it: a header names the earlier turn, speaker, conversation and permanent item key, then quotes the topic summary above Dan's words. A tool call is named with its tool and Dan's own turn is a follow-up. The actual captured destination, not the composer, decides whether the source is this conversation or another one.,
   // ]
   function section(r, pill, target) {
     const t = r.turn, own = !!target?.session && t.session === target.session, when = clock(t.time), call = t.who === 'call', mine = t.who === 'user';
@@ -732,39 +767,57 @@
   //   id=opc-pane@replySend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Send: ticked pills with words (goes counts a writer draft only once shown), or exactly the pills a Reply automatic chain hands it (only), as one ordinary staged draft through host.send. The automatic flag lets ordinary Send wait for a Send in flight or an earlier same-conversation receipt instead of refusing; manual Reply Send and the main box's RA&S are unchanged. An automatic chain passes its bound origin (captureOrigin at its tap): the section names that Manager and host.send sends there, whatever is selected now. Another tab's changes come first (vanished keeps words and stops this tap). Pills leave at staging as before; a later refusal keeps the staged draft and the page's reason. Every Reply refusal including a pill still refining uses away so its reason is visible with the view closed. Other pills stay; with no words left the view closes. No consumed staged-id contract here (U34).,
+  //   comment=Assemble all ticked pills, or just the pills an automatic chain chose, into one ordinary staged draft. An older-Manager Reply uses its own captured destination and waits for the host's ordinary authority; a moved choice or changed pills keep the words. Other Replies keep their existing routing. The host stages once and uses its ordinary Send and receipts, keeping any stopped draft on its chip. Pills not chosen stay in Reply.,
   // ]
-  function send(r, only = null, bound = null) {
+  async function send(r, only = null, bound = null) {
+    if (submitting.has(r)) return 'pending';
     settle(r);
     if (vanished(r)) { away(r, 'Another tab sent, emptied or cleaned up this reply, so this Send stopped. Your words are kept: Send again if you mean it.'); return 'refused'; }
-    const here = view?.reply === r, chosen = only || r.pills.filter(goes), host = config.host;
+    const chosen = only || r.pills.filter(goes), host = config.host;
     if (!chosen.length) { away(r, 'Nothing to send yet: tap a pill and say what you want about it.'); return 'refused'; }
     if (chosen.some(p => jobs.has(p.id))) { away(r, 'A pill is still refining: Send once it is done (or Cancel it). Nothing was sent.'); return 'refused'; }
-    // An automatic chain's Send goes to the Manager selected when it was started (bound); a tap on Send, to the one selected now.
-    const target = bound?.target || host?.target?.();
-    if (!target) { away(r, 'Choose a Manager first; nothing was sent and your words are kept.', true); return 'refused'; }
-    const kept = chosen.flatMap(pill => pill.alt && typeof pill.alt.text === 'string' && pill.alt.text ? [pill.alt.text] : []);
-    try { host.send(chosen.map(p => section(r, p, target)).join('\n\n---\n\n'), {automatic: !!only, ...(bound?.origin ? {origin: bound.origin} : {}), originals: kept }); }
+    const { target, ready, toCurrent, replyCurrent, origin } = bound || captureOrigin(r);
+    if (!target) { away(r, (toCurrent ? 'The current Manager is not listed' : 'Choose a Manager first') + '; nothing was sent and your words are kept.', true); return 'refused'; }
+    const assemble = () => chosen.map(p => section(r, p, target)).join(BREAK), text = assemble();
+    try {
+      let destination = origin;
+      if (ready) {
+        submitting.add(r);
+        const result = await ready;
+        settle(r);
+        if (vanished(r) || !replyCurrent() || chosen.some(p => !r.pills.includes(p) || !goes(p) || jobs.has(p.id)) || assemble() !== text)
+          throw new Error('the reply or its destination changed');
+        if (result.error) throw result.error;
+        destination = result.origin;
+        if (!destination) throw new Error('the Manager’s target could not be read');
+      }
+      const kept = chosen.flatMap(pill => pill.alt && typeof pill.alt.text === 'string' && pill.alt.text ? [pill.alt.text] : []);
+      const id = host.send(text, { automatic: !!only, ...(destination ? { origin: destination } : {}), originals: kept, ...(replyCurrent ? { replyCurrent } : {}) });
+      if (ready && !id) throw new Error('the assembled reply was not staged');
+    }
     catch (e) { away(r, 'Not sent: ' + (e.message || 'unknown error') + ' · your words are kept here.', true); return 'failed'; }
+    finally { submitting.delete(r); }
+    const here = view?.reply === r;
     r.pills = r.pills.filter(p => !chosen.includes(p));
     if (r.active && !r.pills.some(p => p.id === r.active)) r.active = r.pills[0]?.id || null;
     if (!hasWork(r)) { if (here) view.box.value = ''; save(r); if (here) close(); return 'sent'; }
-    put(r); say(r, 'Sent ' + chosen.length + ' to ' + (target.name || 'the Manager') + (r.pills.length ? '. The other pills wait here; ✕ keeps them.' : '. Your instruction stays here.'));
+    put(r); say(r, (ready ? 'Staged ' + chosen.length + ' for ' : 'Sent ' + chosen.length + ' to ') + (target.name || 'the Manager') +
+      (r.pills.length ? '. The other pills wait here; ✕ keeps them.' : '. Your instruction stays here.'));
     return 'sent';
   }
   // @beacon[
   //   id=opc-pane@replyRefineAndSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=RA&S's two-choice menu applies Refine or After --- to every ticked pill not yet refined as it stands in parallel: a selection narrows only the pill in the box and each other pill uses the chosen rule without a selection. A draft of Claude's arrives already clean. Then Send of exactly the pills the choice chose by identity each still as the chain left it, to the Manager selected at the tap (captureOrigin). Switching typing and background work stay free; words typed into another pill stay for later and any stop sends nothing.,
+  //   comment=RA&S applies the chosen passage rule to every ticked unrefined pill in parallel, with a selection only for the pill on screen. It sends those exact pills to the Reply destination captured at the tap. A stopped or edited pill sends nothing, and words typed into another pill stay for later.,
   // ]
   async function refineAndSend(r, mode = 'break') {
     if (view.chain) { for (const job of view.chain) jobs.get(job)?.controller.abort(); return 'cancelled'; }
     settle(r);
     const chosen = r.pills.filter(goes);
     if (!chosen.length) { say(r, 'Nothing to send yet: tap a pill and say what you want about it.'); return 'refused'; }
-    // Bound now, to the Manager selected at this tap, whatever Dan selects while the pills refine.
-    const todo = chosen.filter(p => p.text !== p.refined), open = view, release = engine().holdAwake(), bound = captureOrigin();
+    // Bound now, to this Reply's choice at the tap, whatever Dan selects in the composer later.
+    const todo = chosen.filter(p => p.text !== p.refined), open = view, release = engine().holdAwake(), bound = captureOrigin(r, true);
     open.chain = todo.map(p => p.id);
     try {
       const outcomes = await Promise.all(todo.map(p => refine(r, p, mode)));
@@ -818,17 +871,17 @@
   //   id=opc-pane@replyRefineAndBlocks,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=RA&B's four menu choices refine the instruction with the standard whole or break passage rule (a selection wins), then call the existing writeBlocks in the chosen short or full mode only after Refine applied; each choice's → Send (through) binds its Send to the Manager selected at the tap (origins, captureOrigin) and goes on through Phase 3: land sends the blocks at once when every one has a draft of his words and he said nothing meanwhile, else stops at the pills saying why. Once its Refine has started the box is the holding box (hold), so dictation meanwhile cannot touch the instruction and stop the chain. Closing the view stops nothing: the Refine lands, the writer starts and its blocks land in the stored reply. Anything but blocks arriving (a stop, failure, or another tab's edit parking the result) pours those words back into the instruction after a --- line and says so. The stub's Cancel acts at once with no menu. No prompt or shortcut default changes.,
+  //   comment=RA&B captures the Reply choice at activation, runs the ordinary whole or break Refine, then uses the same Short or Full writer with that choice. With → Send, land can send the complete set of drafted blocks to the captured destination. The view may close without stopping the chain. Any stopped writer or Refine returns the held words to the instruction as before.,
   // ]
   async function refineAndBlocks(r, passage = 'break', mode = 'short', through = false) {
     if (jobs.has('i:' + r.key)) { jobs.get('i:' + r.key).controller.abort(); return 'cancelled'; }
-    // → Send: its Send is bound now, to the Manager selected at this tap (origins), whatever Dan selects while it runs.
-    if (through) origins.set(r.key, captureOrigin()); else origins.delete(r.key);
+    const choice = through ? captureOrigin(r, true) : replyDestination(r);
+    if (through) origins.set(r.key, choice); else origins.delete(r.key);
     const refining = refine(r, r.instruction, passage);
     if (jobs.has('i:' + r.key)) hold(r, false, through);  // its Refine has started (refine said why if not): the box now holds what he says about a block
     let outcome = 'stopped';
     try {
-      if (await refining === 'applied') outcome = await writeBlocks(r, mode, through);
+      if (await refining === 'applied') outcome = await writeBlocks(r, mode, through, choice.toCurrent);
       return outcome;
     } finally {
       // Several blocks wait on the sheet, still with the holding box; nothing else that ends here can take his words.
@@ -995,6 +1048,18 @@
     core.thinkingWarning(writer, view.go, view.full);
   }
   globalThis.opcRefineCore?.watchThinkingWarning(paintThinkingWarning);
+  function paintDestination() {
+    if (!view) return null;
+    const choice = replyDestination(view.reply), { verdict, toCurrent, target } = choice;
+    view.destination.hidden = !verdict && !toCurrent;
+    view.destinationSwitch.setAttribute('aria-checked', String(!toCurrent));
+    const label = 'Target older Manager: ' + (toCurrent ? 'off' : 'on');
+    const warning = verdict ? 'This is an older Manager session. Do you still want to target it?' : 'The current Manager is not listed.';
+    const name = target ? 'Send to ' + target.name + (toCurrent ? ' (current)' : ' (older)') : '';
+    for (const [element, text] of [[view.destinationSwitch, label], [view.destinationText, warning], [view.destinationName, name]])
+      if (element.textContent !== text) element.textContent = text;
+    return target;
+  }
   function paint() {
     if (!view) return;
     const r = view.reply, target = shownTarget(r), holding = target === r.holding, pill = target === r.instruction || holding ? null : target, job = jobs.get(targetId(r, target)), writing = writers.has(r.key), sheet = !!view.picker;
@@ -1040,7 +1105,8 @@
     // In the instruction's step the go button is ✍️ Short and ✍️ Full stands beside it; while either writes the go button is Stop Claude and
     // ✍️ Full gives way, so the phone's row is no wider than it ever was then (the status line names the mode).
     view.go.textContent = sends ? 'Send' + (count ? ' · ' + count : '') : (writing ? 'Stop Claude' : '✍️ Short');
-    view.go.title = sends ? tips.go(config.host?.target?.()?.name || 'the Manager') : (writing ? TIPS.stop : tips.go());
+    const destination = paintDestination();
+    view.go.title = sends ? tips.go(destination?.name || 'the Manager') : (writing ? TIPS.stop : tips.go());
     view.go.disabled = holding || sheet || (sends ? !count : !!job);
     view.full.hidden = sends || writing; view.full.title = TIPS.instruction.full; view.full.disabled = holding || sheet || !!job;
     view.more.disabled = !pill || writing || sheet;
@@ -1054,15 +1120,16 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens one turn's reply from its stamped star key/ref without starring it: assistant user or call with its tool name; existing pills else an empty instruction. show keeps one textarea through all three phases with the real message beside it on desktop or above it on the phone. The phone uses note-editor textEntry's shared ⌨ at the box's lower right only while the keyboard is down with trusted-lift end-caret focus; desktop keeps its textarea. RA&B opens four Refine/After --- by Short/Full choices, each row ending in its → Send (the same chain, then Send when every block has a draft; its tap closes the view at once once the Refine has started, the chain carrying on as after ✕), and then shows the shared holding box under the instruction's one-line stub (hold); direct ✍️ Short or Full opens it at the writer's start, blank allowed. Phase 3 RA&S keeps its two choices for all ticked unrefined pills. Running Cancel acts without a menu. Reopened while its chain still runs, the stub and its control are back; blocks that came meanwhile wait on their stored sheet, and what the chain said is said on the status line (away keeps it with the reply; no note over the page). A holding box no chain on this page runs (a reload) pours back into the instruction, said, unless its blocks already wait on the sheet or as pills for his tap. Focus is inside the opening tap. Escape closes help, picker (cancelPicker) or menu before the view keeping words; desktop returns the main box its unchanged draft/caret. Send shortcuts belong to this view and keep starting Short, waiting while the holding box is up; Alt+R is its Refine.,
+  //   comment=Opens one Reply from the turn's stamped key and ref without starring it, with History provenance separate from Send authority. The one view keeps the source message, existing instruction and pills, and shows the older-Manager choice when applicable. The shared textarea, focus, shortcuts, holding box, block sheet and background chain behavior stay in place on desktop and phone.,
   // ]
-  function open({ star, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
+  function open({ star, archived, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
     load(); sync();
     const session = star.key.slice(5, star.key.lastIndexOf('@'));
     let r = replies.get(star.key);
     if (!r) r = { schemaVersion: 1, key: star.key, ref: star.ref || null, turn: { who, speaker, time, title, session, excerpt: String(text || excerpt).replace(/\s+/g, ' ').trim().slice(0, EXCERPT),
       ...(who === 'call' && typeof tool === 'string' && tool ? { tool } : {}) }, instruction: blank(), pills: [], active: null, at: Date.now() };
+    if (typeof archived === 'boolean') r.turn.archived = archived;
     if (star.ref) r.ref = star.ref;
     if (typeof text === 'string' && text) texts.set(star.key, text);
     return show(r);
@@ -1078,6 +1145,17 @@
     const button = (label, cls, tip) => { const b = el('button', 'opc-note-button ' + cls, label); b.type = 'button'; b.title = tip || ''; b.addEventListener('pointerdown', keep); return b; };
     const shut = button('✕', 'opc-reply-close', 'Close: your words and pills stay on this device for a day or so');
     top.append(el('h2', 'opc-note-title', '↩ Replying to ' + turnName(r))); if (config.sheet) top.append(helpButton()); top.append(shut);
+    const destination = el('div', 'opc-reply-destination'), destinationText = el('div', 'opc-reply-destination-text');
+    const destinationName = el('strong', 'opc-reply-destination-name'), destinationSwitch = button('', 'opc-reply-destination-switch',
+      'Off sends this Reply to the current Manager at the top of Programs and uses whole conversation context for new blocks. On sends it to the older Manager.');
+    destinationSwitch.setAttribute('role', 'switch');
+    destinationSwitch.setAttribute('aria-label', 'Target older Manager');
+    destinationName.setAttribute('aria-live', 'polite');
+    destination.append(destinationText, destinationSwitch, destinationName);
+    destinationSwitch.addEventListener('click', () => {
+      r.destination = { toCurrent: !r.destination?.toCurrent, revision: Date.now() + '-' + Math.random() };
+      save(r); paint();
+    });
     const box = el('textarea', 'opc-note-text'); box.spellcheck = true; box.setAttribute('autocapitalize', 'sentences'); box.setAttribute('aria-label', 'Your words');
     const message = engine().messageView({ key: r.key, ref: r.ref, text: texts.get(r.key), excerpt: r.turn.excerpt, box, sheet: config.sheet, onText: text => texts.set(r.key, text) });
     const pills = el('div', 'dr-row opc-reply-pills'), more = el('button', 'dr-add', '＋'); more.type = 'button'; more.title = 'More blocks from this turn: back to the instruction box'; pills.append(more);
@@ -1121,9 +1199,11 @@
     holdStop.addEventListener('click', () => { const job = jobs.get('i:' + r.key); if (job) job.controller.abort(); else writers.get(r.key)?.controller.abort(); });
     const strip = config.sheet ? el('div', 'opc-reply-strip') : null;
     const entry = engine().textEntry(box, config.sheet);
-    if (strip) { strip.append(pills, card); panel.append(top, strip, message.node, hold, entry.node, status, actions); } else { work.append(top, pills, card, hold, entry.node, status, actions); panel.append(message.node, work); }
+    if (strip) { strip.append(pills, card); panel.append(top, destination, strip, message.node, hold, entry.node, status, actions); }
+    else { work.append(top, destination, pills, card, hold, entry.node, status, actions); panel.append(message.node, work); }
     layer.append(panel);
     view = { reply: r, layer, panel, work, box, entry, status, message, strip, pills, more, card, summary, tick, tickRow, drop, shut, refine: refineButton, after: afterButton, undo: undoButton, chainButton, full, go, actions, hold, holdText, holdState, holdStop,
+      destination, destinationText, destinationName, destinationSwitch,
       shown: null, selection: null, picker: null, chain: null, help: null,
       menu(show) {
         rasMenu.hidden = !show; chainButton.setAttribute('aria-expanded', String(!!show)); rasMenu.style.transform = '';
@@ -1220,6 +1300,7 @@
   globalThis.document?.addEventListener?.('visibilitychange', () => { if (loaded && !document.hidden) { sync(); collect(); emit(); } });
   globalThis.opcReply = Object.freeze({
     open, close, isOpen: () => !!view,
+    refreshDestination: paintDestination,
     // A shortcut of the page's while the view owns the screen (app.js wire): 'refine' is its Refine, anything else its go action.
     shortcut(kind) { if (view) (kind === 'refine' ? view.refine : view.go).click(); },
     // The page's layout, its Refine-key hint, its storage prefix and its host: target() → {session, name} of the selected Manager (or null);

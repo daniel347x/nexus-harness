@@ -10,20 +10,33 @@
   const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text(),safe=t=>t.replace(/<\/script/gi,'<\\/script');
   const M='<<<NOTE-BLOCK>>>',KEY='item:opencode:ses_desktop001@msg_1';
   const mock=`
-    window.probe={posts:[],writes:[],models:[],errors:[],writer:'${M}\\nFirst summary.\\n${M}\\nSecond summary.',busy:false};
+    window.probe={posts:[],writes:[],models:[],contexts:[],errors:[],managers:[],writer:'${M}\\nFirst summary.\\n${M}\\nSecond summary.',busy:false};
     addEventListener('error',e=>probe.errors.push(e.message));addEventListener('unhandledrejection',e=>probe.errors.push(String(e.reason?.stack||e.reason)));
     Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{}},configurable:true});
     localStorage.setItem('refine_provider','openrouter');localStorage.setItem('refine_openrouter_api_key','inert');localStorage.setItem('refine_openrouter_model','anthropic/claude-opus-5.5');localStorage.setItem('pane_backend_v1','claude');
     window.fetch=async(url,init={})=>{
       url=String(url);const body=init.body?JSON.parse(init.body):null,j=(v,status=200)=>new Response(JSON.stringify(v),{status});
-      if(url.startsWith('/api/item-stars/note-context'))return j({schemaVersion:1,item:'A message from the assistant:\\nFirst and second topics.',history:'[USER]\\nEarlier words.',after:'',historyBytes:20});
+      if(url.startsWith('/api/item-stars/note-context')){
+        const q=new URL(url,document.baseURI).searchParams;
+        probe.contexts.push(Object.fromEntries(q));
+        const whole=q.get('surroundings')==='whole';
+        return j({schemaVersion:1,item:'A message from the assistant:\\nFirst and second topics.',
+          history:whole?'[USER]\\nFirst words, far before the turn.':'[USER]\\nEarlier words.',
+          after:whole?'[ASSISTANT]\\nLast words, far after the turn.':'',historyBytes:20});
+      }
       if(url==='/api/note-writer'){
         probe.writes.push(body);
         if(probe.holdWriter)return new Promise((resolve,reject)=>{probe.finishWriter=text=>resolve(j({schemaVersion:1,text}));init.signal?.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});});
         return j({schemaVersion:1,text:probe.writer});
       }
       if(url.startsWith('https://openrouter.ai/'))return new Promise(resolve=>probe.models.push({body,resolve:(t,usage)=>resolve(j({choices:[{finish_reason:'stop',message:{content:t}}],...(usage?{usage}:{})}))}));
-      const t=window.desktopTarget,env=x=>({schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation,uuid:t.uuid,...x});
+      const ref=new URL(url,document.baseURI).searchParams.get('targetRef')||body?.targetRef;
+      const t=probe.managers.find(t=>t.targetRef===ref)||window.desktopTarget;
+      const env=x=>({schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation,uuid:t.uuid,...x});
+      if(url.startsWith('/api/claude/target?')){
+        const targetInfo={...t,status:'authority',leafRef:null,fileEpoch:null,leafUuid:null,contextIdentity:null,generation:t.generation+(probe.drift||0)};
+        return j(env({status:'authority',sessionRef:t.sessionRef,scopeRef:t.scopeRef,targetInfo}));
+      }
       if(url.startsWith('/api/claude/state'))return j(env({source:'host',role:'Manager',lifecycle:'live',capabilities:t.capabilities,liveState:{native_session_state:probe.busy?'running':'idle',primary_turn_open:probe.busy,owner:'live',pending_message_uuids:[]}}));
       if(url==='/api/claude/send'){probe.posts.push(body);return j(env({receipt:{execution_id:t.executionId,generation:t.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,durable:true,acknowledged:!probe.busy,queued:probe.busy,started:false,completed:false,status:probe.busy?'queued':'accepted'}}));}
       throw new Error('No live IO: '+url);
@@ -31,7 +44,7 @@
     window.openTurn=()=>opcReply.open({star:{key:'${KEY}',ref:'inert'},who:'assistant',speaker:'Manager A',title:'Manager A',text:'First and second topics.'});
     window.typeReply=t=>{const b=document.querySelector('.opc-reply textarea');b.value=t;b.dispatchEvent(new Event('input',{bubbles:true}));};
   `;
-  const [html,appText,...libs]=await Promise.all(['index.html', 'app.js', 'conversation-reader.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'opencode-manager.js', 'drafts.js', 'edit-records.js', 'note-editor.js', 'reply.js'].map(read));
+  const [html,appText,...libs]=await Promise.all(['index.html', 'app.js', 'conversation-reader.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'opencode-manager.js', 'drafts.js', 'edit-records.js', 'note-editor.js', 'manager-order.js', 'older-manager.js', 'reply.js'].map(read));
   const app=appText.replace(/main\(\);\s*$/,'')+`
     window.desktopTarget={schemaVersion:1,backend:'claude',targetRef:'T'.repeat(32),storeRef:'S'.repeat(32),sessionRef:'J'.repeat(32),scopeRef:'M'.repeat(32),leafRef:'L'.repeat(32),fileEpoch:'E'.repeat(32),uuid:'11111111-1111-4111-8111-111111111111',leafUuid:null,source:'host',scope:'main',title:'Manager A',executionId:'cc-11111111-1111-4111-8111-111111111111',generation:1,role:'Manager',capabilities:{nativeInput:true,controls:true}};
     state.backend='claude';state.claudeTarget=desktopTarget;wire();window.page={state,drafts:()=>drafts,send,refine};
@@ -50,6 +63,25 @@
   }
   // ✍️ Short, both blocks ticked, OK: the view on its first pill.
   async function pills(e){e.w.openTurn();e.$('.opc-note-save').click();await sleep(20);for(const tick of e.$$('.opc-note-block input'))tick.click();e.$('.opc-note-picker-ok').click();await sleep(5);}
+  function olderReply(e) {
+    const target=e.w.desktopTarget, original={...target,title:'Manager-Session-246'};
+    const row=(digit,index)=>{const uuid=digit.repeat(8)+'-'+digit.repeat(4)+'-4'+digit.repeat(3)+'-8'+digit.repeat(3)+'-'+digit.repeat(12);
+      return {...target,uuid,executionId:'cc-'+uuid,targetRef:digit.repeat(32),title:'Manager-Session-'+index};};
+    const current=row('2',247), next=row('3',248), side=row('4',244), session=x=>'claude:'+x.executionId;
+    const frame=e.d.getElementById('claude-sessions-frame').contentWindow;
+    let top=current, opens=0;
+    const choice=row=>({session:session(row),names:[row.title],row});
+    e.probe.managers.push(original,current,next,side);
+    frame.opcCurrentManager={read(target,forReply) {
+      if (!forReply) return null;
+      const here=e.probe.managers.find(row=>row.executionId===target.executionId);
+      return here ? {here:choice(here),current:choice(top)} : null;
+    },open(){opens++;}};
+    e.w.page.state.claudeTarget=original;
+    const key='item:'+session(original)+'@msg_old';
+    return {key,original,current,next,side,opens:()=>opens,advance:()=>{top=next;},open:(archived=false)=>e.w.opcReply.open({
+      star:{key,ref:'inert'},archived,speaker:original.title,title:original.title,text:'First and second topics.'})};
+  }
   try {
     checks.push(...await runStartupFocusChecks('reply'));
     // ---- the ordinary path: staged, journalled, one POST; the main draft and caret never move
@@ -148,6 +180,49 @@
     check('desktop RA&B → Send with the view closed: one journalled POST carrying both drafted sections; the hidden main draft untouched; no reply left',e.probe.posts.length===1&&e.probe.writes.length===1&&
       post.submitted.includes('**User says:**\n\nFirst drafted words.')&&post.submitted.includes('**User says:**\n\nSecond drafted words.')&&!!e.w.localStorage.getItem('pane_claude_send_v1')&&
       e.main.value==='HIDDEN MAIN DRAFT'&&!e.w.opcReply.waiting(KEY)&&!e.w.opcReply.isOpen()&&e.probe.errors.length===0);
+    // Older Reply: same view and one journalled Send, even when the composer stays on the older Manager.
+    e=await editor({refine_history_mode:'budgeted'});e.draft('KEEP THE MAIN DRAFT');
+    let older=olderReply(e);
+    older.open(true);
+    check('a History copy does not inherit a live older Manager choice from the same key',e.$('.opc-reply-destination').hidden);
+    older.open();
+    const toggle=()=>e.$('.opc-reply-destination-switch'), destination=()=>e.$('.opc-reply-destination-name').textContent;
+    check('the older warning is non-blocking and starts on the replied-in Manager',!e.$('.opc-reply-destination').hidden&&
+      e.$('.opc-reply-destination-text').textContent==='This is an older Manager session. Do you still want to target it?'&&
+      toggle().getAttribute('aria-checked')==='true'&&destination().includes(older.original.title)&&!e.$('.opc-note-save').disabled);
+    toggle().click();
+    check('off names the Programs-top Manager without opening its row',toggle().getAttribute('aria-checked')==='false'&&destination().includes(older.current.title)&&older.opens()===0);
+    e.probe.writer=`${M}\n### The topic\nA self-contained summary.\n<<<REPLY-DRAFT>>>\nMy draft response.`;
+    e.$('.opc-note-save').click();await sleep(25);
+    const handoff=e.probe.writes[0],readHandoff=e.probe.contexts.at(-1);
+    check('Short handoff has both distant ends, the usual draft markers, and one extra writer instruction',readHandoff.key===older.key&&readHandoff.subject==='whole'&&
+      readHandoff.historyMode==='whole'&&readHandoff.surroundings==='whole'&&handoff.system.includes(e.shortAddition)&&handoff.system.includes('a different Manager session')&&
+      handoff.system.includes('full, self-contained summary of its topic from the entire source conversation')&&handoff.user.includes('First words, far before')&&
+      handoff.user.includes('Last words, far after')&&handoff.user.includes('<<<REPLY-DRAFT>>>'));
+    e.$('.opc-note-save').click();await e.settle();
+    check('manual Reply sends once, only to the current Manager, with the old source and words, leaving composer and main draft untouched',e.probe.posts.length===1&&
+      e.probe.posts[0].executionId===older.current.executionId&&e.probe.posts[0].submitted.includes('in another conversation')&&
+      e.probe.posts[0].submitted.includes(older.key)&&e.probe.posts[0].submitted.includes('My draft response.')&&
+      e.w.page.state.claudeTarget.executionId===older.original.executionId&&e.main.value==='KEEP THE MAIN DRAFT'&&older.opens()===0&&e.probe.errors.length===0);
+    e=await editor();older=olderReply(e);older.open();e.w.typeReply('Cover both topics and ask my question.');toggle().click();
+    e.probe.writer=`${M}\n### First\nFirst summary.\n<<<REPLY-DRAFT>>>\nFirst words.\n${M}\n### Second\nSecond summary.\n<<<REPLY-DRAFT>>>\nSecond words.`;
+    e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-full-send').click();await sleep(25);
+    older.advance();e.w.page.state.claudeTarget=older.side;
+    e.probe.models[0].resolve('Please cover both topics.');await sleep(40);await e.settle();
+    check('RA&B → Send captures the Programs-top Manager at activation: a new top and a new composer do not redirect its one POST',e.probe.posts.length===1&&
+      e.probe.posts[0].executionId===older.current.executionId&&e.probe.posts[0].submitted.includes('First words.')&&e.probe.posts[0].submitted.includes('Second words.')&&
+      e.probe.writes[0].system.includes('different Manager session')&&!e.probe.writes[0].system.includes(e.shortAddition)&&
+      e.w.page.state.claudeTarget.executionId===older.side.executionId&&older.opens()===0&&e.probe.errors.length===0);
+    e=await editor();older=olderReply(e);older.open();e.w.typeReply('My instruction.');toggle().click();
+    e.probe.writer=`${M}\n### One topic\nSummary for the other conversation.\n<<<REPLY-DRAFT>>>\nMy retained answer.`;
+    e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short-send').click();await sleep(25);older.open();
+    toggle().click();toggle().click();e.probe.models[0].resolve('My instruction.');await sleep(40);await e.settle();
+    check('changing the Reply choice away and back while RA&B runs stops the chain with the complete pill ready',e.probe.posts.length===0&&
+      e.w.opcReply.reply(older.key).pills[0]?.text==='My retained answer.'&&e.$('.opc-note-status').textContent.includes('destination changed'));
+    e.probe.drift=1;e.$('.opc-note-save').click();await e.settle();
+    check('an authority read with a different generation never stages or posts the Reply and keeps the pill',e.probe.posts.length===0&&
+      e.w.opcReply.reply(older.key).pills[0]?.text==='My retained answer.'&&e.$('.opc-note-status').textContent.includes('generation changed')&&
+      !e.w.localStorage.getItem('pane_claude_send_v1')&&e.probe.errors.length===0);
     // ---- the Edit Note window on the page: F4 and Shift+F11 are its Save, none reaches the hidden draft (a saved view's note opens here)
     e=await editor();e.draft('HIDDEN MAIN DRAFT');
     for(const init of [{key:'F4'},{key:'F11',shiftKey:true}]){

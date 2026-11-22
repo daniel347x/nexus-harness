@@ -14,10 +14,15 @@
   try{
     if(innerWidth!==390||innerHeight!==844){window.deviceRequest={width:390,height:844,mobile:true,token:'om'};await until(()=>window.deviceApplied==='om','phone metrics');}
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,draftsCss,toastCss,olderCss,...scripts]=await Promise.all(['m.html', 'm.css', 'drafts.css', 'status-toast.css', 'older-manager.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'tool-reading.js', 'seen-latest.js', 'manager-order.js', 'older-manager.js', 'status-toast.js', 'opencode-manager.js', 'edit-records.js', 'drafts.js', 'conversation-reader.js', 'm.js'].map(read));
+    const files=['m.html','m.css','drafts.css','status-toast.css','older-manager.css','note-editor.css','reply.css',
+      'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
+      'tool-reading.js','seen-latest.js','manager-order.js','older-manager.js','status-toast.js','opencode-manager.js','edit-records.js','drafts.js',
+      'note-editor.js','reply.js','conversation-reader.js','m.js'];
+    const [html,css,draftsCss,toastCss,olderCss,noteCss,replyCss,...scripts]=await Promise.all(files.map(read));
     const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script'),at=new Date().toISOString();
     const fx=window.omFixture={errors:[],requests:[],unknown:[],claudePosts:[],claudeReceipts:new Map(),claudeAck:true,claudeRefuse:false,hold:false,
-      intentPosts:[],sendPosts:[],ops:new Map(),seq:0,ocRows:[],managers:[],confirms:0};
+      intentPosts:[],sendPosts:[],writes:[],ops:new Map(),seq:0,ocRows:[],managers:[],confirms:0};
     const manager=(n,title,extra={})=>{const uuid=n.repeat(8)+'-'+n.repeat(4)+'-4'+n.repeat(3)+'-8'+n.repeat(3)+'-'+n.repeat(12);
       return {source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+n,sessionRef:'session-'+n,
         scopes:[{label:'main',scopeRef:'main-'+n}],title,createdAt:at,lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true},...extra};};
@@ -57,8 +62,9 @@
         let data;
         if(u.pathname==='/api/claude/sessions')data=env({sessions:fx.managers,hasMore:false,status:'complete'});
         else if(u.pathname==='/api/claude/events'){const m=byRef(q.sessionRef);
+          const stamped=${JSON.stringify(events)}.map(event=>({...event,star:{key:'item:claude:'+m.executionId+'@'+event.uuid,ref:event.recordRef}}));
           data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:m.executionId,generation:1,fileEpoch:'epoch',
-            events:q.cursor||q.fromSeq==='9007199254740991'?[]:${JSON.stringify(events)},eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'});}
+            events:q.cursor||q.fromSeq==='9007199254740991'?[]:stamped,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'});}
         else if(u.pathname==='/api/claude/state'){const m=byRef(q.executionId);data=env({...m,liveState:{native_session_state:'idle',primary_turn_open:false,settings_unverified:false,
           controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});}
         else if(u.pathname==='/api/claude/send'){fx.claudePosts.push(body);
@@ -83,12 +89,15 @@
         else if(u.pathname==='/api/opencode/send'){fx.sendPosts.push(body);const rec=fx.ops.get(body.operationId);
           Object.assign(rec,{state:'delivered',acknowledged:true,detail:'Exact native delivered evidence'});data=oc({...rec});}
         else if(u.pathname==='/api/opencode/receipt'){const rec=fx.ops.get(q.operationId);if(!rec)return json(oc({error:'missing'}),404);data=oc({...rec});}
+        else if(u.pathname==='/api/item-stars/note-context')data={schemaVersion:1,key:q.key,item:'A message from the assistant:\\nOld topic.',
+          history:'[USER]\\nOld first decision.',after:q.surroundings==='whole'?'[ASSISTANT]\\nOld last decision.':'',historyBytes:20};
+        else if(u.pathname==='/api/note-writer'){fx.writes.push(body);data={schemaVersion:1,text:'<<<NOTE-BLOCK>>>\\n### Topic\\nOld decisions summarized.\\n<<<REPLY-DRAFT>>>\\nMy words for the current Manager.'};}
         else{fx.unknown.push(url);throw Error('No real transport permitted: '+url);}
         return json(data);
       };
     }`;
     const frame=document.getElementById('phone');
-    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+[css,draftsCss,toastCss,olderCss].join('\n')+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+[css,draftsCss,toastCss,olderCss,noteCss,replyCss].join('\n')+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
       .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nparent.omFixture.api=phoneManager;']
         .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);await until(()=>fx.api,'phone start');
@@ -232,6 +241,36 @@
       await until(()=>box.value==='','the OpenCode draft clearing');
       await select(OC_OLDER);await edit('delivered to the older OpenCode Manager');el('send').click();await until(()=>box.value==='','the OpenCode Send');await settle();await sleep(80);
       record('just-sent text from the OpenCode journal is offered too ['+note.textContent+']',move.textContent==='Send it to 302 too'&&note.textContent.includes('delivered to the older OpenCode'));
+    });
+
+    await section('older Reply goes to the Programs top without moving the phone composer',async()=>{
+      await select(OLDER);await edit('Main words stay in the phone composer.');
+      const get=s=>d.querySelector('.opc-reply '+s);
+      await until(()=>el('messages').querySelector('.m-head .m-reply:not([hidden])'),'the settled turn Reply button');
+      el('messages').querySelector('.m-head .m-reply:not([hidden])').click();
+      const toggle=get('.opc-reply-destination-switch'), replyBox=get('textarea');
+      record('the reply starts on the older Manager, warns without a confirmation, and keeps its source on screen',
+        toggle?.getAttribute('aria-checked')==='true'&&get('.opc-reply-destination-name').textContent.includes(OLDER.title)&&
+        !!get('.opc-msg-text').textContent.match(/TURN-[0-3]/));
+      w.__vv(494,350);await sleep(200);await tap(toggle);
+      record('a single lift with the keyboard up changes the Reply choice, keeps focus, and names the OpenCode current Manager',
+        toggle.getAttribute('aria-checked')==='false'&&get('.opc-reply-destination-name').textContent.includes(OC_NEWEST.title)&&d.activeElement===replyBox&&
+        api.rules.mid(api.state.target)===OLDER.executionId);
+      get('.opc-reply-full').click();
+      await until(()=>get('.opc-reply-pill'),'the summary pill');
+      const write=fx.writes.at(-1), context=fx.requests.filter(([url])=>url.startsWith('/api/item-stars/note-context?')).at(-1)?.[0];
+      record('whole context is read from the older turn, and the Full writer summarizes both ends before Dan’s words',
+        new URL(context,location.href).searchParams.get('key').startsWith('item:claude:'+OLDER.executionId+'@')&&context.includes('surroundings=whole')&&
+        write.system.includes('different Manager session')&&write.user.includes('Old first decision.')&&write.user.includes('Old last decision.'));
+      const sends=fx.sendPosts.length,intents=fx.intentPosts.length,claude=fx.claudePosts.length;
+      get('.opc-note-save').click();
+      await until(()=>fx.sendPosts.length>sends,'the current Manager Reply');await settle();
+      const sent=fx.ops.get(fx.sendPosts.at(-1).operationId);
+      record('one intent and one execute to the current Manager, nobody else, with the summary and words and no composer move',
+        fx.intentPosts.length===intents+1&&fx.sendPosts.length===sends+1&&fx.claudePosts.length===claude&&sent.intent.target.sessionId===OC_NEWEST.id&&
+        sent.intent.submitted.includes('Old decisions summarized.')&&sent.intent.submitted.includes('My words for the current Manager.')&&
+        api.rules.mid(api.state.target)===OLDER.executionId&&box.value==='Main words stay in the phone composer.');
+      w.opcReply.close();box.blur();w.__vv(844,0);
     });
 
     record('no page errors, no confirmation, and every request went to an inert fixture route ['+fx.errors.concat(fx.unknown).join('; ')+']',!fx.errors.length&&!fx.unknown.length&&fx.confirms===0&&fx.requests.every(([u])=>u.startsWith('/api/')));
