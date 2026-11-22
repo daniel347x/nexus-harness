@@ -854,13 +854,10 @@ and on every route leaves a receipt AP there (`🚜 Forklift · ‹title›`). T
 first message and prints its AP-ID at the end of its `🍴 QUICK FORK WORKER` / `🚜 FORKLIFT` line; the fork fills it in,
 and its final message leads with that ID. A `⚠️ … not pre-created` line instead (no certain session Dock, a Workflowy
 error, or no reply within 20 s) means the fork creates its own.
-The call is its doorbell: worker completion, or a forklift's no-launch route, full-program launch or quick program,
-with the final message printed. For a quick program `--doorbell auto` (the default) obeys the forklift's own last line,
-`RING: NOW · why` (ring at its end, as `--doorbell launch`) or `RING: AT END · why` (as `--doorbell program`); a
-missing or malformed line rings now. `--doorbell program` waits, within what is left of the same `--max`, for that
-program's stop and rings once with both final messages: while the inbox agent covers, it claims the stop from the
-inbox's own watch (`oc_inbox_agent.claim`), so no batch carries it too, and a call that ends first (`--max`, a restart)
-leaves it to the batch; otherwise it follows the Conductor to its first stop. `--doorbell none` rings nothing.
+The call is its doorbell: worker completion or forklift launch/no-launch, with the final message printed.
+`--doorbell program` follows a quick program's Conductor to its first stop, within what is left of the same `--max`;
+while the inbox agent covers, its bell holds that program instead and the forklift's doorbell rings at the launch,
+naming the inbox. `--doorbell none` rings nothing.
 Re-arm a forklift with `oc.sh seat wait --forklift ses_… --max 3000` (`cc-…` on Claude).
 A reported STEERED, WAITING or ASK DAN route is a clean exit 0, as is a confirmed launch. Manager doorbells also
 exit 0 when still running or handed over: read the first outcome line, re-arm only still running, and stop on handover.

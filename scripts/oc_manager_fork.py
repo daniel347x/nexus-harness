@@ -256,7 +256,7 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
             if variant:
                 set_model(sid, model)
             bell = ("none" if doorbell == "none" else "foreground" if not background else
-                    (doorbell or oc_seat.DEFAULT_FORKLIFT_DOORBELL) if forklift else "done")
+                    (doorbell or "launch") if forklift else "done")
             pkt = pending.result()
             prompt = oc_seat.manager_fork_prompt(sid=sid, manager=me, session=number, model=model_ref_str(model),
                         effort=model.get("variant") or "default", cwd=session["location"]["directory"], title=title,

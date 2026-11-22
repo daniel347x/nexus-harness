@@ -601,7 +601,7 @@ conversation so far — its reading this turn included — the Manager forks its
 (Bash `run_in_background: true`, `timeout: 3600000`):
 
 ```sh
-bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|auto|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --title "‹what›"
+bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --title "‹what›"
 ```
 
 Nothing else goes in: no job text, no socket, no id. The fork is the conversation, so its job is what
@@ -704,14 +704,12 @@ before it waits, inside the background task's 1 h ceiling, and only the Manager'
 guarded restart, a crash) stops it unheard, as it stops every waiter today; the fork runs on, and
 `oc.sh seat info cc-… --tail 20000` reads its result. A quick fork worker's rings when it finishes,
 printing its final message whole (up to 20,000 characters). A forklift's (a fork that prepares and
-launches one program) rings once: at its end for a reported no-launch route (exit 0 for STEERED, WAITING or ASK DAN;
-missing Results and unconfirmed launches stay non-zero) or a full program's launch. For a quick program the default,
-`--doorbell auto`, obeys the forklift's last line: `RING: NOW` rings with the launch line (`--doorbell launch`);
-`RING: AT END` waits, as `--doorbell program` does, for the program (the one whose `launched_by` label names the
-forklift) and rings once when it stops, the forklift's final message first, ending with `📌 result [ap:…]` from the
-root's `quick_state` (as does a Manager's `seat wait` on a quick Conductor, whose final message it also prints whole).
-While the inbox agent covers, that wait claims the stop from the inbox's watch, so its batch never carries it too; no
-readable line rings now. `--doorbell none` rings nothing. Still running prints the re-arm
+launches one program) rings once, when it is done: with its program's launch line, or its reported no-launch route
+(exit 0 for STEERED, WAITING or ASK DAN; missing Results and unconfirmed launches stay non-zero).
+With `--doorbell program` it then waits on its quick program's Conductor, the
+one whose `launched_by` label names the forklift, and rings when it stops, ending with
+`📌 result [ap:…]` from the root's `quick_state` (as does a Manager's `seat wait` on a quick Conductor,
+whose final message it also prints whole). `--doorbell none` rings nothing. Still running prints the re-arm
 (`oc.sh seat wait cc-… --tail 20000` or `--forklift cc-…`) and exits 0 for a proven Manager; handed over also exits 0
 and means stop here. Read the outcome, not just exit 0. Workers and internal waits retain 2 running and 9 handed over;
 genuine needs attention (4), UNKNOWN (5) and refused launches remain non-zero. Refused with

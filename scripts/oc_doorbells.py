@@ -269,10 +269,10 @@ def command_calls(command):
             target = forklift or socket or next((a for a in args if SESSION_ID.fullmatch(a)), None)
             found.append({"kind": "forklift wait" if forklift else "seat wait", "target": target,
                           "socket": bool(socket), "forklift": forklift,
-                          "mode": option(args, "--doorbell", "auto")})
+                          "mode": option(args, "--doorbell", "launch")})
         elif argv[:2] == ["seat", "quick"] and "--fork-self" in argv:
             found.append({"kind": "forklift call" if "--forklift" in argv else "fork call",
-                          "fork_self": True, "mode": option(argv, "--doorbell", "auto"),
+                          "fork_self": True, "mode": option(argv, "--doorbell", "launch"),
                           "title": option(argv, "--title")})
     return found
 
@@ -632,13 +632,11 @@ def covered(bell, session, sessions):
 
 
 def program_targets(bells, lookup):
-    """Mirror forklift_wait's single, ignited quick-Conductor rule (an allocated record is not a launch) for a bell that
-    may wait for the program's stop: program, or auto (its forklift's RING line decides; a ring at the launch ends the
-    call, and with it this claim)."""
+    """Mirror forklift_wait's single, ignited quick-Conductor rule (an allocated record is not a launch)."""
     cache, notes = {}, []
     for bell in bells:
         for call in bell["targets"]:
-            if not call.get("forklift") or call.get("mode") not in ("program", "auto"):
+            if not call.get("forklift") or call.get("mode") != "program":
                 continue
             call.pop("program_target", None)
             target = call["target"]
@@ -706,8 +704,7 @@ def inbox_lines(inbox: dict | None, by_id: dict) -> list[str]:
                      + (" · a wait holds it" if w.get("waiting") else " · no wait holds it" if w["state"] == "open"
                         else "")
                      + (f" · rang {time.strftime('%H:%M', time.gmtime(w['rang_at']))} UTC ({w.get('kind')})"
-                        if w.get("rang_at") else "")
-                     + (f" · its stop goes to forklift {w['claimed_by']}'s doorbell" if w.get("claimed_by") else ""))
+                        if w.get("rang_at") else ""))
     return lines
 
 

@@ -220,27 +220,6 @@ def test_forklift_program_coverage_never_follows_full_program_or_successor():
     assert "UNKNOWN" in db.program_targets([bell], lambda _: (rows, "backend unavailable"))[0]
 
 
-@pytest.mark.parametrize("command,mode", [(f"bash oc.sh seat wait --forklift {LIFT} --max 3000", "auto"),
-                                          (f"bash oc.sh seat wait --forklift {LIFT} --doorbell launch", "launch"),
-                                          ("bash oc.sh seat quick --fork-self --forklift --title X", "auto")])
-def test_a_forklift_doorbell_defaults_to_auto_which_may_wait_for_its_quick_program(command, mode):
-    (call,) = db.command_calls(command)
-    assert call["mode"] == mode
-    s = session(COND, kind="conductor", program="[ap:PROG12]", launched_by=LIFT, quick_program=True)
-    bell = {"targets": [{"target": LIFT, "forklift": LIFT, "mode": mode}]}
-    db.program_targets([bell], lambda _: ([{"id": COND, "quick": True, "ignited": True}], None))
-    assert db.covered(bell, s, [s]) is (mode == "auto")
-
-
-def test_a_watch_whose_stop_a_forklift_doorbell_claimed_says_so():
-    s = session(FORK, kind="fork", forked_from=M)
-    inbox = {"session": "ses_inbox1", "title": "Inbox-001", "bell": {"pid": 4242, "live": True},
-             "watches": [{"key": COND, "program": "[ap:PROGQ1]", "target": COND, "state": "open", "waiting": True,
-                          "claimed_by": LIFT}]}
-    output = db.render([M], scopes(record()), [], [], [s], [], 165, [], inbox=inbox)
-    assert f"  [ap:PROGQ1] · {COND} · open · a wait holds it · its stop goes to forklift {LIFT}'s doorbell" in output
-
-
 def test_started_both_backends_and_successors_excludes_program_workers_and_helpers():
     ss = [session(FORK, kind="fork", forked_from=M), session(LIFT, kind="fork", forked_from=M, forklift=True),
           session(COND, kind="conductor", launched_by=LIFT, program="[ap:PROG12]", quick_program=True),

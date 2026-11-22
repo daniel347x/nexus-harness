@@ -44,8 +44,7 @@ MODEL = {"providerID": "openrouter", "id": "deepseek-v4.1-flash-1017", "variant"
 BELLS = {
     "done": "It runs on in the Manager's background as its doorbell on you: when you finish, it rings the Manager and prints your final message.",
     "launch": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message, with your program's launch line if you launched one.",
-    "program": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message if you launched nothing or a full program; for a quick program it waits for that program's stop and rings once then, printing your final message with the program's.",
-    "auto": "It runs on in the Manager's background as its doorbell, and you choose when it rings (your RING line, below): when you finish, or once, when the quick program you launch stops, printing your final message with the program's. If you launch nothing or a full program, it rings when you finish.",
+    "program": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message if you launched nothing or a full program; for a quick program it then waits on that program's Conductor and rings when it stops.",
     "none": "It has returned, ringing nothing: the Manager reads your final message when it looks.",
     "foreground": "It has returned; the Manager rings its own doorbell on you.",
 }
@@ -589,7 +588,7 @@ def test_a_forklift_keeps_the_shared_note_and_adds_its_own_stamp(native, capsys)
     assert fork == oc_seat.ManagerFork(NEW, CALL, True)
     assert native["forks"][0]["metadata"] == meta
     assert native["forks"][0]["title"] == f"Manager-Session-227 ▸ 🚜 forklift · {TITLE}"
-    assert BELLS["auto"] in native["sends"][0]["prompt"]
+    assert BELLS["launch"] in native["sends"][0]["prompt"]
     assert "You are now the Manager's FORKLIFT" in native["sends"][0]["prompt"]
     for words in (f"`🚜 Forklift · {TITLE}` (`ap_id: auto`)", "whatever your route",      # the same receipt as on Claude
                   "its first line is the receipt's AP-ID, then that same report, copied from the receipt word "
@@ -600,8 +599,7 @@ def test_a_forklift_keeps_the_shared_note_and_adds_its_own_stamp(native, capsys)
 
 @pytest.mark.parametrize("forklift,background,doorbell,bell", [
     (False, True, None, "done"), (False, True, "none", "none"), (False, False, None, "foreground"),
-    (True, True, None, "auto"), (True, True, "launch", "launch"), (True, True, "program", "program"),
-    (True, True, "none", "none"),
+    (True, True, None, "launch"), (True, True, "program", "program"), (True, True, "none", "none"),
     (True, False, None, "foreground")])
 def test_each_bell_choice_is_named_in_the_native_note(native, forklift, background, doorbell, bell):
     native["proof"] = (ENTRY, CALL, background, NEXT if background else ENTRY)
@@ -986,7 +984,7 @@ def test_wait_cli_passes_the_tail_and_a_native_forklifts_own_id(monkeypatch, cap
 
 
 def rearm(doorbell):
-    return (f"oc_seat.sh wait --forklift {NEW}" + (f" --doorbell {doorbell}" if doorbell in ("launch", "program") else "")
+    return (f"oc_seat.sh wait --forklift {NEW}" + (" --doorbell program" if doorbell == "program" else "")
             + " --max 60")
 
 

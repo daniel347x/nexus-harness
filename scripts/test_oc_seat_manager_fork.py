@@ -104,26 +104,10 @@ def proof(path, title=TITLE, *, budget=0.5, clock=None, sleep=None, **kw):
 BELLS = {
     "done": "It runs on in the Manager's background as its doorbell on you: when you finish, it rings the Manager and prints your final message.",
     "launch": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message, with your program's launch line if you launched one.",
-    "program": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message if you launched nothing or a full program; for a quick program it waits for that program's stop and rings once then, printing your final message with the program's.",
-    "auto": "It runs on in the Manager's background as its doorbell, and you choose when it rings (your RING line, below): when you finish, or once, when the quick program you launch stops, printing your final message with the program's. If you launch nothing or a full program, it rings when you finish.",
+    "program": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message if you launched nothing or a full program; for a quick program it then waits on that program's Conductor and rings when it stops.",
     "none": "It has returned, ringing nothing: the Manager reads your final message when it looks.",
     "foreground": "It has returned; the Manager rings its own doorbell on you.",
 }
-
-# The auto bell's own paragraph, pinned as written for Manager-Session-318's forklift doorbell (the forklift's choice).
-PINNED_RING_LINE = (
-    "\n\n**Your RING line: does your report wake the Manager now?** A ring wakes the Manager, which then reads its "
-    "whole conversation again, so ring at your own end only when your report is worth that now. Write `RING: NOW` "
-    "when it holds something Dan should hear before the program finishes: a question or a decision only he can "
-    "give; your answer to something he asked (his \"I could have sworn …\" answered \"the option never existed\"); "
-    "a finding that changes what he does next or that he can use at once (the delete he asked for already exists "
-    "behind press-and-hold); a restart, cost or action he will owe; a surprise (a narrower scope, another route, a "
-    "launch that nearly did not happen). Write `RING: AT END` for a routine launch, whose receipt records what "
-    "was asked and how you seeded it and can wait for the program's result: the call then rings once, when the "
-    "program stops, with your final message above the program's. When unsure, ring now. It is the last line of "
-    "your receipt's report, and so of your final message, alone and in exactly this form: `RING: NOW · ‹why, a few "
-    "words›` or `RING: AT END · ‹why, a few words›`. With no launch, or a full program, the call rings when you "
-    "finish whatever it says; a missing or malformed line rings now.")
 
 # Independently pinned to P7 + Unit 2 [ap:IGHNIN] (not assembled from implementation pieces).
 PINNED_QUICK = '''You are a FORK (session {sid}) of {manager}, the Claude Manager conversation of Manager-Session-{session}, copied just after the call that started you. You are a fork of the Manager, doing one job for it. Everything above is that conversation, what Dan said and what the Manager read and did, and you hold it as your own. One difference survives the copy: Dan's own messages are his words, and what the Manager wrote about what he said, decided or wants is the Manager's reading. Before you write a decision, rule or requirement into a job, Brief, spec, gate or result as Dan's, find it in his own messages above and quote it; otherwise attribute it to the Manager, or to the report it came from. The call that created you is the `oc.sh seat quick --fork-self … --title "{title}"` call above (tool call {tool_use_id}): it took effect, and you are its result. {bell} Never run it, or any `--fork-self`, again. Your copy may show that call as stopped, interrupted or answered with "No response requested.": that is your copy, not the Manager's. The same goes for every other background task the Manager started (its timers, doorbells, other fork calls): a notice in your copy may mark them stopped, because they run in the Manager's process, not yours. They are the Manager's to track: don't report them as stopped, and never re-arm them. Your job is what was asked for just before that call: Dan's request as the conversation up to and including that call states it, the Manager's own words about this fork included; if that call was one of several made together, yours is the part titled "{title}", and only that. Anything in the conversation after that call (the Manager's reply, Dan's next words, other calls and forks) belongs to the Manager, not to you. There is no socket and no job note, and nothing else is coming: begin now. You are now a QUICK WORKER (role worker, Claude Code, {model} at {effort}); your own id is {sid}, and `context_status` measures you. Your working rules are the quick worker's: read {QUICK_RULES} now; where it differs from the Manager instructions in your system prompt, it and this message win. Where it speaks of your socket, this message replaces it: your prompt is that request, and there is nothing to read first; write your result, and any PARTIAL, to a local Anchor Point in this session's Dock (`🍴 Result · {title}`, `ap_id: auto`); Anchor Points are encouraged, consolidated there. The account for Dan is that note's one child, never a section of it: create `🗣️ For the human · {title}` beneath it (`point.capture`, `tags: ['prog-human']`, `ap_id: auto`), short and standing alone (what you did or found, and anything he must decide), ending `Full record → ` and the result's AP-ID; the result note then opens, below any stub line, with `For the human → ` and that child's AP-ID (a fork boom writes no such child: its result is the boom's own output); your helpers' sockets go in this session's Dock, the one this conversation captures into (its number is {session} by the shared stamp; where they differ, the Dock this conversation uses and its number win). None of the Manager's duties are yours: you do not talk to Dan, create no session Dock or sub-session, edit no Residue, Board or .oc_config.json, curate and hand off nothing, launch no program (only a forklift does: if the request was to launch one, say so in your final message and stop), and steer, wait on, seal, resume, cancel or restart nothing the request does not name. Never pass {manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with `oc.sh seat quick … --parent-seat {sid} --no-wait`: the helper default is `quick-ds41go-flash` (DeepSeek on Dan's OpenCode Go; `quick-ds41-flash` on OpenRouter is its fallback) for quick helpers and seat helpers in every program, quick job, fork, forklift and Manager-direct job; `quick-haiku55-high` is the exception for company-facing programs Dan identifies (restricted programs carrying `rule:no_chinese`, because no Chinese model may run there), and Dan may change the default or name a different helper for a particular program. {cwd} is not your project: use absolute paths in the repository the request names. Below that line the result Anchor Point holds the outcome (done, partial or failed), what you did and found, the evidence, the files and commits, and anything the Manager must decide or do. End with a short final message, under 20,000 characters: its first line is the result's AP-ID, then `Worker: {sid} · fork of Manager-Session-{session} ({manager})`, then `For the human → ` and the child's AP-ID, then the outcome in a line; the account itself is not written again there. The doorbell prints that message; the Manager reads that child, quotes it to Dan and gives him its handle.'''
@@ -380,11 +364,6 @@ def test_every_opening_note_is_pinned_word_for_word_without_a_socket(forklift, b
         for old, new in card_changes + receipt_changes:
             assert template.count(old) == 1
             template = template.replace(old, new, 1)
-        if bell == "auto":
-            old = "named wait event or question for Dan. The account for Dan"
-            assert template.count(old) == 1
-            template = template.replace(old, "named wait event or question for Dan, and last your RING line (below). "
-                                        "The account for Dan", 1) + PINNED_RING_LINE
     expected = template.format(sid=NEW, manager=MGR, session="219", model="claude-opus-5-5", effort="max",
                                cwd="/mnt/e/x/manager-sessions", title="X", tool_use_id="toolu_1",
                                QUICK_RULES=oc_seat.QUICK_RULES, PLAN_THEN_READ=oc_seat.PLAN_THEN_READ, bell=BELLS[bell])
@@ -798,7 +777,7 @@ def test_the_one_call_forks_a_titled_labelled_quick_fork_worker_and_a_forklift(f
                           "program": None})
         assert kw["prompt"] == oc_seat.manager_fork_prompt(
             sid=fork.eid, manager=MGR, session="219", model="claude-opus-5-5", effort="max", cwd=kw["cwd"],
-            title="X", tool_use_id="toolu_1", forklift=forklift, bell="auto" if forklift else "done"
+            title="X", tool_use_id="toolu_1", forklift=forklift, bell="launch" if forklift else "done"
         ) + "\n\n" + PACKET_TEXT
         assert oc_claude_usage.FORK_MESSAGE.match(kw["prompt"]).groups() == (fork.eid[3:], MGR[3:])
         assert kw["prompt"].endswith("===== END OF FIXED READS =====")
@@ -973,7 +952,7 @@ def test_the_call_pre_creates_the_result_ap_prints_it_first_and_names_it_in_the_
     kw = forking["started"][-1]
     assert kw["prompt"] == oc_seat.manager_fork_prompt(
         sid=NEW, manager=MGR, session="219", model="claude-opus-5-5", effort="max", cwd=kw["cwd"], title="X",
-        tool_use_id="toolu_1", forklift=forklift, bell="auto" if forklift else "done", receipt=RCPT
+        tool_use_id="toolu_1", forklift=forklift, bell="launch" if forklift else "done", receipt=RCPT
     ) + "\n\n" + PACKET_TEXT
     first = capsys.readouterr().out.splitlines()[0]
     assert first.startswith(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {NEW} · fork of {MGR} ")
@@ -1470,6 +1449,4 @@ def test_the_background_forklift_passes_the_caller_and_bell_to_its_waiter(forkin
     monkeypatch.setattr(sys, "argv", quick_argv("--forklift", *([] if doorbell is None else ["--doorbell", doorbell])))
     assert oc_seat.main() == 0
     assert seen == [(forking["started"][-1]["execution_id"], {"doorbell": doorbell, "max_s": 3000, "caller": caller})]
-    prompt = forking["started"][-1]["prompt"]
-    assert BELLS[doorbell or "auto"] in prompt
-    assert ("`RING: NOW · ‹why, a few words›`" in prompt) is (doorbell is None)   # the default is auto
+    assert BELLS[doorbell or "launch"] in forking["started"][-1]["prompt"]
